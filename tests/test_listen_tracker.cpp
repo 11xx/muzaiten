@@ -1,3 +1,4 @@
+#include "NativeSignalSpy.h"
 #include "scrobble/ListenTracker.h"
 
 #include <QSignalSpy>
@@ -104,7 +105,7 @@ private slots:
     void actualTimingFiresAtConfiguredThreshold()
     {
         ListenTracker tracker;
-        QSignalSpy reached(&tracker, &ListenTracker::listenReached);
+        muzaiten::test::NativeSignalSpy reached(tracker.listenReached);
 
         // Seconds-capped threshold: 10s track with 50% / 1s -> 1000ms.
         QVERIFY(tracker.setThreshold(50, 1));
@@ -131,7 +132,7 @@ private slots:
     void freezePolicyPerPlayAcrossDurationCorrections()
     {
         ListenTracker tracker;
-        QSignalSpy reached(&tracker, &ListenTracker::listenReached);
+        muzaiten::test::NativeSignalSpy reached(tracker.listenReached);
 
         // Track starts under default (50%, 240s) with unknown duration.
         tracker.trackStarted(makeTrack(u"/music/track-a.flac"_s, 0, u"occ-a"_s));
@@ -159,7 +160,7 @@ private slots:
     void samePlayResumeCannotDuplicateAfterPolicyRaise()
     {
         ListenTracker tracker;
-        QSignalSpy reached(&tracker, &ListenTracker::listenReached);
+        muzaiten::test::NativeSignalSpy reached(tracker.listenReached);
 
         // Record listen under a 1s threshold.
         QVERIFY(tracker.setThreshold(10, 1));
@@ -196,7 +197,7 @@ private slots:
         // Restart with raised policy after prior session already recorded the listen.
         {
             ListenTracker tracker;
-            QSignalSpy reached(&tracker, &ListenTracker::listenReached);
+            muzaiten::test::NativeSignalSpy reached(tracker.listenReached);
             QVERIFY(tracker.setThreshold(90, 240));
             const Track track = makeTrack(u"/music/restarted.flac"_s, 10'000, u"occ-r1"_s);
             tracker.resumeTrack(track, 2'000, true,
@@ -224,22 +225,20 @@ private slots:
     void pausedPlaybackStopsProgressTimer()
     {
         ListenTracker tracker;
-        auto *timer = tracker.findChild<QTimer *>();
-        QVERIFY(timer != nullptr);
-        QVERIFY(!timer->isActive());
+        QVERIFY(!tracker.isProgressTimerActive());
 
         const Track track = makeTrack(u"/music/pause-timer.flac"_s, 120'000, u"occ-pause"_s);
         tracker.trackStarted(track);
-        QVERIFY(timer->isActive());
+        QVERIFY(tracker.isProgressTimerActive());
 
         tracker.playbackStateChanged(false);
-        QVERIFY(!timer->isActive());
+        QVERIFY(!tracker.isProgressTimerActive());
 
         tracker.playbackStateChanged(true);
-        QVERIFY(timer->isActive());
+        QVERIFY(tracker.isProgressTimerActive());
 
         tracker.playbackStateChanged(false);
-        QVERIFY(!timer->isActive());
+        QVERIFY(!tracker.isProgressTimerActive());
     }
 };
 

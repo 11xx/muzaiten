@@ -177,10 +177,9 @@ bool awaitScan(RuntimeFixture &fixture, const QString &root)
 
 bool submitCoreCommand(RuntimeFixture &fixture, domain::CoreCommand command)
 {
-    QObject scope;
     std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;
     const auto req = fixture.core().m_catalogueOwner->submit(
-        &scope, std::move(command), [&](auto res) { out = std::move(res); }, {});
+        fixture.core().m_catalogueOwner->aliveToken(), std::move(command), [&](auto res) { out = std::move(res); }, {});
     if (!req.has_value()) {
         qWarning() << "submit rejected:" << QString::fromStdString(req.error().detail);
         return false;

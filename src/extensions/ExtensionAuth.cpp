@@ -1,4 +1,5 @@
 #include "extensions/ExtensionAuth.h"
+#include "core/QtEventLoopBridge.h"
 #include "native/Url.h"
 #include "extensions/ExtensionSecrets.h"
 #include "native/Crypto.h"
@@ -6,15 +7,16 @@
 #include <sodium.h>
 
 #include <QJsonArray>
-#include <QSocketNotifier>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <unordered_set>
 
 using namespace ExtensionSignIn;
 
@@ -190,22 +192,27 @@ void Launch::revoke()
     m_status.compare_exchange_strong(expected, Status::Revoked);
 }
 
-class ExtensionAuth::Callback final : public QObject {
+class ExtensionAuth::Callback final : public std::enable_shared_from_this<ExtensionAuth::Callback> {
 public:
-    Callback(QString path, muzaiten::native::Deadline expiry, std::function<bool(QString, QJsonObject)> terminal)
-        : m_path(path.toLatin1()), m_state(token()), m_expiry(expiry), m_terminal(std::move(terminal))
+    Callback(muzaiten::native::EventLoop &loop, QString path, muzaiten::native::Deadline expiry,
+             std::function<bool(QString, QJsonObject)> terminal)
+        : m_loop(loop), m_path(path.toLatin1()), m_state(token()), m_expiry(expiry), m_terminal(std::move(terminal))
     {
     }
 
-    ~Callback() override { stop(); }
+    ~Callback() { stop(); }
 
     bool listen()
     {
         if (!m_server.listen(/*port=*/0, /*backlog=*/4)) {
             return false;
         }
-        m_acceptNotifier = new QSocketNotifier(m_server.fd(), QSocketNotifier::Read, this);
-        connect(m_acceptNotifier, &QSocketNotifier::activated, this, &Callback::acceptPending);
+        std::weak_ptr<Callback> weakSelf = shared_from_this();
+        m_loop.addFd(m_server.fd(), EPOLLIN, [weakSelf](uint32_t) {
+            if (auto self = weakSelf.lock()) {
+                self->acceptPending();
+            }
+        });
         return true;
     }
 
@@ -218,13 +225,12 @@ public:
 
     void stop()
     {
-        if (m_acceptNotifier != nullptr) {
-            m_acceptNotifier->setEnabled(false);
-            delete m_acceptNotifier;
-            m_acceptNotifier = nullptr;
+        m_alive.invalidate();
+        if (m_server.fd() >= 0) {
+            m_loop.removeFd(m_server.fd());
         }
         m_server.close();
-        for (auto *conn : std::exchange(m_conns, {})) {
+        for (const auto &conn : std::exchange(m_conns, {})) {
             closeConn(conn);
         }
     }
@@ -234,26 +240,21 @@ public:
     bool armed() const { return m_armed || (m_launch && m_launch->claimed()); }
 
 private:
-    struct Conn final : public QObject {
+    struct Conn final {
         int fd = -1;
-        QSocketNotifier *readNotifier = nullptr;
         QByteArray buffer;
+        muzaiten::native::NativeTimer timeoutTimer;
 
-        Conn(int socketFd, QObject *parent)
-            : QObject(parent)
-            , fd(socketFd)
-            , readNotifier(new QSocketNotifier(socketFd, QSocketNotifier::Read, this))
+        Conn(int socketFd, muzaiten::native::EventLoop &loop)
+            : fd(socketFd)
+            , timeoutTimer(loop)
         {
         }
 
-        ~Conn() override
+        ~Conn()
         {
+            timeoutTimer.stop();
             ExtensionSecrets::wipe(buffer);
-            if (readNotifier != nullptr) {
-                readNotifier->setEnabled(false);
-                delete readNotifier;
-                readNotifier = nullptr;
-            }
             if (fd >= 0) {
                 ::close(fd);
                 fd = -1;
@@ -261,24 +262,26 @@ private:
         }
     };
 
-    static void closeConn(Conn *conn)
+    void closeConn(const std::shared_ptr<Conn> &conn)
     {
-        if (conn == nullptr) {
+        if (!conn) {
             return;
         }
-        if (conn->readNotifier != nullptr) {
-            conn->readNotifier->setEnabled(false);
-        }
+        conn->timeoutTimer.stop();
         if (conn->fd >= 0) {
+            m_loop.removeFd(conn->fd);
             ::close(conn->fd);
             conn->fd = -1;
         }
         ExtensionSecrets::wipe(conn->buffer);
-        conn->deleteLater();
     }
 
     void acceptPending()
     {
+        if (!m_alive.token().alive()) {
+            return;
+        }
+        std::weak_ptr<Callback> weakSelf = shared_from_this();
         for (;;) {
             const int clientFd = m_server.acceptNonBlocking();
             if (clientFd < 0) {
@@ -288,27 +291,36 @@ private:
                 ::close(clientFd);
                 continue;
             }
-            auto *conn = new Conn(clientFd, this);
+            auto conn = std::make_shared<Conn>(clientFd, m_loop);
             m_conns.insert(conn);
-            connect(conn->readNotifier, &QSocketNotifier::activated, this, [this, conn]() {
-                read(conn);
-            });
-            QTimer::singleShot(5000, conn, [this, conn]() {
-                if (m_conns.remove(conn)) {
-                    closeConn(conn);
+            m_loop.addFd(clientFd, EPOLLIN, [weakSelf, conn](uint32_t) {
+                if (auto self = weakSelf.lock()) {
+                    if (self->m_alive.token().alive()) {
+                        self->read(conn);
+                    }
                 }
             });
+            conn->timeoutTimer.setSingleShot(true);
+            conn->timeoutTimer.onTimeout([weakSelf, conn]() {
+                if (auto self = weakSelf.lock()) {
+                    if (self->m_conns.erase(conn) > 0) {
+                        self->closeConn(conn);
+                    }
+                }
+            });
+            conn->timeoutTimer.start(5000);
             read(conn);
         }
     }
 
-    static void replyAndClose(Conn *conn, bool accepted)
+    void replyAndClose(const std::shared_ptr<Conn> &conn, bool accepted)
     {
-        if (conn == nullptr) {
+        if (!conn) {
             return;
         }
-        if (conn->readNotifier != nullptr) {
-            conn->readNotifier->setEnabled(false);
+        conn->timeoutTimer.stop();
+        if (conn->fd >= 0) {
+            m_loop.removeFd(conn->fd);
         }
         const char *response = accepted
             ? "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
@@ -332,12 +344,11 @@ private:
             conn->fd = -1;
         }
         ExtensionSecrets::wipe(conn->buffer);
-        conn->deleteLater();
     }
 
-    void read(Conn *conn)
+    void read(const std::shared_ptr<Conn> &conn)
     {
-        if (conn == nullptr || !m_conns.contains(conn) || conn->fd < 0) {
+        if (!conn || !m_conns.contains(conn) || conn->fd < 0) {
             return;
         }
         bool peerClosed = false;
@@ -359,7 +370,7 @@ private:
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break;
             }
-            m_conns.remove(conn);
+            m_conns.erase(conn);
             closeConn(conn);
             return;
         }
@@ -367,7 +378,7 @@ private:
         const auto end = conn->buffer.indexOf("\r\n\r\n");
         if (end < 0 && conn->buffer.size() < maxHttpBytes) {
             if (peerClosed) {
-                m_conns.remove(conn);
+                m_conns.erase(conn);
                 replyAndClose(conn, false);
             }
             return;
@@ -378,7 +389,7 @@ private:
         if (!armed() || m_expiry.hasExpired() || end < 0 || end + 4 != bytes.size() || startLine.size() != 3 || startLine[0] != "GET"
             || (startLine[2] != "HTTP/1.1" && startLine[2] != "HTTP/1.0")) {
             ExtensionSecrets::wipe(bytes);
-            m_conns.remove(conn);
+            m_conns.erase(conn);
             replyAndClose(conn, false);
             return;
         }
@@ -387,7 +398,7 @@ private:
         if (target.indexOf('?') != m_path.size() || !target.startsWith(m_path) || target.contains('#')
             || !parseCallbackQuery(QByteArrayView(target).sliced(m_path.size() + 1), states, codes, errors)) {
             ExtensionSecrets::wipe(bytes);
-            m_conns.remove(conn);
+            m_conns.erase(conn);
             replyAndClose(conn, false);
             return;
         }
@@ -406,20 +417,21 @@ private:
         }
         ExtensionSecrets::wipe(bytes);
         if (!stateMatches || (!denied && !succeeded)) {
-            m_conns.remove(conn);
+            m_conns.erase(conn);
             replyAndClose(conn, false);
             return;
         }
         // Completing the ticket closes the listener and its other sockets.
-        m_conns.remove(conn);
+        m_conns.erase(conn);
         const bool accepted = m_terminal(denied ? QStringLiteral("denied") : QStringLiteral("callback"),
             succeeded ? QJsonObject{{QStringLiteral("code"), codes.first()}} : QJsonObject{});
         replyAndClose(conn, accepted);
     }
 
+    muzaiten::native::EventLoop &m_loop;
+    muzaiten::native::AliveGuard m_alive;
     muzaiten::native::LoopbackTcpServer m_server;
-    QSocketNotifier *m_acceptNotifier = nullptr;
-    QSet<Conn *> m_conns;
+    std::unordered_set<std::shared_ptr<Conn>> m_conns;
     const QByteArray m_path;
     const QString m_state;
     const muzaiten::native::Deadline m_expiry;
@@ -431,45 +443,50 @@ private:
 struct ExtensionAuth::Ticket {
     Prompt prompt;
     muzaiten::native::Deadline expiry;
-    QPointer<Callback> callback;
+    std::shared_ptr<Callback> callback;
     std::shared_ptr<Launch> launch;
     ~Ticket()
     {
         if (launch) launch->revoke();
-        if (callback) { callback->stop(); callback->deleteLater(); }
+        if (callback) { callback->stop(); callback.reset(); }
     }
 };
 
 ExtensionAuth::ExtensionAuth(ExtensionProcess &process, ExtensionConnectionRef connection, QString name,
-                             QString owner, Async::RequestId beginRequest, std::function<void()> changed, QObject *parent)
-    : QObject(parent), m_process(&process), m_connection(std::move(connection)), m_extensionName(std::move(name)),
-      m_owner(std::move(owner)), m_flow(token()), m_changed(std::move(changed)),
-      m_deadline(maxFlowMs), m_beginRequest(beginRequest)
+                             QString owner, Async::RequestId beginRequest, std::function<void()> changed,
+                             muzaiten::native::EventLoop *loop)
+    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop()),
+      m_process(&process), m_processAlive(process.aliveToken()), m_connection(std::move(connection)),
+      m_extensionName(std::move(name)), m_owner(std::move(owner)), m_flow(token()), m_changed(std::move(changed)),
+      m_timer(*m_loop), m_deadline(maxFlowMs), m_beginRequest(beginRequest)
 {
     m_timer.setSingleShot(true);
-    m_timer.setTimerType(Qt::PreciseTimer);
-    connect(&m_timer, &QTimer::timeout, this, &ExtensionAuth::checkDeadline);
+    m_timer.onTimeout([this]() { checkDeadline(); });
 }
 
-ExtensionAuth::~ExtensionAuth() = default;
+ExtensionAuth::~ExtensionAuth()
+{
+    m_alive.invalidate();
+    m_timer.stop();
+}
 
-bool ExtensionAuth::live() const { return m_process && m_process->ready(); }
+bool ExtensionAuth::live() const { return m_process != nullptr && m_processAlive.alive() && m_process->ready(); }
 
 void ExtensionAuth::begin()
 {
     auto params = m_connection.toJson();
     params.insert(QStringLiteral("flow"), m_flow);
-    m_process->request(m_beginRequest, QStringLiteral("auth.begin"), params, 8000, [self = QPointer(this)](auto result) {
-        if (!self || !self->active()) return;
-        if (!result.ok() || self->m_firstTicket.isEmpty()
-            || result.value->value(QStringLiteral("ticket")).toString() != self->m_firstTicket) {
-            self->end(!self->live() ? State::Invalidated
-                : self->m_nativeUnavailable ? State::Unavailable : State::Failed);
+    m_process->request(m_beginRequest, QStringLiteral("auth.begin"), params, 8000, [this, alive = m_alive.token()](auto result) {
+        if (!alive.alive() || !active()) return;
+        if (!result.ok() || m_firstTicket.isEmpty()
+            || result.value->value(QStringLiteral("ticket")).toString() != m_firstTicket) {
+            end(!live() ? State::Invalidated
+                : m_nativeUnavailable ? State::Unavailable : State::Failed);
             return;
         }
-        self->m_beginAccepted = true;
-        self->checkDeadline();
-        if (self->active()) self->m_changed();
+        m_beginAccepted = true;
+        checkDeadline();
+        if (active()) m_changed();
     });
     if (active()) checkDeadline();
 }
@@ -534,10 +551,10 @@ void ExtensionAuth::request(const QJsonObject &params, const std::shared_ptr<Ext
     ticket->expiry = muzaiten::native::Deadline(interval);
     QJsonObject details{{QStringLiteral("ticket"), id}, {QStringLiteral("expires_in_ms"), interval}};
     if (const auto *loop = std::get_if<Loopback>(&ticket->prompt.form)) {
-        auto *callback = new Callback(loop->path, ticket->expiry, [this, id](QString outcome, QJsonObject answer) {
-            return complete(id, outcome, std::move(answer));
+        auto callback = std::make_shared<Callback>(*m_loop, loop->path, ticket->expiry,
+                                                   [this, alive = m_alive.token(), id](QString outcome, QJsonObject answer) {
+            return alive.alive() && complete(id, outcome, std::move(answer));
         });
-        callback->setParent(this);
         ticket->callback = callback;
         if (!callback->listen()) {
             m_nativeUnavailable = true;
@@ -555,7 +572,7 @@ void ExtensionAuth::request(const QJsonObject &params, const std::shared_ptr<Ext
     else m_foreground = std::move(ticket);
     reply(std::move(details), {});
     // The ticket reply must reach the helper before a native answer can be submitted.
-    QTimer::singleShot(0, this, [this] {
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] {
         if (active()) { checkDeadline(); m_changed(); }
     });
 }
@@ -654,16 +671,16 @@ bool ExtensionAuth::complete(const QString &id, const QString &outcome, QJsonObj
     }
     slot.reset();
     ++m_answers;
-    sendAnswer(ticketId, outcome, answer, [self = QPointer(this), ticketId](auto result) {
-        if (!self || !self->active()) return;
-        --self->m_answers;
+    sendAnswer(ticketId, outcome, answer, [this, alive = m_alive.token(), ticketId](auto result) {
+        if (!alive.alive() || !active()) return;
+        --m_answers;
         if (!result.ok() || result.value->value(QStringLiteral("accepted")) != QJsonValue(true)
             || result.value->value(QStringLiteral("ticket")).toString() != ticketId) {
-            self->end(self->live() ? State::Failed : State::Invalidated);
+            end(live() ? State::Failed : State::Invalidated);
             return;
         }
-        self->m_continue = result.value->value(QStringLiteral("continue")).toBool();
-        self->settle();
+        m_continue = result.value->value(QStringLiteral("continue")).toBool();
+        settle();
     });
     if (active()) m_changed();
     return true;

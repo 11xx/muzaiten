@@ -68,7 +68,7 @@ struct CheckpointFileExportOutcome {
 // a standalone root. Rollover publishes a standalone root when possible and
 // otherwise keeps the earliest verified ancestor prefix needed for closure plus
 // one consolidated child segment.
-CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requester,
+CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, muzaiten::native::AliveToken requester,
     std::filesystem::path directory, CheckpointMode mode,
     std::function<void(CoreResult<CheckpointOutcome>)> reply, CheckpointLimits limits = {},
     CheckpointProgress progress = {}, std::optional<CheckpointDirectoryIdentity> expectedDirectory = {});
@@ -76,7 +76,7 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
 // Exports a standalone one-file recovery checkpoint at outputFile without
 // replacing an existing path or altering any configured recovery folder. Fails
 // explicitly when no lossless standalone one-file representation exists.
-CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, QObject *requester,
+CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, muzaiten::native::AliveToken requester,
     std::filesystem::path outputFile,
     std::function<void(CoreResult<CheckpointFileExportOutcome>)> reply,
     CheckpointLimits limits = {});

@@ -2,9 +2,9 @@
 
 #include "extensions/ExtensionProcess.h"
 #include "native/Deadline.h"
+#include "native/EventLoop.h"
 
 #include <QList>
-#include <QPointer>
 #include <variant>
 
 namespace ExtensionSignIn {
@@ -46,15 +46,19 @@ private:
 };
 }
 
-class ExtensionAuth final : public QObject {
+class ExtensionAuth final {
 public:
     using State = ExtensionSignIn::State;
     using View = ExtensionSignIn::View;
     using IncomingReply = ExtensionProcess::IncomingReply;
 
     ExtensionAuth(ExtensionProcess &process, ExtensionConnectionRef connection, QString name,
-                  QString owner, Async::RequestId beginRequest, std::function<void()> changed, QObject *parent);
-    ~ExtensionAuth() override;
+                  QString owner, Async::RequestId beginRequest, std::function<void()> changed,
+                  muzaiten::native::EventLoop *loop = nullptr);
+    ~ExtensionAuth();
+
+    ExtensionAuth(const ExtensionAuth &) = delete;
+    ExtensionAuth &operator=(const ExtensionAuth &) = delete;
     void begin();
     bool active() const { return m_state == State::Pending; }
     bool ownedBy(const QString &owner) const { return m_owner == owner; }
@@ -77,12 +81,15 @@ private:
                     ExtensionProcess::Reply done = {});
     void settle();
 
-    QPointer<ExtensionProcess> m_process;
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
+    ExtensionProcess *m_process = nullptr;
+    muzaiten::native::AliveToken m_processAlive;
     const ExtensionConnectionRef m_connection;
     const QString m_extensionName, m_owner, m_flow;
     std::function<void()> m_changed;
     State m_state = State::Pending;
-    QTimer m_timer;
+    muzaiten::native::NativeTimer m_timer;
     muzaiten::native::Deadline m_deadline;
     Async::RequestId m_beginRequest;
     QString m_firstTicket;

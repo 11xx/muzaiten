@@ -45,7 +45,7 @@ CoreResult<T> await(Start start)
 
 CoreResult<CoreCommandOutcome> submit(DomainCoordinator &owner, CoreCommand command)
 {
-    return await<CoreCommandOutcome>([&](auto done) { take(owner.submit(&owner, std::move(command), done)); });
+    return await<CoreCommandOutcome>([&](auto done) { take(owner.submit(owner.aliveToken(), std::move(command), done)); });
 }
 
 PlaylistOccurrenceInput occurrence(std::string_view title, std::string_view status, std::optional<std::string> recording)
@@ -107,7 +107,7 @@ void exercise()
     }));
 
     unsigned changes = 0;
-    owner->observePlaylistChanges(owner.get(), [&] { ++changes; });
+    owner->observePlaylistChanges(owner->aliveToken(), [&] { ++changes; });
     const auto install = take(take(CoreStore::open(path)).installation());
     const auto catalogue = take(take(CoreStore::open(path)).localCatalogueRevision());
     const auto recording = TypeId::mint("recording").format();
@@ -293,7 +293,7 @@ void exerciseArtworkExport()
     const auto inspect = [&](const char *name, bool sharing, bool personal, bool unclassified = false) {
         const auto path = std::filesystem::path(scratch.path().toStdString()) / name;
         take(await<PairedCut>([&](auto done) {
-            take(owner->submit(owner.get(), ExportPortable{Carrier::Mzt, path, *created.playlistId,
+            take(owner->submit(owner->aliveToken(), ExportPortable{Carrier::Mzt, path, *created.playlistId,
                 {}, sharing, {}, personal, unclassified}, done));
         }));
         TransformContext context(TransformOptions{});
@@ -380,7 +380,7 @@ void exerciseArtworkExport()
             owner = muzaiten::test::makeProcessCoordinator(restored, DomainOpen::InitializePair, ready);
         }));
         const auto imported = take(await<PortableImportOutcome>([&](auto done) {
-            take(owner->submit(owner.get(), ImportPortable{input, {}}, done));
+            take(owner->submit(owner->aliveToken(), ImportPortable{input, {}}, done));
         }));
         require(imported.playlists == 1, "Playlist import failed");
         inspect(input == archive ? "restored.mzt" : "reshared.mzt", input == share, input == share);
@@ -400,7 +400,7 @@ void exerciseQueues()
     auto owner = muzaiten::test::ProcessCoordinator{};
     take(await<void>([&](auto ready) { owner = muzaiten::test::makeProcessCoordinator(pair, DomainOpen::InitializePair, ready); }));
     unsigned changes = 0;
-    owner->observeQueueChanges(owner.get(), [&](bool) { ++changes; });
+    owner->observeQueueChanges(owner->aliveToken(), [&](bool) { ++changes; });
     const auto catalogue = take(take(CoreStore::open(path)).localCatalogueRevision());
     const auto frontier = take(take(CoreStore::open(path)).installation()).frontier;
     const auto recording = TypeId::mint("recording").format();

@@ -895,7 +895,7 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
     }
     watchDestination();
     if (!pathOf(m_choice).isEmpty()) {
-        m_owner.observeDurableFrontiers(this, [this](const Cut &cut) { observe(cut); });
+        m_owner.observeDurableFrontiers(m_alive.token(), [this](const Cut &cut) { observe(cut); });
         // Defer the initial launch check so startup UI and store initialization
         // do not immediately compete with a background checkpoint rollover.
         const auto now = m_clock.elapsedMs();
@@ -954,7 +954,7 @@ QString RecoveryFolder::choose(const QString &parent)
         if (!save(choice)) return u"Cannot save the recovery directory choice."_s;
         m_choice = choice;
         m_fileVersions.clear();
-        m_owner.observeDurableFrontiers(this, [this](const Cut &cut) { observe(cut); });
+        m_owner.observeDurableFrontiers(m_alive.token(), [this](const Cut &cut) { observe(cut); });
         m_live = m_owner.currentCut();
         m_lastPoint = {};
         m_verified.reset();
@@ -977,7 +977,7 @@ QString RecoveryFolder::decline()
     if (!save(choice)) return u"Cannot save the recovery directory choice."_s;
     m_choice = choice;
     m_fileVersions.clear();
-    m_owner.observeDurableFrontiers(nullptr, {});
+    m_owner.observeDurableFrontiers({}, {});
     m_lastPoint = {};
     m_verified.reset();
     m_firstDirty.reset();
@@ -1222,7 +1222,7 @@ void RecoveryFolder::start()
     m_cancelled = false;
     m_error.clear();
     const auto folder = StorePaths::absolute(pathOf(m_choice));
-    auto sent = checkpoint(m_owner, this, folder, CheckpointMode::Rollover,
+    auto sent = checkpoint(m_owner, m_alive.token(), folder, CheckpointMode::Rollover,
         [this](auto result) { finish(std::move(result)); }, {}, {}, *selected);
     if (sent) m_job = std::move(*sent);
     else {
@@ -1325,7 +1325,7 @@ QString RecoveryFolder::exportFile(const QString &path)
     } catch (const StorePaths::Refusal &failure) {
         return QString::fromUtf8(failure.what());
     }
-    auto sent = exportCheckpointFile(m_owner, this, file, [this](CoreResult<CheckpointFileExportOutcome> result) {
+    auto sent = exportCheckpointFile(m_owner, m_alive.token(), file, [this](CoreResult<CheckpointFileExportOutcome> result) {
         m_job.reset();
         m_exporting = false;
         if (m_stopped) return;

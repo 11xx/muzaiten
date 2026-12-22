@@ -921,7 +921,7 @@ void PlaybackSourceBreakerTest::authExpiredStopsImmediatelyAndRefreshesRouting()
     const Track t1 = makeExtTrack(u"example.breaker"_s, u"item-2"_s, connId);
     QCOMPARE(host.serviceRouting()->routeTrack(t0).status, ServiceRouteResult::Status::Routed);
 
-    QSignalSpy routingSpy(&host, &ExtensionHost::serviceRoutingChanged);
+    muzaiten::test::NativeSignalSpy routingSpy(host.serviceRoutingChanged);
     muzaiten::test::NativeSignalSpy blockedSpy(player.trackStartBlocked);
     muzaiten::test::NativeSignalSpy skippedSpy(player.trackStartSkipped);
     player.resetQueue({t0, t1});
@@ -966,7 +966,7 @@ void PlaybackSourceBreakerTest::wireReasonWordingRetryAfterAndDiagnosticsFidelit
 
     auto diagnostics = std::make_shared<ExtensionDiagnostics>();
     ExtensionProcess proc(manifest, dir.filePath(u"data"_s), dir.filePath(u"state"_s),
-                          dir.filePath(u"cache"_s), nullptr, diagnostics);
+                          dir.filePath(u"cache"_s), diagnostics);
     QVERIFY(proc.start());
     QVERIFY(QTest::qWaitFor([&] { return proc.ready(); }, 5000));
 

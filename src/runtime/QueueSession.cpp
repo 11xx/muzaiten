@@ -1710,8 +1710,8 @@ Track QueueSession::snapshotTrackFromJson(const QJsonObject &object)
 void QueueSession::bindCore(DomainCoordinator &owner)
 {
     m_core = &owner;
-    owner.observeQueueChanges(this, [this](bool snapshots) { if (snapshots) refreshCoreSnapshots(); });
-    owner.observeSavedQueueInvalidation(this, [this](bool immediate) {
+    owner.observeQueueChanges(m_alive.token(), [this](bool snapshots) { if (snapshots) refreshCoreSnapshots(); });
+    owner.observeSavedQueueInvalidation(m_alive.token(), [this](bool immediate) {
         m_hydratedSnapshots.clear();
         m_hydratedSnapshotRevision.reset();
         m_hydratedSnapshotRouting.reset();
@@ -1860,7 +1860,7 @@ bool QueueSession::submitCore(muzaiten::domain::CoreCommand command, bool curren
         emit failed(QString::fromStdString(error.detail));
         if (current && error.code == CoreErrorCode::Busy && seq == m_coreSaveSeq) scheduleQueueStateSave();
     };
-    const auto admitted = m_core->submit(this, std::move(command), [this, report, current, replacesCurrent, seq](auto result) {
+    const auto admitted = m_core->submit(m_alive.token(), std::move(command), [this, report, current, replacesCurrent, seq](auto result) {
         if (!result) report(result.error());
         else if (current) {
             if (seq == m_coreSaveSeq) {
@@ -2159,13 +2159,13 @@ void QueueSession::flushCoreQueue(std::function<void(bool)> done)
         return;
     }
     m_saveTimer->stop();
-    m_core->flush(this, [this, done = std::move(done)](bool drained) mutable {
+    m_core->flush(m_alive.token(), [this, done = std::move(done)](bool drained) mutable {
         if (!drained) {
             done(false);
             return;
         }
         saveQueueState();
-        m_core->flush(this, [this, done = std::move(done)](bool saved) {
+        m_core->flush(m_alive.token(), [this, done = std::move(done)](bool saved) {
             if (m_coreSnapshotRefreshPending) refreshCoreSnapshots();
             done(saved && !m_coreSaveFailed);
         });
@@ -3289,7 +3289,7 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
             auto inputs = playlistMirrorInputs(newTracks, m_core->ratingCorePath(), routing.get(),
                 [this](const Track &track) { return entryProvenanceForTrack(track); });
             if (!inputs.empty()) {
-                const auto admitted = m_core->submit(this,
+                const auto admitted = m_core->submit(m_alive.token(),
                     {newQueueIdentity().toStdString(),
                      PlaylistCommand{AppendPlaylistOccurrences{playlistCore, std::move(inputs)}}, {}},
                     [finalizeReorder, resolvedOrder = std::move(resolvedOrder), newTrackIndices = std::move(newTrackIndices)]
@@ -3598,7 +3598,7 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
                     for (const auto &row : m_player.queue())
                         if (!before.contains(row.queueOccurrenceId)) added->append(row.queueOccurrenceId);
                 });
-                const auto admitted = m_core->submit(this,
+                const auto admitted = m_core->submit(m_alive.token(),
                     {newQueueIdentity().toStdString(), PlaylistCommand{std::move(append)}, {}},
                     [this, added, queue = m_queueId](CoreResult<CoreCommandOutcome> result) {
                         if (!result) { emit failed(QString::fromStdString(result.error().detail)); return; }

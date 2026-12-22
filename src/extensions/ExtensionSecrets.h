@@ -2,12 +2,11 @@
 
 #include "extensions/ExtensionTypes.h"
 #include "native/Deadline.h"
-#include <QObject>
 #include <optional>
 #include <functional>
 #include <memory>
 
-class ExtensionSecrets final : public QObject {
+class ExtensionSecrets final {
 public:
     enum class Operation { Get, Put, Delete, PutIfMissing, DeleteIfEqual };
     enum class Result {
@@ -56,7 +55,10 @@ public:
     using TransferReply = std::function<void(TransferReport)>;
 
     explicit ExtensionSecrets(QStringList profilePaths, QString stateRoot, ExtensionSecretBackend backend);
-    ~ExtensionSecrets() override;
+    ~ExtensionSecrets();
+
+    ExtensionSecrets(const ExtensionSecrets &) = delete;
+    ExtensionSecrets &operator=(const ExtensionSecrets &) = delete;
     ExtensionSecretStatus status() const;
     void selectBackend(ExtensionSecretBackend backend);
     VaultState vaultState() const;

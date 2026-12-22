@@ -140,7 +140,7 @@ domain::CoreResult<domain::CoreCommandOutcome> submitCommand(
 {
     QObject scope;
     std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;
-    const auto req = owner.submit(&scope, std::move(command), [&](auto res) { out = std::move(res); });
+    const auto req = owner.submit(owner.aliveToken(), std::move(command), [&](auto res) { out = std::move(res); });
     if (!req) return std::unexpected(req.error());
     if (!QTest::qWaitFor([&] { return out.has_value(); }, 10000)) {
         return std::unexpected(domain::CoreError{domain::CoreErrorCode::Busy, "Command timed out"});

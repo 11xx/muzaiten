@@ -902,7 +902,7 @@ muzaiten_use_qt_pch(muzaiten_reco)
 target_link_libraries(muzaiten_reco PUBLIC muzaiten_core muzaiten_native Qt6::Core PRIVATE muzaiten_catalogue_search muzaiten_db muzaiten_domain muzaiten_features PkgConfig::GLIB)
 
 add_library(muzaiten_scrobble STATIC ${MUZAITEN_SCROBBLE_SOURCES})
-set_target_properties(muzaiten_scrobble PROPERTIES AUTOMOC ON)
+set_target_properties(muzaiten_scrobble PROPERTIES AUTOMOC OFF)
 muzaiten_configure_library(muzaiten_scrobble)
 muzaiten_use_qt_pch(muzaiten_scrobble)
 target_link_libraries(muzaiten_scrobble

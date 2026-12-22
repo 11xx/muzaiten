@@ -1,6 +1,7 @@
 #include "extensions/ExtensionProcess.h"
 #include "extensions/ExtensionSecrets.h"
 #include "core/PlaybackTiming.h"
+#include "core/QtEventLoopBridge.h"
 #include "core/Version.h"
 #include "native/Crypto.h"
 #include "native/EventLoop.h"
@@ -10,8 +11,6 @@
 
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QMetaObject>
-#include <QPointer>
 #include <sodium.h>
 #include <algorithm>
 #include <array>
@@ -314,19 +313,23 @@ struct ExtensionProcess::RunState {
 };
 
 ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QString state,
-                                   QString cache, QObject *parent, std::shared_ptr<ExtensionDiagnostics> diagnostics,
-                                   QJsonObject effectiveSettings)
-    : QObject(parent), m_manifest(std::move(manifest)), m_data(std::move(data)),
-      m_state(std::move(state)), m_cache(std::move(cache)), m_diagnostics(std::move(diagnostics))
+                                   QString cache, std::shared_ptr<ExtensionDiagnostics> diagnostics,
+                                   QJsonObject effectiveSettings, muzaiten::native::EventLoop *loop)
+    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop()),
+      m_manifest(std::move(manifest)), m_data(std::move(data)),
+      m_state(std::move(state)), m_cache(std::move(cache)), m_timer(*m_loop),
+      m_diagnostics(std::move(diagnostics))
 {
     if (!m_manifest.status.settings.isEmpty()) {
         m_effectiveSettings = ExtensionSettings::effectiveValues(m_manifest.status.settings, effectiveSettings);
     }
     m_timer.setInterval(100);
-    connect(&m_timer, &QTimer::timeout, this, &ExtensionProcess::tick);
+    m_timer.onTimeout([this]() { tick(); });
 }
 ExtensionProcess::~ExtensionProcess()
 {
+    m_alive.invalidate();
+    m_timer.stop();
     clearIncoming();
     ++m_runGeneration;
     m_running = false;
@@ -451,17 +454,18 @@ bool ExtensionProcess::start()
     m_helloDeadline = now() + 5000;
     m_timer.start();
 
-    QPointer<ExtensionProcess> self(this);
-    ExtensionProcessLoop::instance().post([self, state, gen, spec = std::move(spec)](muzaiten::native::EventLoop &loop) mutable {
+    auto *ownerLoop = m_loop;
+    const auto alive = m_alive.token();
+    ExtensionProcessLoop::instance().post([this, ownerLoop, alive, state, gen, spec = std::move(spec)](muzaiten::native::EventLoop &loop) mutable {
         if (state->cancelled.load(std::memory_order_acquire)) {
-            if (!self) return;
-            QMetaObject::invokeMethod(self, [self, gen]() {
-                if (self && self->m_runGeneration == gen) self->handleProcessExited();
-            }, Qt::QueuedConnection);
+            if (!alive.alive()) return;
+            muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
+                if (m_runGeneration == gen) handleProcessExited();
+            });
             return;
         }
         muzaiten::native::AsyncProcess::Callbacks callbacks;
-        callbacks.onStdout = [self, state, gen](std::span<const uint8_t> data) {
+        callbacks.onStdout = [this, ownerLoop, alive, state, gen](std::span<const uint8_t> data) {
             if (data.empty()) return;
             if (state->cancelled.load(std::memory_order_acquire)) return;
             {
@@ -471,27 +475,27 @@ bool ExtensionProcess::start()
                                             static_cast<qsizetype>(data.size()));
             }
             state->stdoutCv.notify_all();
-            if (!self) {
+            if (!alive.alive()) {
                 std::scoped_lock lk(state->stdoutMutex);
                 ExtensionSecrets::wipe(state->stdoutPending);
                 return;
             }
-            QMetaObject::invokeMethod(self, [self, gen]() {
-                if (self && self->m_runGeneration == gen) {
-                    self->drainPendingStdout();
+            muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
+                if (m_runGeneration == gen) {
+                    drainPendingStdout();
                 }
-            }, Qt::QueuedConnection);
+            });
         };
-        callbacks.onStderr = [self, state, gen](std::span<const uint8_t> data) {
+        callbacks.onStderr = [this, ownerLoop, alive, state, gen](std::span<const uint8_t> data) {
             if (data.empty() || state->cancelled.load(std::memory_order_acquire)) return;
             QByteArray chunk(reinterpret_cast<const char *>(data.data()), static_cast<qsizetype>(data.size()));
-            if (!self) return;
-            QMetaObject::invokeMethod(self, [self, gen, chunk = std::move(chunk)]() {
-                if (!self || self->m_runGeneration != gen) return;
-                self->readTimingOutput(chunk);
-            }, Qt::QueuedConnection);
+            if (!alive.alive()) return;
+            muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen, chunk = std::move(chunk)]() {
+                if (m_runGeneration != gen) return;
+                readTimingOutput(chunk);
+            });
         };
-        callbacks.onExit = [self, state, gen](int, int) {
+        callbacks.onExit = [this, ownerLoop, alive, state, gen](int, int) {
             const pid_t pgid = state->pgid.exchange(0, std::memory_order_acq_rel);
             killPgidNow(pgid);
             state->exited.store(true, std::memory_order_release);
@@ -499,20 +503,20 @@ bool ExtensionProcess::start()
             ExtensionProcessLoop::instance().post([state](muzaiten::native::EventLoop &) {
                 state->proc.reset();
             });
-            if (!self) return;
-            QMetaObject::invokeMethod(self, [self, gen]() {
-                if (self && self->m_runGeneration == gen) self->handleProcessExited();
-            }, Qt::QueuedConnection);
+            if (!alive.alive()) return;
+            muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
+                if (m_runGeneration == gen) handleProcessExited();
+            });
         };
 
         auto started = muzaiten::native::AsyncProcess::start(loop, spec, std::move(callbacks));
         if (!started) {
-            if (!self) return;
-            QMetaObject::invokeMethod(self, [self, gen]() {
-                if (!self || self->m_runGeneration != gen) return;
-                self->m_running = false;
-                self->fail(QStringLiteral("extension_failed_to_start"));
-            }, Qt::QueuedConnection);
+            if (!alive.alive()) return;
+            muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
+                if (m_runGeneration != gen) return;
+                m_running = false;
+                fail(QStringLiteral("extension_failed_to_start"));
+            });
             return;
         }
         const pid_t pid = (*started)->pid();
@@ -523,24 +527,24 @@ bool ExtensionProcess::start()
             state->proc->killGroup(SIGKILL);
             return;
         }
-        if (!self) return;
-        QMetaObject::invokeMethod(self, [self, gen, pid]() {
-            if (!self || self->m_runGeneration != gen || !self->m_running || self->m_stopping || self->m_failureReported) {
+        if (!alive.alive()) return;
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen, pid]() {
+            if (m_runGeneration != gen || !m_running || m_stopping || m_failureReported) {
                 return;
             }
-            if (pid > 0) self->m_processGroupId = static_cast<qint64>(pid);
+            if (pid > 0) m_processGroupId = static_cast<qint64>(pid);
             QJsonObject hello{{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("hello")},
                               {QStringLiteral("protocol_versions"), ExtensionProtocol::versions},
                               {QStringLiteral("host_features"), QJsonArray::fromStringList(ExtensionProtocol::features)},
-                              {QStringLiteral("features"), QJsonArray::fromStringList(self->m_manifest.negotiatedFeatures)},
+                              {QStringLiteral("features"), QJsonArray::fromStringList(m_manifest.negotiatedFeatures)},
                               {QStringLiteral("host"), QJsonObject{{QStringLiteral("name"), QStringLiteral("muzaiten")},
                                                                   {QStringLiteral("version"), QString::fromLatin1(muzaiten::buildVersion)}}},
-                              {QStringLiteral("granted"), QJsonArray::fromStringList(self->m_manifest.status.granted)}};
-            if (!self->m_manifest.status.settings.isEmpty()) {
-                hello.insert(QStringLiteral("settings"), self->m_effectiveSettings);
+                              {QStringLiteral("granted"), QJsonArray::fromStringList(m_manifest.status.granted)}};
+            if (!m_manifest.status.settings.isEmpty()) {
+                hello.insert(QStringLiteral("settings"), m_effectiveSettings);
             }
-            self->send(hello);
-        }, Qt::QueuedConnection);
+            send(hello);
+        });
     });
     return true;
 }
@@ -657,9 +661,10 @@ bool ExtensionProcess::send(const QJsonObject &message, quint64 timingAttempt, b
     }
     state->pendingWriteBytes.fetch_add(size, std::memory_order_acq_rel);
     const quint64 gen = m_runGeneration;
-    QPointer<ExtensionProcess> self(this);
+    auto *ownerLoop = m_loop;
+    const auto alive = m_alive.token();
     ExtensionProcessLoop::instance().post(
-        [self, state, gen, line = std::move(line), size, sensitive](muzaiten::native::EventLoop &) mutable {
+        [this, ownerLoop, alive, state, gen, line = std::move(line), size, sensitive](muzaiten::native::EventLoop &) mutable {
             bool ok = false;
             if (!state->cancelled.load(std::memory_order_acquire) && state->proc) {
                 ok = state->proc->writeStdin(
@@ -667,12 +672,12 @@ bool ExtensionProcess::send(const QJsonObject &message, quint64 timingAttempt, b
             }
             if (sensitive) ExtensionSecrets::wipe(line);
             state->pendingWriteBytes.fetch_sub(size, std::memory_order_acq_rel);
-            if (!ok && !state->cancelled.load(std::memory_order_acquire) && self) {
-                QMetaObject::invokeMethod(self, [self, gen]() {
-                    if (self && self->m_runGeneration == gen && self->m_running && !self->m_stopping) {
-                        self->fail(QStringLiteral("extension_write_failed"));
+            if (!ok && !state->cancelled.load(std::memory_order_acquire) && alive.alive()) {
+                muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
+                    if (m_runGeneration == gen && m_running && !m_stopping) {
+                        fail(QStringLiteral("extension_write_failed"));
                     }
-                }, Qt::QueuedConnection);
+                });
             }
         });
     return dispatched(true);
@@ -901,8 +906,8 @@ void ExtensionProcess::receiveRequest(const QJsonObject &message)
     if (method == QStringLiteral("secrets.get") || method == QStringLiteral("secrets.put"))
         m_sensitiveIncoming.insert(id);
     if (!requested) { finishIncoming(id, {}, QStringLiteral("unknown_method")); return; }
-    requested(method, params.toObject(), incoming, [self = QPointer(this), id, weak = std::weak_ptr(incoming)](QJsonObject data, QString code) {
-        if (self && self->m_incoming.value(id) == weak.lock()) self->finishIncoming(id, std::move(data), std::move(code));
+    requested(method, params.toObject(), incoming, [this, alive = m_alive.token(), id, weak = std::weak_ptr(incoming)](QJsonObject data, QString code) {
+        if (alive.alive() && m_incoming.value(id) == weak.lock()) finishIncoming(id, std::move(data), std::move(code));
     });
 }
 void ExtensionProcess::handleStdoutChunk(QByteArray chunk)
@@ -1004,7 +1009,7 @@ void ExtensionProcess::readOutput()
             compactInput();
             if (!m_readScheduled) {
                 m_readScheduled = true;
-                QTimer::singleShot(0, this, [this] {
+                muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] {
                     m_readScheduled = false;
                     readOutput();
                 });

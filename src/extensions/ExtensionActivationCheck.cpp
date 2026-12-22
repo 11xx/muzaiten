@@ -1,5 +1,6 @@
 #include "extensions/ExtensionActivationCheck.h"
 
+#include "core/QtEventLoopBridge.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Process.h"
@@ -7,10 +8,7 @@
 
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QMetaObject>
-#include <QPointer>
 #include <QSet>
-#include <QTimer>
 
 #include <atomic>
 #include <charconv>
@@ -225,11 +223,12 @@ struct ExtensionActivationCheckRunner::RunState {
     std::atomic<bool> cancelled{false};
 };
 
-ExtensionActivationCheckRunner::ExtensionActivationCheckRunner(QObject *parent)
-    : QObject(parent), m_timer(new QTimer(this))
+ExtensionActivationCheckRunner::ExtensionActivationCheckRunner(muzaiten::native::EventLoop *loop)
+    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    , m_timer(*m_loop)
 {
-    m_timer->setSingleShot(true);
-    connect(m_timer, &QTimer::timeout, this, [this] {
+    m_timer.setSingleShot(true);
+    m_timer.onTimeout([this] {
         if (!m_running || m_canceled) return;
         m_timedOut = true;
         killProcessGroup();
@@ -238,6 +237,7 @@ ExtensionActivationCheckRunner::ExtensionActivationCheckRunner(QObject *parent)
 
 ExtensionActivationCheckRunner::~ExtensionActivationCheckRunner()
 {
+    m_alive.invalidate();
     m_done = {};
     cancel();
 }
@@ -381,69 +381,70 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
     m_running = true;
 
     const int effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : check.timeoutMs;
-    m_timer->start(effectiveTimeoutMs);
+    m_timer.start(effectiveTimeoutMs);
 
-    QPointer<ExtensionActivationCheckRunner> self(this);
-    CheckProcessLoop::instance().post([self, state, gen, spec = std::move(spec)](muzaiten::native::EventLoop &loop) mutable {
+    auto *ownerLoop = m_loop;
+    const auto alive = m_alive.token();
+    CheckProcessLoop::instance().post([this, ownerLoop, alive, state, gen, spec = std::move(spec)](muzaiten::native::EventLoop &loop) mutable {
         if (state->cancelled.load(std::memory_order_acquire)) {
             return;
         }
         muzaiten::native::AsyncProcess::Callbacks callbacks;
-        callbacks.onStdout = [self, state, gen](std::span<const uint8_t> data) {
+        callbacks.onStdout = [this, ownerLoop, alive, state, gen](std::span<const uint8_t> data) {
             if (state->cancelled.load(std::memory_order_acquire) || data.empty()) return;
             QByteArray chunk(reinterpret_cast<const char *>(data.data()), static_cast<qsizetype>(data.size()));
-            if (!self) return;
-            QMetaObject::invokeMethod(self, [self, gen, chunk = std::move(chunk)]() {
-                if (!self || self->m_runGeneration != gen || !self->m_running) return;
-                if (self->m_stdoutOverflow) return;
-                if (self->m_stdout.size() + chunk.size() > maxStdoutBytes) {
-                    self->m_stdoutOverflow = true;
-                    self->m_stdout.clear();
-                    self->killProcessGroup();
+            if (!alive.alive()) return;
+            muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen, chunk = std::move(chunk)]() {
+                if (m_runGeneration != gen || !m_running) return;
+                if (m_stdoutOverflow) return;
+                if (m_stdout.size() + chunk.size() > maxStdoutBytes) {
+                    m_stdoutOverflow = true;
+                    m_stdout.clear();
+                    killProcessGroup();
                     return;
                 }
-                self->m_stdout.append(chunk);
-            }, Qt::QueuedConnection);
+                m_stdout.append(chunk);
+            });
         };
         callbacks.onStderr = [](std::span<const uint8_t>) {
             // Drain stderr silently so the child cannot block on a full stderr pipe.
         };
-        callbacks.onExit = [self, state, gen](int exitCode, int termSignal) {
+        callbacks.onExit = [this, ownerLoop, alive, state, gen](int exitCode, int termSignal) {
             const pid_t pgid = state->pgid.exchange(0, std::memory_order_acq_rel);
             killPgidNow(pgid);
             CheckProcessLoop::instance().post([state](muzaiten::native::EventLoop &) {
                 state->proc.reset();
             });
-            if (!self) return;
-            QMetaObject::invokeMethod(self, [self, gen, exitCode, termSignal]() {
-                if (!self || self->m_runGeneration != gen || !self->m_running) return;
-                self->m_processGroupId = 0;
-                if (self->m_canceled) {
-                    self->complete({ExtensionActivationCheckResult::Outcome::Canceled, u"canceled"_s, {}, {}, exitCode});
+            if (!alive.alive()) return;
+            muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen, exitCode, termSignal]() {
+                if (m_runGeneration != gen || !m_running) return;
+                m_processGroupId = 0;
+                if (m_canceled) {
+                    complete({ExtensionActivationCheckResult::Outcome::Canceled, u"canceled"_s, {}, {}, exitCode});
                     return;
                 }
-                if (self->m_timedOut) {
-                    self->complete({ExtensionActivationCheckResult::Outcome::Failed, u"timeout"_s,
-                                    u"self_check_timeout"_s, {}, exitCode});
+                if (m_timedOut) {
+                    complete({ExtensionActivationCheckResult::Outcome::Failed, u"timeout"_s,
+                              u"self_check_timeout"_s, {}, exitCode});
                     return;
                 }
-                if (self->m_stdoutOverflow) {
-                    self->complete(protocolFailure(exitCode));
+                if (m_stdoutOverflow) {
+                    complete(protocolFailure(exitCode));
                     return;
                 }
                 const ExitStatus status = termSignal != 0 ? ExitStatus::Crashed : ExitStatus::Normal;
-                self->complete(parseOutput(exitCode, status, self->m_stdout));
-            }, Qt::QueuedConnection);
+                complete(parseOutput(exitCode, status, m_stdout));
+            });
         };
 
         auto started = muzaiten::native::AsyncProcess::start(loop, spec, std::move(callbacks));
         if (!started) {
-            if (!self) return;
-            QMetaObject::invokeMethod(self, [self, gen]() {
-                if (!self || self->m_runGeneration != gen || !self->m_running) return;
-                self->complete({ExtensionActivationCheckResult::Outcome::Failed, u"launch_failed"_s,
-                                u"self_check_launch_failed"_s, {}, -1});
-            }, Qt::QueuedConnection);
+            if (!alive.alive()) return;
+            muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
+                if (m_runGeneration != gen || !m_running) return;
+                complete({ExtensionActivationCheckResult::Outcome::Failed, u"launch_failed"_s,
+                          u"self_check_launch_failed"_s, {}, -1});
+            });
             return;
         }
         const pid_t pid = (*started)->pid();
@@ -455,12 +456,12 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
             state->proc->killGroup(SIGKILL);
             return;
         }
-        if (!self) return;
-        QMetaObject::invokeMethod(self, [self, gen, pid]() {
-            if (self && self->m_runGeneration == gen && self->m_running && pid > 0) {
-                self->m_processGroupId = static_cast<qint64>(pid);
+        if (!alive.alive()) return;
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen, pid]() {
+            if (m_runGeneration == gen && m_running && pid > 0) {
+                m_processGroupId = static_cast<qint64>(pid);
             }
-        }, Qt::QueuedConnection);
+        });
     });
 }
 
@@ -484,7 +485,7 @@ void ExtensionActivationCheckRunner::killProcessGroup()
 
 void ExtensionActivationCheckRunner::cancel()
 {
-    m_timer->stop();
+    m_timer.stop();
     const bool wasRunning = m_running;
     m_running = false;
     m_canceled = true;
@@ -514,7 +515,7 @@ void ExtensionActivationCheckRunner::cancel()
 
 void ExtensionActivationCheckRunner::complete(ExtensionActivationCheckResult result)
 {
-    m_timer->stop();
+    m_timer.stop();
     m_running = false;
     ++m_runGeneration;
     if (auto state = std::exchange(m_runState, {})) {

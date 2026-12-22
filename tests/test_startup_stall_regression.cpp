@@ -27,6 +27,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QScopeGuard>
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -267,7 +268,7 @@ private slots:
 
         // Re-running beginApprovalChecks() when routing has not changed MUST NOT emit
         // redundant serviceRoutingChanged or trigger a second refreshCoreSnapshots().
-        QSignalSpy hostRoutingSpy(extensions, &ExtensionHost::serviceRoutingChanged);
+        muzaiten::test::NativeSignalSpy hostRoutingSpy(extensions->serviceRoutingChanged);
         QSignalSpy clientRoutingSpy(&client, &CoreClient::serviceRoutingChanged);
 
         extensions->beginApprovalChecks();

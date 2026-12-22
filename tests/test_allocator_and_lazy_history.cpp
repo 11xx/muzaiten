@@ -200,7 +200,7 @@ private slots:
         bool wrote = false;
         bool writeOk = false;
         std::string writeErr;
-        auto req = coordinator.submit(this, std::move(event), [&](CoreResult<void> res) {
+        auto req = coordinator.submit(coordinator.aliveToken(), std::move(event), [&](CoreResult<void> res) {
             wrote = true;
             writeOk = res.has_value();
             if (!res) writeErr = res.error().detail;
@@ -233,7 +233,7 @@ private slots:
             bool done = false;
             bool okListen = false;
             std::string errListen;
-            auto reqListen = coordinator.submit(this, std::move(listen), [&](CoreResult<NativeListenOutcome> res) {
+            auto reqListen = coordinator.submit(coordinator.aliveToken(), std::move(listen), [&](CoreResult<NativeListenOutcome> res) {
                 done = true;
                 okListen = res.has_value();
                 if (!res) errListen = res.error().detail;

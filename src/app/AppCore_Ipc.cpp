@@ -2488,7 +2488,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         }
         const auto reply = m_ipc->deferReply();
         if (!reply) return error(QStringLiteral("Genre settings require a running IPC owner"));
-        editGenreSettings(std::move(edit), this, [reply, error](CoreResult<QString> result) {
+        editGenreSettings(std::move(edit), m_alive.token(), [reply, error](CoreResult<QString> result) {
             reply(result ? QJsonObject{{QStringLiteral("term"), *result}}
                          : error(QString::fromStdString(result.error().detail)));
         });

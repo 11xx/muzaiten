@@ -1,12 +1,12 @@
 #include "scrobble/ListenBrainzScrobbler.h"
 
+#include "core/QtEventLoopBridge.h"
 #include "native/Crypto.h"
 #include "native/Log.h"
 #include "scrobble/ListenBrainzUrl.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QMetaObject>
 
 #include <algorithm>
 #include <chrono>
@@ -58,28 +58,37 @@ qint64 currentWallSecs() noexcept
 
 } // namespace
 
-ListenBrainzScrobbler::ListenBrainzScrobbler(QObject *parent)
-    : QObject(parent)
+ListenBrainzScrobbler::ListenBrainzScrobbler(muzaiten::native::EventLoop *loop)
+    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    , m_retryTimer(*m_loop)
+    , m_pendingAckRetryTimer(*m_loop)
+    , m_trackStartPlayingNowTimer(*m_loop)
 {
-    m_retryTimer = new QTimer(this);
-    m_pendingAckRetryTimer = new QTimer(this);
-    m_trackStartPlayingNowTimer = new QTimer(this);
-    m_retryTimer->setInterval(60000);
-    m_pendingAckRetryTimer->setInterval(50);
-    m_trackStartPlayingNowTimer->setSingleShot(true);
-    connect(m_retryTimer, &QTimer::timeout, this, &ListenBrainzScrobbler::uploadBacklog);
-    connect(m_pendingAckRetryTimer, &QTimer::timeout, this, &ListenBrainzScrobbler::retryPendingAckPersistence);
-    connect(m_trackStartPlayingNowTimer, &QTimer::timeout, this, &ListenBrainzScrobbler::submitPendingTrackStartPlayingNow);
+    m_retryTimer.setInterval(60000);
+    m_pendingAckRetryTimer.setInterval(50);
+    m_trackStartPlayingNowTimer.setSingleShot(true);
+    m_retryTimer.onTimeout([this]() { uploadBacklog(); });
+    m_pendingAckRetryTimer.onTimeout([this]() { retryPendingAckPersistence(); });
+    m_trackStartPlayingNowTimer.onTimeout([this]() { submitPendingTrackStartPlayingNow(); });
 }
 
 ListenBrainzScrobbler::~ListenBrainzScrobbler()
 {
+    m_alive.invalidate();
+    m_retryTimer.stop();
+    m_pendingAckRetryTimer.stop();
+    m_trackStartPlayingNowTimer.stop();
     m_http.shutdown();
     if (m_inFlightListen && m_inFlightListen->completed.has_value()
         && !m_inFlightListen->ackPersisted) {
         (void)persistPendingAck(m_inFlightListen->route, m_inFlightListen->queueEpoch,
                                 *m_inFlightListen->completed);
     }
+}
+
+void ListenBrainzScrobbler::post(muzaiten::native::EventLoop::Task fn)
+{
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), std::move(fn));
 }
 
 QString ListenBrainzScrobbler::RouteKey::digest() const
@@ -132,7 +141,7 @@ void ListenBrainzScrobbler::setSessionPermit(ScrobblePermit permit)
 {
     if (m_sessionPermit == permit) return;
     m_sessionPermit = std::move(permit);
-    m_pendingAckRetryTimer->stop();
+    m_pendingAckRetryTimer.stop();
     m_inFlightListen.reset();
     m_listenSubmissionInFlight = false;
     m_announcedPlayingNowPath.clear();
@@ -140,7 +149,7 @@ void ListenBrainzScrobbler::setSessionPermit(ScrobblePermit permit)
 
 void ListenBrainzScrobbler::retireInFlight()
 {
-    m_pendingAckRetryTimer->stop();
+    m_pendingAckRetryTimer.stop();
     m_inFlightListen.reset();
     m_listenSubmissionInFlight = false;
     (void)clearDurablePendingAck();
@@ -175,33 +184,33 @@ void ListenBrainzScrobbler::retainUnpersistedAck(const std::shared_ptr<InFlightL
         persistPendingAck(inFlight->route, inFlight->queueEpoch, *inFlight->completed);
     if (saved == PendingAckWriteResult::Saved) {
         inFlight->ackPersisted = true;
-        m_pendingAckRetryTimer->stop();
+        m_pendingAckRetryTimer.stop();
         return;
     }
     if (saved == PendingAckWriteResult::StaleEpoch) {
-        m_pendingAckRetryTimer->stop();
+        m_pendingAckRetryTimer.stop();
         if (m_inFlightListen == inFlight) {
             m_inFlightListen.reset();
         }
         return;
     }
     inFlight->ackPersisted = false;
-    if (!m_pendingAckRetryTimer->isActive()) {
-        m_pendingAckRetryTimer->start();
+    if (!m_pendingAckRetryTimer.isActive()) {
+        m_pendingAckRetryTimer.start();
     }
-    emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+    submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
 }
 
 void ListenBrainzScrobbler::retryPendingAckPersistence()
 {
     if (!m_inFlightListen || !m_inFlightListen->completed.has_value()
         || m_inFlightListen->ackPersisted) {
-        m_pendingAckRetryTimer->stop();
+        m_pendingAckRetryTimer.stop();
         return;
     }
     if (canUpload() && scrobbleCurrent(m_inFlightListen->permit)
         && currentRoute() == m_inFlightListen->route) {
-        m_pendingAckRetryTimer->stop();
+        m_pendingAckRetryTimer.stop();
         settleCompletedListen();
         return;
     }
@@ -210,9 +219,9 @@ void ListenBrainzScrobbler::retryPendingAckPersistence()
                           *m_inFlightListen->completed);
     if (saved == PendingAckWriteResult::Saved) {
         m_inFlightListen->ackPersisted = true;
-        m_pendingAckRetryTimer->stop();
+        m_pendingAckRetryTimer.stop();
     } else if (saved == PendingAckWriteResult::StaleEpoch) {
-        m_pendingAckRetryTimer->stop();
+        m_pendingAckRetryTimer.stop();
         m_inFlightListen.reset();
     }
 }
@@ -232,7 +241,7 @@ bool ListenBrainzScrobbler::settlePersistedAck()
     }
     const auto loaded = m_history.loadPendingAck(m_destinationId);
     if (!loaded) {
-        emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+        submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
         return false;
     }
     if (!*loaded) {
@@ -240,13 +249,13 @@ bool ListenBrainzScrobbler::settlePersistedAck()
     }
     const auto currentEpoch = m_history.queueEpoch(m_destinationId);
     if (!currentEpoch) {
-        emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+        submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
         return false;
     }
     ScrobblePendingAck ack = **loaded;
     if (ack.isEmpty() || ack.routeDigest != currentRoute().digest() || ack.queueEpoch != *currentEpoch) {
         if (!m_history.clearPendingAck(m_destinationId)) {
-            emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
             return false;
         }
         return true;
@@ -258,14 +267,14 @@ bool ListenBrainzScrobbler::settlePersistedAck()
         int settledNow = 0;
         QStringList remainingIds = ack.acceptedIds;
         if (!m_history.ensureOpen()) {
-            emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
             return false;
         }
         const DeliverySettlement settled = m_history.settleDelivered(
             m_destinationId, ack.acceptedIds, &settledNow, &remainingIds, ack.queueEpoch);
         if (settled == DeliverySettlement::StaleEpoch) {
             if (!m_history.clearPendingAck(m_destinationId)) {
-                emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+                submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
                 return false;
             }
             return canUpload();
@@ -276,7 +285,7 @@ bool ListenBrainzScrobbler::settlePersistedAck()
             const PendingAckWriteResult saved = m_history.savePendingAck(m_destinationId, ack);
             if (saved == PendingAckWriteResult::StaleEpoch) {
                 if (!m_history.clearPendingAck(m_destinationId)) {
-                    emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+                    submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
                     return false;
                 }
                 return canUpload();
@@ -294,11 +303,11 @@ bool ListenBrainzScrobbler::settlePersistedAck()
                 retained->completed = std::move(partial);
                 retained->ackPersisted = false;
                 m_inFlightListen = std::move(retained);
-                if (!m_pendingAckRetryTimer->isActive()) {
-                    m_pendingAckRetryTimer->start();
+                if (!m_pendingAckRetryTimer.isActive()) {
+                    m_pendingAckRetryTimer.start();
                 }
             }
-            emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
             return false;
         }
         ack.settledAcceptedCount += settledNow;
@@ -306,11 +315,11 @@ bool ListenBrainzScrobbler::settlePersistedAck()
     }
     const int totalSettled = ack.settledAcceptedCount;
     if (!m_history.clearPendingAck(m_destinationId)) {
-        emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+        submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
         return false;
     }
     if (totalSettled > 0) {
-        emit backlogProcessed(m_destinationId, totalSettled, 0,
+        backlogProcessed(m_destinationId, totalSettled, 0,
                               m_history.pendingCount(m_destinationId));
     }
     return canUpload();
@@ -340,7 +349,7 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
 
     if (m_inFlightListen) {
         if (m_inFlightListen->requestId == 0 && !m_inFlightListen->completed.has_value()) {
-            m_pendingAckRetryTimer->stop();
+            m_pendingAckRetryTimer.stop();
             m_inFlightListen.reset();
         } else if (preserveSameRouteInFlight && activeConfig && m_inFlightListen->route == newRoute) {
             m_inFlightListen->permit = effectivePermit;
@@ -348,7 +357,7 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
                    && matchesPausedRoute(destinationId, apiRoot, trimmedToken, history, delivery)) {
             m_inFlightListen->permit = effectivePermit;
         } else {
-            m_pendingAckRetryTimer->stop();
+            m_pendingAckRetryTimer.stop();
             m_inFlightListen.reset();
         }
     }
@@ -383,7 +392,7 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
     m_listenSubmissionInFlight = (m_inFlightListen && m_inFlightListen->requestId != 0);
 
     if (!canUpload()) {
-        m_retryTimer->stop();
+        m_retryTimer.stop();
         // A destination that cannot upload announces nothing, so whatever it
         // announced before is no longer standing on the server: forget it and
         // let a later re-enable announce the current track again.
@@ -395,7 +404,7 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
         return;
     }
 
-    m_retryTimer->start();
+    m_retryTimer.start();
     if (m_inFlightListen && m_inFlightListen->completed.has_value()) {
         settleCompletedListen();
         return;
@@ -523,7 +532,7 @@ void ListenBrainzScrobbler::uploadBacklog()
             const auto skippedOutcome = m_history.settleDelivered(
                 m_destinationId, skippedIds, &skippedSettled, nullptr, submittedEpoch);
             if (skippedSettled > 0) {
-                emit backlogProcessed(m_destinationId, 0, skippedSettled, m_history.pendingCount(m_destinationId));
+                backlogProcessed(m_destinationId, 0, skippedSettled, m_history.pendingCount(m_destinationId));
             }
             if (skippedOutcome == DeliverySettlement::StaleEpoch) {
                 listens = {};
@@ -581,9 +590,10 @@ void ListenBrainzScrobbler::validateToken(const QString &destinationId, quint64 
     scrobbleDispatchIfCurrent(permit, [&] {
         httpReqId = m_http.send(
             std::move(request),
-            [this, destinationId, requestId, permit, token](muzaiten::native::HttpResponse resp) {
-                QMetaObject::invokeMethod(
-                    this,
+            [this, loop = m_loop, alive = m_alive.token(), destinationId, requestId, permit, token](
+                muzaiten::native::HttpResponse resp) {
+                muzaiten::native::postGuarded(
+                    *loop, alive,
                     [this, resp = std::move(resp), destinationId, requestId, permit, token]() {
                         if (!scrobbleCurrent(permit)) return;
                         const int status = resp.statusCode;
@@ -597,9 +607,8 @@ void ListenBrainzScrobbler::validateToken(const QString &destinationId, quint64 
                             : QString::number(resp.curlErrorCode);
                         auto result = testResult(status, errCode, body);
                         if (result.userName.contains(token)) result.userName.clear();
-                        emit tokenValidated(destinationId, requestId, result);
-                    },
-                    Qt::QueuedConnection);
+                        tokenValidated(destinationId, requestId, result);
+                    });
             });
     });
     if (httpReqId == 0) return;
@@ -654,7 +663,7 @@ void ListenBrainzScrobbler::submitPlayingNowForTrackStart(const Track &track)
     const qint64 now = currentWallSecs();
     if (m_lastPlayingNowSecs == 0 || now - m_lastPlayingNowSecs >= kTrackStartPlayingNowMinSecs) {
         m_hasPendingTrackStartPlayingNow = false;
-        m_trackStartPlayingNowTimer->stop();
+        m_trackStartPlayingNowTimer.stop();
         submitPlayingNow(track);
         return;
     }
@@ -662,7 +671,7 @@ void ListenBrainzScrobbler::submitPlayingNowForTrackStart(const Track &track)
     m_pendingTrackStartPlayingNow = track;
     m_hasPendingTrackStartPlayingNow = true;
     const qint64 delayMs = std::max<qint64>(1, (kTrackStartPlayingNowMinSecs - (now - m_lastPlayingNowSecs)) * 1000);
-    m_trackStartPlayingNowTimer->start(static_cast<int>(delayMs));
+    m_trackStartPlayingNowTimer.start(static_cast<int>(delayMs));
 }
 
 void ListenBrainzScrobbler::submitPendingTrackStartPlayingNow()
@@ -721,9 +730,10 @@ bool ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, Submission
         }
         httpReqId = m_http.send(
             std::move(request),
-            [this, kind, submittedIds, permit, inFlight](muzaiten::native::HttpResponse resp) {
-                QMetaObject::invokeMethod(
-                    this,
+            [this, loop = m_loop, alive = m_alive.token(), kind, submittedIds, permit, inFlight](
+                muzaiten::native::HttpResponse resp) {
+                muzaiten::native::postGuarded(
+                    *loop, alive,
                     [this, resp = std::move(resp), kind, submittedIds, permit, inFlight]() {
                         if (kind == SubmissionKind::Listen) {
                             if (!inFlight || m_inFlightListen != inFlight || inFlight->requestId == 0) {
@@ -756,8 +766,7 @@ bool ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, Submission
                         }
                         if (!scrobbleCurrent(permit) || !canUpload()) return;
                         handleSubmissionFinished(resp, kind, submittedIds);
-                    },
-                    Qt::QueuedConnection);
+                    });
             });
         if (httpReqId == 0) {
             if (inFlight) {
@@ -862,11 +871,11 @@ void ListenBrainzScrobbler::settleCompletedListen()
             return;
         }
         if (status == 429) {
-            m_retryTimer->start(hasRateLimitResetIn
+            m_retryTimer.start(hasRateLimitResetIn
                 ? static_cast<int>((std::min<qint64>(rateLimitResetInSecs, 86400) + 1) * 1000) : 60000);
             return;
         }
-        emit submissionFailed(m_destinationId, message);
+        submissionFailed(m_destinationId, message);
         if (status >= 400 && status < 500) {
             ++m_consecutiveFailures;
             if (m_consecutiveFailures >= maxConsecutiveSubmissionFailures) {
@@ -879,8 +888,8 @@ void ListenBrainzScrobbler::settleCompletedListen()
     }
 
     m_consecutiveFailures = 0;
-    if (m_enabled && m_retryTimer->interval() != 60000) {
-        m_retryTimer->start(60000);
+    if (m_enabled && m_retryTimer.interval() != 60000) {
+        m_retryTimer.start(60000);
     }
     if (!outcome.submittedIds.isEmpty() || outcome.settledCount > 0) {
         if (!outcome.submittedIds.isEmpty()) {
@@ -891,7 +900,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
                                             &remainingIds, inFlight->queueEpoch)
                 : DeliverySettlement::Failed;
             if (settled == DeliverySettlement::StaleEpoch) {
-                m_pendingAckRetryTimer->stop();
+                m_pendingAckRetryTimer.stop();
                 if (m_inFlightListen == inFlight) {
                     m_inFlightListen.reset();
                 }
@@ -904,7 +913,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
                 const PendingAckWriteResult saved =
                     persistPendingAck(inFlight->route, inFlight->queueEpoch, outcome);
                 if (saved == PendingAckWriteResult::StaleEpoch) {
-                    m_pendingAckRetryTimer->stop();
+                    m_pendingAckRetryTimer.stop();
                     if (m_inFlightListen == inFlight) {
                         m_inFlightListen.reset();
                     }
@@ -912,35 +921,35 @@ void ListenBrainzScrobbler::settleCompletedListen()
                     return;
                 }
                 inFlight->ackPersisted = (saved == PendingAckWriteResult::Saved);
-                if (!inFlight->ackPersisted && !m_pendingAckRetryTimer->isActive()) {
-                    m_pendingAckRetryTimer->start();
+                if (!inFlight->ackPersisted && !m_pendingAckRetryTimer.isActive()) {
+                    m_pendingAckRetryTimer.start();
                 }
-                emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+                submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
                 return;
             }
             outcome.settledCount += settledNow;
             outcome.submittedIds.clear();
         }
         const int totalSettled = outcome.settledCount;
-        m_pendingAckRetryTimer->stop();
+        m_pendingAckRetryTimer.stop();
         if (!clearDurablePendingAck()) {
-            emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
             return;
         }
         if (m_inFlightListen == inFlight) {
             m_inFlightListen.reset();
         }
         if (totalSettled > 0) {
-            emit backlogProcessed(m_destinationId, totalSettled, 0,
+            backlogProcessed(m_destinationId, totalSettled, 0,
                                   m_history.pendingCount(m_destinationId));
         }
         // Keep draining until the backlog is empty.
         uploadBacklog();
         return;
     }
-    m_pendingAckRetryTimer->stop();
+    m_pendingAckRetryTimer.stop();
     if (!clearDurablePendingAck()) {
-        emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+        submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
         return;
     }
     if (m_inFlightListen == inFlight) {
@@ -977,11 +986,11 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
                     resetHeader->data(), static_cast<qsizetype>(resetHeader->size()))
                     .trimmed().toLongLong(&parsedResetIn);
             }
-            m_retryTimer->start(parsedResetIn && resetInSecs > 0
+            m_retryTimer.start(parsedResetIn && resetInSecs > 0
                 ? static_cast<int>((std::min<qint64>(resetInSecs, 86400) + 1) * 1000) : 60000);
             return;
         }
-        emit submissionFailed(m_destinationId, message);
+        submissionFailed(m_destinationId, message);
         // Only real listen submissions count toward permanent disablement.
         // 'playing now' updates are best-effort (a transient 429/500 on a
         // throttled ping must never disable scrobbling): this mirrors
@@ -1003,17 +1012,17 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
     }
 
     m_consecutiveFailures = 0;
-    if (m_enabled && m_retryTimer->interval() != 60000) {
-        m_retryTimer->start(60000);
+    if (m_enabled && m_retryTimer.interval() != 60000) {
+        m_retryTimer.start(60000);
     }
     if (kind == SubmissionKind::Listen && !submittedIds.isEmpty() && m_history.isOpen()) {
         int settledCount = 0;
         if (m_history.settleDelivered(m_destinationId, submittedIds, &settledCount) == DeliverySettlement::Failed) {
-            emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
             return;
         }
         if (settledCount > 0) {
-            emit backlogProcessed(m_destinationId, settledCount, 0, m_history.pendingCount(m_destinationId));
+            backlogProcessed(m_destinationId, settledCount, 0, m_history.pendingCount(m_destinationId));
         }
         // Keep draining until the backlog is empty.
         uploadBacklog();
@@ -1023,6 +1032,6 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
 void ListenBrainzScrobbler::disableScrobbling(const QString &message)
 {
     m_enabled = false;
-    m_retryTimer->stop();
-    emit disabledAfterFailures(m_destinationId, message);
+    m_retryTimer.stop();
+    disabledAfterFailures(m_destinationId, message);
 }

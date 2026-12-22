@@ -105,7 +105,7 @@ template<class T>
 T command(DomainCoordinator &owner, auto act)
 {
     return take(await<CoreResult<T>>([&](auto done) {
-        take(owner.submit(nullptr, std::move(act), [done = std::move(done)](CoreResult<T> result) {
+        take(owner.submit({}, std::move(act), [done = std::move(done)](CoreResult<T> result) {
             finishMeasurement();
             done(std::move(result));
         }));
@@ -193,29 +193,29 @@ void lifecycle(DomainCoordinator &owner, const CorePath &corePath, const History
     const auto discarded = TypeId::mint("recording").format();
     const auto played = TypeId::mint("listen").format();
     const auto cancelled = TypeId::mint("edit").format();
-    auto withdrawn = std::make_unique<QObject>();
+    auto withdrawn = std::make_unique<muzaiten::native::AliveGuard>();
     int completed = 0;
     bool leakedReply = false, cancelledReply = false, tickedWhileBlocked = false;
     bool historyDuringStall = false, historyReplayed = false;
 
     active = true;
-    take(owner.submit(nullptr, CoreCommand{"first-scan", oneRecording(recording), oldCore.frontier},
+    take(owner.submit({}, CoreCommand{"first-scan", oneRecording(recording), oldCore.frontier},
         [&](CoreResult<CoreCommandOutcome> result) {
             require(take(std::move(result)).acceptedFrontier == oldCore.frontier + 1, "First scan frontier");
             ++completed;
         }));
-    take(owner.submit(withdrawn.get(), CoreCommand{"second-scan", oneRecording(discarded), {}},
+    take(owner.submit(withdrawn->token(), CoreCommand{"second-scan", oneRecording(discarded), {}},
         [&](CoreResult<CoreCommandOutcome>) { leakedReply = true; }));
     withdrawn.reset();
-    auto overflow = owner.submit(nullptr, CoreCommand{"overflow", oneRecording(recording), {}}, {});
+    auto overflow = owner.submit({}, CoreCommand{"overflow", oneRecording(recording), {}}, {});
     require(!overflow && overflow.error().code == CoreErrorCode::Busy, "Scan backpressure is not bounded");
-    take(owner.submit(nullptr, CoreCommand{cancelled, EditAnnotation{oldCore.listener, recording, 11, RatingEdit{3}}, {}},
+    take(owner.submit({}, CoreCommand{cancelled, EditAnnotation{oldCore.listener, recording, 11, RatingEdit{3}}, {}},
         [&](CoreResult<CoreCommandOutcome> result) {
             cancelledReply = !result && result.error().code == CoreErrorCode::Cancelled;
             ++completed;
         })).cancel();
     const auto edit = TypeId::mint("edit").format();
-    take(owner.submit(nullptr, CoreCommand{edit, EditAnnotation{oldCore.listener, recording, 12, RatingEdit{13}},
+    take(owner.submit({}, CoreCommand{edit, EditAnnotation{oldCore.listener, recording, 12, RatingEdit{13}},
         oldCore.frontier + 2}, [&](CoreResult<CoreCommandOutcome> result) {
             require(take(std::move(result)).acceptedFrontier == oldCore.frontier + 3, "Interactive command ordering");
             ++completed;
@@ -229,12 +229,12 @@ void lifecycle(DomainCoordinator &owner, const CorePath &corePath, const History
         tickedWhileBlocked = true;
         if (++ticks == 1) {
             // Use the recording visible before the blocked Core transaction.
-            take(owner.submit(nullptr, listen(played, witness, oldHistory.frontier),
+            take(owner.submit({}, listen(played, witness, oldHistory.frontier),
                 [&](CoreResult<NativeListenOutcome> result) {
                     require(take(std::move(result)).acceptedFrontier == oldHistory.frontier + 1, "History stalled with Core");
                     historyDuringStall = true;
                 }));
-            take(owner.submit(nullptr, listen(played, witness, oldHistory.frontier),
+            take(owner.submit({}, listen(played, witness, oldHistory.frontier),
                 [&](CoreResult<NativeListenOutcome> result) {
                     const auto retry = take(std::move(result));
                     historyReplayed = retry.replayed && retry.acceptedFrontier == oldHistory.frontier + 1;
@@ -246,7 +246,7 @@ void lifecycle(DomainCoordinator &owner, const CorePath &corePath, const History
         }
     });
     stall.start();
-    require(await<bool>([&](auto done) { owner.flush(nullptr, std::move(done)); }), "Flush failed");
+    require(await<bool>([&](auto done) { owner.flush({}, std::move(done)); }), "Flush failed");
     require(tickedWhileBlocked && historyDuringStall && historyReplayed && ticks < 100, "Frontend or separate History lane blocked");
     require(completed == 3 && cancelledReply && !leakedReply, "Lost/cancelled/accepted caller handling");
     require(!take(core->find(recording)) && take(core->installation()).frontier == oldCore.frontier,
@@ -255,11 +255,11 @@ void lifecycle(DomainCoordinator &owner, const CorePath &corePath, const History
         "History pinned snapshot advanced");
 
     bool drained = false;
-    take(owner.submit(nullptr, CoreCommand{"close-drain", oneRecording(recording), {}},
+    take(owner.submit({}, CoreCommand{"close-drain", oneRecording(recording), {}},
         [&](CoreResult<CoreCommandOutcome> result) { drained = !take(std::move(result)).changed; }));
     close(owner);
     require(drained, "Close dropped accepted work");
-    require(!owner.submit(nullptr, listen(played, recording, {}), {}), "Closed owner accepted work");
+    require(!owner.submit({}, listen(played, recording, {}), {}), "Closed owner accepted work");
     require(take(core->installation()).frontier == oldCore.frontier, "Close invalidated a pinned reader");
     try {
         auto wrong = open(historyPath);
@@ -307,13 +307,13 @@ void transientObservers(DomainCoordinator &owner, const CorePath &corePath, cons
 {
     unsigned bindingNotices = 0, catalogueNotices = 0, queueNotices = 0, snapshotNotices = 0, playlistNotices = 0;
     unsigned projected = 0, projectedValid = 0, leakedReplies = 0, liveReplies = 0, liveOk = 0;
-    owner.observeBindingEvidence(&owner, [&] { ++bindingNotices; });
-    owner.observeCatalogueChanges(&owner, [&] { ++catalogueNotices; });
-    owner.observeQueueChanges(&owner, [&](bool snapshots) {
+    owner.observeBindingEvidence(owner.aliveToken(), [&] { ++bindingNotices; });
+    owner.observeCatalogueChanges(owner.aliveToken(), [&] { ++catalogueNotices; });
+    owner.observeQueueChanges(owner.aliveToken(), [&](bool snapshots) {
         ++queueNotices;
         if (snapshots) ++snapshotNotices;
     });
-    owner.observePlaylistChanges(&owner, [&] { ++playlistNotices; });
+    owner.observePlaylistChanges(owner.aliveToken(), [&] { ++playlistNotices; });
 
     const auto waitAndUnblock = [&] {
         QTimer waiter;
@@ -325,7 +325,7 @@ void transientObservers(DomainCoordinator &owner, const CorePath &corePath, cons
             resume.release();
         });
         waiter.start();
-        require(await<bool>([&](auto done) { owner.flush(nullptr, std::move(done)); }), "Observer flush failed");
+        require(await<bool>([&](auto done) { owner.flush({}, std::move(done)); }), "Observer flush failed");
         require(entered.load(), "Expected Core writer lane to block before requester destruction");
     };
 
@@ -337,27 +337,27 @@ void transientObservers(DomainCoordinator &owner, const CorePath &corePath, cons
     // Wave 1: destroy transient requesters before binding/catalogue/queue/projectEnqueue writes complete.
     entered = false;
     active = true;
-    take(owner.submit(nullptr, CoreCommand{"obs-block-1", oneRecording(rec1), {}},
+    take(owner.submit({}, CoreCommand{"obs-block-1", oneRecording(rec1), {}},
         [&](CoreResult<CoreCommandOutcome> result) {
             if (result) ++liveOk;
             ++liveReplies;
         }));
     {
-        auto transient = std::make_unique<QObject>();
-        take(owner.submit(transient.get(), CoreCommand{"obs-catalogue", oneRecording(rec2), {}},
+        auto transient = std::make_unique<muzaiten::native::AliveGuard>();
+        take(owner.submit(transient->token(), CoreCommand{"obs-catalogue", oneRecording(rec2), {}},
             [&](CoreResult<CoreCommandOutcome>) { ++leakedReplies; }));
         transient.reset();
     }
     {
-        auto transient = std::make_unique<QObject>();
-        take(owner.submit(transient.get(), CoreCommand{"obs-queue", QueueCommand{ReplaceCurrentQueue{
+        auto transient = std::make_unique<muzaiten::native::AliveGuard>();
+        take(owner.submit(transient->token(), CoreCommand{"obs-queue", QueueCommand{ReplaceCurrentQueue{
             queueMetadata("queue:current", {}, 0, 1), {item}}}, {}},
             [&](CoreResult<CoreCommandOutcome>) { ++leakedReplies; }));
         transient.reset();
     }
     {
-        auto transient = std::make_unique<QObject>();
-        take(owner.submit(transient.get(), CoreCommand{"obs-snapshot", QueueCommand{SaveNamedQueue{
+        auto transient = std::make_unique<muzaiten::native::AliveGuard>();
+        take(owner.submit(transient->token(), CoreCommand{"obs-snapshot", QueueCommand{SaveNamedQueue{
             queueMetadata("queue:named-transient", "Transient", 0, 1),
             {item}}}, {}},
             [&](CoreResult<CoreCommandOutcome>) { ++leakedReplies; },
@@ -375,14 +375,14 @@ void transientObservers(DomainCoordinator &owner, const CorePath &corePath, cons
 
     // Wave 2: destroy a transient requester before a playlist write completes.
     entered = false;
-    take(owner.submit(nullptr, CoreCommand{"obs-block-2", oneRecording(rec3), {}},
+    take(owner.submit({}, CoreCommand{"obs-block-2", oneRecording(rec3), {}},
         [&](CoreResult<CoreCommandOutcome> result) {
             if (result) ++liveOk;
             ++liveReplies;
         }));
     {
-        auto transient = std::make_unique<QObject>();
-        take(owner.submit(transient.get(), CoreCommand{"obs-playlist", PlaylistCommand{CreatePlaylist{
+        auto transient = std::make_unique<muzaiten::native::AliveGuard>();
+        take(owner.submit(transient->token(), CoreCommand{"obs-playlist", PlaylistCommand{CreatePlaylist{
             "Transient playlist", "Description"}}, {}},
             [&](CoreResult<CoreCommandOutcome>) { ++leakedReplies; }));
         transient.reset();
@@ -406,7 +406,7 @@ void transientObservers(DomainCoordinator &owner, const CorePath &corePath, cons
     command<CoreCommandOutcome>(owner, CoreCommand{"playlist-bump",
         PlaylistCommand{CreatePlaylist{"Frontier bump", {}}}, {}});
     take(await<CoreResult<QString>>([&](auto done) {
-        take(owner.submit(&owner, GenreSettingsEdit{EditGenreAlias{QStringLiteral("alt rock"), QStringLiteral("rock")}},
+        take(owner.submit(owner.aliveToken(), GenreSettingsEdit{EditGenreAlias{QStringLiteral("alt rock"), QStringLiteral("rock")}},
             std::move(done)));
     }));
     require(frontierOf() >= frontierBefore + 4, "Queue, playlist, and genre writes did not advance Core frontier");
@@ -416,7 +416,7 @@ void transientObservers(DomainCoordinator &owner, const CorePath &corePath, cons
     require(edit1.revisions.size() == 1, "Initial expectedHeads rating edit failed");
 
     const auto staleEmpty = await<CoreResult<CoreCommandOutcome>>([&](auto done) {
-        take(owner.submit(&owner, CoreCommand{TypeId::mint("edit").format(),
+        take(owner.submit(owner.aliveToken(), CoreCommand{TypeId::mint("edit").format(),
             EditAnnotation{listener, witness, 101, RatingEdit{60}, std::vector<std::string>{}}, {}}, std::move(done)));
     });
     require(!staleEmpty && staleEmpty.error().code == CoreErrorCode::StaleRevision,
@@ -427,7 +427,7 @@ void transientObservers(DomainCoordinator &owner, const CorePath &corePath, cons
     require(pref1.revisions.size() == 1, "Preference edit with independent empty expectedHeads failed");
 
     const auto stalePref = await<CoreResult<CoreCommandOutcome>>([&](auto done) {
-        take(owner.submit(&owner, CoreCommand{TypeId::mint("edit").format(),
+        take(owner.submit(owner.aliveToken(), CoreCommand{TypeId::mint("edit").format(),
             EditAnnotation{listener, witness, 103, PreferenceEdit{Preference::Dislike}, std::vector<std::string>{}}, {}},
             std::move(done)));
     });
@@ -442,14 +442,14 @@ void transientObservers(DomainCoordinator &owner, const CorePath &corePath, cons
         "Rating edit with matching expectedHeads failed after queue cursor save");
 
     const auto staleHead = await<CoreResult<CoreCommandOutcome>>([&](auto done) {
-        take(owner.submit(&owner, CoreCommand{TypeId::mint("edit").format(),
+        take(owner.submit(owner.aliveToken(), CoreCommand{TypeId::mint("edit").format(),
             EditAnnotation{listener, witness, 105, RatingEdit{40}, edit1.revisions}, {}}, std::move(done)));
     });
     require(!staleHead && staleHead.error().code == CoreErrorCode::StaleRevision,
         "Superseded expectedHeads was not rejected");
 
     const auto dupHead = await<CoreResult<CoreCommandOutcome>>([&](auto done) {
-        take(owner.submit(&owner, CoreCommand{TypeId::mint("edit").format(),
+        take(owner.submit(owner.aliveToken(), CoreCommand{TypeId::mint("edit").format(),
             EditAnnotation{listener, witness, 106, RatingEdit{40},
                 std::vector<std::string>{edit2.revisions.front(), edit2.revisions.front()}}, {}}, std::move(done)));
     });

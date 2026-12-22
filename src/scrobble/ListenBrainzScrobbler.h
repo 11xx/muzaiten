@@ -4,13 +4,13 @@
 
 #include "core/Track.h"
 #include "native/BackgroundHttpClient.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 
 #include <QJsonObject>
 #include <QList>
-#include <QObject>
-#include <QTimer>
 
 #include <memory>
 #include <optional>
@@ -25,17 +25,21 @@
 // instance (in-flight state, retry timer, backoff, failure count), so a
 // destination that is rate limited, unreachable, or rejecting its token holds
 // up only itself. Instances share a worker thread; they never share state.
-class ListenBrainzScrobbler final : public QObject {
-    Q_OBJECT
-
+class ListenBrainzScrobbler final {
 public:
     // Internal ListenBrainz submission payload schema version reported in
     // additional_info.submission_client_version. Bump only when the submitted
     // payload structure changes rather than on application releases.
     static constexpr int kPayloadSchemaVersion = 1;
 
-    explicit ListenBrainzScrobbler(QObject *parent = nullptr);
-    ~ListenBrainzScrobbler() override;
+    explicit ListenBrainzScrobbler(muzaiten::native::EventLoop *loop = nullptr);
+    ~ListenBrainzScrobbler();
+
+    ListenBrainzScrobbler(const ListenBrainzScrobbler &) = delete;
+    ListenBrainzScrobbler &operator=(const ListenBrainzScrobbler &) = delete;
+
+    void post(muzaiten::native::EventLoop::Task fn);
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     QString destinationId() const { return m_destinationId; }
 
@@ -46,7 +50,6 @@ public:
                              const StoreFile &history, const ScrobbleDeliveryPath &delivery = {},
                              bool preserveSameRouteInFlight = false, bool credentialPending = false);
 
-public slots:
     // Binds this scrobbler to one destination and its credentials.
     // uploadAllowed=false is the offline buffer: credentials stay configured
     // and history keeps accumulating, but nothing is sent (no listens, no
@@ -75,18 +78,15 @@ public slots:
     void validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot,
                        const QString &token, ScrobblePermit permit = {});
 
-signals:
     // Every signal names its destination: with several configured, an
     // unattributed failure tells the user nothing about which one to fix.
-    void submissionFailed(QString destinationId, QString message);
-    void backlogProcessed(QString destinationId, int sentCount, int skippedCount, int remainingCount);
-    void disabledAfterFailures(QString destinationId, QString message);
-    void tokenValidated(QString destinationId, quint64 requestId, ScrobbleTestResult result);
-
-private slots:
-    void submitPendingTrackStartPlayingNow();
+    muzaiten::native::Signal<QString, QString> submissionFailed;
+    muzaiten::native::Signal<QString, int, int, int> backlogProcessed;
+    muzaiten::native::Signal<QString, QString> disabledAfterFailures;
+    muzaiten::native::Signal<QString, quint64, ScrobbleTestResult> tokenValidated;
 
 private:
+    void submitPendingTrackStartPlayingNow();
     enum class SubmissionKind {
         PlayingNow,
         Listen,
@@ -158,10 +158,12 @@ private:
     static ScrobbleTestResult testResult(int status, const QString &errorString, const QJsonObject &body);
     void disableScrobbling(const QString &message);
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
     muzaiten::native::BackgroundHttpClient m_http{"mzt-lb"};
-    QTimer *m_retryTimer = nullptr;
-    QTimer *m_pendingAckRetryTimer = nullptr;
-    QTimer *m_trackStartPlayingNowTimer = nullptr;
+    muzaiten::native::NativeTimer m_retryTimer;
+    muzaiten::native::NativeTimer m_pendingAckRetryTimer;
+    muzaiten::native::NativeTimer m_trackStartPlayingNowTimer;
     ScrobbleQueue m_history;
     QString m_destinationId;
     QString m_displayName;

@@ -316,10 +316,9 @@ bool awaitScan(RuntimeFixture &fixture, const QString &root)
 
 domain::CoreResult<domain::CoreCommandOutcome> submitCoreCommand(RuntimeFixture &fixture, domain::CoreCommand command)
 {
-    QObject scope;
     std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;
     const auto req = fixture.core().m_catalogueOwner->submit(
-        &scope, std::move(command), [&](auto res) { out = std::move(res); }, {});
+        fixture.core().m_catalogueOwner->aliveToken(), std::move(command), [&](auto res) { out = std::move(res); }, {});
     if (!req.has_value()) return std::unexpected(req.error());
     if (!QTest::qWaitFor([&] { return out.has_value(); }, 10000)) {
         return std::unexpected(domain::CoreError{domain::CoreErrorCode::Storage, "Timed out"});

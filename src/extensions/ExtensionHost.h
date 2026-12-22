@@ -9,7 +9,8 @@
 
 #include "extensions/ExtensionTypes.h"
 #include "extensions/ServiceRouting.h"
-#include <QObject>
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -19,6 +20,7 @@ namespace ExtensionSignIn { struct View; class Launch; }
 class SettingsStore;
 class AppCore;
 class RuntimeHost;
+class ExtensionProcess;
 namespace muzaiten::domain { class DomainCoordinator; }
 namespace AppPaths { struct Profile; }
 class MediaResolver;
@@ -26,9 +28,31 @@ class PlayerCore;
 struct PlaybackSessionEvent;
 
 // All methods and callbacks run on the owning runtime thread.
-class ExtensionHost final : public QObject {
-    Q_OBJECT
+class ExtensionHost final {
+    class Impl;
 public:
+    class CatalogueOwner final {
+    public:
+        CatalogueOwner() = default;
+        ~CatalogueOwner()
+        {
+            m_alive.invalidate();
+            if (m_onDestroyed) {
+                auto cb = std::move(m_onDestroyed);
+                cb();
+            }
+        }
+        CatalogueOwner(const CatalogueOwner &) = delete;
+        CatalogueOwner &operator=(const CatalogueOwner &) = delete;
+
+        [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
+    private:
+        friend class ExtensionHost;
+        friend class ExtensionHost::Impl;
+        muzaiten::native::AliveGuard m_alive;
+        std::function<void()> m_onDestroyed;
+    };
     struct Paths {
         QStringList manifestDirs;
         QString dataRoot, stateRoot, cacheRoot, outboxPath;
@@ -58,9 +82,14 @@ public:
         ExtensionSettingsSnapshot snapshot;
     };
     static Paths defaultPaths(const AppPaths::Profile &profile);
-    ExtensionHost(Paths paths, SettingsStore &settings, QObject *parent = nullptr);
-    ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent = nullptr);
-    ~ExtensionHost() override;
+    ExtensionHost(Paths paths, SettingsStore &settings, muzaiten::native::EventLoop *loop = nullptr);
+    ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, muzaiten::native::EventLoop *loop = nullptr);
+    ~ExtensionHost();
+
+    ExtensionHost(const ExtensionHost &) = delete;
+    ExtensionHost &operator=(const ExtensionHost &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept;
     QVector<ExtensionStatus> extensions() const;
     bool needsCompatibilityReleaseCheck(const QString &id, bool remoteChecksEnabled) const;
     std::shared_ptr<const ServiceRoutingTable> serviceRouting() const;
@@ -132,10 +161,10 @@ public:
                                         std::function<void(Async::Result<ExtensionRadioPage>)> done,
                                         const QString &accountPin = {});
     // Each runtime-thread owner has one navigation. A fresh query replaces it.
-    Async::RequestId requestCatalogue(QObject &owner, const QString &id, const ExtensionConnectionRef &connection,
+    Async::RequestId requestCatalogue(CatalogueOwner &owner, const QString &id, const ExtensionConnectionRef &connection,
                                       ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done);
     // Use a descriptor issued to this owner's current catalogue result.
-    Async::RequestId requestArtwork(QObject &owner, const ExtensionCatalogue::Session &session,
+    Async::RequestId requestArtwork(CatalogueOwner &owner, const ExtensionCatalogue::Session &session,
                                     const ExtensionCatalogue::Artwork &artwork, ExtensionArtwork::Reply done);
     // Deterministic disk cache key for an extension track thumbnail when sha256 is known.
     std::optional<ExtensionArtwork::CacheKey> trackThumbnailCacheKey(
@@ -189,7 +218,7 @@ public:
     // invoking its callback with errorCode = "superseded". Never interrupts an
     // already-started fetch. Returns true if found and canceled before starting.
     bool cancelQueuedTrackArtworkBytes(Async::RequestId requestId);
-    void closeCatalogue(QObject &owner);
+    void closeCatalogue(CatalogueOwner &owner);
     void openCatalogueRoute(QString route, quint64 serial, QString extension, QString destination);
     void openCatalogueDetailRoute(QString route, quint64 serial, const ExtensionCatalogue::Session &session,
                                   QString destination, ExtensionCatalogue::Detail detail);
@@ -216,9 +245,9 @@ public:
     void closeCatalogueDetail(QString route);
     void closeCatalogueRoute(QString route);
     bool hasCatalogueRoute(QString route) const;
-    ExtensionCatalogue::Cursor forkCatalogueCursor(QObject &newOwner, QString fromRoute, bool detail,
+    ExtensionCatalogue::Cursor forkCatalogueCursor(CatalogueOwner &newOwner, QString fromRoute, bool detail,
                                                    ExtensionCatalogue::Cursor cursor);
-    ExtensionCatalogue::Cursor seedDetailContinuationCursor(QObject &newOwner,
+    ExtensionCatalogue::Cursor seedDetailContinuationCursor(CatalogueOwner &newOwner,
                                                             const ExtensionCatalogue::Session &session,
                                                             const ExtensionCatalogue::Reference &detailRef,
                                                             ExtensionCatalogue::SubjectKind detailKind,
@@ -239,27 +268,31 @@ public:
     void shutdown(std::chrono::milliseconds budget, std::function<void(bool)> done,
                   CorrelationDrain drainCorrelations = {});
     bool maintenanceTimerActiveForTest() const;
+    ExtensionProcess *processForTest(const QString &id) const;
     void manageReports(const QJsonObject &args, std::function<void(QJsonObject)> done);
     QJsonObject handleIpc(const QString &command, const QJsonObject &args);
-signals:
-    void extensionsChanged();
-    void extensionSettingsChanged(QString extensionId);
-    void serviceRoutingChanged(std::shared_ptr<const ServiceRoutingTable> routing);
-    void catalogueUpdated(ExtensionCatalogue::Update update);
-    void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
-    void playbackArtworkChanged();
-    void playbackArtworkReady(ExtensionArtwork::PlaybackImage image);
-    void trackThumbnailVerified(QString extensionId, QString artworkRef, QString sha256Hex);
-    void secretVaultChanged();
-    void signInChanged(QString extensionId);
-    void notice(QString message, int timeoutMs);
+
+    muzaiten::native::Signal<> extensionsChanged;
+    muzaiten::native::Signal<QString> extensionSettingsChanged;
+    muzaiten::native::Signal<std::shared_ptr<const ServiceRoutingTable>> serviceRoutingChanged;
+    muzaiten::native::Signal<ExtensionCatalogue::Update> catalogueUpdated;
+    muzaiten::native::Signal<ExtensionArtwork::RouteImage> catalogueArtworkUpdated;
+    muzaiten::native::Signal<> playbackArtworkChanged;
+    muzaiten::native::Signal<ExtensionArtwork::PlaybackImage> playbackArtworkReady;
+    muzaiten::native::Signal<QString, QString, QString> trackThumbnailVerified;
+    muzaiten::native::Signal<> secretVaultChanged;
+    muzaiten::native::Signal<QString> signInChanged;
+    muzaiten::native::Signal<QString, int> notice;
     // IPC invokes use this signal. The runtime applies queue-only semantics.
-    void actionReady(ActionResult result);
+    muzaiten::native::Signal<ActionResult> actionReady;
+
 private:
     friend class AppCore;
     friend class RuntimeHost;
+    friend class LegacyDeliveryAuthority;
+    friend class StartupStallRegressionTest;
     enum class ApprovalStart { Immediate, AfterRecovery };
-    ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent, ApprovalStart start);
+    ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, muzaiten::native::EventLoop *loop, ApprovalStart start);
     QVector<ExtensionStatus> extensionStatuses(const QString &filter, bool inspectFiles) const;
     bool setEnabledForFingerprint(const QString &id, bool enabled, bool acknowledgeBacklog,
                                   const QStringList &grants, const QByteArray &updateFingerprint,
@@ -270,6 +303,5 @@ private:
     void beginApprovalChecks();
     ExtensionSecrets &nativeSecrets();
     void bindPlaybackArtwork(PlayerCore &player);
-    class Impl;
     std::unique_ptr<Impl> d;
 };

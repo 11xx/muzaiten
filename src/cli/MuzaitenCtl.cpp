@@ -2404,7 +2404,7 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
         if (!matched) return finish(QStringLiteral("The path is not a Core file in the content group"));
         if (edit.values.empty()) return finish({});
         const auto commandId = muzaiten::native::randomUuidV4();
-        const auto sent = owner.submit(&loop, CoreCommand{commandId, std::move(edit), installation->frontier},
+        const auto sent = owner.submit({}, CoreCommand{commandId, std::move(edit), installation->frontier},
             [finish](CoreResult<CoreCommandOutcome> saved) {
                 finish(saved ? QString() : QString::fromStdString(saved.error().detail));
             });
@@ -2900,7 +2900,7 @@ int runCheckpoint(const QStringList &args)
                 owner.close([&] { loop.quit(); });
             };
             if (!opened) return complete(std::unexpected(opened.error()));
-            const auto started = checkpoint(owner, &loop, directory, mode, complete);
+            const auto started = checkpoint(owner, {}, directory, mode, complete);
             if (!started) complete(std::unexpected(started.error()));
         });
         loop.exec();
@@ -3090,7 +3090,7 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
             owner.close([&] { loop.quit(); });
         };
         if (!opened) return finish(std::unexpected(opened.error()));
-        const auto sent = owner.submit(&loop, std::move(edit), finish);
+        const auto sent = owner.submit({}, std::move(edit), finish);
         if (!sent) finish(std::unexpected(sent.error()));
     });
     loop.exec();

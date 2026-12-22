@@ -244,7 +244,7 @@ void verifyArtwork()
         importer = muzaiten::test::makeProcessCoordinator(destination, d::DomainOpen::InitializePair, ready);
     });
     const auto imported = await<d::PortableImportOutcome>([&](auto reply) {
-        checkedResult(importer->submit(importer.get(), d::ImportPortable{file.toStdString(), {}}, reply));
+        checkedResult(importer->submit(importer->aliveToken(), d::ImportPortable{file.toStdString(), {}}, reply));
     });
     check(imported.playlists == 1, "Offline playlist import");
     auto receiver = checkedResult(d::CoreStore::open(destination.corePath()));

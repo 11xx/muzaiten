@@ -70,7 +70,7 @@ CoreResult<T> await(Start start)
 template<class T, class Command>
 T submit(DomainCoordinator &owner, Command command)
 {
-    return take(await<T>([&](auto done) { take(owner.submit(&owner, std::move(command), std::move(done))); }));
+    return take(await<T>([&](auto done) { take(owner.submit(owner.aliveToken(), std::move(command), std::move(done))); }));
 }
 
 Value number(std::uint64_t n) { return {n}; }
@@ -427,7 +427,7 @@ int run(int argc, char **argv)
         auto owner = openPair(argv[2], argv[3], DomainOpen::ExistingPair);
         const auto mode = std::string_view(argv[5]) == "compact" ? CheckpointMode::Compact : CheckpointMode::Advance;
         const auto outcome = take(await<CheckpointOutcome>([&](auto done) {
-            take(checkpoint(*owner, owner.get(), argv[4], mode, std::move(done)));
+            take(checkpoint(*owner, owner->aliveToken(), argv[4], mode, std::move(done)));
         }));
         auto obj = manifestJson(outcome.manifest);
         obj.insert("published", outcome.published);

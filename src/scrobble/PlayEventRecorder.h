@@ -1,9 +1,9 @@
 #pragma once
 
 #include "core/Track.h"
+#include "native/Signal.h"
 #include "scrobble/ListenHistoryStore.h"
 
-#include <QObject>
 #include <QString>
 
 #include <functional>
@@ -12,23 +12,20 @@
 // capturing how each playback ended (finished / skipped / navigated / stopped /
 // session_end), how much was actually heard, where the track came from, and
 // which listening session it belonged to. Runs always, independent of any
-// scrobbling service — skips and stops are as much signal as completed listens.
+// scrobbling service: skips and stops are as much signal as completed listens.
 //
-// Timing is fully clock-driven (no QElapsedTimer/QTimer): every accumulation is
-// computed from clock deltas at slot-invocation time, so tests can inject a
-// deterministic fake clock via setClock(). Emits playEventReady() once per spin;
+// Timing is fully clock-driven (no timers): every accumulation is
+// computed from clock deltas at invocation time, so tests can inject a
+// deterministic fake clock via setClock(). Emits playEventReady once per spin;
 // the owner persists it into history.sqlite.
-class PlayEventRecorder final : public QObject {
-    Q_OBJECT
-
+class PlayEventRecorder final {
 public:
-    explicit PlayEventRecorder(QObject *parent = nullptr);
+    PlayEventRecorder();
 
     // Injects the millisecond wall-clock source. Defaults to
     // system_clock wall milliseconds; tests supply a mutable fake.
     void setClock(std::function<qint64()> clock);
 
-public slots:
     // A track began playing. Finalizes any open event with outgoingOutcome,
     // rolls the listening session if the app was idle past the gap, then opens
     // a fresh event. "navigated" distinguishes direct row picks and Previous
@@ -53,8 +50,7 @@ public slots:
     // value at track start is stamped into that track's event.
     void setShuffleMode(const QString &mode);
 
-signals:
-    void playEventReady(ListenHistoryStore::PlayEvent event);
+    muzaiten::native::Signal<ListenHistoryStore::PlayEvent> playEventReady;
 
 private:
     // Finalizes the open event with the given outcome and emits it. No-op when

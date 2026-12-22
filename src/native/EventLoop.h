@@ -26,6 +26,11 @@ public:
         return state_ != nullptr && state_->load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] bool isEmpty() const noexcept
+    {
+        return state_ == nullptr;
+    }
+
     explicit operator bool() const noexcept { return alive(); }
 
 private:

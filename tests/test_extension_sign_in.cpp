@@ -53,7 +53,7 @@ public:
             if (!m_owner.isEmpty()) refresh();
         });
         if (host) {
-            connect(host, &ExtensionHost::signInChanged, this, [this](const QString &id) {
+            m_signInConn = host->signInChanged.connectScoped([this](const QString &id) {
                 if (!m_owner.isEmpty() && id == m_extension) refresh();
             });
         }
@@ -160,6 +160,7 @@ private:
     ExtensionSignIn::View m_view;
     bool m_querying = false;
     bool m_dirty = false;
+    muzaiten::native::ScopedConnection m_signInConn;
 };
 
 class SignInFixture {

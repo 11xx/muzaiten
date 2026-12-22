@@ -349,7 +349,7 @@ void RuntimeIpcV2::uploadScrobbleBacklog(const QStringList &ids)
         if (!dest || !dest->enabled) continue;
         if (dest->type == ScrobbleDestination::Type::LastFm) {
             if (m_core.m_lastFmScrobbler)
-                QMetaObject::invokeMethod(m_core.m_lastFmScrobbler, &LastFmScrobbler::uploadBacklog, Qt::QueuedConnection);
+                m_core.m_lastFmScrobbler->post([w = m_core.m_lastFmScrobbler]() { w->uploadBacklog(); });
         } else if (m_core.m_listenBrainzHub) {
             m_core.m_listenBrainzHub->uploadBacklog(id);
         }
@@ -1235,7 +1235,7 @@ QJsonObject RuntimeIpcV2::handleScrobblerTest(const QJsonObject &args)
     }
 
     const quint64 reqId = ++m_nextScrobbleTestId;
-    auto conn = std::make_shared<QMetaObject::Connection>();
+    auto conn = std::make_shared<muzaiten::native::ScopedConnection>();
     auto timer = new QTimer(this);
     timer->setSingleShot(true);
     QPointer<QTimer> timerPtr(timer);
@@ -1243,7 +1243,7 @@ QJsonObject RuntimeIpcV2::handleScrobblerTest(const QJsonObject &args)
 
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([conn, timerPtr, doneFlag] {
         *doneFlag = true;
-        QObject::disconnect(*conn);
+        conn->disconnect();
         if (timerPtr) {
             timerPtr->stop();
             timerPtr->deleteLater();
@@ -1256,14 +1256,15 @@ QJsonObject RuntimeIpcV2::handleScrobblerTest(const QJsonObject &args)
     }
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
 
-    *conn = connect(m_core.m_listenBrainzHub, &ListenBrainzHub::tokenValidated, this,
-                    [this, id, reqId, conn, timer, doneFlag, sharedReply](
-                        const QString &destId, quint64 ansId, const ScrobbleTestResult &result) mutable {
-                        if (*doneFlag || destId != id || ansId != reqId) return;
-                        *doneFlag = true;
-                        QObject::disconnect(*conn);
-                        timer->stop();
-                        timer->deleteLater();
+    *conn = m_core.m_listenBrainzHub->tokenValidated.connectScoped(
+        m_alive.token(),
+        [this, id, reqId, conn, timer, doneFlag, sharedReply](
+            const QString &destId, quint64 ansId, const ScrobbleTestResult &result) mutable {
+            if (*doneFlag || destId != id || ansId != reqId) return;
+            *doneFlag = true;
+            conn->disconnect();
+            timer->stop();
+            timer->deleteLater();
 
                         bool passed = false;
                         QString msg;
@@ -1316,7 +1317,7 @@ QJsonObject RuntimeIpcV2::handleScrobblerTest(const QJsonObject &args)
     connect(timer, &QTimer::timeout, this, [this, id, conn, timer, doneFlag, sharedReply]() mutable {
         if (*doneFlag) return;
         *doneFlag = true;
-        QObject::disconnect(*conn);
+        conn->disconnect();
         timer->deleteLater();
         const QString msg = QStringLiteral("Timed out waiting for scrobbler test response.");
         m_scrobbleHealth.insert(id, QStringLiteral("unanswered"));

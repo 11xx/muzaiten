@@ -2,10 +2,10 @@
 
 #include "core/Track.h"
 #include "native/Deadline.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 
-#include <QObject>
 #include <QString>
-#include <QTimer>
 
 #include <optional>
 
@@ -17,9 +17,7 @@
 // effect on the next track. Runs always, regardless of any scrobbling service
 // being enabled, so local listen history never has gaps. Emits listenReached()
 // at most once per play, timestamped to the second playback began.
-class ListenTracker final : public QObject {
-    Q_OBJECT
-
+class ListenTracker final {
 public:
     struct Policy {
         static constexpr int kDefaultPercent = 50;
@@ -45,7 +43,7 @@ public:
         std::optional<Policy> policy;
     };
 
-    explicit ListenTracker(QObject *parent = nullptr);
+    explicit ListenTracker(muzaiten::native::EventLoop *loop = nullptr);
 
     static QString thresholdSettingKey();
     static std::optional<Policy> policyFromJson(const QString &json);
@@ -60,10 +58,10 @@ public:
 
     bool hasCurrentTrack() const noexcept { return m_hasCurrentTrack; }
     bool isListenReached() const noexcept { return m_listenReached; }
+    bool isProgressTimerActive() const noexcept { return m_progressTimer.isActive(); }
     bool isTrackingTrack(const Track &track) const;
     qint64 currentRequiredListenMs() const noexcept { return m_requiredMs; }
 
-public slots:
     void trackStarted(const Track &track);
     // Resume an already-in-progress listen (e.g. playback restored with a
     // non-zero position or continued across an output switch). elapsedMs is how
@@ -78,14 +76,13 @@ public slots:
                         const QString &supplierExtension = {}, const QString &supplierAccount = {});
     void checkListenProgress();
 
-signals:
-    void listenReached(Track track, qint64 startedAtSecs);
+    muzaiten::native::Signal<Track, qint64> listenReached;
 
 private:
     qint64 requiredListenMs(const Track &track, Policy policy) const;
     qint64 playedMs() const;
 
-    QTimer *m_progressTimer = nullptr;
+    muzaiten::native::NativeTimer m_progressTimer;
     Policy m_policy;
     Policy m_activePolicy;
     Track m_currentTrack;

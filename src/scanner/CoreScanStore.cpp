@@ -145,7 +145,6 @@ std::string absolute(const std::string &root, std::string_view relative)
 CoreScanStore::CoreScanStore(CorePath path, Database &configuration)
     : m_path(std::move(path))
     , m_configuration(configuration)
-    , m_ownerContext(std::make_unique<QObject>())
     , m_loop(&muzaiten::core::currentOrQtBridgedEventLoop())
     , m_tracksFlushTimer(*m_loop)
 {
@@ -157,7 +156,8 @@ CoreScanStore::CoreScanStore(CorePath path, Database &configuration)
 void CoreScanStore::bind(DomainCoordinator &owner)
 {
     m_owner = &owner;
-    owner.observeBindingEvidence(m_ownerContext.get(), [this] {
+    m_ownerAlive = owner.aliveToken();
+    owner.observeBindingEvidence(m_alive.token(), [this] {
         m_evidenceChanged = true;
         reconcileEvidence();
     });
@@ -167,7 +167,7 @@ qint64 CoreScanStore::deferredCaptures(quint64 run) const { return m_counts.valu
 
 void CoreScanStore::refreshPendingCount() const
 {
-    if (m_owner && !m_owner->identity().has_value()) {
+    if (hasOwner() && !m_owner->identity().has_value()) {
         return;
     }
     if (const auto reader = CoreStore::open(m_path)) {
@@ -188,11 +188,11 @@ int CoreScanStore::pendingCount() const
 
 void CoreScanStore::clearPendingFill(std::function<void(bool ok, QString error)> done)
 {
-    if (!m_owner || m_stopped) {
+    if (!hasOwner() || m_stopped) {
         if (done) done(false, QStringLiteral("Selected scanner owner is unavailable"));
         return;
     }
-    auto submitted = m_owner->submit(m_ownerContext.get(), {commandId(), ClearPendingFileCaptures{}, {}},
+    auto submitted = m_owner->submit(m_alive.token(), {commandId(), ClearPendingFileCaptures{}, {}},
         [this, done = std::move(done)](CoreResult<CoreCommandOutcome> outcome) mutable {
             if (!outcome) {
                 if (done) done(false, errorText(outcome.error()));
@@ -382,11 +382,11 @@ void CoreScanStore::send(quint64 run, CoreCommand command, Reply reply)
         }
         reply(std::move(outcome));
     };
-    if (!m_owner) {
+    if (!hasOwner()) {
         delivered(std::unexpected(CoreError{CoreErrorCode::Unopened, "Selected scanner owner is unavailable"}));
         return;
     }
-    auto submitted = m_owner->submit(m_ownerContext.get(), std::move(command), delivered);
+    auto submitted = m_owner->submit(m_alive.token(), std::move(command), delivered);
     if (submitted) m_inFlight[run].insert(token, *submitted);
     else delivered(std::unexpected(submitted.error()));
 }
@@ -664,7 +664,7 @@ void CoreScanStore::reconcileEvidence()
 
 void CoreScanStore::settleBindings(quint64 run, bool completed, std::function<void()> done)
 {
-    if (!completed || !m_owner || m_stopped) {
+    if (!completed || !hasOwner() || m_stopped) {
         if (done) done();
         return;
     }
@@ -681,7 +681,7 @@ void CoreScanStore::settleBindings(quint64 run, bool completed, std::function<vo
 void CoreScanStore::finishBindingPass(bool emitNotices, bool hadError, QString errorMsg,
                                       bool changeLimited, bool pending, std::function<void()> done)
 {
-    if (m_bindingPending && !m_stopped && m_owner) {
+    if (m_bindingPending && !m_stopped && hasOwner()) {
         const quint64 nextRun = std::exchange(m_pendingBindingRun, 0);
         m_bindingPending = false;
         if (done) m_bindingWaiters.push_back(std::move(done));
@@ -706,7 +706,7 @@ void CoreScanStore::finishBindingPass(bool emitNotices, bool hadError, QString e
 
 void CoreScanStore::settleBindingsAtCut(quint64 run, int remainingRetries, std::function<void()> done)
 {
-    if (!m_owner || m_stopped) {
+    if (!hasOwner() || m_stopped) {
         finishBindingPass(false, false, {}, false, false, std::move(done));
         return;
     }
@@ -771,8 +771,8 @@ void CoreScanStore::settleBindingsAtCut(quint64 run, int remainingRetries, std::
 
 void CoreScanStore::whenCommitted(std::function<void()> done)
 {
-    if (m_owner) {
-        m_owner->flush(m_ownerContext.get(), [this, done = std::move(done)](bool) mutable {
+    if (hasOwner()) {
+        m_owner->flush(m_alive.token(), [this, done = std::move(done)](bool) mutable {
             flushCommittedTracks();
             refreshPendingCount();
             if (done) done();

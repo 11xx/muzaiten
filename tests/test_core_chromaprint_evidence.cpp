@@ -110,10 +110,9 @@ bool awaitScan(RuntimeFixture &fixture, const QString &root)
 
 domain::CoreResult<domain::CoreCommandOutcome> submitCoreCommand(RuntimeFixture &fixture, domain::CoreCommand command)
 {
-    QObject scope;
     std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;
     const auto req = fixture.core().m_catalogueOwner->submit(
-        &scope, std::move(command), [&](auto res) { out = std::move(res); }, {});
+        fixture.core().m_catalogueOwner->aliveToken(), std::move(command), [&](auto res) { out = std::move(res); }, {});
     if (!req.has_value()) {
         return std::unexpected(req.error());
     }
@@ -1584,9 +1583,8 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
 
         // Publish a real Draft 6 checkpoint (runs full DocumentReader + Draft 6 verification!).
         std::optional<domain::CoreResult<domain::CheckpointOutcome>> ckptRes;
-        QObject reqScope;
         const auto req = domain::checkpoint(
-            coord, &reqScope, recoveryDir, domain::CheckpointMode::Advance,
+            coord, coord.aliveToken(), recoveryDir, domain::CheckpointMode::Advance,
             [&](domain::CoreResult<domain::CheckpointOutcome> res) {
                 ckptRes = std::move(res);
                 loop.quit();

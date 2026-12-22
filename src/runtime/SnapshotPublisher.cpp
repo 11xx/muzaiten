@@ -53,7 +53,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     m_nativeConns.push_back(backend->technicalInfoChanged.connectScoped(alive, [this](QString text) {
         m_technicalInfo = std::move(text); publish();
     }));
-    connect(core.extensionHost(), &ExtensionHost::playbackArtworkChanged, this, &SnapshotPublisher::publish);
+    m_nativeConns.push_back(core.extensionHost()->playbackArtworkChanged.connectScoped(alive, pub));
     connect(core.scanService(), &ScanService::busyChanged, this, &SnapshotPublisher::publish);
     connect(core.analysisService(), &AnalysisService::statusChanged, this, &SnapshotPublisher::publish);
     connect(core.analysisService(), &AnalysisService::semanticModelProgress, this, &SnapshotPublisher::publish);

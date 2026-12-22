@@ -596,7 +596,8 @@ struct IsolatedPair {
     {
         const std::string id = cmd.id;
         std::optional<domain::CoreResult<domain::CoreCommandOutcome>> res;
-        const auto req = owner.submit(ctx, std::move(cmd), [&](auto r) { res = std::move(r); });
+        const auto req = owner.submit(owner.aliveToken(), std::move(cmd), [&](auto r) { res = std::move(r); });
+        Q_UNUSED(ctx);
         if (!req) {
             qWarning("submitSync(%s) submit failed: %s", id.c_str(), req.error().detail.c_str());
             return false;
@@ -617,7 +618,8 @@ struct IsolatedPair {
     static bool submitListenSync(domain::DomainCoordinator &owner, QObject *ctx, domain::ListenCommand cmd)
     {
         std::optional<domain::CoreResult<domain::NativeListenOutcome>> res;
-        const auto req = owner.submit(ctx, std::move(cmd), [&](auto r) { res = std::move(r); });
+        const auto req = owner.submit(owner.aliveToken(), std::move(cmd), [&](auto r) { res = std::move(r); });
+        Q_UNUSED(ctx);
         if (!req) {
             qWarning("submitListenSync submit failed: %s", req.error().detail.c_str());
             return false;
@@ -633,7 +635,8 @@ struct IsolatedPair {
     static bool exportSync(domain::DomainCoordinator &owner, QObject *ctx, domain::ExportPortable cmd)
     {
         std::optional<domain::CoreResult<domain::PairedCut>> res;
-        if (!owner.submit(ctx, std::move(cmd), [&](auto r) { res = std::move(r); })) return false;
+        if (!owner.submit(owner.aliveToken(), std::move(cmd), [&](auto r) { res = std::move(r); })) return false;
+        Q_UNUSED(ctx);
         return QTest::qWaitFor([&] { return res.has_value(); }, 15000) && res->has_value();
     }
 };

@@ -3,12 +3,11 @@
 #include "scrobble/BackfillParse.h"
 
 #include "core/FoldKey.h"
+#include "core/QtEventLoopBridge.h"
 #include "native/Fs.h"
 #include "native/Log.h"
 
-#include <QMetaObject>
 #include <QSet>
-#include <QTimer>
 
 #include <algorithm>
 #include <chrono>
@@ -61,12 +60,12 @@ bool ScrobbleBackfill::clearCompletedMarker(ListenHistoryStore &history, const Q
     return false;
 }
 
-ScrobbleBackfill::ScrobbleBackfill(QObject *parent)
-    : QObject(parent)
+ScrobbleBackfill::ScrobbleBackfill(muzaiten::native::EventLoop *loop)
+    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    , m_timer(*m_loop)
 {
-    m_timer = new QTimer(this);
-    m_timer->setSingleShot(true);
-    connect(m_timer, &QTimer::timeout, this, [this]() {
+    m_timer.setSingleShot(true);
+    m_timer.onTimeout([this]() {
         if (m_aborting) {
             return;
         }
@@ -80,7 +79,14 @@ ScrobbleBackfill::ScrobbleBackfill(QObject *parent)
 
 ScrobbleBackfill::~ScrobbleBackfill()
 {
+    m_alive.invalidate();
+    m_timer.stop();
     m_http.shutdown();
+}
+
+void ScrobbleBackfill::post(muzaiten::native::EventLoop::Task fn)
+{
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), std::move(fn));
 }
 
 QString ScrobbleBackfill::foldedArtistTitleKey(const QString &artist, const QString &title)
@@ -157,7 +163,7 @@ bool ScrobbleBackfill::beginJob(Job job, const StoreFile &history)
 
 void ScrobbleBackfill::endJob()
 {
-    m_timer->stop();
+    m_timer.stop();
     m_job = Job::None;
     m_aborting = false;
     m_inFlightRequest = 0;
@@ -187,7 +193,7 @@ void ScrobbleBackfill::finishFailed(const QString &message)
 {
     const QString source = sourceName();
     endJob();
-    emit failed(source, message);
+    failed(source, message);
 }
 
 int ScrobbleBackfill::retryDelayMs(int attempt)
@@ -233,15 +239,15 @@ void ScrobbleBackfill::sendGet(muzaiten::native::HttpRequest request,
     const quint64 jobId = m_jobId;
     m_inFlightRequest = m_http.send(
         std::move(request),
-        [this, jobId, handler = std::move(handler)](muzaiten::native::HttpResponse resp) mutable {
-            QMetaObject::invokeMethod(
-                this,
+        [this, loop = m_loop, alive = m_alive.token(), jobId, handler = std::move(handler)](
+            muzaiten::native::HttpResponse resp) mutable {
+            muzaiten::native::postGuarded(
+                *loop, alive,
                 [this, jobId, resp = std::move(resp), handler = std::move(handler)]() {
                     if (jobId != m_jobId || m_inFlightRequest == 0) return;
                     m_inFlightRequest = 0;
                     handler(resp);
-                },
-                Qt::QueuedConnection);
+                });
         });
     if (m_inFlightRequest == 0) {
         finishFailed(QStringLiteral("aborted"));
@@ -254,7 +260,7 @@ void ScrobbleBackfill::abort()
         return;
     }
     m_aborting = true;
-    m_timer->stop();
+    m_timer.stop();
     if (m_inFlightRequest != 0) {
         m_http.cancel(m_inFlightRequest);
         return;
@@ -268,15 +274,15 @@ void ScrobbleBackfill::startListenBrainzImport(const QString &token, const Store
                                                const LibraryIndex &index, ScrobblePermit permit)
 {
     if (!scrobbleCurrent(permit)) {
-        emit failed(ListenHistoryStore::ListenBrainz, QStringLiteral("aborted"));
+        failed(ListenHistoryStore::ListenBrainz, QStringLiteral("aborted"));
         return;
     }
     if (m_job != Job::None) {
-        emit failed(ListenHistoryStore::ListenBrainz, QStringLiteral("backfill already running"));
+        failed(ListenHistoryStore::ListenBrainz, QStringLiteral("backfill already running"));
         return;
     }
     if (token.trimmed().isEmpty()) {
-        emit failed(ListenHistoryStore::ListenBrainz, QStringLiteral("missing ListenBrainz token"));
+        failed(ListenHistoryStore::ListenBrainz, QStringLiteral("missing ListenBrainz token"));
         return;
     }
     beginJob(Job::ListenBrainz, history);
@@ -441,7 +447,7 @@ void ScrobbleBackfill::handleListenBrainzPage(const muzaiten::native::HttpRespon
                 muzaiten::native::logWarn("muzaiten.backfill",
                     muzaiten::native::formatLogString(
                         "ListenBrainz rate-limited the import (HTTP 429); waiting %d s", delay / 1000));
-                m_timer->start(delay);
+                m_timer.start(delay);
                 return;
             }
             setMetaValue(OldestTsMetaKey, QString::number(m_lbCursor));
@@ -456,7 +462,7 @@ void ScrobbleBackfill::handleListenBrainzPage(const muzaiten::native::HttpRespon
                 muzaiten::native::formatLogString(
                     "ListenBrainz page failed (HTTP %d, %s); retry in %d ms",
                     httpStatus, qPrintable(errorText), delay));
-            m_timer->start(delay);
+            m_timer.start(delay);
             return;
         }
         setMetaValue(OldestTsMetaKey, QString::number(m_lbCursor));
@@ -535,7 +541,7 @@ void ScrobbleBackfill::finishListenBrainzPage(int processed, int insertedThisPag
         return;
     }
     m_lbCursor = next;
-    emit progress(ListenHistoryStore::ListenBrainz, m_processed, m_inserted, m_lbCursor, m_lbTotalListens);
+    progress(ListenHistoryStore::ListenBrainz, m_processed, m_inserted, m_lbCursor, m_lbTotalListens);
 
     // Incremental refresh may stop once it reaches a full page of known history.
     if (m_lbEarlyStopAllowed && insertedThisPage == 0 && processed >= kListensPerPage) {
@@ -543,7 +549,7 @@ void ScrobbleBackfill::finishListenBrainzPage(int processed, int insertedThisPag
         return;
     }
 
-    m_timer->start(nextDelay);
+    m_timer.start(nextDelay);
 }
 
 void ScrobbleBackfill::finishListenBrainzImport(bool reachedKnownHistory)
@@ -559,7 +565,7 @@ void ScrobbleBackfill::finishListenBrainzImport(bool reachedKnownHistory)
     endJob();
     const QString message = reachedKnownHistory ? QStringLiteral("imported %1 observations (reached known history)")
                                                : QStringLiteral("imported %1 observations");
-    emit finished(ListenHistoryStore::ListenBrainz, processed, inserted, total, message.arg(inserted));
+    finished(ListenHistoryStore::ListenBrainz, processed, inserted, total, message.arg(inserted));
 }
 
 // --- Last.fm -------------------------------------------------------------
@@ -568,11 +574,11 @@ void ScrobbleBackfill::startLastFmCountSync(const QString &apiKey, const QString
                                             const StoreFile &history, const LibraryIndex &index)
 {
     if (m_job != Job::None) {
-        emit failed(ListenHistoryStore::LastFm, QStringLiteral("backfill already running"));
+        failed(ListenHistoryStore::LastFm, QStringLiteral("backfill already running"));
         return;
     }
     if (apiKey.trimmed().isEmpty() || username.trimmed().isEmpty()) {
-        emit failed(ListenHistoryStore::LastFm, QStringLiteral("missing Last.fm credentials"));
+        failed(ListenHistoryStore::LastFm, QStringLiteral("missing Last.fm credentials"));
         return;
     }
     beginJob(Job::LastFm, history);
@@ -651,7 +657,7 @@ void ScrobbleBackfill::handleLastFmPage(const muzaiten::native::HttpResponse &re
                 muzaiten::native::formatLogString(
                     "Last.fm page failed (HTTP %d, %s); retry in %d ms",
                     httpStatus, qPrintable(errorText), delay));
-            m_timer->start(delay);
+            m_timer.start(delay);
             return;
         }
         finishFailed(QStringLiteral("Last.fm sync failed after %1 retries (last: HTTP %2, %3)")
@@ -698,7 +704,7 @@ void ScrobbleBackfill::finishLastFmPage(int processed, int inserted, qint64 now)
 {
     m_processed += processed;
     m_inserted += inserted;
-    emit progress(ListenHistoryStore::LastFm, m_processed, m_inserted, 0, 0);
+    progress(ListenHistoryStore::LastFm, m_processed, m_inserted, 0, 0);
 
     // Done when the last page was reached (or the page carried no tracks).
     if (processed == 0 || (m_lfTotalPages > 0 && m_lfPage >= m_lfTotalPages)) {
@@ -707,11 +713,11 @@ void ScrobbleBackfill::finishLastFmPage(int processed, int inserted, qint64 now)
         const int totalProcessed = m_processed;
         const int totalInserted = m_inserted;
         endJob();
-        emit finished(source, totalProcessed, totalInserted, 0,
+        finished(source, totalProcessed, totalInserted, 0,
                       QStringLiteral("synced %1 playcount baselines").arg(totalInserted));
         return;
     }
 
     ++m_lfPage;
-    m_timer->start(kMinRequestGapMs);
+    m_timer.start(kMinRequestGapMs);
 }

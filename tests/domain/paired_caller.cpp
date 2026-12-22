@@ -54,14 +54,14 @@ template<class Outcome>
 Outcome submit(DomainCoordinator &owner, auto command)
 {
     return take(await<CoreResult<Outcome>>([&](auto reply) {
-        take(owner.submit(nullptr, std::move(command), std::move(reply)));
+        take(owner.submit({}, std::move(command), std::move(reply)));
     }));
 }
 
 PairedCut read(DomainCoordinator &owner, DomainCoordinator::Scan scan = {})
 {
     return take(await<CoreResult<PairedCut>>([&](auto reply) {
-        take(owner.readPair(nullptr, std::move(scan), std::move(reply)));
+        take(owner.readPair({}, std::move(scan), std::move(reply)));
     }));
 }
 
@@ -230,8 +230,8 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
         if (!submitted && atSecondPin) {
             submitted = true;
             submittedAt = std::chrono::steady_clock::now();
-            take(owner.submit(nullptr, CoreCommand{"post-cut-core", std::move(batch), {}}, wrote));
-            take(owner.submit(nullptr, ListenCommand{newListen, oldRecording, at, {}, {}}, wrote));
+            take(owner.submit({}, CoreCommand{"post-cut-core", std::move(batch), {}}, wrote));
+            take(owner.submit({}, ListenCommand{newListen, oldRecording, at, {}, {}}, wrote));
             return;
         }
         if (submitted && !pinReleased && std::chrono::steady_clock::now() - submittedAt > 25ms) {
@@ -249,10 +249,10 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
     bool queuedPostCutObserved = true;
     constexpr int maxQueuedReads = 16;
     const auto cut = take(await<CoreResult<PairedCut>>([&](auto done) {
-        take(owner.readPair(nullptr, [&](const PairedRead &pair, const auto &stop) -> CoreResult<void> {
-            QMetaObject::invokeMethod(&owner, [&] {
+        take(owner.readPair({}, [&](const PairedRead &pair, const auto &stop) -> CoreResult<void> {
+            QMetaObject::invokeMethod(QCoreApplication::instance(), [&] {
                 for (int i = 0; i < maxQueuedReads; ++i) {
-                    auto req = owner.readPair(nullptr,
+                    auto req = owner.readPair({},
                         [&, i](const PairedRead &queuedPair, const auto &) -> CoreResult<void> {
                             queuedOrder.push_back(i);
                             if (!take(queuedPair.core.find(newRecording)) || !take(queuedPair.history.find(newListen)))
@@ -267,7 +267,7 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
                     require(req.has_value(), "Queued readPair within maxPending should be admitted");
                     if (i == 1) req->cancel();
                 }
-                const auto overflow = owner.readPair(nullptr, {}, {});
+                const auto overflow = owner.readPair({}, {}, {});
                 require(!overflow && overflow.error().code == CoreErrorCode::Busy,
                     "Concurrent full scan beyond pending limit should be bounded");
             }, Qt::QueuedConnection);
@@ -287,8 +287,8 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
         }, std::move(done)));
     }));
     await<bool>([&](auto done) {
-        auto *wait = new QTimer(&owner);
-        QObject::connect(wait, &QTimer::timeout, &owner, [&, wait, done] {
+        auto *wait = new QTimer(QCoreApplication::instance());
+        QObject::connect(wait, &QTimer::timeout, [&, wait, done] {
             if (queuedCompleted < maxQueuedReads) return;
             wait->stop();
             wait->deleteLater();
@@ -308,16 +308,17 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
 
 void cancelCross(DomainCoordinator &owner, std::string mode, MixedObservation body)
 {
-    auto requester = std::make_unique<QObject>();
+    auto requester = std::make_unique<muzaiten::native::AliveGuard>();
     const auto result = await<bool>([&](auto done) {
-        auto request = take(owner.submit(requester.get(), CrossStoreCommand{"observation", std::move(body)}, [&, done](auto reply) {
+        auto request = take(owner.submit(requester->token(), CrossStoreCommand{"observation", std::move(body)}, [&, done](auto reply) {
             if (mode == "early") done(!reply && reply.error().code == CoreErrorCode::Cancelled);
             else done(reply.has_value() && !reply->quarantine);
         }));
-        auto *timer = new QTimer(&owner);
-        QObject::connect(timer, &QTimer::timeout, &owner, [&, timer, request, done] {
+        auto *timer = new QTimer(QCoreApplication::instance());
+        QObject::connect(timer, &QTimer::timeout, [&, timer, request, done] {
             if (!atIntent) return;
             timer->stop();
+            timer->deleteLater();
             request.cancel();
             if (mode == "lost") {
                 requester.reset();
@@ -339,8 +340,8 @@ void countOverlap(DomainCoordinator &owner, const std::string &id, std::string_v
     std::uint64_t first = 0, pinned = 0, latest = 0;
     const auto old = read(owner, [&](const PairedRead &pair, const auto &stop) -> CoreResult<void> {
         first = take(pair.count(selection, recording, stop)).buckets.counted;
-        QMetaObject::invokeMethod(&owner, [&owner, id, body = std::move(body), written, accepted]() mutable {
-            auto submitted = owner.submit(nullptr, CrossStoreCommand{id, std::move(body)}, [written, accepted](auto result) {
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [&owner, id, body = std::move(body), written, accepted]() mutable {
+            auto submitted = owner.submit({}, CrossStoreCommand{id, std::move(body)}, [written, accepted](auto result) {
                 *accepted = std::move(result);
                 written->release();
             });
@@ -371,7 +372,7 @@ void cancelDerived(DomainCoordinator &owner, std::string listen, std::string rec
     pauseDerived = true;
     QTimer timer;
     const auto cancelled = await<CoreResult<PairedCut>>([&](auto done) {
-        const auto request = take(owner.readPair(nullptr, {}, std::move(done)));
+        const auto request = take(owner.readPair({}, {}, std::move(done)));
         QObject::connect(&timer, &QTimer::timeout, [&, request] {
             if (!atDerived) return;
             timer.stop();
@@ -402,13 +403,13 @@ void closeWhileScanning(DomainCoordinator &owner)
     bool sawCancellation = false;
     QTimer timer;
     await<bool>([&](auto done) {
-        take(owner.readPair(nullptr, [&](const PairedRead &, const auto &stop) -> CoreResult<void> {
+        take(owner.readPair({}, [&](const PairedRead &, const auto &stop) -> CoreResult<void> {
             entered = true;
             while (!stop()) std::this_thread::sleep_for(1ms);
             sawCancellation = true;
             return {};
         }, {}));
-        QObject::connect(&timer, &QTimer::timeout, &owner, [&, done] {
+        QObject::connect(&timer, &QTimer::timeout, [&, done] {
             if (!entered) return;
             timer.stop();
             owner.close([done] { done(true); });
@@ -430,7 +431,7 @@ void retryWitness(DomainCoordinator &owner, const HistoryPath &path, const std::
     ListenCommand command{std::move(listen), std::move(recording), at, {}, {}};
     command.association.emplace("example.native", "synthetic-session", command.recording, "synthetic-occurrence", "account-a");
     const auto failed = await<CoreResult<NativeListenOutcome>>([&](auto done) {
-        take(owner.submit(nullptr, command, std::move(done)));
+        take(owner.submit({}, command, std::move(done)));
     });
     std::filesystem::remove(witness);
     std::filesystem::rename(saved, witness);
@@ -451,7 +452,7 @@ void retryWitness(DomainCoordinator &owner, const HistoryPath &path, const std::
         "An exact retry republished a retired association");
     command.association->connection = "account-b";
     const auto changed = await<CoreResult<NativeListenOutcome>>([&](auto done) {
-        take(owner.submit(nullptr, command, std::move(done)));
+        take(owner.submit({}, command, std::move(done)));
     });
     require(!changed && changed.error().code == CoreErrorCode::Rejected,
         "A changed association was treated as an exact retry");
@@ -489,7 +490,7 @@ void blockedWitness(DomainCoordinator &owner, const HistoryPath &path, const std
             batch.records.push_back({RecordKind::Recording, encodeRecord(body)});
         }
         const auto unwitnessed = await<CoreResult<CoreCommandOutcome>>([&](auto done) {
-            take(owner.submit(nullptr, CoreCommand{"unwitnessed-recording", std::move(batch), {}}, std::move(done)));
+            take(owner.submit({}, CoreCommand{"unwitnessed-recording", std::move(batch), {}}, std::move(done)));
         });
         require(!unwitnessed && take(take(CoreStore::open(path.corePath())).find(recording)).has_value(),
             "Core write did not commit behind the blocked witness");
@@ -501,11 +502,11 @@ void blockedWitness(DomainCoordinator &owner, const HistoryPath &path, const std
         }
     }
     const auto outcome = await<CoreResult<NativeListenOutcome>>([&](auto done) {
-        take(owner.submit(nullptr, command, std::move(done)));
+        take(owner.submit({}, command, std::move(done)));
     });
     const bool held = take(take(HistoryStore::open(path)).find(listen)).has_value();
     const auto cut = await<CoreResult<PairedCut>>([&](auto done) {
-        take(owner.readPair(nullptr, {}, std::move(done)));
+        take(owner.readPair({}, {}, std::move(done)));
     });
     unblock();
     if (mode == "unwitnessed-core")
@@ -552,7 +553,7 @@ int run(int argc, char **argv)
         require(argc == 6, "Expected portable input and playlist");
         pausePortableStage = true;
         std::optional<CoreResult<PortableImportOutcome>> outcome;
-        auto pending = take(owner->submit(nullptr, ImportPortable{argv[4], {}},
+        auto pending = take(owner->submit({}, ImportPortable{argv[4], {}},
             [&](auto result) { outcome = std::move(result); }));
         QTimer resume;
         resume.setInterval(2);
@@ -605,7 +606,7 @@ int run(int argc, char **argv)
         std::cout << "core " << *result.acceptedFrontier << ' ' << result.replayed << '\n';
         if (op == "transient") {
             const auto caught = await<CoreResult<PairedCut>>([&](auto done) {
-                take(owner->readPair(nullptr, {}, std::move(done)));
+                take(owner->readPair({}, {}, std::move(done)));
             });
             require(!caught && caught.error().code == CoreErrorCode::Storage, "Transient drain claimed a complete cut");
         }
@@ -613,7 +614,7 @@ int run(int argc, char **argv)
         require(argc == 5, "Expected origin");
         std::size_t acknowledged = 0;
         for (const auto decision : {UserTrust::Grant, UserTrust::Revoke})
-            take(owner->submit(nullptr, CoreCommand{decision == UserTrust::Grant ? "first" : "second",
+            take(owner->submit({}, CoreCommand{decision == UserTrust::Grant ? "first" : "second",
                 SetOriginTrust{argv[4], decision}, {}}, [&](auto result) {
                 take(std::move(result));
                 ++acknowledged;
@@ -686,10 +687,10 @@ int run(int argc, char **argv)
         retryWitness(*owner, path, argv[1], argv[2], argv[4], argv[5]);
     } else if (op == "failed-first-pin" || op == "failed-pin" || op == "cancel-pin"
         || op == "drop-pin" || op == "close-pin") {
-        auto interest = std::make_unique<QObject>();
+        auto interest = std::make_unique<muzaiten::native::AliveGuard>();
         bool scanRan = false;
         if (op == "drop-pin" || op == "close-pin") {
-            auto attempt = take(owner->readPair(interest.get(), [&](const auto &, const auto &) -> CoreResult<void> {
+            auto attempt = take(owner->readPair(interest->token(), [&](const auto &, const auto &) -> CoreResult<void> {
                 scanRan = true;
                 return {};
             }, [](auto) {}));
@@ -698,7 +699,7 @@ int run(int argc, char **argv)
             else owner->close();
         } else {
             const auto failed = await<CoreResult<PairedCut>>([&](auto done) {
-                auto request = take(owner->readPair(nullptr, {}, std::move(done)));
+                auto request = take(owner->readPair({}, {}, std::move(done)));
                 if (op == "cancel-pin") request.cancel();
             });
             require(!failed, "Failed or cancelled pin returned a cut");

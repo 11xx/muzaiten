@@ -1377,7 +1377,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
 
 }
 
-CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requester, fs::path directory,
+CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, muzaiten::native::AliveToken requester, fs::path directory,
     CheckpointMode mode, std::function<void(CoreResult<CheckpointOutcome>)> reply, CheckpointLimits limits,
     CheckpointProgress progress, std::optional<CheckpointDirectoryIdentity> expectedDirectory)
 {
@@ -1423,7 +1423,7 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
         }, mode == CheckpointMode::Compact ? PairReadAccounting::Timing : PairReadAccounting::WalGrowth);
 }
 
-CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, QObject *requester, fs::path outputFile,
+CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, muzaiten::native::AliveToken requester, fs::path outputFile,
     std::function<void(CoreResult<CheckpointFileExportOutcome>)> reply, CheckpointLimits limits)
 {
     struct Export {

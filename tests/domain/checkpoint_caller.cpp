@@ -64,7 +64,7 @@ CoreResult<T> await(Start start)
 template<class T, class Command>
 T submit(DomainCoordinator &owner, Command command)
 {
-    return take(await<T>([&](auto done) { take(owner.submit(&owner, std::move(command), std::move(done))); }));
+    return take(await<T>([&](auto done) { take(owner.submit(owner.aliveToken(), std::move(command), std::move(done))); }));
 }
 
 Value number(std::uint64_t n) { return {n}; }
@@ -239,7 +239,7 @@ CheckpointOutcome concurrent(DomainCoordinator &owner, const std::filesystem::pa
     if (mode == "scratch-limit") limits.scratchBytes = 4 * 1024;
     if (mode == "byte-limit") limits.serializedBytes = 0;
     auto outcome = await<CheckpointOutcome>([&](auto done) {
-        request = take(checkpoint(owner, &owner, directory, CheckpointMode::Advance, std::move(done), limits,
+        request = take(checkpoint(owner, owner.aliveToken(), directory, CheckpointMode::Advance, std::move(done), limits,
             [&](CheckpointPhase phase) {
                 if (mode == "sync-error" && phase == CheckpointPhase::ManifestVisible) {
                     for (const auto &entry : std::filesystem::directory_iterator(directory)) {
@@ -256,7 +256,7 @@ CheckpointOutcome concurrent(DomainCoordinator &owner, const std::filesystem::pa
                     require(::setrlimit(RLIMIT_FSIZE, &fileLimit) == 0, "Cannot inject a full destination");
                 }
                 if (phase != CheckpointPhase::Pinned || (mode != "race" && mode != "wal-limit" && mode != "cancel")) return;
-                QMetaObject::invokeMethod(&owner, [&] {
+                QMetaObject::invokeMethod(QCoreApplication::instance(), [&] {
                     start = std::chrono::steady_clock::now();
                     if (mode == "cancel") {
                         request->cancel();
@@ -281,8 +281,8 @@ CheckpointOutcome concurrent(DomainCoordinator &owner, const std::filesystem::pa
                         rows.push_back(recording("recording_00000000000000000000000003", "Concurrent edit"));
                     }
                     const auto command = mode == "wal-limit" ? "concurrent-wal-grow" : "concurrent-append";
-                    take(owner.submit(&owner, admit(command, std::move(rows)), acknowledged));
-                    take(owner.submit(&owner, listen(20), acknowledged));
+                    take(owner.submit(owner.aliveToken(), admit(command, std::move(rows)), acknowledged));
+                    take(owner.submit(owner.aliveToken(), listen(20), acknowledged));
                 }, Qt::QueuedConnection);
                 require(resume.tryAcquire(1, 15'000), "Paired writer did not complete while snapshots were pinned");
             }));
@@ -326,7 +326,7 @@ void seedHistory(DomainCoordinator &owner, const HistoryInstallation &meta, std:
         batch.push_back({Listen, encodeRecord(body)});
         if (batch.size() < 2048 && n + 1 != total) continue;
         take(await<HistoryCommit>([&](auto done) {
-            take(owner.appendHistoryObservations(&owner, std::move(batch), std::move(done)));
+            take(owner.appendHistoryObservations(owner.aliveToken(), std::move(batch), std::move(done)));
         }));
         batch.clear();
     }
@@ -339,14 +339,14 @@ void bench(DomainCoordinator &owner, const std::filesystem::path &directory, uns
     std::uint64_t sequence = 1'000'000;
     std::vector<CheckpointOutcome> completed;
     bool measure = false, pending = false;
-    QObject requester;
+    muzaiten::native::AliveGuard requester;
     QTimer timer;
     timer.setInterval(5);
-    QObject::connect(&timer, &QTimer::timeout, &owner, [&] {
+    QObject::connect(&timer, &QTimer::timeout, [&] {
         if (pending) return;
         const auto start = Clock::now();
         pending = true;
-        take(owner.submit(&requester, listen(sequence++), [&, start](auto reply) {
+        take(owner.submit(requester.token(), listen(sequence++), [&, start](auto reply) {
             take(std::move(reply));
             pending = false;
             if (measure) samples.push_back(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
@@ -372,7 +372,7 @@ void bench(DomainCoordinator &owner, const std::filesystem::path &directory, uns
     for (unsigned i = 0; i < runs; ++i) {
         const auto started = Clock::now();
         auto saved = take(await<CheckpointOutcome>([&](auto done) {
-            take(checkpoint(owner, &owner, directory, CheckpointMode::Advance, std::move(done)));
+            take(checkpoint(owner, owner.aliveToken(), directory, CheckpointMode::Advance, std::move(done)));
         }));
         const auto ended = Clock::now();
         require(saved.published, "Continuous mutation run did not publish a generation");
@@ -771,19 +771,19 @@ int run(int argc, char **argv)
     } else if (command == "rollover") {
         require(argc == 5, "Expected output folder");
         const auto outcome = take(await<CheckpointOutcome>([&](auto done) {
-            take(checkpoint(*owner, owner.get(), argv[4], CheckpointMode::Rollover, std::move(done)));
+            take(checkpoint(*owner, owner->aliveToken(), argv[4], CheckpointMode::Rollover, std::move(done)));
         }));
         std::cout << (outcome.published ? "published" : "reused") << ' ' << outcome.manifest.segments.size() << '\n';
     } else if (command == "export-file") {
         require(argc == 5, "Expected export file");
         take(await<CheckpointFileExportOutcome>([&](auto done) {
-            take(exportCheckpointFile(*owner, owner.get(), argv[4], std::move(done)));
+            take(exportCheckpointFile(*owner, owner->aliveToken(), argv[4], std::move(done)));
         }));
     } else if (command == "interrupt" || command == "pause") {
         require(argc == 6, "Expected interruption folder and phase");
         const auto phase = static_cast<CheckpointPhase>(std::stoi(argv[5]));
         take(await<CheckpointOutcome>([&](auto done) {
-            take(checkpoint(*owner, owner.get(), argv[4], CheckpointMode::Advance, std::move(done), {},
+            take(checkpoint(*owner, owner->aliveToken(), argv[4], CheckpointMode::Advance, std::move(done), {},
                 [phase, command](CheckpointPhase at) {
                     if (at != phase) return;
                     if (command == "interrupt") ::kill(::getpid(), SIGKILL);

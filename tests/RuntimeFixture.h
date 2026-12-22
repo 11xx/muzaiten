@@ -99,7 +99,7 @@ public:
                 result->done = true;
                 return;
             }
-            writer->flush(&core, [result](bool ok) { result->ok = ok; result->done = true; });
+            writer->flush(core.aliveToken(), [result](bool ok) { result->ok = ok; result->done = true; });
         });
         return QTest::qWaitFor([result] { return result->done; }, timeoutMs) && result->ok && drain(timeoutMs);
     }

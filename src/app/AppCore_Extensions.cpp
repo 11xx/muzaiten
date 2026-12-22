@@ -751,7 +751,7 @@ void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, Lo
             CoreCommand command{muzaiten::native::randomUuidV4(),
                 std::move(*prepared->command), {}};
             prepared->command.reset();
-            const auto sent = m_catalogueOwner->submit(this, std::move(command),
+            const auto sent = m_catalogueOwner->submit(m_alive.token(), std::move(command),
                 [this, state, liveStep, finish, idx, prepared = std::move(*prepared)](CoreResult<CoreCommandOutcome> outcome) mutable {
                     state->cancelWatcher.disconnect();
                     state->activeRequest.reset();
@@ -1042,7 +1042,7 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
 
                 auto &item = (*prepared)[index];
                 CoreCommand cmd{muzaiten::native::randomUuidV4(), *item.command, {}};
-                const auto sent = m_catalogueOwner->submit(this, std::move(cmd),
+                const auto sent = m_catalogueOwner->submit(m_alive.token(), std::move(cmd),
                     [life, prepared, index, pump](CoreResult<CoreCommandOutcome> outcome) {
                         if (!life) {
                             *pump = {};
@@ -1289,7 +1289,7 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
         m_enrichedExtensionObservationKeys.clear();
     }
     m_enrichedExtensionObservationKeys.insert(key);
-    (void)m_catalogueOwner->submit(this, CoreCommand{
+    (void)m_catalogueOwner->submit(m_alive.token(), CoreCommand{
         muzaiten::native::randomUuidV4(),
         std::move(*prepared), {}}, {});
 }

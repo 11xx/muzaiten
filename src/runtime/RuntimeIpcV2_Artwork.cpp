@@ -4557,7 +4557,7 @@ void RuntimeIpcV2::flushSignedArtworkObservationsNow()
     m_artworkObservationSubmitInFlight = true;
     const QPointer<RuntimeIpcV2> guard(this);
     (void)m_core.m_catalogueOwner->submit(
-        this,
+        m_alive.token(),
         muzaiten::domain::CoreCommand{
             mintUuidString().toStdString(),
             std::move(batch),
@@ -4608,7 +4608,7 @@ void RuntimeIpcV2::shutdownArtworkSigning()
         }
         if (!batch.observations.empty()) {
             (void)m_core.m_catalogueOwner->submit(
-                this,
+                m_alive.token(),
                 muzaiten::domain::CoreCommand{
                     mintUuidString().toStdString(),
                     std::move(batch),

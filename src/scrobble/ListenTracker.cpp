@@ -1,5 +1,6 @@
 #include "scrobble/ListenTracker.h"
 
+#include "core/QtEventLoopBridge.h"
 #include "native/Json.h"
 
 #include <algorithm>
@@ -37,12 +38,11 @@ bool parseStrictIntegralRange(const muzaiten::native::Json &obj, std::string_vie
 
 } // namespace
 
-ListenTracker::ListenTracker(QObject *parent)
-    : QObject(parent)
+ListenTracker::ListenTracker(muzaiten::native::EventLoop *loop)
+    : m_progressTimer(loop != nullptr ? *loop : muzaiten::core::currentOrQtBridgedEventLoop())
 {
-    m_progressTimer = new QTimer(this);
-    m_progressTimer->setInterval(1000);
-    connect(m_progressTimer, &QTimer::timeout, this, &ListenTracker::checkListenProgress);
+    m_progressTimer.setInterval(1000);
+    m_progressTimer.onTimeout([this]() { checkListenProgress(); });
 }
 
 QString ListenTracker::thresholdSettingKey()
@@ -137,7 +137,7 @@ void ListenTracker::trackStarted(const Track &track)
     m_requiredMs = requiredListenMs(track, m_activePolicy);
     m_accumulatedMs = 0;
     m_segmentTimer.restart();
-    m_progressTimer->start();
+    m_progressTimer.start();
 }
 
 void ListenTracker::resumeTrack(const Track &track, qint64 elapsedMs, bool playing)
@@ -169,9 +169,9 @@ void ListenTracker::resumeTrack(const Track &track, qint64 elapsedMs, bool playi
     m_segmentTimer.restart();
 
     if (m_playing && !m_listenReached) {
-        m_progressTimer->start();
+        m_progressTimer.start();
     } else {
-        m_progressTimer->stop();
+        m_progressTimer.stop();
     }
 }
 
@@ -189,9 +189,9 @@ void ListenTracker::playbackStateChanged(bool playing)
 
     m_playing = playing;
     if (m_playing && !m_listenReached) {
-        m_progressTimer->start();
+        m_progressTimer.start();
     } else {
-        m_progressTimer->stop();
+        m_progressTimer.stop();
     }
 }
 
@@ -225,8 +225,8 @@ void ListenTracker::checkListenProgress()
 
     if (playedMs() >= m_requiredMs) {
         m_listenReached = true;
-        m_progressTimer->stop();
-        emit listenReached(m_currentTrack, m_startedAtSecs);
+        m_progressTimer.stop();
+        listenReached(m_currentTrack, m_startedAtSecs);
     }
 }
 

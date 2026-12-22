@@ -1,5 +1,6 @@
 #include "extensions/ExtensionOutbox.h"
 
+#include "core/QtEventLoopBridge.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/SqliteDb.h"
@@ -7,13 +8,12 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QPointer>
-#include <QThread>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <pthread.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -74,16 +74,16 @@ QString storeError(bool ok)
 }
 
 template<typename Callback, typename... Args>
-void complete(QObject *context, Callback done, Args... args)
+void complete(muzaiten::native::EventLoop &loop, muzaiten::native::AliveToken alive, Callback done, Args... args)
 {
-    QMetaObject::invokeMethod(context, [done = std::move(done), ... values = std::move(args)]() mutable {
+    muzaiten::native::postGuarded(loop, std::move(alive), [done = std::move(done), ... values = std::move(args)]() mutable {
         if (done) done(std::move(values)...);
-    }, Qt::QueuedConnection);
+    });
 }
 
 } // namespace
 
-class ExtensionOutbox::Worker final : public QObject {
+class ExtensionOutbox::Worker final {
 public:
     explicit Worker(QString file) : path(std::move(file)) {}
     QString path;
@@ -97,7 +97,7 @@ public:
         ready = false;
         db.close();
     }
-    ~Worker() override { close(); }
+    ~Worker() { close(); }
 
     bool exec(std::string_view sql) { return db.exec(sql).has_value(); }
 
@@ -781,75 +781,105 @@ public:
     }
 };
 
-ExtensionOutbox::ExtensionOutbox(QString path, QObject *parent)
-    : QObject(parent), m_worker(new Worker(std::move(path))), m_thread(new QThread)
+ExtensionOutbox::ExtensionOutbox(QString path, muzaiten::native::EventLoop *ownerLoop)
+    : m_ownerLoop(ownerLoop != nullptr ? ownerLoop : &muzaiten::core::currentOrQtBridgedEventLoop()),
+      m_worker(std::make_unique<Worker>(std::move(path)))
 {
-    m_thread->setObjectName(QStringLiteral("extension-outbox"));
-    m_worker->moveToThread(m_thread);
-    connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
-    connect(m_thread, &QThread::finished, this, [this] {
-        m_thread->wait();
-        m_stopped = true;
-        auto callbacks = std::exchange(m_stopCallbacks, {});
-        for (auto &callback : callbacks) callback();
+    m_workerThread = std::jthread([this]() {
+        ::pthread_setname_np(::pthread_self(), "extension-outbox");
+        m_workerLoop.run();
+        m_worker->close();
+        QVector<std::function<void()>> callbacks;
+        {
+            std::scoped_lock lock(m_stopMutex);
+            m_stopped = true;
+            callbacks = std::exchange(m_stopCallbacks, {});
+        }
+        if (!callbacks.empty() && m_alive.token().alive()) {
+            muzaiten::native::postGuarded(*m_ownerLoop, m_alive.token(),
+                                          [this, callbacks = std::move(callbacks)]() mutable {
+                if (m_workerThread.joinable() && std::this_thread::get_id() != m_workerThread.get_id()) {
+                    m_workerThread.join();
+                }
+                for (auto &callback : callbacks) {
+                    if (callback) callback();
+                }
+            });
+        }
     });
-    connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
-    m_thread->start();
 }
 
 ExtensionOutbox::~ExtensionOutbox()
 {
-    if (m_thread) {
-        m_thread->disconnect(this);
+    m_alive.invalidate();
+    bool needQuit = false;
+    {
+        std::scoped_lock lock(m_stopMutex);
         if (!m_closed) {
             m_closed = true;
-            auto *worker = m_worker;
-            QMetaObject::invokeMethod(worker, [worker] {
-                worker->close();
-                QThread::currentThread()->quit();
-            }, Qt::QueuedConnection);
-        }
-        if (m_thread->isRunning()) {
-            m_thread->wait(5000);
+            needQuit = !m_stopped;
         }
     }
+    if (needQuit) {
+        auto *worker = m_worker.get();
+        auto *loop = &m_workerLoop;
+        m_workerLoop.post([worker, loop]() {
+            worker->close();
+            loop->quit();
+        });
+    }
+    if (m_workerThread.joinable() && std::this_thread::get_id() != m_workerThread.get_id()) {
+        m_workerThread.join();
+    }
+    m_worker.reset();
 }
 
 void ExtensionOutbox::setMigrationTestHook(MigrationHook hook)
 {
-    if (m_closed) return;
-    auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, hook = std::move(hook)]() mutable {
+    {
+        std::scoped_lock lock(m_stopMutex);
+        if (m_closed) return;
+    }
+    auto *worker = m_worker.get();
+    m_workerLoop.post([worker, hook = std::move(hook)]() mutable {
         worker->migrationHook = std::move(hook);
-    }, Qt::QueuedConnection);
+    });
 }
 
 void ExtensionOutbox::initialize(Completion done)
 {
-    if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
-    QPointer<ExtensionOutbox> self(this);
-    auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, done = std::move(done)]() mutable {
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
+    {
+        std::scoped_lock lock(m_stopMutex);
+        if (m_closed) { complete(*ownerLoop, alive, std::move(done), false, storeError(false)); return; }
+    }
+    auto *worker = m_worker.get();
+    m_workerLoop.post([worker, ownerLoop, alive, done = std::move(done)]() mutable {
         const bool ok = worker->initialize();
         const QString err = ok ? QString() : (worker->lastError.isEmpty() ? storeError(false) : worker->lastError);
-        if (self) complete(self, std::move(done), ok, err);
-    }, Qt::QueuedConnection);
+        if (alive.alive()) complete(*ownerLoop, alive, std::move(done), ok, err);
+    });
 }
 
 void ExtensionOutbox::append(QString extension, QJsonObject data, Completion done)
 {
-    if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
-    QPointer<ExtensionOutbox> self(this);
-    auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension), data = std::move(data), done = std::move(done)]() mutable {
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
+    {
+        std::scoped_lock lock(m_stopMutex);
+        if (m_closed) { complete(*ownerLoop, alive, std::move(done), false, storeError(false)); return; }
+    }
+    auto *worker = m_worker.get();
+    m_workerLoop.post([worker, ownerLoop, alive, extension = std::move(extension), data = std::move(data), done = std::move(done)]() mutable {
         bool ok = false;
         if (worker->ready) {
             if (auto tx = SqliteTransaction::begin(worker->db, SqliteTransaction::Mode::Deferred)) {
                 ok = worker->insert(extension, data) && tx->commit().has_value();
             }
         }
-        if (self) complete(self, std::move(done), ok, storeError(ok));
-    }, Qt::QueuedConnection);
+        if (alive.alive()) complete(*ownerLoop, alive, std::move(done), ok, storeError(ok));
+    });
 }
 
 void ExtensionOutbox::pending(QString extension, qint64 after, int limit, std::function<void(QVector<ExtensionOutboxEvent>, QString)> done)
@@ -860,11 +890,15 @@ void ExtensionOutbox::pending(QString extension, qint64 after, int limit, std::f
 void ExtensionOutbox::pendingForConnection(QString extension, QString connectionId, bool allowLegacy, qint64 after, int limit,
                                            std::function<void(QVector<ExtensionOutboxEvent>, QString)> done)
 {
-    if (m_closed) { complete(this, std::move(done), QVector<ExtensionOutboxEvent>{}, storeError(false)); return; }
-    QPointer<ExtensionOutbox> self(this);
-    auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension), connectionId = std::move(connectionId),
-                                       allowLegacy, after, limit, done = std::move(done)]() mutable {
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
+    {
+        std::scoped_lock lock(m_stopMutex);
+        if (m_closed) { complete(*ownerLoop, alive, std::move(done), QVector<ExtensionOutboxEvent>{}, storeError(false)); return; }
+    }
+    auto *worker = m_worker.get();
+    m_workerLoop.post([worker, ownerLoop, alive, extension = std::move(extension), connectionId = std::move(connectionId),
+                       allowLegacy, after, limit, done = std::move(done)]() mutable {
         QVector<ExtensionOutboxEvent> events;
         bool ok = worker->ready;
         if (ok) {
@@ -902,16 +936,20 @@ void ExtensionOutbox::pendingForConnection(QString extension, QString connection
                 }
             }
         }
-        if (self) complete(self, std::move(done), std::move(events), storeError(ok));
-    }, Qt::QueuedConnection);
+        if (alive.alive()) complete(*ownerLoop, alive, std::move(done), std::move(events), storeError(ok));
+    });
 }
 
 void ExtensionOutbox::correlateListen(ExtensionSessionListen correlation, Completion done)
 {
-    if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
-    QPointer<ExtensionOutbox> self(this);
-    auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, correlation = std::move(correlation), done = std::move(done)]() mutable {
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
+    {
+        std::scoped_lock lock(m_stopMutex);
+        if (m_closed) { complete(*ownerLoop, alive, std::move(done), false, storeError(false)); return; }
+    }
+    auto *worker = m_worker.get();
+    m_workerLoop.post([worker, ownerLoop, alive, correlation = std::move(correlation), done = std::move(done)]() mutable {
         worker->lastError.clear();
         bool ok = false;
         if (worker->ready) {
@@ -920,17 +958,21 @@ void ExtensionOutbox::correlateListen(ExtensionSessionListen correlation, Comple
             }
         }
         const QString err = ok ? QString() : (worker->lastError.isEmpty() ? storeError(false) : worker->lastError);
-        if (self) complete(self, std::move(done), ok, err);
-    }, Qt::QueuedConnection);
+        if (alive.alive()) complete(*ownerLoop, alive, std::move(done), ok, err);
+    });
 }
 
 void ExtensionOutbox::listenForSession(QString extension, QString session,
                                        std::function<void(std::optional<ExtensionSessionListen>, QString)> done)
 {
-    if (m_closed) { complete(this, std::move(done), std::optional<ExtensionSessionListen>{}, storeError(false)); return; }
-    QPointer<ExtensionOutbox> self(this);
-    auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension), session = std::move(session), done = std::move(done)]() mutable {
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
+    {
+        std::scoped_lock lock(m_stopMutex);
+        if (m_closed) { complete(*ownerLoop, alive, std::move(done), std::optional<ExtensionSessionListen>{}, storeError(false)); return; }
+    }
+    auto *worker = m_worker.get();
+    m_workerLoop.post([worker, ownerLoop, alive, extension = std::move(extension), session = std::move(session), done = std::move(done)]() mutable {
         std::optional<ExtensionSessionListen> found;
         bool ok = worker->ready;
         if (ok) {
@@ -955,17 +997,21 @@ void ExtensionOutbox::listenForSession(QString extension, QString session,
                 }
             }
         }
-        if (self) complete(self, std::move(done), std::move(found), storeError(ok));
-    }, Qt::QueuedConnection);
+        if (alive.alive()) complete(*ownerLoop, alive, std::move(done), std::move(found), storeError(ok));
+    });
 }
 
 void ExtensionOutbox::acknowledge(QString extension, QVector<qint64> delivered, Completion done)
 {
-    if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
-    QPointer<ExtensionOutbox> self(this);
-    auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension),
-                                      delivered = std::move(delivered), done = std::move(done)]() mutable {
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
+    {
+        std::scoped_lock lock(m_stopMutex);
+        if (m_closed) { complete(*ownerLoop, alive, std::move(done), false, storeError(false)); return; }
+    }
+    auto *worker = m_worker.get();
+    m_workerLoop.post([worker, ownerLoop, alive, extension = std::move(extension),
+                       delivered = std::move(delivered), done = std::move(done)]() mutable {
         bool ok = false;
         if (worker->ready && !delivered.isEmpty() && delivered.size() <= 256) {
             if (auto tx = SqliteTransaction::begin(worker->db, SqliteTransaction::Mode::Deferred)) {
@@ -985,62 +1031,92 @@ void ExtensionOutbox::acknowledge(QString extension, QVector<qint64> delivered, 
                 }
             }
         }
-        if (self) complete(self, std::move(done), ok, storeError(ok));
-    }, Qt::QueuedConnection);
+        if (alive.alive()) complete(*ownerLoop, alive, std::move(done), ok, storeError(ok));
+    });
 }
 
 void ExtensionOutbox::backlogs(std::function<void(QVector<ExtensionBacklog>, QString)> done)
 {
-    if (m_closed) { complete(this, std::move(done), QVector<ExtensionBacklog>{}, storeError(false)); return; }
-    QPointer<ExtensionOutbox> self(this);
-    auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, done = std::move(done)]() mutable {
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
+    {
+        std::scoped_lock lock(m_stopMutex);
+        if (m_closed) { complete(*ownerLoop, alive, std::move(done), QVector<ExtensionBacklog>{}, storeError(false)); return; }
+    }
+    auto *worker = m_worker.get();
+    m_workerLoop.post([worker, ownerLoop, alive, done = std::move(done)]() mutable {
         QVector<ExtensionBacklog> values;
         const bool ok = worker->ready && worker->backlogs(values);
-        if (self) complete(self, std::move(done), std::move(values), storeError(ok));
-    }, Qt::QueuedConnection);
+        if (alive.alive()) complete(*ownerLoop, alive, std::move(done), std::move(values), storeError(ok));
+    });
 }
 
 void ExtensionOutbox::manageReports(ExtensionReportGroup group, ExtensionConnectionRef current, qsizetype connections,
                                     ExtensionReportAction action, Completion done)
 {
-    if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
-    QPointer<ExtensionOutbox> self(this);
-    auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, group = std::move(group), current = std::move(current),
-                                       connections, action, done = std::move(done)]() mutable {
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
+    {
+        std::scoped_lock lock(m_stopMutex);
+        if (m_closed) { complete(*ownerLoop, alive, std::move(done), false, storeError(false)); return; }
+    }
+    auto *worker = m_worker.get();
+    m_workerLoop.post([worker, ownerLoop, alive, group = std::move(group), current = std::move(current),
+                       connections, action, done = std::move(done)]() mutable {
         bool ok = false;
         if (worker->ready) {
             if (auto tx = SqliteTransaction::begin(worker->db, SqliteTransaction::Mode::Deferred)) {
                 ok = worker->manageReports(group, current, connections, action) && tx->commit().has_value();
             }
         }
-        if (self) complete(self, std::move(done), ok, ok ? QString() :
+        if (alive.alive()) complete(*ownerLoop, alive, std::move(done), ok, ok ? QString() :
             QStringLiteral("Reports changed or storage is unavailable. Review the reports again."));
-    }, Qt::QueuedConnection);
+    });
 }
 
 void ExtensionOutbox::connections(ExtensionConnectionOperation operation,
                                   std::function<void(QVector<ExtensionStoredConnection>, QString)> done)
 {
-    if (m_closed) { complete(this, std::move(done), QVector<ExtensionStoredConnection>{}, QStringLiteral("storage_unavailable")); return; }
-    QPointer<ExtensionOutbox> self(this);
-    auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, operation = std::move(operation), done = std::move(done)]() mutable {
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
+    {
+        std::scoped_lock lock(m_stopMutex);
+        if (m_closed) { complete(*ownerLoop, alive, std::move(done), QVector<ExtensionStoredConnection>{}, QStringLiteral("storage_unavailable")); return; }
+    }
+    auto *worker = m_worker.get();
+    m_workerLoop.post([worker, ownerLoop, alive, operation = std::move(operation), done = std::move(done)]() mutable {
         QVector<ExtensionStoredConnection> rows;
         auto code = worker->connections(operation, rows);
-        if (self) complete(self, std::move(done), std::move(rows), std::move(code));
-    }, Qt::QueuedConnection);
+        if (alive.alive()) complete(*ownerLoop, alive, std::move(done), std::move(rows), std::move(code));
+    });
 }
 
 void ExtensionOutbox::shutdown(std::function<void()> done)
 {
-    if (m_stopped) { if (done) done(); return; }
-    if (done) m_stopCallbacks.push_back(std::move(done));
-    if (std::exchange(m_closed, true)) return;
-    auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker] {
-        worker->close();
-        QThread::currentThread()->quit();
-    }, Qt::QueuedConnection);
+    bool alreadyStopped = false;
+    bool firstClose = false;
+    {
+        std::scoped_lock lock(m_stopMutex);
+        alreadyStopped = m_stopped;
+        if (!alreadyStopped && done) m_stopCallbacks.push_back(std::move(done));
+        if (!m_closed) {
+            m_closed = true;
+            firstClose = !m_stopped;
+        }
+    }
+    if (alreadyStopped) {
+        if (m_workerThread.joinable() && std::this_thread::get_id() != m_workerThread.get_id()) {
+            m_workerThread.join();
+        }
+        if (done) done();
+        return;
+    }
+    if (firstClose) {
+        auto *worker = m_worker.get();
+        auto *loop = &m_workerLoop;
+        m_workerLoop.post([worker, loop]() {
+            worker->close();
+            loop->quit();
+        });
+    }
 }

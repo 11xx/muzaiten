@@ -19,6 +19,7 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -431,7 +432,7 @@ void ExtensionFaultModesTest::ackAheadIsRefusedAndChangesNothing()
     QVERIFY(fixture.add(id, QStringLiteral("ack-ahead")));
     QVERIFY(fixture.start());
 
-    QSignalSpy notices(fixture.host.get(), &ExtensionHost::notice);
+    muzaiten::test::NativeSignalSpy notices(fixture.host->notice);
     fixture.recordSession(id);
     QVERIFY(QTest::qWaitFor([&] { return fixture.retained(id, 2); }, 5000));
 
@@ -473,7 +474,7 @@ void ExtensionFaultModesTest::threeConsecutiveCrashesBackOffAndEnterCrashed()
     QVERIFY(fixture.add(id, QStringLiteral("crash-before-ack")));
     QVERIFY(fixture.start());
 
-    QSignalSpy notices(fixture.host.get(), &ExtensionHost::notice);
+    muzaiten::test::NativeSignalSpy notices(fixture.host->notice);
     fixture.recordSession(id);
     QVERIFY(QTest::qWaitFor([&] { return fixture.retained(id, 2); }, 5000));
 

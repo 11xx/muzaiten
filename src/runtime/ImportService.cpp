@@ -123,7 +123,7 @@ void ImportService::importMpd(MpdImportRequest request)
                     reply->complete(std::move(result));
                     guard.reset();
                 };
-                const auto admitted = m_mpdOwner->submitMpdImport(this, std::move(step), cancelled, std::move(complete));
+                const auto admitted = m_mpdOwner->submitMpdImport(m_alive.token(), std::move(step), cancelled, std::move(complete));
                 if (!admitted) {
                     reply->complete(std::unexpected(admitted.error()));
                     guard.reset();

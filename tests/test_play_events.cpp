@@ -28,10 +28,10 @@ Track makeTrack(const QString &path, qint64 durationMs = 200000)
 // Collects every event a recorder emits, so tests can assert on outcomes.
 struct EventSink {
     QList<PlayEvent> events;
+    muzaiten::native::ScopedConnection conn;
     explicit EventSink(PlayEventRecorder &rec)
+        : conn(rec.playEventReady.connectScoped([this](PlayEvent event) { events.push_back(event); }))
     {
-        QObject::connect(&rec, &PlayEventRecorder::playEventReady,
-                         [this](PlayEvent event) { events.push_back(event); });
     }
 };
 
@@ -179,9 +179,9 @@ void TestPlayEvents::historyWriterBarrierReportsTheLatestOutcome()
         });
         return completion;
     };
-    const auto flush = [&writer, &context] {
+    const auto flush = [&writer] {
         auto completion = std::make_shared<Flush>();
-        writer.flush(&context, [completion](bool ok) {
+        writer.flush([completion](bool ok) {
             completion->ok = ok;
             completion->done = true;
         });
@@ -219,7 +219,7 @@ void TestPlayEvents::historyWriterBarrierReportsTheLatestOutcome()
     QVERIFY(!failed->ok);
 
     bool stopped = false;
-    QObject::connect(&writer, &HistoryWriter::stopped, &context, [&stopped] { stopped = true; });
+    auto stopConn = writer.stopped.connectScoped([&stopped] { stopped = true; });
     writer.stop();
     QVERIFY(QTest::qWaitFor([&] { return stopped; }, 5000));
 }

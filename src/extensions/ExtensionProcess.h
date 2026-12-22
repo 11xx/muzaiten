@@ -1,10 +1,9 @@
 #pragma once
 
 #include "extensions/ExtensionManifest.h"
+#include "native/EventLoop.h"
 #include <QHash>
-#include <QObject>
 #include <QSet>
-#include <QTimer>
 #include <functional>
 #include <atomic>
 #include <memory>
@@ -25,8 +24,7 @@ private:
     qsizetype bytes = 0;
 };
 
-class ExtensionProcess final : public QObject {
-    Q_OBJECT
+class ExtensionProcess final {
 public:
     struct Incoming {
         explicit Incoming(qint64 deadlineMs);
@@ -41,10 +39,15 @@ public:
     using IncomingReply = std::function<void(QJsonObject, QString)>;
     using Reply = std::function<void(Async::Result<QJsonObject>)>;
     ExtensionProcess(ExtensionManifest manifest, QString data, QString state, QString cache,
-                     QObject *parent = nullptr,
                      std::shared_ptr<ExtensionDiagnostics> diagnostics = std::make_shared<ExtensionDiagnostics>(),
-                     QJsonObject effectiveSettings = {});
-    ~ExtensionProcess() override;
+                     QJsonObject effectiveSettings = {},
+                     muzaiten::native::EventLoop *loop = nullptr);
+    ~ExtensionProcess();
+
+    ExtensionProcess(const ExtensionProcess &) = delete;
+    ExtensionProcess &operator=(const ExtensionProcess &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
     const QJsonObject &effectiveSettings() const { return m_effectiveSettings; }
     static QString publicReason(const QString &value);
     static QString requestError(const QString &method, const QJsonObject &error,
@@ -80,13 +83,15 @@ private:
         quint64 timingAttempt = 0;
     };
     struct RunState;
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
     ExtensionManifest m_manifest;
     QString m_data, m_state, m_cache;
     QJsonObject m_effectiveSettings;
     std::shared_ptr<RunState> m_runState;
     quint64 m_runGeneration = 0;
     bool m_running = false;
-    QTimer m_timer;
+    muzaiten::native::NativeTimer m_timer;
     QByteArray m_input;
     qsizetype m_inputOffset = 0;
     quint64 m_timingRun = 0;

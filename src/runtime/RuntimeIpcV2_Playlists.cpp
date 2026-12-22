@@ -498,7 +498,8 @@ QJsonObject playlistDestination(const PlaylistAccount &account, const ExtensionS
 }
 
 struct PlaylistRead : std::enable_shared_from_this<PlaylistRead> {
-    QPointer<ExtensionHost> host;
+    ExtensionHost *host = nullptr;
+    muzaiten::native::AliveToken hostAlive;
     PlaylistAccount account;
     QString playlist;
     ExtensionPlaylistDetail full;
@@ -507,7 +508,7 @@ struct PlaylistRead : std::enable_shared_from_this<PlaylistRead> {
 
     void next(const QString &cursor)
     {
-        if (!host || playlistAccount(host, account.extension) != account || cursors.contains(cursor)
+        if (!host || !hostAlive.alive() || playlistAccount(host, account.extension) != account || cursors.contains(cursor)
             || cursors.size() >= 500) {
             return done({}, {u"stale-precondition"_s, u"The account or page sequence changed."_s});
         }
@@ -550,6 +551,7 @@ void readRemotePlaylist(ExtensionHost *host, const PlaylistAccount &account, con
 {
     auto read = std::make_shared<PlaylistRead>();
     read->host = host;
+    read->hostAlive = host ? host->aliveToken() : muzaiten::native::AliveToken{};
     read->account = account;
     read->playlist = playlist;
     read->done = std::move(done);
@@ -1944,7 +1946,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                         }
                         const auto cmdId = mintUuidString().toStdString();
                         const auto sent = m_core.m_catalogueOwner->submit(
-                            this, CoreCommand{cmdId, PlaylistCommand{ReorderPlaylistOccurrences{playlistCore, std::move(finalOrder)}}, {}},
+                            m_alive.token(), CoreCommand{cmdId, PlaylistCommand{ReorderPlaylistOccurrences{playlistCore, std::move(finalOrder)}}, {}},
                             [state, finish](CoreResult<CoreCommandOutcome> out) mutable {
                                 if (!out) {
                                     if (*state->reply) (*state->reply)(makeError(QString::fromStdString(out.error().detail)));
@@ -1967,7 +1969,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                         cmd.occurrences = std::move(state->newInputs);
                         const auto cmdId = mintUuidString().toStdString();
                         const auto sent = m_core.m_catalogueOwner->submit(
-                            this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+                            m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
                             [state, runReorder](CoreResult<CoreCommandOutcome> out) mutable {
                                 if (!out) {
                                     if (*state->reply) (*state->reply)(makeError(QString::fromStdString(out.error().detail)));
@@ -1990,7 +1992,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                         RemovePlaylistOccurrences cmd{playlistCore, std::move(state->toRemove)};
                         const auto cmdId = mintUuidString().toStdString();
                         const auto sent = m_core.m_catalogueOwner->submit(
-                            this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+                            m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
                             [state, runAppend](CoreResult<CoreCommandOutcome> out) mutable {
                                 if (!out) {
                                     if (*state->reply) (*state->reply)(makeError(QString::fromStdString(out.error().detail)));
@@ -3430,7 +3432,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
             }
             const auto cmdId = mintUuidString().toStdString();
             const auto sent = m_core.m_catalogueOwner->submit(
-                this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, frontier},
+                m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, frontier},
                 [this, name, comment, sharedReply](CoreResult<CoreCommandOutcome> out) mutable {
                     if (!*sharedReply) return;
                     if (!out) {
@@ -3535,7 +3537,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistRename(const QJsonObject &args)
         const auto cmdId = mintUuidString().toStdString();
         auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
         const auto sent = m_core.m_catalogueOwner->submit(
-            this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+            m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
             [this, coreId, name, sharedReply](CoreResult<CoreCommandOutcome> out) mutable {
                 if (!*sharedReply) return;
                 if (!out) {
@@ -3592,7 +3594,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistDelete(const QJsonObject &args)
         const auto cmdId = mintUuidString().toStdString();
         auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
         const auto sent = m_core.m_catalogueOwner->submit(
-            this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+            m_alive.token(), CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
             [this, coreId, sharedReply](CoreResult<CoreCommandOutcome> out) mutable {
                 if (!*sharedReply) return;
                 if (!out) {
@@ -3994,7 +3996,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                     operation = PlaylistCommand{std::move(updates)};
                 }
                 const auto sent = m_core.m_catalogueOwner->submit(
-                    this, CoreCommand{mintUuidString().toStdString(),
+                    m_alive.token(), CoreCommand{mintUuidString().toStdString(),
                         std::move(*operation), frontier},
                     [=, this, before = std::move(before), after = std::move(after)](CoreResult<CoreCommandOutcome> outcome) mutable {
                         if (!outcome) {
@@ -4602,7 +4604,7 @@ void RuntimeIpcV2::commitPlaylistImport(PlaylistImportPreview preview, const QJs
             for (const auto &item : preview.items)
                 command.occurrences.push_back(reviewedPlaylistInput(item));
             const auto sent = m_core.m_catalogueOwner->submit(
-                this, CoreCommand{mintUuidString().toStdString(),
+                m_alive.token(), CoreCommand{mintUuidString().toStdString(),
                     PlaylistCommand{std::move(command)}, {}},
                 [this, response, reply](CoreResult<CoreCommandOutcome> outcome) mutable {
                     if (!outcome) {

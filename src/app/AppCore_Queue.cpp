@@ -1328,7 +1328,7 @@ bool AppCore::trackFlag(const QString &trackPath, const QString &flag) const
     return radioSources().trackFlag(trackPath, *parsed);
 }
 
-void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObject *requester,
+void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, muzaiten::native::AliveToken requester,
     std::function<void(muzaiten::domain::CoreResult<QString>)> reply)
 {
     using namespace muzaiten::domain;
@@ -1336,11 +1336,11 @@ void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObjec
         reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "The selected genre settings owner is unavailable"}));
         return;
     }
-    auto submitted = m_catalogueOwner->submit(requester, std::move(edit), reply);
+    auto submitted = m_catalogueOwner->submit(std::move(requester), std::move(edit), reply);
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
 
-void AppCore::editContentGroupPin(qint64 groupId, const QString &path, QObject *requester,
+void AppCore::editContentGroupPin(qint64 groupId, const QString &path, muzaiten::native::AliveToken requester,
     std::function<void(muzaiten::domain::CoreResult<void>)> reply)
 {
     using namespace muzaiten::domain;
@@ -1395,7 +1395,7 @@ void AppCore::editContentGroupPin(qint64 groupId, const QString &path, QObject *
         return;
     }
     const auto commandId = muzaiten::native::randomUuidV4();
-    const auto submitted = m_catalogueOwner->submit(requester,
+    const auto submitted = m_catalogueOwner->submit(std::move(requester),
         muzaiten::domain::CoreCommand{commandId, std::move(edit), {}},
         [reply](CoreResult<CoreCommandOutcome> saved) {
             if (!reply) return;
@@ -1578,9 +1578,8 @@ bool AppCore::setTrackFlagForSong(const Track &track, const QString &flag, bool 
     QEventLoop loop;
     bool committed = false;
     bool finished = false;
-    QObject::connect(m_catalogueOwner, &QObject::destroyed, &loop, &QEventLoop::quit);
     const auto command = CoreCommand{muzaiten::native::randomUuidV4(), std::move(edit), {}};
-    const auto sent = m_catalogueOwner->submit(&loop, command, [&](CoreResult<CoreCommandOutcome> outcome) {
+    const auto sent = m_catalogueOwner->submit(m_alive.token(), command, [&](CoreResult<CoreCommandOutcome> outcome) {
         committed = outcome.has_value();
         finished = true;
         loop.quit();
@@ -1635,9 +1634,8 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
         QEventLoop loop;
         bool committed = false;
         bool finished = false;
-        QObject::connect(m_catalogueOwner, &QObject::destroyed, &loop, &QEventLoop::quit);
         const auto command = CoreCommand{muzaiten::native::randomUuidV4(), std::move(edit), {}};
-        const auto sent = m_catalogueOwner->submit(&loop, command, [&](CoreResult<CoreCommandOutcome> outcome) {
+        const auto sent = m_catalogueOwner->submit(m_alive.token(), command, [&](CoreResult<CoreCommandOutcome> outcome) {
             committed = outcome.has_value();
             finished = true;
             loop.quit();
@@ -1865,7 +1863,7 @@ void AppCore::submitFlagBatchChunk(std::shared_ptr<FlagBatchRun> run)
     edit.values.assign(run->values.begin() + static_cast<std::ptrdiff_t>(run->offset),
                        run->values.begin() + static_cast<std::ptrdiff_t>(chunkEnd));
     const auto command = CoreCommand{muzaiten::native::randomUuidV4(), std::move(edit), {}};
-    const auto sent = m_catalogueOwner->submit(this, command,
+    const auto sent = m_catalogueOwner->submit(m_alive.token(), command,
         [this, run, chunkEnd](CoreResult<CoreCommandOutcome> outcome) {
             if (!outcome.has_value()) {
                 finishFlagBatchRun(run, false);

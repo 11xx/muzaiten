@@ -3246,7 +3246,7 @@ void RuntimeIpcV2Test::importedPlaylistLifecycle()
         QVERIFY(opened->has_value());
         auto submit = [&](muzaiten::domain::CoreCommand command) -> std::optional<CoreResult<CoreCommandOutcome>> {
             auto outcome = std::make_shared<std::optional<CoreResult<CoreCommandOutcome>>>();
-            if (!owner.submit(nullptr, std::move(command), [outcome](auto result) { *outcome = std::move(result); }))
+            if (!owner.submit({}, std::move(command), [outcome](auto result) { *outcome = std::move(result); }))
                 return std::nullopt;
             if (!QTest::qWaitFor([&] { return outcome->has_value(); }, 5000)) return std::nullopt;
             return std::move(*outcome);
@@ -7682,7 +7682,7 @@ void RuntimeIpcV2Test::scanCancelPersistsPauseResumeDiscardAndCorePendingCount()
 
         std::optional<FileScanToken> token;
         QEventLoop beginLoop;
-        auto sub1 = coord.submit(this, {QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+        auto sub1 = coord.submit(coord.aliveToken(), {QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
             BeginFileScan{fx.mediaDir.toUtf8().toStdString()}, {}},
             [&](CoreResult<CoreCommandOutcome> out) {
                 if (out && out->fileScan) token = *out->fileScan;
@@ -7705,7 +7705,7 @@ void RuntimeIpcV2Test::scanCancelPersistsPauseResumeDiscardAndCorePendingCount()
         }
         bool updated = false;
         QEventLoop updLoop;
-        auto sub2 = coord.submit(this, {QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+        auto sub2 = coord.submit(coord.aliveToken(), {QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
             UpdateFilePlacements{*token, std::move(changes), {}}, {}},
             [&](CoreResult<CoreCommandOutcome> out) {
                 updated = bool(out);
@@ -13071,8 +13071,8 @@ for raw in sys.stdin:
     QVERIFY(app != nullptr && app->extensionHost() != nullptr);
 
     QStringList notices;
-    QObject::connect(app->extensionHost(), &ExtensionHost::notice, app,
-                     [&](const QString &msg, int) { notices.append(msg); });
+    auto noticeConn = app->extensionHost()->notice.connectScoped(
+        [&](const QString &msg, int) { notices.append(msg); });
 
     JsonIpcClient admin;
     QVERIFY(admin.connectTo(fx.socketPath));
@@ -14122,7 +14122,7 @@ for raw in sys.stdin:
     const auto submitCore = [&](const QString &cmdId, auto payload) {
         std::optional<CoreResult<CoreCommandOutcome>> out;
         const auto req = app->m_catalogueOwner->submit(
-            app, muzaiten::domain::CoreCommand{cmdId.toStdString(), std::move(payload), {}},
+            app->aliveToken(), muzaiten::domain::CoreCommand{cmdId.toStdString(), std::move(payload), {}},
             [&](CoreResult<CoreCommandOutcome> res) { out.emplace(std::move(res)); });
         QVERIFY2(req.has_value(), req.error().detail.c_str());
         QVERIFY(QTest::qWaitFor([&] { return out.has_value(); }, 5000));
@@ -14569,7 +14569,7 @@ for raw in sys.stdin:
             };
             std::optional<CoreResult<CoreCommandOutcome>> admitted;
             const auto admitReq = app->m_catalogueOwner->submit(
-                app, muzaiten::domain::CoreCommand{"pl-art-seed", std::move(batch), {}},
+                app->aliveToken(), muzaiten::domain::CoreCommand{"pl-art-seed", std::move(batch), {}},
                 [&](CoreResult<CoreCommandOutcome> res) { admitted.emplace(std::move(res)); });
             QVERIFY2(admitReq.has_value(), admitReq.error().detail.c_str());
             QVERIFY(QTest::qWaitFor([&] { return admitted.has_value(); }, 5000));
@@ -14597,7 +14597,7 @@ for raw in sys.stdin:
 
         std::optional<CoreResult<CoreCommandOutcome>> created;
         const auto createReq = app->m_catalogueOwner->submit(
-            app, muzaiten::domain::CoreCommand{"pl-art-create", PlaylistCommand{std::move(cmd)}, {}},
+            app->aliveToken(), muzaiten::domain::CoreCommand{"pl-art-create", PlaylistCommand{std::move(cmd)}, {}},
             [&](CoreResult<CoreCommandOutcome> res) { created.emplace(std::move(res)); });
         QVERIFY2(createReq.has_value(), createReq.error().detail.c_str());
         QVERIFY(QTest::qWaitFor([&] { return created.has_value(); }, 5000));

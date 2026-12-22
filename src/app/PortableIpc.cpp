@@ -26,29 +26,29 @@ constexpr std::string_view prefix = "portable-transfer-";
 std::filesystem::path path(const QString &value) { return std::filesystem::path(value.toStdString()); }
 }
 
-void AppCore::importPortable(QObject *requester, ImportPortable command, DomainCoordinator::PortableReply reply)
+void AppCore::importPortable(muzaiten::native::AliveToken requester, ImportPortable command, DomainCoordinator::PortableReply reply)
 {
     if (!m_catalogueOwner || !m_selectedHistory || m_shutdownStarted) {
         reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "Select an isolated library to import portable data"}));
         return;
     }
-    const auto submitted = m_catalogueOwner->submit(requester, std::move(command), reply);
+    const auto submitted = m_catalogueOwner->submit(std::move(requester), std::move(command), reply);
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
 
-void AppCore::exportPortable(QObject *requester, ExportPortable command, std::function<void(QJsonObject)> reply)
+void AppCore::exportPortable(muzaiten::native::AliveToken requester, ExportPortable command, std::function<void(QJsonObject)> reply)
 {
     if (!m_catalogueOwner || !m_selectedHistory || m_shutdownStarted) {
         reply(IpcSocket::portableError({CoreErrorCode::Unopened, "Select an isolated library to export portable data"}));
         return;
     }
-    const auto sent = m_catalogueOwner->submit(requester, std::move(command), [reply](CoreResult<PairedCut> result) {
+    const auto sent = m_catalogueOwner->submit(std::move(requester), std::move(command), [reply](CoreResult<PairedCut> result) {
         reply(result ? QJsonObject{{QStringLiteral("written"), true}} : IpcSocket::portableError(result.error()));
     });
     if (!sent) reply(IpcSocket::portableError(sent.error()));
 }
 
-void AppCore::matchPortable(QObject *requester, PortableMatch match, std::function<void(QJsonObject)> reply)
+void AppCore::matchPortable(muzaiten::native::AliveToken requester, PortableMatch match, std::function<void(QJsonObject)> reply)
 {
     if (!m_catalogueOwner || !m_selectedHistory || m_shutdownStarted) {
         reply(IpcSocket::portableError({CoreErrorCode::Unopened, "Select an isolated library to match recordings"}));
@@ -60,7 +60,7 @@ void AppCore::matchPortable(QObject *requester, PortableMatch match, std::functi
         return;
     }
     const auto revision = QString::fromStdString(command->id);
-    const auto sent = m_catalogueOwner->submit(requester, std::move(*command), [reply, revision](CoreResult<CoreCommandOutcome> result) {
+    const auto sent = m_catalogueOwner->submit(std::move(requester), std::move(*command), [reply, revision](CoreResult<CoreCommandOutcome> result) {
         reply(result ? QJsonObject{{QStringLiteral("revision"), revision}} : IpcSocket::portableError(result.error()));
     });
     if (!sent) reply(IpcSocket::portableError(sent.error()));
@@ -115,7 +115,7 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
             return error(CoreErrorCode::ResourceRefused, "Portable match request is too large");
         auto reply = m_ipc->deferReply();
         if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
-        matchPortable(this, {recording.toStdString(), other.toStdString(), basis.toStdString(),
+        matchPortable(m_alive.token(), {recording.toStdString(), other.toStdString(), basis.toStdString(),
             args.value(QStringLiteral("withdraw")).toBool(), {}}, std::move(reply));
         return {};
     }
@@ -153,7 +153,7 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         }
         auto reply = m_ipc->deferReply();
         if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
-        exportPortable(this, std::move(output), std::move(reply));
+        exportPortable(m_alive.token(), std::move(output), std::move(reply));
         return {};
     }
 
@@ -267,7 +267,7 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
     if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
     m_portableRequester = 0;
     m_portableDisconnectConn.disconnect();
-    importPortable(this, std::move(input),
+    importPortable(m_alive.token(), std::move(input),
         [transfer = std::exchange(m_portableTransfer, {}), reply = std::move(reply)](auto result) mutable {
             transfer.reset();
             reply(result ? IpcSocket::portableReceipt(*result) : IpcSocket::portableError(result.error()));

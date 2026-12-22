@@ -240,7 +240,7 @@ int runFingerprint(QStringList arguments, bool json)
                     const auto qtPath = QString::fromStdString(entry.candidate.nativePath);
                     const bool fromFeatures = entry.fromFeatures;
                     CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(entry.command), std::nullopt};
-                    const auto req = owner.submit(&loop, std::move(coreCmd),
+                    const auto req = owner.submit({}, std::move(coreCmd),
                         [&, fileId, qtPath, fromFeatures, submitNext](CoreResult<CoreCommandOutcome> res) {
                             if (!res) {
                                 ++failed;
@@ -438,7 +438,7 @@ int runMatch(QStringList arguments, bool json)
                     const auto overlapMs = entry.cmd.overlapMs;
                     const auto offsetMs = entry.cmd.offsetMs;
                     CoreCommand coreCmd{TypeId::mint("cmd").format(), entry.cmd, std::nullopt};
-                    const auto req = owner.submit(&loop, std::move(coreCmd),
+                    const auto req = owner.submit({}, std::move(coreCmd),
                         [&, subjFile, otherFile, score, overlapMs, offsetMs, submitNext](CoreResult<CoreCommandOutcome> res) {
                             if (!res || !res->audioMatch) {
                                 ++failed;
@@ -602,7 +602,7 @@ int runResolve(ResolveAudioMatch::Decision decision, QStringList arguments, bool
             return;
         }
         CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(cmd), std::nullopt};
-        const auto req = owner.submit(&loop, std::move(coreCmd), [&](CoreResult<CoreCommandOutcome> res) {
+        const auto req = owner.submit({}, std::move(coreCmd), [&](CoreResult<CoreCommandOutcome> res) {
             if (!res) {
                 error = QString::fromStdString(res.error().detail);
             } else if (!res->revisions.empty()) {
@@ -864,7 +864,7 @@ int runConvertExtensionObservations(QStringList arguments, bool json)
             return;
         }
         CoreCommand coreCmd{commandId, std::move(cmd), std::nullopt};
-        const auto req = owner.submit(&loop, std::move(coreCmd), [&](CoreResult<CoreCommandOutcome> res) {
+        const auto req = owner.submit({}, std::move(coreCmd), [&](CoreResult<CoreCommandOutcome> res) {
             if (!res) {
                 error = res.error();
             } else {

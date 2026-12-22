@@ -15,9 +15,8 @@ QString newSessionId()
 }
 } // namespace
 
-PlayEventRecorder::PlayEventRecorder(QObject *parent)
-    : QObject(parent)
-    , m_msecsNow([] {
+PlayEventRecorder::PlayEventRecorder()
+    : m_msecsNow([] {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::system_clock::now().time_since_epoch())
             .count();
@@ -177,5 +176,5 @@ void PlayEventRecorder::finalizeOpenEvent(const QString &outcome)
     m_playing = false;
     m_lastActivityMs = now;
 
-    emit playEventReady(event);
+    playEventReady(event);
 }

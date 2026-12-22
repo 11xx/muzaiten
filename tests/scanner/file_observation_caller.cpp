@@ -457,7 +457,7 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
             rematerialize(unresolved, u".partial");
 
             const auto outcome = take(await<CoreResult<CoreCommandOutcome>>([&](auto reply) {
-                take(owner->submit(nullptr, CoreCommand{"synthetic-file-observation", std::move(*batch), {}},
+                take(owner->submit({}, CoreCommand{"synthetic-file-observation", std::move(*batch), {}},
                     std::move(reply)));
             }));
             const auto core = take(CoreStore::open(corePath));

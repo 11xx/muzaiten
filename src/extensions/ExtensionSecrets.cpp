@@ -2,17 +2,17 @@
 #define SECRET_API_SUBJECT_TO_CHANGE
 #include <libsecret/secret.h>
 
-#include "core/NativePoolQt.h"
+#include "core/QtEventLoopBridge.h"
 #include "core/SecretRedactor.h"
 #include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionSecretVault.h"
 #include "native/Crypto.h"
+#include "native/EventLoop.h"
+#include "native/ThreadPool.h"
 #include <QHash>
-#include <QPointer>
 #include <QQueue>
 #include <QSet>
 #include <sodium.h>
-#include <QTimer>
 #include <atomic>
 #include <cstring>
 #include <filesystem>
@@ -441,8 +441,9 @@ ExtensionSecrets::SlotTransfer copySlot(const Stores &stores, Backend source, Ba
 class ExtensionSecrets::Impl {
 public:
     Impl(ExtensionSecrets *owner, const QStringList &paths, const QString &stateRoot, Backend backend)
-        : q(owner), stores{scopeFor(paths), scopeFor(paths + QStringList{stateRoot}), canonicalPath(stateRoot), {},
-                           std::make_shared<KeyringOrder>(), {}},
+        : q(owner), ownerLoop(&muzaiten::core::currentOrQtBridgedEventLoop()),
+          stores{scopeFor(paths), scopeFor(paths + QStringList{stateRoot}), canonicalPath(stateRoot), {},
+                 std::make_shared<KeyringOrder>(), {}},
           status{backend, initialHealth(backend)} {}
 
     static Health initialHealth(Backend backend)
@@ -504,21 +505,18 @@ public:
         activeCancel = std::shared_ptr<GCancellable>(g_cancellable_new(), g_object_unref);
         const auto cancel = activeCancel;
         const auto stopCancel = shutdownCancel;
-        QPointer<QTimer> timer = new QTimer(q);
+        auto timer = std::make_shared<muzaiten::native::NativeTimer>(*ownerLoop);
         timer->setSingleShot(true);
-        timer->setTimerType(Qt::PreciseTimer);
-        QObject::connect(timer, &QTimer::timeout, timer, [cancel] { g_cancellable_cancel(cancel.get()); });
+        timer->onTimeout([cancel] { g_cancellable_cancel(cancel.get()); });
         timer->start(static_cast<int>(qMax<qint64>(1, deadline.remainingTimeMs())));
-        muzaiten::native_qt::runOnGlobalPool(
-            q,
+        muzaiten::native::ThreadPool::global().submitTo(
+            *ownerLoop,
+            alive.token(),
             [work = std::move(work), cancel, stopCancel]() mutable {
                 return work(cancel.get(), stopCancel.get());
             },
-            [this, timer, done = std::move(done)](Output output) mutable {
-                if (timer) {
-                    timer->stop();
-                    timer->deleteLater();
-                }
+            [this, timer = std::move(timer), done = std::move(done)](Output output) mutable {
+                timer->stop();
                 running = false;
                 transferRunning = false;
                 activeCancel.reset();
@@ -620,6 +618,8 @@ public:
     }
 
     ExtensionSecrets *q;
+    muzaiten::native::EventLoop *ownerLoop = nullptr;
+    muzaiten::native::AliveGuard alive;
     Stores stores;
     ExtensionSecretStatus status;
     VaultState vaultState;
@@ -885,6 +885,7 @@ void ExtensionSecrets::stop()
 {
     if (d->stopped) return;
     d->stopped = true;
+    d->alive.invalidate();
     *d->selection = false;
     if (d->shutdownCancel) g_cancellable_cancel(d->shutdownCancel.get());
     if (d->activeCancel) g_cancellable_cancel(d->activeCancel.get());

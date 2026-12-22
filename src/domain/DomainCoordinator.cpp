@@ -7,7 +7,8 @@
 #include "domain/FilePlacementsSql.h"
 
 #include "core/AllocatorTuning.h"
-#include "db/AsyncStoreWorker.h"
+#include "core/AsyncResult.h"
+#include "core/QtEventLoopBridge.h"
 #include "domain/CoreSql.h"
 #include "domain/GenerationLease.h"
 #include "domain/HistoryRecords.h"
@@ -15,12 +16,13 @@
 #include "domain/PortableExport.h"
 #include "domain/SourceIndexWriter.h"
 
-#include <QPointer>
-#include <QTimer>
-
 #include <condition_variable>
 #include <cstdlib>
+#include <exception>
 #include <future>
+#include <mutex>
+#include <pthread.h>
+#include <thread>
 
 namespace muzaiten::domain {
 namespace {
@@ -532,36 +534,193 @@ std::size_t boundedBytes(const CrossStoreCommand &command)
     return 1 + bytes + records * sizeof(CatalogueItem);
 }
 
+template<class Lane>
+class NativeStoreLane final {
+public:
+    using Completion = std::function<void(Async::Status, Async::Error)>;
+
+    NativeStoreLane(muzaiten::native::EventLoop &ownerLoop, const char *threadName)
+        : m_ownerLoop(&ownerLoop)
+    {
+        m_thread = std::jthread([this, threadName]() {
+            ::pthread_setname_np(::pthread_self(), threadName);
+            m_workerLoop.run();
+            m_lane.reset();
+            std::vector<std::function<void()>> callbacks;
+            {
+                std::scoped_lock lock(m_mutex);
+                m_stopped = true;
+                callbacks = std::move(m_stopCallbacks);
+            }
+            if (!callbacks.empty()) {
+                m_ownerLoop->post([callbacks = std::move(callbacks)]() mutable {
+                    for (auto &cb : callbacks) {
+                        if (cb) cb();
+                    }
+                });
+            }
+        });
+    }
+
+    ~NativeStoreLane()
+    {
+        stop();
+        join();
+    }
+
+    void join()
+    {
+        if (m_thread.joinable() && std::this_thread::get_id() != m_thread.get_id()) {
+            m_thread.join();
+        }
+    }
+
+    void submit(std::function<void(Lane &)> work, Completion done)
+    {
+        bool isStopping = false;
+        {
+            std::scoped_lock lock(m_mutex);
+            isStopping = m_stopping || m_stopped;
+        }
+        auto *ownerLoop = m_ownerLoop;
+        auto deliver = [ownerLoop, done = std::move(done)](Async::Status status, Async::Error error) mutable {
+            if (!done) return;
+            ownerLoop->post([done = std::move(done), status, error = std::move(error)]() mutable {
+                done(status, std::move(error));
+            });
+        };
+        if (isStopping) {
+            deliver(Async::Status::Failed,
+                    {QStringLiteral("store_stopped"), QStringLiteral("Storage worker is stopped"),
+                     Async::ErrorKind::Cancelled});
+            return;
+        }
+        m_workerLoop.post([this, work = std::move(work), deliver = std::move(deliver)]() mutable {
+            try {
+                if (!m_lane) m_lane = std::make_unique<Lane>();
+                QString error;
+                if (!m_lane->open(error)) {
+                    m_lane.reset();
+                    m_failed = true;
+                    deliver(Async::Status::Failed,
+                            Async::classifyStorageMessage(
+                                error.isEmpty() ? QStringLiteral("Storage could not be opened") : error,
+                                QStringLiteral("open_store")));
+                    return;
+                }
+                work(*m_lane);
+                m_failed = false;
+                deliver(Async::Status::Ok, {});
+            } catch (const std::exception &error) {
+                m_lane.reset();
+                m_failed = true;
+                deliver(Async::Status::Failed,
+                        Async::classifyStorageMessage(QString::fromUtf8(error.what())));
+            } catch (...) {
+                m_lane.reset();
+                m_failed = true;
+                deliver(Async::Status::Failed,
+                        {QStringLiteral("io_fault"), QStringLiteral("Storage operation failed"),
+                         Async::ErrorKind::IoFault});
+            }
+        });
+    }
+
+    void forEachLane(std::function<void(Lane &)> work)
+    {
+        if (!work) return;
+        {
+            std::scoped_lock lock(m_mutex);
+            if (m_stopping || m_stopped) return;
+        }
+        m_workerLoop.post([this, work = std::move(work)]() mutable {
+            if (m_lane) work(*m_lane);
+        });
+    }
+
+    void flush(std::function<void(bool)> done)
+    {
+        if (!done) return;
+        bool isStopping = false;
+        {
+            std::scoped_lock lock(m_mutex);
+            isStopping = m_stopping || m_stopped;
+        }
+        auto *ownerLoop = m_ownerLoop;
+        if (isStopping) {
+            ownerLoop->post([done = std::move(done)]() mutable { done(false); });
+            return;
+        }
+        m_workerLoop.post([this, ownerLoop, done = std::move(done)]() mutable {
+            const bool ok = !m_failed;
+            ownerLoop->post([ok, done = std::move(done)]() mutable { done(ok); });
+        });
+    }
+
+    void stop(std::function<void()> done = {})
+    {
+        bool alreadyStopped = false;
+        bool firstStop = false;
+        {
+            std::scoped_lock lock(m_mutex);
+            alreadyStopped = m_stopped;
+            if (!alreadyStopped && done) m_stopCallbacks.push_back(std::move(done));
+            if (!m_stopping && !m_stopped) {
+                m_stopping = true;
+                firstStop = true;
+            }
+        }
+        if (alreadyStopped) {
+            if (done) m_ownerLoop->post(std::move(done));
+            return;
+        }
+        if (firstStop) {
+            m_workerLoop.post([this]() {
+                m_lane.reset();
+                m_workerLoop.quit();
+            });
+        }
+    }
+
+private:
+    muzaiten::native::EventLoop *m_ownerLoop = nullptr;
+    muzaiten::native::EventLoop m_workerLoop;
+    std::unique_ptr<Lane> m_lane;
+    bool m_failed = false;
+    std::mutex m_mutex;
+    bool m_stopping = false;
+    bool m_stopped = false;
+    std::vector<std::function<void()>> m_stopCallbacks;
+    std::jthread m_thread;
+};
+
 }
 
 struct DomainCoordinator::Lanes {
-    Lanes()
-        : core(delivery, 1, [] { return std::make_unique<CoreLane>(); }, AsyncStoreWorker<CoreLane>::Policy::AcceptedWrite),
-          history(delivery, 1, [] { return std::make_unique<HistoryLane>(); }, AsyncStoreWorker<HistoryLane>::Policy::AcceptedWrite),
-          reader(delivery, 1, [] { return std::make_unique<ReaderLane>(); }, AsyncStoreWorker<ReaderLane>::Policy::AcceptedWrite)
+    explicit Lanes(muzaiten::native::EventLoop &ownerLoop)
+        : core(ownerLoop, "mzt-core-lane")
+        , history(ownerLoop, "mzt-hist-lane")
+        , reader(ownerLoop, "mzt-read-lane")
     {}
 
     ~Lanes()
     {
-        // The delivery object outlives the frontend until neither worker can
-        // post to it. Posted replies check the frontend on its own thread.
-        auto remaining = std::make_shared<unsigned>(3);
-        const auto release = [receiver = delivery, remaining] {
-            if (--*remaining == 0) receiver->deleteLater();
-        };
-        core.stop(release);
-        history.stop(release);
-        reader.stop(release);
+        core.stop();
+        history.stop();
+        reader.stop();
+        core.join();
+        history.join();
+        reader.join();
     }
 
-    void pair(QObject *context, std::function<void(CoreStore *, const PairProtocol::HistoryCall &)> work,
-        AsyncStoreWorker<CoreLane>::Completion done = {}, std::function<void()> released = {})
+    void pair(std::function<void(CoreStore *, const PairProtocol::HistoryCall &)> work,
+        NativeStoreLane<CoreLane>::Completion done = {}, std::function<void()> released = {})
     {
         auto window = std::make_shared<HistoryWindow>();
-        history.submit(context, {}, [window](HistoryLane &lane) {
+        history.submit([window](HistoryLane &lane) {
             window->serve(lane);
         }, {});
-        core.submit(context, {}, [window, work = std::move(work), released = std::move(released)](CoreLane &lane) {
+        core.submit([window, work = std::move(work), released = std::move(released)](CoreLane &lane) {
             struct Release {
                 HistoryWindow &window;
                 const std::function<void()> &released;
@@ -571,20 +730,24 @@ struct DomainCoordinator::Lanes {
         }, std::move(done));
     }
 
-    QObject *delivery = new QObject;
-    AsyncStoreWorker<CoreLane> core;
-    AsyncStoreWorker<HistoryLane> history;
-    AsyncStoreWorker<ReaderLane> reader;
+    NativeStoreLane<CoreLane> core;
+    NativeStoreLane<HistoryLane> history;
+    NativeStoreLane<ReaderLane> reader;
 };
 
-DomainCoordinator::DomainCoordinator(HistoryPath path, DomainOpen mode, Ready ready)
-    : lanes(std::make_unique<Lanes>()), selected(path),
-      publishedSources(std::make_shared<detail::PublishedSources>()), opened(std::move(ready)),
-      historyIdleCloseMs(resolveHistoryIdleCloseMs())
+DomainCoordinator::DomainCoordinator(HistoryPath path, DomainOpen mode, Ready ready,
+                                     muzaiten::native::EventLoop *loop)
+    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    , m_frontendThread(std::this_thread::get_id())
+    , lanes(std::make_unique<Lanes>(*m_loop))
+    , selected(path)
+    , publishedSources(std::make_shared<detail::PublishedSources>())
+    , opened(std::move(ready))
+    , historyIdleTimer(*m_loop)
+    , historyIdleCloseMs(resolveHistoryIdleCloseMs())
 {
     historyIdleTimer.setSingleShot(true);
-    historyIdleTimer.setTimerType(Qt::CoarseTimer);
-    QObject::connect(&historyIdleTimer, &QTimer::timeout, this, &DomainCoordinator::closeIdleHistory);
+    historyIdleTimer.onTimeout([this]() { closeIdleHistory(); });
     start(std::move(path), mode);
 }
 
@@ -607,7 +770,7 @@ void DomainCoordinator::closeIdleHistory()
 {
     if (phase != Phase::Ready || pendingHistory > 0 || propagationQueued || reading || importing) return;
     const auto expectedEpoch = historyActivityEpoch->load(std::memory_order_relaxed);
-    lanes->history.submit(this, {}, [epoch = historyActivityEpoch, expectedEpoch](HistoryLane &lane) {
+    lanes->history.submit([epoch = historyActivityEpoch, expectedEpoch](HistoryLane &lane) {
         if (epoch->load(std::memory_order_relaxed) != expectedEpoch) return;
         if (lane.store) {
             lane.closeIdle();
@@ -620,11 +783,13 @@ DomainCoordinator::~DomainCoordinator()
 {
     destroying = true;
     close();
+    m_alive.invalidate();
+    lanes.reset();
 }
 
 void DomainCoordinator::assertFrontend() const
 {
-    Q_ASSERT(thread() == QThread::currentThread());
+    Q_ASSERT(std::this_thread::get_id() == m_frontendThread);
 }
 
 std::shared_ptr<const SourceIndex> DomainCoordinator::sourceIndex() const
@@ -645,17 +810,16 @@ std::optional<PairedCut> DomainCoordinator::currentCut() const
     return phase == Phase::Ready ? observedCut : std::nullopt;
 }
 
-void DomainCoordinator::observeDurableFrontiers(QObject *receiver, std::function<void(const PairedCut &)> observe)
+void DomainCoordinator::observeDurableFrontiers(muzaiten::native::AliveToken receiver, std::function<void(const PairedCut &)> observe)
 {
     assertFrontend();
-    Q_ASSERT(!receiver || receiver->thread() == thread());
-    frontierReceiver = receiver;
+    frontierReceiver = std::move(receiver);
     frontierObserver = std::move(observe);
 }
 
 void DomainCoordinator::notifyFrontiers()
 {
-    if (phase == Phase::Ready && observedCut && frontierReceiver && frontierObserver)
+    if (phase == Phase::Ready && observedCut && frontierReceiver.alive() && frontierObserver)
         frontierObserver(*observedCut);
 }
 
@@ -711,10 +875,10 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
     auto core = std::make_shared<CoreResult<Startup>>();
     const auto pathForCore = path.core;
     const auto historyFile = path.file;
-    const QPointer life(this);
+    const auto life = m_alive.token();
     const bool fresh = mode == DomainOpen::InitializePair;
     const auto cancel = [flag = openingCancelled] { return flag->load(); };
-    lanes->core.submit(this, {}, [core, pathForCore, historyFile, fresh, cancel](CoreLane &lane) {
+    lanes->core.submit([core, pathForCore, historyFile, fresh, cancel](CoreLane &lane) {
         *core = detail::storeResult([&] {
             detail::checkedResult(HistoryPath::checkNotUnpublishedRestoreStage(pathForCore.profile, pathForCore.generation));
             auto lease = GenerationLease::acquire(pathForCore, fresh);
@@ -727,13 +891,13 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
             lane.store.emplace(detail::checkedResult(std::move(coreStore)));
             return Startup{lease, detail::checkedResult(lane.store->installation())};
         });
-    }, [this, life, core, path = std::move(path), fresh, cancel](auto, auto, Async::Status status, Async::Error error) {
-        if (!life || phase != Phase::Starting) return;
+    }, [this, life, core, path = std::move(path), fresh, cancel](Async::Status status, Async::Error error) {
+        if (!life.alive() || phase != Phase::Starting) return;
         if (status != Async::Status::Ok) return stop(dispatcherError(error));
         if (!*core) return stop(std::move(core->error()));
         auto history = std::make_shared<CoreResult<void>>();
         auto owner = core->value().lease.lock();
-        lanes->history.submit(this, {}, [history, path, fresh, core, owner = std::move(owner)](HistoryLane &lane) {
+        lanes->history.submit([history, path, fresh, core, owner = std::move(owner)](HistoryLane &lane) {
             const auto historyMode = fresh ? HistoryOpen::InitializePair : HistoryOpen::WriteExisting;
             StartupTiming::mark("history_writer_start");
             auto result = HistoryStore::open(path, historyMode, owner, &core->value().installation);
@@ -752,8 +916,8 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                 *history = std::unexpected(std::move(result.error()));
             }
         }, [this, life, history, core, generation = path.core.generation, fresh, cancel]
-            (auto, auto, Async::Status second, Async::Error reason) {
-            if (!life || phase != Phase::Starting) return;
+            (Async::Status second, Async::Error reason) {
+            if (!life.alive() || phase != Phase::Starting) return;
             if (second != Async::Status::Ok) return stop(dispatcherError(reason));
             if (!*history) return stop(std::move(history->error()));
             struct InitialPair {
@@ -762,7 +926,7 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                 bool needsFileSummaryBackfill = false;
             };
             auto recovered = std::make_shared<CoreResult<InitialPair>>();
-            lanes->pair(this, [recovered, sources = publishedSources, generation, fresh, cancel]
+            lanes->pair([recovered, sources = publishedSources, generation, fresh, cancel]
                 (CoreStore *store, const PairProtocol::HistoryCall &peer) {
                 *recovered = detail::storeResult([&] {
                     if (!store) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
@@ -783,8 +947,8 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                     return InitialPair{{coreMeta.localGeneration, coreMeta.listener,
                         coreMeta.writerOrigin, std::move(historyOrigin)}, std::move(initialCut), needsBackfill};
                 });
-            }, [this, life, recovered, core](auto, auto, Async::Status recoveryStatus, const Async::Error &recoveryError) {
-                if (!life || phase != Phase::Starting) return;
+            }, [this, life, recovered, core](Async::Status recoveryStatus, const Async::Error &recoveryError) {
+                if (!life.alive() || phase != Phase::Starting) return;
                 if (recoveryStatus != Async::Status::Ok) return stop(dispatcherError(recoveryError));
                 if (!*recovered) return stop(std::move(recovered->error()));
                 fileSummaryBackfillNeeded = recovered->value().needsFileSummaryBackfill;
@@ -801,15 +965,14 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
 }
 
 template<class Outcome, class Worker, class Work>
-DomainRequest DomainCoordinator::dispatch(Worker &worker, QObject *requester, Work work,
+DomainRequest DomainCoordinator::dispatch(Worker &worker, muzaiten::native::AliveToken requester, Work work,
     std::function<void(CoreResult<Outcome>)> reply, unsigned &pending, std::size_t scanBytes,
     std::shared_ptr<bool> invalidated)
 {
-    Q_ASSERT(!requester || requester->thread() == thread());
-    QPointer<QObject> interest(requester ? requester : this);
+    const auto interest = resolveInterest(requester);
     auto cancel = std::make_shared<std::atomic_bool>(false);
     auto result = std::make_shared<CoreResult<Outcome>>();
-    const bool observing = frontierReceiver && frontierObserver;
+    const bool observing = frontierReceiver.alive() && frontierObserver;
     auto coreSnap = observing ? std::make_shared<std::optional<PairProtocol::CoreProgress>>() : nullptr;
     auto historySnap = observing ? std::make_shared<std::optional<PairProtocol::HistoryProgress>>() : nullptr;
     ++pending;
@@ -817,11 +980,11 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, QObject *requester, Wo
         ++pendingScans;
         pendingScanBytes += scanBytes;
     }
-    if constexpr (std::is_same_v<Worker, AsyncStoreWorker<HistoryLane>>) {
+    if constexpr (std::is_same_v<Worker, NativeStoreLane<HistoryLane>>) {
         markHistoryActive();
     }
-    worker.submit(this, {}, [result, cancel, work = std::move(work), coreSnap, historySnap](auto &lane) {
-        if constexpr (std::is_same_v<Worker, AsyncStoreWorker<HistoryLane>>) {
+    worker.submit([result, cancel, work = std::move(work), coreSnap, historySnap](auto &lane) {
+        if constexpr (std::is_same_v<Worker, NativeStoreLane<HistoryLane>>) {
             CoreError openError;
             auto *store = lane.ensureOpen(&openError);
             if (store) {
@@ -844,10 +1007,10 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, QObject *requester, Wo
                 *result = std::unexpected(CoreError{CoreErrorCode::Unopened, "Generation writer lane has failed"});
             }
         }
-    }, [this, life = QPointer(this), result, interest, reply = std::move(reply), &pending, scanBytes,
+    }, [this, life = m_alive.token(), result, interest, reply = std::move(reply), &pending, scanBytes,
         invalidated = std::move(invalidated), coreSnap, historySnap]
-        (auto, auto, Async::Status status, const Async::Error &error) {
-        if (!life) return;
+        (Async::Status status, const Async::Error &error) {
+        if (!life.alive()) return;
         --pending;
         if (scanBytes) {
             --pendingScans;
@@ -861,14 +1024,14 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, QObject *requester, Wo
         }
         if (historySnap && *historySnap)
             updateHistoryProgress(historySnap->value().historyFrontier, historySnap->value().applied);
-        if (!life) return;
-        if (interest && reply) {
+        if (!life.alive()) return;
+        if (interest.alive() && reply) {
             if (status == Async::Status::Ok) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));
         }
-        if (life) {
+        if (life.alive()) {
             propagate();
-            if constexpr (std::is_same_v<Worker, AsyncStoreWorker<HistoryLane>>) {
+            if constexpr (std::is_same_v<Worker, NativeStoreLane<HistoryLane>>) {
                 scheduleHistoryIdleClose();
             }
         }
@@ -876,78 +1039,72 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, QObject *requester, Wo
     return DomainRequest(cancel);
 }
 
-void DomainCoordinator::observeBindingEvidence(QObject *receiver, std::function<void()> observe)
+void DomainCoordinator::observeBindingEvidence(muzaiten::native::AliveToken receiver, std::function<void()> observe)
 {
     assertFrontend();
-    Q_ASSERT(receiver && receiver->thread() == thread());
-    bindingReceiver = receiver;
+    bindingReceiver = std::move(receiver);
     bindingObserver = std::move(observe);
 }
 
 void DomainCoordinator::notifyBindingEvidence()
 {
-    if (bindingReceiver && bindingObserver) bindingObserver();
+    if (bindingReceiver.alive() && bindingObserver) bindingObserver();
 }
 
-void DomainCoordinator::observeQueueChanges(QObject *receiver, std::function<void(bool)> observe)
+void DomainCoordinator::observeQueueChanges(muzaiten::native::AliveToken receiver, std::function<void(bool)> observe)
 {
     assertFrontend();
-    queueReceiver = receiver;
+    queueReceiver = std::move(receiver);
     queueObserver = std::move(observe);
 }
 
-void DomainCoordinator::observeSavedQueueInvalidation(QObject *receiver, std::function<void(bool)> observe)
+void DomainCoordinator::observeSavedQueueInvalidation(muzaiten::native::AliveToken receiver, std::function<void(bool)> observe)
 {
     assertFrontend();
-    Q_ASSERT(receiver && receiver->thread() == thread());
-    savedQueueReceiver = receiver;
+    savedQueueReceiver = std::move(receiver);
     savedQueueObserver = std::move(observe);
 }
 
 void DomainCoordinator::notifySavedQueueInvalidation(bool immediate)
 {
-    if (savedQueueReceiver && savedQueueObserver) savedQueueObserver(immediate);
+    if (savedQueueReceiver.alive() && savedQueueObserver) savedQueueObserver(immediate);
 }
 
-void DomainCoordinator::observePlaylistChanges(QObject *receiver, std::function<void()> observe)
+void DomainCoordinator::observePlaylistChanges(muzaiten::native::AliveToken receiver, std::function<void()> observe)
 {
     assertFrontend();
-    Q_ASSERT(receiver && receiver->thread() == thread());
-    playlistReceiver = receiver;
+    playlistReceiver = std::move(receiver);
     playlistObserver = std::move(observe);
 }
 
-void DomainCoordinator::observeCatalogueChanges(QObject *receiver, std::function<void()> observe)
+void DomainCoordinator::observeCatalogueChanges(muzaiten::native::AliveToken receiver, std::function<void()> observe)
 {
     assertFrontend();
-    Q_ASSERT(receiver && receiver->thread() == thread());
-    catalogueReceiver = receiver;
+    catalogueReceiver = std::move(receiver);
     catalogueObserver = std::move(observe);
 }
 
 void DomainCoordinator::notifyCatalogueChange()
 {
-    if (catalogueReceiver && catalogueObserver) catalogueObserver();
+    if (catalogueReceiver.alive() && catalogueObserver) catalogueObserver();
 }
 
-void DomainCoordinator::observeRatingChanges(QObject *receiver, std::function<void()> observe)
+void DomainCoordinator::observeRatingChanges(muzaiten::native::AliveToken receiver, std::function<void()> observe)
 {
     assertFrontend();
-    Q_ASSERT(receiver && receiver->thread() == thread());
-    ratingReceiver = receiver;
+    ratingReceiver = std::move(receiver);
     ratingObserver = std::move(observe);
 }
 
 void DomainCoordinator::notifyRatingChange()
 {
-    if (ratingReceiver && ratingObserver) ratingObserver();
+    if (ratingReceiver.alive() && ratingObserver) ratingObserver();
 }
 
-CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreCommand command, CoreReply reply,
+CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken requester, CoreCommand command, CoreReply reply,
     QueueProjection projectEnqueue)
 {
     assertFrontend();
-    Q_ASSERT(!requester || requester->thread() == thread());
     if (phase != Phase::Ready || pendingCore >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
     const auto bytes = detail::storeResult([&] { return boundedBytes(command); });
@@ -974,31 +1131,31 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
         || (observationEdit && std::holds_alternative<RatingEdit>(observationEdit->value))
         || (std::holds_alternative<EditAnnotation>(command.body)
             && std::holds_alternative<RatingEdit>(std::get<EditAnnotation>(command.body).value));
-    const QPointer interest(requester ? requester : this);
-    reply = [this, life = QPointer(this), interest, reply = std::move(reply), affectsBindings, affectsRatings,
+    const auto interest = resolveInterest(requester);
+    reply = [this, life = m_alive.token(), interest, reply = std::move(reply), affectsBindings, affectsRatings,
              unpublished, projectEnqueue = std::move(projectEnqueue)](CoreResult<CoreCommandOutcome> result) {
         if (result && !result->replayed) {
             if (affectsBindings && result->changed) notifyBindingEvidence();
-            if (life && result->catalogueChanged) notifyCatalogueChange();
+            if (life.alive() && result->catalogueChanged) notifyCatalogueChange();
             const bool refreshedSnapshots = result->queueChanged && result->queueSnapshotsChanged;
-            if (life && affectsRatings && result->changed) notifyRatingChange();
-            if (life && result->queueChanged && queueReceiver && queueObserver)
+            if (life.alive() && affectsRatings && result->changed) notifyRatingChange();
+            if (life.alive() && result->queueChanged && queueReceiver.alive() && queueObserver)
                 queueObserver(result->queueSnapshotsChanged);
-            if (life && result->playlistChanged && playlistReceiver && playlistObserver) playlistObserver();
-            if (life && !refreshedSnapshots && (result->catalogueChanged || (affectsRatings && result->changed)))
+            if (life.alive() && result->playlistChanged && playlistReceiver.alive() && playlistObserver) playlistObserver();
+            if (life.alive() && !refreshedSnapshots && (result->catalogueChanged || (affectsRatings && result->changed)))
                 notifySavedQueueInvalidation(affectsRatings);
         }
-        if (life && projectEnqueue)
+        if (life.alive() && projectEnqueue)
             projectEnqueue(result ? &*result : (unpublished->committedQueueKey.empty() ? nullptr : unpublished.get()));
-        if (interest && reply) reply(std::move(result));
+        if (interest.alive() && reply) reply(std::move(result));
     };
-    return dispatch<CoreCommandOutcome>(lanes->core, this,
+    return dispatch<CoreCommandOutcome>(lanes->core, m_alive.token(),
         [command = std::move(command), invalidated, unpublished](CoreStore &store, const std::function<bool()> &stop) {
             return store.execute(command, stop, *invalidated, unpublished.get());
         }, std::move(reply), pendingCore, *bytes, invalidated);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, GenreSettingsEdit edit,
+CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken requester, GenreSettingsEdit edit,
     std::function<void(CoreResult<QString>)> reply)
 {
     assertFrontend();
@@ -1006,13 +1163,13 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, GenreSet
         return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
     auto bounded = detail::storeResult([&] { detail::boundGenreSettingsEdit(edit); });
     if (!bounded) return std::unexpected(std::move(bounded.error()));
-    return dispatch<QString>(lanes->core, requester,
+    return dispatch<QString>(lanes->core, std::move(requester),
         [edit = std::move(edit)](CoreStore &store, const auto &stop) {
             return store.editGenreSettings(edit, stop);
         }, std::move(reply), pendingCore);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::submitMpdImport(QObject *requester, MpdCatalogue::Step step,
+CoreResult<DomainRequest> DomainCoordinator::submitMpdImport(muzaiten::native::AliveToken requester, MpdCatalogue::Step step,
     std::shared_ptr<const std::atomic_bool> cancelled, std::function<void(CoreResult<bool>)> reply)
 {
     assertFrontend();
@@ -1030,61 +1187,61 @@ CoreResult<DomainRequest> DomainCoordinator::submitMpdImport(QObject *requester,
     const auto stagedBytes = static_cast<std::size_t>(bytes);
     if (stagedBytes && (pendingScans >= maxPendingScans || stagedBytes > maxPendingScanBytes - pendingScanBytes))
         return std::unexpected(admissionError(true, true));
-    return dispatch<bool>(lanes->core, requester,
+    return dispatch<bool>(lanes->core, std::move(requester),
         [step = std::move(step), cancelled = std::move(cancelled)](CoreStore &store, const auto &stop) {
             return store.applyMpdImport(step, [&] { return (cancelled && cancelled->load()) || stop(); });
         }, std::move(reply), pendingCore, stagedBytes);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::finishRatingRetirement(QObject *requester, std::int64_t intent,
+CoreResult<DomainRequest> DomainCoordinator::finishRatingRetirement(muzaiten::native::AliveToken requester, std::int64_t intent,
     std::string attempt, Ready reply)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingCore >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
-    return dispatch<void>(lanes->core, requester,
+    return dispatch<void>(lanes->core, std::move(requester),
         [intent, attempt = std::move(attempt)](CoreStore &store, const auto &) {
             return store.finishRatingRetirement(intent, attempt);
         }, std::move(reply), pendingCore);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::finishRatingCleanup(QObject *requester, std::int64_t intent,
+CoreResult<DomainRequest> DomainCoordinator::finishRatingCleanup(muzaiten::native::AliveToken requester, std::int64_t intent,
     std::string attempt, Ready reply)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingCore >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
-    return dispatch<void>(lanes->core, requester,
+    return dispatch<void>(lanes->core, std::move(requester),
         [intent, attempt = std::move(attempt)](CoreStore &store, const auto &) {
             return store.finishRatingCleanup(intent, attempt);
         }, std::move(reply), pendingCore);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::recordRatingJournal(QObject *requester, RatingMirrorClaim claim,
+CoreResult<DomainRequest> DomainCoordinator::recordRatingJournal(muzaiten::native::AliveToken requester, RatingMirrorClaim claim,
     QByteArray manifest, Ready reply)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingCore >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
-    return dispatch<void>(lanes->core, requester,
+    return dispatch<void>(lanes->core, std::move(requester),
         [claim = std::move(claim), manifest = std::move(manifest)](CoreStore &store, const auto &) {
             return store.recordRatingJournal(claim, manifest);
         }, std::move(reply), pendingCore);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::fenceRatingPublication(QObject *requester, RatingMirrorClaim claim,
+CoreResult<DomainRequest> DomainCoordinator::fenceRatingPublication(muzaiten::native::AliveToken requester, RatingMirrorClaim claim,
     std::function<void()> publish, Ready reply)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingCore >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
-    return dispatch<void>(lanes->core, requester,
+    return dispatch<void>(lanes->core, std::move(requester),
         [claim = std::move(claim), publish = std::move(publish)](CoreStore &store, const auto &) {
             return store.fenceRatingPublication(claim, publish);
         }, std::move(reply), pendingCore);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::settleRatingPublication(QObject *requester, std::int64_t intent,
+CoreResult<DomainRequest> DomainCoordinator::settleRatingPublication(muzaiten::native::AliveToken requester, std::int64_t intent,
     std::string attempt, RatingIntentState state, bool journal, std::shared_ptr<const RatingPublicationRead> published,
     SettlementReply reply, bool fileModified, std::optional<RatingConflictWitness> conflictWitness)
 {
@@ -1093,24 +1250,23 @@ CoreResult<DomainRequest> DomainCoordinator::settleRatingPublication(QObject *re
         return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
     auto invalidated = std::make_shared<bool>(false);
     auto captured = std::make_shared<bool>(false);
-    Q_ASSERT(!requester || requester->thread() == thread());
-    const QPointer interest(requester ? requester : this);
-    return dispatch<RatingPublicationSettlement>(lanes->core, this,
+    const auto interest = resolveInterest(requester);
+    return dispatch<RatingPublicationSettlement>(lanes->core, m_alive.token(),
         [intent, attempt = std::move(attempt), state, journal, published = std::move(published), invalidated, captured,
             fileModified, conflictWitness = std::move(conflictWitness)]
             (CoreStore &store, const auto &) {
             return store.settleRatingPublication(intent, attempt, state, journal, published.get(), *invalidated, *captured,
                 fileModified, conflictWitness);
-        }, [this, life = QPointer(this), interest, captured, reply = std::move(reply)](CoreResult<RatingPublicationSettlement> result) {
+        }, [this, life = m_alive.token(), interest, captured, reply = std::move(reply)](CoreResult<RatingPublicationSettlement> result) {
             if (*captured) {
                 notifyBindingEvidence();
-                if (life) notifySavedQueueInvalidation(false);
+                if (life.alive()) notifySavedQueueInvalidation(false);
             }
-            if (interest && reply) reply(std::move(result));
+            if (interest.alive() && reply) reply(std::move(result));
         }, pendingCore, 0, invalidated);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCommand command, ListenReply reply)
+CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken requester, ListenCommand command, ListenReply reply)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingHistory >= maxPending)
@@ -1120,8 +1276,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
         || command.display.size() > CatalogueBatch::maxRecordBytes || command.occurrence.size() > 128
         || std::size_t(command.snapshot.size()) > CatalogueBatch::maxRecordBytes)
         return std::unexpected(CoreError{CoreErrorCode::ResourceRefused, "Native listen command is too large"});
-    Q_ASSERT(!requester || requester->thread() == thread());
-    const QPointer interest(requester ? requester : this);
+    const auto interest = resolveInterest(requester);
     auto cancelled = std::make_shared<std::atomic_bool>(false);
     const auto stop = [cancelled] { return cancelled->load(); };
     struct Attempt {
@@ -1136,34 +1291,34 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
     };
     ++pendingHistory;
     markHistoryActive();
-    const auto finish = [this, life = QPointer(this), interest, attempt, reply = std::move(reply)]
-        (auto, auto, Async::Status status, const Async::Error &error) {
-        if (!life) return;
+    const auto finish = [this, life = m_alive.token(), interest, attempt, reply = std::move(reply)]
+        (Async::Status status, const Async::Error &error) {
+        if (!life.alive()) return;
         --pendingHistory;
         if (status == Async::Status::Ok && attempt->result && observedCut)
             updateHistoryProgress(attempt->result->acceptedFrontier, observedCut->applied);
-        if (!life) return;
-        if (interest && reply) {
+        if (!life.alive()) return;
+        if (interest.alive() && reply) {
             if (status == Async::Status::Ok) reply(std::move(attempt->result));
             else reply(std::unexpected(dispatcherError(error)));
         }
-        if (life) {
+        if (life.alive()) {
             propagate();
             scheduleHistoryIdleClose();
         }
     };
-    lanes->history.submit(this, {}, [append, attempt](HistoryLane &lane) {
+    lanes->history.submit([append, attempt](HistoryLane &lane) {
         CoreError openError;
         if (auto *store = lane.ensureOpen(&openError)) append(*store, true);
         else attempt->result = std::unexpected(std::move(openError));
-    }, [this, life = QPointer(this), append, attempt, finish, stop]
-        (auto key, auto request, Async::Status status, const Async::Error &error) {
-        if (!life) return;
+    }, [this, life = m_alive.token(), append, attempt, finish, stop]
+        (Async::Status status, const Async::Error &error) {
+        if (!life.alive()) return;
         if (status != Async::Status::Ok || !attempt->retryCoreWitness || phase != Phase::Ready)
-            return finish(key, request, status, error);
+            return finish(status, error);
         // Core may have committed or published while the peer snapshot opened.
         // Retry once with both writers fenced at the same point.
-        lanes->pair(this, [append, attempt, stop](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+        lanes->pair([append, attempt, stop](CoreStore *core, const PairProtocol::HistoryCall &peer) {
             auto prepared = detail::storeResult([&] {
                 detail::checkCancelled(stop);
                 if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
@@ -1176,30 +1331,30 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
     return DomainRequest(cancelled);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, RetireNativeListenAssociation command, Ready reply)
+CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken requester, RetireNativeListenAssociation command, Ready reply)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingHistory >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingHistory >= maxPending));
-    return dispatch<void>(lanes->history, requester,
+    return dispatch<void>(lanes->history, std::move(requester),
         [id = std::move(command.listen)](HistoryStore &store, const auto &stop) {
             return store.retireNativeListenAssociation(id, stop);
         }, std::move(reply), pendingHistory);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, HistoryRuntimeRecord event, Ready reply)
+CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken requester, HistoryRuntimeRecord event, Ready reply)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingHistory >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingHistory >= maxPending));
     if (event.id.size() > 128 || event.kind.size() > 128 || std::size_t(event.body.size()) > CatalogueBatch::maxRecordBytes)
         return std::unexpected(CoreError{CoreErrorCode::ResourceRefused, "History event exceeds the byte limit"});
-    return dispatch<void>(lanes->history, requester,
+    return dispatch<void>(lanes->history, std::move(requester),
         [event = std::move(event)](HistoryStore &store, const auto &stop) { return store.appendRuntime(event, stop); },
         std::move(reply), pendingHistory);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::appendHistoryObservations(QObject *requester, std::vector<CatalogueItem> records,
+CoreResult<DomainRequest> DomainCoordinator::appendHistoryObservations(muzaiten::native::AliveToken requester, std::vector<CatalogueItem> records,
     std::function<void(CoreResult<HistoryCommit>)> reply)
 {
     assertFrontend();
@@ -1211,7 +1366,7 @@ CoreResult<DomainRequest> DomainCoordinator::appendHistoryObservations(QObject *
             return std::unexpected(CoreError{CoreErrorCode::ResourceRefused, "History observations exceed the byte limit"});
         remaining -= record.body.size();
     }
-    return dispatch<HistoryCommit>(lanes->history, requester,
+    return dispatch<HistoryCommit>(lanes->history, std::move(requester),
         [records = std::move(records)](HistoryStore &store, const auto &stop) {
             std::vector<HistoryRecord> batch;
             batch.reserve(records.size());
@@ -1220,10 +1375,9 @@ CoreResult<DomainRequest> DomainCoordinator::appendHistoryObservations(QObject *
         }, std::move(reply), pendingHistory);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossStoreCommand command, CrossReply reply)
+CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken requester, CrossStoreCommand command, CrossReply reply)
 {
     assertFrontend();
-    Q_ASSERT(!requester || requester->thread() == thread());
     const bool full = pendingCore >= maxPending || pendingHistory >= maxPending || pendingScans >= maxPendingScans;
     if (phase != Phase::Ready || full) return std::unexpected(admissionError(phase == Phase::Ready, full));
     const auto bytes = detail::storeResult([&] { return boundedBytes(command); });
@@ -1232,14 +1386,14 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossSto
 
     auto cancelled = std::make_shared<std::atomic_bool>(false);
     auto result = std::make_shared<CoreResult<CrossStoreOutcome>>();
-    auto pairedCut = frontierReceiver && frontierObserver ? std::make_shared<std::optional<PairedCut>>() : nullptr;
-    const QPointer interest(requester ? requester : this);
+    auto pairedCut = frontierReceiver.alive() && frontierObserver ? std::make_shared<std::optional<PairedCut>>() : nullptr;
+    const auto interest = resolveInterest(requester);
     ++pendingCore;
     ++pendingHistory;
     ++pendingScans;
     pendingScanBytes += *bytes;
     markHistoryActive();
-    lanes->pair(this, [command = std::move(command), cancelled, result, pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+    lanes->pair([command = std::move(command), cancelled, result, pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
         *result = detail::storeResult([&] {
             if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
             return PairProtocol::execute(*core, peer, command, [cancelled] { return cancelled->load(); });
@@ -1251,25 +1405,25 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossSto
                 });
             });
         }
-    }, [this, life = QPointer(this), interest, result, pairedCut, bytes = *bytes, reply = std::move(reply)]
-        (auto, auto, Async::Status status, const Async::Error &error) {
-        if (!life) return;
+    }, [this, life = m_alive.token(), interest, result, pairedCut, bytes = *bytes, reply = std::move(reply)]
+        (Async::Status status, const Async::Error &error) {
+        if (!life.alive()) return;
         --pendingCore;
         --pendingHistory;
         --pendingScans;
         pendingScanBytes -= bytes;
         if (pairedCut && *pairedCut) updatePairedCut(**pairedCut);
-        if (!life) return;
+        if (!life.alive()) return;
         if (status == Async::Status::Ok && *result && (*result)->coreChanged && !(*result)->replayed) {
             notifyBindingEvidence();
-            if (life) notifyCatalogueChange();
-            if (life) notifySavedQueueInvalidation(false);
+            if (life.alive()) notifyCatalogueChange();
+            if (life.alive()) notifySavedQueueInvalidation(false);
         }
-        if (interest && reply) {
+        if (interest.alive() && reply) {
             if (status == Async::Status::Ok) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));
         }
-        if (life) {
+        if (life.alive()) {
             propagate();
             scheduleHistoryIdleClose();
         }
@@ -1277,56 +1431,51 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossSto
     return DomainRequest(cancelled);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ExportPortable command, ReadReply reply)
+CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken requester, ExportPortable command, ReadReply reply)
 {
-    return readPair(requester, [command = std::move(command)](const PairedRead &read, const auto &stop) {
+    return readPair(std::move(requester), [command = std::move(command)](const PairedRead &read, const auto &stop) {
         return detail::storeResult([&] { detail::exportPortable(read, command, stop); });
     }, std::move(reply));
 }
 
-CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ImportPortable command, PortableReply reply)
+CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken requester, ImportPortable command, PortableReply reply)
 {
     assertFrontend();
-    Q_ASSERT(!requester || requester->thread() == thread());
     if (phase != Phase::Ready || importing)
         return std::unexpected(admissionError(phase == Phase::Ready, bool(importing)));
     if (command.ancestors.size() > musicdata::PortableInputLimits{}.ancestors)
         return std::unexpected(CoreError{CoreErrorCode::ResourceRefused, "Too many bundle ancestors"});
 
     const auto cancel = importing = std::make_shared<std::atomic_bool>(false);
-    const auto stop = [cancel, external = command.cancelled] {
-        return cancel->load() || (external && external->load());
+    const auto interest = resolveInterest(requester);
+    const auto stop = [cancel, external = command.cancelled, interest] {
+        return cancel->load() || (external && external->load()) || !interest.alive();
     };
-    const QPointer interest(requester ? requester : this);
-    const auto disconnect = requester && requester != this
-        ? QObject::connect(requester, &QObject::destroyed, this, [cancel] { cancel->store(true); })
-        : QMetaObject::Connection{};
-    const auto finish = [this, life = QPointer(this), interest, disconnect, reply = std::move(reply)]
+    const auto finish = [this, life = m_alive.token(), interest, reply = std::move(reply)]
         (CoreResult<PortableImportOutcome> result) {
-        if (!life) return;
-        QObject::disconnect(disconnect);
+        if (!life.alive()) return;
         importing.reset();
         if (result && !result->replayed) {
             notifyBindingEvidence();
-            if (life) notifyCatalogueChange();
-            if (life && (result->playlists || result->proposals)) {
-                if (playlistReceiver && playlistObserver) playlistObserver();
-                if (life && queueReceiver && queueObserver) queueObserver(true);
-            } else if (life) {
+            if (life.alive()) notifyCatalogueChange();
+            if (life.alive() && (result->playlists || result->proposals)) {
+                if (playlistReceiver.alive() && playlistObserver) playlistObserver();
+                if (life.alive() && queueReceiver.alive() && queueObserver) queueObserver(true);
+            } else if (life.alive()) {
                 notifySavedQueueInvalidation(true);
             }
         }
-        if (interest && reply) reply(std::move(result));
-        if (life) propagate();
+        if (interest.alive() && reply) reply(std::move(result));
+        if (life.alive()) propagate();
     };
 
     using Stage = std::unique_ptr<detail::PortableStage>;
     const auto prepared = std::make_shared<CoreResult<Stage>>();
-    lanes->reader.submit(this, {}, [prepared, command = std::move(command), stop](ReaderLane &) {
+    lanes->reader.submit([prepared, command = std::move(command), stop](ReaderLane &) {
         *prepared = detail::storeResult([&] { return std::make_unique<detail::PortableStage>(command, stop); });
-    }, [this, life = QPointer(this), prepared, stop, finish]
-        (auto, auto, Async::Status status, const Async::Error &error) {
-        if (!life) return;
+    }, [this, life = m_alive.token(), prepared, stop, finish]
+        (Async::Status status, const Async::Error &error) {
+        if (!life.alive()) return;
         if (status != Async::Status::Ok) return finish(std::unexpected(dispatcherError(error)));
         if (!*prepared) return finish(std::unexpected(prepared->error()));
         if (phase != Phase::Ready || stop())
@@ -1337,8 +1486,8 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ImportPo
         ++pendingHistory;
         markHistoryActive();
         const auto result = std::make_shared<CoreResult<PortableImportOutcome>>();
-        const auto pairedCut = frontierReceiver && frontierObserver ? std::make_shared<std::optional<PairedCut>>() : nullptr;
-        lanes->pair(this, [prepared, stop, result, pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+        const auto pairedCut = frontierReceiver.alive() && frontierObserver ? std::make_shared<std::optional<PairedCut>>() : nullptr;
+        lanes->pair([prepared, stop, result, pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
             *result = detail::storeResult([&] {
                 if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
                 return PairProtocol::importPortable(*core, peer, *prepared->value(), stop);
@@ -1350,15 +1499,15 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ImportPo
                     });
                 });
             }
-        }, [this, life, result, pairedCut, finish](auto, auto, Async::Status completed, const Async::Error &failed) {
-            if (!life) return;
+        }, [this, life, result, pairedCut, finish](Async::Status completed, const Async::Error &failed) {
+            if (!life.alive()) return;
             --pendingCore;
             --pendingHistory;
             if (pairedCut && *pairedCut) updatePairedCut(**pairedCut);
-            if (!life) return;
+            if (!life.alive()) return;
             if (completed == Async::Status::Ok) finish(std::move(*result));
             else finish(std::unexpected(dispatcherError(failed)));
-            if (life) scheduleHistoryIdleClose();
+            if (life.alive()) scheduleHistoryIdleClose();
         });
     });
     return DomainRequest(cancel);
@@ -1373,8 +1522,8 @@ void DomainCoordinator::propagate()
     propagationNeeded = false;
     propagationQueued = true;
     markHistoryActive();
-    auto pairedCut = frontierReceiver && frontierObserver ? std::make_shared<std::optional<PairedCut>>() : nullptr;
-    lanes->pair(this, [pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+    auto pairedCut = frontierReceiver.alive() && frontierObserver ? std::make_shared<std::optional<PairedCut>>() : nullptr;
+    lanes->pair([pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
         if (!core) return;
         (void)detail::storeResult([&] {
             PairProtocol::recover(*core, peer);
@@ -1384,11 +1533,11 @@ void DomainCoordinator::propagate()
                 });
             }
         });
-    }, [this, life = QPointer(this), pairedCut](auto, auto, auto, auto) {
-        if (!life || phase != Phase::Ready) return;
+    }, [this, life = m_alive.token(), pairedCut](auto, auto) {
+        if (!life.alive() || phase != Phase::Ready) return;
         propagationQueued = false;
         if (pairedCut && *pairedCut) updatePairedCut(**pairedCut);
-        if (life) {
+        if (life.alive()) {
             propagate();
             scheduleHistoryIdleClose();
         }
@@ -1406,21 +1555,17 @@ CoreResult<std::optional<PairOperation>> PairedRead::operation(std::uint64_t seq
     return PairProtocol::operation(core, history, sequence);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan scan, ReadReply reply, FinishRead finish,
+CoreResult<DomainRequest> DomainCoordinator::readPair(muzaiten::native::AliveToken requester, Scan scan, ReadReply reply, FinishRead finish,
     PairReadAccounting accounting)
 {
     assertFrontend();
-    Q_ASSERT(!requester || requester->thread() == thread());
     if (phase != Phase::Ready)
         return std::unexpected(admissionError(false, false));
     if (reading && pendingReads.size() >= maxPending)
         return std::unexpected(admissionError(true, true));
     auto cancelled = std::make_shared<std::atomic_bool>(false);
-    const auto cancelOnDestruction = requester && requester != this
-        ? QObject::connect(requester, &QObject::destroyed, this, [cancelled] { cancelled->store(true); })
-        : QMetaObject::Connection{};
-    PendingRead entry{QPointer<QObject>(requester ? requester : this), requester != nullptr,
-        cancelOnDestruction, cancelled, std::move(scan), std::move(reply), std::move(finish), accounting};
+    PendingRead entry{resolveInterest(requester), !requester.isEmpty(),
+        cancelled, std::move(scan), std::move(reply), std::move(finish), accounting};
     if (reading) {
         pendingReads.push_back(std::move(entry));
     } else {
@@ -1433,7 +1578,9 @@ void DomainCoordinator::startReadPair(PendingRead entry)
 {
     reading = entry.cancelled;
     markHistoryActive();
-    const auto stop = [cancelled = entry.cancelled] { return cancelled->load(); };
+    const auto stop = [cancelled = entry.cancelled, interest = entry.interest] {
+        return cancelled->load() || !interest.alive();
+    };
     using ReadClock = std::chrono::steady_clock;
     const auto start = ReadClock::now();
     auto fence = std::make_shared<ReadFence>();
@@ -1441,7 +1588,7 @@ void DomainCoordinator::startReadPair(PendingRead entry)
     auto pinned = fence->pinned.get_future().share();
     auto resumed = fence->resumed.get_future().share();
     auto result = std::make_shared<CoreResult<PairedCut>>();
-    lanes->pair(this, [fence, pinned, stop](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+    lanes->pair([fence, pinned, stop](CoreStore *core, const PairProtocol::HistoryCall &peer) {
         try {
             fence->drained.set_value(detail::storeResult([&] {
                 if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
@@ -1453,7 +1600,7 @@ void DomainCoordinator::startReadPair(PendingRead entry)
         }
         pinned.wait();
     }, {}, [fence] { fence->resumed.set_value(); });
-    lanes->reader.submit(this, {}, [path = selected, owner = generationLease.lock(), fence,
+    lanes->reader.submit([path = selected, owner = generationLease.lock(), fence,
         drained, resumed, scan = std::move(entry.scan), finish = std::move(entry.finish), stop, result, start,
         accounting = entry.accounting](ReaderLane &) {
         struct Unpin {
@@ -1492,20 +1639,19 @@ void DomainCoordinator::startReadPair(PendingRead entry)
             }
             return cut;
         });
-    }, [this, life = QPointer(this), interest = entry.interest, result, fence,
-        cancelOnDestruction = entry.cancelOnDestruction, reply = std::move(entry.reply)]
-        (auto, auto, Async::Status status, const Async::Error &error) {
+    }, [this, life = m_alive.token(), interest = entry.interest, result, fence,
+        reply = std::move(entry.reply)]
+        (Async::Status status, const Async::Error &error) {
         fence->releasePin();
-        if (!life) return;
-        QObject::disconnect(cancelOnDestruction);
+        if (!life.alive()) return;
         reading.reset();
         if (status == Async::Status::Ok && *result) updatePairedCut(**result);
-        if (!life) return;
-        if (interest && reply) {
+        if (!life.alive()) return;
+        if (interest.alive() && reply) {
             if (status == Async::Status::Ok) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));
         }
-        if (life) {
+        if (life.alive()) {
             drainPendingReads();
             scheduleHistoryIdleClose();
         }
@@ -1514,13 +1660,12 @@ void DomainCoordinator::startReadPair(PendingRead entry)
 
 void DomainCoordinator::drainPendingReads()
 {
-    const QPointer life(this);
-    while (life && phase == Phase::Ready && !reading && !pendingReads.empty()) {
+    const auto life = m_alive.token();
+    while (life.alive() && phase == Phase::Ready && !reading && !pendingReads.empty()) {
         auto next = std::move(pendingReads.front());
         pendingReads.pop_front();
-        if (next.cancelled->load() || (next.hasRequester && !next.interest)) {
-            QObject::disconnect(next.cancelOnDestruction);
-            if (next.interest && next.reply)
+        if (next.cancelled->load() || (next.hasRequester && !next.interest.alive())) {
+            if (next.interest.alive() && next.reply)
                 next.reply(std::unexpected(CoreError{CoreErrorCode::Cancelled, "Paired read cancelled"}));
             continue;
         }
@@ -1529,49 +1674,50 @@ void DomainCoordinator::drainPendingReads()
     }
 }
 
-void DomainCoordinator::flush(QObject *requester, std::function<void(bool)> done)
+void DomainCoordinator::flush(muzaiten::native::AliveToken requester, std::function<void(bool)> done)
 {
     assertFrontend();
-    Q_ASSERT(!requester || requester->thread() == thread());
-    QPointer<QObject> interest(requester ? requester : this);
+    const auto interest = resolveInterest(requester);
     if (phase != Phase::Ready) {
-        QTimer::singleShot(0, this, [interest, done = std::move(done)] { if (interest && done) done(false); });
+        muzaiten::native::postGuarded(*m_loop, m_alive.token(), [interest, done = std::move(done)]() {
+            if (interest.alive() && done) done(false);
+        });
         return;
     }
     auto remaining = std::make_shared<int>(2);
     auto success = std::make_shared<bool>(true);
-    const auto acknowledge = [interest, remaining, success, done = std::move(done)](bool ok) {
+    const auto acknowledge = [life = m_alive.token(), interest, remaining, success, done = std::move(done)](bool ok) {
+        if (!life.alive()) return;
         *success &= ok;
-        if (--*remaining == 0 && interest && done) done(*success);
+        if (--*remaining == 0 && interest.alive() && done) done(*success);
     };
-    lanes->core.flush(this, acknowledge);
-    lanes->history.flush(this, acknowledge);
+    lanes->core.flush(acknowledge);
+    lanes->history.flush(acknowledge);
 }
 
-void DomainCoordinator::backfillFileSummaries(QObject *requester, unsigned limit,
+void DomainCoordinator::backfillFileSummaries(muzaiten::native::AliveToken requester, unsigned limit,
     std::function<void(CoreResult<std::size_t>)> reply)
 {
     assertFrontend();
-    Q_ASSERT(!requester || requester->thread() == thread());
-    QPointer<QObject> interest(requester ? requester : this);
+    const auto interest = resolveInterest(requester);
     if (phase != Phase::Ready || limit == 0 || !fileSummaryBackfillNeeded) {
         if (reply) {
-            QTimer::singleShot(0, this, [interest, reply = std::move(reply)] {
-                if (interest) reply(std::size_t{0});
+            muzaiten::native::postGuarded(*m_loop, m_alive.token(), [interest, reply = std::move(reply)]() {
+                if (interest.alive()) reply(std::size_t{0});
             });
         }
         return;
     }
     if (pendingCore > 0) {
         if (reply) {
-            QTimer::singleShot(0, this, [interest, reply = std::move(reply)] {
-                if (interest) reply(std::unexpected(CoreError{CoreErrorCode::Busy, "Core lane busy"}));
+            muzaiten::native::postGuarded(*m_loop, m_alive.token(), [interest, reply = std::move(reply)]() {
+                if (interest.alive()) reply(std::unexpected(CoreError{CoreErrorCode::Busy, "Core lane busy"}));
             });
         }
         return;
     }
-    const QPointer self(this);
-    dispatch<std::size_t>(lanes->core, requester,
+    const auto self = m_alive.token();
+    dispatch<std::size_t>(lanes->core, std::move(requester),
         [limit](CoreStore &store, const std::function<bool()> &cancelled) {
             auto res = store.backfillFileSummaries(limit, cancelled);
             if (!res || *res < limit) {
@@ -1579,8 +1725,8 @@ void DomainCoordinator::backfillFileSummaries(QObject *requester, unsigned limit
                 AllocatorTuning::reclaimUnusedMemory();
             }
             return res;
-        }, [self, limit, reply = std::move(reply)](CoreResult<std::size_t> result) mutable {
-            if (self && result && *result < limit) self->fileSummaryBackfillNeeded = false;
+        }, [this, self, limit, reply = std::move(reply)](CoreResult<std::size_t> result) mutable {
+            if (self.alive() && result && *result < limit) fileSummaryBackfillNeeded = false;
             if (reply) reply(std::move(result));
         }, pendingCore);
 }
@@ -1609,14 +1755,16 @@ void DomainCoordinator::close(std::function<void()> done)
 {
     assertFrontend();
     if (phase == Phase::Closed) {
-        if (done) QTimer::singleShot(0, this, std::move(done));
+        if (done) {
+            muzaiten::native::postGuarded(*m_loop, m_alive.token(), std::move(done));
+        }
         return;
     }
     if (done) closeCallbacks.push_back(std::move(done));
     if (phase == Phase::Ready) {
         // A write can have committed before its frontend notification.
         // Queue the final drain behind every admitted call on both lanes.
-        lanes->pair(this, [](CoreStore *store, const PairProtocol::HistoryCall &peer) {
+        lanes->pair([](CoreStore *store, const PairProtocol::HistoryCall &peer) {
             if (store) (void) detail::storeResult([&] { PairProtocol::recover(*store, peer); });
         });
     }
@@ -1632,20 +1780,19 @@ void DomainCoordinator::stop(CoreError reason)
     if (importing) importing->store(true);
     auto queued = std::exchange(pendingReads, {});
     for (auto &entry : queued) {
-        QObject::disconnect(entry.cancelOnDestruction);
         entry.cancelled->store(true);
     }
     openingError = std::move(reason);
     stoppingLanes = 3;
-    const auto stopped = [this, life = QPointer(this)] { if (life) laneStopped(); };
+    const auto stopped = [this, life = m_alive.token()] { if (life.alive()) laneStopped(); };
     lanes->core.stop(stopped);
     lanes->history.stop(stopped);
     lanes->reader.stop(stopped);
     if (!destroying) {
-        const QPointer life(this);
+        const auto life = m_alive.token();
         for (auto &entry : queued) {
-            if (!life) break;
-            if (entry.interest && entry.reply)
+            if (!life.alive()) break;
+            if (entry.interest.alive() && entry.reply)
                 entry.reply(std::unexpected(CoreError{CoreErrorCode::Cancelled, "Paired read cancelled"}));
         }
     }
@@ -1655,11 +1802,11 @@ void DomainCoordinator::laneStopped()
 {
     if (--stoppingLanes != 0) return;
     phase = Phase::Closed;
-    const QPointer guard(this);
+    const auto guard = m_alive.token();
     auto callbacks = std::exchange(closeCallbacks, {});
     if (auto callback = std::exchange(opened, {})) callback(std::unexpected(openingError));
     for (auto &callback : callbacks)
-        if (guard && callback) callback();
+        if (guard.alive() && callback) callback();
 }
 
 }

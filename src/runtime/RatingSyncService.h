@@ -7,6 +7,7 @@
 
 #include "scanner/RatingTagSyncWorker.h"
 #include <QObject>
+#include "native/EventLoop.h"
 #include "native/ThreadPool.h"
 #include <cstddef>
 #include <cstdint>
@@ -162,8 +163,10 @@ private:
     void projectPersonalRating(const QString &subject, int rating, const std::optional<ExtensionTrackOwnerKey> &ownerKey);
     void pumpFlushQueue();
     void maybeEmitStopped();
+    bool hasCoreOwner() const noexcept { return m_coreOwner != nullptr && m_coreOwnerAlive.alive(); }
     const bool m_isolated;
-    QPointer<muzaiten::domain::DomainCoordinator> m_coreOwner;
+    muzaiten::domain::DomainCoordinator *m_coreOwner = nullptr;
+    muzaiten::native::AliveToken m_coreOwnerAlive;
     StoreFile m_databasePath;
     Database &m_database;
     PlayerCore &m_player;

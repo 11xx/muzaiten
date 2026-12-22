@@ -997,32 +997,36 @@ void RuntimeIpcV2::wireSignals()
             }
         });
     }
-    if (m_core.m_extensions != nullptr) {
-        connect(m_core.m_extensions, &ExtensionHost::catalogueUpdated, this, &RuntimeIpcV2::onCatalogueUpdated);
-        connect(m_core.m_extensions, &ExtensionHost::catalogueArtworkUpdated, this, &RuntimeIpcV2::onCatalogueArtworkUpdated);
-        connect(m_core.m_extensions, &ExtensionHost::extensionsChanged, this, [this] {
-            publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("extensions")});
-        });
-        connect(m_core.m_extensions, &ExtensionHost::extensionSettingsChanged, this, [this](const QString &extensionId) {
-            publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("settings")},
-                               {{QStringLiteral("extension_id"), extensionId}});
-        });
-        connect(m_core.m_extensions, &ExtensionHost::signInChanged, this, [this](const QString &extensionId) {
-            publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("signin")},
-                               {{QStringLiteral("extension_id"), extensionId}});
-        });
-        connect(m_core.m_extensions, &ExtensionHost::secretVaultChanged, this, [this] {
-            publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("vault")});
-        });
-        connect(m_core.m_extensions, &ExtensionHost::serviceRoutingChanged, this,
-                [this](std::shared_ptr<const ServiceRoutingTable> routing) {
-                    if (m_libraryReader != nullptr) {
-                        m_libraryReader->setServiceRouting(std::move(routing));
-                    }
-                    publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("service_routing")});
-                });
-    }
     const auto alive = m_alive.token();
+    if (m_core.m_extensions != nullptr) {
+        m_nativeConns.push_back(m_core.m_extensions->catalogueUpdated.connectScoped(
+            alive, [this](const ExtensionCatalogue::Update &update) { onCatalogueUpdated(update); }));
+        m_nativeConns.push_back(m_core.m_extensions->catalogueArtworkUpdated.connectScoped(
+            alive, [this](const ExtensionArtwork::RouteImage &update) { onCatalogueArtworkUpdated(update); }));
+        m_nativeConns.push_back(m_core.m_extensions->extensionsChanged.connectScoped(alive, [this] {
+            publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("extensions")});
+        }));
+        m_nativeConns.push_back(m_core.m_extensions->extensionSettingsChanged.connectScoped(
+            alive, [this](const QString &extensionId) {
+                publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("settings")},
+                                   {{QStringLiteral("extension_id"), extensionId}});
+            }));
+        m_nativeConns.push_back(m_core.m_extensions->signInChanged.connectScoped(
+            alive, [this](const QString &extensionId) {
+                publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("signin")},
+                                   {{QStringLiteral("extension_id"), extensionId}});
+            }));
+        m_nativeConns.push_back(m_core.m_extensions->secretVaultChanged.connectScoped(alive, [this] {
+            publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("vault")});
+        }));
+        m_nativeConns.push_back(m_core.m_extensions->serviceRoutingChanged.connectScoped(
+            alive, [this](std::shared_ptr<const ServiceRoutingTable> routing) {
+                if (m_libraryReader != nullptr) {
+                    m_libraryReader->setServiceRouting(std::move(routing));
+                }
+                publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("service_routing")});
+            }));
+    }
     if (m_core.m_player != nullptr) {
         m_nativeConns.push_back(m_core.m_player->radioActiveChanged.connectScoped(alive, [this](bool active) {
             publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("radio_active")},
@@ -1255,32 +1259,41 @@ void RuntimeIpcV2::wireSignals()
                            {{QStringLiteral("destination_id"), id}});
     });
     if (m_core.m_listenBrainzHub != nullptr) {
-        connect(m_core.m_listenBrainzHub, &ListenBrainzHub::backlogProcessed, this, [this](const QString &id) {
-            publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")},
-                               {{QStringLiteral("destination_id"), id}});
-        });
-        connect(m_core.m_listenBrainzHub, &ListenBrainzHub::submissionFailed, this,
-                [this](const QString &id, const QString &message) {
-                    if (!id.isEmpty()) m_scrobbleLastErrors.insert(id, message);
-                });
-        connect(m_core.m_listenBrainzHub, &ListenBrainzHub::disabledAfterFailures, this,
-                [this](const QString &id, const QString &message) {
-                    if (!id.isEmpty()) m_scrobbleLastErrors.insert(id, message);
-                });
+        m_nativeConns.push_back(m_core.m_listenBrainzHub->backlogProcessed.connectScoped(
+            alive, [this](const QString &id, int, int, int) {
+                publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")},
+                                   {{QStringLiteral("destination_id"), id}});
+            }));
+        m_nativeConns.push_back(m_core.m_listenBrainzHub->submissionFailed.connectScoped(
+            alive, [this](const QString &id, const QString &message) {
+                if (!id.isEmpty()) m_scrobbleLastErrors.insert(id, message);
+            }));
+        m_nativeConns.push_back(m_core.m_listenBrainzHub->disabledAfterFailures.connectScoped(
+            alive, [this](const QString &id, const QString &message) {
+                if (!id.isEmpty()) m_scrobbleLastErrors.insert(id, message);
+            }));
     }
     if (m_core.m_lastFmScrobbler != nullptr) {
-        connect(m_core.m_lastFmScrobbler, &LastFmScrobbler::backlogProcessed, this, [this] {
-            publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")},
-                               {{QStringLiteral("destination_id"), ScrobbleDestinationConfig::lastFmId()}});
-        });
-        connect(m_core.m_lastFmScrobbler, &LastFmScrobbler::submissionFailed, this,
-                [this](const QString &message) {
+        auto *mainLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+        m_nativeConns.push_back(m_core.m_lastFmScrobbler->backlogProcessed.connectScoped(
+            [this, mainLoop, alive](int, int, int) {
+                muzaiten::native::postGuarded(*mainLoop, alive, [this] {
+                    publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")},
+                                       {{QStringLiteral("destination_id"), ScrobbleDestinationConfig::lastFmId()}});
+                });
+            }));
+        m_nativeConns.push_back(m_core.m_lastFmScrobbler->submissionFailed.connectScoped(
+            [this, mainLoop, alive](const QString &message) {
+                muzaiten::native::postGuarded(*mainLoop, alive, [this, message] {
                     m_scrobbleLastErrors.insert(ScrobbleDestinationConfig::lastFmId(), message);
                 });
-        connect(m_core.m_lastFmScrobbler, &LastFmScrobbler::disabledAfterFailures, this,
-                [this](const QString &message) {
+            }));
+        m_nativeConns.push_back(m_core.m_lastFmScrobbler->disabledAfterFailures.connectScoped(
+            [this, mainLoop, alive](const QString &message) {
+                muzaiten::native::postGuarded(*mainLoop, alive, [this, message] {
                     m_scrobbleLastErrors.insert(ScrobbleDestinationConfig::lastFmId(), message);
                 });
+            }));
     }
     if (m_core.m_recoveryFolder != nullptr) {
         connect(m_core.m_recoveryFolder, &RecoveryFolder::changed, this, [this] {

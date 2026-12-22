@@ -207,7 +207,7 @@ bool submitCoreCommandSync(DomainCoordinator &owner, domain::CoreCommand cmd, QS
 {
     std::optional<CoreResult<CoreCommandOutcome>> out;
     QEventLoop loop;
-    const auto admitted = owner.submit(&loop, std::move(cmd), [&](CoreResult<CoreCommandOutcome> res) {
+    const auto admitted = owner.submit(owner.aliveToken(), std::move(cmd), [&](CoreResult<CoreCommandOutcome> res) {
         out = std::move(res);
         loop.quit();
     });
@@ -874,7 +874,7 @@ private slots:
             auto pump = [&](unsigned limit) -> std::optional<std::size_t> {
                 std::optional<CoreResult<std::size_t>> out;
                 QEventLoop loop;
-                owner.backfillFileSummaries(&loop, limit, [&](CoreResult<std::size_t> res) {
+                owner.backfillFileSummaries(owner.aliveToken(), limit, [&](CoreResult<std::size_t> res) {
                     out = std::move(res);
                     loop.quit();
                 });
@@ -936,7 +936,7 @@ private slots:
         QVERIFY2(openCloseCoordinator(*pair, DomainOpen::ExistingPair, [&](DomainCoordinator &owner) {
             std::optional<CoreResult<std::size_t>> out;
             QEventLoop loop;
-            owner.backfillFileSummaries(&loop, 10, [&](CoreResult<std::size_t> res) {
+            owner.backfillFileSummaries(owner.aliveToken(), 10, [&](CoreResult<std::size_t> res) {
                 out = std::move(res);
                 loop.quit();
             });
@@ -994,7 +994,7 @@ private slots:
         QVERIFY2(openCloseCoordinator(*pair, DomainOpen::ExistingPair, [&](DomainCoordinator &owner) {
             std::optional<CoreResult<std::size_t>> out;
             QEventLoop loop;
-            owner.backfillFileSummaries(&loop, 10, [&](CoreResult<std::size_t> res) {
+            owner.backfillFileSummaries(owner.aliveToken(), 10, [&](CoreResult<std::size_t> res) {
                 out = std::move(res);
                 loop.quit();
             });

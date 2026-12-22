@@ -56,4 +56,5 @@ private:
     std::uint64_t finishedPasses = 0;
     std::set<std::int64_t> deferredJournals;
     bool active = false, requested = false, closing = false, recovering = true, recoveryNeeded = true;
+    muzaiten::native::AliveGuard m_alive;
 };

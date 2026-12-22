@@ -9,6 +9,7 @@
 #include "domain/DomainCoordinator.h"
 #include "domain/PortableCommands.h"
 #include "extensions/ExtensionCatalogue.h"
+#include "extensions/ExtensionHost.h"
 #include "extensions/ServiceRouting.h"
 #include "playback/PlaybackTypes.h"
 #include "reco/RadioProfile.h"
@@ -117,6 +118,7 @@ public:
     PlayerCore          *player() const;
     OutputController *outputController() const { return m_output; }
     PlaybackStateKeeper *playbackStateKeeper() const { return m_playbackStateKeeper; }
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
     ScanService *scanService() const { return m_scanService; }
     ImportService *importService() const { return m_importService; }
     RatingSyncService *ratingSyncService() const { return m_ratingSyncService; }
@@ -160,10 +162,10 @@ public:
     ListenTracker       *listenTracker() const;
     PlayEventRecorder   *playEventRecorder() const;
     MprisService        *mpris() const;
-    void matchPortable(QObject *requester, muzaiten::domain::PortableMatch match, std::function<void(QJsonObject)> reply);
-    void exportPortable(QObject *requester, muzaiten::domain::ExportPortable command,
+    void matchPortable(muzaiten::native::AliveToken requester, muzaiten::domain::PortableMatch match, std::function<void(QJsonObject)> reply);
+    void exportPortable(muzaiten::native::AliveToken requester, muzaiten::domain::ExportPortable command,
         std::function<void(QJsonObject)> reply);
-    void importPortable(QObject *requester, muzaiten::domain::ImportPortable command,
+    void importPortable(muzaiten::native::AliveToken requester, muzaiten::domain::ImportPortable command,
         std::function<void(muzaiten::domain::CoreResult<muzaiten::domain::PortableImportOutcome>)> reply);
     IpcServer           *ipc() const;
     RuntimeIpcV2        *runtimeIpcV2() const { return m_runtimeIpcV2; }
@@ -201,7 +203,6 @@ public:
 
     ListenBrainzHub       *listenBrainzHub() const;
     LastFmScrobbler       *lastFmScrobbler() const;
-    QThread               *lastFmThread() const;
 
     // The configured scrobbling destinations, read from the library settings.
     ScrobbleDestinationSet scrobbleDestinations() const;
@@ -289,9 +290,9 @@ public:
     QString radioPickReason(const QString &path) const;
     QHash<QString, QString> radioPickReasonsForPaths(const QSet<QString> &paths) const;
     bool trackFlag(const QString &trackPath, const QString &flag) const;
-    void editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObject *requester,
+    void editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, muzaiten::native::AliveToken requester,
         std::function<void(muzaiten::domain::CoreResult<QString>)> reply);
-    void editContentGroupPin(qint64 groupId, const QString &path, QObject *requester,
+    void editContentGroupPin(qint64 groupId, const QString &path, muzaiten::native::AliveToken requester,
         std::function<void(muzaiten::domain::CoreResult<void>)> reply);
 
     struct LocalFileAdmissionItem {
@@ -530,7 +531,8 @@ public slots:
 
 private:
     friend class RuntimeHost;
-    QPointer<muzaiten::domain::DomainCoordinator> m_catalogueOwner;
+    struct NativeWorkerThread;
+    std::unique_ptr<muzaiten::domain::DomainCoordinator> m_catalogueOwner;
     RecoveryFolder *m_recoveryFolder = nullptr;
 
     QStringList m_storageWarnings;
@@ -931,8 +933,8 @@ private:
     QString m_exhaustedSeed;
     QString m_exhaustedOrigin;
     std::optional<bool> m_radioAutoplay;
-    QObject m_dynamicQueueOwner;
-    QObject m_extensionBackfillOwner;
+    ExtensionHost::CatalogueOwner m_dynamicQueueOwner;
+    ExtensionHost::CatalogueOwner m_extensionBackfillOwner;
     QString m_armedFingerprintUri;
     std::optional<Track> m_armedFingerprintTrack;
     std::optional<DynamicQueueContinuation> m_dynamicQueueContinuation;
@@ -1013,9 +1015,9 @@ private:
     ListenTracker    *m_listenTracker = nullptr;
     PlayEventRecorder *m_playEventRecorder = nullptr;
     ListenBrainzHub  *m_listenBrainzHub = nullptr;
-    QThread          *m_lastFmThread = nullptr;
+    std::unique_ptr<NativeWorkerThread> m_lastFmWorker;
     LastFmScrobbler  *m_lastFmScrobbler = nullptr;
-    QThread          *m_scrobbleBackfillThread = nullptr;
+    std::unique_ptr<NativeWorkerThread> m_scrobbleBackfillWorker;
     ScrobbleBackfill *m_scrobbleBackfill = nullptr;
     // Runtime-thread mirror of the worker's busy state, so the IPC trigger can
     // report "already running" without a cross-thread query.

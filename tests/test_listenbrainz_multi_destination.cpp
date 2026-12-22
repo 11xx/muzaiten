@@ -1,3 +1,4 @@
+#include "NativeSignalSpy.h"
 #include "StoreFixtureFile.h"
 #include "native/SqliteDb.h"
 #include "scrobble/LastFmScrobbler.h"
@@ -161,7 +162,7 @@ void ListenBrainzMultiDestinationTest::aRejectedTokenDisablesOnlyItsOwnDestinati
     }
 
     ListenBrainzHub hub;
-    QSignalSpy disabled(&hub, &ListenBrainzHub::disabledAfterFailures);
+    muzaiten::test::NativeSignalSpy disabled(hub.disabledAfterFailures);
     hub.configure(
         destinations, [](const QString &) { return QStringLiteral("token"); }, true, StoreFixtureFile::at(historyPath));
 
@@ -205,7 +206,7 @@ void ListenBrainzMultiDestinationTest::anUnreachableDestinationDoesNotStallTheOt
     }
 
     ListenBrainzHub hub;
-    QSignalSpy failed(&hub, &ListenBrainzHub::submissionFailed);
+    muzaiten::test::NativeSignalSpy failed(hub.submissionFailed);
     hub.configure(
         destinations, [](const QString &) { return QStringLiteral("token"); }, true, StoreFixtureFile::at(historyPath));
 
@@ -246,8 +247,8 @@ void ListenBrainzMultiDestinationTest::transientFailuresDoNotDisableADestination
     }
 
     ListenBrainzHub hub;
-    QSignalSpy failed(&hub, &ListenBrainzHub::submissionFailed);
-    QSignalSpy disabled(&hub, &ListenBrainzHub::disabledAfterFailures);
+    muzaiten::test::NativeSignalSpy failed(hub.submissionFailed);
+    muzaiten::test::NativeSignalSpy disabled(hub.disabledAfterFailures);
     hub.configure(
         destinations, [](const QString &) { return QStringLiteral("token"); }, true, StoreFixtureFile::at(historyPath));
 
@@ -271,7 +272,7 @@ void ListenBrainzMultiDestinationTest::validationReportsPerDestination()
     QVERIFY(rejecting.listen());
 
     ListenBrainzHub hub;
-    QSignalSpy validated(&hub, &ListenBrainzHub::tokenValidated);
+    muzaiten::test::NativeSignalSpy validated(hub.tokenValidated);
 
     // Neither destination is configured: testing a server the user has typed but
     // not saved is the normal case when adding one.
@@ -305,7 +306,7 @@ void ListenBrainzMultiDestinationTest::anUnansweredTestIsNotARejection()
     down.close();
 
     ListenBrainzHub hub;
-    QSignalSpy validated(&hub, &ListenBrainzHub::tokenValidated);
+    muzaiten::test::NativeSignalSpy validated(hub.tokenValidated);
     hub.validateToken(QStringLiteral("c144daa3-617d-497d-82c4-f22d915aa354"), 1, downRoot, QStringLiteral("token"));
 
     QTRY_COMPARE_WITH_TIMEOUT(validated.count(), 1, 10000);
@@ -474,7 +475,7 @@ void ListenBrainzMultiDestinationTest::inFlightListenBrainzDeduplicatesAcrossDis
     QVERIFY(store.isOpen());
 
     ListenBrainzScrobbler scrobbler;
-    QSignalSpy disabled(&scrobbler, &ListenBrainzScrobbler::disabledAfterFailures);
+    muzaiten::test::NativeSignalSpy disabled(scrobbler.disabledAfterFailures);
 
     // (a) HTTP 200 arrives while disconnect permit is invalidated, then same route is restored.
     {
@@ -570,7 +571,7 @@ void ListenBrainzMultiDestinationTest::inFlightLastFmDeduplicatesAcrossDisconnec
 
     LastFmScrobbler scrobbler;
     scrobbler.setApiEndpoint(endpoint);
-    QSignalSpy disabled(&scrobbler, &LastFmScrobbler::disabledAfterFailures);
+    muzaiten::test::NativeSignalSpy disabled(scrobbler.disabledAfterFailures);
 
     // (a) HTTP 200 arrives while disconnect permit is invalidated, then same route is restored.
     {
@@ -787,7 +788,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         QVERIFY(server.listen(0));
         LastFmScrobbler worker;
         worker.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
-        QSignalSpy failed(&worker, &LastFmScrobbler::submissionFailed);
+        muzaiten::test::NativeSignalSpy failed(worker.submissionFailed);
 
         auto configure = [&](bool online) {
             worker.configure(true, online, QStringLiteral("key"), QStringLiteral("secret"),
@@ -845,7 +846,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         const QString apiRoot = ListenBrainzUrl::normalizeBase(
             QStringLiteral("http://127.0.0.1:%1/lb").arg(server.serverPort())).apiRoot;
         ListenBrainzScrobbler worker;
-        QSignalSpy failed(&worker, &ListenBrainzScrobbler::submissionFailed);
+        muzaiten::test::NativeSignalSpy failed(worker.submissionFailed);
 
         auto configure = [&](bool online) {
             worker.configure(dst, QStringLiteral("LB"), apiRoot, true, online,
@@ -1031,8 +1032,8 @@ void ListenBrainzMultiDestinationTest::clearPendingWhilePostInFlightDoesNotStall
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
-        QSignalSpy fmFail(&fm, &LastFmScrobbler::submissionFailed);
-        QSignalSpy lbFail(&lb, &ListenBrainzScrobbler::submissionFailed);
+        muzaiten::test::NativeSignalSpy fmFail(fm.submissionFailed);
+        muzaiten::test::NativeSignalSpy lbFail(lb.submissionFailed);
 
         QVERIFY(store.recordListen(makeTrack(QStringLiteral("ClearedInFlight")), 1001, {dst}) > 0);
         if (lastfm) {
@@ -1091,7 +1092,7 @@ void ListenBrainzMultiDestinationTest::clearPendingWhilePostInFlightDoesNotStall
         const QString apiRoot = ListenBrainzUrl::normalizeBase(
             QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())).apiRoot;
         ListenBrainzScrobbler lb;
-        QSignalSpy lbFail(&lb, &ListenBrainzScrobbler::submissionFailed);
+        muzaiten::test::NativeSignalSpy lbFail(lb.submissionFailed);
         lb.configure(dst, QStringLiteral("LB"), apiRoot, true, true, QStringLiteral("tok"),
                      historyFile, {ledgerFile, {}, true});
 
@@ -1149,10 +1150,10 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
-        QSignalSpy fmFail(&fm, &LastFmScrobbler::submissionFailed);
-        QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
-        QSignalSpy lbFail(&lb, &ListenBrainzScrobbler::submissionFailed);
-        QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+        muzaiten::test::NativeSignalSpy fmFail(fm.submissionFailed);
+        muzaiten::test::NativeSignalSpy fmAck(fm.backlogProcessed);
+        muzaiten::test::NativeSignalSpy lbFail(lb.submissionFailed);
+        muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
 
         if (lastfm) {
             fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
@@ -1217,7 +1218,7 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
                 QStringLiteral("http://127.0.0.1:%1/lb").arg(server.serverPort())).apiRoot;
 
             ListenBrainzScrobbler worker;
-            QSignalSpy disabled(&worker, &ListenBrainzScrobbler::disabledAfterFailures);
+            muzaiten::test::NativeSignalSpy disabled(worker.disabledAfterFailures);
 
             auto p1 = makeScrobblePermit();
             worker.configureWithPermit(p1, dst, QStringLiteral("LB"), apiRoot,
@@ -1280,7 +1281,7 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
 
             LastFmScrobbler worker;
             worker.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
-            QSignalSpy disabled(&worker, &LastFmScrobbler::disabledAfterFailures);
+            muzaiten::test::NativeSignalSpy disabled(worker.disabledAfterFailures);
 
             auto p1 = makeScrobblePermit();
             worker.configureWithPermit(p1, true, true, QStringLiteral("key"), QStringLiteral("sec"),
@@ -1372,10 +1373,10 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
-        QSignalSpy fmFail(&fm, &LastFmScrobbler::submissionFailed);
-        QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
-        QSignalSpy lbFail(&lb, &ListenBrainzScrobbler::submissionFailed);
-        QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+        muzaiten::test::NativeSignalSpy fmFail(fm.submissionFailed);
+        muzaiten::test::NativeSignalSpy fmAck(fm.backlogProcessed);
+        muzaiten::test::NativeSignalSpy lbFail(lb.submissionFailed);
+        muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
 
         // Open the worker before the pending mark_owed intent is created.
         if (lastfm) {
@@ -1480,10 +1481,10 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
-        QSignalSpy fmFail(&fm, &LastFmScrobbler::submissionFailed);
-        QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
-        QSignalSpy lbFail(&lb, &ListenBrainzScrobbler::submissionFailed);
-        QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+        muzaiten::test::NativeSignalSpy fmFail(fm.submissionFailed);
+        muzaiten::test::NativeSignalSpy fmAck(fm.backlogProcessed);
+        muzaiten::test::NativeSignalSpy lbFail(lb.submissionFailed);
+        muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
 
         if (lastfm) {
             fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
@@ -1556,8 +1557,8 @@ void ListenBrainzMultiDestinationTest::singleDestinationDisableAndReenableDoesNo
 
                 LastFmScrobbler fm;
                 ListenBrainzScrobbler lb;
-                QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
-                QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+                muzaiten::test::NativeSignalSpy fmAck(fm.backlogProcessed);
+                muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
 
                 if (lastfm) {
                     fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
@@ -1676,8 +1677,8 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
         LastFmScrobbler fm;
-        QSignalSpy fmFail(&fm, &LastFmScrobbler::submissionFailed);
-        QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
+        muzaiten::test::NativeSignalSpy fmFail(fm.submissionFailed);
+        muzaiten::test::NativeSignalSpy fmAck(fm.backlogProcessed);
         fm.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
         fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
                      historyFile, {ledgerFile, {}, true});
@@ -1752,23 +1753,22 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
-        QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
-        QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+        muzaiten::test::NativeSignalSpy fmAck(fm.backlogProcessed);
+        muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
 
         auto permit1 = makeScrobblePermit();
-        QMetaObject::Connection revokeOnSkip;
+        muzaiten::native::ScopedConnection revokeOnSkip;
         if (lastfm) {
             fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-            revokeOnSkip = connect(&fm, &LastFmScrobbler::backlogProcessed, this, [permit1](int, int skipped, int) {
+            revokeOnSkip = fm.backlogProcessed.connectScoped([permit1](int, int skipped, int) {
                 if (skipped > 0) revokeScrobblePermit(permit1);
-            }, Qt::DirectConnection);
+            });
             fm.configureWithPermit(permit1, true, true, QStringLiteral("key"), QStringLiteral("sec"),
                                    QStringLiteral("sk"), historyFile, {ledgerFile, {}, true});
         } else {
-            revokeOnSkip = connect(&lb, &ListenBrainzScrobbler::backlogProcessed, this,
-                                   [permit1](const QString &, int, int skipped, int) {
+            revokeOnSkip = lb.backlogProcessed.connectScoped([permit1](const QString &, int, int skipped, int) {
                 if (skipped > 0) revokeScrobblePermit(permit1);
-            }, Qt::DirectConnection);
+            });
             lb.configureWithPermit(permit1, dst, QStringLiteral("LB"), apiRoot, true, true,
                                    QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
         }
@@ -1794,7 +1794,7 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
         }
 
         // Live-permit control: replacing with a live permit dispatches the valid listen cleanly.
-        disconnect(revokeOnSkip);
+        revokeOnSkip.disconnect();
         auto permit2 = makeScrobblePermit();
         if (lastfm) {
             fm.configureWithPermit(permit2, true, true, QStringLiteral("key"), QStringLiteral("sec"),
@@ -1874,8 +1874,8 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
 
             auto firstFm = std::make_unique<LastFmScrobbler>();
             auto firstLb = std::make_unique<ListenBrainzScrobbler>();
-            QSignalSpy firstFmAck(firstFm.get(), &LastFmScrobbler::backlogProcessed);
-            QSignalSpy firstLbAck(firstLb.get(), &ListenBrainzScrobbler::backlogProcessed);
+            muzaiten::test::NativeSignalSpy firstFmAck(firstFm->backlogProcessed);
+            muzaiten::test::NativeSignalSpy firstLbAck(firstLb->backlogProcessed);
 
             auto p1 = makeScrobblePermit();
             if (lastfm) {
@@ -1950,8 +1950,8 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
 
                 LastFmScrobbler restartedFm;
                 ListenBrainzScrobbler restartedLb;
-                QSignalSpy restartedFmAck(&restartedFm, &LastFmScrobbler::backlogProcessed);
-                QSignalSpy restartedLbAck(&restartedLb, &ListenBrainzScrobbler::backlogProcessed);
+                muzaiten::test::NativeSignalSpy restartedFmAck(restartedFm.backlogProcessed);
+                muzaiten::test::NativeSignalSpy restartedLbAck(restartedLb.backlogProcessed);
 
                 // Boot offline first, then come back online.
                 auto pBootOffline = makeScrobblePermit();
@@ -2071,7 +2071,7 @@ void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrela
                  historyFile, {ledgerFile, {}, true});
 
     ListenBrainzScrobbler lb;
-    QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+    muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
     lb.configure(healthyDst, QStringLiteral("LB"),
                  ListenBrainzUrl::normalizeBase(QStringLiteral("http://127.0.0.1:%1").arg(lbServer.serverPort())).apiRoot,
                  true, true, QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
@@ -2151,8 +2151,8 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
 
             auto firstFm = std::make_unique<LastFmScrobbler>();
             auto firstLb = std::make_unique<ListenBrainzScrobbler>();
-            QSignalSpy firstFmFail(firstFm.get(), &LastFmScrobbler::submissionFailed);
-            QSignalSpy firstLbFail(firstLb.get(), &ListenBrainzScrobbler::submissionFailed);
+            muzaiten::test::NativeSignalSpy firstFmFail(firstFm->submissionFailed);
+            muzaiten::test::NativeSignalSpy firstLbFail(firstLb->submissionFailed);
 
             auto p1 = makeScrobblePermit();
             if (lastfm) {
@@ -2212,8 +2212,8 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
 
             LastFmScrobbler restartedFm;
             ListenBrainzScrobbler restartedLb;
-            QSignalSpy restartedFmAck(&restartedFm, &LastFmScrobbler::backlogProcessed);
-            QSignalSpy restartedLbAck(&restartedLb, &ListenBrainzScrobbler::backlogProcessed);
+            muzaiten::test::NativeSignalSpy restartedFmAck(restartedFm.backlogProcessed);
+            muzaiten::test::NativeSignalSpy restartedLbAck(restartedLb.backlogProcessed);
 
             auto pOnline = makeScrobblePermit();
             if (lastfm) {
@@ -2288,8 +2288,8 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
 
             auto firstFm = std::make_unique<LastFmScrobbler>();
             auto firstLb = std::make_unique<ListenBrainzScrobbler>();
-            QSignalSpy firstFmFail(firstFm.get(), &LastFmScrobbler::submissionFailed);
-            QSignalSpy firstLbFail(firstLb.get(), &ListenBrainzScrobbler::submissionFailed);
+            muzaiten::test::NativeSignalSpy firstFmFail(firstFm->submissionFailed);
+            muzaiten::test::NativeSignalSpy firstLbFail(firstLb->submissionFailed);
 
             auto p1 = makeScrobblePermit();
             if (lastfm) {
@@ -2336,8 +2336,8 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
             // A fresh worker on the same route must settle locally with zero second POST.
             LastFmScrobbler restartedFm;
             ListenBrainzScrobbler restartedLb;
-            QSignalSpy restartedFmAck(&restartedFm, &LastFmScrobbler::backlogProcessed);
-            QSignalSpy restartedLbAck(&restartedLb, &ListenBrainzScrobbler::backlogProcessed);
+            muzaiten::test::NativeSignalSpy restartedFmAck(restartedFm.backlogProcessed);
+            muzaiten::test::NativeSignalSpy restartedLbAck(restartedLb.backlogProcessed);
 
             auto pOnline = makeScrobblePermit();
             if (lastfm) {
@@ -2418,7 +2418,7 @@ void ListenBrainzMultiDestinationTest::linearizedPermitRevocationAtDispatchBound
             QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())).apiRoot;
 
         ListenBrainzScrobbler scrobbler;
-        QSignalSpy validated(&scrobbler, &ListenBrainzScrobbler::tokenValidated);
+        muzaiten::test::NativeSignalSpy validated(scrobbler.tokenValidated);
 
         auto revokedPermit = makeScrobblePermit();
         revokeScrobblePermit(revokedPermit);
@@ -2506,8 +2506,8 @@ void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNative
 
             LastFmScrobbler fm;
             ListenBrainzScrobbler lb;
-            QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
-            QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+            muzaiten::test::NativeSignalSpy fmAck(fm.backlogProcessed);
+            muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
 
             auto permit = makeScrobblePermit();
             if (lastfm) {
@@ -2583,8 +2583,8 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
-        QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
-        QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+        muzaiten::test::NativeSignalSpy fmAck(fm.backlogProcessed);
+        muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
 
         // Interleave Clear Pending + fresh listen right after skip settlement
         // and before HTTP POST dispatch: the worker must discard the pre-clear
@@ -2601,18 +2601,18 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
         };
 
         auto permit = makeScrobblePermit();
+        muzaiten::native::ScopedConnection interleaveConn;
         if (lastfm) {
             fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-            connect(&fm, &LastFmScrobbler::backlogProcessed, this, [&](int, int skipped, int) {
+            interleaveConn = fm.backlogProcessed.connectScoped([&](int, int skipped, int) {
                 if (skipped > 0) runInterleave();
-            }, Qt::DirectConnection);
+            });
             fm.configureWithPermit(permit, true, true, QStringLiteral("key"), QStringLiteral("sec"),
                                    QStringLiteral("sk"), historyFile, {ledgerFile, {}, true});
         } else {
-            connect(&lb, &ListenBrainzScrobbler::backlogProcessed, this,
-                    [&](const QString &, int, int skipped, int) {
+            interleaveConn = lb.backlogProcessed.connectScoped([&](const QString &, int, int skipped, int) {
                 if (skipped > 0) runInterleave();
-            }, Qt::DirectConnection);
+            });
             lb.configureWithPermit(permit, dst, QStringLiteral("LB"), apiRoot, true, true,
                                    QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
         }

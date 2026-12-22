@@ -4,16 +4,20 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 
 #include "core/Track.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "scrobble/ScrobbleDestination.h"
 
 #include <QHash>
-#include <QObject>
 #include <QString>
 
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 class ListenBrainzScrobbler;
-class QThread;
 
 // Owns every ListenBrainz-compatible scrobbler and the single worker thread
 // they share. One thread, not one per destination: these objects spend their
@@ -24,12 +28,14 @@ class QThread;
 // signals back with the destination attached. It owns lifetime and routing
 // only; retry, backoff, and failure counting stay inside each scrobbler, which
 // is what keeps one destination's trouble to itself.
-class ListenBrainzHub final : public QObject {
-    Q_OBJECT
-
+class ListenBrainzHub final {
 public:
-    explicit ListenBrainzHub(QObject *parent = nullptr);
-    ~ListenBrainzHub() override;
+    explicit ListenBrainzHub(muzaiten::native::EventLoop *ownerLoop = nullptr);
+    ~ListenBrainzHub();
+
+    ListenBrainzHub(const ListenBrainzHub &) = delete;
+    ListenBrainzHub &operator=(const ListenBrainzHub &) = delete;
+
     void shutdown(std::function<void()> done = {});
 
     // Brings the live scrobbler set in line with `destinations`. A destination
@@ -64,18 +70,25 @@ public:
     // than one test can tell which one an answer belongs to.
     void validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot, const QString &token, ScrobblePermit permit = {});
 
-signals:
-    void submissionFailed(QString destinationId, QString message);
-    void backlogProcessed(QString destinationId, int sentCount, int skippedCount, int remainingCount);
-    void disabledAfterFailures(QString destinationId, QString message);
-    void tokenValidated(QString destinationId, quint64 requestId, ScrobbleTestResult result);
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
+    muzaiten::native::Signal<QString, QString> submissionFailed;
+    muzaiten::native::Signal<QString, int, int, int> backlogProcessed;
+    muzaiten::native::Signal<QString, QString> disabledAfterFailures;
+    muzaiten::native::Signal<QString, quint64, ScrobbleTestResult> tokenValidated;
 
 private:
-    ListenBrainzScrobbler *createScrobbler();
+    std::shared_ptr<ListenBrainzScrobbler> createScrobbler();
 
-    QThread *m_thread = nullptr;
+    muzaiten::native::EventLoop *m_ownerLoop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
+    muzaiten::native::EventLoop m_workerLoop;
+    std::mutex m_shutdownMutex;
     bool m_stopping = false;
-    QHash<QString, ListenBrainzScrobbler *> m_scrobblers;
+    bool m_workerFinished = false;
+    std::vector<std::function<void()>> m_shutdownCallbacks;
+    QHash<QString, std::shared_ptr<ListenBrainzScrobbler>> m_scrobblers;
     // Serves validation requests for destinations that have no scrobbler yet.
-    ListenBrainzScrobbler *m_probe = nullptr;
+    std::shared_ptr<ListenBrainzScrobbler> m_probe;
+    std::jthread m_workerThread;
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "extensions/ExtensionSecrets.h"
+#include "native/EventLoop.h"
 #include "native/SqliteDb.h"
 #include "scrobble/ScrobbleDestination.h"
 
@@ -11,7 +12,7 @@ class Database;
 
 // Native credential authority is scoped to a destination ID. The database
 // records only the routing decision; tokens are held by the shared secret service.
-class ScrobbleSessions final : public QObject {
+class ScrobbleSessions final {
 public:
     using Backend = ExtensionSecretBackend;
     using Result = ExtensionSecrets::Result;
@@ -84,6 +85,7 @@ private:
     QHash<QString, Epoch> m_epochs;
     QSet<QString> m_mutating;
     bool m_ready = false;
+    muzaiten::native::AliveGuard m_alive;
 };
 
 struct ScrobbleRemovalStatus {

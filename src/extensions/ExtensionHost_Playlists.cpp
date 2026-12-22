@@ -253,7 +253,7 @@ Async::RequestId ExtensionHost::Impl::checkLease(const MediaLease &lease, MediaR
 {
     const auto reqId = ++nextRequest;
     const auto failCheck = [this, reqId, &done](QString code) {
-        QTimer::singleShot(0, q, [reqId, code = std::move(code), cb = std::move(done)]() mutable {
+        post([reqId, code = std::move(code), cb = std::move(done)]() mutable {
             if (cb) cb({reqId, 0, Async::Status::Failed, {},
                         {std::move(code), QStringLiteral("Extension playback lease is unavailable")}});
         });
@@ -434,7 +434,7 @@ void ExtensionHost::Impl::requestLibraryRead(Entry &entry, quint64 generation, c
         reply({}, err);
         return;
     }
-    if (!catalogueOwner) {
+    if (!hasCatalogueOwner()) {
         reply({}, QStringLiteral("storage_unavailable"));
         return;
     }
@@ -483,7 +483,7 @@ void ExtensionHost::Impl::requestLibraryRead(Entry &entry, quint64 generation, c
     incoming->onRetired = [weak = std::weak_ptr(job)] {
         if (const auto active = weak.lock()) active->cancel();
     };
-    job->start(q,
+    job->start(*loop, alive.token(),
         [this, id, generation, scoped, connId, connGen, queryDigest = parsed->queryDigest,
          incoming, job, reply = std::move(reply)](LibraryReadResult result) mutable {
             auto *current = find(id);
@@ -534,7 +534,7 @@ void ExtensionHost::Impl::requestLibraryCommand(Entry &entry, quint64 generation
         reply({}, err);
         return;
     }
-    if (!catalogueOwner) {
+    if (!hasCatalogueOwner()) {
         reply({}, QStringLiteral("storage_unavailable"));
         return;
     }
@@ -551,7 +551,7 @@ void ExtensionHost::Impl::requestLibraryCommand(Entry &entry, quint64 generation
     muzaiten::domain::DomainCoordinator::QueueProjection project;
     if (parsed->commandName == u"enqueue"_s && queueBridge.beginEnqueue)
         project = queueBridge.beginEnqueue(playNext);
-    const auto submitted = catalogueOwner->submit(q, std::move(command),
+    const auto submitted = catalogueOwner->submit(alive.token(), std::move(command),
         [this, id, generation, scoped, parsed = std::move(*parsed), incoming, reply]
         (muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome> result) mutable {
             if (!incoming->active()) return;
@@ -582,7 +582,7 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
                                            [&](const auto &a) { return a.id == action; });
     if (!exists || QJsonDocument(input).toJson(QJsonDocument::Compact).size() > 16384) {
         const auto request = ++d->nextRequest;
-        QTimer::singleShot(0, this, [done = std::move(done), request]() mutable {
+        d->post([done = std::move(done), request]() mutable {
             done({request, 0, Async::Status::Failed, {}, {QStringLiteral("invalid_extension_action"), QStringLiteral("Invalid extension action or input")}});
         });
         return request;
@@ -899,7 +899,7 @@ Track::PersistedDisplayFields ExtensionHost::sharedExtensionDisplay(const Track 
 {
     const auto routing = serviceRouting();
     std::optional<muzaiten::domain::CoreStore> core;
-    if (d->catalogueOwner) {
+    if (d->hasCatalogueOwner()) {
         if (auto opened = muzaiten::domain::CoreStore::open(d->catalogueOwner->ratingCorePath()))
             core.emplace(std::move(*opened));
     }
@@ -945,7 +945,7 @@ ExtensionRadioSeed ExtensionHost::radioSeedFromTrack(const QString &extensionId,
         }
     }
     std::optional<muzaiten::domain::CoreStore> core;
-    if (d->catalogueOwner) {
+    if (d->hasCatalogueOwner()) {
         if (auto opened = muzaiten::domain::CoreStore::open(d->catalogueOwner->ratingCorePath()))
             core.emplace(std::move(*opened));
     }

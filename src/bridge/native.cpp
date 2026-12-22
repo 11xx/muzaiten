@@ -207,12 +207,12 @@ void restore(const char *root, const char *bundle, const char *localSource = nul
     }));
     const std::string source = body.catalogue.exportGeneration;
     const auto result = take(await<CoreResult<CrossStoreOutcome>>([&](auto reply) {
-        take(owner->submit(nullptr, CrossStoreCommand{"restore:" + source, std::move(body)}, std::move(reply)));
+        take(owner->submit({}, CrossStoreCommand{"restore:" + source, std::move(body)}, std::move(reply)));
     }));
     require(result.coreChanged && result.historyChanged && !result.quarantine, "Restore did not settle both stores");
     if (localBinding) {
         take(await<CoreResult<CoreCommandOutcome>>([&](auto reply) {
-            take(owner->submit(nullptr, CoreCommand{"restore-binding:" + digest, StageFileBindingRestore{localBinding},
+            take(owner->submit({}, CoreCommand{"restore-binding:" + digest, StageFileBindingRestore{localBinding},
                 result.coreFrontier}, std::move(reply)));
         }));
     }
@@ -287,7 +287,7 @@ void radioProjection(const char *root, const char *generationValue, const char *
     }));
     const auto submitted = [&](CoreCommand command) {
         take(await<CoreResult<CoreCommandOutcome>>([&](auto reply) {
-            take(owner->submit(nullptr, std::move(command), std::move(reply)));
+            take(owner->submit({}, std::move(command), std::move(reply)));
         }));
     };
     submitted({"radio-trust", SetOriginTrust{std::string(textMember(header.body, "origin")), UserTrust::Grant}, {}});

@@ -91,4 +91,5 @@ private:
     int m_mounts = -1;
     QSocketNotifier *m_mountWatch = nullptr;
     std::unique_ptr<SleepMonitor> m_sleepMonitor;
+    muzaiten::native::AliveGuard m_alive;
 };

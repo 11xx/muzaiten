@@ -102,7 +102,7 @@ private slots:
                         owner.close([&loop] { loop.quit(); });
                     };
                     if (!opened) return finish(std::unexpected(opened.error()));
-                    const auto sent = owner.submit(&loop, std::move(cmd), finish);
+                    const auto sent = owner.submit(owner.aliveToken(), std::move(cmd), finish);
                     if (!sent) finish(std::unexpected(sent.error()));
                 });
             loop.exec();

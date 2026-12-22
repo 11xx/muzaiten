@@ -1067,12 +1067,12 @@ for line in sys.stdin:
     const QString routeId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     bool openedOk = false;
     bool invalidated = false;
-    QObject::connect(fixture.host.get(), &ExtensionHost::catalogueUpdated, this,
-                     [&](const ExtensionCatalogue::Update &update) {
-                         if (update.route != routeId) return;
-                         if (update.serial == 1 && update.reply.ok()) openedOk = true;
-                         if (update.serial == 0) invalidated = true;
-                     });
+    auto catConn = fixture.host->catalogueUpdated.connectScoped(
+        [&](const ExtensionCatalogue::Update &update) {
+            if (update.route != routeId) return;
+            if (update.serial == 1 && update.reply.ok()) openedOk = true;
+            if (update.serial == 0) invalidated = true;
+        });
     fixture.host->openCatalogueRoute(routeId, 1, id, u"home"_s);
     QVERIFY(QTest::qWaitFor([&] { return openedOk; }, 5000));
     QVERIFY(fixture.host->hasCatalogueRoute(routeId));
@@ -1611,8 +1611,8 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("content_region"), QStringLiteral("US\nJP")}}).ok);
 
     QStringList changedEvents;
-    QObject::connect(fx.host.get(), &ExtensionHost::extensionSettingsChanged, fx.host.get(),
-                     [&](const QString &id) { changedEvents.append(id); });
+    auto settingsConn = fx.host->extensionSettingsChanged.connectScoped(
+        [&](const QString &id) { changedEvents.append(id); });
 
     const auto updated = fx.host->setExtensionSettings(declId, {
         {QStringLiteral("prefer_high_quality"), false},
@@ -1803,7 +1803,7 @@ void ExtensionHostTest::replaceProcessDuringIdleStoppingDrainsIdleMediaRequests(
     QVERIFY(QTest::qWaitFor([&] { return initial.has_value(); }, 5000));
     QVERIFY2(initial->ok(), qPrintable(initial->error.code));
 
-    auto *proc = fx.host->findChild<ExtensionProcess *>();
+    auto *proc = fx.host->processForTest(id);
     QVERIFY(proc != nullptr);
     QElapsedTimer waitIdle;
     waitIdle.start();

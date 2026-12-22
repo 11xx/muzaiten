@@ -105,7 +105,7 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
 d::CoreCommandOutcome submit(d::DomainCoordinator &owner, d::CoreCommand command)
 {
     return take(await<d::CoreResult<d::CoreCommandOutcome>>([&](auto reply) {
-        take(owner.submit(nullptr, std::move(command), std::move(reply)));
+        take(owner.submit({}, std::move(command), std::move(reply)));
     }));
 }
 
@@ -218,7 +218,7 @@ ScanResult scan(d::DomainCoordinator &owner, const d::CorePath &core, const std:
                 && deliveryState.released == int(chunks) && !files.empty() && files.size() <= maxScanFileChanges;
             ++chunks;
             for (const auto &file : files) file.signature ? ++positives : ++missing;
-            auto request = owner.submit(&context, {id + "-batch-" + std::to_string(chunks),
+            auto request = owner.submit(owner.aliveToken(), {id + "-batch-" + std::to_string(chunks),
                 d::UpdateFilePlacements{token, std::move(files)}, {}}, [&](auto result) {
                 if (!result) {
                     error = result.error().detail;
@@ -434,7 +434,7 @@ void bindingScenario(d::DomainCoordinator &owner, const d::HistoryPath &historyP
     const auto listened = mint("listen");
     take(await<d::CoreResult<d::NativeListenOutcome>>([&](auto reply) {
         const auto source = QJsonDocument(QJsonObject{{"file", QString::fromStdString(original.handle.file)}});
-        take(owner.submit(nullptr, d::ListenCommand{listened, recording,
+        take(owner.submit({}, d::ListenCommand{listened, recording,
             md::buildTwinRecord("{\"utc\":1234,\"precision\":\"millisecond\",\"anchor\":\"start\"}\n"),
             md::buildTwinRecord(source.toJson(QJsonDocument::Compact).toStdString() + '\n'), {}}, std::move(reply)));
     }));

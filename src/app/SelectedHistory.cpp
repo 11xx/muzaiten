@@ -118,7 +118,7 @@ void AppCore::publishSelectedSessionListen(const QString &id, const muzaiten::do
                 finishSelectedListen();
                 return;
             }
-            const auto sent = m_catalogueOwner->submit(this, RetireNativeListenAssociation{id.toStdString()}, retired);
+            const auto sent = m_catalogueOwner->submit(m_alive.token(), RetireNativeListenAssociation{id.toStdString()}, retired);
             if (!sent) retired(std::unexpected(sent.error()));
         });
 }
@@ -256,7 +256,7 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
         }
         accepted();
     };
-    auto sent = m_catalogueOwner->submit(this, std::move(command), done);
+    auto sent = m_catalogueOwner->submit(m_alive.token(), std::move(command), done);
     if (!sent) {
         m_delivery->discard(id);
         done(std::unexpected(sent.error()));
@@ -270,7 +270,7 @@ bool AppCore::recordSelectedHistoryEvent(std::string kind, const QJsonObject &bo
     using namespace muzaiten::domain;
     using muzaiten::musicdata::TypeId;
     if (!m_catalogueOwner) return false;
-    auto sent = m_catalogueOwner->submit(this, HistoryRuntimeRecord{TypeId::mint("evidence").format(),
+    auto sent = m_catalogueOwner->submit(m_alive.token(), HistoryRuntimeRecord{TypeId::mint("evidence").format(),
         std::move(kind), QJsonDocument(body).toJson(QJsonDocument::Compact)}, [this](CoreResult<void> result) {
             if (!result) historyFailed(QString::fromStdString(result.error().detail));
         });
@@ -397,7 +397,7 @@ void AppCore::publishBackfillPage(const QString &account, ScrobbleBackfill::Obse
             batch.push_back({RecordKind::Evidence, encodeRecord(evidence)});
         }
     }
-    auto submitted = m_catalogueOwner->appendHistoryObservations(this, std::move(batch),
+    auto submitted = m_catalogueOwner->appendHistoryObservations(m_alive.token(), std::move(batch),
         [this, reply](CoreResult<HistoryCommit> result) {
             if (result) reply(static_cast<int>(result->insertedObservations), {});
             else {

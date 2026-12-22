@@ -57,7 +57,7 @@ private:
         bool done = false;
         bool ok = false;
         std::string err;
-        auto sent = coord.submit(this, std::move(cmd), [&](CoreResult<CoreCommandOutcome> res) {
+        auto sent = coord.submit(coord.aliveToken(), std::move(cmd), [&](CoreResult<CoreCommandOutcome> res) {
             done = true;
             ok = res.has_value();
             if (!res) err = res.error().detail;
@@ -78,7 +78,7 @@ private:
         bool done = false;
         bool ok = false;
         std::string err;
-        auto sent = coord.submit(this, std::move(rec), [&](CoreResult<void> res) {
+        auto sent = coord.submit(coord.aliveToken(), std::move(rec), [&](CoreResult<void> res) {
             done = true;
             ok = res.has_value();
             if (!res) err = res.error().detail;
@@ -94,7 +94,7 @@ private:
         bool done = false;
         bool ok = false;
         std::string err;
-        auto sent = coord.appendHistoryObservations(this, std::move(items), [&](CoreResult<HistoryCommit> res) {
+        auto sent = coord.appendHistoryObservations(coord.aliveToken(), std::move(items), [&](CoreResult<HistoryCommit> res) {
             done = true;
             ok = res.has_value();
             if (!res) err = res.error().detail;

@@ -3,19 +3,18 @@
 #include "app/StoreFile.h"
 
 #include "native/BackgroundHttpClient.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 
 #include <QHash>
-#include <QObject>
 #include <QString>
 
 #include <memory>
 #include <functional>
 #include <variant>
-
-class QTimer;
 
 // Stage 0b scrobbler backfill worker. Pulls the user's historical listening
 // data from ListenBrainz (full timestamped listen import) and Last.fm (per-track
@@ -24,12 +23,10 @@ class QTimer;
 //
 // Designed to live on its own worker thread (see AppCore), mirroring the
 // scrobblers: it owns its BackgroundHttpClient and creates its own
-// ListenHistoryStore from the history path handed to each start slot (the store
+// ListenHistoryStore from the history path handed to each start call (the store
 // documents one-instance-per-thread). All work is driven by async HTTP
 // responses and single-shot timers; nothing blocks.
-class ScrobbleBackfill final : public QObject {
-    Q_OBJECT
-
+class ScrobbleBackfill final {
 public:
     // Immutable library snapshot for matching service listens to library tracks.
     // Built on the main thread and passed by value so the worker never touches
@@ -43,10 +40,16 @@ public:
     using PageReply = std::function<void(int, QString)>;
     using PublishPage = std::function<void(QString, Observations, PageReply)>;
 
-    explicit ScrobbleBackfill(QObject *parent = nullptr);
+    explicit ScrobbleBackfill(muzaiten::native::EventLoop *loop = nullptr);
     void setEndpoints(QString listenBrainz, QString lastFm);
     void selectHistory(ScrobbleDeliveryPath delivery, PublishPage publish);
-    ~ScrobbleBackfill() override;
+    ~ScrobbleBackfill();
+
+    ScrobbleBackfill(const ScrobbleBackfill &) = delete;
+    ScrobbleBackfill &operator=(const ScrobbleBackfill &) = delete;
+
+    void post(muzaiten::native::EventLoop::Task fn);
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     // Folded "artist\ntitle" match key. Public + static so LibraryIndex builders
     // and tests construct keys identically to the matcher. Each part is
@@ -72,7 +75,6 @@ public:
     // cleared). Idempotent; imported-listen dedup keeps the re-walk safe.
     static bool clearCompletedMarker(ListenHistoryStore &history, const QString &service);
 
-public slots:
     // Import full ListenBrainz history: validate token -> username, then page
     // /1/user/{name}/listens downward by max_ts from the persisted cursor (or
     // now). Replaying a page preserves the first observation for each coordinate.
@@ -86,13 +88,12 @@ public slots:
     // emits a failed finish. No-op when idle.
     void abort();
 
-signals:
     // reachedTs is the ListenBrainz cursor after the page just processed (0 for
     // Last.fm, which has no timeline position); total is the listen-count total
     // (0 when unknown, or for Last.fm).
-    void progress(QString source, int processed, int inserted, qint64 reachedTs, qint64 total);
-    void finished(QString source, int processed, int inserted, qint64 total, QString message);
-    void failed(QString source, QString message);
+    muzaiten::native::Signal<QString, int, int, qint64, qint64> progress;
+    muzaiten::native::Signal<QString, int, int, qint64, QString> finished;
+    muzaiten::native::Signal<QString, QString> failed;
 
 private:
     enum class Job { None, ListenBrainz, LastFm };
@@ -129,8 +130,10 @@ private:
     static int retryDelayMs(int attempt);
     QString sourceName() const;
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
     muzaiten::native::BackgroundHttpClient m_http{"mzt-backfill"};
-    QTimer *m_timer = nullptr;                // single-shot; chains the next page
+    muzaiten::native::NativeTimer m_timer;    // single-shot; chains the next page
     muzaiten::native::HttpClient::RequestId m_inFlightRequest = 0;
     std::unique_ptr<ListenHistoryStore> m_history;
     std::unique_ptr<ScrobbleDeliveryStore> m_delivery;
@@ -161,6 +164,3 @@ private:
     int m_lfPage = 0;
     int m_lfTotalPages = 0;
 };
-
-// Passed across the worker-thread boundary via QueuedConnection.
-Q_DECLARE_METATYPE(ScrobbleBackfill::LibraryIndex)

@@ -1,6 +1,7 @@
 #include "extensions/ExtensionReleaseStore.h"
 #include "extensions/ExtensionReleaseWorkerEmbed.h"
 #include "core/Version.h"
+#include "core/QtEventLoopBridge.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/Process.h"
@@ -9,8 +10,6 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QMetaObject>
-#include <QPointer>
 #include <QSet>
 #include <algorithm>
 #include <array>
@@ -485,7 +484,7 @@ void ExtensionReleaseStore::cancelDownload()
     }
 }
 
-void ExtensionReleaseStore::prepare(QObject *owner, QString operation, const QJsonObject &choices,
+void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, QString operation, const QJsonObject &choices,
                                     const QStringList &local, std::function<void(QJsonObject)> done)
 {
     const auto embedded = muzaiten::extensions::embeddedExtensionReleaseWorker();
@@ -513,21 +512,15 @@ void ExtensionReleaseStore::prepare(QObject *owner, QString operation, const QJs
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
     m_workerCancels.append(cancelFlag);
 
-    const bool hasOwner = (owner != nullptr);
-    QPointer<QObject> ownerGuard(owner);
-    QObject *dispatcher = hasOwner ? owner : new QObject();
-    if (hasOwner) {
-        QObject::connect(owner, &QObject::destroyed, [cancelFlag]() {
-            cancelFlag->store(true, std::memory_order_release);
-        });
-    }
+    const bool hasOwner = !owner.isEmpty();
+    auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
 
     const QByteArray stdinJson = QJsonDocument(req).toJson();
     std::string stdinStr(stdinJson.constData(), static_cast<size_t>(stdinJson.size()));
     std::string scriptStr(scriptBytes.constData(), static_cast<size_t>(scriptBytes.size()));
 
     muzaiten::native::ThreadPool::global().submitDetached(
-        [dispatcher, ownerGuard, hasOwner, cancelFlag, stdinStr = std::move(stdinStr),
+        [ownerLoop, owner = std::move(owner), hasOwner, cancelFlag, stdinStr = std::move(stdinStr),
          scriptStr = std::move(scriptStr), done = std::move(done)]() mutable {
             muzaiten::native::ProcessSpec spec;
             spec.executable = "/usr/bin/python3";
@@ -542,7 +535,9 @@ void ExtensionReleaseStore::prepare(QObject *owner, QString operation, const QJs
                 std::chrono::milliseconds(60000),
                 stdinStr,
                 16 * 1024 * 1024,
-                [cancelFlag]() { return cancelFlag->load(std::memory_order_acquire); });
+                [cancelFlag, hasOwner, owner]() {
+                    return cancelFlag->load(std::memory_order_acquire) || (hasOwner && !owner.alive());
+                });
 
             QJsonObject reply;
             if (!res.error.empty()) {
@@ -558,15 +553,14 @@ void ExtensionReleaseStore::prepare(QObject *owner, QString operation, const QJs
             }
 
             if (hasOwner) {
-                if (!ownerGuard) return;
-                QMetaObject::invokeMethod(dispatcher, [ownerGuard, done = std::move(done), reply = std::move(reply)]() mutable {
-                    if (ownerGuard && done) done(std::move(reply));
-                }, Qt::QueuedConnection);
-            } else {
-                QMetaObject::invokeMethod(dispatcher, [dispatcher, done = std::move(done), reply = std::move(reply)]() mutable {
-                    delete dispatcher;
+                if (!owner.alive()) return;
+                muzaiten::native::postGuarded(*ownerLoop, owner, [done = std::move(done), reply = std::move(reply)]() mutable {
                     if (done) done(std::move(reply));
-                }, Qt::QueuedConnection);
+                });
+            } else {
+                ownerLoop->post([done = std::move(done), reply = std::move(reply)]() mutable {
+                    if (done) done(std::move(reply));
+                });
             }
         });
 }

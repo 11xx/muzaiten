@@ -79,7 +79,7 @@ QJsonObject offline(const HistoryPath &selected, ImportPortable input)
             owner.close([&] { loop.quit(); });
             return;
         }
-        const auto submitted = owner.submit(&loop, std::move(input), [&](CoreResult<PortableImportOutcome> result) {
+        const auto submitted = owner.submit({}, std::move(input), [&](CoreResult<PortableImportOutcome> result) {
             finish(result);
             owner.close([&] { loop.quit(); });
         });
@@ -219,7 +219,7 @@ int runPortableExport(QStringList arguments, bool json)
             owner.close([&] { loop.quit(); });
         };
         if (!opened) return finish(std::unexpected(opened.error()));
-        const auto submitted = owner.submit(&loop, std::move(output), finish);
+        const auto submitted = owner.submit({}, std::move(output), finish);
         if (!submitted) finish(std::unexpected(submitted.error()));
     });
     loop.exec();
@@ -275,7 +275,7 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
         auto command = portableMatchCommand(selected->corePath(), choice);
         if (!command) return close(IpcSocket::portableError(command.error()));
         const auto revision = QString::fromStdString(command->id);
-        const auto sent = owner.submit(&loop, std::move(*command), [close, revision](CoreResult<CoreCommandOutcome> result) {
+        const auto sent = owner.submit({}, std::move(*command), [close, revision](CoreResult<CoreCommandOutcome> result) {
             close(result ? QJsonObject{{QStringLiteral("revision"), revision}} : IpcSocket::portableError(result.error()));
         });
         if (!sent) close(IpcSocket::portableError(sent.error()));

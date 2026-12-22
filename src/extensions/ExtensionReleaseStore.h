@@ -1,8 +1,9 @@
 #pragma once
 
+#include "native/EventLoop.h"
+
 #include <QJsonObject>
 #include <QList>
-#include <QObject>
 #include <QStringList>
 #include <atomic>
 #include <functional>
@@ -20,7 +21,7 @@ public:
     static bool verifyManagedFilesInRoot(const QString &root, const QString &id, const QJsonObject &record);
     bool save(const QString &id, const QJsonObject &record);
     void cancelDownload();
-    void prepare(QObject *owner, QString operation, const QJsonObject &choices,
+    void prepare(muzaiten::native::AliveToken owner, QString operation, const QJsonObject &choices,
                  const QStringList &local, std::function<void(QJsonObject)> done);
 private:
     QString m_root;

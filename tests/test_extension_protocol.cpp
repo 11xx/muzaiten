@@ -368,7 +368,7 @@ void ExtensionProtocolTest::settingsStartupDeliveryOptIn()
         };
         ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")),
                                  dir.filePath(QStringLiteral("state")), dir.filePath(QStringLiteral("cache")),
-                                 nullptr, std::make_shared<ExtensionDiagnostics>(), supplied);
+                                 std::make_shared<ExtensionDiagnostics>(), supplied);
         auto observed = std::make_shared<Observations>();
         process.becameReady = [observed] { ++observed->ready; };
         process.notified = [observed](QString, QJsonObject) { ++observed->status; };

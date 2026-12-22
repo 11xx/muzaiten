@@ -2520,7 +2520,7 @@ CoreResult<LegacyIdentityReconciliationCounts> reconcileLegacyIdentities(
                     ReconcileLegacyIdentities{enabledRoots, std::move(chunk), at},
                     expectedFrontier};
                 auto self = shared_from_this();
-                const auto sent = owner->submit(loop, std::move(command),
+                const auto sent = owner->submit({}, std::move(command),
                     [self](CoreResult<CoreCommandOutcome> admitted) {
                         if (!admitted) {
                             if (admitted.error().code == CoreErrorCode::StaleRevision && self->attemptsLeft > 0) {

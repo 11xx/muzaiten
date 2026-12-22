@@ -1,3 +1,4 @@
+#include "NativeSignalSpy.h"
 #include "RuntimeFixture.h"
 #include "app/AppPaths.h"
 #include "app/StorePathChecks.h"
@@ -182,7 +183,7 @@ private slots:
         QCOMPARE(&core.scrobbleSecrets(), &core.extensionHost()->nativeSecrets());
 
         QSignalSpy scrobbleChanged(&core, &AppCore::scrobbleCredentialsChanged);
-        QSignalSpy hostVaultChanged(core.extensionHost(), &ExtensionHost::secretVaultChanged);
+        muzaiten::test::NativeSignalSpy hostVaultChanged(core.extensionHost()->secretVaultChanged);
 
         core.extensionHost()->openSecretVault(true, ExtensionSecrets::passphrase(passphrase));
         QTRY_VERIFY(core.extensionHost()->secretVaultState().unlocked);
@@ -225,8 +226,14 @@ private slots:
         auto &core = runtime.core();
         QVERIFY(core.stores().legacyBridge());
 
-        QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "setApiEndpoint",
-                                          Qt::BlockingQueuedConnection, Q_ARG(QString, endpoint)));
+        {
+            std::promise<void> endpointSet;
+            core.lastFmScrobbler()->post([w = core.lastFmScrobbler(), endpoint, &endpointSet] {
+                w->setApiEndpoint(endpoint);
+                endpointSet.set_value();
+            });
+            endpointSet.get_future().wait();
+        }
         core.setScrobbleOffline(false);
 
         const auto delivery = StoreGeneration::select().scrobbleDelivery();
@@ -249,8 +256,14 @@ private slots:
         QVERIFY(core.listenHistory() != nullptr);
 
         const int sentBefore = core.listenHistory()->sentCount(ScrobbleDestinationConfig::lastFmId());
-        QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "setApiEndpoint",
-                                          Qt::BlockingQueuedConnection, Q_ARG(QString, endpoint)));
+        {
+            std::promise<void> endpointSet;
+            core.lastFmScrobbler()->post([w = core.lastFmScrobbler(), endpoint, &endpointSet] {
+                w->setApiEndpoint(endpoint);
+                endpointSet.set_value();
+            });
+            endpointSet.get_future().wait();
+        }
         core.setScrobbleOffline(false);
 
         QTRY_COMPARE_WITH_TIMEOUT(core.listenHistory()->sentCount(ScrobbleDestinationConfig::lastFmId()),
@@ -345,8 +358,14 @@ private slots:
         auto &core = runtime.core();
         QVERIFY(core.stores().legacyBridge());
 
-        QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "setApiEndpoint",
-                                          Qt::BlockingQueuedConnection, Q_ARG(QString, endpoint)));
+        {
+            std::promise<void> endpointSet;
+            core.lastFmScrobbler()->post([w = core.lastFmScrobbler(), endpoint, &endpointSet] {
+                w->setApiEndpoint(endpoint);
+                endpointSet.set_value();
+            });
+            endpointSet.get_future().wait();
+        }
         core.setScrobbleOffline(false);
 
         const auto delivery = StoreGeneration::select().scrobbleDelivery();

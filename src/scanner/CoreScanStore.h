@@ -4,7 +4,6 @@
 #include "native/EventLoop.h"
 #include "scanner/ScanStore.h"
 
-#include <QPointer>
 #include <QVector>
 
 #include <atomic>
@@ -72,10 +71,13 @@ private:
     bool enabled(const QString &rule) const;
     void refuse(quint64 run, const std::shared_ptr<ScanDelivery> &delivery, QString error);
 
+    bool hasOwner() const noexcept { return m_owner != nullptr && m_ownerAlive.alive(); }
+
     const muzaiten::domain::CorePath m_path;
     Database &m_configuration;
-    std::unique_ptr<QObject> m_ownerContext;
-    QPointer<muzaiten::domain::DomainCoordinator> m_owner;
+    muzaiten::native::AliveGuard m_alive;
+    muzaiten::domain::DomainCoordinator *m_owner = nullptr;
+    muzaiten::native::AliveToken m_ownerAlive;
     std::shared_ptr<std::optional<Token>> m_activeRoot;
     std::shared_ptr<EnumeratedRoot> m_enumeratedRoot;
     std::optional<muzaiten::domain::binding::PlacementWalk> m_walk;

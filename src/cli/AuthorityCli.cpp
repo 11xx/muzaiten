@@ -259,7 +259,7 @@ int runResolve(QStringList arguments, bool json)
                 bindCmd.changeLimit = maxBindingRunChanges;
                 bindCmd.localContentMatch = true;
                 CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(bindCmd), std::nullopt};
-                const auto req = owner.submit(&loop, std::move(coreCmd),
+                const auto req = owner.submit({}, std::move(coreCmd),
                     [&, runBindingsStep](CoreResult<CoreCommandOutcome> res) {
                         if (res && res->bindings) {
                             bindingAdditions += static_cast<int>(res->bindings->additions);
@@ -288,7 +288,7 @@ int runResolve(QStringList arguments, bool json)
                     const int httpStatus = item.response.httpStatus;
                     const int retries = item.response.retries;
                     CoreCommand coreCmd{TypeId::mint("cmd").format(), item.command, std::nullopt};
-                    const auto req = owner.submit(&loop, std::move(coreCmd),
+                    const auto req = owner.submit({}, std::move(coreCmd),
                         [&, requested, fromCache, httpStatus, retries, submitNext](CoreResult<CoreCommandOutcome> res) {
                             if (!res || !res->authorityResolution) {
                                 ++countFailed;
@@ -515,7 +515,7 @@ int runLookupAcoustId(QStringList arguments, bool json)
                     const auto fileId = QString::fromStdString(item.fileId);
                     const double bestScore = item.bestScore;
                     CoreCommand coreCmd{TypeId::mint("cmd").format(), item.command, std::nullopt};
-                    const auto req = owner.submit(&loop, std::move(coreCmd),
+                    const auto req = owner.submit({}, std::move(coreCmd),
                         [&, fileId, bestScore, submitNext](CoreResult<CoreCommandOutcome> res) {
                             if (!res) {
                                 ++failed;

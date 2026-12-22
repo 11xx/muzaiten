@@ -8,11 +8,11 @@
 #include "scrobble/LastFmApi.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "native/Url.h"
 
 #include <QList>
-#include <QObject>
-#include <QTimer>
 
 #include <memory>
 #include <optional>
@@ -22,12 +22,16 @@
 // Listen detection itself lives in ListenTracker; this class only drains the
 // unsent backlog, oldest first, marking rows sent on acceptance so nothing is
 // ever double-submitted.
-class LastFmScrobbler final : public QObject {
-    Q_OBJECT
-
+class LastFmScrobbler final {
 public:
-    explicit LastFmScrobbler(QObject *parent = nullptr);
-    ~LastFmScrobbler() override;
+    explicit LastFmScrobbler(muzaiten::native::EventLoop *loop = nullptr);
+    ~LastFmScrobbler();
+
+    LastFmScrobbler(const LastFmScrobbler &) = delete;
+    LastFmScrobbler &operator=(const LastFmScrobbler &) = delete;
+
+    void post(muzaiten::native::EventLoop::Task fn);
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     void setSessionPermit(ScrobblePermit permit);
     void retireInFlight();
@@ -36,7 +40,6 @@ public:
                              const ScrobbleDeliveryPath &delivery = {}, bool preserveSameRouteInFlight = false,
                              bool credentialPending = false);
 
-public slots:
     // uploadAllowed=false is the offline buffer: credentials stay configured
     // and history keeps accumulating, but nothing is sent (no scrobbles, no
     // now-playing) until uploads are re-allowed.
@@ -60,19 +63,16 @@ public slots:
     // Drain unsent history listens in batches, respecting service limits.
     void uploadBacklog();
 
-signals:
-    void submissionFailed(QString message);
-    void backlogProcessed(int sentCount, int skippedCount, int remainingCount);
-    void disabledAfterFailures(QString message);
-    void authenticationUrlReady(quint64 attempt, QString url);
-    void authenticationSucceeded(quint64 attempt, QString username, QString sessionKey);
-    void authenticationFailed(quint64 attempt, QString message);
-
-private slots:
-    void pollAuthSession();
-    void submitPendingTrackStartNowPlaying();
+    muzaiten::native::Signal<QString> submissionFailed;
+    muzaiten::native::Signal<int, int, int> backlogProcessed;
+    muzaiten::native::Signal<QString> disabledAfterFailures;
+    muzaiten::native::Signal<quint64, QString> authenticationUrlReady;
+    muzaiten::native::Signal<quint64, QString, QString> authenticationSucceeded;
+    muzaiten::native::Signal<quint64, QString> authenticationFailed;
 
 private:
+    void pollAuthSession();
+    void submitPendingTrackStartNowPlaying();
     enum class RequestKind {
         AuthToken,
         AuthSession,
@@ -150,11 +150,13 @@ private:
     void disableScrobbling(const QString &message);
     bool hasCredentials() const;
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
     muzaiten::native::BackgroundHttpClient m_http{"mzt-lastfm"};
-    QTimer *m_retryTimer = nullptr;
-    QTimer *m_pendingAckRetryTimer = nullptr;
-    QTimer *m_authPollTimer = nullptr;
-    QTimer *m_trackStartNowPlayingTimer = nullptr;
+    muzaiten::native::NativeTimer m_retryTimer;
+    muzaiten::native::NativeTimer m_pendingAckRetryTimer;
+    muzaiten::native::NativeTimer m_authPollTimer;
+    muzaiten::native::NativeTimer m_trackStartNowPlayingTimer;
     QString m_apiEndpoint{QStringLiteral("https://ws.audioscrobbler.com/2.0/")};
     ScrobbleQueue m_history;
     bool m_enabled = false;

@@ -1,12 +1,12 @@
 #include "domain/PortableReadBarrier.h"
 
-#include <QHash>
-#include <QPointer>
+#include "core/QtEventLoopBridge.h"
+
 #include <QSet>
-#include <QThread>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace muzaiten::domain {
@@ -16,9 +16,14 @@ std::condition_variable available;
 QSet<QString> importing;
 QSet<PortableReadLane *> lanes;
 
+struct LaneRef {
+    PortableReadLane *lane = nullptr;
+    muzaiten::native::AliveToken alive;
+};
+
 struct ThreadGate {
     QString file;
-    QThread *thread = nullptr;
+    std::thread::id thread;
     std::shared_ptr<std::promise<void>> ack;
     std::shared_future<void> resumed;
     std::size_t pending = 0;
@@ -28,13 +33,13 @@ struct ThreadGate {
 
 struct PortableReadGate {
     static void completeOnThread(const std::shared_ptr<ThreadGate> &gate,
-                                 std::vector<QPointer<PortableReadLane>> liveLanes)
+                                 std::vector<LaneRef> liveLanes)
     {
         const bool hadLanes = !liveLanes.empty();
         try {
-            for (const QPointer<PortableReadLane> &target : liveLanes) {
-                if (target && target->closeIdle) {
-                    target->closeIdle();
+            for (const LaneRef &target : liveLanes) {
+                if (target.alive.alive() && target.lane->closeIdle) {
+                    target.lane->closeIdle();
                 }
             }
         } catch (...) {
@@ -52,7 +57,7 @@ struct PortableReadGate {
 
     static void settleSlot(const std::shared_ptr<ThreadGate> &gate)
     {
-        std::vector<QPointer<PortableReadLane>> liveLanes;
+        std::vector<LaneRef> liveLanes;
         bool shouldRunHere = false;
         {
             std::lock_guard lock(registry);
@@ -63,8 +68,8 @@ struct PortableReadGate {
                 return;
             }
             for (auto *candidate : lanes) {
-                if (candidate->file == gate->file && candidate->thread() == gate->thread) {
-                    liveLanes.emplace_back(candidate);
+                if (candidate->file == gate->file && candidate->ownerThread == gate->thread) {
+                    liveLanes.push_back(LaneRef{candidate, candidate->alive.token()});
                 }
             }
             if (liveLanes.empty()) {
@@ -72,14 +77,14 @@ struct PortableReadGate {
                 gate->ack->set_value();
                 return;
             }
-            if (QThread::currentThread() == gate->thread) {
+            if (std::this_thread::get_id() == gate->thread) {
                 gate->executed = true;
                 shouldRunHere = true;
             } else {
                 // A retiring lane was destroyed off-thread while sibling lanes still
                 // live on gate->thread. Repost one slot onto a surviving lane.
                 gate->pending = 1;
-                postSlot(liveLanes.front().data(), gate);
+                postSlot(liveLanes.front().lane, gate);
                 return;
             }
         }
@@ -104,15 +109,20 @@ struct PortableReadGate {
     static void postSlot(PortableReadLane *lane, const std::shared_ptr<ThreadGate> &gate)
     {
         auto slot = std::make_shared<Slot>(gate);
-        QMetaObject::invokeMethod(lane, [slot] {
+        auto *loop = lane->ownerLoop;
+        loop->post([slot]() {
             slot->settled = true;
             settleSlot(slot->gate);
-        }, Qt::QueuedConnection);
+        });
     }
 };
 
-PortableReadLane::PortableReadLane(QString path, std::function<void()> close)
-    : file(std::move(path)), closeIdle(std::move(close))
+PortableReadLane::PortableReadLane(QString path, std::function<void()> close,
+                                   muzaiten::native::EventLoop *loop)
+    : file(std::move(path))
+    , closeIdle(std::move(close))
+    , ownerThread(std::this_thread::get_id())
+    , ownerLoop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
 {
     if (file.isEmpty()) return;
     std::unique_lock lock(registry);
@@ -123,6 +133,7 @@ PortableReadLane::PortableReadLane(QString path, std::function<void()> close)
 PortableReadLane::~PortableReadLane()
 {
     std::lock_guard lock(registry);
+    alive.invalidate();
     lanes.remove(this);
 }
 
@@ -130,41 +141,41 @@ PortableReadBarrier::PortableReadBarrier(QString path) : file(std::move(path))
 {
     const auto resumed = resume.get_future().share();
     std::vector<std::future<void>> closed;
-    std::vector<QPointer<PortableReadLane>> sameThreadLanes;
-    QThread *current = QThread::currentThread();
+    std::vector<LaneRef> sameThreadLanes;
+    const std::thread::id current = std::this_thread::get_id();
     {
         std::unique_lock lock(registry);
         available.wait(lock, [this] { return !importing.contains(file); });
         importing.insert(file);
 
-        QHash<QThread *, std::vector<PortableReadLane *>> byThread;
+        std::unordered_map<std::thread::id, std::vector<PortableReadLane *>> byThread;
         for (auto *lane : lanes) {
             if (lane->file != file) continue;
-            if (lane->thread() == current) {
-                sameThreadLanes.emplace_back(lane);
+            if (lane->ownerThread == current) {
+                sameThreadLanes.push_back(LaneRef{lane, lane->alive.token()});
             } else {
-                byThread[lane->thread()].push_back(lane);
+                byThread[lane->ownerThread].push_back(lane);
             }
         }
         // Group lanes by owning thread so multiple lanes on one thread drain
         // their idle handles before that thread parks once on resumed.wait().
-        for (auto it = byThread.begin(); it != byThread.end(); ++it) {
+        for (auto &[tid, threadLanes] : byThread) {
             auto gate = std::make_shared<ThreadGate>();
             gate->file = file;
-            gate->thread = it.key();
+            gate->thread = tid;
             gate->ack = std::make_shared<std::promise<void>>();
             gate->resumed = resumed;
-            gate->pending = it.value().size();
+            gate->pending = threadLanes.size();
             closed.push_back(gate->ack->get_future());
-            for (auto *lane : it.value()) {
+            for (auto *lane : threadLanes) {
                 PortableReadGate::postSlot(lane, gate);
             }
         }
     }
     try {
-        for (const QPointer<PortableReadLane> &lane : sameThreadLanes) {
-            if (lane && lane->closeIdle) {
-                lane->closeIdle();
+        for (const LaneRef &target : sameThreadLanes) {
+            if (target.alive.alive() && target.lane->closeIdle) {
+                target.lane->closeIdle();
             }
         }
         // Destruction of a retiring lane also releases its queued acknowledgement.

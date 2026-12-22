@@ -279,7 +279,7 @@ void CoreRatingWorker::next()
 void CoreRatingWorker::work(RatingIntentStatus row)
 {
     const auto attempt = muzaiten::musicdata::TypeId::mint("edit").format();
-    auto sent = owner.submit(this, {attempt, ChangeRatingIntent{ChangeRatingIntent::Action::Claim,
+    auto sent = owner.submit(m_alive.token(), {attempt, ChangeRatingIntent{ChangeRatingIntent::Action::Claim,
         row.target.id, row.attempt}, {}}, [this, intent = row.target.id, attempt](CoreResult<CoreCommandOutcome> saved) {
         if (!saved) {
             if (saved.error().code == CoreErrorCode::StaleRevision) return next();
@@ -302,7 +302,7 @@ void CoreRatingWorker::prepare(std::int64_t intent, std::string attempt)
                 return complete(intent, attempt, work.error().first);
             }
             auto &[claim, proof] = *work;
-            auto saved = owner.recordRatingJournal(this, claim, proof->manifest(),
+            auto saved = owner.recordRatingJournal(m_alive.token(), claim, proof->manifest(),
                 [this, claim, proof](CoreResult<void> result) {
                     if (result) return publish(claim, proof);
                     if (result.error().code == CoreErrorCode::RecoveryRequired) return failed(result.error());
@@ -329,7 +329,7 @@ void CoreRatingWorker::prepare(std::int64_t intent, std::string attempt)
 void CoreRatingWorker::publish(Claim claim, std::shared_ptr<Publication> proof)
 {
     const auto state = std::make_shared<Publication::State>(Publication::State::Unchanged);
-    auto sent = owner.fenceRatingPublication(this, claim, [proof, state] {
+    auto sent = owner.fenceRatingPublication(m_alive.token(), claim, [proof, state] {
         *state = proof->publish();
     }, [this, claim, proof, state](CoreResult<void> result) {
         if (!result) emit notice(QString::fromStdString(result.error().detail), 5000);
@@ -380,7 +380,7 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
     bool untouched, std::string preservedOriginal, std::shared_ptr<const RatingPublicationRead> published,
     std::optional<RatingConflictWitness> conflictWitness)
 {
-    const auto sent = owner.settleRatingPublication(this, intent, attempt, state, bool(proof), std::move(published),
+    const auto sent = owner.settleRatingPublication(m_alive.token(), intent, attempt, state, bool(proof), std::move(published),
         [this, intent, attempt, proof, state, preserved = std::move(preservedOriginal)]
             (CoreResult<RatingPublicationSettlement> saved) {
             if (!saved) {
@@ -426,7 +426,7 @@ void CoreRatingWorker::retire(std::int64_t intent, std::string attempt, std::sha
             emit notice(QStringLiteral("The rating was written, but its recovery original needs attention"), 10000);
             return next();
         }
-        const auto done = owner.finishRatingRetirement(this, intent, attempt, [this, intent](CoreResult<void> result) {
+        const auto done = owner.finishRatingRetirement(m_alive.token(), intent, attempt, [this, intent](CoreResult<void> result) {
             if (!result) {
                 if (result.error().code == CoreErrorCode::StaleRevision)
                     return deferJournal(intent, result.error());
@@ -448,7 +448,7 @@ void CoreRatingWorker::cleanup(std::int64_t intent, std::string attempt, std::sh
                 emit notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
                 return next();
             }
-            const auto done = owner.finishRatingCleanup(this, intent, attempt, [this, intent](CoreResult<void> result) {
+            const auto done = owner.finishRatingCleanup(m_alive.token(), intent, attempt, [this, intent](CoreResult<void> result) {
                 if (!result) {
                     if (result.error().code == CoreErrorCode::StaleRevision)
                         return deferJournal(intent, result.error());
@@ -479,7 +479,7 @@ void CoreRatingWorker::recoverConflict(std::int64_t intent, std::string attempt,
             emit notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
             return next();
         }
-        const auto done = owner.finishRatingCleanup(this, intent, attempt, [this, intent](CoreResult<void> finished) {
+        const auto done = owner.finishRatingCleanup(m_alive.token(), intent, attempt, [this, intent](CoreResult<void> finished) {
             if (!finished) {
                 if (finished.error().code == CoreErrorCode::StaleRevision)
                     return deferJournal(intent, finished.error());

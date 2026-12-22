@@ -155,7 +155,7 @@ template<class Outcome>
 d::CoreResult<Outcome> submit(d::DomainCoordinator &owner, auto command)
 {
     return await<d::CoreResult<Outcome>>([&](auto reply) {
-        take(owner.submit(nullptr, std::move(command), std::move(reply)));
+        take(owner.submit({}, std::move(command), std::move(reply)));
     });
 }
 
@@ -439,7 +439,7 @@ void compare(d::DomainCoordinator &owner, const std::string &recording)
 {
     const auto snapshot = owner.sourceIndex();
     take(await<d::CoreResult<d::PairedCut>>([&](auto reply) {
-        take(owner.readPair(nullptr, [snapshot, recording](const auto &stores, const auto &) -> d::CoreResult<void> {
+        take(owner.readPair({}, [snapshot, recording](const auto &stores, const auto &) -> d::CoreResult<void> {
             const auto expected = stores.core.recordingSources(recording);
             if (!expected) return std::unexpected(expected.error());
             std::vector<d::RecordingSource> actual;
@@ -801,9 +801,9 @@ void commitBoundary(muzaiten::test::ProcessCoordinator &process, const d::Histor
     const auto unblock = qScopeGuard([&] {
         if (!receiptReleased) resumeReceipt.release();
     });
-    auto lost = std::make_unique<QObject>();
+    auto lost = std::make_unique<muzaiten::native::AliveGuard>();
     bool callback = false;
-    take(owner.submit(lost.get(), change, [&](auto) { callback = true; }));
+    take(owner.submit(lost->token(), change, [&](auto) { callback = true; }));
     lost.reset();
     require(QTest::qWaitFor([&] { return atHistoryReceipt.load(); }, 8000),
         "History receipt never reached the post-Core-commit boundary");
@@ -1711,7 +1711,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         auto pub = scanner::RatingFilePublication::prepare(*stage);
         require(pub.has_value(), "Could not prepare recovery publication");
         take(await<d::CoreResult<void>>([&](auto reply) {
-            take(writer.recordRatingJournal(&writer, stage->claim(), pub->manifest(), std::move(reply)));
+            take(writer.recordRatingJournal(writer.aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
         }));
         return {intentId, editId, attemptId, std::move(*stage), std::move(*pub)};
     };
@@ -1750,7 +1750,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
             && untouched && preserved.empty() && !published,
             "Rollback with advanced ctime was misclassified instead of Unchanged");
         const auto settledDirect = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Stale, true, {},
+            take(owner->settleRatingPublication(owner->aliveToken(), item.intent, item.attempt, State::Stale, true, {},
                 std::move(reply), !untouched));
         }));
         require(settledDirect.disposition == State::Stale && settledDirect.cleanupNeeded
@@ -1758,7 +1758,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
             "Rollback settlement did not retain recoverable cleanup obligation");
         require(item.publication.cleanup(PubState::Unchanged), "Rollback cleanup did not durably remove side output");
         take(await<d::CoreResult<void>>([&](auto reply) {
-            take(owner->finishRatingCleanup(&*owner, item.intent, item.attempt, std::move(reply)));
+            take(owner->finishRatingCleanup(owner->aliveToken(), item.intent, item.attempt, std::move(reply)));
         }));
         require(intentRow(item.intent) == std::pair{State::Stale, std::optional<int>{}}
             && sideDirs().isEmpty() && fileContents(rollbackDirect) == origBytes,
@@ -1806,7 +1806,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         require(item.publication.settle(&published, &untouched, &preserved) == PubState::Unchanged && untouched,
             "Rollback crash fixture did not settle Unchanged");
         const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Stale, true, {},
+            take(owner->settleRatingPublication(owner->aliveToken(), item.intent, item.attempt, State::Stale, true, {},
                 std::move(reply), !untouched));
         }));
         require(settled.disposition == State::Stale && settled.cleanupNeeded,
@@ -1845,7 +1845,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         require(item.publication.settle(nullptr, &untouched) == PubState::Unchanged && untouched,
             "Cleanup-gate fixture did not settle Unchanged");
         const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Pending, true, {},
+            take(owner->settleRatingPublication(owner->aliveToken(), item.intent, item.attempt, State::Pending, true, {},
                 std::move(reply), false));
         }));
         const auto version = take(take(d::CoreStore::open(core)).ratingSelection(cleanupGateFile.toStdString()))->version;
@@ -1863,7 +1863,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         require(item.publication.cleanup(PubState::Unchanged) && item.publication.cleanup(PubState::Unchanged),
             "Rollback staging cleanup was not idempotent");
         take(await<d::CoreResult<void>>([&](auto reply) {
-            take(owner->finishRatingCleanup(&*owner, item.intent, item.attempt, std::move(reply)));
+            take(owner->finishRatingCleanup(owner->aliveToken(), item.intent, item.attempt, std::move(reply)));
         }));
         const auto retryAttempt = id("edit");
         const auto retryClaim = submit<d::CoreCommandOutcome>(*owner,
@@ -1885,7 +1885,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
                 d::ChangeRatingIntent{Action::Cancel, item.intent, item.attempt}, {}}));
         }
         const auto refused = await<d::CoreResult<void>>([&](auto reply) {
-            take(owner->fenceRatingPublication(&*owner, item.stage->claim(),
+            take(owner->fenceRatingPublication(owner->aliveToken(), item.stage->claim(),
                 [&] { item.publication.publish(); }, std::move(reply)));
         });
         require(!refused && refused.error().code == d::CoreErrorCode::StaleRevision,
@@ -1902,7 +1902,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
             && untouched && preserved.empty(),
             "Pre-publish external edit did not report untouched conflict");
         const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::ExternalConflict, true, {},
+            take(owner->settleRatingPublication(owner->aliveToken(), item.intent, item.attempt, State::ExternalConflict, true, {},
                 std::move(reply), !untouched));
         }));
         const auto expectedState = supersede ? State::Superseded : State::Cancelled;
@@ -1910,7 +1910,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
             && item.publication.cleanup(PubState::Conflict),
             "External edit after fence rejection failed to preserve terminal state or clean up output");
         take(await<d::CoreResult<void>>([&](auto reply) {
-            take(owner->finishRatingCleanup(&*owner, item.intent, item.attempt, std::move(reply)));
+            take(owner->finishRatingCleanup(owner->aliveToken(), item.intent, item.attempt, std::move(reply)));
         }));
         require(intentRow(item.intent) == std::pair{expectedState, std::optional<int>{}}
             && sideDirs().isEmpty() && digest(target) == extDigest,
@@ -2003,7 +2003,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         require(std::rename(QFile::encodeName(replacement).constData(), QFile::encodeName(matchingRace).constData()) == 0,
             "Could not replace matching fixture before settlement");
         const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Matching, true, {},
+            take(owner->settleRatingPublication(owner->aliveToken(), item.intent, item.attempt, State::Matching, true, {},
                 std::move(reply), !untouched));
         }));
         require(settled.disposition == State::ExternalConflict && settled.preservedOriginal.empty() && !settled.cleanupNeeded,
@@ -2057,7 +2057,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
             "Could not replace published file before Core settlement");
 
         const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Published, true, read,
+            take(owner->settleRatingPublication(owner->aliveToken(), item.intent, item.attempt, State::Published, true, read,
                 std::move(reply), true));
         }));
         require(settled.disposition == State::ExternalConflict && settled.preservedOriginal == backupPath && !settled.cleanupNeeded,
@@ -2170,7 +2170,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
             "Root reorganization did not replace root inode while keeping album and file intact");
 
         const auto rejected = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Published, true, staleRead,
+            take(owner->settleRatingPublication(owner->aliveToken(), item.intent, item.attempt, State::Published, true, staleRead,
                 std::move(reply), true));
         });
         require(!rejected && rejected.error().code == d::CoreErrorCode::StaleRevision,
@@ -2317,7 +2317,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
             && !untouched && preserved == backupPath,
             "Post-publish mutation did not report modified conflict with preserved original path");
         const auto settledConflict = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::ExternalConflict, true, {},
+            take(owner->settleRatingPublication(owner->aliveToken(), item.intent, item.attempt, State::ExternalConflict, true, {},
                 std::move(reply), !untouched));
         }));
         require(settledConflict.disposition == State::ExternalConflict && settledConflict.preservedOriginal == backupPath
@@ -2762,24 +2762,24 @@ int qualifyRatingIntents()
     auto publication = scanner::RatingFilePublication::prepare(*stage);
     require(publication.has_value(), "Could not prepare a durable journal for the stale-claim control");
     take(await<d::CoreResult<void>>([&](auto reply) {
-        take(owner->recordRatingJournal(&*owner, stage->claim(), publication->manifest(), std::move(reply)));
+        take(owner->recordRatingJournal(owner->aliveToken(), stage->claim(), publication->manifest(), std::move(reply)));
     }));
     const auto clear = ratingCommand(core, first, id("edit"), {});
     take(submit<d::CoreCommandOutcome>(*owner, clear));
     const auto publish = [&] { publication->publish(); };
     if (qEnvironmentVariableIsSet("MZT_TEST_RATING_SKIP_FENCE")) publish();
     const auto refused = await<d::CoreResult<void>>([&](auto reply) {
-        take(owner->fenceRatingPublication(&*owner, stage->claim(), publish, std::move(reply)));
+        take(owner->fenceRatingPublication(owner->aliveToken(), stage->claim(), publish, std::move(reply)));
     });
     require(!refused && refused.error().code == d::CoreErrorCode::StaleRevision && fileContents(first) == original,
         "A superseded rating claim changed the actual source file");
     const auto settledStale = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-        take(owner->settleRatingPublication(&*owner, firstIntent, attemptFirst, State::Stale, true, {}, std::move(reply)));
+        take(owner->settleRatingPublication(owner->aliveToken(), firstIntent, attemptFirst, State::Stale, true, {}, std::move(reply)));
     }));
     require(settledStale.cleanupNeeded && publication->cleanup(scanner::RatingFilePublication::State::Unchanged),
         "Stale publication cleanup did not remove staged output");
     take(await<d::CoreResult<void>>([&](auto reply) {
-        take(owner->finishRatingCleanup(&*owner, firstIntent, attemptFirst, std::move(reply)));
+        take(owner->finishRatingCleanup(owner->aliveToken(), firstIntent, attemptFirst, std::move(reply)));
     }));
     const auto clearView = prior(selection.recording);
     require(clearView.heads.size() == 1 && clearView.heads.front().state == d::PersonalState::Cleared
@@ -2861,7 +2861,7 @@ int qualifyRatingIntents()
             d::EditLocalRating{*splitSelection, 123, {77}, std::vector<std::string>{}, id("file")}, {}});
         require(!wrongKind && wrongKind.error().code == d::CoreErrorCode::Rejected,
             "Non-recording expectedSubject was not rejected");
-        const auto oversized = owner->submit(nullptr, d::CoreCommand{id("edit"),
+        const auto oversized = owner->submit({}, d::CoreCommand{id("edit"),
             d::EditLocalRating{*splitSelection, 123, {77}, std::vector<std::string>{}, std::string(129, 'a')}, {}}, {});
         require(!oversized && oversized.error().code == d::CoreErrorCode::ResourceRefused,
             "Oversized expectedSubject was not refused");
@@ -4907,7 +4907,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare scanner-race publication");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish scanner-race file");
@@ -4999,7 +4999,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare bounce publication");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish bounce file");
@@ -5131,7 +5131,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value(), "Could not prepare plain-bounce publication");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                     }));
                     require(pub->publish() == scanner::RatingFilePublication::State::Published,
                         "Could not publish plain-bounce fixture");
@@ -5262,7 +5262,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(pub.has_value(), "Could not prepare independent-retraction publication");
                 backupPath = pub->originalBackupPath();
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish independent-retraction fixture");
@@ -5293,11 +5293,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             {
                 auto writer = open(path, d::DomainOpen::ExistingPair);
                 take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                    take(writer->settleRatingPublication(writer->aliveToken(), intentId, attemptId,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                 }));
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->finishRatingCleanup(&*writer, intentId, attemptId, std::move(reply)));
+                    take(writer->finishRatingCleanup(writer->aliveToken(), intentId, attemptId, std::move(reply)));
                 }));
             }
         }
@@ -5334,7 +5334,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(pub.has_value(), "Could not prepare same-millisecond retraction publication");
                 backupPath = pub->originalBackupPath();
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish same-millisecond retraction fixture");
@@ -5415,11 +5415,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             {
                 auto writer = open(path, d::DomainOpen::ExistingPair);
                 take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                    take(writer->settleRatingPublication(writer->aliveToken(), intentId, attemptId,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                 }));
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->finishRatingCleanup(&*writer, intentId, attemptId, std::move(reply)));
+                    take(writer->finishRatingCleanup(writer->aliveToken(), intentId, attemptId, std::move(reply)));
                 }));
             }
         }
@@ -5461,7 +5461,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(pub.has_value(), "Could not prepare plays-recording retarget publication");
                 backupPath = pub->originalBackupPath();
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish plays-recording retarget fixture");
@@ -5501,11 +5501,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             {
                 auto writer = open(path, d::DomainOpen::ExistingPair);
                 take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                    take(writer->settleRatingPublication(writer->aliveToken(), intentId, attemptId,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                 }));
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->finishRatingCleanup(&*writer, intentId, attemptId, std::move(reply)));
+                    take(writer->finishRatingCleanup(writer->aliveToken(), intentId, attemptId, std::move(reply)));
                 }));
             }
         }
@@ -5624,7 +5624,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(pub.has_value(), "Could not prepare unavailable-root publication");
                 backupPath = pub->originalBackupPath();
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish unavailable-root fixture");
@@ -5730,7 +5730,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(pub.has_value(), "Could not prepare cross-root A publication");
                 backupA = pub->originalBackupPath();
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish cross-root A fixture");
@@ -5801,7 +5801,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(pub.has_value(), "Could not prepare retracted cross-root A publication");
                 blockedBackupA = pub->originalBackupPath();
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish retracted cross-root A fixture");
@@ -5842,11 +5842,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             {
                 auto writer = open(path, d::DomainOpen::ExistingPair);
                 take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, blockedIntentA, blockedAttemptA,
+                    take(writer->settleRatingPublication(writer->aliveToken(), blockedIntentA, blockedAttemptA,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                 }));
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->finishRatingCleanup(&*writer, blockedIntentA, blockedAttemptA, std::move(reply)));
+                    take(writer->finishRatingCleanup(writer->aliveToken(), blockedIntentA, blockedAttemptA, std::move(reply)));
                 }));
             }
         }
@@ -5897,7 +5897,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(pub.has_value(), "Could not prepare competing file-of publication");
                 backupPath = pub->originalBackupPath();
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish competing file-of fixture");
@@ -5937,11 +5937,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             {
                 auto writer = open(path, d::DomainOpen::ExistingPair);
                 take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                    take(writer->settleRatingPublication(writer->aliveToken(), intentId, attemptId,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                 }));
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->finishRatingCleanup(&*writer, intentId, attemptId, std::move(reply)));
+                    take(writer->finishRatingCleanup(writer->aliveToken(), intentId, attemptId, std::move(reply)));
                 }));
             }
         }
@@ -6046,13 +6046,13 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare track-alias fence publication");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 write(*writer, id("edit"), {link(id("link"), install.writerOrigin,
                     *fenceCapA.track, "same-as", *fenceCapB.track, "accepted")});
                 bool publishCalled = false;
                 const auto fenced = await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->fenceRatingPublication(&*writer, stage->claim(), [&] {
+                    take(writer->fenceRatingPublication(writer->aliveToken(), stage->claim(), [&] {
                         publishCalled = true;
                         (void)pub->publish();
                     }, std::move(reply)));
@@ -6062,11 +6062,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(pub->cleanup(scanner::RatingFilePublication::State::Unchanged),
                     "Could not clean up fenced track-alias publication staging");
                 take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, fenceIntent, fenceAttempt,
+                    take(writer->settleRatingPublication(writer->aliveToken(), fenceIntent, fenceAttempt,
                         d::RatingIntentState::Stale, true, {}, std::move(reply), false));
                 }));
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->finishRatingCleanup(&*writer, fenceIntent, fenceAttempt, std::move(reply)));
+                    take(writer->finishRatingCleanup(writer->aliveToken(), fenceIntent, fenceAttempt, std::move(reply)));
                 }));
             }
             require(digest(fencePathA) == bytesBeforeFence,
@@ -6139,7 +6139,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare rebound-disc-restore publication");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish rebound-disc-restore fixture");
@@ -6263,7 +6263,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(pub.has_value(), "Could not prepare contested-interim publication");
                 backupPath = pub->originalBackupPath();
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish contested-interim fixture");
@@ -6333,11 +6333,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             {
                 auto writer = open(path, d::DomainOpen::ExistingPair);
                 take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                    take(writer->settleRatingPublication(writer->aliveToken(), intentId, attemptId,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                 }));
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->finishRatingCleanup(&*writer, intentId, attemptId, std::move(reply)));
+                    take(writer->finishRatingCleanup(writer->aliveToken(), intentId, attemptId, std::move(reply)));
                 }));
             }
         }
@@ -6426,7 +6426,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare multidisc-bounce publication");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish multidisc-bounce fixture");
@@ -6619,7 +6619,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     require(pub.has_value() && pub->originalBackupPath().empty(),
                         "Expected no-op already-matching publication manifest");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                     }));
                     return intentId;
                 };
@@ -6697,7 +6697,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Cancel, intentId, attemptId}, {}}));
                     take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                        take(writer->settleRatingPublication(writer->aliveToken(), intentId, attemptId,
                             d::RatingIntentState::Matching, true, {}, std::move(reply), false));
                     }));
                 }
@@ -6755,7 +6755,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     require(pub.has_value(), "Could not prepare contested-retracted publication");
                     backupPath = pub->originalBackupPath();
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                     }));
                     require(pub->publish() == scanner::RatingFilePublication::State::Published,
                         "Could not publish contested-retracted fixture");
@@ -6833,11 +6833,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 {
                     auto writer = open(path, d::DomainOpen::ExistingPair);
                     take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                        take(writer->settleRatingPublication(writer->aliveToken(), intentId, attemptId,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     }));
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->finishRatingCleanup(&*writer, intentId, attemptId, std::move(reply)));
+                        take(writer->finishRatingCleanup(writer->aliveToken(), intentId, attemptId, std::move(reply)));
                     }));
                 }
             }
@@ -6895,7 +6895,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     require(pub.has_value() && pub->originalBackupPath().empty(),
                         "Expected no-op publication manifest for offline Matching test");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                     }));
                     return intentId;
                 };
@@ -6921,7 +6921,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto backupPath = pub->originalBackupPath();
                 publishedSideRel = QDir(offlineRoot).relativeFilePath(QFile::decodeName(backupPath.c_str())).toStdString();
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish offline Published fixture");
@@ -7066,7 +7066,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for silent-offline test");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                     }));
                     return intentId;
                 };
@@ -7083,7 +7083,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     require(pub.has_value() && pub->hasStage(), "Expected staged manifest for silent-offline test");
                     backupOut = pub->originalBackupPath();
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                     }));
                     require(pub->publish() == scanner::RatingFilePublication::State::Published,
                         "Could not publish silent-offline fixture");
@@ -7115,15 +7115,15 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
 
                 // Direct owner settlements against the unreachable root must fail with StaleRevision.
                 const auto directMatch = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, offMatchIntent, offMatchAttempt,
+                    take(writer->settleRatingPublication(writer->aliveToken(), offMatchIntent, offMatchAttempt,
                         d::RatingIntentState::Matching, true, {}, std::move(reply), false));
                 });
                 const auto directConflictMatch = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, offMatchIntent, offMatchAttempt,
+                    take(writer->settleRatingPublication(writer->aliveToken(), offMatchIntent, offMatchAttempt,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                 });
                 const auto directConflictPub = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, offPubIntent, offPubAttempt,
+                    take(writer->settleRatingPublication(writer->aliveToken(), offPubIntent, offPubAttempt,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                 });
                 require(!directMatch && directMatch.error().code == d::CoreErrorCode::StaleRevision
@@ -7212,15 +7212,15 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             {
                 auto writer = open(path, d::DomainOpen::ExistingPair);
                 const auto directKeepMatch = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, offMatchIntent, offMatchAttempt,
+                    take(writer->settleRatingPublication(writer->aliveToken(), offMatchIntent, offMatchAttempt,
                         d::RatingIntentState::Matching, true, {}, std::move(reply), false));
                 });
                 const auto directKeepConflictMatch = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, offMatchIntent, offMatchAttempt,
+                    take(writer->settleRatingPublication(writer->aliveToken(), offMatchIntent, offMatchAttempt,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                 });
                 const auto directKeepConflictPub = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, offPubIntent, offPubAttempt,
+                    take(writer->settleRatingPublication(writer->aliveToken(), offPubIntent, offPubAttempt,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                 });
                 require(!directKeepMatch && directKeepMatch.error().code == d::CoreErrorCode::StaleRevision
@@ -7316,7 +7316,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         require(pub.has_value() && pub->hasStage(), "Expected staged manifest for changed-root control");
                         backupOut = pub->originalBackupPath();
                         take(await<d::CoreResult<void>>([&](auto reply) {
-                            take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                            take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                         }));
                         require(pub->publish() == scanner::RatingFilePublication::State::Published,
                             "Could not publish changed-root control fixture");
@@ -7388,7 +7388,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         auto pub = scanner::RatingFilePublication::prepare(*stage);
                         require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for nested unmounted test");
                         take(await<d::CoreResult<void>>([&](auto reply) {
-                            take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                            take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                         }));
                         return intentId;
                     };
@@ -7405,7 +7405,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         require(pub.has_value() && pub->hasStage(), "Expected staged manifest for nested unmounted test");
                         backupOut = pub->originalBackupPath();
                         take(await<d::CoreResult<void>>([&](auto reply) {
-                            take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                            take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                         }));
                         require(pub->publish() == scanner::RatingFilePublication::State::Published,
                             "Could not publish nested unmounted fixture");
@@ -7427,15 +7427,15 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         "Expected zero ops_file_root_unavailable rows for nested album stub test");
 
                     const auto directMatch = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, nestedMatchIntent, nestedMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), nestedMatchIntent, nestedMatchAttempt,
                             d::RatingIntentState::Matching, true, {}, std::move(reply), false));
                     });
                     const auto directConflictMatch = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, nestedMatchIntent, nestedMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), nestedMatchIntent, nestedMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     const auto directConflictPub = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, nestedPubIntent, nestedPubAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), nestedPubIntent, nestedPubAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     });
                     require(!directMatch && directMatch.error().code == d::CoreErrorCode::StaleRevision
@@ -7602,7 +7602,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     auto mPub = scanner::RatingFilePublication::prepare(*mStage);
                     require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for replacement-root test");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer.recordRatingJournal(&writer, mStage->claim(), mPub->manifest(), std::move(reply)));
+                        take(writer.recordRatingJournal(writer.aliveToken(), mStage->claim(), mPub->manifest(), std::move(reply)));
                     }));
 
                     const auto pOut = take(submit<d::CoreCommandOutcome>(writer,
@@ -7617,7 +7617,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for replacement-root test");
                     pubBackup = pPub->originalBackupPath();
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer.recordRatingJournal(&writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+                        take(writer.recordRatingJournal(writer.aliveToken(), pStage->claim(), pPub->manifest(), std::move(reply)));
                     }));
                     require(pPub->publish() == scanner::RatingFilePublication::State::Published,
                         "Could not publish replacement-root fixture");
@@ -7649,11 +7649,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     makeRated(deepNested, u"sibling.flac"_s, "Deep17 Sibling", "3");
 
                     const auto preDirectMatch = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, deepMatchIntent, deepMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), deepMatchIntent, deepMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     const auto preDirectPub = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, deepPubIntent, deepPubAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), deepPubIntent, deepPubAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     });
                     require(!preDirectMatch && preDirectMatch.error().code == d::CoreErrorCode::StaleRevision
@@ -7736,11 +7736,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         u"sibling.flac"_s, "Wide1100 Sibling", "3");
 
                     const auto preDirectMatch = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, wideMatchIntent, wideMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), wideMatchIntent, wideMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     const auto preDirectPub = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, widePubIntent, widePubAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), widePubIntent, widePubAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     });
                     require(!preDirectMatch && preDirectMatch.error().code == d::CoreErrorCode::StaleRevision
@@ -7763,7 +7763,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     const auto walkOnlyErr = runDirectCoreScan(*writer, wideRoot, false);
                     require(walkOnlyErr.isEmpty(), "Direct walk-only native scan of wide-1100 replacement root failed: " + walkOnlyErr.toStdString());
                     const auto uncapturedMatch = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, wideMatchIntent, wideMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), wideMatchIntent, wideMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     require(!uncapturedMatch && uncapturedMatch.error().code == d::CoreErrorCode::StaleRevision,
@@ -7778,7 +7778,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
 
                     // Direct owner settlement must now succeed immediately after the available scan captures audio.
                     const auto postDirectMatch = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, wideMatchIntent, wideMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), wideMatchIntent, wideMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     }));
                     require(postDirectMatch.disposition == d::RatingIntentState::ExternalConflict,
@@ -7830,7 +7830,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value() && pub->hasStage(), "Expected staged manifest for remount-scan-race");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                     }));
                     require(pub->publish() == scanner::RatingFilePublication::State::Published,
                         "Could not publish remount-scan-race fixture");
@@ -7854,7 +7854,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
 
                     const auto scanErr = runDirectCoreScan(*writer, raceRoot, true, [&] {
                         const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                            take(writer->settleRatingPublication(&*writer, raceIntent, raceAttempt,
+                            take(writer->settleRatingPublication(writer->aliveToken(), raceIntent, raceAttempt,
                                 d::RatingIntentState::Published, true, publishedRead, std::move(reply), true));
                         }));
                         require(settled.disposition == d::RatingIntentState::Published,
@@ -7864,7 +7864,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         "Forced scan failed on concurrent placement version advance: " + scanErr.toStdString());
                     require(pub->retireOriginal(), "Could not retire remount-scan-race original");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->finishRatingRetirement(&*writer, raceIntent, raceAttempt, std::move(reply)));
+                        take(writer->finishRatingRetirement(writer->aliveToken(), raceIntent, raceAttempt, std::move(reply)));
                     }));
 
                     const auto raceRow = queryIntent(raceIntent);
@@ -7911,7 +7911,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         auto pub = scanner::RatingFilePublication::prepare(*stage);
                         require(pub.has_value() && pub->hasStage(), "Expected staged manifest for remount trial");
                         take(await<d::CoreResult<void>>([&](auto reply) {
-                            take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                            take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                         }));
                         require(pub->publish() == scanner::RatingFilePublication::State::Published,
                             "Could not publish remount trial fixture");
@@ -8019,7 +8019,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     auto mPub = scanner::RatingFilePublication::prepare(*mStage);
                     require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for failed-sibling 85");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, mStage->claim(), mPub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), mStage->claim(), mPub->manifest(), std::move(reply)));
                     }));
 
                     const auto pOut = take(submit<d::CoreCommandOutcome>(*writer,
@@ -8034,7 +8034,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for failed-sibling 87");
                     const auto pubBackup = pPub->originalBackupPath();
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), pStage->claim(), pPub->manifest(), std::move(reply)));
                     }));
                     require(pPub->publish() == scanner::RatingFilePublication::State::Published,
                         "Could not publish failed-sibling 87 fixture");
@@ -8052,11 +8052,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         "Could not swap root B out and expose root A");
 
                     const auto directM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, fsMatchIntent, fsMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), fsMatchIntent, fsMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     const auto directP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, fsPubIntent, fsPubAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), fsPubIntent, fsPubAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     });
                     require(!directM && directM.error().code == d::CoreErrorCode::StaleRevision
@@ -8084,11 +8084,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 {
                     auto writer = open(path, d::DomainOpen::ExistingPair);
                     const auto fallbackM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, fsMatchIntent, fsMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), fsMatchIntent, fsMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     const auto fallbackP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, fsPubIntent, fsPubAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), fsPubIntent, fsPubAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     });
                     require(!fallbackM && fallbackM.error().code == d::CoreErrorCode::StaleRevision
@@ -8199,7 +8199,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     auto mPub = scanner::RatingFilePublication::prepare(*mStage);
                     require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for large-FLAC 85");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, mStage->claim(), mPub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), mStage->claim(), mPub->manifest(), std::move(reply)));
                     }));
 
                     const auto pOut = take(submit<d::CoreCommandOutcome>(*writer,
@@ -8214,7 +8214,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for large-FLAC 87");
                     const auto pubBackup = pPub->originalBackupPath();
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), pStage->claim(), pPub->manifest(), std::move(reply)));
                     }));
                     require(pPub->publish() == scanner::RatingFilePublication::State::Published,
                         "Could not publish large-FLAC 87 fixture");
@@ -8230,11 +8230,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         "Could not write large-FLAC album/README.txt stub");
 
                     const auto directM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, largeMatchIntent, largeMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), largeMatchIntent, largeMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     const auto directP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, largePubIntent, largePubAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), largePubIntent, largePubAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     });
                     require(!directM && directM.error().code == d::CoreErrorCode::StaleRevision
@@ -8263,11 +8263,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 {
                     auto writer = open(path, d::DomainOpen::ExistingPair);
                     const auto legacyM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, largeMatchIntent, largeMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), largeMatchIntent, largeMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     const auto legacyP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, largePubIntent, largePubAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), largePubIntent, largePubAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     });
                     require(!legacyM && legacyM.error().code == d::CoreErrorCode::StaleRevision
@@ -8371,7 +8371,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value() && pub->hasStage(), "Expected staged manifest for placement-retry test");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer.recordRatingJournal(&writer, stage->claim(), pub->manifest(), std::move(reply)));
+                        take(writer.recordRatingJournal(writer.aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                     }));
                     require(pub->publish() == scanner::RatingFilePublication::State::Published,
                         "Could not publish placement-retry fixture");
@@ -8418,14 +8418,14 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
 
                     const auto swapErr = runDirectCoreScan(*writer, swapRoot, true, {}, [&] {
                         const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                            take(writer->settleRatingPublication(&*writer, swapIntent, swapAttempt,
+                            take(writer->settleRatingPublication(writer->aliveToken(), swapIntent, swapAttempt,
                                 d::RatingIntentState::Published, true, swapRead, std::move(reply), true));
                         }));
                         require(settled.disposition == d::RatingIntentState::Published,
                             "Could not settle concurrent 87 publication before root swap");
                         require(swapPub->retireOriginal(), "Could not retire retry-swap original");
                         take(await<d::CoreResult<void>>([&](auto reply) {
-                            take(writer->finishRatingRetirement(&*writer, swapIntent, swapAttempt, std::move(reply)));
+                            take(writer->finishRatingRetirement(writer->aliveToken(), swapIntent, swapAttempt, std::move(reply)));
                         }));
                         require(QDir().rename(swapRoot, swapAway) && QDir().mkdir(swapRoot),
                             "Could not swap root to empty replacement directory at filePlacementsReady");
@@ -8476,14 +8476,14 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
 
                     const auto keepErr = runDirectCoreScan(*writer, keepRoot, true, {}, [&] {
                         const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                            take(writer->settleRatingPublication(&*writer, keepIntent, keepAttempt,
+                            take(writer->settleRatingPublication(writer->aliveToken(), keepIntent, keepAttempt,
                                 d::RatingIntentState::Published, true, keepRead, std::move(reply), true));
                         }));
                         require(settled.disposition == d::RatingIntentState::Published,
                             "Could not settle concurrent 87 publication on retained root");
                         require(keepPub->retireOriginal(), "Could not retire retry-keep original");
                         take(await<d::CoreResult<void>>([&](auto reply) {
-                            take(writer->finishRatingRetirement(&*writer, keepIntent, keepAttempt, std::move(reply)));
+                            take(writer->finishRatingRetirement(writer->aliveToken(), keepIntent, keepAttempt, std::move(reply)));
                         }));
                     });
                     require(keepErr.isEmpty(),
@@ -8729,14 +8729,14 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         }
                         const auto retryErr = runDirectCoreScan(*writer, retrySwapRoot, true, {}, [&] {
                             const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                                take(writer->settleRatingPublication(&*writer, retryIntent, retryAttempt,
+                                take(writer->settleRatingPublication(writer->aliveToken(), retryIntent, retryAttempt,
                                     d::RatingIntentState::Published, true, retryRead, std::move(reply), true));
                             }));
                             require(settled.disposition == d::RatingIntentState::Published,
                                 "Could not settle concurrent 87 publication before queued retry swap");
                             require(retryPub->retireOriginal(), "Could not retire queued-retry-swap original");
                             take(await<d::CoreResult<void>>([&](auto reply) {
-                                take(writer->finishRatingRetirement(&*writer, retryIntent, retryAttempt, std::move(reply)));
+                                take(writer->finishRatingRetirement(writer->aliveToken(), retryIntent, retryAttempt, std::move(reply)));
                             }));
                         });
                         require(swappedBeforeRetry && retryErr == u"Source directory changed during enumeration"_s,
@@ -8800,7 +8800,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     auto mPub = scanner::RatingFilePublication::prepare(*mStage);
                     require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for unreadable-audio-stub 85");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, mStage->claim(), mPub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), mStage->claim(), mPub->manifest(), std::move(reply)));
                     }));
 
                     const auto pOut = take(submit<d::CoreCommandOutcome>(*writer,
@@ -8815,7 +8815,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for unreadable-audio-stub 87");
                     const auto backupPath = pPub->originalBackupPath();
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), pStage->claim(), pPub->manifest(), std::move(reply)));
                     }));
                     require(pPub->publish() == scanner::RatingFilePublication::State::Published,
                         "Could not publish unreadable-audio-stub 87 fixture");
@@ -8833,11 +8833,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     }
 
                     const auto directZeroM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, stubMatchIntent, stubMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), stubMatchIntent, stubMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     const auto directZeroP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, stubPubIntent, stubPubAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), stubPubIntent, stubPubAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     });
                     require(!directZeroM && directZeroM.error().code == d::CoreErrorCode::StaleRevision
@@ -8875,11 +8875,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 {
                     auto writer = open(path, d::DomainOpen::ExistingPair);
                     const auto directCorruptM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, stubMatchIntent, stubMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), stubMatchIntent, stubMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     const auto directCorruptP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, stubPubIntent, stubPubAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), stubPubIntent, stubPubAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     });
                     require(!directCorruptM && directCorruptM.error().code == d::CoreErrorCode::StaleRevision
@@ -8915,11 +8915,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 {
                     auto writer = open(path, d::DomainOpen::ExistingPair);
                     const auto directExactM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, stubMatchIntent, stubMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), stubMatchIntent, stubMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     const auto directExactP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, stubPubIntent, stubPubAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), stubPubIntent, stubPubAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     });
                     require(!directExactM && directExactM.error().code == d::CoreErrorCode::StaleRevision
@@ -8989,11 +8989,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 {
                     auto writer = open(path, d::DomainOpen::ExistingPair);
                     const auto directHeaderM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, stubMatchIntent, stubMatchAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), stubMatchIntent, stubMatchAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                     });
                     const auto directHeaderP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                        take(writer->settleRatingPublication(&*writer, stubPubIntent, stubPubAttempt,
+                        take(writer->settleRatingPublication(writer->aliveToken(), stubPubIntent, stubPubAttempt,
                             d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                     });
                     require(!directHeaderM && directHeaderM.error().code == d::CoreErrorCode::StaleRevision
@@ -9069,11 +9069,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     {
                         auto writer = open(path, d::DomainOpen::ExistingPair);
                         const auto directScannedM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                            take(writer->settleRatingPublication(&*writer, stubMatchIntent, stubMatchAttempt,
+                            take(writer->settleRatingPublication(writer->aliveToken(), stubMatchIntent, stubMatchAttempt,
                                 d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                         });
                         const auto directScannedP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                            take(writer->settleRatingPublication(&*writer, stubPubIntent, stubPubAttempt,
+                            take(writer->settleRatingPublication(writer->aliveToken(), stubPubIntent, stubPubAttempt,
                                 d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
                         });
                         require(!directScannedM && directScannedM.error().code == d::CoreErrorCode::StaleRevision
@@ -9142,7 +9142,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     auto mPub = scanner::RatingFilePublication::prepare(*mStage);
                     require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for valid-repl 85");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, mStage->claim(), mPub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), mStage->claim(), mPub->manifest(), std::move(reply)));
                     }));
 
                     const auto pOut = take(submit<d::CoreCommandOutcome>(*writer,
@@ -9156,7 +9156,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     auto pPub = scanner::RatingFilePublication::prepare(*pStage);
                     require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for valid-repl 87");
                     take(await<d::CoreResult<void>>([&](auto reply) {
-                        take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+                        take(writer->recordRatingJournal(writer->aliveToken(), pStage->claim(), pPub->manifest(), std::move(reply)));
                     }));
                     require(pPub->publish() == scanner::RatingFilePublication::State::Published,
                         "Could not publish valid-repl 87 fixture");
@@ -9358,7 +9358,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         require(pPub.has_value() && pPub->hasStage(),
                             "Could not prepare staged publication for > 9.5 MiB artwork FLAC");
                         take(await<d::CoreResult<void>>([&](auto reply) {
-                            take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+                            take(writer->recordRatingJournal(writer->aliveToken(), pStage->claim(), pPub->manifest(), std::move(reply)));
                         }));
                         require(pPub->publish() == scanner::RatingFilePublication::State::Published,
                             "Could not publish 87 rating to > 9.5 MiB artwork FLAC");
@@ -9524,7 +9524,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         require(pPub.has_value() && pPub->hasStage(),
                             "Could not prepare staged publication for high pre-skip Opus");
                         take(await<d::CoreResult<void>>([&](auto reply) {
-                            take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+                            take(writer->recordRatingJournal(writer->aliveToken(), pStage->claim(), pPub->manifest(), std::move(reply)));
                         }));
                         require(pPub->publish() == scanner::RatingFilePublication::State::Published,
                             "Could not publish 87 rating to high pre-skip Opus");
@@ -9601,7 +9601,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         auto pub = scanner::RatingFilePublication::prepare(*stage);
                         require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for race 85");
                         take(await<d::CoreResult<void>>([&](auto reply) {
-                            take(writer.recordRatingJournal(&writer, stage->claim(), pub->manifest(), std::move(reply)));
+                            take(writer.recordRatingJournal(writer.aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                         }));
                         return intentId;
                     };
@@ -9620,7 +9620,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         if (backupOut)
                             *backupOut = QFile::decodeName(pub->originalBackupPath().c_str());
                         take(await<d::CoreResult<void>>([&](auto reply) {
-                            take(writer.recordRatingJournal(&writer, stage->claim(), pub->manifest(), std::move(reply)));
+                            take(writer.recordRatingJournal(writer.aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                         }));
                         require(pub->publish() == scanner::RatingFilePublication::State::Published,
                             "Could not publish race 87 fixture");
@@ -9858,7 +9858,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare retarget-stranger publication");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish retarget-stranger fixture");
@@ -10010,7 +10010,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare unpositioned retarget-stranger publication");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish unpositioned retarget-stranger fixture");
@@ -10158,7 +10158,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare post-auth positioned publication");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish post-auth positioned fixture");
@@ -10295,7 +10295,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare post-auth unpositioned publication");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish post-auth unpositioned fixture");
@@ -10497,7 +10497,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(pub.has_value(), "Could not prepare independent-replacement publication");
                 backupPath = pub->originalBackupPath();
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
                 require(pub->publish() == scanner::RatingFilePublication::State::Published,
                     "Could not publish independent-replacement fixture");
@@ -10582,7 +10582,7 @@ void checkBindingCommit(muzaiten::test::ProcessCoordinator &owner, const d::Hist
     require(!refused && refused.error().code == d::CoreErrorCode::StaleRevision,
         "A binding command accepted a stale private cut at the same Core frontier");
     take(await<d::CoreResult<d::PairedCut>>([&](auto reply) {
-        take(owner->readPair(nullptr, {}, std::move(reply)));
+        take(owner->readPair({}, {}, std::move(reply)));
     }));
     const auto command = bindingCommand(corePath, root, "recover-binding-command");
     denyBindingCommit = true;
@@ -11604,7 +11604,7 @@ int nestedMountRegression(const char *scratchPath)
         auto pub = muzaiten::scanner::RatingFilePublication::prepare(*stage);
         require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for nested-mount 85");
         take(await<d::CoreResult<void>>([&](auto reply) {
-            take(writer.recordRatingJournal(&writer, stage->claim(), pub->manifest(), std::move(reply)));
+            take(writer.recordRatingJournal(writer.aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
         }));
         return intentId;
     };
@@ -11638,7 +11638,7 @@ int nestedMountRegression(const char *scratchPath)
             && restoredManifest->nestedMounts.front().inode == static_cast<std::uint64_t>(sameFsBackingStat.st_ino),
             "Same-fs nested-mount manifest did not persist exact nested mount boundary identity");
         take(await<d::CoreResult<void>>([&](auto reply) {
-            take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+            take(writer->recordRatingJournal(writer->aliveToken(), pStage->claim(), pPub->manifest(), std::move(reply)));
         }));
         require(pPub->publish() == muzaiten::scanner::RatingFilePublication::State::Published,
             "Could not publish same-fs nested-mount 87 fixture");
@@ -11659,11 +11659,11 @@ int nestedMountRegression(const char *scratchPath)
             "Unmounting same-fs bind mount did not expose underlying same-device directory");
 
         const auto directM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(writer->settleRatingPublication(&*writer, sameFsMatchIntent, sameFsMatchAttempt,
+            take(writer->settleRatingPublication(writer->aliveToken(), sameFsMatchIntent, sameFsMatchAttempt,
                 d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
         });
         const auto directP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(writer->settleRatingPublication(&*writer, sameFsPubIntent, sameFsPubAttempt,
+            take(writer->settleRatingPublication(writer->aliveToken(), sameFsPubIntent, sameFsPubAttempt,
                 d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
         });
         require(!directM && directM.error().code == d::CoreErrorCode::StaleRevision
@@ -11808,7 +11808,7 @@ int nestedMountRegression(const char *scratchPath)
                 require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for unobserved same-fs 85");
                 const QByteArray mLegacy = stripToUnobservedV1(mPub->manifest());
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, mStage->claim(), mLegacy, std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), mStage->claim(), mLegacy, std::move(reply)));
                 }));
 
                 const auto pOut = take(submit<d::CoreCommandOutcome>(*writer,
@@ -11824,7 +11824,7 @@ int nestedMountRegression(const char *scratchPath)
                 const auto backupPath = pPub->originalBackupPath();
                 const QByteArray pLegacy = stripToUnobservedV1(pPub->manifest());
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, pStage->claim(), pLegacy, std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), pStage->claim(), pLegacy, std::move(reply)));
                 }));
                 require(pPub->publish() == muzaiten::scanner::RatingFilePublication::State::Published,
                     "Could not publish unobserved same-fs 87 fixture");
@@ -11850,7 +11850,7 @@ int nestedMountRegression(const char *scratchPath)
                     std::tuple{noStatxMatchIntent, noStatxMatchAttempt, false},
                     std::tuple{noStatxPubIntent, noStatxPubAttempt, true}}) {
                 const auto direct = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                    take(writer->settleRatingPublication(writer->aliveToken(), intentId, attemptId,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), touched));
                 });
                 require(!direct && direct.error().code == d::CoreErrorCode::StaleRevision,
@@ -11922,7 +11922,7 @@ int nestedMountRegression(const char *scratchPath)
         require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for nested-mount 87");
         const auto pubBackup = pPub->originalBackupPath();
         take(await<d::CoreResult<void>>([&](auto reply) {
-            take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+            take(writer->recordRatingJournal(writer->aliveToken(), pStage->claim(), pPub->manifest(), std::move(reply)));
         }));
         require(pPub->publish() == muzaiten::scanner::RatingFilePublication::State::Published,
             "Could not publish nested-mount 87 fixture");
@@ -11942,11 +11942,11 @@ int nestedMountRegression(const char *scratchPath)
             "Unmounting nested album did not leave scan root unchanged and album on root device");
 
         const auto directM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(writer->settleRatingPublication(&*writer, matchIntent, matchAttempt,
+            take(writer->settleRatingPublication(writer->aliveToken(), matchIntent, matchAttempt,
                 d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
         });
         const auto directP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-            take(writer->settleRatingPublication(&*writer, pubIntent, pubAttempt,
+            take(writer->settleRatingPublication(writer->aliveToken(), pubIntent, pubAttempt,
                 d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
         });
         require(!directM && directM.error().code == d::CoreErrorCode::StaleRevision
@@ -12127,7 +12127,7 @@ int nestedMountRegression(const char *scratchPath)
                 "Expected MNT1 count=0 manifest on ordinary album before covering bind mount");
             covPubBackupPath = QFile::decodeName(pPub->originalBackupPath().c_str());
             take(await<d::CoreResult<void>>([&](auto reply) {
-                take(writer->recordRatingJournal(&*writer, pStage->claim(), covPubManifest, std::move(reply)));
+                take(writer->recordRatingJournal(writer->aliveToken(), pStage->claim(), covPubManifest, std::move(reply)));
             }));
             require(pPub->publish() == muzaiten::scanner::RatingFilePublication::State::Published,
                 "Could not publish post-prep-cover 87 fixture");
@@ -12186,11 +12186,11 @@ int nestedMountRegression(const char *scratchPath)
         {
             auto writer = open(path, d::DomainOpen::ExistingPair);
             const auto directM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                take(writer->settleRatingPublication(&*writer, covMatchIntent, covMatchAttempt,
+                take(writer->settleRatingPublication(writer->aliveToken(), covMatchIntent, covMatchAttempt,
                     d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
             });
             const auto directP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                take(writer->settleRatingPublication(&*writer, covPubIntent, covPubAttempt,
+                take(writer->settleRatingPublication(writer->aliveToken(), covPubIntent, covPubAttempt,
                     d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
             });
             require(!directM && directM.error().code == d::CoreErrorCode::StaleRevision
@@ -12296,7 +12296,7 @@ int nestedMountRegression(const char *scratchPath)
                 && restored->nestedMounts.front().inode == static_cast<std::uint64_t>(backingFileStat.st_ino),
                 "File bind-mount manifest did not record the final file mount boundary in MNT1");
             take(await<d::CoreResult<void>>([&](auto reply) {
-                take(writer->recordRatingJournal(&*writer, mStage->claim(), fileMountManifest, std::move(reply)));
+                take(writer->recordRatingJournal(writer->aliveToken(), mStage->claim(), fileMountManifest, std::move(reply)));
             }));
 
             // Unmount only the file bind mount, exposing the empty regular file underneath.
@@ -12310,7 +12310,7 @@ int nestedMountRegression(const char *scratchPath)
                 "Unmounting file bind mount did not expose underlying empty regular file");
 
             const auto direct = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                take(writer->settleRatingPublication(&*writer, fileMountIntent, fileMountAttempt,
+                take(writer->settleRatingPublication(writer->aliveToken(), fileMountIntent, fileMountAttempt,
                     d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
             });
             require(!direct && direct.error().code == d::CoreErrorCode::StaleRevision,
@@ -12431,7 +12431,7 @@ int nestedMountRegression(const char *scratchPath)
                 && !nsBytes.contains(QByteArrayLiteral("MNT1")),
                 "Direct-child manifest emitted MNT1 when statx returned zero mount IDs");
             take(await<d::CoreResult<void>>([&](auto reply) {
-                take(writer->recordRatingJournal(&*writer, nsStage->claim(), nsBytes, std::move(reply)));
+                take(writer->recordRatingJournal(writer->aliveToken(), nsStage->claim(), nsBytes, std::move(reply)));
             }));
 
             // Direct children prepared with working statx record MNT1 count=0.
@@ -12551,7 +12551,7 @@ int nestedMountRegression(const char *scratchPath)
             reorgPubManifest = pPub->manifest();
             reorgPubBackupPath = QFile::decodeName(pPub->originalBackupPath().c_str());
             take(await<d::CoreResult<void>>([&](auto reply) {
-                take(writer->recordRatingJournal(&*writer, pStage->claim(), reorgPubManifest, std::move(reply)));
+                take(writer->recordRatingJournal(writer->aliveToken(), pStage->claim(), reorgPubManifest, std::move(reply)));
             }));
             require(pPub->publish() == muzaiten::scanner::RatingFilePublication::State::Published,
                 "Could not publish reorganized-root 87 fixture");
@@ -12617,11 +12617,11 @@ int nestedMountRegression(const char *scratchPath)
         {
             auto writer = open(path, d::DomainOpen::ExistingPair);
             const auto directM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                take(writer->settleRatingPublication(&*writer, reorgMatchIntent, reorgMatchAttempt,
+                take(writer->settleRatingPublication(writer->aliveToken(), reorgMatchIntent, reorgMatchAttempt,
                     d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
             });
             const auto directP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                take(writer->settleRatingPublication(&*writer, reorgPubIntent, reorgPubAttempt,
+                take(writer->settleRatingPublication(writer->aliveToken(), reorgPubIntent, reorgPubAttempt,
                     d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
             });
             require(!directM && directM.error().code == d::CoreErrorCode::StaleRevision
@@ -12741,7 +12741,7 @@ int nestedMountRegression(const char *scratchPath)
                 require(!stripped.contains(QByteArrayLiteral("MNT1")),
                     "Stripped legacy manifest still contained MNT1");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), stripped, std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), stripped, std::move(reply)));
                 }));
             }
 
@@ -12762,7 +12762,7 @@ int nestedMountRegression(const char *scratchPath)
                 require(nsRestored.has_value() && !nsRestored->nestedMountsObserved && !nsBytes.contains(QByteArrayLiteral("MNT1")),
                     "Zero-mount-ID preparation emitted MNT1 on playable-over-playable bind mount");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), nsBytes, std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), nsBytes, std::move(reply)));
                 }));
             }
 
@@ -12779,7 +12779,7 @@ int nestedMountRegression(const char *scratchPath)
                 auto pub = muzaiten::scanner::RatingFilePublication::prepare(*stage, zeroMountIdProbe);
                 require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for unobserved deletion control");
                 take(await<d::CoreResult<void>>([&](auto reply) {
-                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    take(writer->recordRatingJournal(writer->aliveToken(), stage->claim(), pub->manifest(), std::move(reply)));
                 }));
             }
 
@@ -12811,11 +12811,11 @@ int nestedMountRegression(const char *scratchPath)
                 "Could not execute unobserved deletion and observed replacement controls");
 
             const auto directLeg = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                take(writer->settleRatingPublication(&*writer, legIntent, legAttempt,
+                take(writer->settleRatingPublication(writer->aliveToken(), legIntent, legAttempt,
                     d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
             });
             const auto directNs = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                take(writer->settleRatingPublication(&*writer, nsIntent, nsAttempt,
+                take(writer->settleRatingPublication(writer->aliveToken(), nsIntent, nsAttempt,
                     d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
             });
             require(!directLeg && directLeg.error().code == d::CoreErrorCode::StaleRevision
@@ -12995,7 +12995,7 @@ int nestedMountRegression(const char *scratchPath)
             {
                 auto writer = open(path, d::DomainOpen::ExistingPair);
                 const auto direct = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
-                    take(writer->settleRatingPublication(&*writer, sibIntent, sibAttempt,
+                    take(writer->settleRatingPublication(writer->aliveToken(), sibIntent, sibAttempt,
                         d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
                 });
                 require(!direct && direct.error().code == d::CoreErrorCode::StaleRevision,

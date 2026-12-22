@@ -1,3 +1,4 @@
+#include "NativeSignalSpy.h"
 #include "StoreFixtureFile.h"
 #include "native/SqliteDb.h"
 #include "scrobble/HistoryWriter.h"
@@ -24,7 +25,7 @@ public:
     {
         QEventLoop loop;
         bool stopped = false;
-        QObject::connect(&writer, &HistoryWriter::stopped, &loop, [&] { stopped = true; loop.quit(); });
+        auto stopConn = writer.stopped.connectScoped([&] { stopped = true; loop.quit(); });
         QTimer::singleShot(5000, &loop, &QEventLoop::quit);
         writer.stop();
         if (!stopped) loop.exec();
@@ -68,7 +69,7 @@ private slots:
     {
         WriterFixture fixture;
         QVERIFY(fixture.directory.isValid());
-        QSignalSpy failed(&fixture.writer, &HistoryWriter::writeFailed);
+        muzaiten::test::NativeSignalSpy failed(fixture.writer.writeFailed);
         const auto rejection = std::make_shared<Completion>();
         fixture.writer.recordListen({}, 0, {}, [rejection](Async::Result<qint64> result) {
             rejection->ok = result.status == Async::Status::Failed;
@@ -79,7 +80,7 @@ private slots:
         QCOMPARE(failed.count(), 1);
 
         const auto flush = std::make_shared<Completion>();
-        fixture.writer.flush(this, [flush](bool ok) { flush->ok = ok; flush->done = true; });
+        fixture.writer.flush([flush](bool ok) { flush->ok = ok; flush->done = true; });
         QTRY_VERIFY(flush->done);
         QVERIFY2(flush->ok, "Rejected history input must not poison the persistence barrier");
     }
@@ -90,7 +91,7 @@ private slots:
     {
         WriterFixture fixture;
         QVERIFY(fixture.directory.isValid());
-        QSignalSpy failed(&fixture.writer, &HistoryWriter::writeFailed);
+        muzaiten::test::NativeSignalSpy failed(fixture.writer.writeFailed);
         fixture.writer.write([](ListenHistoryStore &) -> qint64 {
             throw std::runtime_error("Injected history write failure");
         });
@@ -98,7 +99,7 @@ private slots:
         QTRY_COMPARE(failed.count(), 2);
 
         const auto flush = std::make_shared<Completion>();
-        fixture.writer.flush(this, [flush](bool ok) { flush->ok = ok; flush->done = true; });
+        fixture.writer.flush([flush](bool ok) { flush->ok = ok; flush->done = true; });
         QTRY_VERIFY(flush->done);
         QVERIFY2(!flush->ok, "Rejecting input must not clear a genuine storage failure");
 
@@ -113,7 +114,7 @@ private slots:
         QTRY_VERIFY(commit->done);
         QVERIFY(commit->ok);
         const auto recovery = std::make_shared<Completion>();
-        fixture.writer.flush(this, [recovery](bool ok) { recovery->ok = ok; recovery->done = true; });
+        fixture.writer.flush([recovery](bool ok) { recovery->ok = ok; recovery->done = true; });
         QTRY_VERIFY(recovery->done);
         QVERIFY(recovery->ok);
     }
@@ -230,7 +231,7 @@ private slots:
         QCOMPARE(::chmod(QFile::encodeName(deliveryPath).constData(), 0000), 0);
 
         WriterFixture fixture(historyPath, deliveryPath);
-        QSignalSpy writeFailed(&fixture.writer, &HistoryWriter::writeFailed);
+        muzaiten::test::NativeSignalSpy writeFailed(fixture.writer.writeFailed);
 
         // Unrelated local listening history must commit without touching the
         // unavailable scrobble delivery ledger.

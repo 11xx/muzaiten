@@ -408,7 +408,7 @@ private slots:
         bool coreDone = false;
         QEventLoop coreLoop;
         const auto coreAdmit = m_coordinator->submit(
-            this,
+            m_coordinator->aliveToken(),
             muzaiten::domain::CoreCommand{cmdId, oneRecording(recId), {}},
             [&coreDone, &coreLoop](CoreResult<CoreCommandOutcome> res) {
                 QVERIFY2(res.has_value(), res ? "" : res.error().detail.c_str());
@@ -425,7 +425,7 @@ private slots:
         bool histDone = false;
         QEventLoop histLoop;
         const auto histAdmit = m_coordinator->submit(
-            this,
+            m_coordinator->aliveToken(),
             makeListen(listenId, recId, 1700000001000ULL),
             [&histDone, &histLoop](CoreResult<NativeListenOutcome> res) {
                 QVERIFY2(res.has_value(), res ? "" : res.error().detail.c_str());
@@ -451,7 +451,7 @@ private slots:
 
         const std::string rec2Id = TypeId::mint("recording").format();
         const auto readReq = m_coordinator->readPair(
-            this,
+            m_coordinator->aliveToken(),
             [&](const PairedRead &read, const std::function<bool()> &) -> CoreResult<void> {
                 observedInScan = read.cut;
                 scanEntered.release();
@@ -475,7 +475,7 @@ private slots:
         bool write2Done = false;
         QEventLoop write2Loop;
         const auto w2 = m_coordinator->submit(
-            this,
+            m_coordinator->aliveToken(),
             muzaiten::domain::CoreCommand{TypeId::mint("edit").format(), oneRecording(rec2Id), {}},
             [&write2Done, &write2Loop](CoreResult<CoreCommandOutcome> res) {
                 QVERIFY2(res.has_value(), res ? "" : res.error().detail.c_str());
@@ -513,7 +513,7 @@ private slots:
 
         // 1 active read pinned on reader lane.
         const auto r0 = m_coordinator->readPair(
-            this,
+            m_coordinator->aliveToken(),
             [&](const PairedRead &, const std::function<bool()> &) -> CoreResult<void> {
                 firstEntered.release();
                 releaseFirst.acquire();
@@ -529,7 +529,7 @@ private slots:
         // Enqueue 16 pending reads (exact maxPending capacity).
         for (int i = 1; i <= 16; ++i) {
             const auto req = m_coordinator->readPair(
-                this,
+                m_coordinator->aliveToken(),
                 {},
                 [i, &completionOrder, &fifoLoop](CoreResult<PairedCut> cut) {
                     if (cut) completionOrder.push_back(i);
@@ -539,7 +539,7 @@ private slots:
         }
 
         // 17th queued read MUST synchronously refuse with CoreErrorCode::Busy!
-        const auto overflow = m_coordinator->readPair(this, {}, [](CoreResult<PairedCut>) {});
+        const auto overflow = m_coordinator->readPair(m_coordinator->aliveToken(), {}, [](CoreResult<PairedCut>) {});
         QVERIFY(!overflow.has_value());
         QCOMPARE(overflow.error().code, CoreErrorCode::Busy);
 

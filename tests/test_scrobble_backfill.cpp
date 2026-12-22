@@ -1,3 +1,4 @@
+#include "NativeSignalSpy.h"
 #include "RuntimeFixture.h"
 #include "StoreFixtureFile.h"
 #include "runtime/AnalysisService.h"
@@ -22,6 +23,7 @@
 #include <QUrlQuery>
 
 #include <algorithm>
+#include <future>
 #include <QtTest>
 
 using ImportedListen = ListenHistoryStore::ImportedListen;
@@ -616,7 +618,7 @@ void TestScrobbleBackfill::nativeBackfill()
     const auto endpoint = u"http://127.0.0.1:%1"_s.arg(server.serverPort());
     const auto setup = [&](AppCore &core) {
         auto *worker = core.m_scrobbleBackfill;
-        QMetaObject::invokeMethod(worker, [worker, endpoint] { worker->setEndpoints(endpoint, endpoint + u"/lastfm"_s); });
+        worker->post([worker, endpoint] { worker->setEndpoints(endpoint, endpoint + u"/lastfm"_s); });
         core.database()->setSetting(ScrobbleSessions::legacyKey(ScrobbleDestinationConfig::listenBrainzId()),
             u"fixture-backfill-token"_s);
         core.database()->setSetting(u"lastfm.apiKey"_s, u"fixture-key"_s);
@@ -806,9 +808,14 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
     QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
     auto &core = runtime.core();
     auto *worker = core.m_scrobbleBackfill;
-    QMetaObject::invokeMethod(worker, [worker, endpoint] {
-        worker->setEndpoints(endpoint, endpoint + u"/lastfm"_s);
-    }, Qt::BlockingQueuedConnection);
+    {
+        std::promise<void> endpointsSet;
+        worker->post([worker, endpoint, &endpointsSet] {
+            worker->setEndpoints(endpoint, endpoint + u"/lastfm"_s);
+            endpointsSet.set_value();
+        });
+        endpointsSet.get_future().wait();
+    }
     const auto lbId = ScrobbleDestinationConfig::listenBrainzId();
     core.database()->setSetting(ScrobbleSessions::legacyKey(lbId), u"fixture-backfill-token"_s);
     ScrobbleDestinationSet disabled = ScrobbleDestinationConfig::defaults();
@@ -1039,7 +1046,7 @@ void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
         ScrobbleBackfill backfill;
         const QString endpoint = QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort());
         backfill.setEndpoints(endpoint, endpoint);
-        QSignalSpy failedSpy(&backfill, &ScrobbleBackfill::failed);
+        muzaiten::test::NativeSignalSpy failedSpy(backfill.failed);
         backfill.startLastFmCountSync(secretApiKey, QStringLiteral("testuser"),
                                       StoreFixtureFile::at(historyPath), LibraryIndex{});
         QTRY_COMPARE_WITH_TIMEOUT(failedSpy.count(), 1, 5000);
@@ -1073,7 +1080,7 @@ void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
         ScrobbleBackfill backfill;
         const QString endpoint = QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort());
         backfill.setEndpoints(endpoint, endpoint);
-        QSignalSpy failedSpy(&backfill, &ScrobbleBackfill::failed);
+        muzaiten::test::NativeSignalSpy failedSpy(backfill.failed);
         backfill.startLastFmCountSync(secretApiKey, QStringLiteral("testuser"),
                                       StoreFixtureFile::at(historyPath), LibraryIndex{});
         QTRY_VERIFY_WITH_TIMEOUT(!capturedLogs.isEmpty(), 5000);
@@ -1114,7 +1121,7 @@ void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
         ScrobbleBackfill backfill;
         const QString endpoint = QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort());
         backfill.setEndpoints(endpoint, endpoint);
-        QSignalSpy finishedSpy(&backfill, &ScrobbleBackfill::finished);
+        muzaiten::test::NativeSignalSpy finishedSpy(backfill.finished);
         backfill.startLastFmCountSync(secretApiKey, QStringLiteral("testuser"),
                                       StoreFixtureFile::at(historyPath), LibraryIndex{});
         QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, 5000);

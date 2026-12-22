@@ -162,7 +162,7 @@ public:
         QTimer timeout;
         timeout.setSingleShot(true);
         QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
-        QObject::connect(host.get(), &ExtensionHost::extensionsChanged, &loop, [&] {
+        auto changedConn = host->extensionsChanged.connectScoped([&] {
             if (host->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool()) {
                 ready = true;
                 loop.quit();

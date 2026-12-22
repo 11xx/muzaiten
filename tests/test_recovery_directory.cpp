@@ -320,7 +320,7 @@ void RecoveryDirectoryTest::refusesMutatedNewSegmentDuringPublication()
         AdmitCatalogue batch;
         batch.records.push_back({RecordKind::Recording, encodeRecord(body)});
         std::optional<CoreResult<CoreCommandOutcome>> done;
-        auto req = m_owner->submit(m_owner.get(), CoreCommand{
+        auto req = m_owner->submit(m_owner->aliveToken(), CoreCommand{
             "pub-mut-" + std::string(suffix), std::move(batch), {}
         }, [&](CoreResult<CoreCommandOutcome> reply) { done = std::move(reply); });
         QVERIFY2(req.has_value(), req ? "" : req.error().detail.c_str());
@@ -331,7 +331,7 @@ void RecoveryDirectoryTest::refusesMutatedNewSegmentDuringPublication()
     const auto runCheckpoint = [&](const fs::path &folder, CheckpointProgress progress,
                                    std::optional<CoreResult<CheckpointOutcome>> &done) {
         done.reset();
-        auto req = checkpoint(*m_owner, m_owner.get(), folder, CheckpointMode::Advance,
+        auto req = checkpoint(*m_owner, m_owner->aliveToken(), folder, CheckpointMode::Advance,
             [&](CoreResult<CheckpointOutcome> reply) { done = std::move(reply); }, {}, std::move(progress));
         QVERIFY2(req.has_value(), req ? "" : req.error().detail.c_str());
         QVERIFY(QTest::qWaitFor([&] { return done.has_value(); }, 15000));
@@ -472,7 +472,7 @@ void RecoveryDirectoryTest::pausesAutomaticRetriesOnDeterministicFailure()
     AdmitCatalogue batch;
     batch.records.push_back({RecordKind::Recording, encodeRecord(body)});
     std::optional<CoreResult<CoreCommandOutcome>> done;
-    auto req = m_owner->submit(m_owner.get(), CoreCommand{"pause-retry-1", std::move(batch), {}},
+    auto req = m_owner->submit(m_owner->aliveToken(), CoreCommand{"pause-retry-1", std::move(batch), {}},
         [&](CoreResult<CoreCommandOutcome> reply) { done = std::move(reply); });
     QVERIFY(req.has_value());
     QVERIFY(QTest::qWaitFor([&] { return done.has_value(); }, 10000));
@@ -509,7 +509,7 @@ void RecoveryDirectoryTest::rollsOverSixteenSegmentsAndCleansScratch()
         AdmitCatalogue batch;
         batch.records.push_back({RecordKind::Recording, encodeRecord(body)});
         std::optional<CoreResult<CoreCommandOutcome>> committed;
-        auto req = m_owner->submit(m_owner.get(), CoreCommand{
+        auto req = m_owner->submit(m_owner->aliveToken(), CoreCommand{
             "rollover-16-" + std::to_string(i), std::move(batch), {}
         }, [&](CoreResult<CoreCommandOutcome> reply) { committed = std::move(reply); });
         QVERIFY2(req.has_value(), req ? "" : req.error().detail.c_str());
@@ -517,7 +517,7 @@ void RecoveryDirectoryTest::rollsOverSixteenSegmentsAndCleansScratch()
         QVERIFY2(committed->has_value(), *committed ? "" : committed->error().detail.c_str());
 
         std::optional<CoreResult<CheckpointOutcome>> done;
-        auto cp = checkpoint(*m_owner, m_owner.get(), folder, CheckpointMode::Rollover,
+        auto cp = checkpoint(*m_owner, m_owner->aliveToken(), folder, CheckpointMode::Rollover,
             [&](CoreResult<CheckpointOutcome> reply) { done = std::move(reply); });
         QVERIFY2(cp.has_value(), cp ? "" : cp.error().detail.c_str());
         QVERIFY(QTest::qWaitFor([&] { return done.has_value(); }, 20000));

@@ -1,15 +1,16 @@
 #pragma once
 
 #include "extensions/ExtensionTypes.h"
+#include "native/EventLoop.h"
 
-#include <QObject>
 #include <QJsonObject>
-#include <QPointer>
 #include <QString>
 #include <QVector>
-#include <QThread>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 
 namespace muzaiten::native {
 class SqliteDb;
@@ -75,14 +76,16 @@ struct ExtensionConnectionOperation {
     std::function<bool()> stillRequested;
 };
 // The SQLite connection and every durable write belong to a dedicated worker.
-class ExtensionOutbox final : public QObject {
-    Q_OBJECT
+class ExtensionOutbox final {
 public:
     static constexpr int currentSchemaVersion = 5;
     using Completion = std::function<void(bool, QString)>;
     using MigrationHook = std::function<bool(muzaiten::native::SqliteDb &)>;
-    explicit ExtensionOutbox(QString path, QObject *parent = nullptr);
-    ~ExtensionOutbox() override;
+    explicit ExtensionOutbox(QString path, muzaiten::native::EventLoop *ownerLoop = nullptr);
+    ~ExtensionOutbox();
+
+    ExtensionOutbox(const ExtensionOutbox &) = delete;
+    ExtensionOutbox &operator=(const ExtensionOutbox &) = delete;
     // Test-only hook invoked inside the migration transaction before commit
     // verification so negative controls can verify faulty migrations fail and roll back.
     void setMigrationTestHook(MigrationHook hook);
@@ -104,9 +107,13 @@ public:
     void shutdown(std::function<void()> done);
 private:
     class Worker;
-    Worker *m_worker;
-    QPointer<QThread> m_thread;
+    muzaiten::native::EventLoop *m_ownerLoop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
+    muzaiten::native::EventLoop m_workerLoop;
+    std::unique_ptr<Worker> m_worker;
+    std::mutex m_stopMutex;
     bool m_closed = false;
     bool m_stopped = false;
     QVector<std::function<void()>> m_stopCallbacks;
+    std::jthread m_workerThread;
 };

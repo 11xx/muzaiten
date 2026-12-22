@@ -2336,7 +2336,7 @@ QJsonObject RuntimeIpcV2::handlePersonalAnnotation(const QJsonObject &args, bool
     }
     auto out = std::make_shared<QJsonObject>();
     auto ratingHeads = std::make_shared<std::vector<std::string>>();
-    const auto read = m_core.m_catalogueOwner->readPair(this,
+    const auto read = m_core.m_catalogueOwner->readPair(m_alive.token(),
         [recording, path, out, clearRating, ratingHeads](const PairedRead &snapshot, const auto &) -> CoreResult<void> {
             const auto install = snapshot.core.installation();
             if (!install) return std::unexpected(install.error());
@@ -2414,7 +2414,7 @@ QJsonObject RuntimeIpcV2::handleDuplicateCopies(const QJsonObject &args, bool ed
     }
     auto send = std::make_shared<IpcServer::Reply>(std::move(reply));
     if (edit && m_core.m_selectedHistory) {
-        m_core.editContentGroupPin(group, path.toString(), this, [this, send](CoreResult<void> result) {
+        m_core.editContentGroupPin(group, path.toString(), m_alive.token(), [this, send](CoreResult<void> result) {
             if (!*send) return;
             if (result) {
                 publishDomainEvent(QStringLiteral("library"), {QStringLiteral("duplicate_copies")});
@@ -3041,7 +3041,7 @@ QJsonObject RuntimeIpcV2::handleTasteProfileExclude(const QJsonObject &args)
             }
             auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
             m_core.editGenreSettings(
-                edit, this,
+                edit, m_alive.token(),
                 [this, kind, folded, remove, sharedReply](muzaiten::domain::CoreResult<QString> res) mutable {
                     if (!*sharedReply) return;
                     if (!res) {
@@ -3422,7 +3422,7 @@ QJsonObject RuntimeIpcV2::handleGenreCurationSet(const QJsonObject &args)
             }
             const auto edit = state->first.at(state->second++);
             m_core.editGenreSettings(
-                edit, this,
+                edit, m_alive.token(),
                 [sharedReply, step](muzaiten::domain::CoreResult<QString> res) mutable {
                     if (!res) {
                         if (*sharedReply) (*sharedReply)(makeError(QString::fromStdString(res.error().detail)));

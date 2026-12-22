@@ -540,7 +540,7 @@ void CoreClient::importPortable(QObject *context, muzaiten::domain::ImportPortab
         }, Qt::QueuedConnection);
     };
     query(context, [command = std::move(command), finish](AppCore &core) mutable {
-        core.importPortable(&core, std::move(command), [finish](auto result) {
+        core.importPortable(core.aliveToken(), std::move(command), [finish](auto result) {
             finish(result ? IpcSocket::portableReceipt(*result) : IpcSocket::portableError(result.error()));
         });
         return QJsonObject{};
@@ -559,7 +559,7 @@ void CoreClient::matchPortable(QObject *context, muzaiten::domain::PortableMatch
         }, Qt::QueuedConnection);
     };
     query(context, [match = std::move(match), finish](AppCore &core) mutable {
-        core.matchPortable(&core, std::move(match), finish);
+        core.matchPortable(core.aliveToken(), std::move(match), finish);
         return QJsonObject{};
     }, [finish](Async::Result<QJsonObject> result) {
         if (!result.ok()) finish({{QStringLiteral("error"), QStringLiteral("Portable match is unavailable")}});
@@ -576,7 +576,7 @@ void CoreClient::exportPortable(QObject *context, muzaiten::domain::ExportPortab
         }, Qt::QueuedConnection);
     };
     query(context, [command = std::move(command), finish](AppCore &core) mutable {
-        core.exportPortable(&core, std::move(command), finish);
+        core.exportPortable(core.aliveToken(), std::move(command), finish);
         return QJsonObject{};
     }, [finish](Async::Result<QJsonObject> result) {
         if (!result.ok()) finish({{QStringLiteral("error"), QStringLiteral("Portable export is unavailable")}});
@@ -593,7 +593,7 @@ void CoreClient::editGenreSettings(QObject *context, muzaiten::domain::GenreSett
         }, Qt::QueuedConnection);
     };
     query(context, [edit = std::move(edit), finish](AppCore &core) mutable {
-        core.editGenreSettings(std::move(edit), &core, [finish](auto result) {
+        core.editGenreSettings(std::move(edit), core.aliveToken(), [finish](auto result) {
             finish(result ? QString{} : QString::fromStdString(result.error().detail));
         });
         return QJsonObject{};
@@ -716,7 +716,7 @@ void CoreClient::editContentGroupPin(QObject *context, qint64 groupId, const QSt
         }, Qt::QueuedConnection);
     };
     query(context, [groupId, path, finish](AppCore &core) mutable {
-        core.editContentGroupPin(groupId, path, &core, [finish](muzaiten::domain::CoreResult<void> result) {
+        core.editContentGroupPin(groupId, path, core.aliveToken(), [finish](muzaiten::domain::CoreResult<void> result) {
             Async::Result<bool> outcome;
             if (result) {
                 outcome.status = Async::Status::Ok;

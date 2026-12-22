@@ -1,52 +1,135 @@
 #include "scrobble/ListenBrainzHub.h"
 
+#include "core/QtEventLoopBridge.h"
 #include "scrobble/ListenBrainzScrobbler.h"
 
-#include <QThread>
+#include <QSet>
 
-ListenBrainzHub::ListenBrainzHub(QObject *parent)
-    : QObject(parent)
+#include <pthread.h>
+#include <utility>
+
+ListenBrainzHub::ListenBrainzHub(muzaiten::native::EventLoop *ownerLoop)
+    : m_ownerLoop(ownerLoop != nullptr ? ownerLoop : &muzaiten::core::currentOrQtBridgedEventLoop())
 {
-    m_thread = new QThread(this);
-    m_thread->setObjectName(QStringLiteral("listenbrainz"));
-    m_thread->start();
+    m_workerThread = std::jthread([this]() {
+        ::pthread_setname_np(::pthread_self(), "listenbrainz");
+        m_workerLoop.run();
+        std::vector<std::function<void()>> callbacks;
+        {
+            std::scoped_lock lock(m_shutdownMutex);
+            m_workerFinished = true;
+            callbacks = std::move(m_shutdownCallbacks);
+        }
+        if (!callbacks.empty() && m_alive.token().alive()) {
+            muzaiten::native::postGuarded(*m_ownerLoop, m_alive.token(),
+                                          [this, callbacks = std::move(callbacks)]() mutable {
+                if (m_workerThread.joinable() && std::this_thread::get_id() != m_workerThread.get_id()) {
+                    m_workerThread.join();
+                }
+                for (auto &cb : callbacks) {
+                    if (cb) cb();
+                }
+            });
+        }
+    });
     m_probe = createScrobbler();
 }
 
 ListenBrainzHub::~ListenBrainzHub()
 {
-    if (m_thread != nullptr && m_thread->isRunning()) {
-        disconnect(m_thread, nullptr, this, nullptr);
-        m_thread->setParent(nullptr);
-        connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
-        m_thread->quit();
+    m_alive.invalidate();
+    std::vector<std::shared_ptr<ListenBrainzScrobbler>> toDestroy;
+    bool needPostQuit = false;
+    {
+        std::scoped_lock lock(m_shutdownMutex);
+        if (!m_stopping) {
+            m_stopping = true;
+            needPostQuit = !m_workerFinished;
+        }
+    }
+    for (auto &scrobbler : m_scrobblers) {
+        if (scrobbler) toDestroy.push_back(std::move(scrobbler));
+    }
+    m_scrobblers.clear();
+    if (m_probe) toDestroy.push_back(std::move(m_probe));
+    if (needPostQuit) {
+        m_workerLoop.post([dead = std::move(toDestroy), loop = &m_workerLoop]() mutable {
+            dead.clear();
+            loop->quit();
+        });
+    } else if (!toDestroy.empty()) {
+        m_workerLoop.post([dead = std::move(toDestroy)]() mutable { dead.clear(); });
+    }
+    if (m_workerThread.joinable() && std::this_thread::get_id() != m_workerThread.get_id()) {
+        m_workerThread.join();
     }
 }
 
 void ListenBrainzHub::shutdown(std::function<void()> done)
 {
-    m_stopping = true;
-    if (!m_thread->isRunning()) {
-        if (done) QMetaObject::invokeMethod(this, std::move(done), Qt::QueuedConnection);
+    std::vector<std::shared_ptr<ListenBrainzScrobbler>> toDestroy;
+    bool alreadyFinished = false;
+    bool firstStop = false;
+    {
+        std::scoped_lock lock(m_shutdownMutex);
+        alreadyFinished = m_workerFinished;
+        if (!m_stopping) {
+            m_stopping = true;
+            firstStop = true;
+        }
+        if (!alreadyFinished && done) {
+            m_shutdownCallbacks.push_back(std::move(done));
+        }
+    }
+    if (alreadyFinished) {
+        if (m_workerThread.joinable() && std::this_thread::get_id() != m_workerThread.get_id()) {
+            m_workerThread.join();
+        }
+        if (done) {
+            muzaiten::native::postGuarded(*m_ownerLoop, m_alive.token(), std::move(done));
+        }
         return;
     }
-    if (done) connect(m_thread, &QThread::finished, this, [thread = m_thread, done = std::move(done)] {
-        thread->wait();
-        done();
-    }, Qt::SingleShotConnection);
-    m_thread->quit();
+    if (firstStop) {
+        for (auto &scrobbler : m_scrobblers) {
+            if (scrobbler) toDestroy.push_back(std::move(scrobbler));
+        }
+        m_scrobblers.clear();
+        if (m_probe) toDestroy.push_back(std::move(m_probe));
+        m_workerLoop.post([dead = std::move(toDestroy), loop = &m_workerLoop]() mutable {
+            dead.clear();
+            loop->quit();
+        });
+    }
 }
 
-ListenBrainzScrobbler *ListenBrainzHub::createScrobbler()
+std::shared_ptr<ListenBrainzScrobbler> ListenBrainzHub::createScrobbler()
 {
-    auto *scrobbler = new ListenBrainzScrobbler;
-    scrobbler->moveToThread(m_thread);
-    connect(m_thread, &QThread::finished, scrobbler, &QObject::deleteLater);
+    auto scrobbler = std::make_shared<ListenBrainzScrobbler>(&m_workerLoop);
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
 
-    connect(scrobbler, &ListenBrainzScrobbler::submissionFailed, this, &ListenBrainzHub::submissionFailed);
-    connect(scrobbler, &ListenBrainzScrobbler::backlogProcessed, this, &ListenBrainzHub::backlogProcessed);
-    connect(scrobbler, &ListenBrainzScrobbler::disabledAfterFailures, this, &ListenBrainzHub::disabledAfterFailures);
-    connect(scrobbler, &ListenBrainzScrobbler::tokenValidated, this, &ListenBrainzHub::tokenValidated);
+    scrobbler->submissionFailed.connect(alive, [this, ownerLoop, alive](QString id, QString message) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, id = std::move(id), message = std::move(message)]() {
+            submissionFailed(id, message);
+        });
+    });
+    scrobbler->backlogProcessed.connect(alive, [this, ownerLoop, alive](QString id, int sent, int skipped, int remaining) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, id = std::move(id), sent, skipped, remaining]() {
+            backlogProcessed(id, sent, skipped, remaining);
+        });
+    });
+    scrobbler->disabledAfterFailures.connect(alive, [this, ownerLoop, alive](QString id, QString message) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, id = std::move(id), message = std::move(message)]() {
+            disabledAfterFailures(id, message);
+        });
+    });
+    scrobbler->tokenValidated.connect(alive, [this, ownerLoop, alive](QString id, quint64 requestId, ScrobbleTestResult result) {
+        muzaiten::native::postGuarded(*ownerLoop, alive,
+                                      [this, id = std::move(id), requestId, result = std::move(result)]() {
+            tokenValidated(id, requestId, result);
+        });
+    });
     return scrobbler;
 }
 
@@ -73,8 +156,9 @@ void ListenBrainzHub::configure(const ScrobbleDestinationSet &destinations,
         }
         // Destroyed on its own thread, so a reply handler mid-flight is not
         // pulled out from under it.
-        (*it)->deleteLater();
+        auto dead = std::move(it.value());
         it = m_scrobblers.erase(it);
+        m_workerLoop.post([dead = std::move(dead)]() mutable { dead.reset(); });
     }
 }
 
@@ -84,14 +168,14 @@ void ListenBrainzHub::configureDestination(const ScrobbleDestination &destinatio
                                            bool credentialPending)
 {
     if (m_stopping) return;
-    auto *scrobbler = m_scrobblers.value(destination.id);
+    auto scrobbler = m_scrobblers.value(destination.id);
     if (!scrobbler) {
         scrobbler = createScrobbler();
         m_scrobblers.insert(destination.id, scrobbler);
     }
-    QMetaObject::invokeMethod(scrobbler,
+    m_workerLoop.post(
         [scrobbler, destination, uploadAllowed, token, history, permit, delivery,
-         preserveSameRouteInFlight, credentialPending] {
+         preserveSameRouteInFlight, credentialPending]() {
         if (!scrobbleCurrent(permit)) {
             if (!preserveSameRouteInFlight) scrobbler->retireInFlight();
             return;
@@ -99,78 +183,81 @@ void ListenBrainzHub::configureDestination(const ScrobbleDestination &destinatio
         scrobbler->configureWithPermit(permit, destination.id, destination.name, destination.apiRoot,
                                        destination.enabled, uploadAllowed, token, history, delivery,
                                        preserveSameRouteInFlight, credentialPending);
-    }, Qt::QueuedConnection);
+    });
 }
 
 void ListenBrainzHub::retireInFlight(const QString &id)
 {
     if (m_stopping) return;
-    if (auto *scrobbler = m_scrobblers.value(id)) {
-        QMetaObject::invokeMethod(scrobbler, &ListenBrainzScrobbler::retireInFlight, Qt::QueuedConnection);
+    if (auto scrobbler = m_scrobblers.value(id)) {
+        m_workerLoop.post([scrobbler]() { scrobbler->retireInFlight(); });
     }
 }
 
 void ListenBrainzHub::removeDestination(const QString &id)
 {
-    auto *scrobbler = m_scrobblers.take(id);
-    if (scrobbler) scrobbler->deleteLater();
+    if (auto scrobbler = m_scrobblers.take(id)) {
+        m_workerLoop.post([dead = std::move(scrobbler)]() mutable { dead.reset(); });
+    }
 }
 
 void ListenBrainzHub::trackStarted(const Track &track)
 {
     if (m_stopping) return;
-    for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
-        QMetaObject::invokeMethod(scrobbler, "trackStarted", Qt::QueuedConnection, Q_ARG(Track, track));
+    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+        m_workerLoop.post([scrobbler, track]() { scrobbler->trackStarted(track); });
     }
 }
 
 void ListenBrainzHub::resumeTrack(const Track &track, qint64 elapsedMs, bool playing)
 {
     if (m_stopping) return;
-    for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
-        QMetaObject::invokeMethod(scrobbler, "resumeTrack", Qt::QueuedConnection, Q_ARG(Track, track),
-                                  Q_ARG(qint64, elapsedMs), Q_ARG(bool, playing));
+    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+        m_workerLoop.post([scrobbler, track, elapsedMs, playing]() {
+            scrobbler->resumeTrack(track, elapsedMs, playing);
+        });
     }
 }
 
 void ListenBrainzHub::adoptCurrentTrack(const Track &track, bool playing)
 {
     if (m_stopping) return;
-    for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
-        QMetaObject::invokeMethod(scrobbler, "adoptCurrentTrack", Qt::QueuedConnection, Q_ARG(Track, track),
-                                  Q_ARG(bool, playing));
+    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+        m_workerLoop.post([scrobbler, track, playing]() {
+            scrobbler->adoptCurrentTrack(track, playing);
+        });
     }
 }
 
 void ListenBrainzHub::playbackStateChanged(bool playing)
 {
     if (m_stopping) return;
-    for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
-        QMetaObject::invokeMethod(scrobbler, "playbackStateChanged", Qt::QueuedConnection, Q_ARG(bool, playing));
+    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+        m_workerLoop.post([scrobbler, playing]() { scrobbler->playbackStateChanged(playing); });
     }
 }
 
 void ListenBrainzHub::resendNowPlaying()
 {
     if (m_stopping) return;
-    for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
-        QMetaObject::invokeMethod(scrobbler, "resendNowPlaying", Qt::QueuedConnection);
+    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+        m_workerLoop.post([scrobbler]() { scrobbler->resendNowPlaying(); });
     }
 }
 
 void ListenBrainzHub::uploadBacklog()
 {
     if (m_stopping) return;
-    for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
-        QMetaObject::invokeMethod(scrobbler, "uploadBacklog", Qt::QueuedConnection);
+    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+        m_workerLoop.post([scrobbler]() { scrobbler->uploadBacklog(); });
     }
 }
 
 void ListenBrainzHub::uploadBacklog(const QString &destinationId)
 {
     if (m_stopping) return;
-    if (ListenBrainzScrobbler *scrobbler = m_scrobblers.value(destinationId)) {
-        QMetaObject::invokeMethod(scrobbler, "uploadBacklog", Qt::QueuedConnection);
+    if (auto scrobbler = m_scrobblers.value(destinationId)) {
+        m_workerLoop.post([scrobbler]() { scrobbler->uploadBacklog(); });
     }
 }
 
@@ -178,8 +265,9 @@ void ListenBrainzHub::validateToken(const QString &destinationId, quint64 reques
                                     const QString &token, ScrobblePermit permit)
 {
     if (m_stopping) return;
-    ListenBrainzScrobbler *scrobbler = m_scrobblers.value(destinationId, m_probe);
-    QMetaObject::invokeMethod(scrobbler, [scrobbler, destinationId, requestId, apiRoot, token, permit] {
+    auto scrobbler = m_scrobblers.value(destinationId, m_probe);
+    if (!scrobbler) return;
+    m_workerLoop.post([scrobbler, destinationId, requestId, apiRoot, token, permit]() {
         scrobbler->validateToken(destinationId, requestId, apiRoot, token, permit);
-    }, Qt::QueuedConnection);
+    });
 }

@@ -43,6 +43,7 @@
 #include <QScopeGuard>
 #include <QSemaphore>
 #include "NativeSignalSpy.h"
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include "NativeTestSockets.h"
 #include <QTemporaryDir>
@@ -2467,7 +2468,7 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
 
     const auto submitSync = [&](muzaiten::domain::CoreCommand cmd) -> CoreResult<CoreCommandOutcome> {
         std::optional<CoreResult<CoreCommandOutcome>> out;
-        auto req = coordinator.submit(this, std::move(cmd), [&](auto r) { out = std::move(r); });
+        auto req = coordinator.submit(coordinator.aliveToken(), std::move(cmd), [&](auto r) { out = std::move(r); });
         if (!req) return std::unexpected(req.error());
         if (!QTest::qWaitFor([&] { return out.has_value(); }, 5000))
             return std::unexpected(CoreError{CoreErrorCode::Cancelled, "timeout"});
@@ -2547,7 +2548,7 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
     // Seed v30 account observation ownership rows for lstAcctA, lstBadInst, and lstExtOwned.
     {
         bool flushed = false;
-        coordinator.flush(this, [&](bool) { flushed = true; });
+        coordinator.flush(coordinator.aliveToken(), [&](bool) { flushed = true; });
         QTRY_VERIFY(flushed);
         const auto dbFile = corePath->filePath();
         const auto insertObs = [&](const QString &acct, const QString &key, const std::string &lid) {
@@ -2954,7 +2955,7 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
 
     const auto submitSync = [&](muzaiten::domain::CoreCommand cmd) -> CoreResult<CoreCommandOutcome> {
         std::optional<CoreResult<CoreCommandOutcome>> out;
-        auto req = coordinator.submit(this, std::move(cmd), [&](CoreResult<CoreCommandOutcome> r) { out = std::move(r); });
+        auto req = coordinator.submit(coordinator.aliveToken(), std::move(cmd), [&](CoreResult<CoreCommandOutcome> r) { out = std::move(r); });
         if (!req) return std::unexpected(req.error());
         if (!QTest::qWaitFor([&] { return out.has_value(); }, 5000))
             return std::unexpected(CoreError{CoreErrorCode::Cancelled, "Timed out waiting for coordinator"});
@@ -3156,7 +3157,7 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     const auto cancelMarker = QDir(fx.stateDir(id)).filePath(u"cancel-enqueue"_s);
     const auto cancelReply = QDir(fx.stateDir(id)).filePath(u"enqueue-cancel-reply"_s);
     bool canceledAtCommit = false;
-    coordinator.observeQueueChanges(&session, [&](bool snapshots) {
+    coordinator.observeQueueChanges(coordinator.aliveToken(), [&](bool snapshots) {
         if (snapshots || canceledAtCommit) return;
         QVERIFY(touchFile(cancelMarker));
         QVERIFY(QTest::qWaitFor([&] { return QFileInfo::exists(cancelReply); }, 1800));
@@ -3640,7 +3641,7 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
 void ExtensionLeasesReportingTest::listenTrackerUpdateDurationShortensThreshold()
 {
     ListenTracker tracker;
-    QSignalSpy reached(&tracker, &ListenTracker::listenReached);
+    muzaiten::test::NativeSignalSpy reached(tracker.listenReached);
     Track extTrack;
     extTrack.path = u"muzaiten-ext://org.muzaiten.ytm/item/abc123"_s;
     extTrack.title = u"Unknown Upfront Duration"_s;
