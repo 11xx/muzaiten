@@ -7,7 +7,10 @@
 
 #include <QHash>
 #include <QObject>
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include <QTimer>
+#include <vector>
 
 #include <functional>
 #include <optional>
@@ -148,4 +151,6 @@ private:
     bool m_profileWasPlaying = false;
     QString m_lastHealthyTrackPath;
     qint64 m_lastHealthyPositionMs = 0;
+    muzaiten::native::AliveGuard m_alive;
+    std::vector<muzaiten::native::ScopedConnection> m_nativeConns;
 };

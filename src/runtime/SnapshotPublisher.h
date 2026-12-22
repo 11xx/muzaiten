@@ -1,7 +1,10 @@
 #pragma once
 
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "runtime/PlayerSnapshot.h"
 #include <QObject>
+#include <vector>
 
 class AppCore;
 
@@ -46,4 +49,6 @@ private:
     mutable QString m_lastDiffSourceKind;
     mutable QString m_lastDiffPlayNextBoundaryOcc;
     mutable quint64 m_playlistDiffComputeCount = 0;
+    muzaiten::native::AliveGuard m_alive;
+    std::vector<muzaiten::native::ScopedConnection> m_nativeConns;
 };

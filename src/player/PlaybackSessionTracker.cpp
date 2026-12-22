@@ -82,7 +82,7 @@ QJsonObject PlaybackSessionEvent::toJson() const
     return result;
 }
 
-PlaybackSessionTracker::PlaybackSessionTracker(QObject *parent) : QObject(parent) {}
+PlaybackSessionTracker::PlaybackSessionTracker() = default;
 
 void PlaybackSessionTracker::setClock(Clock monotonicClock, Clock wallClock)
 {
@@ -214,7 +214,7 @@ void PlaybackSessionTracker::publishDurableStart(const PlaybackSessionEvent &eve
     m_admittedConnection = event.connectionId;
     auto published = event;
     published.alreadyDurable = true;
-    emit eventReady(published);
+    eventReady(published);
 }
 
 std::optional<PlaybackReportScope> PlaybackSessionTracker::admittedReportScope(
@@ -269,7 +269,7 @@ void PlaybackSessionTracker::settleAdmittedStart(const PlaybackSessionEvent &sta
         terminal.atMs = wallNowMs();
         terminal.eventSeq = started.eventSeq + 1;
     }
-    emit eventReady(terminal);
+    eventReady(terminal);
 }
 
 void PlaybackSessionTracker::gapless(const Track &track, const QJsonObject &context, quint64 sessionGeneration)
@@ -335,7 +335,7 @@ void PlaybackSessionTracker::recordResolveFailed(const Track &track, const QStri
     terminal.atMs = wallNowMs();
     terminal.positionMs = 0;
     terminal.audibleMs = 0;
-    emit eventReady(terminal);
+    eventReady(terminal);
 }
 
 void PlaybackSessionTracker::beginOutputSwitch(qint64 positionMs)
@@ -476,7 +476,7 @@ void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const Q
     m_awaitingGaplessBaseline = false;
     m_outputSwitch = false;
     if (terminal) {
-        emit eventReady(*terminal);
+        eventReady(*terminal);
     }
 }
 
@@ -485,5 +485,5 @@ void PlaybackSessionTracker::emitEvent(PlaybackSessionEvent::Kind kind)
     m_event.kind = kind;
     m_event.atMs = wallNowMs();
     ++m_event.eventSeq;
-    emit eventReady(m_event);
+    eventReady(m_event);
 }

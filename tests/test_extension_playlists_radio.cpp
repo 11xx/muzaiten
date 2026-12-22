@@ -56,7 +56,7 @@ public:
             mirror->flush(QCoreApplication::instance(), [&](bool) { flushed = true; });
             [[maybe_unused]] const bool okFlush = QTest::qWaitFor([&] { return flushed; }, 5000);
             bool stopped = false;
-            QObject::connect(mirror.get(), &SettingsMirror::stopped, QCoreApplication::instance(), [&] { stopped = true; });
+            auto stopConn = mirror->stopped.connectScoped([&] { stopped = true; });
             mirror->stop();
             [[maybe_unused]] const bool okStop = QTest::qWaitFor([&] { return stopped; }, 5000);
         }

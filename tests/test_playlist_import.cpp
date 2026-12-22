@@ -620,9 +620,10 @@ private slots:
         // Leading-hyphen option injection must be rejected before yt-dlp is ever launched.
         {
             YouTubePlaylistFetcher fetcher;
-            QSignalSpy errorSpy(&fetcher, &YouTubePlaylistFetcher::error);
+            int errorCount = 0;
+            auto ec = fetcher.error.connectScoped([&](const QString &) { ++errorCount; });
             fetcher.fetch(QStringLiteral("--exec=touch ") + temp.filePath(QStringLiteral("pwned")));
-            QCOMPARE(errorSpy.size(), 1);
+            QCOMPARE(errorCount, 1);
             QVERIFY(!fetcher.isFetching());
             QVERIFY(!QFileInfo::exists(argsLog));
             QVERIFY(!QFileInfo::exists(temp.filePath(QStringLiteral("pwned"))));
@@ -631,9 +632,10 @@ private slots:
         // Plain HTTP URLs must also be rejected before launching yt-dlp.
         {
             YouTubePlaylistFetcher fetcher;
-            QSignalSpy errorSpy(&fetcher, &YouTubePlaylistFetcher::error);
+            int errorCount = 0;
+            auto ec = fetcher.error.connectScoped([&](const QString &) { ++errorCount; });
             fetcher.fetch(QStringLiteral("http://music.youtube.com/playlist?list=PLabc"));
-            QCOMPARE(errorSpy.size(), 1);
+            QCOMPARE(errorCount, 1);
             QVERIFY(!fetcher.isFetching());
             QVERIFY(!QFileInfo::exists(argsLog));
         }
@@ -641,13 +643,17 @@ private slots:
         // Valid HTTPS playlist URL launches yt-dlp with "--" immediately preceding the URL.
         {
             YouTubePlaylistFetcher fetcher;
-            QSignalSpy finishedSpy(&fetcher, &YouTubePlaylistFetcher::finished);
-            QSignalSpy errorSpy(&fetcher, &YouTubePlaylistFetcher::error);
+            int finishedCount = 0;
+            int errorCount = 0;
+            auto fc = fetcher.finished.connectScoped([&](const QVector<PlaylistImport::ImportEntry> &, const QString &) {
+                ++finishedCount;
+            });
+            auto ec = fetcher.error.connectScoped([&](const QString &) { ++errorCount; });
             const QString url = QStringLiteral("https://music.youtube.com/playlist?list=PLabc");
             fetcher.fetch(url);
-            QVERIFY(finishedSpy.wait(5000));
-            QCOMPARE(errorSpy.size(), 0);
-            QCOMPARE(finishedSpy.size(), 1);
+            QVERIFY(QTest::qWaitFor([&] { return finishedCount > 0; }, 5000));
+            QCOMPARE(errorCount, 0);
+            QCOMPARE(finishedCount, 1);
 
             QFile logFile(argsLog);
             QVERIFY(logFile.open(QIODevice::ReadOnly));

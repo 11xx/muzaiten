@@ -4,11 +4,9 @@
 #include "playlist/PlaylistMatchIndex.h"
 
 #include "native/Crypto.h"
-#include <QThread>
 
-PlaylistImportWorker::PlaylistImportWorker(StoreFile dbPath, QObject *parent)
-    : QObject(parent)
-    , m_dbPath(std::move(dbPath))
+PlaylistImportWorker::PlaylistImportWorker(StoreFile dbPath)
+    : m_dbPath(std::move(dbPath))
 {
 }
 
@@ -31,13 +29,13 @@ bool PlaylistImportWorker::ensureIndex(quint64 generation,
             const QString err = m_db->lastError();
             delete m_db;
             m_db = nullptr;
-            emit error(generation, err);
+            error(generation, err);
             return false;
         }
     }
-    auto index = PlaylistImport::buildMatchIndex(*m_db, [&cancelled]() {
+    auto index = PlaylistImport::buildMatchIndex(*m_db, [this, &cancelled]() {
         return cancelled->load(std::memory_order_relaxed)
-            || QThread::currentThread()->isInterruptionRequested();
+            || m_interrupted.load(std::memory_order_acquire);
     });
     if (!index) {
         return false;
@@ -58,14 +56,14 @@ void PlaylistImportWorker::matchEntries(quint64 generation,
     int done = 0;
     for (const PlaylistImport::ImportEntry &entry : entries) {
         if (cancelled->load(std::memory_order_relaxed)
-            || QThread::currentThread()->isInterruptionRequested()) {
+            || m_interrupted.load(std::memory_order_acquire)) {
             return;
         }
         PlaylistImportMatch match;
         match.entry = entry;
         match.outcome = PlaylistMatcher::match(m_index, entry, exactOnly);
-        emit matched(generation, match);
-        emit progress(generation, ++done, total);
+        matched(generation, match);
+        progress(generation, ++done, total);
     }
-    emit finished(generation);
+    finished(generation);
 }

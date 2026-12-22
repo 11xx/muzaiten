@@ -73,8 +73,8 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
     };
     if (!m_catalogueOwner || !m_selectedHistory || !args.contains(QStringLiteral("store_generation")))
         return error(CoreErrorCode::Unopened, "Select the same isolated library as the running application");
-    auto *requester = m_ipc->requester();
-    if (!requester) return error(CoreErrorCode::Unopened, "Portable transfer requires a live connection");
+    const quint64 requester = m_ipc->requester();
+    if (requester == 0) return error(CoreErrorCode::Unopened, "Portable transfer requires a live connection");
 
     if (command == QLatin1String("portable-matches")) {
         const auto recording = args.value(QStringLiteral("recording")).toString();
@@ -115,7 +115,7 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
             return error(CoreErrorCode::ResourceRefused, "Portable match request is too large");
         auto reply = m_ipc->deferReply();
         if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
-        matchPortable(requester, {recording.toStdString(), other.toStdString(), basis.toStdString(),
+        matchPortable(this, {recording.toStdString(), other.toStdString(), basis.toStdString(),
             args.value(QStringLiteral("withdraw")).toBool(), {}}, std::move(reply));
         return {};
     }
@@ -153,7 +153,7 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         }
         auto reply = m_ipc->deferReply();
         if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
-        exportPortable(requester, std::move(output), std::move(reply));
+        exportPortable(this, std::move(output), std::move(reply));
         return {};
     }
 
@@ -227,10 +227,14 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         const auto release = [this, owned = std::weak_ptr(transfer)] {
             if (const auto current = owned.lock(); current && current == m_portableTransfer) {
                 m_portableTransfer.reset();
-                m_portableRequester.clear();
+                m_portableRequester = 0;
+                m_portableDisconnectConn.disconnect();
             }
         };
-        connect(requester, &QObject::destroyed, this, release);
+        m_portableDisconnectConn = m_ipc->clientDisconnected.connectScoped(
+            m_alive.token(), [requester, release](quint64 disconnectedId) {
+                if (disconnectedId == requester) release();
+            });
         QTimer::singleShot(std::chrono::minutes(5), this, release);
         return {{QStringLiteral("stage"), QString::fromStdString(transfer->path().string())},
             {QStringLiteral("operation"), QString::fromStdString(transfer->path().filename().string())}};
@@ -241,7 +245,8 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         return error(CoreErrorCode::WrongOwner, "Portable transfer does not belong to this connection");
     if (args.value(QStringLiteral("cancel")).toBool()) {
         m_portableTransfer.reset();
-        m_portableRequester.clear();
+        m_portableRequester = 0;
+        m_portableDisconnectConn.disconnect();
         return {{QStringLiteral("cancelled"), true}};
     }
     ImportPortable input;
@@ -260,8 +265,9 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
     }
     auto reply = m_ipc->deferReply();
     if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
-    m_portableRequester.clear();
-    importPortable(requester, std::move(input),
+    m_portableRequester = 0;
+    m_portableDisconnectConn.disconnect();
+    importPortable(this, std::move(input),
         [transfer = std::exchange(m_portableTransfer, {}), reply = std::move(reply)](auto result) mutable {
             transfer.reset();
             reply(result ? IpcSocket::portableReceipt(*result) : IpcSocket::portableError(result.error()));

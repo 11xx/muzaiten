@@ -1,17 +1,16 @@
 #include "db/SettingsMirror.h"
+#include "core/QtEventLoopBridge.h"
 #include "db/SqlUtil.h"
+#include "native/EventLoop.h"
 #include "native/SqliteDb.h"
 
-#include <QCoreApplication>
-#include <QMetaObject>
-#include <QPointer>
-#include <QThread>
-#include <QTimer>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
 #include <optional>
+#include <pthread.h>
 #include <shared_mutex>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -34,39 +33,46 @@ struct MirrorState {
     bool autoCheckpointDisabled = false;
     QString path;
     SettingsMirror::Table table;
-    QPointer<SettingsMirror> owner;
+    SettingsMirror *owner = nullptr;
+    muzaiten::native::AliveToken ownerAlive;
+    muzaiten::native::EventLoop *ownerLoop = nullptr;
 };
 
-class SettingsWorker final : public QObject {
+class SettingsWorker final {
 public:
-    explicit SettingsWorker(std::shared_ptr<MirrorState> sharedState) : state(std::move(sharedState))
+    SettingsWorker(std::shared_ptr<MirrorState> sharedState, muzaiten::native::EventLoop &loop)
+        : state(std::move(sharedState))
+        , timer(loop)
+        , idleCloseTimer(loop)
     {
-        timer = new QTimer(this);
-        timer->setSingleShot(true);
-        timer->setInterval(250);
-        connect(timer, &QTimer::timeout, this, [this] { drain(); });
-        idleCloseTimer = new QTimer(this);
-        idleCloseTimer->setSingleShot(true);
-        idleCloseTimer->setTimerType(Qt::CoarseTimer);
-        idleCloseTimer->setInterval(30000);
-        connect(idleCloseTimer, &QTimer::timeout, this, [this] {
+        timer.setSingleShot(true);
+        timer.setInterval(250);
+        timer.onTimeout([this] { drain(); });
+
+        idleCloseTimer.setSingleShot(true);
+        idleCloseTimer.setInterval(30000);
+        idleCloseTimer.onTimeout([this] {
             std::shared_lock guard(state->lock);
             if (!state->pending.isEmpty()) return;
             guard.unlock();
             closeDb();
         });
     }
-    ~SettingsWorker() override
+
+    ~SettingsWorker()
     {
         closeDb();
     }
+
     void closeDb()
     {
-        if (idleCloseTimer) idleCloseTimer->stop();
+        timer.stop();
+        idleCloseTimer.stop();
         db.close();
         policyReady = false;
         checkpointDisabled = false;
     }
+
     void shrinkMemory()
     {
         if (!db.isOpen()) return;
@@ -80,15 +86,17 @@ public:
         }
         (void)db.exec("PRAGMA shrink_memory;");
     }
+
     void schedule()
     {
-        if (idleCloseTimer) idleCloseTimer->stop();
-        if (!timer->isActive()) timer->start();
+        idleCloseTimer.stop();
+        if (!timer.isActive()) timer.start();
     }
+
     bool drain()
     {
-        timer->stop();
-        if (idleCloseTimer) idleCloseTimer->stop();
+        timer.stop();
+        idleCloseTimer.stop();
         QHash<QString, PendingEdit> pendingEdits;
         Async::Revision revision;
         {
@@ -138,21 +146,23 @@ public:
         }
         if (db.isOpen()) {
             std::shared_lock guard(state->lock);
-            if (state->pending.isEmpty() && idleCloseTimer) idleCloseTimer->start();
+            if (state->pending.isEmpty()) idleCloseTimer.start();
         }
-        const auto owner = state->owner;
-        if (owner) QMetaObject::invokeMethod(owner, [owner, revision, ok, error] {
-            if (!owner) return;
-            if (ok) emit owner->persisted(revision);
-            else emit owner->writeFailed(revision, error);
-        }, Qt::QueuedConnection);
+        if (state->ownerLoop != nullptr && state->ownerAlive.alive()) {
+            auto *owner = state->owner;
+            muzaiten::native::postGuarded(*state->ownerLoop, state->ownerAlive, [owner, revision, ok, error]() {
+                if (ok) owner->persisted(revision);
+                else owner->writeFailed(revision, error);
+            });
+        }
         // A failed write stays pending for an explicit flush or a later edit.
         // Retrying on a timer would hide a persistent storage failure in a loop.
         return ok;
     }
+
     bool persistSingle(const QString &key, const QString &value, QString &error)
     {
-        if (idleCloseTimer) idleCloseTimer->stop();
+        idleCloseTimer.stop();
         if (!open(error)) {
             return false;
         }
@@ -161,10 +171,11 @@ public:
         const bool ok = persist(single, error);
         if (db.isOpen()) {
             std::shared_lock guard(state->lock);
-            if (state->pending.isEmpty() && idleCloseTimer) idleCloseTimer->start();
+            if (state->pending.isEmpty()) idleCloseTimer.start();
         }
         return ok;
     }
+
     bool applyPolicy(QString &error)
     {
         if (!db.isOpen()) return true;
@@ -188,9 +199,11 @@ public:
         }
         return true;
     }
+
     std::shared_ptr<MirrorState> state;
-    QTimer *timer = nullptr;
-    QTimer *idleCloseTimer = nullptr;
+    muzaiten::native::NativeTimer timer;
+    muzaiten::native::NativeTimer idleCloseTimer;
+
 private:
     bool open(QString &error)
     {
@@ -210,6 +223,7 @@ private:
         db = std::move(*opened);
         return applyPolicy(error);
     }
+
     bool persist(const QHash<QString, std::optional<QString>> &edits, QString &error)
     {
         auto tx = muzaiten::native::SqliteTransaction::begin(db, muzaiten::native::SqliteTransaction::Mode::Immediate);
@@ -241,6 +255,7 @@ private:
         }
         return true;
     }
+
     muzaiten::native::SqliteDb db;
     bool policyReady = false;
     bool checkpointDisabled = false;
@@ -248,40 +263,64 @@ private:
 
 std::mutex registryLock;
 QHash<QString, std::weak_ptr<SettingsMirror>> registry;
-}
+} // namespace
 
 class SettingsMirror::Impl final {
 public:
-    Impl(SettingsMirror *owner, QString path, Table table, QHash<QString, QString> values)
+    Impl(SettingsMirror *owner, muzaiten::native::AliveToken ownerAlive,
+         QString path, Table table, QHash<QString, QString> values)
         : state(std::make_shared<MirrorState>())
+        , worker(std::make_unique<SettingsWorker>(state, workerLoop))
     {
         state->owner = owner;
+        state->ownerAlive = std::move(ownerAlive);
+        state->ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
         state->path = std::move(path);
         state->table = table;
         state->values = std::move(values);
-        // The mirror owns its writer's handle. The handle follows the mirror
-        // to the application thread and lives until the mirror is destroyed,
-        // so the finished handler, which runs on the mirror's thread, always
-        // waits on this writer. The destructor joins the writer before
-        // QObject deletes the handle with the mirror's other children.
-        thread = new QThread(owner);
-        thread->setObjectName(QStringLiteral("muzaiten-settings-writer"));
-        worker = new SettingsWorker(state);
-        worker->moveToThread(thread);
-        QObject::connect(thread, &QThread::finished, owner, [state = state, owner, writer = thread.data()] {
-            writer->wait();
+
+        workerThread = std::jthread([this]() {
+            ::pthread_setname_np(::pthread_self(), "mzt-settings");
+            workerLoop.run();
+            worker->closeDb();
             {
                 std::unique_lock guard(state->lock);
                 state->stopped = true;
             }
-            emit owner->stopped();
+            if (state->ownerLoop != nullptr && state->ownerAlive.alive()) {
+                auto *ownerPtr = state->owner;
+                muzaiten::native::postGuarded(*state->ownerLoop, state->ownerAlive, [ownerPtr]() {
+                    ownerPtr->stopped();
+                });
+            }
         });
-        QObject::connect(thread, &QThread::finished, worker, &QObject::deleteLater);
-        thread->start();
     }
+
+    ~Impl()
+    {
+        {
+            std::unique_lock guard(state->lock);
+            if (!state->stopping && !state->stopped) {
+                state->stopping = true;
+                workerLoop.post([this]() {
+                    worker->drain();
+                    worker->closeDb();
+                    workerLoop.quit();
+                });
+            } else if (!state->stopped) {
+                workerLoop.wakeup();
+            }
+        }
+        if (workerThread.joinable() && std::this_thread::get_id() != workerThread.get_id()) {
+            workerThread.join();
+        }
+        worker.reset();
+    }
+
     std::shared_ptr<MirrorState> state;
-    QPointer<QThread> thread;
-    SettingsWorker *worker = nullptr;
+    muzaiten::native::EventLoop workerLoop;
+    std::unique_ptr<SettingsWorker> worker;
+    std::jthread workerThread;
 };
 
 std::shared_ptr<SettingsMirror> SettingsMirror::acquire(const QString &path, Table table,
@@ -302,26 +341,20 @@ std::shared_ptr<SettingsMirror> SettingsMirror::acquire(const QString &path, Tab
         if (!existing->m_impl->state->stopping && !existing->m_impl->state->stopped)
             return existing;
     }
-    auto mirror = std::shared_ptr<SettingsMirror>(new SettingsMirror(absolute, table, std::move(initialValues)),
-        [](SettingsMirror *instance) {
-            if (instance->thread() == QThread::currentThread()) delete instance;
-            else instance->deleteLater();
-        });
-    if (QCoreApplication::instance() && mirror->thread() != QCoreApplication::instance()->thread())
-        mirror->moveToThread(QCoreApplication::instance()->thread());
+    auto mirror = std::shared_ptr<SettingsMirror>(new SettingsMirror(absolute, table, std::move(initialValues)));
     registry.insert(key, mirror);
     return mirror;
 }
 
 SettingsMirror::SettingsMirror(QString path, Table table, QHash<QString, QString> values)
-    : m_impl(std::make_unique<Impl>(this, std::move(path), table, std::move(values))) {}
+    : m_impl(std::make_unique<Impl>(this, m_alive.token(), std::move(path), table, std::move(values)))
+{
+}
 
 SettingsMirror::~SettingsMirror()
 {
-    stop();
-    if (m_impl && m_impl->thread && m_impl->thread != QThread::currentThread()) {
-        m_impl->thread->wait();
-    }
+    m_alive.invalidate();
+    m_impl.reset();
 }
 
 QString SettingsMirror::setting(const QString &key, const QString &fallback) const
@@ -353,39 +386,55 @@ bool SettingsMirror::setSetting(const QString &key, const QString &value)
         ++m_impl->state->revision;
         // Queue while holding the edit lock, so stop/flush cannot overtake an
         // accepted edit's scheduling from a different thread.
-        QMetaObject::invokeMethod(m_impl->worker, [worker = m_impl->worker] { worker->schedule(); }, Qt::QueuedConnection);
+        auto *worker = m_impl->worker.get();
+        m_impl->workerLoop.post([worker]() { worker->schedule(); });
     }
-    emit changed(key, value, false);
+    changed(key, value, false);
     return true;
 }
 
 void SettingsMirror::persistSetting(const QString &key, const QString &value,
                                     QObject *context, std::function<void(bool, QString)> done)
 {
-    QPointer<QObject> recipient(context ? context : this);
-    QPointer<SettingsMirror> owner(this);
+    auto *ownerLoop = m_impl->state->ownerLoop;
+    const auto ownerAlive = m_alive.token();
     if (key.isEmpty()) {
-        if (recipient && done) {
-            QMetaObject::invokeMethod(recipient, [recipient, done = std::move(done)] {
-                if (recipient && done) done(false, QStringLiteral("Setting key is empty."));
-            }, Qt::QueuedConnection);
+        if (done) {
+            if (context != nullptr) {
+                muzaiten::core::postToQtContext(context, *ownerLoop, [done = std::move(done)]() mutable {
+                    done(false, QStringLiteral("Setting key is empty."));
+                });
+            } else {
+                muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [done = std::move(done)]() mutable {
+                    done(false, QStringLiteral("Setting key is empty."));
+                });
+            }
         }
         return;
     }
     std::unique_lock guard(m_impl->state->lock);
     if (m_impl->state->stopping) {
-        if (recipient && done) {
-            QMetaObject::invokeMethod(recipient, [recipient, done = std::move(done)] {
-                if (recipient && done) done(false, QStringLiteral("Settings store is shutting down."));
-            }, Qt::QueuedConnection);
+        if (done) {
+            if (context != nullptr) {
+                muzaiten::core::postToQtContext(context, *ownerLoop, [done = std::move(done)]() mutable {
+                    done(false, QStringLiteral("Settings store is shutting down."));
+                });
+            } else {
+                muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [done = std::move(done)]() mutable {
+                    done(false, QStringLiteral("Settings store is shutting down."));
+                });
+            }
         }
         return;
     }
     const std::uint64_t mySeq = ++m_impl->state->editSeq;
     m_impl->state->keyEditSeq.insert(key, mySeq);
     const auto queuedRevision = m_impl->state->revision;
-    QMetaObject::invokeMethod(m_impl->worker,
-        [worker = m_impl->worker, state = m_impl->state, owner, recipient, key, value, mySeq, queuedRevision,
+    auto *worker = m_impl->worker.get();
+    auto state = m_impl->state;
+    auto *owner = this;
+    m_impl->workerLoop.post(
+        [worker, state, owner, ownerAlive, ownerLoop, context, key, value, mySeq, queuedRevision,
          done = std::move(done)]() mutable {
             QString error;
             bool alreadySupersededOnDisk = false;
@@ -418,26 +467,31 @@ void SettingsMirror::persistSetting(const QString &key, const QString &value,
                     state->persisted = committedRevision;
                 }
             }
-            if (owner) {
-                QMetaObject::invokeMethod(owner, [owner, key, value, committedRevision, ok, appliedToMemory, error] {
-                    if (!owner) return;
+            if (ownerAlive.alive()) {
+                muzaiten::native::postGuarded(*ownerLoop, ownerAlive,
+                                              [owner, key, value, committedRevision, ok, appliedToMemory, error]() {
                     if (ok) {
                         if (appliedToMemory) {
-                            emit owner->changed(key, value, false);
+                            owner->changed(key, value, false);
                         }
-                        emit owner->persisted(committedRevision);
+                        owner->persisted(committedRevision);
                     } else {
-                        emit owner->writeFailed(committedRevision, error);
+                        owner->writeFailed(committedRevision, error);
                     }
-                }, Qt::QueuedConnection);
+                });
             }
-            if (recipient && done) {
-                QMetaObject::invokeMethod(recipient, [recipient, ok, error, done = std::move(done)] {
-                    if (recipient && done) done(ok, error);
-                }, Qt::QueuedConnection);
+            if (done) {
+                if (context != nullptr) {
+                    muzaiten::core::postToQtContext(context, *ownerLoop, [ok, error, done = std::move(done)]() mutable {
+                        done(ok, error);
+                    });
+                } else {
+                    muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [ok, error, done = std::move(done)]() mutable {
+                        done(ok, error);
+                    });
+                }
             }
-        },
-        Qt::QueuedConnection);
+        });
 }
 
 bool SettingsMirror::removeSetting(const QString &key)
@@ -451,14 +505,24 @@ bool SettingsMirror::removeSetting(const QString &key)
         m_impl->state->pending.insert(key, PendingEdit{std::nullopt, seq});
         m_impl->state->keyEditSeq.insert(key, seq);
         ++m_impl->state->revision;
-        QMetaObject::invokeMethod(m_impl->worker, [worker = m_impl->worker] { worker->schedule(); }, Qt::QueuedConnection);
+        auto *worker = m_impl->worker.get();
+        m_impl->workerLoop.post([worker]() { worker->schedule(); });
     }
-    emit changed(key, {}, true);
+    changed(key, {}, true);
     return true;
 }
 
-Async::Revision SettingsMirror::revision() const { std::shared_lock guard(m_impl->state->lock); return m_impl->state->revision; }
-Async::Revision SettingsMirror::persistedRevision() const { std::shared_lock guard(m_impl->state->lock); return m_impl->state->persisted; }
+Async::Revision SettingsMirror::revision() const
+{
+    std::shared_lock guard(m_impl->state->lock);
+    return m_impl->state->revision;
+}
+
+Async::Revision SettingsMirror::persistedRevision() const
+{
+    std::shared_lock guard(m_impl->state->lock);
+    return m_impl->state->persisted;
+}
 
 bool SettingsMirror::disableAutoCheckpoint()
 {
@@ -466,14 +530,18 @@ bool SettingsMirror::disableAutoCheckpoint()
     if (m_impl->state->stopping) return false;
     m_impl->state->autoCheckpointDisabled = true;
     const auto revision = m_impl->state->revision;
-    const QPointer<SettingsMirror> owner(this);
-    QMetaObject::invokeMethod(m_impl->worker, [worker = m_impl->worker, owner, revision] {
+    auto *worker = m_impl->worker.get();
+    auto *owner = this;
+    auto *ownerLoop = m_impl->state->ownerLoop;
+    const auto ownerAlive = m_alive.token();
+    m_impl->workerLoop.post([worker, owner, ownerLoop, ownerAlive, revision]() {
         QString error;
-        if (!worker->applyPolicy(error) && owner)
-            QMetaObject::invokeMethod(owner, [owner, revision, error] {
-                if (owner) emit owner->writeFailed(revision, error);
-            }, Qt::QueuedConnection);
-    }, Qt::QueuedConnection);
+        if (!worker->applyPolicy(error) && ownerAlive.alive()) {
+            muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [owner, revision, error]() {
+                owner->writeFailed(revision, error);
+            });
+        }
+    });
     return true;
 }
 
@@ -481,40 +549,72 @@ void SettingsMirror::flush(QObject *context, std::function<void(bool)> done)
 {
     std::unique_lock guard(m_impl->state->lock);
     const auto revision = m_impl->state->revision;
-    QPointer<QObject> recipient(context ? context : this);
-    QPointer<SettingsMirror> owner(this);
+    auto *ownerLoop = m_impl->state->ownerLoop;
+    const auto ownerAlive = m_alive.token();
     if (m_impl->state->stopping) {
-        if (recipient) QMetaObject::invokeMethod(recipient, [done = std::move(done)] { if (done) done(false); }, Qt::QueuedConnection);
+        if (done) {
+            if (context != nullptr) {
+                muzaiten::core::postToQtContext(context, *ownerLoop, [done = std::move(done)]() mutable {
+                    done(false);
+                });
+            } else {
+                muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [done = std::move(done)]() mutable {
+                    done(false);
+                });
+            }
+        }
         return;
     }
-    QMetaObject::invokeMethod(m_impl->worker, [worker = m_impl->worker, recipient, owner, revision, done = std::move(done)]() mutable {
+    auto *worker = m_impl->worker.get();
+    auto *owner = this;
+    m_impl->workerLoop.post([worker, owner, ownerLoop, ownerAlive, context, revision, done = std::move(done)]() mutable {
         const bool ok = worker->drain();
-        if (owner) QMetaObject::invokeMethod(owner, [owner, revision, ok] { if (owner) emit owner->flushFinished(revision, ok); }, Qt::QueuedConnection);
-        if (recipient) QMetaObject::invokeMethod(recipient, [recipient, ok, done = std::move(done)] { if (recipient && done) done(ok); }, Qt::QueuedConnection);
-    }, Qt::QueuedConnection);
+        if (ownerAlive.alive()) {
+            muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [owner, revision, ok]() {
+                owner->flushFinished(revision, ok);
+            });
+        }
+        if (done) {
+            if (context != nullptr) {
+                muzaiten::core::postToQtContext(context, *ownerLoop, [ok, done = std::move(done)]() mutable {
+                    done(ok);
+                });
+            } else {
+                muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [ok, done = std::move(done)]() mutable {
+                    done(ok);
+                });
+            }
+        }
+    });
 }
 
 void SettingsMirror::releaseCacheMemory()
 {
     std::shared_lock guard(m_impl->state->lock);
     if (m_impl->state->stopping || m_impl->state->stopped) return;
-    QMetaObject::invokeMethod(m_impl->worker, [worker = m_impl->worker] {
+    auto *worker = m_impl->worker.get();
+    m_impl->workerLoop.post([worker]() {
         worker->shrinkMemory();
-    }, Qt::QueuedConnection);
+    });
 }
 
 void SettingsMirror::stop()
 {
     std::unique_lock guard(m_impl->state->lock);
     if (m_impl->state->stopped) {
-        QMetaObject::invokeMethod(this, [this] { emit stopped(); }, Qt::QueuedConnection);
+        auto *owner = this;
+        muzaiten::native::postGuarded(*m_impl->state->ownerLoop, m_alive.token(), [owner]() {
+            owner->stopped();
+        });
         return;
     }
     if (m_impl->state->stopping) return;
     m_impl->state->stopping = true;
-    QMetaObject::invokeMethod(m_impl->worker, [worker = m_impl->worker, thread = m_impl->thread] {
+    auto *worker = m_impl->worker.get();
+    auto *workerLoop = &m_impl->workerLoop;
+    m_impl->workerLoop.post([worker, workerLoop]() {
         worker->drain();
         worker->closeDb();
-        if (thread) thread->quit();
-    }, Qt::QueuedConnection);
+        workerLoop->quit();
+    });
 }

@@ -3,6 +3,7 @@
 #include "db/Database.h"
 #include "db/SqlUtil.h"
 #include "search/IndexCache.h"
+#include "core/QtEventLoopBridge.h"
 #include "search/SearchWorker.h"
 
 #include <QCoreApplication>
@@ -15,6 +16,7 @@
 #include <QtTest>
 
 #include <atomic>
+#include <future>
 #include <memory>
 
 using namespace Search;
@@ -47,13 +49,33 @@ class WorkerObserver : public QObject {
 public:
     explicit WorkerObserver(SearchWorker *worker)
     {
-        connect(worker, &SearchWorker::cacheDecision, this, &WorkerObserver::cacheDecision, Qt::QueuedConnection);
-        connect(worker, &SearchWorker::indexLoaded, this, &WorkerObserver::indexLoaded, Qt::QueuedConnection);
-        connect(worker, &SearchWorker::indexGrew, this, &WorkerObserver::indexGrew, Qt::QueuedConnection);
-        connect(worker, &SearchWorker::indexRefreshing, this, &WorkerObserver::indexRefreshing, Qt::QueuedConnection);
-        connect(worker, &SearchWorker::indexRefreshed, this, &WorkerObserver::indexRefreshed, Qt::QueuedConnection);
-        connect(worker, &SearchWorker::resultsReady, this, &WorkerObserver::resultsReady, Qt::QueuedConnection);
-        connect(worker, &SearchWorker::cacheWriteFinished, this, &WorkerObserver::cacheWriteFinished, Qt::QueuedConnection);
+        auto *loop = &muzaiten::core::currentOrQtBridgedEventLoop();
+        const auto token = m_alive.token();
+        m_conns.push_back(worker->cacheDecision.connectScoped(token, [this, loop, token](QString reason, qint64 rev) {
+            muzaiten::native::postGuarded(*loop, token, [this, reason = std::move(reason), rev]() {
+                emit cacheDecision(reason, rev);
+            });
+        }));
+        m_conns.push_back(worker->indexLoaded.connectScoped(token, [this, loop, token](int count) {
+            muzaiten::native::postGuarded(*loop, token, [this, count]() { emit indexLoaded(count); });
+        }));
+        m_conns.push_back(worker->indexGrew.connectScoped(token, [this, loop, token](int count) {
+            muzaiten::native::postGuarded(*loop, token, [this, count]() { emit indexGrew(count); });
+        }));
+        m_conns.push_back(worker->indexRefreshing.connectScoped(token, [this, loop, token]() {
+            muzaiten::native::postGuarded(*loop, token, [this]() { emit indexRefreshing(); });
+        }));
+        m_conns.push_back(worker->indexRefreshed.connectScoped(token, [this, loop, token](int count) {
+            muzaiten::native::postGuarded(*loop, token, [this, count]() { emit indexRefreshed(count); });
+        }));
+        m_conns.push_back(worker->resultsReady.connectScoped(token, [this, loop, token](quint64 queryId, QVector<Search::ScoredResult> results, int total, int hidden) {
+            muzaiten::native::postGuarded(*loop, token, [this, queryId, results = std::move(results), total, hidden]() mutable {
+                emit resultsReady(queryId, std::move(results), total, hidden);
+            });
+        }));
+        m_conns.push_back(worker->cacheWriteFinished.connectScoped(token, [this, loop, token](bool published) {
+            muzaiten::native::postGuarded(*loop, token, [this, published]() { emit cacheWriteFinished(published); });
+        }));
     }
 
 signals:
@@ -64,37 +86,68 @@ signals:
     void indexRefreshed(int count);
     void resultsReady(quint64 queryId, QVector<Search::ScoredResult> results, int total, int hidden);
     void cacheWriteFinished(bool published);
+
+private:
+    muzaiten::native::AliveGuard m_alive;
+    std::vector<muzaiten::native::ScopedConnection> m_conns;
 };
 
 class WorkerThread {
 public:
     explicit WorkerThread(const QString &path, std::shared_ptr<WriterGate> gate = {})
-        : gate(std::move(gate)), worker(new SearchWorker(StoreFixtureFile::at(path), nullptr, this->gate ? this->gate->writer()
-                                                                                : SearchWorker::CacheWriter{}))
+        : gate(std::move(gate))
+        , workerOwned(std::make_unique<SearchWorker>(
+              StoreFixtureFile::at(path),
+              this->gate ? this->gate->writer() : SearchWorker::CacheWriter{},
+              std::shared_ptr<const muzaiten::domain::CorePath>{}, &loop))
+        , worker(workerOwned.get())
         , observer(worker)
+        , thread([this]() {
+            loop.run();
+            workerOwned.reset();
+        })
     {
-        worker->moveToThread(&thread);
-        QObject::connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
-        thread.start();
     }
 
     ~WorkerThread()
     {
-        QMetaObject::invokeMethod(worker, "clearIndex", Qt::BlockingQueuedConnection);
+        if (worker != nullptr) {
+            sync([this]() { worker->clearIndex(); });
+        }
         if (gate) gate->release.release(100);
-        thread.quit();
-        thread.wait();
+        loop.post([this]() {
+            workerOwned.reset();
+            worker = nullptr;
+            loop.quit();
+        });
+        if (thread.joinable()) thread.join();
+    }
+
+    void sync(std::function<void()> fn)
+    {
+        std::promise<void> p;
+        auto f = p.get_future();
+        loop.post([fn = std::move(fn), p = std::move(p)]() mutable {
+            if (fn) fn();
+            p.set_value();
+        });
+        f.wait();
     }
 
     void build(bool force = false)
     {
-        QMetaObject::invokeMethod(worker, force ? "rebuildIndex" : "buildIndex", Qt::QueuedConnection);
+        worker->post([w = worker, force]() {
+            if (force) w->rebuildIndex();
+            else w->buildIndex();
+        });
     }
 
     std::shared_ptr<WriterGate> gate;
+    muzaiten::native::EventLoop loop;
+    std::unique_ptr<SearchWorker> workerOwned;
     SearchWorker *worker;
     WorkerObserver observer;
-    QThread thread;
+    std::jthread thread;
 };
 
 QByteArray bytes(const QString &path)
@@ -189,7 +242,7 @@ private slots:
             QSignalSpy finished(&running.observer, &WorkerObserver::cacheWriteFinished);
             QElapsedTimer queryTimer;
             qint64 queryNs = -1;
-            connect(running.worker, &SearchWorker::indexLoaded, &running.observer, [&running, &queryTimer] {
+            connect(&running.observer, &WorkerObserver::indexLoaded, &running.observer, [&running, &queryTimer] {
                 queryTimer.start();
                 running.worker->submitQuery(1, QStringLiteral("original"), false);
             });
@@ -308,7 +361,7 @@ private slots:
         running.build();
         QTRY_VERIFY(gate->entered.available() > 0);
         QVERIFY(gate->entered.tryAcquire());
-        QMetaObject::invokeMethod(running.worker, "clearIndex", Qt::BlockingQueuedConnection);
+        running.sync([&] { running.worker->clearIndex(); });
         running.worker->submitQuery(1, QStringLiteral("original"), false);
         QTRY_COMPARE(results.count(), 1);
         QCOMPARE(results.first().at(2).toInt(), 0);
@@ -325,10 +378,10 @@ private slots:
         QSignalSpy grew(&running.observer, &WorkerObserver::indexGrew);
         QSignalSpy loaded(&running.observer, &WorkerObserver::indexLoaded);
         QSignalSpy results(&running.observer, &WorkerObserver::resultsReady);
-        connect(running.worker, &SearchWorker::indexGrew, running.worker, [&running] {
+        auto grewConn = running.worker->indexGrew.connectScoped([&running](int) {
             running.worker->clearIndex();
             running.worker->submitQuery(1, QStringLiteral("original"), false);
-        }, Qt::DirectConnection);
+        });
         running.build();
         QTRY_COMPARE(results.count(), 1);
         QCOMPARE(grew.count(), 1);
@@ -355,25 +408,24 @@ private slots:
         QSemaphore clearPosted;
         std::unique_ptr<QThread> poster(QThread::create([&] {
             secondBatchQueued.acquire();
-            QMetaObject::invokeMethod(running.worker, "clearIndex", Qt::QueuedConnection);
+            running.worker->post([w = running.worker] { w->clearIndex(); });
             clearPosted.release();
         }));
         poster->start();
         int batches = 0;
-        const auto connection = connect(running.worker, &SearchWorker::indexGrew, running.worker, [&] {
+        auto connection = running.worker->indexGrew.connectScoped([&](int) {
             if (++batches == 1) {
                 // Runs after this batch's handler returns, by which point the
                 // second batch's read is already queued.
-                QMetaObject::invokeMethod(running.worker, [&] { secondBatchQueued.release(); },
-                                          Qt::QueuedConnection);
+                running.worker->post([&] { secondBatchQueued.release(); });
             } else {
                 clearPosted.acquire(); // the clear precedes any third batch in the queue
             }
-        }, Qt::DirectConnection);
+        });
         running.build();
         QVERIFY(poster->wait(30000));
-        QMetaObject::invokeMethod(running.worker, [] {}, Qt::BlockingQueuedConnection);
-        disconnect(connection);
+        running.sync({});
+        connection.disconnect();
         running.worker->submitQuery(1, QStringLiteral("original"), false);
         QTRY_COMPARE(results.count(), 1);
         QCOMPARE(results.first().at(2).toInt(), 0);
@@ -398,15 +450,19 @@ private slots:
                                               const QVector<SearchRecord> &, const std::function<bool()> &) {
             return std::unique_ptr<IndexCache::PreparedWrite>{};
         };
-        SearchWorker worker(StoreFixtureFile::at(dbPath()), nullptr, failing);
-        QSignalSpy finished(&worker, &SearchWorker::cacheWriteFinished);
-        QSignalSpy results(&worker, &SearchWorker::resultsReady);
+        SearchWorker worker(StoreFixtureFile::at(dbPath()), failing);
+        QVector<bool> finished;
+        QVector<int> results;
+        auto finConn = worker.cacheWriteFinished.connectScoped([&](bool pub) { finished.push_back(pub); });
+        auto resConn = worker.resultsReady.connectScoped([&](quint64, QVector<Search::ScoredResult>, int total, int) {
+            results.push_back(total);
+        });
         worker.buildIndex();
         QTRY_COMPARE(finished.count(), 1);
-        QVERIFY(!finished.first().first().toBool());
+        QVERIFY(!finished.first());
         worker.submitQuery(1, QStringLiteral("original"), false);
         QTRY_COMPARE(results.count(), 1);
-        QCOMPARE(results.first().at(2).toInt(), 1);
+        QCOMPARE(results.first(), 1);
         QVERIFY(!IndexCache::read(cachePath()).ok);
     }
 
@@ -424,10 +480,11 @@ private slots:
             canceled.store(true);
             return prepared;
         };
-        auto worker = std::make_unique<SearchWorker>(StoreFixtureFile::at(dbPath()), nullptr, writer);
-        QSignalSpy loaded(worker.get(), &SearchWorker::indexLoaded);
+        auto worker = std::make_unique<SearchWorker>(StoreFixtureFile::at(dbPath()), writer);
+        int loadedCount = 0;
+        auto loadConn = worker->indexLoaded.connectScoped([&](int) { ++loadedCount; });
         worker->buildIndex();
-        QTRY_COMPARE(loaded.count(), 1);
+        QTRY_COMPARE(loadedCount, 1);
         QTRY_VERIFY(entered.available() > 0);
         QVERIFY(entered.tryAcquire());
         worker.reset();
@@ -455,12 +512,12 @@ private slots:
         int refreshStarts = 0;
         int prebuildDuringFollowup = -1;
         int midstreamDuringFollowup = -1;
-        connect(running.worker, &SearchWorker::resultsReady, running.worker,
+        auto resConn = running.worker->resultsReady.connectScoped(
                 [&](quint64 queryId, const QVector<Search::ScoredResult> &, int total, int) {
             if (queryId == 101) prebuildDuringFollowup = total;
             if (queryId == 102) midstreamDuringFollowup = total;
-        }, Qt::DirectConnection);
-        connect(running.worker, &SearchWorker::indexRefreshing, running.worker, [&] {
+        });
+        auto refConn = running.worker->indexRefreshing.connectScoped([&] {
             ++refreshStarts;
             if (refreshStarts == 1) {
                 // Worker snapshot is already pinned at rev 2; commit rev 3 now.
@@ -477,7 +534,7 @@ private slots:
                 running.worker->submitQuery(102, QStringLiteral("midstream"), false);
                 running.worker->runQuery(102, QStringLiteral("midstream"), false);
             }
-        }, Qt::DirectConnection);
+        });
 
         running.build();
         QTRY_COMPARE(refreshed.count(), 2);
@@ -689,9 +746,9 @@ private slots:
 
         // Queue a persistent rating edit immediately on indexRefreshing, while
         // the background refresh stream is in flight.
-        QObject::connect(worker.worker, &SearchWorker::indexRefreshing, worker.worker, [&worker, path = m_track.path] {
+        auto refConn = worker.worker->indexRefreshing.connectScoped([&worker, path = m_track.path] {
             worker.worker->updateTrackRating(path, 80, {}, /*persistCache=*/true);
-        }, Qt::DirectConnection);
+        });
 
         worker.build();
         QTRY_COMPARE_WITH_TIMEOUT(loaded.count(), 1, 15000);
@@ -727,7 +784,7 @@ private slots:
         const int beforeTotal = results.last().at(2).toInt();
         QVERIFY(beforeTotal > 0);
 
-        QMetaObject::invokeMethod(worker.worker, &SearchWorker::releaseIdleMemory, Qt::BlockingQueuedConnection);
+        worker.sync([&worker]() { worker.worker->releaseIdleMemory(); });
 
         worker.worker->submitQuery(2, QStringLiteral("Sigur"), false);
         QTRY_COMPARE_WITH_TIMEOUT(results.count(), 2, 5000);

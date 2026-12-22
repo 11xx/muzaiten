@@ -4,10 +4,7 @@
 
 namespace muzaiten::p4 {
 
-ContractFakeBackend::ContractFakeBackend(QObject *parent)
-    : PlaybackBackend(parent)
-{
-}
+ContractFakeBackend::ContractFakeBackend() = default;
 
 void ContractFakeBackend::setProfile(const PlaybackProfile &profile)
 {

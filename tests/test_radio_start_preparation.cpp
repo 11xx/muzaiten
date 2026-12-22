@@ -945,16 +945,13 @@ private slots:
             core.m_radioPreparationBeforeCommitHook = {};
             const Track freshSentinel = sentinelQueue(core);
             bool stalledOnActivate = false;
-            const QMetaObject::Connection stallConn = QObject::connect(
-                core.player(), &PlayerCore::radioActiveChanged, &core,
+            const auto stallConn = core.player()->radioActiveChanged.connectScoped(
                 [&stalledOnActivate](bool active) {
                     if (active && !stalledOnActivate) {
                         stalledOnActivate = true;
                         QThread::msleep(220);
                     }
-                },
-                Qt::DirectConnection);
-            const auto cleanupConn = qScopeGuard([&] { QObject::disconnect(stallConn); });
+                });
 
             muzaiten::test::NativeTestSocket socket;
             socket.connectToServer(serverPath);

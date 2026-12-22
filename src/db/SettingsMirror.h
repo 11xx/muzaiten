@@ -1,24 +1,29 @@
 #pragma once
 
 #include "core/AsyncResult.h"
+#include "native/Signal.h"
 
 #include <QHash>
-#include <QObject>
 #include <QString>
 #include <QStringList>
 #include <functional>
 #include <memory>
 
+class QObject;
+
 // One shared cache and write queue per canonical database path and table.
 // The application is the sole settings writer. An accepted edit is immediately
 // visible to every facade; persisted/flushFinished report durable completion.
-class SettingsMirror final : public QObject {
-    Q_OBJECT
+class SettingsMirror final {
 public:
     enum class Table { State, Library };
     static std::shared_ptr<SettingsMirror> acquire(const QString &path, Table table,
                                                    QHash<QString, QString> initialValues);
-    ~SettingsMirror() override;
+    ~SettingsMirror();
+
+    SettingsMirror(const SettingsMirror &) = delete;
+    SettingsMirror &operator=(const SettingsMirror &) = delete;
+
     QString setting(const QString &key, const QString &fallback = {}) const;
     QStringList settingKeys(const QString &prefix = {}) const;
     bool setSetting(const QString &key, const QString &value);
@@ -37,15 +42,17 @@ public:
     void releaseCacheMemory();
     void stop();
 
-signals:
-    void changed(QString key, QString value, bool removed);
-    void persisted(quint64 revision);
-    void writeFailed(quint64 revision, QString error);
-    void flushFinished(quint64 revision, bool ok);
-    void stopped();
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
+    muzaiten::native::Signal<QString, QString, bool> changed;
+    muzaiten::native::Signal<quint64> persisted;
+    muzaiten::native::Signal<quint64, QString> writeFailed;
+    muzaiten::native::Signal<quint64, bool> flushFinished;
+    muzaiten::native::Signal<> stopped;
 
 private:
     SettingsMirror(QString path, Table table, QHash<QString, QString> values);
     class Impl;
+    muzaiten::native::AliveGuard m_alive;
     std::unique_ptr<Impl> m_impl;
 };

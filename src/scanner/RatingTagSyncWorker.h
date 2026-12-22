@@ -4,8 +4,8 @@
 
 #include "core/Track.h"
 #include "fs/LinkRoot.h"
+#include "native/Signal.h"
 
-#include <QObject>
 #include <QMetaType>
 #include <QString>
 #include <QVector>
@@ -42,24 +42,21 @@ struct RatingTagSyncSummary {
 
 Q_DECLARE_METATYPE(RatingTagSyncSummary)
 
-class RatingTagSyncWorker final : public QObject {
-    Q_OBJECT
-
+class RatingTagSyncWorker final {
 public:
     explicit RatingTagSyncWorker(StoreFile databasePath, RatingTagSyncRequest request);
 
-public slots:
     void run();
     void cancel();
 
-signals:
-    void progress(int checked, int total, const QString &path);
-    void finished(RatingTagSyncSummary summary, QString error);
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
+    muzaiten::native::Signal<int, int, const QString &> progress;
+    muzaiten::native::Signal<RatingTagSyncSummary, QString> finished;
 
 private:
     StoreFile m_databasePath;
     RatingTagSyncRequest m_request;
-    // Written by cancel() (potentially from another thread) and read by run();
-    // atomic to avoid a data race, matching ScanPipeline::m_cancel.
     std::atomic_bool m_cancel = false;
+    muzaiten::native::AliveGuard m_alive;
 };

@@ -3,9 +3,9 @@
 #include "core/ScanRoot.h"
 #include "core/Track.h"
 #include "core/TrackFingerprint.h"
+#include "native/Signal.h"
 
 #include <QHash>
-#include <QObject>
 #include <QStringList>
 
 #include <expected>
@@ -17,8 +17,7 @@ class ScanPipeline;
 
 // Reads and commits for a single selected scan store. The root and the paths
 // within it locate files. They do not assign identities to music or occurrences.
-class ScanStore : public QObject {
-    Q_OBJECT
+class ScanStore {
 public:
     enum class Kind { Directory, MetadataFill };
     struct Run {
@@ -29,7 +28,13 @@ public:
         QString priorityDirectory;
     };
 
-    using QObject::QObject;
+    ScanStore() = default;
+    virtual ~ScanStore() = default;
+
+    ScanStore(const ScanStore &) = delete;
+    ScanStore &operator=(const ScanStore &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     virtual QVector<ScanRoot> enabledRoots() const = 0;
     virtual QStringList pendingPaths(const QString &directory, int limit) const = 0;
@@ -65,16 +70,19 @@ public:
     virtual void shutdown() = 0;
     virtual bool isStopped() const = 0;
 
-signals:
-    void stopped();
-    void placeholdersCommitted(quint64 run, qsizetype rows);
-    void tracksCommitted(quint64 run, QVector<Track> tracks);
-    void missingCommitted(QStringList paths);
-    void presentCommitted(QStringList paths);
-    void playlistsChanged();
-    void failed(quint64 run, QString error);
-    void bindingNotice(QString message);
+    muzaiten::native::Signal<> stopped;
+    muzaiten::native::Signal<quint64, qsizetype> placeholdersCommitted;
+    muzaiten::native::Signal<quint64, QVector<Track>> tracksCommitted;
+    muzaiten::native::Signal<QStringList> missingCommitted;
+    muzaiten::native::Signal<QStringList> presentCommitted;
+    muzaiten::native::Signal<> playlistsChanged;
+    muzaiten::native::Signal<quint64, QString> failed;
+    muzaiten::native::Signal<QString> bindingNotice;
+
+protected:
+    void invalidateAlive() noexcept { m_alive.invalidate(); }
 
 private:
     quint64 m_lastRun = 0;
+    muzaiten::native::AliveGuard m_alive;
 };

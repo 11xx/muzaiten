@@ -1,8 +1,7 @@
 #include "playback/PipeWireStreamWatch.h"
 
+#include "core/QtEventLoopBridge.h"
 #include "playback/AudioDeviceControl.h"
-
-#include <QMetaObject>
 
 #ifdef MUZAITEN_HAVE_PIPEWIRE
 
@@ -37,6 +36,8 @@ uint32_t idProperty(const spa_dict *props, const char *key)
 
 struct PipeWireStreamWatch::Impl {
     PipeWireStreamWatch *owner = nullptr;
+    muzaiten::native::EventLoop *eventLoop = nullptr;
+    muzaiten::native::AliveToken alive;
     quint64 run = 0;
     std::string streamName;
     pw_thread_loop *loop = nullptr;
@@ -83,11 +84,13 @@ struct PipeWireStreamWatch::Impl {
         // Delivered on the owner's thread; dropped if the owner is gone or this
         // run has ended there in the meantime.
         PipeWireStreamWatch *target = owner;
-        QMetaObject::invokeMethod(target, [target, route, run = run]() {
-            if (run == target->m_run) {
-                emit target->linkedSinkChanged(route);
-            }
-        }, Qt::QueuedConnection);
+        if (eventLoop != nullptr) {
+            muzaiten::native::postGuarded(*eventLoop, alive, [target, route, run = run]() {
+                if (run == target->m_run) {
+                    target->linkedSinkChanged(route);
+                }
+            });
+        }
     }
 
     static void onGlobal(void *data, uint32_t id, uint32_t, const char *type, uint32_t, const spa_dict *props)
@@ -171,6 +174,8 @@ bool PipeWireStreamWatch::start(const QString &nodeName)
     initializePipeWire();
     d = std::make_unique<Impl>();
     d->owner = this;
+    d->eventLoop = m_loop;
+    d->alive = m_alive.token();
     d->run = ++m_run;
     d->streamName = nodeName.toStdString();
     d->loop = pw_thread_loop_new("muzaiten-route", nullptr);
@@ -317,12 +322,13 @@ bool PipeWireStreamWatch::moveTo(const QString &sinkName)
 
 #endif
 
-PipeWireStreamWatch::PipeWireStreamWatch(QObject *parent)
-    : QObject(parent)
+PipeWireStreamWatch::PipeWireStreamWatch(muzaiten::native::EventLoop *loop)
+    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
 {
 }
 
 PipeWireStreamWatch::~PipeWireStreamWatch()
 {
+    m_alive.invalidate();
     stop();
 }

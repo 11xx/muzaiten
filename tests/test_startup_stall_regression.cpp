@@ -40,9 +40,8 @@
 namespace {
 
 class StubPlaybackBackend final : public PlaybackBackend {
-    Q_OBJECT
 public:
-    explicit StubPlaybackBackend(QObject *parent = nullptr) : PlaybackBackend(parent) {}
+    StubPlaybackBackend() = default;
     void setProfile(const PlaybackProfile &) override {}
     void play(const QString &) override {}
     void loadPaused(const QString &) override {}
@@ -441,7 +440,7 @@ private slots:
         });
         qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
 
-        GStreamerPlaybackBackend backend(nullptr, GStreamerPlaybackBackend::InitPolicy::Lazy);
+        GStreamerPlaybackBackend backend(GStreamerPlaybackBackend::InitPolicy::Lazy);
         QCOMPARE(backend.isOutputInitialized(), false);
 
         PlaybackProfile profile;

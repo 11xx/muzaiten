@@ -1,4 +1,5 @@
 #include "AudioDeviceFixtures.h"
+#include "NativeSignalSpy.h"
 
 #include <QElapsedTimer>
 #include <QFile>
@@ -195,7 +196,7 @@ private slots:
         // A device-node change forgets the reused answer at once and
         // announces the change once PipeWire had time to catch up.
         graph.cards = {{42, 5, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
-        QSignalSpy changed(&resolver, &DirectDeviceResolver::cardsChanged);
+        muzaiten::test::NativeSignalSpy changed(resolver.cardsChanged);
         resolver.handleDeviceNodesChanged();
         QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QString()).hwPath, QStringLiteral("hw:5"));
         QTRY_COMPARE_WITH_TIMEOUT(changed.count(), 1, 3000);

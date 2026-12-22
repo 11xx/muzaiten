@@ -407,7 +407,7 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
         refreshServiceRouting(true);
     }, Qt::DirectConnection);
     if (const auto mirror = settings.mirror()) {
-        QObject::connect(mirror.get(), &SettingsMirror::changed, q, [this](const QString &key) {
+        mirror->changed.connect(alive.token(), [this](const QString &key, const QString &, bool) {
             if (key.startsWith(ServiceRoutingTable::settingPrefix))
                 refreshServiceRouting(true);
         });
@@ -435,7 +435,7 @@ bool ExtensionHost::Impl::autoEnabled(const QString &id) const
 bool ExtensionHost::Impl::mediaBusy(const Entry &entry) const
 {
     return !entry.mediaResolves.isEmpty() || !entry.leases.isEmpty() || !entry.readReservations.isEmpty()
-        || (player && player->usesExtensionForPlayback(entry.manifest.status.id));
+        || (player != nullptr && playerAlive && player->usesExtensionForPlayback(entry.manifest.status.id));
 }
 
 void ExtensionHost::Impl::scheduleAutoUpdate()

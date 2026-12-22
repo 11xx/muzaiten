@@ -2,12 +2,11 @@
 
 #include "app/StoreFile.h"
 #include "core/AsyncResult.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 
 // Background worker that owns the search index and runs queries off the GUI
-// thread.  Lives on its own QThread (same pattern as MpdImportWorker).
-//
-// Thread affinity: all slots execute on the worker thread (via queued
-// connections).  All signals are queued back to the GUI thread.
+// thread. Lives on its own EventLoop thread.
 
 #include "search/ResultRanker.h"
 #include "search/Exclusion.h"
@@ -17,7 +16,6 @@
 #include "search/SearchQuery.h"
 #include "search/SearchSource.h"
 
-#include <QObject>
 #include <QString>
 #include <QVector>
 #include <atomic>
@@ -27,8 +25,8 @@
 #include <thread>
 
 class Database;
+class QObject;
 class TrackSearchCursor;
-class QTimerEvent;
 
 namespace muzaiten::domain { class CorePath; class CoreStore; }
 
@@ -45,17 +43,29 @@ struct DetailedQueryResult {
     bool narrowingCacheHit = false;
 };
 
-class SearchWorker : public QObject {
-    Q_OBJECT
+class SearchWorker {
 public:
     using CacheWriter = std::function<std::unique_ptr<IndexCache::PreparedWrite>(
         const QString &, const CacheSignature &, const QVector<SearchRecord> &,
         const std::function<bool()> &)>;
     using DetailedQueryCallback = std::function<void(DetailedQueryResult)>;
+
     // The writer runs on the persistence thread and must honor cancellation.
-    explicit SearchWorker(const StoreFile &dbPath, QObject *parent = nullptr, CacheWriter writer = {},
-        std::shared_ptr<const muzaiten::domain::CorePath> core = {});
-    ~SearchWorker() override;
+    explicit SearchWorker(const StoreFile &dbPath, CacheWriter writer = {},
+        std::shared_ptr<const muzaiten::domain::CorePath> core = {},
+        muzaiten::native::EventLoop *loop = nullptr);
+    ~SearchWorker();
+
+    SearchWorker(const SearchWorker &) = delete;
+    SearchWorker &operator=(const SearchWorker &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+    [[nodiscard]] muzaiten::native::EventLoop &eventLoop() const noexcept { return *m_loop; }
+
+    // Posts a task onto the worker's event loop, guarded by aliveToken().
+    void post(muzaiten::native::EventLoop::Task fn);
+    void requestInterruption() { m_interrupted.store(true, std::memory_order_release); }
+
     // Thread-safe submission: queued queries superseded before execution are skipped.
     void supersedeBuild() { ++m_scopeEpoch; }
     void setReadBudgets(SelectedSearchSource::Budgets budgets);
@@ -66,23 +76,17 @@ public:
     void submitDetailedQuery(quint64 queryId, const QString &queryString, bool fuzzyMode,
                              QObject *receiver, DetailedQueryCallback callback);
 
-public slots:
     // Rebuild the index from the database. Opens a streaming cursor and pumps
     // it in chunks (see readChunk), so the index fills incrementally and queries
-    // can run against a partial index as records arrive — fzf-from-a-pipe style.
+    // can run against a partial index as records arrive.
     void buildIndex();
     void rebuildIndex();
 
     // Internal: pull one batch from the streaming cursor and feed it to the
     // build in progress, then re-post itself until the cursor is drained.
-    // Re-posting via the event loop lets queued queries interleave between
-    // batches. Foreground (cold) builds append to the live index and emit
-    // indexGrew() so results stream in; background (cache-refresh) builds fill a
-    // staging index silently and swap it in at the end. `generation` guards
-    // against a rebuild/clear superseding an in-flight stream.
     void readChunk(quint64 generation);
 
-    // Run a query against the current index.  Emits resultsReady() with the
+    // Run a query against the current index. Emits resultsReady() with the
     // results if queryId matches the latest submitted query (stale results from
     // superseded queries are silently dropped).
     void runQuery(quint64 queryId, const QString &queryString, bool fuzzyMode);
@@ -104,26 +108,18 @@ public slots:
     void updateTrackRating(const QString &path, int rating0To100, const QString &recordingSubject = {},
                            bool persistCache = true);
 
-signals:
-    void ratingsUpdated();
-    void cacheWriteFinished(bool published);
-    void cacheDecision(QString reason, qint64 revision);
-    void indexGrew(int trackCount);   // a cold-build batch landed — queries can run on the partial index
-    void indexLoaded(int trackCount); // index queryable: cold build done, or a (possibly stale) cache loaded
-    void indexRefreshing();           // a quiet background cache-refresh build has begun
-    void indexRefreshed(int trackCount); // background refresh done; live index swapped to the fresh data
-    void indexError(const QString &error);
-    void indexFailed(const Async::Error &error);
-    void resultsReady(quint64 queryId, QVector<Search::ScoredResult> results,
-                      int totalMatches, int hiddenMatches);
-
-protected:
-    void timerEvent(QTimerEvent *event) override;
+    muzaiten::native::Signal<> ratingsUpdated;
+    muzaiten::native::Signal<bool> cacheWriteFinished;
+    muzaiten::native::Signal<QString, qint64> cacheDecision;
+    muzaiten::native::Signal<int> indexGrew;
+    muzaiten::native::Signal<int> indexLoaded;
+    muzaiten::native::Signal<> indexRefreshing;
+    muzaiten::native::Signal<int> indexRefreshed;
+    muzaiten::native::Signal<const QString &> indexError;
+    muzaiten::native::Signal<const Async::Error &> indexFailed;
+    muzaiten::native::Signal<quint64, QVector<Search::ScoredResult>, int, int> resultsReady;
 
 private:
-    // Whether the in-flight stream feeds the live index (cold start, streams in
-    // visibly) or a staging index swapped in on completion (background refresh
-    // while the cached index keeps serving queries).
     enum class BuildMode { Foreground, Background };
 
     void finishBuild(quint64 generation);
@@ -137,11 +133,14 @@ private:
     void emitBuildError(Async::Error error);
     void cancelCacheWrite();
     void startCacheWrite();
+
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::NativeTimer m_refreshTimer;
+    std::atomic<bool> m_interrupted{false};
     bool m_snapshotOpen = false;
     bool m_lastBuildFailed = false;
     mutable std::mutex m_budgetMutex;
     SelectedSearchSource::Budgets m_readBudgets;
-    int m_refreshTimerId = 0;
     quint64 m_refreshTimerGeneration = 0;
     quint64 m_refreshTimerEpoch = 0;
 
@@ -187,6 +186,7 @@ private:
     // the live index when the active writer exits, so rebuilds cannot queue copies.
     bool m_cacheWritePending = false;
     bool m_cacheDirty = false;
+    muzaiten::native::AliveGuard m_alive;
 };
 
 } // namespace Search

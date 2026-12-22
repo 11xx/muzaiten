@@ -1559,15 +1559,16 @@ QueueSession::QueueSession(PlayerCore &player, Database &database, PlaylistDatab
     m_saveTimer->setSingleShot(true);
     m_saveTimer->setInterval(500);
     connect(m_saveTimer, &QTimer::timeout, this, &QueueSession::saveQueueState);
-    connect(&m_player, &PlayerCore::queueChanged, this, &QueueSession::syncQueueIdentity);
-    connect(&m_player, &PlayerCore::queueReset, this, &QueueSession::syncQueueIdentity);
+    const auto alive = m_alive.token();
+    m_nativeConns.push_back(m_player.queueChanged.connectScoped(alive, [this] { syncQueueIdentity(); }));
+    m_nativeConns.push_back(m_player.queueReset.connectScoped(alive, [this] { syncQueueIdentity(); }));
     m_playlistSyncMode = m_state.setting(QStringLiteral("queue.playlistSyncMode")).trimmed() == QStringLiteral("live-mirror")
         ? PlaylistSyncMode::LiveMirror
         : PlaylistSyncMode::Staged;
-    connect(&m_player, &PlayerCore::currentIndexChanged, this, [this]() { scheduleQueueStateSave(); });
-    connect(&m_player, &PlayerCore::playNextRangeChanged, this, [this]() { scheduleQueueStateSave(); });
-    connect(&m_player, &PlayerCore::queueTracksChanged, this, [this]() { scheduleQueueStateSave(); });
-    connect(&m_player, &PlayerCore::queueChanged, this, [this]() {
+    m_nativeConns.push_back(m_player.currentIndexChanged.connectScoped(alive, [this](int, bool) { scheduleQueueStateSave(); }));
+    m_nativeConns.push_back(m_player.playNextRangeChanged.connectScoped(alive, [this]() { scheduleQueueStateSave(); }));
+    m_nativeConns.push_back(m_player.queueTracksChanged.connectScoped(alive, [this](const QVector<int> &) { scheduleQueueStateSave(); }));
+    m_nativeConns.push_back(m_player.queueChanged.connectScoped(alive, [this]() {
         if (!m_pendingEphemeralPaths.isEmpty()) {
             const auto &q = m_player.queue();
             for (const QString &path : m_pendingEphemeralPaths) {
@@ -1592,12 +1593,14 @@ QueueSession::QueueSession(PlayerCore &player, Database &database, PlaylistDatab
             }
             m_ephemeralOccurrenceIds.intersect(liveIds);
         }
-    });
-    connect(&m_player, &PlayerCore::aboutToAddTracks, this, &QueueSession::prepareQueueForTrackAddition);
-    connect(&m_player, &PlayerCore::aboutToInjectLibraryTrack, this, &QueueSession::prepareQueueForLibraryInjection);
-    connect(&m_player, &PlayerCore::radioActiveChanged, this, [this](bool active) {
+    }));
+    m_nativeConns.push_back(m_player.aboutToAddTracks.connectScoped(
+        alive, [this](const QVector<Track> &tracks) { prepareQueueForTrackAddition(tracks); }));
+    m_nativeConns.push_back(m_player.aboutToInjectLibraryTrack.connectScoped(
+        alive, [this](const Track &track) { prepareQueueForLibraryInjection(track); }));
+    m_nativeConns.push_back(m_player.radioActiveChanged.connectScoped(alive, [this](bool active) {
         if (active) markQueueAsSpontaneous();
-    });
+    }));
 }
 
 QJsonObject QueueSession::snapshotTrackToJson(const Track &track, bool core, bool includeListingIdentity)
@@ -3589,10 +3592,12 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
                 QSet<QString> before;
                 for (const auto &row : m_player.queue()) before.insert(row.queueOccurrenceId);
                 auto added = std::make_shared<QStringList>();
-                connect(&m_player, &PlayerCore::queueChanged, this, [this, before, added] {
+                auto singleShot = std::make_shared<muzaiten::native::ScopedConnection>();
+                *singleShot = m_player.queueChanged.connectScoped(m_alive.token(), [this, singleShot, before, added] {
+                    singleShot->disconnect();
                     for (const auto &row : m_player.queue())
                         if (!before.contains(row.queueOccurrenceId)) added->append(row.queueOccurrenceId);
-                }, Qt::SingleShotConnection);
+                });
                 const auto admitted = m_core->submit(this,
                     {newQueueIdentity().toStdString(), PlaylistCommand{std::move(append)}, {}},
                     [this, added, queue = m_queueId](CoreResult<CoreCommandOutcome> result) {

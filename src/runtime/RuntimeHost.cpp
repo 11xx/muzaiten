@@ -1146,13 +1146,23 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 state->latestSnapshotRevision.store(snapshot.revision, std::memory_order_release);
                 if (receiver) emit receiver->snapshotChanged(std::move(snapshot));
             }, Qt::QueuedConnection);
-            QObject::connect(core.player(), &PlayerCore::playInstanceChanged, dispatcher,
-                [state](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const QString &) {
-                    if (playInstanceId.isEmpty()) return;
-                    if (piState == muzaiten::PlayInstanceState::Ended
-                        || piState == muzaiten::PlayInstanceState::Refused
-                        || piState == muzaiten::PlayInstanceState::None) {
+            const QPointer<QObject> dispGuard(dispatcher);
+            core.player()->playInstanceChanged.connect(
+                [dispGuard, state](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const QString &) {
+                    if (!dispGuard || playInstanceId.isEmpty()) return;
+                    if (piState == muzaiten::PlayInstanceState::None) {
                         state->trackedPlayInstances.remove(playInstanceId);
+                        return;
+                    }
+                    if (piState == muzaiten::PlayInstanceState::Ended
+                        || piState == muzaiten::PlayInstanceState::Refused) {
+                        // playInstanceFailed / playInstanceSuperseded fire synchronously right
+                        // after playInstanceChanged and erase the entry themselves. Defer
+                        // fallback cleanup so terminal transitions that do not emit a milestone
+                        // (such as Paused -> Ended) cannot leak tracked entries.
+                        QMetaObject::invokeMethod(dispGuard.data(), [dispGuard, state, playInstanceId] {
+                            if (dispGuard) state->trackedPlayInstances.remove(playInstanceId);
+                        }, Qt::QueuedConnection);
                         return;
                     }
                     if (!state->inExecuteCommand) return;
@@ -1169,9 +1179,10 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                             false,
                         });
                     }
-                }, Qt::DirectConnection);
-            QObject::connect(core.player(), &PlayerCore::playInstanceDurable, dispatcher,
-                [receiver, state](const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId) {
+                });
+            core.player()->playInstanceDurable.connect(
+                [dispGuard, receiver, state](const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId) {
+                    if (!dispGuard) return;
                     auto it = state->trackedPlayInstances.find(playInstanceId);
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted || it->durableEmitted) return;
                     it->durableEmitted = true;
@@ -1198,9 +1209,10 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     milestone.queueRevision = state->publisher->queueRevision();
                     state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
                     deliverMilestone(receiver, std::move(milestone));
-                }, Qt::DirectConnection);
-            QObject::connect(core.player(), &PlayerCore::playInstanceFirstAudible, dispatcher,
-                [receiver, state](const muzaiten::PlayInstanceId &playInstanceId) {
+                });
+            core.player()->playInstanceFirstAudible.connect(
+                [dispGuard, receiver, state](const muzaiten::PlayInstanceId &playInstanceId) {
+                    if (!dispGuard) return;
                     auto it = state->trackedPlayInstances.find(playInstanceId);
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
                     it->terminalEmitted = true;
@@ -1228,10 +1240,11 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     milestone.queueRevision = state->publisher->queueRevision();
                     state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
                     deliverMilestone(receiver, std::move(milestone));
-                }, Qt::DirectConnection);
-            QObject::connect(core.player(), &PlayerCore::playInstanceSuperseded, dispatcher,
-                [receiver, state](const muzaiten::PlayInstanceId &playInstanceId,
-                                  const muzaiten::PlayInstanceId &supersededByPlayInstanceId) {
+                });
+            core.player()->playInstanceSuperseded.connect(
+                [dispGuard, receiver, state](const muzaiten::PlayInstanceId &playInstanceId,
+                                             const muzaiten::PlayInstanceId &supersededByPlayInstanceId) {
+                    if (!dispGuard) return;
                     auto it = state->trackedPlayInstances.find(playInstanceId);
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
                     it->terminalEmitted = true;
@@ -1259,10 +1272,11 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     milestone.queueRevision = state->publisher->queueRevision();
                     state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
                     deliverMilestone(receiver, std::move(milestone));
-                }, Qt::DirectConnection);
-            QObject::connect(core.player(), &PlayerCore::playInstanceFailed, dispatcher,
-                [receiver, state](const muzaiten::PlayInstanceId &playInstanceId,
-                                  const QString &errorCode, const QString &errorMessage) {
+                });
+            core.player()->playInstanceFailed.connect(
+                [dispGuard, receiver, state](const muzaiten::PlayInstanceId &playInstanceId,
+                                             const QString &errorCode, const QString &errorMessage) {
+                    if (!dispGuard) return;
                     auto it = state->trackedPlayInstances.find(playInstanceId);
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
                     it->terminalEmitted = true;
@@ -1290,7 +1304,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     milestone.queueRevision = state->publisher->queueRevision();
                     state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
                     deliverMilestone(receiver, std::move(milestone));
-                }, Qt::DirectConnection);
+                });
             QObject::connect(&core, &AppCore::notice, host, &RuntimeHost::notice, Qt::QueuedConnection);
             QObject::connect(&core, &AppCore::showWindowRequested, host, &RuntimeHost::showWindowRequested, Qt::QueuedConnection);
             QObject::connect(&core, &AppCore::releaseWindowRequested, host, &RuntimeHost::releaseWindowRequested, Qt::QueuedConnection);
@@ -1346,18 +1360,30 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             QObject::connect(core.analysisService(), &AnalysisService::semanticStatusFinished, host, &RuntimeHost::semanticStatusFinished, Qt::QueuedConnection);
             QObject::connect(core.analysisService(), &AnalysisService::semanticModelProgress, host, &RuntimeHost::semanticModelProgress, Qt::QueuedConnection);
             QObject::connect(core.analysisService(), &AnalysisService::semanticModelFinished, host, &RuntimeHost::semanticModelFinished, Qt::QueuedConnection);
-            QObject::connect(core.player(), &PlayerCore::trackUnresolvable, host, [receiver](Track track) {
-                if (receiver) emit receiver->playerEvent(QStringLiteral("unresolvable"), track, {});
-            }, Qt::QueuedConnection);
-            QObject::connect(core.player(), &PlayerCore::trackStartSkipped, host, [receiver](Track track, QString reason, QString code) {
-                if (receiver) emit receiver->playerEvent(QStringLiteral("skipped"), track, reason, code);
-            }, Qt::QueuedConnection);
-            QObject::connect(core.player(), &PlayerCore::stopAfterTriggered, host, [receiver] {
-                if (receiver) emit receiver->playerEvent(QStringLiteral("stop-after"), {}, {});
-            }, Qt::QueuedConnection);
-            QObject::connect(core.backend(), &PlaybackBackend::errorOccurred, host, [receiver](QString reason) {
-                if (receiver) emit receiver->playerEvent(QStringLiteral("error"), {}, reason);
-            }, Qt::QueuedConnection);
+            core.player()->trackUnresolvable.connect([receiver](const Track &track) {
+                if (!receiver) return;
+                QMetaObject::invokeMethod(receiver, [receiver, track] {
+                    if (receiver) emit receiver->playerEvent(QStringLiteral("unresolvable"), track, {});
+                }, Qt::QueuedConnection);
+            });
+            core.player()->trackStartSkipped.connect([receiver](const Track &track, const QString &reason, QString code) {
+                if (!receiver) return;
+                QMetaObject::invokeMethod(receiver, [receiver, track, reason, code = std::move(code)] {
+                    if (receiver) emit receiver->playerEvent(QStringLiteral("skipped"), track, reason, code);
+                }, Qt::QueuedConnection);
+            });
+            core.player()->stopAfterTriggered.connect([receiver] {
+                if (!receiver) return;
+                QMetaObject::invokeMethod(receiver, [receiver] {
+                    if (receiver) emit receiver->playerEvent(QStringLiteral("stop-after"), {}, {});
+                }, Qt::QueuedConnection);
+            });
+            core.backend()->errorOccurred.connect([receiver](QString reason) {
+                if (!receiver) return;
+                QMetaObject::invokeMethod(receiver, [receiver, reason = std::move(reason)] {
+                    if (receiver) emit receiver->playerEvent(QStringLiteral("error"), {}, reason);
+                }, Qt::QueuedConnection);
+            });
             RetainedLastFmApplicationConfig retainedLastFm;
             if (core.m_deliveryPath.legacyBridge && core.m_selectedHistory) {
                 retainedLastFm.apiKey = core.m_retainedScrobbles.value(QStringLiteral("lastfm.apiKey")).trimmed();

@@ -3,7 +3,10 @@
 #include "scrobble/ListenTracker.h"
 
 #include <QObject>
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include <QTimer>
+#include <vector>
 #include <optional>
 
 class Database;
@@ -73,4 +76,6 @@ private:
     QString m_lastState;
     bool m_lastListenReached = false;
     std::optional<ListenTracker::Policy> m_lastListenPolicy;
+    muzaiten::native::AliveGuard m_alive;
+    std::vector<muzaiten::native::ScopedConnection> m_nativeConns;
 };

@@ -6,16 +6,17 @@
 #include "core/ThreadGuard.h"
 #include "features/AudioFingerprint.h"
 #include "native/Deadline.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "native/ThreadPool.h"
 
-#include <QTimer>
-
-#include <mutex>
 #include <QStringList>
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 class GstPlaybackTiming;
@@ -29,15 +30,14 @@ using GstMessage = struct _GstMessage;
 using GstPad = struct _GstPad;
 
 class GStreamerPlaybackBackend final : public PlaybackBackend {
-    Q_OBJECT
-
 public:
     enum class InitPolicy {
         Eager,
         Lazy,
     };
 
-    explicit GStreamerPlaybackBackend(QObject *parent = nullptr, InitPolicy initPolicy = InitPolicy::Eager);
+    explicit GStreamerPlaybackBackend(InitPolicy initPolicy = InitPolicy::Eager,
+                                      muzaiten::native::EventLoop *loop = nullptr);
     ~GStreamerPlaybackBackend() override;
 
     AudioAnalysis audioAnalysis() override;
@@ -302,6 +302,8 @@ private:
     // now, then drop the fd.  Used to warm the gapless-next track's head.
     void warmFileHead(const QString &url) const;
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    std::thread::id m_ownerThreadId;
     PlaybackProfile m_profile;
     QStringList m_redactedSourceUris;
     QString m_nextServiceUri;
@@ -327,7 +329,7 @@ private:
     SpeculativeDone m_specDone;
     muzaiten::native::ElapsedTimer m_specElapsed;
     OpeningCache m_openings;
-    QTimer m_openingTimer;
+    muzaiten::native::NativeTimer m_openingTimer;
     std::optional<StreamFetcherMode> m_fetcherModeOverride;
     qint64 m_bufferCapacityOverride = 0;
     int m_continuationStallTimeoutMs = 2500;
@@ -348,7 +350,7 @@ private:
     // to open for native DSD (empty → fall back to the profile device).
     OutputMode m_pendingOutputMode = OutputMode::Normal;
     QString m_dsdDevice;
-    QTimer m_pollTimer;
+    muzaiten::native::NativeTimer m_pollTimer;
     mutable std::mutex m_mutex;
     QString m_currentUri;
     // The uri actually audible right now. Lags m_currentUri between
@@ -381,11 +383,14 @@ private:
     QString m_handoffTarget;
     bool m_needSharedHandoffTarget = false;
 
-    OutputEndpointMonitor *m_endpoints = nullptr;
+    std::unique_ptr<OutputEndpointMonitor> m_endpoints;
+    muzaiten::native::ScopedConnection m_endpointAddedConn;
+    muzaiten::native::ScopedConnection m_endpointRemovedConn;
     QString m_monitoredFactory;
     // Follows a native PipeWire stream's links; pulsesink reports its own.
     // The node name is this backend's, kept across reconnects.
-    PipeWireStreamWatch *m_streamWatch = nullptr;
+    std::unique_ptr<PipeWireStreamWatch> m_streamWatch;
+    muzaiten::native::ScopedConnection m_streamWatchConn;
     QString m_nativeNodeName;
     // Playback is held until the preferred endpoint returns, resuming then
     // only when the last transport intent was to play.
@@ -399,14 +404,14 @@ private:
     // Where the open stream is linked, as last read.
     QString m_currentEndpoint;
     unsigned long m_currentDeviceHandler = 0;
-    QTimer m_routeCheckTimer;
+    muzaiten::native::NativeTimer m_routeCheckTimer;
     // The sink a mixer moved a pinned stream to, requested by every stream
     // until it is adopted as the preference or found to be a fallback; and
     // the sink the stream left. A move is deliberate only if that sink is
     // still present a second later: a sink that vanished forced the move.
     QString m_routeOverride;
     QString m_overrideFrom;
-    QTimer m_externalMoveTimer;
+    muzaiten::native::NativeTimer m_externalMoveTimer;
     // The last route seen for the current pinned stream.
     QString m_lastRoute;
     // Bumped whenever the sink is created or released. A route the streaming
@@ -414,7 +419,7 @@ private:
     std::atomic<quint64> m_sinkRun{0};
     OutputStatus m_publishedStatus;
     double m_volume = 1.0;
-    QTimer m_transitionTimer;
+    muzaiten::native::NativeTimer m_transitionTimer;
     muzaiten::native::ElapsedTimer m_serviceProgress;
     std::atomic<quint64> m_sinkBuffers{0};
     quint64 m_observedSinkBuffers = 0;
@@ -446,7 +451,7 @@ private:
     qint64 m_pendingAudioSkipOnNextOpenMs = -1;
     qint64 m_queuedSeekMs = -1;
     qint64 m_lastSeekMs = -1;
-    QTimer m_seekWatchdog;
+    muzaiten::native::NativeTimer m_seekWatchdog;
     QString m_lastErrorCode;
     QString m_lastErrorMessage;
 

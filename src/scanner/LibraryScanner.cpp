@@ -28,11 +28,6 @@ QString lowerSuffix(const QString &path)
 
 } // namespace
 
-LibraryScanner::LibraryScanner(QObject *parent)
-    : QObject(parent)
-{
-}
-
 QVector<Track> LibraryScanner::scan(const QString &rootPath) const
 {
     QVector<Track> tracks;

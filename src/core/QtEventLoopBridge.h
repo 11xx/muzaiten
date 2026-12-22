@@ -2,6 +2,7 @@
 
 #include "native/EventLoop.h"
 
+#include <QObject>
 #include <QSocketNotifier>
 #include <QTimer>
 
@@ -22,7 +23,7 @@ public:
         timer_.setSingleShot(true);
         QObject::connect(&notifier_, &QSocketNotifier::activated, &notifier_, [this]() { pump(); });
         QObject::connect(&timer_, &QTimer::timeout, &timer_, [this]() { pump(); });
-        rescheduleTimer();
+        rescheduleTimer(false);
     }
 
     ~QtEventLoopBridge()
@@ -41,24 +42,41 @@ public:
 
     void pump()
     {
-        if (pumping_) {
+        constexpr int kMaxPumpDepth = 16;
+        if (pumpDepth_ >= kMaxPumpDepth) {
             return;
         }
-        pumping_ = true;
-        muzaiten::native::EventLoopScope guard(&loop_);
-        constexpr int kMaxDrainIterations = 64;
-        for (int i = 0; i < kMaxDrainIterations; ++i) {
-            if (!loop_.runOnce(0)) {
-                break;
+        ++pumpDepth_;
+        bool hitLimit = true;
+        {
+            struct DepthGuard {
+                QtEventLoopBridge *self;
+                bool *hitLimit;
+                ~DepthGuard()
+                {
+                    --self->pumpDepth_;
+                    self->rescheduleTimer(*hitLimit);
+                }
+            } guard{this, &hitLimit};
+
+            muzaiten::native::EventLoopScope loopGuard(&loop_);
+            constexpr int kMaxDrainIterations = 64;
+            for (int i = 0; i < kMaxDrainIterations; ++i) {
+                if (!loop_.runOnce(0)) {
+                    hitLimit = false;
+                    break;
+                }
             }
         }
-        pumping_ = false;
-        rescheduleTimer();
     }
 
 private:
-    void rescheduleTimer()
+    void rescheduleTimer(bool forceImmediate)
     {
+        if (forceImmediate) {
+            timer_.start(0);
+            return;
+        }
         const int nextMs = loop_.nextTimeoutMs();
         if (nextMs < 0) {
             timer_.stop();
@@ -71,7 +89,17 @@ private:
     QSocketNotifier notifier_;
     QTimer timer_;
     muzaiten::native::EventLoopScope scope_;
-    bool pumping_ = false;
+    int pumpDepth_ = 0;
 };
+
+// Returns EventLoop::current() if already bound on this thread; otherwise
+// lazily creates and binds a per-thread QtEventLoopBridge when a Qt event
+// dispatcher is active on this thread (or a thread-local EventLoop fallback).
+muzaiten::native::EventLoop &currentOrQtBridgedEventLoop();
+
+// Transition helper: invokes fn on context's Qt thread if context is still alive,
+// or posts fn onto fallbackLoop when context is nullptr.
+void postToQtContext(QObject *context, muzaiten::native::EventLoop &fallbackLoop,
+                     muzaiten::native::EventLoop::Task fn);
 
 } // namespace muzaiten::core

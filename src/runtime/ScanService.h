@@ -4,11 +4,13 @@
 
 #include "core/ScanRoot.h"
 #include "core/Track.h"
+#include "native/EventLoop.h"
 #include <QJsonArray>
 #include <QObject>
 #include <QStringList>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 class Database;
@@ -96,10 +98,15 @@ private:
     int profile() const;
     std::unique_ptr<ScanStore> m_store;
     SettingsStore &m_settings;
-    QThread *m_scanThread = nullptr;
-    QThread *m_fillThread = nullptr;
+    std::jthread m_scanThread;
+    std::jthread m_fillThread;
+    std::shared_ptr<ScanPipeline> m_scanOwned;
+    std::shared_ptr<ScanPipeline> m_fillOwned;
     ScanPipeline *m_scan = nullptr;
     ScanPipeline *m_fill = nullptr;
+    bool m_scanActive = false;
+    bool m_fillActive = false;
+    muzaiten::native::AliveGuard m_alive;
     QVector<ScanRoot> m_pendingRoots;
     QString m_priorityDirectory;
     QString m_priorityFile;

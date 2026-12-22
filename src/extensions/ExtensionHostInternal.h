@@ -323,7 +323,9 @@ public:
         QString occurrence;
         bool operator==(const PlaybackArtwork &) const = default;
     };
-    QPointer<PlayerCore> player;
+    PlayerCore *player = nullptr;
+    muzaiten::native::AliveToken playerAlive;
+    std::vector<muzaiten::native::ScopedConnection> playerConns;
     std::optional<PlaybackArtwork> playbackCover;
     ExtensionArtwork::PlaybackOffer playbackOffer;
     Async::RequestId playbackCoverRequest = 0;
@@ -659,4 +661,5 @@ public:
     void finishShutdown(bool clean);
     void beginShutdownStop();
     void checkShutdown();
+    muzaiten::native::AliveGuard alive;
 };

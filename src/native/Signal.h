@@ -136,7 +136,7 @@ public:
         auto entry = std::make_shared<SlotEntry>();
         entry->id = id;
         entry->fn = std::move(slot);
-        state->slots.push_back(std::move(entry));
+        state->entries.push_back(std::move(entry));
         return id;
     }
 
@@ -153,7 +153,7 @@ public:
         entry->hasGuard = true;
         entry->guard = std::move(guard);
         entry->fn = std::move(slot);
-        state->slots.push_back(std::move(entry));
+        state->entries.push_back(std::move(entry));
         return id;
     }
 
@@ -189,10 +189,10 @@ public:
             return;
         }
         std::scoped_lock lock(state_->mutex);
-        for (auto &entry : state_->slots) {
+        for (auto &entry : state_->entries) {
             entry->active.store(false, std::memory_order_release);
         }
-        state_->slots.clear();
+        state_->entries.clear();
     }
 
     [[nodiscard]] bool empty() const
@@ -201,7 +201,7 @@ public:
             return true;
         }
         std::scoped_lock lock(state_->mutex);
-        return state_->slots.empty();
+        return state_->entries.empty();
     }
 
     [[nodiscard]] size_t slotCount() const
@@ -210,7 +210,7 @@ public:
             return 0;
         }
         std::scoped_lock lock(state_->mutex);
-        return state_->slots.size();
+        return state_->entries.size();
     }
 
     void operator()(Args... args) const
@@ -228,10 +228,10 @@ public:
         std::vector<std::shared_ptr<SlotEntry>> snapshot;
         {
             std::scoped_lock lock(state->mutex);
-            if (state->slots.empty()) {
+            if (state->entries.empty()) {
                 return;
             }
-            snapshot = state->slots;
+            snapshot = state->entries;
         }
 
         std::vector<ConnectionId> deadIds;
@@ -249,7 +249,7 @@ public:
 
         if (!deadIds.empty()) {
             std::scoped_lock lock(state->mutex);
-            std::erase_if(state->slots, [&](const std::shared_ptr<SlotEntry> &entry) {
+            std::erase_if(state->entries, [&](const std::shared_ptr<SlotEntry> &entry) {
                 return !entry->active.load(std::memory_order_acquire)
                     || std::find(deadIds.begin(), deadIds.end(), entry->id) != deadIds.end();
             });
@@ -276,15 +276,15 @@ private:
     struct State final : detail::SignalConnectionControl {
         mutable std::mutex mutex;
         ConnectionId nextId = 1;
-        std::vector<std::shared_ptr<SlotEntry>> slots;
+        std::vector<std::shared_ptr<SlotEntry>> entries;
 
         bool disconnectById(uint64_t id) override
         {
             std::scoped_lock lock(mutex);
-            for (auto it = slots.begin(); it != slots.end(); ++it) {
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
                 if ((*it)->id == id) {
                     (*it)->active.store(false, std::memory_order_release);
-                    slots.erase(it);
+                    entries.erase(it);
                     return true;
                 }
             }

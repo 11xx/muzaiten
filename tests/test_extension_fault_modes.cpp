@@ -107,8 +107,7 @@ public:
             mirror->flush(QCoreApplication::instance(), [flushed](bool result) { *flushed = result; });
             ok = QTest::qWaitFor([flushed] { return flushed->has_value(); }, 5000) && flushed->value();
             auto stopped = std::make_shared<bool>(false);
-            QObject::connect(mirror.get(), &SettingsMirror::stopped, QCoreApplication::instance(),
-                             [stopped] { *stopped = true; });
+            auto stopConn = mirror->stopped.connectScoped([stopped] { *stopped = true; });
             mirror->stop();
             ok = QTest::qWaitFor([stopped] { return *stopped; }, 5000) && ok;
         }

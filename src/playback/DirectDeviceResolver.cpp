@@ -1,11 +1,15 @@
 #include "playback/DirectDeviceResolver.h"
 
+#include "core/QtEventLoopBridge.h"
+
 #include <cerrno>
+#include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <unistd.h>
 
-DirectDeviceResolver::DirectDeviceResolver(QObject *parent)
-    : QObject(parent)
+DirectDeviceResolver::DirectDeviceResolver(muzaiten::native::EventLoop *loop)
+    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    , m_settle(*m_loop)
 {
     m_inotifyFd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (m_inotifyFd >= 0) {
@@ -15,8 +19,11 @@ DirectDeviceResolver::DirectDeviceResolver(QObject *parent)
             IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF);
         if (m_watchDescriptor >= 0) {
             m_watching = true;
-            m_notifier = new QSocketNotifier(m_inotifyFd, QSocketNotifier::Read, this);
-            connect(m_notifier, &QSocketNotifier::activated, this, &DirectDeviceResolver::handleInotifyReadable);
+            m_fdWatched = m_loop->addFd(m_inotifyFd, EPOLLIN, [this, alive = m_alive.token()](uint32_t) {
+                if (alive) {
+                    handleInotifyReadable();
+                }
+            });
         } else {
             ::close(m_inotifyFd);
             m_inotifyFd = -1;
@@ -24,18 +31,20 @@ DirectDeviceResolver::DirectDeviceResolver(QObject *parent)
     }
     m_settle.setSingleShot(true);
     m_settle.setInterval(1500);
-    connect(&m_settle, &QTimer::timeout, this, [this]() {
+    m_settle.onTimeout([this, alive = m_alive.token()]() {
+        if (!alive) return;
         invalidate();
-        emit cardsChanged();
+        cardsChanged();
     });
 }
 
 DirectDeviceResolver::~DirectDeviceResolver()
 {
-    if (m_notifier != nullptr) {
-        m_notifier->setEnabled(false);
-        delete m_notifier;
-        m_notifier = nullptr;
+    m_alive.invalidate();
+    m_settle.stop();
+    if (m_fdWatched && m_inotifyFd >= 0 && m_loop != nullptr) {
+        m_loop->removeFd(m_inotifyFd);
+        m_fdWatched = false;
     }
     if (m_inotifyFd >= 0) {
         ::close(m_inotifyFd);

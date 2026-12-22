@@ -19,7 +19,7 @@ void TimingHistory::startup(const char *phase, qint64 us, bool ok)
         m_startup.append(QJsonObject{{u"phase"_s, QString::fromLatin1(phase)},
             {u"ms"_s, static_cast<double>(us) / 1000.0}, {u"ok"_s, ok}});
     }
-    emit changed();
+    changed.fire();
 }
 
 QJsonArray TimingHistory::timeline() const
@@ -47,7 +47,7 @@ void TimingHistory::host(quint64 attempt, qint64 us, const QByteArray &correlati
         if (gapNs) row.insert(u"gap_ns"_s, *gapNs);
         play->rows.append(row);
     }
-    emit changed();
+    changed.fire();
 }
 
 void TimingHistory::bind(quint64 attempt, quint64 helperRun, const QByteArray &token)
@@ -64,7 +64,7 @@ void TimingHistory::bind(quint64 attempt, quint64 helperRun, const QByteArray &t
             return true;
         });
     }
-    emit changed();
+    changed.fire();
 }
 
 void TimingHistory::helper(quint64 helperRun, const QJsonObject &row)
@@ -89,7 +89,7 @@ void TimingHistory::helper(quint64 helperRun, const QJsonObject &row)
         if (play->rows.size() >= 192) return;
         play->rows.append(sanitized);
     }
-    emit changed();
+    changed.fire();
 }
 
 QJsonObject TimingHistory::playback(QString correlation, bool last) const

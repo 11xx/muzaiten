@@ -1,9 +1,11 @@
 #pragma once
 
+#include "native/Signal.h"
 #include "playlist/PlaylistImport.h"
 
-#include <QObject>
+#include <QMetaType>
 
+#include <atomic>
 #include <memory>
 
 using PlaylistImportCancellation = std::shared_ptr<std::atomic_bool>;
@@ -16,10 +18,9 @@ struct PlaylistImportParseResult {
 };
 
 // Reads files and parses immutable editor snapshots on its owning thread.
-class PlaylistParseWorker final : public QObject {
-    Q_OBJECT
+class PlaylistParseWorker final {
 public:
-    using QObject::QObject;
+    PlaylistParseWorker() = default;
 
     static constexpr qsizetype maximumBytes = 4 * 1024 * 1024;
     static constexpr qsizetype maximumCharacters = 4 * 1024 * 1024;
@@ -35,9 +36,13 @@ public:
     void parseText(quint64 generation, const QString &text,
                    const PlaylistImportCancellation &cancelled);
 
-signals:
-    void fileRead(quint64 generation, QString text, PlaylistImportParseResult result, QString error);
-    void parsed(quint64 generation, PlaylistImportParseResult result);
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
+    muzaiten::native::Signal<quint64, QString, PlaylistImportParseResult, QString> fileRead;
+    muzaiten::native::Signal<quint64, PlaylistImportParseResult> parsed;
+
+private:
+    muzaiten::native::AliveGuard m_alive;
 };
 
 Q_DECLARE_METATYPE(PlaylistImportParseResult)

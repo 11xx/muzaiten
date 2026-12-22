@@ -18,6 +18,7 @@
 #include "core/MetadataBlob.h"
 #include "core/MusicSort.h"
 #include "core/Playlist.h"
+#include "core/QtEventLoopBridge.h"
 #include "core/QueuePlaylistDiff.h"
 #include "core/Rating.h"
 #include "core/ScanRoot.h"

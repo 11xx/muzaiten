@@ -7,7 +7,6 @@
 #include "scanner/TagReader.h"
 
 #include "native/Crypto.h"
-#include <QThread>
 
 RatingTagSyncWorker::RatingTagSyncWorker(StoreFile databasePath, RatingTagSyncRequest request)
     : m_databasePath(std::move(databasePath))
@@ -25,7 +24,7 @@ void RatingTagSyncWorker::run()
     RatingTagSyncSummary summary;
     Database database(QStringLiteral("rating-sync-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
     if (!database.open(m_databasePath.path())) {
-        emit finished(summary, database.lastError());
+        finished(summary, database.lastError());
         return;
     }
 
@@ -35,12 +34,12 @@ void RatingTagSyncWorker::run()
     const TagReader reader;
 
     for (const Track &track : std::as_const(m_request.tracks)) {
-        if (m_cancel || QThread::currentThread()->isInterruptionRequested()) {
+        if (m_cancel.load(std::memory_order_acquire)) {
             break;
         }
 
         ++summary.checked;
-        emit progress(summary.checked, total, track.path);
+        progress(summary.checked, total, track.path);
 
         if (isExtensionMedia(track.path)) continue;
 
@@ -81,5 +80,5 @@ void RatingTagSyncWorker::run()
         ++summary.failed;
     }
 
-    emit finished(summary, {});
+    finished(summary, {});
 }

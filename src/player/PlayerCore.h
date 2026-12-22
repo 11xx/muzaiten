@@ -4,22 +4,24 @@
 
 #include "core/RuntimeIdentity.h"
 #include "core/Track.h"
+#include "native/Deadline.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
-#include "native/Deadline.h"
 #include "player/PlaybackSourceBreaker.h"
 
 #include <QHash>
-#include <QObject>
-#include <random>
 #include <QSet>
 #include <QStringList>
-#include <QTimer>
 #include <QVector>
 
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <random>
+#include <vector>
 
 class PlaybackBackend;
 class PlaybackSessionTracker;
@@ -45,9 +47,7 @@ enum class ShuffleMode {
 // current track and the volume. MainWindow (and MPRIS/IPC/scrobble wiring)
 // observe it through signals; everything UI- or persistence-shaped stays in
 // the owner. The play-next region is [queueIndex + 1, playNextInsertIndex).
-class PlayerCore final : public QObject {
-    Q_OBJECT
-
+class PlayerCore final {
 public:
     // Resolves a track to a readable file path (link roots etc.); an empty
     // result marks the track unplayable.
@@ -123,8 +123,13 @@ public:
     };
 
     // Takes ownership of the (required) backend; tests inject a fake.
-    explicit PlayerCore(PlaybackBackend *backend, QObject *parent = nullptr);
-    ~PlayerCore() override;
+    explicit PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *loop = nullptr);
+    ~PlayerCore();
+
+    PlayerCore(const PlayerCore &) = delete;
+    PlayerCore &operator=(const PlayerCore &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
     void setMediaResolver(MediaResolver *resolver);
     MediaResolver *mediaResolver() const { return m_mediaResolver; }
     void serviceRoutingChanged(bool approvalsSettled = false);
@@ -133,7 +138,7 @@ public:
     void setLongPauseThresholdMs(qint64 thresholdMs) { m_longPauseThresholdMs = std::max<qint64>(0, thresholdMs); }
     void setClock(std::function<qint64()> clock) { m_clock = std::move(clock); }
     void setSessionClock(std::function<qint64()> monotonicClock, std::function<qint64()> wallClock = {});
-    PlaybackSessionTracker *sessionTracker() const { return m_sessionTracker; }
+    PlaybackSessionTracker *sessionTracker() const { return m_sessionTracker.get(); }
     quint64 startGeneration() const { return m_startGeneration; }
     quint64 playbackSessionGeneration() const { return m_playbackSessionGeneration; }
     muzaiten::PlayInstanceId playInstanceId() const { return m_playInstanceId; }
@@ -167,7 +172,7 @@ public:
     void finishPlaybackSession(PlaybackSessionEvent::EndReason reason);
     void seekTo(qint64 positionMs);
 
-    PlaybackBackend *backend() const { return m_backend; }
+    PlaybackBackend *backend() const { return m_backend.get(); }
     void setPathResolver(PathResolver resolver) { m_resolvePath = std::move(resolver); }
     void setTrackGuard(TrackGuard guard) { m_trackGuard = std::move(guard); }
     // The next boundary decides afresh with the installed provider.
@@ -204,7 +209,11 @@ public:
     void setRadioShufflePercent(int percent);
     // Reseeds the generator behind shuffle picks and pull-chance rolls, so a
     // sequence of advances is reproducible.
-    void seedRandom(quint32 seed) { m_random.seed(seed); }
+    void seedRandom(quint32 seed)
+    {
+        m_random.seed(seed);
+        m_preparedContext.reset();
+    }
 
     // -- radio --------------------------------------------------------------
     // An explicit Start Radio session installs a scored provider
@@ -321,78 +330,73 @@ public:
     void armBootPrefetchForRestoredCurrent();
     void prepareNext();
 
-signals:
-    void playbackSessionEvent(const PlaybackSessionEvent &event);
-    void playInstanceChanged(const muzaiten::PlayInstanceId &playInstanceId,
-                             muzaiten::PlayInstanceState state,
-                             const QString &occurrenceId);
-    void timebaseChanged(const muzaiten::TimebaseSnapshot &timebase);
-    void playInstanceDurable(const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId);
-    void playInstanceFirstAudible(const muzaiten::PlayInstanceId &playInstanceId);
-    void playInstanceSuperseded(const muzaiten::PlayInstanceId &playInstanceId,
-                                const muzaiten::PlayInstanceId &supersededByPlayInstanceId);
-    void playInstanceFailed(const muzaiten::PlayInstanceId &playInstanceId,
-                            const QString &errorCode, const QString &errorMessage);
+    muzaiten::native::Signal<const PlaybackSessionEvent &> playbackSessionEvent;
+    muzaiten::native::Signal<const muzaiten::PlayInstanceId &, muzaiten::PlayInstanceState, const QString &> playInstanceChanged;
+    muzaiten::native::Signal<const muzaiten::TimebaseSnapshot &> timebaseChanged;
+    muzaiten::native::Signal<const muzaiten::PlayInstanceId &, const QString &> playInstanceDurable;
+    muzaiten::native::Signal<const muzaiten::PlayInstanceId &> playInstanceFirstAudible;
+    muzaiten::native::Signal<const muzaiten::PlayInstanceId &, const muzaiten::PlayInstanceId &> playInstanceSuperseded;
+    muzaiten::native::Signal<const muzaiten::PlayInstanceId &, const QString &, const QString &> playInstanceFailed;
     // Emitted before a navigation that should not count as rejecting the
     // outgoing track: Previous, or a direct jump to a chosen queue row.
-    void aboutToNavigateWithoutRejecting();
+    muzaiten::native::Signal<> aboutToNavigateWithoutRejecting;
     // Emitted before tracks are added, so the owner can apply its queue
     // identity policy (append to source playlist / mark spontaneous).
-    void aboutToAddTracks(const QVector<Track> &tracks);
+    muzaiten::native::Signal<const QVector<Track> &> aboutToAddTracks;
     // Emitted before a library-wide-shuffle OR radio injection appends a fresh,
     // non-source track that the player itself chose (never a user edit). Distinct
     // from aboutToAddTracks: the owner must treat the track as queue-only and must
     // not mirror it into any backing playlist, since it was never part of that
-    // source — exactly the semantics a radio session wants for its picks.
-    void aboutToInjectLibraryTrack(const Track &track);
-    void recommendationsAdded(const QStringList &ids);
-    void playNextAdded(const QStringList &ids);
+    // source: exactly the semantics a radio session wants for its picks.
+    muzaiten::native::Signal<const Track &> aboutToInjectLibraryTrack;
+    muzaiten::native::Signal<const QStringList &> recommendationsAdded;
+    muzaiten::native::Signal<const QStringList &> playNextAdded;
     // Queue contents/order changed; observers re-derive every queue view.
-    void queueChanged();
-    void queueUndoStateChanged();
+    muzaiten::native::Signal<> queueChanged;
+    muzaiten::native::Signal<> queueUndoStateChanged;
     // A silent queue replacement completed; emitted because resetQueue() intentionally does not emit queueChanged.
-    void queueReset();
+    muzaiten::native::Signal<> queueReset;
     // Queue track metadata changed in place; row order/current index did not.
-    void queueTracksChanged(const QVector<int> &rows);
+    muzaiten::native::Signal<const QVector<int> &> queueTracksChanged;
     // userInitiated gates "reveal the playing row" behaviour (explicit plays
     // reveal, gapless auto-advance does not).
-    void currentIndexChanged(int index, bool userInitiated);
-    void playNextRangeChanged();
+    muzaiten::native::Signal<int, bool> currentIndexChanged;
+    muzaiten::native::Signal<> playNextRangeChanged;
     // A track became current for playback (presentation + optional scrobble).
-    void currentTrackChanged(const Track &track, bool notifyScrobbler);
+    muzaiten::native::Signal<const Track &, bool> currentTrackChanged;
     // An in-place output-switch or service-recovery start opened and positioned
     // the current occurrence without replacing its session.
-    void outputSwitchResumed(const Track &track, qint64 positionMs, bool playing);
-    void serviceArtworkSourceChanged();
+    muzaiten::native::Signal<const Track &, qint64, bool> outputSwitchResumed;
+    muzaiten::native::Signal<> serviceArtworkSourceChanged;
     // The current track object changed in place (metadata/rating refresh);
     // update displays without resetting playback position or scrobble state.
-    void currentTrackUpdated(const Track &track);
+    muzaiten::native::Signal<const Track &> currentTrackUpdated;
     // Newly resolved or observed stream metadata backfilled missing fields on
     // an extension track; observers may persist the enriched facts to Core.
-    void extensionTrackMetadataBackfilled(const Track &track);
+    muzaiten::native::Signal<const Track &> extensionTrackMetadataBackfilled;
     // The playing track reached its natural end (backend-finished or gapless
-    // advance). Telemetry-only: observers must not drive transport from it —
+    // advance). Telemetry-only: observers must not drive transport from it,
     // auto-advance is already handled internally. Covers both the
     // backend-finished path (onFinished) and the gapless-advance path
     // (onPreparedTrackStarted, where PlaybackBackend::finished never fires).
-    void trackFinished(const Track &track);
+    muzaiten::native::Signal<const Track &> trackFinished;
     // Nothing is current anymore (queue emptied / current removed).
-    void playbackCleared();
-    void volumeChanged(double volume0To1);
-    void trackUnresolvable(const Track &track);
-    void dsdTakeoverRequested(const Track &track, const QString &device);
-    void trackStartSkipped(const Track &track, const QString &reason, QString code = {});
-    void playbackStallChanged();
-    void trackStartBlocked(const QString &reason);
-    void repeatModeChanged(RepeatMode mode);
-    void shuffleModeChanged(ShuffleMode mode);
-    void libraryShufflePercentChanged(int percent);
-    void radioShufflePercentChanged(int percent);
-    void radioActiveChanged(bool active);
-    void stopAfterChanged();
+    muzaiten::native::Signal<> playbackCleared;
+    muzaiten::native::Signal<double> volumeChanged;
+    muzaiten::native::Signal<const Track &> trackUnresolvable;
+    muzaiten::native::Signal<const Track &, const QString &> dsdTakeoverRequested;
+    muzaiten::native::Signal<const Track &, const QString &, QString> trackStartSkipped;
+    muzaiten::native::Signal<> playbackStallChanged;
+    muzaiten::native::Signal<const QString &> trackStartBlocked;
+    muzaiten::native::Signal<RepeatMode> repeatModeChanged;
+    muzaiten::native::Signal<ShuffleMode> shuffleModeChanged;
+    muzaiten::native::Signal<int> libraryShufflePercentChanged;
+    muzaiten::native::Signal<int> radioShufflePercentChanged;
+    muzaiten::native::Signal<bool> radioActiveChanged;
+    muzaiten::native::Signal<> stopAfterChanged;
     // Signals a deadline pause in place, an existing-row completion staged
     // paused at zero, or a no-existing-row completion that stopped playback.
-    void stopAfterTriggered();
+    muzaiten::native::Signal<> stopAfterTriggered;
 
 private:
     bool patchExtensionRows(const std::function<bool(Track &)> &mergeRow);
@@ -660,15 +664,18 @@ private:
         QString code;
         QString message;
     } m_playbackError;
-    PlaybackBackend *m_backend = nullptr;
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
+    std::vector<muzaiten::native::ScopedConnection> m_internalConns;
+    std::unique_ptr<PlaybackBackend> m_backend;
     MediaResolver *m_mediaResolver = nullptr;
-    PlaybackSessionTracker *m_sessionTracker = nullptr;
+    std::unique_ptr<PlaybackSessionTracker> m_sessionTracker;
     Async::RequestId m_resolveRequest = 0;
     Async::RequestId m_prepareResolveRequest = 0;
     Async::RequestId m_leaseCheckRequest = 0;
     Async::RequestId m_preparedCheckRequest = 0;
     Async::RequestId m_preparedRefreshRequest = 0;
-    QTimer m_preparedRefreshTimer;
+    muzaiten::native::NativeTimer m_preparedRefreshTimer;
     quint64 m_preparedReadReservation = 0;
     bool m_preparedRefreshFailed = false;
     int m_preparedRefreshCount = 0;
@@ -748,7 +755,7 @@ private:
     QString m_preparedOccurrenceId;
     quint64 m_preparedSourceGeneration = 0;
     muzaiten::native::Deadline m_stopAfterDeadline;
-    QTimer m_stopAfterTimer;
+    muzaiten::native::NativeTimer m_stopAfterTimer;
     StopAfterMode m_stopAfterMode = StopAfterMode::None;
     int m_stopAfterRemainingCompletions = 0;
     bool m_preservePreparedNextForStopAfter = false;

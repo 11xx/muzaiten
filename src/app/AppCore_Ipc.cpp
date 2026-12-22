@@ -52,6 +52,7 @@ public:
         auto state = std::make_shared<State>();
         state->owner = owner;
         state->ipc = ipc;
+        state->ipcAlive = ipc->aliveToken();
         state->requester = ipc->requester();
         state->key = m_key;
         state->unavailable = std::move(unavailable);
@@ -84,7 +85,7 @@ public:
             if (state->disconnected || state->replied || state->expireIfOverdue()) {
                 return false;
             }
-            return state->ipc != nullptr
+            return state->ipcAlive && state->ipc != nullptr
                 && state->ipc->isRequesterConnected(state->requester);
         };
         hooks.commitAcceptance = [state = m_state]() {
@@ -154,8 +155,9 @@ public:
 private:
     struct State {
         QPointer<QObject> owner;
-        QPointer<IpcServer> ipc;
-        QPointer<QObject> requester;
+        IpcServer *ipc = nullptr;
+        muzaiten::native::AliveToken ipcAlive;
+        quint64 requester = 0;
         IpcServer::Reply reply;
         QPointer<QTimer> timer;
         muzaiten::native::Deadline deadline;
@@ -185,7 +187,7 @@ private:
             if (disconnected || replied || expireIfOverdue()) {
                 return false;
             }
-            if (ipc == nullptr || !ipc->isRequesterConnected(requester)) {
+            if (!ipcAlive || ipc == nullptr || !ipc->isRequesterConnected(requester)) {
                 disconnected = true;
                 stopTimer();
                 return false;
@@ -735,7 +737,8 @@ bool AppCore::setupIpcHandler()
     }
     if (!m_ipcWired && m_player != nullptr) {
         m_ipcWired = true;
-        connect(m_player, &PlayerCore::playInstanceChanged, this,
+        const auto alive = m_alive.token();
+        m_nativeConns.push_back(m_player->playInstanceChanged.connectScoped(alive,
             [this](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const QString &) {
                 if (m_inIpcCommand && !playInstanceId.isEmpty()
                     && (piState == muzaiten::PlayInstanceState::Pending
@@ -755,8 +758,8 @@ bool AppCore::setupIpcHandler()
                     ++m_ipcEffectWatermark;
                     publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("play_instance")});
                 }
-            });
-        connect(m_player, &PlayerCore::playInstanceDurable, this,
+            }));
+        m_nativeConns.push_back(m_player->playInstanceDurable.connectScoped(alive,
             [this](const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId) {
                 auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
                 if (it == m_ipcTrackedPlayInstances.end() || it->terminalEmitted || it->durableEmitted) return;
@@ -771,8 +774,8 @@ bool AppCore::setupIpcHandler()
                                         it->actorId, it->commandId);
                 publishIpcMilestone(QStringLiteral("durable"), it->commandId, it->actorId, m_ipcEffectWatermark,
                                     playInstanceId, {}, 0, sessionId);
-            });
-        connect(m_player, &PlayerCore::playInstanceFirstAudible, this,
+            }));
+        m_nativeConns.push_back(m_player->playInstanceFirstAudible.connectScoped(alive,
             [this](const muzaiten::PlayInstanceId &playInstanceId) {
                 auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
                 if (it == m_ipcTrackedPlayInstances.end() || it->terminalEmitted) return;
@@ -789,8 +792,8 @@ bool AppCore::setupIpcHandler()
                 publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("play_instance"), QStringLiteral("first_audible")},
                                         actor, cmdId);
                 publishIpcMilestone(QStringLiteral("first-audible"), cmdId, actor, m_ipcEffectWatermark, playInstanceId);
-            });
-        connect(m_player, &PlayerCore::playInstanceSuperseded, this,
+            }));
+        m_nativeConns.push_back(m_player->playInstanceSuperseded.connectScoped(alive,
             [this](const muzaiten::PlayInstanceId &playInstanceId,
                    const muzaiten::PlayInstanceId &supersededByPlayInstanceId) {
                 auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
@@ -810,8 +813,8 @@ bool AppCore::setupIpcHandler()
                                         actor, cmdId);
                 publishIpcMilestone(QStringLiteral("superseded"), cmdId, actor, m_ipcEffectWatermark,
                                     playInstanceId, supersededByPlayInstanceId, byCmd);
-            });
-        connect(m_player, &PlayerCore::playInstanceFailed, this,
+            }));
+        m_nativeConns.push_back(m_player->playInstanceFailed.connectScoped(alive,
             [this](const muzaiten::PlayInstanceId &playInstanceId,
                    const QString &errorCode, const QString &errorMessage) {
                 auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
@@ -830,15 +833,18 @@ bool AppCore::setupIpcHandler()
                                         actor, cmdId);
                 publishIpcMilestone(QStringLiteral("failed"), cmdId, actor, m_ipcEffectWatermark,
                                     playInstanceId, {}, 0, {}, errorCode, errorMessage);
-            });
+            }));
         const auto notifyQueueDelta = [this](const QString &key) {
             if (m_inIpcCommand) return;
             ++m_ipcEffectWatermark;
             publishIpcCoveringDelta(QStringLiteral("queue"), {key});
         };
-        connect(m_player, &PlayerCore::queueChanged, this, [notifyQueueDelta] { notifyQueueDelta(QStringLiteral("queue")); });
-        connect(m_player, &PlayerCore::queueReset, this, [notifyQueueDelta] { notifyQueueDelta(QStringLiteral("queue_reset")); });
-        connect(m_player, &PlayerCore::volumeChanged, this, [notifyQueueDelta](double) { notifyQueueDelta(QStringLiteral("volume")); });
+        m_nativeConns.push_back(m_player->queueChanged.connectScoped(
+            alive, [notifyQueueDelta] { notifyQueueDelta(QStringLiteral("queue")); }));
+        m_nativeConns.push_back(m_player->queueReset.connectScoped(
+            alive, [notifyQueueDelta] { notifyQueueDelta(QStringLiteral("queue_reset")); }));
+        m_nativeConns.push_back(m_player->volumeChanged.connectScoped(
+            alive, [notifyQueueDelta](double) { notifyQueueDelta(QStringLiteral("volume")); }));
         if (m_output != nullptr) {
             connect(m_output, &OutputController::runtimePromptOpened, this, [this](const muzaiten::RuntimePrompt &) {
                 ++m_ipcEffectWatermark;

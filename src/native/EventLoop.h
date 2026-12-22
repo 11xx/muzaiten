@@ -259,6 +259,7 @@ public:
     void stop();
 
     [[nodiscard]] bool isActive() const noexcept;
+    [[nodiscard]] int remainingTime() const noexcept;
 
 private:
     struct State {
@@ -266,6 +267,7 @@ private:
         EventLoop *activeLoop = nullptr;
         EventLoop::TimerId timerId = 0;
         uint64_t generation = 0;
+        EventLoop::Clock::time_point due{};
         int intervalMs = 0;
         bool singleShot = false;
         bool active = false;

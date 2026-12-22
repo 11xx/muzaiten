@@ -1,10 +1,12 @@
 #pragma once
 
+#include "core/QtEventLoopBridge.h"
 #include "core/TimingHistory.h"
 #include "ipc/IpcServer.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 
 #include <QSet>
-#include <QTimer>
 #include <memory>
 #include <optional>
 
@@ -78,28 +80,45 @@ inline QJsonObject handle(IpcServer &server, const QString &command, const QJson
     if (auto value = snapshot()) return *value;
 
     if (!timeout) return error(u"Timed out waiting for timing stage"_s);
-    auto *timer = new QTimer(server.requester());
-    timer->setTimerType(Qt::PreciseTimer);
-    timer->setSingleShot(true);
-    const auto reply = server.deferReply([timer] { timer->stop(); timer->deleteLater(); });
+    auto &loop = muzaiten::core::currentOrQtBridgedEventLoop();
+    struct WaitState {
+        muzaiten::native::NativeTimer timer;
+        muzaiten::native::ScopedConnection conn;
+        muzaiten::native::AliveGuard alive;
+        IpcServer::Reply reply;
+        bool finished = false;
+        explicit WaitState(muzaiten::native::EventLoop &l) : timer(l) {}
+    };
+    auto state = std::make_shared<WaitState>(loop);
+    state->timer.setSingleShot(true);
+    const auto reply = server.deferReply([state] {
+        state->finished = true;
+        state->alive.invalidate();
+        state->timer.stop();
+        state->conn.disconnect();
+    });
     if (!reply) {
-        timer->deleteLater();
         return error(u"Deferred IPC reply is unavailable"_s);
     }
-    const auto finish = [timer, reply](QJsonObject result) {
-        if (!timer->isActive()) return;
-        timer->stop();
-        timer->deleteLater();
-        reply(result);
+    state->reply = reply;
+    const auto finish = [state](QJsonObject result) {
+        if (state->finished) return;
+        state->finished = true;
+        state->alive.invalidate();
+        state->timer.stop();
+        state->conn.disconnect();
+        state->reply(result);
     };
-    QObject::connect(&history, &TimingHistory::changed, timer, [snapshot, finish] {
-        if (auto value = snapshot()) finish(*value);
-    }, Qt::QueuedConnection);
-    QObject::connect(timer, &QTimer::timeout, timer, [timer, reply, error] {
-        timer->deleteLater();
-        reply(error(u"Timed out waiting for timing stage"_s));
+    const auto token = state->alive.token();
+    state->conn = history.changed.connectScoped(token, [&loop, token, snapshot, finish] {
+        muzaiten::native::postGuarded(loop, token, [snapshot, finish] {
+            if (auto value = snapshot()) finish(*value);
+        });
     });
-    timer->start(timeout);
+    state->timer.onTimeout([finish, error] {
+        finish(error(u"Timed out waiting for timing stage"_s));
+    });
+    state->timer.start(timeout);
     // Cover a worker recording a stage between the first lookup and subscribing.
     if (auto value = snapshot()) finish(*value);
     return {};

@@ -2,17 +2,15 @@
 
 #include "app/StoreFile.h"
 #include "mpd/MpdCatalogue.h"
+#include "native/Signal.h"
 
-#include <QObject>
 #include <QString>
 
 #include <atomic>
 #include <functional>
 #include <memory>
 
-class MpdImportWorker final : public QObject {
-    Q_OBJECT
-
+class MpdImportWorker final {
 public:
     using Writer = std::function<bool(MpdCatalogue::Step, const std::shared_ptr<std::atomic_bool> &, bool &more, QString &error)>;
 
@@ -29,12 +27,12 @@ public:
     void cancel() { m_cancel->store(true); }
     bool wasCancelled() const { return m_aborted.load(); }
 
-public slots:
     void run();
 
-signals:
-    void progress(int importedTracks, int totalTracks);
-    void finished(int importedTracks, QString error);
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
+    muzaiten::native::Signal<int, int> progress;
+    muzaiten::native::Signal<int, QString> finished;
 
 private:
     StoreFile m_databasePath;
@@ -47,4 +45,5 @@ private:
     Writer m_writer;
     std::shared_ptr<std::atomic_bool> m_cancel = std::make_shared<std::atomic_bool>(false);
     std::atomic_bool m_aborted{false};
+    muzaiten::native::AliveGuard m_alive;
 };

@@ -14,10 +14,8 @@ namespace muzaiten::p4 {
 // emission, buffering, position progression, service handoff, gapless commit,
 // and full call-history assertions.
 class ContractFakeBackend final : public PlaybackBackend {
-    Q_OBJECT
-
 public:
-    explicit ContractFakeBackend(QObject *parent = nullptr);
+    ContractFakeBackend();
 
     void setProfile(const PlaybackProfile &profile) override;
     void setTimingAttempt(quint64 attempt) override;

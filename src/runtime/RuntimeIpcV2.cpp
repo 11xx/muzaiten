@@ -437,14 +437,21 @@ RuntimeIpcV2::~RuntimeIpcV2()
     m_legacyArtworkDedupCounts.clear();
     cancelAllSignIns();
     closeAllCatalogueRoutes();
-    if (m_searchWorker != nullptr) {
-        m_searchWorker->supersedeBuild();
-    }
-    if (m_searchThread != nullptr && m_searchThread->isRunning()) {
-        m_searchThread->setParent(nullptr);
-        connect(m_searchThread, &QThread::finished, m_searchThread, &QObject::deleteLater);
-        m_searchThread->requestInterruption();
-        m_searchThread->quit();
+    m_alive.invalidate();
+    if (m_searchRunner != nullptr) {
+        auto runner = std::move(m_searchRunner);
+        m_searchWorker = nullptr;
+        if (runner->worker != nullptr) {
+            runner->worker->supersedeBuild();
+            runner->worker->requestInterruption();
+        }
+        runner->loop.post([runner]() {
+            runner->worker.reset();
+            runner->loop.quit();
+        });
+        if (runner->thread.joinable()) {
+            runner->thread.join();
+        }
     }
     if (m_artworkStore) {
         m_localArtworkNotifier.reset();
@@ -841,8 +848,10 @@ void RuntimeIpcV2::wireSignals()
     m_signalsWired = true;
 
     if (m_core.m_ipc != nullptr) {
-        connect(m_core.m_ipc, &IpcServer::clientDisconnected, this, &RuntimeIpcV2::onClientDisconnected);
-        connect(m_core.m_ipc, &IpcServer::clientOutboundDrained, this, &RuntimeIpcV2::onClientOutboundDrained);
+        m_ipcDisconnectedConn = m_core.m_ipc->clientDisconnected.connectScoped(
+            m_alive.token(), [this](quint64 clientId) { onClientDisconnected(clientId); });
+        m_ipcOutboundDrainedConn = m_core.m_ipc->clientOutboundDrained.connectScoped(
+            m_alive.token(), [this](quint64 clientId) { onClientOutboundDrained(clientId); });
     }
     if (m_core.m_scanService != nullptr) {
         connect(m_core.m_scanService, &ScanService::busyChanged, this, [this](bool busy) {
@@ -856,8 +865,7 @@ void RuntimeIpcV2::wireSignals()
                 } else if (m_deferredSearchRebuildAfterScan) {
                     m_deferredSearchRebuildAfterScan = false;
                     if (m_searchWorker != nullptr && !m_shuttingDown) {
-                        QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex,
-                                                  Qt::QueuedConnection);
+                        m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
                     }
                 }
                 maybeFlushSignedArtworkObservations();
@@ -916,8 +924,7 @@ void RuntimeIpcV2::wireSignals()
                 } else if (m_deferredSearchRebuildAfterScan) {
                     m_deferredSearchRebuildAfterScan = false;
                     if (m_searchWorker != nullptr && !m_shuttingDown) {
-                        QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex,
-                                                  Qt::QueuedConnection);
+                        m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
                     }
                 }
                 scheduleIdleMemoryTrim();
@@ -1015,12 +1022,13 @@ void RuntimeIpcV2::wireSignals()
                     publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("service_routing")});
                 });
     }
+    const auto alive = m_alive.token();
     if (m_core.m_player != nullptr) {
-        connect(m_core.m_player, &PlayerCore::radioActiveChanged, this, [this](bool active) {
+        m_nativeConns.push_back(m_core.m_player->radioActiveChanged.connectScoped(alive, [this](bool active) {
             publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("radio_active")},
                                {{QStringLiteral("active"), active}});
-        });
-        connect(m_core.m_player, &PlayerCore::stopAfterChanged, this, [this] {
+        }));
+        m_nativeConns.push_back(m_core.m_player->stopAfterChanged.connectScoped(alive, [this] {
             if (m_core.m_player != nullptr
                 && m_core.m_player->stopAfterStatus().mode == PlayerCore::StopAfterMode::None) {
                 m_stopAfterModeLabel = QStringLiteral("off");
@@ -1029,20 +1037,20 @@ void RuntimeIpcV2::wireSignals()
                 ++m_core.m_ipcEffectWatermark;
                 m_core.publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("stop_after")});
             }
-        });
-        connect(m_core.m_player, &PlayerCore::libraryShufflePercentChanged, this, [this](int) {
+        }));
+        m_nativeConns.push_back(m_core.m_player->libraryShufflePercentChanged.connectScoped(alive, [this](int) {
             if (!m_core.m_inIpcCommand) {
                 ++m_core.m_ipcEffectWatermark;
                 m_core.publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("library_shuffle_percent")});
             }
-        });
-        connect(m_core.m_player, &PlayerCore::radioShufflePercentChanged, this, [this](int) {
+        }));
+        m_nativeConns.push_back(m_core.m_player->radioShufflePercentChanged.connectScoped(alive, [this](int) {
             if (!m_core.m_inIpcCommand) {
                 ++m_core.m_ipcEffectWatermark;
                 m_core.publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("radio_shuffle_percent")});
             }
-        });
-        connect(m_core.m_player, &PlayerCore::timebaseChanged, this,
+        }));
+        m_nativeConns.push_back(m_core.m_player->timebaseChanged.connectScoped(alive,
                 [this](const muzaiten::TimebaseSnapshot &tb) {
                     if (m_lastPublishedTimebase && *m_lastPublishedTimebase == tb) return;
                     m_lastPublishedTimebase = tb;
@@ -1050,7 +1058,7 @@ void RuntimeIpcV2::wireSignals()
                         ++m_core.m_ipcEffectWatermark;
                         m_core.publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("timebase")});
                     }
-                });
+                }));
 
         auto publishPlaybackError = [this](const QString &playInstanceId, const QString &stateName,
                                            const QString &code, const QString &rawMessage) {
@@ -1081,12 +1089,12 @@ void RuntimeIpcV2::wireSignals()
                                {QStringLiteral("notice"), QStringLiteral("playback_error")}, payload);
         };
 
-        connect(m_core.m_player, &PlayerCore::playInstanceFailed, this,
+        m_nativeConns.push_back(m_core.m_player->playInstanceFailed.connectScoped(alive,
                 [publishPlaybackError](const muzaiten::PlayInstanceId &playInstanceId,
                                        const QString &errorCode, const QString &errorMessage) {
                     publishPlaybackError(playInstanceId, QStringLiteral("refused"), errorCode, errorMessage);
-                });
-        connect(m_core.m_player, &PlayerCore::playInstanceChanged, this,
+                }));
+        m_nativeConns.push_back(m_core.m_player->playInstanceChanged.connectScoped(alive,
                 [this, publishPlaybackError](const muzaiten::PlayInstanceId &playInstanceId,
                                              muzaiten::PlayInstanceState state,
                                              const QString &occurrenceId) {
@@ -1106,8 +1114,8 @@ void RuntimeIpcV2::wireSignals()
                             publishPlaybackError(playInstanceId, playInstanceStateName(state), errCode, errMsg);
                         }
                     }
-                });
-        connect(m_core.m_player, &PlayerCore::playbackStallChanged, this,
+                }));
+        m_nativeConns.push_back(m_core.m_player->playbackStallChanged.connectScoped(alive,
                 [this, publishPlaybackError] {
                     const QString reason = muzaiten::SecretRedactor::global().redactString(
                         m_core.m_player->playbackStallReason().trimmed());
@@ -1124,7 +1132,7 @@ void RuntimeIpcV2::wireSignals()
                         publishPlaybackError(m_core.m_player->playInstanceId(), QStringLiteral("stalled"),
                                              QStringLiteral("playback_stalled"), reason);
                     }
-                });
+                }));
         const auto publishSkippedTrack = [this](const Track &track, const QString &reason, const QString &code) {
             const QString redacted = muzaiten::SecretRedactor::global().redactString(reason).trimmed();
             publishDomainEvent(QStringLiteral("notices"), {QStringLiteral("notice")}, {
@@ -1138,28 +1146,31 @@ void RuntimeIpcV2::wireSignals()
                 {QStringLiteral("timeout_ms"), 7500},
             });
         };
-        connect(m_core.m_player, &PlayerCore::trackStartSkipped, this, publishSkippedTrack);
-        connect(m_core.m_player, &PlayerCore::trackUnresolvable, this, [publishSkippedTrack](const Track &track) {
+        m_nativeConns.push_back(m_core.m_player->trackStartSkipped.connectScoped(
+            alive, [publishSkippedTrack](const Track &track, const QString &reason, QString code) {
+                publishSkippedTrack(track, reason, code);
+            }));
+        m_nativeConns.push_back(m_core.m_player->trackUnresolvable.connectScoped(alive, [publishSkippedTrack](const Track &track) {
             publishSkippedTrack(track, QStringLiteral("Track path could not be resolved"), QStringLiteral("unresolvable"));
-        });
-        connect(m_core.m_player, &PlayerCore::queueTracksChanged, this, [this] {
+        }));
+        m_nativeConns.push_back(m_core.m_player->queueTracksChanged.connectScoped(alive, [this](const QVector<int> &) {
             if (!m_core.m_inIpcCommand)
                 publishDomainEvent(QStringLiteral("queue"), {QStringLiteral("queue_tracks")});
-        });
-        connect(m_core.m_player, &PlayerCore::playNextRangeChanged, this, [this] {
+        }));
+        m_nativeConns.push_back(m_core.m_player->playNextRangeChanged.connectScoped(alive, [this] {
             if (!m_core.m_inIpcCommand) {
                 ++m_core.m_ipcEffectWatermark;
                 m_core.publishIpcCoveringDelta(QStringLiteral("queue"), {QStringLiteral("play_next_insert_index")});
             }
-        });
+        }));
     }
     if (m_core.m_playback != nullptr) {
-        connect(m_core.m_playback, &PlaybackBackend::outputStatusChanged, this, [this] {
+        m_nativeConns.push_back(m_core.m_playback->outputStatusChanged.connectScoped(alive, [this] {
             if (!m_core.m_inIpcCommand) {
                 ++m_core.m_ipcEffectWatermark;
                 m_core.publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("output")});
             }
-        });
+        }));
     }
     connect(&m_core, &AppCore::notice, this, [this](QString message, int timeoutMs) {
         const QString redacted = muzaiten::SecretRedactor::global().redactString(std::move(message)).trimmed();
@@ -1296,7 +1307,7 @@ void RuntimeIpcV2::notifyCoreRatingsChanged()
 {
     ++m_libraryRevision;
     if (m_searchWorker != nullptr && !m_shuttingDown) {
-        QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex, Qt::QueuedConnection);
+        m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
     }
     publishDomainEvent(QStringLiteral("library"), {QStringLiteral("ratings")});
 }
@@ -1348,21 +1359,30 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
         m_artworkStore->shutdown();
         m_artworkStore.reset();
     }
-    if (m_searchThread != nullptr && m_searchThread->isRunning()) {
+    if (m_searchRunner != nullptr) {
         ++drain->pending;
-        if (m_searchWorker != nullptr) {
-            m_searchWorker->supersedeBuild();
-        }
-        QThread *thread = m_searchThread;
-        m_searchThread = nullptr;
+        auto runner = std::move(m_searchRunner);
         m_searchWorker = nullptr;
-        connect(thread, &QThread::finished, this, [thread, arrived] {
-            thread->wait();
-            thread->deleteLater();
-            arrived();
-        }, Qt::SingleShotConnection);
-        thread->requestInterruption();
-        thread->quit();
+        if (runner->worker != nullptr) {
+            runner->worker->supersedeBuild();
+            runner->worker->requestInterruption();
+        }
+        auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+        const auto alive = m_alive.token();
+        runner->onExit = [runner, ownerLoop, alive, arrived]() mutable {
+            ownerLoop->post([runner = std::move(runner), alive, arrived]() mutable {
+                if (runner->thread.joinable()) {
+                    runner->thread.join();
+                }
+                if (alive.alive()) {
+                    arrived();
+                }
+            });
+        };
+        runner->loop.post([runner]() {
+            runner->worker.reset();
+            runner->loop.quit();
+        });
     }
     arrived();
 }
@@ -1401,7 +1421,7 @@ void RuntimeIpcV2::performIdleMemoryTrim()
     }
     m_core.trimMemoryCaches();
     if (m_searchWorker != nullptr) {
-        QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::releaseIdleMemory, Qt::QueuedConnection);
+        m_searchWorker->post([w = m_searchWorker]() { w->releaseIdleMemory(); });
     }
     if (m_artworkSyncCoreReader) {
         m_artworkSyncCoreReader->shrinkMemory();
@@ -1438,58 +1458,79 @@ Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
     auto corePath = m_core.m_selectedHistory
         ? std::make_shared<muzaiten::domain::CorePath>(m_core.m_selectedHistory->corePath())
         : std::shared_ptr<const muzaiten::domain::CorePath>{};
-    m_searchThread = new QThread(this);
-    m_searchWorker = new Search::SearchWorker(m_core.m_stores.library(false), nullptr, {}, std::move(corePath));
-    m_searchWorker->moveToThread(m_searchThread);
-    connect(m_searchThread, &QThread::finished, m_searchWorker, &QObject::deleteLater);
+    auto runner = std::make_shared<SearchRunner>();
+    runner->worker = std::make_unique<Search::SearchWorker>(
+        m_core.m_stores.library(false), Search::SearchWorker::CacheWriter{}, std::move(corePath), &runner->loop);
+    m_searchRunner = runner;
+    m_searchWorker = runner->worker.get();
 
-    connect(m_searchWorker, &Search::SearchWorker::indexGrew, this, [this](int count) {
-        m_indexedTracks = count;
-        if (m_searchState == SearchIndexState::Cold) m_searchState = SearchIndexState::Loading;
-    });
-    connect(m_searchWorker, &Search::SearchWorker::indexLoaded, this, [this](int count) {
-        m_indexedTracks = count;
-        m_searchState = SearchIndexState::Ready;
-        m_searchLastError.clear();
-        flushPendingSearchRequests();
-        publishDomainEvent(QStringLiteral("search"), {QStringLiteral("index_loaded")}, {
-            {QStringLiteral("index_state"), searchIndexStateName()},
-            {QStringLiteral("indexed_tracks"), m_indexedTracks},
+    auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    const auto alive = m_alive.token();
+
+    m_searchWorker->indexGrew.connect(alive, [this, ownerLoop, alive](int count) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, count]() {
+            m_indexedTracks = count;
+            if (m_searchState == SearchIndexState::Cold) m_searchState = SearchIndexState::Loading;
         });
     });
-    connect(m_searchWorker, &Search::SearchWorker::indexRefreshing, this, [this] {
-        m_searchState = SearchIndexState::Refreshing;
-    });
-    connect(m_searchWorker, &Search::SearchWorker::indexRefreshed, this, [this](int count) {
-        m_indexedTracks = count;
-        m_searchState = SearchIndexState::Ready;
-        m_searchLastError.clear();
-        flushPendingSearchRequests();
-        publishDomainEvent(QStringLiteral("search"), {QStringLiteral("index_refreshed")}, {
-            {QStringLiteral("index_state"), searchIndexStateName()},
-            {QStringLiteral("indexed_tracks"), m_indexedTracks},
+    m_searchWorker->indexLoaded.connect(alive, [this, ownerLoop, alive](int count) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, count]() {
+            m_indexedTracks = count;
+            m_searchState = SearchIndexState::Ready;
+            m_searchLastError.clear();
+            flushPendingSearchRequests();
+            publishDomainEvent(QStringLiteral("search"), {QStringLiteral("index_loaded")}, {
+                {QStringLiteral("index_state"), searchIndexStateName()},
+                {QStringLiteral("indexed_tracks"), m_indexedTracks},
+            });
         });
     });
-    connect(m_searchWorker, &Search::SearchWorker::indexError, this, [this](const QString &err) {
-        m_searchLastError = err;
-        m_searchState = SearchIndexState::Error;
-        flushPendingSearchRequests();
-        publishDomainEvent(QStringLiteral("search"), {QStringLiteral("index_error")}, {
-            {QStringLiteral("index_state"), searchIndexStateName()},
-            {QStringLiteral("last_error"), err},
-            {QStringLiteral("indexed_tracks"), m_indexedTracks},
+    m_searchWorker->indexRefreshing.connect(alive, [this, ownerLoop, alive]() {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this]() {
+            m_searchState = SearchIndexState::Refreshing;
         });
     });
-    connect(m_searchWorker, &Search::SearchWorker::ratingsUpdated, this, [this] {
-        publishDomainEvent(QStringLiteral("search"), {QStringLiteral("ratings_updated")}, {
-            {QStringLiteral("indexed_tracks"), m_indexedTracks},
+    m_searchWorker->indexRefreshed.connect(alive, [this, ownerLoop, alive](int count) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, count]() {
+            m_indexedTracks = count;
+            m_searchState = SearchIndexState::Ready;
+            m_searchLastError.clear();
+            flushPendingSearchRequests();
+            publishDomainEvent(QStringLiteral("search"), {QStringLiteral("index_refreshed")}, {
+                {QStringLiteral("index_state"), searchIndexStateName()},
+                {QStringLiteral("indexed_tracks"), m_indexedTracks},
+            });
+        });
+    });
+    m_searchWorker->indexError.connect(alive, [this, ownerLoop, alive](const QString &err) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, err]() {
+            m_searchLastError = err;
+            m_searchState = SearchIndexState::Error;
+            flushPendingSearchRequests();
+            publishDomainEvent(QStringLiteral("search"), {QStringLiteral("index_error")}, {
+                {QStringLiteral("index_state"), searchIndexStateName()},
+                {QStringLiteral("last_error"), err},
+                {QStringLiteral("indexed_tracks"), m_indexedTracks},
+            });
+        });
+    });
+    m_searchWorker->ratingsUpdated.connect(alive, [this, ownerLoop, alive]() {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this]() {
+            publishDomainEvent(QStringLiteral("search"), {QStringLiteral("ratings_updated")}, {
+                {QStringLiteral("indexed_tracks"), m_indexedTracks},
+            });
         });
     });
 
     m_searchState = SearchIndexState::Loading;
-    m_searchThread->start();
+    runner->thread = std::jthread([runner]() {
+        runner->loop.run();
+        runner->worker.reset();
+        auto exitCb = std::move(runner->onExit);
+        if (exitCb) exitCb();
+    });
     refreshSearchRanking();
-    QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex, Qt::QueuedConnection);
+    m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
     return m_searchWorker;
 }
 
@@ -1499,9 +1540,9 @@ void RuntimeIpcV2::refreshSearchRanking()
     const auto config = m_core.m_database != nullptr
         ? Search::RankConfig::fromJsonString(m_core.m_database->setting(QStringLiteral("search.ranking")))
         : Search::RankConfig::defaultConfig();
-    QMetaObject::invokeMethod(m_searchWorker, [worker = m_searchWorker, config] {
+    m_searchWorker->post([worker = m_searchWorker, config]() {
         worker->setDetailedRanking(config);
-    }, Qt::QueuedConnection);
+    });
 }
 
 muzaiten::artwork::ArtworkStore *RuntimeIpcV2::ensureArtworkStore()
@@ -1583,7 +1624,7 @@ void RuntimeIpcV2::flushLibraryChanged()
     } else {
         m_deferredSearchRebuildAfterScan = false;
         if (m_searchWorker != nullptr && !m_shuttingDown) {
-            QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex, Qt::QueuedConnection);
+            m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
         }
     }
     publishDomainEvent(QStringLiteral("library"), {QStringLiteral("library")}, {
@@ -1687,9 +1728,9 @@ void RuntimeIpcV2::notifyRatingChanged(const QString &path, int effectiveRating,
 {
     ++m_libraryRevision;
     if (m_searchWorker != nullptr && !m_shuttingDown) {
-        QMetaObject::invokeMethod(m_searchWorker, [w = m_searchWorker, path, effectiveRating, recordingSubject] {
+        m_searchWorker->post([w = m_searchWorker, path, effectiveRating, recordingSubject]() {
             w->updateTrackRating(path, effectiveRating, recordingSubject, /*persistCache=*/true);
-        }, Qt::QueuedConnection);
+        });
     }
     QJsonObject payload{
         {QStringLiteral("path"), TrackJson::publicPath(path)},
@@ -3805,7 +3846,7 @@ QJsonObject RuntimeIpcV2::handleSearchRebuild()
 {
     auto *worker = ensureSearchWorker();
     m_searchState = m_indexedTracks > 0 ? SearchIndexState::Refreshing : SearchIndexState::Loading;
-    QMetaObject::invokeMethod(worker, &Search::SearchWorker::rebuildIndex, Qt::QueuedConnection);
+    worker->post([worker]() { worker->rebuildIndex(); });
     return {
         {QStringLiteral("rebuilding"), true},
         {QStringLiteral("index_state"), searchIndexStateName()},
@@ -4158,6 +4199,7 @@ QJsonObject RuntimeIpcV2::handleFilesImportDirectory(const QJsonObject &args)
 void RuntimeIpcV2::onClientDisconnected(quint64 clientId)
 {
     if (clientId == 0) return;
+    m_playlistImportPreviews.remove(clientId);
     cleanupClientArtworkSync(clientId);
     m_clientTelemetryStates.remove(clientId);
     for (int kind = 0; kind <= static_cast<int>(LibraryReadKind::TrackSource); ++kind) {

@@ -53,7 +53,7 @@ void PlaylistParseWorker::readFile(quint64 generation, const QString &path,
     const std::string pathStr(pathBytes.constData(), static_cast<std::size_t>(pathBytes.size()));
     const int fd = ::open(pathStr.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        emit fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(errno)));
+        fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(errno)));
         return;
     }
     struct FdGuard {
@@ -63,15 +63,15 @@ void PlaylistParseWorker::readFile(quint64 generation, const QString &path,
 
     struct stat st{};
     if (::fstat(fd, &st) != 0) {
-        emit fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(errno)));
+        fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(errno)));
         return;
     }
     if (S_ISDIR(st.st_mode)) {
-        emit fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(EISDIR)));
+        fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(EISDIR)));
         return;
     }
     if (S_ISREG(st.st_mode) && st.st_size > maximumBytes) {
-        emit fileRead(generation, {}, {}, limitError());
+        fileRead(generation, {}, {}, limitError());
         return;
     }
 
@@ -86,7 +86,7 @@ void PlaylistParseWorker::readFile(quint64 generation, const QString &path,
             if (errno == EINTR) {
                 continue;
             }
-            emit fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(errno)));
+            fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(errno)));
             return;
         }
         if (n == 0) {
@@ -94,7 +94,7 @@ void PlaylistParseWorker::readFile(quint64 generation, const QString &path,
         }
         bytes.append(buf, static_cast<qsizetype>(n));
         if (bytes.size() > maximumBytes) {
-            emit fileRead(generation, {}, {}, limitError());
+            fileRead(generation, {}, {}, limitError());
             return;
         }
     }
@@ -104,14 +104,14 @@ void PlaylistParseWorker::readFile(quint64 generation, const QString &path,
         bytes.clear();
         text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
         if (exceedsTextLimit(text)) {
-            emit fileRead(generation, {}, {}, limitError());
+            fileRead(generation, {}, {}, limitError());
             return;
         }
         const QString editorText = PlainText::normalize(text);
         auto result = parseSnapshot(editorText, PlaylistImport::formatForPath(path), cancelled);
         if (!cancelled->load(std::memory_order_relaxed)) {
             const QString error = result.error;
-            emit fileRead(generation, text, std::move(result), error);
+            fileRead(generation, text, std::move(result), error);
         }
     }
 }
@@ -124,6 +124,6 @@ void PlaylistParseWorker::parseText(quint64 generation, const QString &text,
     }
     auto result = parseSnapshot(text, PlaylistImport::Format::Auto, cancelled);
     if (!cancelled->load(std::memory_order_relaxed)) {
-        emit parsed(generation, std::move(result));
+        parsed(generation, std::move(result));
     }
 }

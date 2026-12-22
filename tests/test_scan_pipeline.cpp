@@ -3,6 +3,7 @@
 #include "scanner/DirectoryWalker.h"
 #include "scanner/LibraryScanner.h"
 #include "scanner/ScanDelivery.h"
+#include "core/QtEventLoopBridge.h"
 #include "scanner/ScanPipeline.h"
 
 #include <QByteArray>
@@ -76,22 +77,22 @@ struct ScanRun {
 ScanRun runPipeline(ScanPipeline &pipeline, Database &database, bool ingestPlaceholders)
 {
     ScanRun run;
-    QObject::connect(&pipeline, &ScanPipeline::enumeratedReady,
-                     [&](const QVector<Track> &placeholders) {
-                         run.placeholderCount += placeholders.size();
-                         if (ingestPlaceholders) {
-                             database.insertEnumeratedPlaceholders(placeholders);
-                         }
-                     });
-    QObject::connect(&pipeline, &ScanPipeline::batchReady,
-                     [&](const QVector<Track> &tracks) {
-                         run.batchTrackCount += tracks.size();
-                         database.beginTransaction();
-                         for (const Track &track : tracks) {
-                             database.upsertTrack(track);
-                         }
-                         database.commitTransaction();
-                     });
+    auto c1 = pipeline.enumeratedReady.connectScoped(
+        [&](const QVector<Track> &placeholders) {
+            run.placeholderCount += placeholders.size();
+            if (ingestPlaceholders) {
+                database.insertEnumeratedPlaceholders(placeholders);
+            }
+        });
+    auto c2 = pipeline.batchReady.connectScoped(
+        [&](const QVector<Track> &tracks) {
+            run.batchTrackCount += tracks.size();
+            database.beginTransaction();
+            for (const Track &track : tracks) {
+                database.upsertTrack(track);
+            }
+            database.commitTransaction();
+        });
     pipeline.run();  // synchronous; direct connections fire inline
     return run;
 }
@@ -99,34 +100,53 @@ ScanRun runPipeline(ScanPipeline &pipeline, Database &database, bool ingestPlace
 // A pipeline on its own thread whose receiver (this thread) only services
 // events when the test spins the loop, so an unspun loop is a stalled receiver.
 struct ThreadedRun {
-    QThread thread;
-    ScanPipeline *pipeline = nullptr;
+    std::jthread thread;
+    std::unique_ptr<ScanPipeline> pipeline;
     std::shared_ptr<ScanDelivery> delivery = std::make_shared<ScanDelivery>();
     std::atomic_int emittedRows = 0;
     std::atomic_int missingSignals = 0;
+    std::atomic_bool doneThread = false;
     QStringList received;
     int finished = 0;
     bool canceled = false;
+    muzaiten::native::EventLoop *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    muzaiten::native::AliveGuard alive;
 
     void start(ScanPipeline *created)
     {
-        pipeline = created;
-        pipeline->moveToThread(&thread);
-        QObject::connect(&thread, &QThread::started, pipeline, &ScanPipeline::run);
-        QObject::connect(pipeline, &ScanPipeline::batchReady, pipeline,
-            [this](const QVector<Track> &tracks) { emittedRows += static_cast<int>(tracks.size()); }, Qt::DirectConnection);
-        QObject::connect(pipeline, &ScanPipeline::missingReady, pipeline,
-            [this](const QStringList &) { ++missingSignals; }, Qt::DirectConnection);
-        QObject::connect(pipeline, &ScanPipeline::batchReady, &thread, [this](const QVector<Track> &tracks) {
-            for (const Track &track : tracks) received.append(track.path);
-            delivery->release();
+        pipeline.reset(created);
+        const auto token = alive.token();
+        pipeline->batchReady.connect(token,
+            [this](const QVector<Track> &tracks) { emittedRows += static_cast<int>(tracks.size()); });
+        pipeline->missingReady.connect(token,
+            [this](const QStringList &) { ++missingSignals; });
+        pipeline->batchReady.connect(token, [this, token](QVector<Track> tracks) {
+            muzaiten::native::postGuarded(*ownerLoop, token, [this, tracks = std::move(tracks)]() {
+                for (const Track &track : tracks) received.append(track.path);
+                delivery->release();
+            });
         });
-        QObject::connect(pipeline, &ScanPipeline::finished, &thread, [this](qint64, qint64, qint64, bool wasCanceled) {
-            ++finished;
-            canceled = wasCanceled;
+        pipeline->finished.connect(token, [this, token](qint64, qint64, qint64, bool wasCanceled) {
+            muzaiten::native::postGuarded(*ownerLoop, token, [this, wasCanceled]() {
+                ++finished;
+                canceled = wasCanceled;
+            });
         });
-        QObject::connect(pipeline, &ScanPipeline::finished, &thread, &QThread::quit, Qt::DirectConnection);
-        thread.start();
+        thread = std::jthread([this]() {
+            pipeline->run();
+            doneThread.store(true, std::memory_order_release);
+        });
+    }
+
+    bool waitThread(int timeoutMs)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (!doneThread.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (!doneThread.load(std::memory_order_acquire)) return false;
+        if (thread.joinable()) thread.join();
+        return true;
     }
 
     // Blocks without spinning the event loop, as a stalled GUI thread would.
@@ -143,10 +163,10 @@ struct ThreadedRun {
 
     ~ThreadedRun()
     {
+        alive.invalidate();
         delivery->close();
-        thread.quit();
-        thread.wait();
-        delete pipeline;
+        if (thread.joinable()) thread.join();
+        pipeline.reset();
     }
 };
 
@@ -193,15 +213,18 @@ void ScanPipelineTest::unreadableDirectoryDoesNotMarkTracksMissing()
     ScanPipeline pipeline(root.path(), 0, fingerprints, {});
     const auto good = root.filePath(QStringLiteral("readable.wav"));
     writeWav(good, 44100, 16, 2, 32);
-    QSignalSpy missing(&pipeline, &ScanPipeline::missingReady);
-    QSignalSpy warning(&pipeline, &ScanPipeline::enumerationIncomplete);
-    QSignalSpy tags(&pipeline, &ScanPipeline::batchReady);
+    int missingCount = 0;
+    QStringList warnings;
+    QVector<QVector<Track>> tags;
+    auto c1 = pipeline.missingReady.connectScoped([&](const QStringList &) { ++missingCount; });
+    auto c2 = pipeline.enumerationIncomplete.connectScoped([&](const QString &reason, bool) { warnings.append(reason); });
+    auto c3 = pipeline.batchReady.connectScoped([&](QVector<Track> batch) { tags.append(std::move(batch)); });
     pipeline.run();
-    QCOMPARE(missing.count(), 0);
+    QCOMPARE(missingCount, 0);
     QCOMPARE(tags.size(), 1);
-    QCOMPARE(tags.first().first().value<QVector<Track>>().first().path, good);
-    QCOMPARE(warning.size(), 1);
-    QVERIFY(warning.first().first().toString().contains(blocked));
+    QCOMPARE(tags.first().first().path, good);
+    QCOMPARE(warnings.size(), 1);
+    QVERIFY(warnings.first().contains(blocked));
 
     // A partial Core scan can capture new and previously pending sightings,
     // but cannot retire a placement behind the unreadable directory.
@@ -222,8 +245,8 @@ void ScanPipelineTest::unreadableDirectoryDoesNotMarkTracksMissing()
         reads.insert(reads.end(), paths.begin(), paths.end());
         return ScanPipeline::FileReadList{};
     });
-    connect(&core, &ScanPipeline::fileScanStarted, [&] { options.delivery->release(); });
-    connect(&core, &ScanPipeline::filePlacementsReady, [&](const ScanFileChanges &changes) {
+    auto sc1 = core.fileScanStarted.connectScoped([&] { options.delivery->release(); });
+    auto sc2 = core.filePlacementsReady.connectScoped([&](const ScanFileChanges &changes) {
         for (const auto &change : changes)
             if (!change.signature) retired.append(QString::fromStdString(change.relativePath));
         options.delivery->release();
@@ -273,7 +296,7 @@ void ScanPipelineTest::tagBatchesWaitForReceiverRelease()
     QCOMPARE(run.emittedRows.load(), 4);
 
     QTRY_COMPARE_WITH_TIMEOUT(run.finished, 1, 20000);
-    QVERIFY(run.thread.wait(5000));
+    QVERIFY(run.waitThread(5000));
     QVERIFY(!run.canceled);
     run.received.sort();
     QCOMPARE(run.received, paths);
@@ -322,7 +345,7 @@ void ScanPipelineTest::cancelWakesProducerParkedOnDelivery()
         run.pipeline->cancel();
     }
     // The receiver still services nothing: the wake cannot come from it.
-    QVERIFY(run.thread.wait(5000));
+    QVERIFY(run.waitThread(5000));
     QVERIFY2(woke.elapsed() < 1000, qPrintable(QStringLiteral("woke after %1 ms").arg(woke.elapsed())));
     QCOMPARE(run.delivery->state().emitted, 1);
     QCOMPARE(run.missingSignals.load(), 0);
@@ -367,7 +390,7 @@ void ScanPipelineTest::placeholderChunksFollowEnumeration()
     QStringList delivered;
     int chunks = 0;
     int oversized = 0;
-    connect(&pipeline, &ScanPipeline::enumeratedReady, this, [&](const QVector<Track> &rows) {
+    auto pc = pipeline.enumeratedReady.connectScoped([&](const QVector<Track> &rows) {
         ++chunks;
         if (rows.isEmpty() || rows.size() > cap) ++oversized;
         for (const Track &track : rows) delivered.append(track.path);
@@ -379,18 +402,22 @@ void ScanPipelineTest::placeholderChunksFollowEnumeration()
 
     const QString absent = root.filePath(QStringLiteral("absent.wav"));
     ScanPipeline canceled(root.path(), 0, {{absent, {0, 1, true}}}, options);
-    QSignalSpy missing(&canceled, &ScanPipeline::missingReady);
-    QSignalSpy finished(&canceled, &ScanPipeline::finished);
+    int missingCount = 0;
+    QVector<bool> finishedCanceled;
+    auto mc = canceled.missingReady.connectScoped([&](const QStringList &) { ++missingCount; });
+    auto fc = canceled.finished.connectScoped([&](qint64, qint64, qint64, bool wasCanceled) {
+        finishedCanceled.push_back(wasCanceled);
+    });
     int canceledChunks = 0;
-    connect(&canceled, &ScanPipeline::enumeratedReady, this, [&](const QVector<Track> &) {
+    auto ec = canceled.enumeratedReady.connectScoped([&](const QVector<Track> &) {
         ++canceledChunks;
         canceled.cancel();
     });
     canceled.run();
     QCOMPARE(canceledChunks, 1);
-    QCOMPARE(missing.count(), 0);
-    QCOMPARE(finished.count(), 1);
-    QVERIFY(finished.at(0).at(3).toBool());
+    QCOMPARE(missingCount, 0);
+    QCOMPARE(finishedCanceled.count(), 1);
+    QVERIFY(finishedCanceled.first());
 }
 
 // Claim: missing paths are delivered through the gate like any other write,
@@ -416,7 +443,9 @@ void ScanPipelineTest::finishedWaitsForMissingRelease()
     options.delivery = run.delivery;
     QStringList missing;
     run.start(new ScanPipeline(root.path(), 0, fingerprints, options));
-    connect(run.pipeline, &ScanPipeline::missingReady, this, [&](const QStringList &paths) { missing = paths; });
+    auto missConn = run.pipeline->missingReady.connectScoped([&, loop = run.ownerLoop, tok = run.alive.token()](QStringList paths) {
+        muzaiten::native::postGuarded(*loop, tok, [&, paths = std::move(paths)]() { missing = paths; });
+    });
 
     QVERIFY2(run.waitUntilParked(std::chrono::seconds(10)), "the producer never waited for the missing release");
     QTRY_COMPARE(missing, QStringList{absent});
@@ -606,9 +635,10 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
         opts.tagThreads = 2;
         opts.lowPriority = false;
         ScanPipeline scan(root, 0, {}, opts);
-        QSignalSpy warning(&scan, &ScanPipeline::enumerationIncomplete);
+        int warningCount = 0;
+        auto wc = scan.enumerationIncomplete.connectScoped([&](const QString &, bool) { ++warningCount; });
         runPipeline(scan, db, /*ingestPlaceholders=*/true);
-        QCOMPARE(warning.count(), 0);
+        QCOMPARE(warningCount, 0);
 
         const auto fps = db.trackFingerprints().value();
         QVERIFY(fps.contains(keepWav));
@@ -693,12 +723,13 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
         opts.excludedDirectories.push_back("archive/old");
         ScanPipeline rescan(root, 0, db.trackFingerprints().value(), opts);
         QStringList retired;
-        QSignalSpy warning(&rescan, &ScanPipeline::enumerationIncomplete);
-        connect(&rescan, &ScanPipeline::missingReady, this, [&](const QStringList &paths) {
+        int warningCount = 0;
+        auto wc = rescan.enumerationIncomplete.connectScoped([&](const QString &, bool) { ++warningCount; });
+        auto mc = rescan.missingReady.connectScoped([&](const QStringList &paths) {
             retired.append(paths);
         });
         runPipeline(rescan, db, /*ingestPlaceholders=*/true);
-        QCOMPARE(warning.count(), 0);
+        QCOMPARE(warningCount, 0);
         QVERIFY(!retired.contains(archiveOldWav));
         QVERIFY(!retired.contains(keepWav));
         QVERIFY(!retired.contains(nestedArchiveOldWav));
@@ -750,7 +781,7 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
         };
         ScanPipeline coreScan(root, 0, {}, coreOpts);
         QStringList coreAbsent;
-        connect(&coreScan, &ScanPipeline::filePlacementsReady, this,
+        auto fpc = coreScan.filePlacementsReady.connectScoped(
                 [&](const ScanFileChanges &changes) {
             for (const auto &ch : changes) {
                 if (!ch.signature.has_value()) {
@@ -759,9 +790,10 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
             }
             coreOpts.delivery->release();
         });
-        QSignalSpy coreDone(&coreScan, &ScanPipeline::finished);
+        int coreDoneCount = 0;
+        auto fdc = coreScan.finished.connectScoped([&](qint64, qint64, qint64, bool) { ++coreDoneCount; });
         coreScan.run();
-        QCOMPARE(coreDone.count(), 1);
+        QCOMPARE(coreDoneCount, 1);
         QVERIFY(!coreAbsent.contains(QStringLiteral("archive/old/d.wav")));
         QVERIFY(coreAbsent.contains(QStringLiteral("keep/deleted.wav")));
     }
@@ -812,9 +844,10 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
         opts.tagThreads = 2;
         opts.lowPriority = false;
         ScanPipeline scan(root, 0, {}, opts);
-        QSignalSpy warning(&scan, &ScanPipeline::enumerationIncomplete);
+        int warningCount = 0;
+        auto wc = scan.enumerationIncomplete.connectScoped([&](const QString &, bool) { ++warningCount; });
         runPipeline(scan, db, /*ingestPlaceholders=*/true);
-        QCOMPARE(warning.count(), 0);
+        QCOMPARE(warningCount, 0);
 
         const auto fps = db.trackFingerprints().value();
         QVERIFY(fps.contains(keepWav));
@@ -894,15 +927,15 @@ void ScanPipelineTest::failedPlacementUnchangedSignatureRetryPolicy()
             result.reads.insert(result.reads.end(), paths.begin(), paths.end());
             return ScanPipeline::FileReadList{};
         });
-        connect(&core, &ScanPipeline::fileScanStarted, [&] { options.delivery->release(); });
-        connect(&core, &ScanPipeline::filePlacementsReady, [&](const ScanFileChanges &changes) {
+        auto sc1 = core.fileScanStarted.connectScoped([&] { options.delivery->release(); });
+        auto sc2 = core.filePlacementsReady.connectScoped([&](const ScanFileChanges &changes) {
             for (const auto &change : changes) {
                 result.emittedPaths.push_back(change.relativePath);
                 if (change.reread) result.rereadPaths.push_back(change.relativePath);
             }
             options.delivery->release();
         });
-        connect(&core, &ScanPipeline::finished, [&](qint64, qint64, qint64 skipped, bool canceled) {
+        auto sc3 = core.finished.connectScoped([&](qint64, qint64, qint64 skipped, bool canceled) {
             QVERIFY(!canceled);
             result.skipped = skipped;
         });

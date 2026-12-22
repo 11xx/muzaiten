@@ -87,7 +87,7 @@ static bool stopSettings(SettingsStore &store, WalCheckpointer *checkpointer = n
     QObject context;
     bool mirrorStopped = false;
     bool checkpointerStopped = checkpointer == nullptr;
-    QObject::connect(store.mirror().get(), &SettingsMirror::stopped, &context, [&] { mirrorStopped = true; });
+    auto stopConn = store.mirror()->stopped.connectScoped([&] { mirrorStopped = true; });
     store.mirror()->stop();
     if (checkpointer) checkpointer->shutdown(&context, [&] { checkpointerStopped = true; });
     return QTest::qWaitFor([&] { return mirrorStopped && checkpointerStopped; }, 10000);

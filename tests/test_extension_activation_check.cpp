@@ -218,7 +218,7 @@ public:
             QTimer stopTimeout;
             stopTimeout.setSingleShot(true);
             QObject::connect(&stopTimeout, &QTimer::timeout, &stopLoop, &QEventLoop::quit);
-            QObject::connect(mirror.get(), &SettingsMirror::stopped, &stopLoop, [&] {
+            auto stopConn = mirror->stopped.connectScoped([&] {
                 stopped = true;
                 stopLoop.quit();
             });

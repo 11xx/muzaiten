@@ -1191,47 +1191,61 @@ int coldBuild(Database &db, const QString &librarySqlite, const QString &scratch
 int refreshProbe(const QString &librarySqlite, const QString &cacheDir)
 {
     qputenv("MUZAITEN_CACHE_DIR", cacheDir.toUtf8());
-    QThread thread;
-    auto *worker = new Search::SearchWorker(StoreFixtureFile::at(librarySqlite));
-    worker->moveToThread(&thread);
-    QObject::connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
+    muzaiten::native::EventLoop loop;
+    auto worker = std::make_unique<Search::SearchWorker>(
+        StoreFixtureFile::at(librarySqlite), Search::SearchWorker::CacheWriter{},
+        std::shared_ptr<const muzaiten::domain::CorePath>{}, &loop);
     QElapsedTimer clock;
     std::atomic<qint64> firstGrew{-1}, loaded{-1}, refreshing{-1}, refreshed{-1}, written{-1};
     std::atomic<int> count{0};
     std::atomic<bool> published{false};
     std::atomic<bool> failed{false};
-    QObject::connect(worker, &Search::SearchWorker::indexGrew, worker, [&](int) {
+    auto c1 = worker->indexGrew.connectScoped([&](int) {
         qint64 unset = -1;
         firstGrew.compare_exchange_strong(unset, clock.nsecsElapsed());
-    }, Qt::DirectConnection);
-    QObject::connect(worker, &Search::SearchWorker::indexLoaded, worker, [&](int n) {
+    });
+    auto c2 = worker->indexLoaded.connectScoped([&](int n) {
         loaded.store(clock.nsecsElapsed());
         count.store(n);
-    }, Qt::DirectConnection);
-    QObject::connect(worker, &Search::SearchWorker::indexRefreshing, worker, [&] {
+    });
+    auto c3 = worker->indexRefreshing.connectScoped([&] {
         refreshing.store(clock.nsecsElapsed());
-    }, Qt::DirectConnection);
-    QObject::connect(worker, &Search::SearchWorker::indexRefreshed, worker, [&](int n) {
+    });
+    auto c4 = worker->indexRefreshed.connectScoped([&](int n) {
         refreshed.store(clock.nsecsElapsed());
         count.store(n);
-    }, Qt::DirectConnection);
-    QObject::connect(worker, &Search::SearchWorker::cacheWriteFinished, worker, [&](bool ok) {
+    });
+    auto c5 = worker->cacheWriteFinished.connectScoped([&](bool ok) {
         published.store(ok);
         written.store(clock.nsecsElapsed());
-    }, Qt::DirectConnection);
-    QObject::connect(worker, &Search::SearchWorker::indexError, worker, [&](const QString &error) {
+    });
+    auto c6 = worker->indexError.connectScoped([&](const QString &error) {
         std::fprintf(stderr, "index error: %s\n", qPrintable(error));
         failed.store(true);
-    }, Qt::DirectConnection);
-    thread.start();
+    });
+    std::jthread thread([&]() {
+        loop.run();
+        worker.reset();
+    });
+    auto stopThread = [&]() {
+        loop.post([&]() {
+            if (worker) worker->clearIndex();
+            worker.reset();
+            loop.quit();
+        });
+        if (thread.joinable()) thread.join();
+    };
     const auto waitFor = [&](const std::atomic<qint64> &mark) {
         while (mark.load() < 0 && !failed.load()) QThread::msleep(1);
         return !failed.load();
     };
 
     clock.start();
-    QMetaObject::invokeMethod(worker, "buildIndex", Qt::QueuedConnection);
-    if (!waitFor(loaded) || !waitFor(written) || !published.load()) return 1;
+    worker->post([w = worker.get()] { w->buildIndex(); });
+    if (!waitFor(loaded) || !waitFor(written) || !published.load()) {
+        stopThread();
+        return 1;
+    }
     std::printf("cold build through the worker: %d records\n", count.load());
     phase("first results", firstGrew.load());
     phase("index loaded", loaded.load());
@@ -1239,9 +1253,13 @@ int refreshProbe(const QString &librarySqlite, const QString &cacheDir)
 
     {
         auto editDb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(librarySqlite));
-        if (!editDb) return 1;
+        if (!editDb) {
+            stopThread();
+            return 1;
+        }
         if (!editDb->exec("UPDATE tracks SET title = title || ' (edit)' "
                           "WHERE id = (SELECT MIN(id) FROM tracks)")) {
+            stopThread();
             return 1;
         }
     }
@@ -1250,17 +1268,18 @@ int refreshProbe(const QString &librarySqlite, const QString &cacheDir)
     written.store(-1);
     published.store(false);
     clock.start();
-    QMetaObject::invokeMethod(worker, "buildIndex", Qt::QueuedConnection);
-    if (!waitFor(loaded) || !waitFor(refreshing) || !waitFor(refreshed) || !waitFor(written)) return 1;
+    worker->post([w = worker.get()] { w->buildIndex(); });
+    if (!waitFor(loaded) || !waitFor(refreshing) || !waitFor(refreshed) || !waitFor(written)) {
+        stopThread();
+        return 1;
+    }
     std::printf("one edited track, stale cache served: %d records\n", count.load());
     phase("stale index loaded", loaded.load());
     phase("refresh swapped", refreshed.load());
     phase("refresh build", refreshed.load() - refreshing.load());
     phase("cache rewritten", written.load());
 
-    QMetaObject::invokeMethod(worker, "clearIndex", Qt::BlockingQueuedConnection);
-    thread.quit();
-    thread.wait();
+    stopThread();
     return published.load() ? 0 : 1;
 }
 

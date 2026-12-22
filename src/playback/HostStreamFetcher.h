@@ -5,7 +5,6 @@
 #include "playback/StreamWatermarks.h"
 
 #include <QByteArray>
-#include <QObject>
 #include <QString>
 
 #include <atomic>
@@ -245,12 +244,10 @@ private:
 // Owns a dedicated worker thread running a native EventLoop and libcurl
 // HttpClient so stream fetching and buffering run completely off the desktop
 // and playback runtime threads.
-class HostStreamFetcher final : public QObject {
-    Q_OBJECT
-
+class HostStreamFetcher final {
 public:
-    explicit HostStreamFetcher(QObject *parent = nullptr);
-    ~HostStreamFetcher() override;
+    HostStreamFetcher();
+    ~HostStreamFetcher();
 
     HostStreamFetcher(const HostStreamFetcher &) = delete;
     HostStreamFetcher &operator=(const HostStreamFetcher &) = delete;

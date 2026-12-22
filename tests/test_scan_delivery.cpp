@@ -7,6 +7,7 @@
 #include <vector>
 #define private public
 #include "runtime/ScanService.h"
+#include "core/QtEventLoopBridge.h"
 #include "scanner/ScanPipeline.h"
 #include "app/AppCore.h"
 #undef private
@@ -17,6 +18,7 @@
 #include "db/SqlUtil.h"
 #include "FingerprintCursorFixture.h"
 #include "player/PlayerCore.h"
+#include "core/QtEventLoopBridge.h"
 #include "scanner/ScanPipeline.h"
 #include "scanner/ScanDelivery.h"
 
@@ -276,7 +278,7 @@ void ScanDeliveryTest::tagBatchFailureStopsScanOnce()
 
     submitRoots(database->enabledScanRoots());
     QVERIFY(m_service->m_scanRun > 0);
-    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 20000);
     QVERIFY(m_runtime->drain());
 
     QCOMPARE(m_outcomes.size(), 1);
@@ -324,12 +326,12 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
     queued.path = root;
     m_service->m_pendingRoots = {queued};
     startObserver(false);
-    QTRY_VERIFY_WITH_TIMEOUT(fills == 1 && m_service->m_fillThread == nullptr, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(fills == 1 && !m_service->m_fillActive, 20000);
     QVERIFY(m_runtime->drain());
     m_runtime->client().post([](AppCore &core) { core.scanService()->pumpMetadataFill(); });
     QVERIFY(m_runtime->drain());
     QCOMPARE(fills, 1);
-    QVERIFY(m_service->m_fillThread == nullptr);
+    QVERIFY(!m_service->m_fillActive);
     QCOMPARE(m_outcomes.size(), 1);
     QVERIFY(m_outcomes.first().background);
     QVERIFY(m_outcomes.first().error.contains(QStringLiteral("injected fill failure")));
@@ -361,7 +363,7 @@ void ScanDeliveryTest::fingerprintsAreReadOffTheWindowConnection()
     QVERIFY2(fixtureError.isEmpty(), qPrintable(fixtureError));
 
     submitScan(root);
-    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 20000);
     QVERIFY(m_runtime->drain());
     QCOMPARE(m_outcomes.size(), 1);
     QVERIFY2(m_outcomes.first().error.isEmpty(), qPrintable(m_outcomes.first().error));
@@ -400,14 +402,14 @@ void ScanDeliveryTest::cancelDuringFingerprintReadStartsNothing()
     disconnect(admission);
     QTRY_VERIFY(m_notices.contains(QStringLiteral("A scan is already running")));
     gate->release();
-    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 20000);
     QVERIFY(m_runtime->drain());
     QCOMPARE(m_core->database()->enumeratedOnlyCount(), 0);
     QCOMPARE(m_outcomes.size(), 1);
     QVERIFY(m_outcomes.first().canceled);
 
     submitScan(root);
-    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 20000);
     QVERIFY(m_runtime->drain());
     QCOMPARE(m_core->database()->enumeratedOnlyCount(), 50);
 }
@@ -449,7 +451,7 @@ void ScanDeliveryTest::scanWritesNeverRunOnTheWindowConnection()
     QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(m_outcomes, [](const ScanOutcome &o) {
         return o.drained || !o.error.isEmpty();
     }), 60000);
-    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr && m_service->m_fillThread == nullptr, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive && !m_service->m_fillActive, 20000);
     QVERIFY(m_runtime->drain());
 
     for (const auto &outcome : m_outcomes) {
@@ -494,12 +496,12 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
     });
     connect(m_service, &ScanService::busyChanged, &observations, [&](bool active) {
         if (!active || !m_service->m_scan) return;
-        connect(m_service->m_scan, &ScanPipeline::enumeratedReady, &observations,
-                [placeholdersSubmitted](const QVector<Track> &) { placeholdersSubmitted->store(true); }, Qt::DirectConnection);
-        connect(m_service->m_scan, &ScanPipeline::progress, &observations,
+        m_service->m_scan->enumeratedReady.connect(
+                [placeholdersSubmitted](const QVector<Track> &) { placeholdersSubmitted->store(true); });
+        m_service->m_scan->progress.connect(
                 [tagGate, reading](qint64, qint64, qint64, const QString &phase) {
             if (phase == QStringLiteral("reading") && !reading->exchange(true)) tagGate->tryAcquire(1, 10000);
-        }, Qt::DirectConnection);
+        });
     }, Qt::DirectConnection);
     bool heldForTags = false;
     bool committedForTags = false;
@@ -535,7 +537,7 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
         if (next < known.size() && !database->setUserTrackRating(known.at(next++), 80)) rejected.append(database->lastError());
     });
     edits.start(2);
-    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 30000);
+    QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 30000);
     edits.stop();
     QVERIFY(m_runtime->drain());
     QTRY_VERIFY(committedForTags);
@@ -583,17 +585,17 @@ void ScanDeliveryTest::cancelMarksNothingMissing()
     QObject observations;
     connect(m_service, &ScanService::busyChanged, &observations, [&](bool active) {
         if (!active || !m_service->m_scan) return;
-        connect(m_service->m_scan, &ScanPipeline::enumeratedReady, &observations,
+        m_service->m_scan->enumeratedReady.connect(
                 [gate, first](const QVector<Track> &) {
             if (first->exchange(false)) gate->tryAcquire(1, 10000);
-        }, Qt::DirectConnection);
+        });
     }, Qt::DirectConnection);
-    connect(m_service->m_store.get(), &ScanStore::placeholdersCommitted, &observations, [this, gate, &observations] {
+    auto placeConn = m_service->m_store->placeholdersCommitted.connectScoped([this, gate, &observations](quint64, qsizetype) {
         m_runtime->client().post([](AppCore &core) { core.scanService()->cancel(); });
         m_runtime->client().barrier(&observations, [gate] { gate->release(); });
     });
     submitRoots(database->enabledScanRoots());
-    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 20000);
     QVERIFY(m_runtime->drain());
     QCOMPARE(m_outcomes.size(), 1);
     QVERIFY2(m_outcomes.first().error.isEmpty(), qPrintable(m_outcomes.first().error));
@@ -635,18 +637,23 @@ void ScanDeliveryTest::viewsReceiveCommittedRows()
     QObject observations;
     int libraryNotifications = 0;
     connect(&m_runtime->client(), &CoreClient::libraryChanged, &observations, [&] { ++libraryNotifications; });
-    connect(store, &ScanStore::placeholdersCommitted, &observations, [&](quint64, qsizetype rows) {
-        // Later chunks may already be committed too; this one must be.
-        committed += rows;
-        seen.append(QStringLiteral("placeholders %1 visible %2")
-                        .arg(committed).arg(countTracks(QStringLiteral("metadata_scanned = 0")) >= committed));
-    }, Qt::QueuedConnection);
-    connect(store, &ScanStore::tracksCommitted, &observations, [&](quint64, const QVector<Track> &tracks) {
-        seen.append(QStringLiteral("tracks %1 visible %2")
-                        .arg(tracks.size()).arg(countTracks(QStringLiteral("file_size <> -1 AND metadata_scanned = 1"))));
-    }, Qt::QueuedConnection);
+    auto *obsLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    muzaiten::native::AliveGuard obsAlive;
+    auto pConn = store->placeholdersCommitted.connectScoped(obsAlive.token(), [&, obsLoop, tok = obsAlive.token()](quint64, qsizetype rows) {
+        muzaiten::native::postGuarded(*obsLoop, tok, [&, rows]() {
+            committed += rows;
+            seen.append(QStringLiteral("placeholders %1 visible %2")
+                            .arg(committed).arg(countTracks(QStringLiteral("metadata_scanned = 0")) >= committed));
+        });
+    });
+    auto tConn = store->tracksCommitted.connectScoped(obsAlive.token(), [&, obsLoop, tok = obsAlive.token()](quint64, const QVector<Track> &tracks) {
+        muzaiten::native::postGuarded(*obsLoop, tok, [&, sz = tracks.size()]() {
+            seen.append(QStringLiteral("tracks %1 visible %2")
+                            .arg(sz).arg(countTracks(QStringLiteral("file_size <> -1 AND metadata_scanned = 1"))));
+        });
+    });
     submitScan(root);
-    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 20000);
     QVERIFY(m_runtime->drain());
 
     QCOMPARE(seen, (QStringList{
@@ -923,7 +930,7 @@ public:
 
     void beginSession() override { events.append(QStringLiteral("begin")); }
     void endSession() override { events.append(QStringLiteral("end")); }
-    void shutdown() override { stoppedState = true; emit stopped(); }
+    void shutdown() override { stoppedState = true; stopped(); }
     bool isStopped() const override { return stoppedState; }
 
     void submitPlaceholders(const Run &run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery) override
@@ -932,7 +939,7 @@ public:
             events.append(QStringLiteral("placeholders"));
             submittedRuns.append(run);
             for (const auto &track : tracks) rows.insert(track.path, {track.fileMtime, track.fileSize, false});
-            emit placeholdersCommitted(run.id, tracks.size());
+            placeholdersCommitted(run.id, tracks.size());
         });
     }
 
@@ -945,7 +952,7 @@ public:
                 rows.insert(track.path, {track.fileMtime, track.fileSize, true});
                 if (!track.fullMetadataBlob.isEmpty()) ++archivedTags;
             }
-            emit tracksCommitted(run.id, tracks);
+            tracksCommitted(run.id, tracks);
         });
     }
 
@@ -955,7 +962,7 @@ public:
             events.append(QStringLiteral("missing"));
             submittedRuns.append(run);
             for (const auto &path : paths) rows[path].missing = true;
-            emit missingCommitted(paths);
+            missingCommitted(paths);
         });
     }
 
@@ -966,7 +973,7 @@ public:
             submittedRuns.append(run);
             presenceSizes.append(paths.size());
             for (const auto &path : paths) rows[path].missing = false;
-            emit presentCommitted(paths);
+            presentCommitted(paths);
         });
     }
 
@@ -979,7 +986,7 @@ public:
 
     void whenCommitted(std::function<void()> done) override
     {
-        QMetaObject::invokeMethod(this, std::move(done), Qt::QueuedConnection);
+        muzaiten::native::postGuarded(*m_loop, aliveToken(), std::move(done));
     }
 
     QVector<ScanRoot> roots;
@@ -999,14 +1006,15 @@ public:
 private:
     void receive(std::shared_ptr<ScanDelivery> delivery, std::function<void()> commit)
     {
-        QMetaObject::invokeMethod(this, [this, delivery = std::move(delivery), commit = std::move(commit)] {
+        muzaiten::native::postGuarded(*m_loop, aliveToken(), [this, delivery = std::move(delivery), commit = std::move(commit)] {
             const auto state = delivery->state();
             peakOutstanding = std::max(peakOutstanding, state.emitted - state.released);
             if (!state.closed) commit();
             delivery->release();
-        }, Qt::QueuedConnection);
+        });
     }
 
+    muzaiten::native::EventLoop *m_loop = &muzaiten::core::currentOrQtBridgedEventLoop();
     bool stoppedState = false;
 };
 

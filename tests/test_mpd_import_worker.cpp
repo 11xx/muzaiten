@@ -133,15 +133,18 @@ void MpdImportWorkerTest::importWaitsForAnotherLibraryWriter()
 
     MpdImportWorker worker(StoreFixtureFile::at(path), QStringLiteral("/etc/mpd.conf"), QStringLiteral("/music"),
                            QStringLiteral("127.0.0.1"), port, 3000);
-    QSignalSpy finished(&worker, &MpdImportWorker::finished);
+    QVector<std::pair<int, QString>> finished;
+    auto finConn = worker.finished.connectScoped([&](int count, QString err) {
+        finished.push_back({count, std::move(err)});
+    });
     worker.run();
     server.join();
     ::close(serverFd);
 
     QVERIFY2(holderError.isEmpty(), qPrintable(holderError));
     QCOMPARE(finished.count(), 1);
-    QCOMPARE(finished.first().at(1).toString(), QString());
-    QCOMPARE(finished.first().at(0).toInt(), kTracks);
+    QCOMPARE(finished.first().second, QString());
+    QCOMPARE(finished.first().first, kTracks);
     Database check(QStringLiteral("mpd-import-check"));
     QVERIFY(check.open(path));
     QCOMPARE(check.mpdTrackCount(check.mpdSourceId()), kTracks);
@@ -170,16 +173,20 @@ void MpdImportWorkerTest::legacyEditWhileReplacementIsStaged()
 
     MpdLoopbackFixture fixture;
     QVERIFY(fixture.listen());
-    QThread thread;
-    auto *worker = new MpdImportWorker(StoreFixtureFile::at(path), QStringLiteral("private.conf"),
+    auto worker = std::make_unique<MpdImportWorker>(StoreFixtureFile::at(path), QStringLiteral("private.conf"),
         dir.path(), QStringLiteral("127.0.0.1"), fixture.port(), 3000);
-    worker->moveToThread(&thread);
-    connect(&thread, &QThread::started, worker, &MpdImportWorker::run);
-    connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
-    QSignalSpy progress(worker, &MpdImportWorker::progress);
-    QSignalSpy finished(worker, &MpdImportWorker::finished);
-    thread.start();
-    const QScopeGuard stop([&] { thread.quit(); thread.wait(); });
+    std::mutex spyMutex;
+    int progressCount = 0;
+    QVector<std::pair<int, QString>> finished;
+    auto progConn = worker->progress.connectScoped([&](int, int) {
+        std::lock_guard lock(spyMutex);
+        ++progressCount;
+    });
+    auto finConn = worker->finished.connectScoped([&](int imported, QString err) {
+        std::lock_guard lock(spyMutex);
+        finished.push_back({imported, std::move(err)});
+    });
+    std::jthread thread([&worker]() { worker->run(); });
     QTRY_VERIFY_WITH_TIMEOUT(fixture.requested(), 3000);
     const int configured = qEnvironmentVariableIntValue("MUZAITEN_MPD_PROBE_ROWS");
     const int count = configured >= 520 ? configured : 1200;
@@ -187,7 +194,7 @@ void MpdImportWorkerTest::legacyEditWhileReplacementIsStaged()
     elapsed.start();
     constexpr int pausedRows = 520;
     fixture.send(MpdLoopbackFixture::listing(QStringLiteral("Staged artist"), pausedRows, QStringLiteral("staged")));
-    QTRY_VERIFY_WITH_TIMEOUT(!progress.isEmpty(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(([&] { std::lock_guard lock(spyMutex); return progressCount > 0; }()), 3000);
     QCOMPARE(library.mpdTrackCount(source), 1);
     QCOMPARE(library.searchContentState().revision, startRevision);
     QCOMPARE(library.mpdTracksForArtist(QStringLiteral("Staged artist"), dir.path()).size(), 0);
@@ -199,12 +206,13 @@ void MpdImportWorkerTest::legacyEditWhileReplacementIsStaged()
     QVERIFY(library.trackFlag(editedPath, Database::TrackFlag::NeverRadio));
     const auto editMs = edit.elapsed();
     QVERIFY(editMs < 1000);
-    QVERIFY(finished.isEmpty());
+    QVERIFY(([&] { std::lock_guard lock(spyMutex); return finished.isEmpty(); }()));
     fixture.send(MpdLoopbackFixture::listing(QStringLiteral("Staged artist"), count - pausedRows,
         QStringLiteral("remaining")) + "OK\n");
-    QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 3000);
-    QCOMPARE(finished.front().at(1).toString(), QString());
-    QCOMPARE(finished.front().at(0).toInt(), count);
+    QTRY_COMPARE_WITH_TIMEOUT(([&] { std::lock_guard lock(spyMutex); return finished.size(); }()), 1, 3000);
+    thread.join();
+    QCOMPARE(finished.front().second, QString());
+    QCOMPARE(finished.front().first, count);
     QCOMPARE(library.mpdTrackCount(source), count);
     QCOMPARE(library.mpdTrackCount(other), 1);
     QCOMPARE(library.mpdTracksForArtist(QStringLiteral("Original artist"), dir.path()).size(), 1);

@@ -1,14 +1,14 @@
 #include "scanner/ScanIngestService.h"
 
+#include "core/QtEventLoopBridge.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "native/Crypto.h"
 #include "native/Log.h"
 #include "scanner/ScanDelivery.h"
 
-#include <QThread>
-
 #include <filesystem>
+#include <pthread.h>
 #include <string>
 #include <thread>
 
@@ -44,7 +44,7 @@ private:
 } // namespace
 
 // Lives on the service thread and owns the connection; every member runs there.
-class ScanIngestService::Worker final : public QObject {
+class ScanIngestService::Worker final {
 public:
     Worker(ScanIngestService &service, StoreFile databasePath, Options options)
         : m_service(service)
@@ -81,7 +81,7 @@ public:
         }
         holdForWalBrake(*delivery);
         const qsizetype rows = tracks.size();
-        notify([run, rows](ScanIngestService &service) { emit service.placeholdersCommitted(run, rows); });
+        notify([run, rows](ScanIngestService &service) { service.placeholdersCommitted(run, rows); });
         delivery->release();
     }
 
@@ -118,7 +118,7 @@ public:
         }
         holdForWalBrake(*delivery);
         notify([run, tracks, ack = std::make_shared<Acknowledgement>(delivery)](ScanIngestService &service) {
-            emit service.tracksCommitted(run, tracks);
+            service.tracksCommitted(run, tracks);
             ack->release();
         });
     }
@@ -158,10 +158,10 @@ public:
         }
         notify([run, paths = std::move(*changed), missing, playlistChanges, playlistError,
                 ack = std::make_shared<Acknowledgement>(delivery)](ScanIngestService &service) {
-            if (playlistChanges > 0) emit service.playlistsChanged();
-            if (missing) emit service.missingMarked(run, paths);
-            else emit service.presentMarked(run, paths);
-            if (playlistChanges < 0) emit service.failed(run, playlistError);
+            if (playlistChanges > 0) service.playlistsChanged();
+            if (missing) service.missingMarked(run, paths);
+            else service.presentMarked(run, paths);
+            if (playlistChanges < 0) service.failed(run, playlistError);
             ack->release();
         });
     }
@@ -180,8 +180,8 @@ public:
         if (ok && !changed) return;
         if (!ok) delivery.close(true);
         notify([run, changed, ok, error = ok ? QString{} : m_playlists->lastError()](ScanIngestService &service) {
-            if (changed) emit service.playlistsChanged();
-            if (!ok) emit service.failed(run, error);
+            if (changed) service.playlistsChanged();
+            if (!ok) service.failed(run, error);
         });
     }
 
@@ -210,7 +210,7 @@ public:
         }
         if (!open() || !m_database->setScanRootLastScanned(scanRootId, lastError)) {
             const QString error = m_database ? m_database->lastError() : m_error;
-            notify([run, error](ScanIngestService &service) { emit service.failed(run, error); });
+            notify([run, error](ScanIngestService &service) { service.failed(run, error); });
         }
     }
 
@@ -324,7 +324,7 @@ private:
             m_database->rollbackTransaction();
         }
         muzaiten::native::logWarn("muzaiten.scan.ingest", "scan write rejected: " + error.toStdString());
-        notify([run, error](ScanIngestService &service) { emit service.failed(run, error); });
+        notify([run, error](ScanIngestService &service) { service.failed(run, error); });
         delivery.close(true);
         delivery.release();
     }
@@ -357,7 +357,8 @@ private:
     void notify(Fn fn)
     {
         ScanIngestService *service = &m_service;
-        QMetaObject::invokeMethod(service, [service, fn = std::move(fn)] { fn(*service); }, Qt::QueuedConnection);
+        muzaiten::native::postGuarded(*m_service.m_ownerLoop, m_service.m_alive.token(),
+                                      [service, fn = std::move(fn)]() mutable { fn(*service); });
     }
 
     ScanIngestService &m_service;
@@ -370,34 +371,38 @@ private:
     bool m_session = false;
 };
 
-ScanIngestService::ScanIngestService(StoreFile databasePath, QObject *parent)
-    : ScanIngestService(std::move(databasePath), Options{}, parent)
+ScanIngestService::ScanIngestService(StoreFile databasePath)
+    : ScanIngestService(std::move(databasePath), Options{})
 {
 }
 
-ScanIngestService::ScanIngestService(StoreFile databasePath, Options options, QObject *parent)
-    : QObject(parent)
-    , m_thread(new QThread)
-    , m_worker(new Worker(*this, std::move(databasePath), options))
+ScanIngestService::ScanIngestService(StoreFile databasePath, Options options)
+    : m_ownerLoop(&muzaiten::core::currentOrQtBridgedEventLoop())
+    , m_worker(std::make_unique<Worker>(*this, std::move(databasePath), options))
 {
-    m_thread->setObjectName(QStringLiteral("scan-ingest"));
-    m_worker->moveToThread(m_thread);
-    connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
-    connect(m_thread, &QThread::finished, this, &ScanIngestService::stopped);
-    m_thread->start();
+    m_thread = std::jthread([this]() {
+        ::pthread_setname_np(::pthread_self(), "scan-ingest");
+        m_workerLoop.run();
+        m_worker->shutdown();
+        m_stopped.store(true, std::memory_order_release);
+        muzaiten::native::postGuarded(*m_ownerLoop, m_alive.token(), [this]() { stopped(); });
+    });
 }
 
 ScanIngestService::~ScanIngestService()
 {
+    m_alive.invalidate();
     shutdown();
-    m_thread->wait();
-    delete m_thread;
+    if (m_thread.joinable() && std::this_thread::get_id() != m_thread.get_id()) {
+        m_thread.join();
+    }
+    m_worker.reset();
 }
 
 void ScanIngestService::post(std::function<void(Worker &)> work)
 {
-    Worker *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, work = std::move(work)] { work(*worker); }, Qt::QueuedConnection);
+    Worker *worker = m_worker.get();
+    m_workerLoop.post([worker, work = std::move(work)]() { work(*worker); });
 }
 
 quint64 ScanIngestService::newRun()
@@ -463,14 +468,13 @@ void ScanIngestService::whenCommitted(std::function<void()> done)
 void ScanIngestService::shutdown()
 {
     if (m_stopping.exchange(true)) return;
-    QThread *thread = m_thread;
-    post([thread](Worker &worker) {
+    post([this](Worker &worker) {
         worker.shutdown();
-        thread->quit();
+        m_workerLoop.quit();
     });
 }
 
 bool ScanIngestService::isStopped() const
 {
-    return m_stopping && !m_thread->isRunning();
+    return m_stopped.load(std::memory_order_acquire);
 }

@@ -159,9 +159,10 @@ struct CacheDeleter {
     void operator()(ArtworkCache *value) const
     {
         if (!value) return;
-        QSignalSpy stopped(value, &ArtworkCache::stopped);
+        bool stopped = false;
+        auto conn = value->stopped.connectScoped([&] { stopped = true; });
         value->beginShutdown();
-        if (!QTest::qWaitFor([&] { return !stopped.isEmpty(); }, 5000))
+        if (!QTest::qWaitFor([&] { return stopped; }, 5000))
             QTest::qFail("The artwork worker did not stop", __FILE__, __LINE__);
         delete value;
     }
@@ -170,9 +171,10 @@ using CachePtr = std::unique_ptr<ArtworkCache, CacheDeleter>;
 
 void waitInitialized(ArtworkCache &value)
 {
-    QSignalSpy usage(&value, &ArtworkCache::usageChanged);
+    bool gotUsage = false;
+    auto conn = value.usageChanged.connectScoped([&](ArtworkCacheUsage) { gotUsage = true; });
     value.requestUsage();
-    if (!QTest::qWaitFor([&] { return !usage.isEmpty(); }, 5000))
+    if (!QTest::qWaitFor([&] { return gotUsage; }, 5000))
         QTest::qFail("The artwork worker did not initialize", __FILE__, __LINE__);
 }
 
@@ -190,11 +192,20 @@ CachePtr cache(const QString &path, qint64 bytes = 4 * 1024 * 1024, qint64 rows 
 
 TestImage request(ArtworkCache &cache, const QString &directory, quint64 generation = 1, int size = 128)
 {
-    QSignalSpy ready(&cache, &ArtworkCache::artworkReady);
+    bool got = false;
+    quint64 gotGen = 0;
+    ArtworkImage gotImage;
+    auto conn = cache.artworkReady.connectScoped([&](QString, ArtworkImage img, quint64 gen) {
+        if (!got) {
+            got = true;
+            gotGen = gen;
+            gotImage = std::move(img);
+        }
+    });
     cache.requestArtwork(QStringLiteral("cover"), directory, {}, size, generation);
-    if (ready.isEmpty() && !ready.wait(5000)) return {};
-    if (ready.first().at(2).toULongLong() != generation) return {};
-    return TestImage(ready.first().at(1).value<ArtworkImage>());
+    if (!QTest::qWaitFor([&] { return got; }, 5000)) return {};
+    if (gotGen != generation) return {};
+    return TestImage(gotImage);
 }
 
 QByteArray encodeTestPng(int width, int height, int bitDepth, int colorType, int interlace,
@@ -586,16 +597,17 @@ private slots:
         QVERIFY(!request(*worker, source(root, QStringLiteral("green"), qRgb(0, 255, 0))).isNull());
         QVERIFY(db.exec(QStringLiteral(
             "CREATE TRIGGER reject_admission BEFORE INSERT ON artwork_retention BEGIN SELECT RAISE(ABORT, 'fixture failure'); END")));
-        QSignalSpy errors(worker.get(), &ArtworkCache::cacheUnavailable);
+        int errorsCount = 0;
+        auto errConn = worker->cacheUnavailable.connectScoped([&](QString, QString) { ++errorsCount; });
         const QString blue = source(root, QStringLiteral("blue"), qRgb(0, 0, 255));
         QCOMPARE(request(*worker, blue).pixel(0, 0), qRgb(0, 0, 255));
-        QTRY_COMPARE(errors.size(), 1);
+        QTRY_COMPARE(errorsCount, 1);
         QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 2);
         QCOMPARE(colors(db).size(), 2);
         QVERIFY(colors(db).contains(qRgb(255, 0, 0)));
         QVERIFY(colors(db).contains(qRgb(0, 255, 0)));
         QVERIFY(!request(*worker, blue).isNull());
-        QCOMPARE(errors.size(), 1);
+        QCOMPARE(errorsCount, 1);
         QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_retention")), 2);
     }
 
@@ -632,7 +644,8 @@ private slots:
         Connection writer(path);
         QVERIFY(writer.exec(QStringLiteral("BEGIN IMMEDIATE")));
         auto worker = cache(path);
-        QSignalSpy errors(worker.get(), &ArtworkCache::cacheUnavailable);
+        int errorsCount = 0;
+        auto errConn = worker->cacheUnavailable.connectScoped([&](QString, QString) { ++errorsCount; });
         const QString red = source(root, QStringLiteral("red"), qRgb(255, 0, 0));
         QCOMPARE(request(*worker, red).pixel(0, 0), qRgb(255, 0, 0));
         QVERIFY(writer.exec(QStringLiteral("COMMIT")));
@@ -647,7 +660,7 @@ private slots:
         QVERIFY(colors(writer).contains(qRgb(0, 255, 0)));
         QVERIFY(!request(*worker, red).isNull());
         QTRY_COMPARE_WITH_TIMEOUT(writer.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 2, 5000);
-        QCOMPARE(errors.size(), 0);
+        QCOMPARE(errorsCount, 0);
     }
 
     void newerSchemaIsBypassedWithoutChanges()
@@ -796,9 +809,10 @@ private slots:
         QVERIFY(root.isValid());
         const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
         CachePtr worker(new ArtworkCache(path));
-        QSignalSpy usage(worker.get(), &ArtworkCache::usageChanged);
+        QVector<ArtworkCacheUsage> usage;
+        auto usageConn = worker->usageChanged.connectScoped([&](ArtworkCacheUsage u) { usage.push_back(std::move(u)); });
         worker->setBudgetInputs({.albumCount = 1000, .gridSize = 192, .nowPlayingSize = 1024});
-        auto latest = [&] { return usage.last().at(0).value<ArtworkCacheUsage>(); };
+        auto latest = [&] { return usage.last(); };
         QTRY_VERIFY_WITH_TIMEOUT(!usage.isEmpty() && latest().budgetBytes > 0, 5000);
         const ArtworkSizing::Recommendation expected = ArtworkSizing::recommendBudget(
             {.albumCount = 1000, .gridSize = 192, .nowPlayingSize = 1024});
@@ -874,22 +888,24 @@ private slots:
                 QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
             });
             CachePtr worker(new ArtworkCache(roPath));
-            QSignalSpy errors(worker.get(), &ArtworkCache::cacheUnavailable);
-            QTRY_COMPARE_WITH_TIMEOUT(errors.size(), 1, 5000);
+            int errorsCount = 0;
+            auto errConn = worker->cacheUnavailable.connectScoped([&](QString, QString) { ++errorsCount; });
+            QTRY_COMPARE_WITH_TIMEOUT(errorsCount, 1, 5000);
             worker->setBudgetInputs({.albumCount = 10, .gridSize = 128, .nowPlayingSize = 256,
                                      .userBudgetBytes = 2 * 1024 * 1024});
-            QSignalSpy usage(worker.get(), &ArtworkCache::usageChanged);
+            QVector<ArtworkCacheUsage> usage;
+            auto usageConn = worker->usageChanged.connectScoped([&](ArtworkCacheUsage u) { usage.push_back(std::move(u)); });
             worker->requestUsage();
             QTRY_VERIFY_WITH_TIMEOUT(!usage.isEmpty(), 5000);
-            QCOMPARE(usage.last().at(0).value<ArtworkCacheUsage>().persistent, false);
+            QCOMPARE(usage.last().persistent, false);
             QCOMPARE(request(*worker, green).pixel(0, 0), qRgb(0, 255, 0));
             QTest::qWait(200);
-            QCOMPARE(errors.size(), 1);
+            QCOMPARE(errorsCount, 1);
             // Worker remains responsive (no 0 ms maintenance spin) and closes cleanly.
             usage.clear();
             worker->requestUsage();
             QTRY_VERIFY_WITH_TIMEOUT(!usage.isEmpty(), 5000);
-            QCOMPARE(usage.last().at(0).value<ArtworkCacheUsage>().persistent, false);
+            QCOMPARE(usage.last().persistent, false);
         }
 
         // Runtime non-busy failure while free pages remain pending reclamation.
@@ -903,9 +919,10 @@ private slots:
         QVERIFY(db.exec(QStringLiteral(
             "CREATE TRIGGER reject_runtime BEFORE INSERT ON artwork_retention "
             "BEGIN SELECT RAISE(ABORT, 'runtime failure'); END")));
-        QSignalSpy errors(worker.get(), &ArtworkCache::cacheUnavailable);
+        int errorsCount = 0;
+        auto errConn = worker->cacheUnavailable.connectScoped([&](QString, QString) { ++errorsCount; });
         QCOMPARE(request(*worker, blue).pixel(0, 0), qRgb(0, 0, 255));
-        QTRY_COMPARE_WITH_TIMEOUT(errors.size(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(errorsCount, 1, 5000);
         const qint64 freeAfterDisable = db.scalar(QStringLiteral("PRAGMA freelist_count"));
         QCOMPARE(freeAfterDisable, freeBefore);
         worker->setBudgetInputs({.albumCount = 10, .gridSize = 128, .nowPlayingSize = 256,
@@ -913,11 +930,12 @@ private slots:
         QTest::qWait(300);
         QCOMPARE(db.scalar(QStringLiteral("PRAGMA freelist_count")), freeAfterDisable);
         QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8);
-        QSignalSpy usage(worker.get(), &ArtworkCache::usageChanged);
+        QVector<ArtworkCacheUsage> usage;
+        auto usageConn = worker->usageChanged.connectScoped([&](ArtworkCacheUsage u) { usage.push_back(std::move(u)); });
         worker->requestUsage();
         QTRY_VERIFY_WITH_TIMEOUT(!usage.isEmpty(), 5000);
-        QCOMPARE(usage.last().at(0).value<ArtworkCacheUsage>().persistent, false);
-        QCOMPARE(errors.size(), 1);
+        QCOMPARE(usage.last().persistent, false);
+        QCOMPARE(errorsCount, 1);
     }
 
     // Claim: two open workers sharing one cache file refresh retention totals
@@ -1313,18 +1331,28 @@ private slots:
         QVERIFY(QDir().mkpath(emptyDir));
         auto worker = cache(dbPath, 4 * 1024 * 1024, 16);
 
-        QSignalSpy pngReady(worker.get(), &ArtworkCache::artworkPngReady);
-        QSignalSpy pngMissing(worker.get(), &ArtworkCache::artworkPngMissing);
+        struct PngReadyItem { QString token; QString key; int w; int h; QByteArray png; quint64 gen; };
+        struct PngMissingItem { QString token; quint64 gen; };
+        QVector<PngReadyItem> pngReady;
+        QVector<PngMissingItem> pngMissing;
+        auto pngReadyConn = worker->artworkPngReady.connectScoped(
+            [&](QString tok, QString k, int w, int h, QByteArray p, quint64 g) {
+                pngReady.push_back({std::move(tok), std::move(k), w, h, std::move(p), g});
+            });
+        auto pngMissingConn = worker->artworkPngMissing.connectScoped(
+            [&](QString tok, quint64 g) {
+                pngMissing.push_back({std::move(tok), g});
+            });
 
         // Cache miss renders, stores, and returns encoded PNG bytes.
         worker->requestArtworkPng(QStringLiteral("tok-1"), albumDir, {}, 128, 7);
         QTRY_COMPARE_WITH_TIMEOUT(pngReady.size(), 1, 5000);
-        const QString missKey = pngReady.first().at(1).toString();
-        const int missW = pngReady.first().at(2).toInt();
-        const int missH = pngReady.first().at(3).toInt();
-        const QByteArray missPng = pngReady.first().at(4).toByteArray();
-        QCOMPARE(pngReady.first().at(0).toString(), QStringLiteral("tok-1"));
-        QCOMPARE(pngReady.first().at(5).toULongLong(), quint64(7));
+        const QString missKey = pngReady.first().key;
+        const int missW = pngReady.first().w;
+        const int missH = pngReady.first().h;
+        const QByteArray missPng = pngReady.first().png;
+        QCOMPARE(pngReady.first().token, QStringLiteral("tok-1"));
+        QCOMPARE(pngReady.first().gen, quint64(7));
         QVERIFY(!missKey.isEmpty());
         QCOMPARE(missW, 128);
         QCOMPARE(missH, 128);
@@ -1343,28 +1371,33 @@ private slots:
         pngReady.clear();
         worker->requestArtworkPng(QStringLiteral("tok-2"), albumDir, {}, 128, 8);
         QTRY_COMPARE_WITH_TIMEOUT(pngReady.size(), 1, 5000);
-        QCOMPARE(pngReady.first().at(1).toString(), missKey);
-        QCOMPARE(pngReady.first().at(2).toInt(), 128);
-        QCOMPARE(pngReady.first().at(3).toInt(), 128);
-        QCOMPARE(pngReady.first().at(4).toByteArray(), missPng);
-        QCOMPARE(pngReady.first().at(5).toULongLong(), quint64(8));
+        QCOMPARE(pngReady.first().key, missKey);
+        QCOMPARE(pngReady.first().w, 128);
+        QCOMPARE(pngReady.first().h, 128);
+        QCOMPARE(pngReady.first().png, missPng);
+        QCOMPARE(pngReady.first().gen, quint64(8));
 
         // Missing art emits artworkPngMissing.
         worker->requestArtworkPng(QStringLiteral("tok-3"), emptyDir, {}, 128, 9);
         QTRY_COMPARE_WITH_TIMEOUT(pngMissing.size(), 1, 5000);
-        QCOMPARE(pngMissing.first().at(0).toString(), QStringLiteral("tok-3"));
-        QCOMPARE(pngMissing.first().at(1).toULongLong(), quint64(9));
+        QCOMPARE(pngMissing.first().token, QStringLiteral("tok-3"));
+        QCOMPARE(pngMissing.first().gen, quint64(9));
 
         // Extension rendition PNG store/lookup round-trip.
         const QString route = QStringLiteral("route-ext-1");
         const ExtensionArtwork::CacheKey extKey{QStringLiteral("a1b2c3d4"), ExtensionArtwork::Size::Row};
         const int side = static_cast<int>(extKey.size);
-        QSignalSpy extPngReady(worker.get(), &ArtworkCache::extensionRenditionPngReady);
+        struct ExtPngItem { QString route; quint64 token; QString key; int w; int h; QByteArray png; };
+        QVector<ExtPngItem> extPngReady;
+        auto extPngConn = worker->extensionRenditionPngReady.connectScoped(
+            [&](QString r, quint64 tok, QString k, int w, int h, QByteArray p) {
+                extPngReady.push_back({std::move(r), tok, std::move(k), w, h, std::move(p)});
+            });
 
         // Miss first.
         worker->lookupExtensionRenditionPng(route, 1, extKey);
         QTRY_COMPARE_WITH_TIMEOUT(extPngReady.size(), 1, 5000);
-        QVERIFY(extPngReady.first().at(5).toByteArray().isEmpty());
+        QVERIFY(extPngReady.first().png.isEmpty());
 
         // Store RGBA and look up directly as PNG.
         QByteArray rgba(side * side * 4, '\0');
@@ -1378,11 +1411,11 @@ private slots:
         extPngReady.clear();
         worker->lookupExtensionRenditionPng(route, 2, extKey);
         QTRY_COMPARE_WITH_TIMEOUT(extPngReady.size(), 1, 5000);
-        QCOMPARE(extPngReady.first().at(0).toString(), route);
-        QCOMPARE(extPngReady.first().at(1).toULongLong(), quint64(2));
-        QCOMPARE(extPngReady.first().at(3).toInt(), side);
-        QCOMPARE(extPngReady.first().at(4).toInt(), side);
-        const QByteArray extPng = extPngReady.first().at(5).toByteArray();
+        QCOMPARE(extPngReady.first().route, route);
+        QCOMPARE(extPngReady.first().token, quint64(2));
+        QCOMPARE(extPngReady.first().w, side);
+        QCOMPARE(extPngReady.first().h, side);
+        const QByteArray extPng = extPngReady.first().png;
         QVERIFY(!extPng.isEmpty());
         QCOMPARE(ArtworkCodec::decodePngSize(extPng), std::optional<ArtworkSize>(ArtworkSize{side, side}));
     }

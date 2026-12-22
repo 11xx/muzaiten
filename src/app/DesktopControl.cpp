@@ -1,13 +1,15 @@
 #include "app/DesktopControl.h"
 #include "app/TimingControl.h"
+#include "core/QtEventLoopBridge.h"
 #include "core/RuntimeIdentity.h"
 #include "core/TimingHistory.h"
 #include "ipc/IpcPolicy.h"
 #include "ipc/IpcSocket.h"
+#include "native/EventLoop.h"
 #include "playback/SilentOutput.h"
 #include <QCoreApplication>
 #include <QJsonArray>
-#include <QTimer>
+#include <QPointer>
 #include <memory>
 #include <optional>
 
@@ -128,50 +130,70 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
             if (!navigate || !navigate(target)) return error(u"Navigation target is unavailable"_s);
             return {{u"target"_s, target}, {u"ready"_s, viewState().value_or(false)}};
         }
-        auto *timer = new QTimer(m_server.requester());
-        timer->setInterval(25);
-        const auto reply = m_server.deferReply([timer] { timer->deleteLater(); });
-        if (!reply) {
-            timer->deleteLater();
-            return error(u"Deferred IPC reply is unavailable"_s);
-        }
-        auto *deadline = new QTimer(timer);
-        deadline->setSingleShot(true);
-        auto sent = std::make_shared<bool>(false);
-        auto finished = std::make_shared<bool>(false);
-        const auto attempt = [this, target, timer, deadline, reply, viewState, sent, finished] {
-            if (*finished) return;
-            if (!*sent) *sent = navigate && navigate(target);
-            if (!*sent) return;
-            if (const auto outcome = viewState()) {
-                *finished = true;
-                timer->stop();
-                deadline->stop();
-                timer->deleteLater();
-                if (*outcome) reply({{u"target"_s, target}, {u"ready"_s, true}});
-                else reply(error(u"Navigation target failed to load"_s));
+        auto &loop = muzaiten::core::currentOrQtBridgedEventLoop();
+        struct NavWaitState {
+            explicit NavWaitState(muzaiten::native::EventLoop &l)
+                : pollTimer(l), deadlineTimer(l) {}
+            muzaiten::native::NativeTimer pollTimer;
+            muzaiten::native::NativeTimer deadlineTimer;
+            muzaiten::native::AliveGuard alive;
+            bool sent = false;
+            bool finished = false;
+            IpcServer::Reply reply;
+            void stop()
+            {
+                finished = true;
+                alive.invalidate();
+                pollTimer.stop();
+                deadlineTimer.stop();
             }
         };
-        connect(timer, &QTimer::timeout, timer, attempt);
-        connect(deadline, &QTimer::timeout, timer, [timer, reply, finished] {
-            if (*finished) return;
-            *finished = true;
-            timer->stop();
-            timer->deleteLater();
-            reply(error(u"Timed out waiting for navigation target"_s));
+        auto state = std::make_shared<NavWaitState>(loop);
+        const auto reply = m_server.deferReply([state] { state->stop(); });
+        if (!reply) {
+            return error(u"Deferred IPC reply is unavailable"_s);
+        }
+        state->reply = reply;
+        QPointer<DesktopControl> self(this);
+        const auto attempt = [this, self, target, viewState, state] {
+            if (!self || state->finished) {
+                state->stop();
+                return;
+            }
+            if (!state->sent) state->sent = navigate && navigate(target);
+            if (!state->sent) return;
+            if (const auto outcome = viewState()) {
+                auto send = std::move(state->reply);
+                state->stop();
+                if (*outcome) send({{u"target"_s, target}, {u"ready"_s, true}});
+                else send(error(u"Navigation target failed to load"_s));
+            }
+        };
+        state->pollTimer.setSingleShot(false);
+        state->pollTimer.setInterval(25);
+        state->pollTimer.onTimeout(attempt);
+        state->deadlineTimer.setSingleShot(true);
+        state->deadlineTimer.onTimeout([state] {
+            if (state->finished) return;
+            auto send = std::move(state->reply);
+            state->stop();
+            send(error(u"Timed out waiting for navigation target"_s));
         });
-        timer->start();
-        deadline->start(timeout);
-        QTimer::singleShot(0, timer, attempt);
+        state->pollTimer.start();
+        state->deadlineTimer.start(timeout);
+        loop.post([alive = state->alive.token(), attempt] {
+            if (alive) attempt();
+        });
         return {};
     }
 
     if (command == u"quit") {
         if (args.value(u"wait"_s).toBool()) {
-            auto *client = m_server.requester();
-            const auto reply = m_server.deferReply();
+            auto conn = std::make_shared<QMetaObject::Connection>();
+            const auto reply = m_server.deferReply([conn] { QObject::disconnect(*conn); });
             if (!reply) return error(u"Deferred IPC reply is unavailable"_s);
-            connect(this, &DesktopControl::finished, client, [reply](int code) {
+            *conn = connect(this, &DesktopControl::finished, this, [conn, reply](int code) {
+                QObject::disconnect(*conn);
                 reply({{u"exit_code"_s, code}, {u"pid"_s, QCoreApplication::applicationPid()}});
             });
         }

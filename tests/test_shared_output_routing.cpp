@@ -5,6 +5,7 @@
 #include <QStandardPaths>
 #include <QElapsedTimer>
 #include <QMutex>
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include <QTimer>
 #include <QUrl>
@@ -168,7 +169,7 @@ private slots:
     {
         GStreamerPlaybackBackend backend;
         backend.setProfile(pulseProfile());
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.play(url("long-a"));
         QCOMPARE(awaitRoute(m_main), m_main);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
@@ -199,8 +200,8 @@ private slots:
     {
         GStreamerPlaybackBackend backend;
         backend.setProfile(pulseProfile());
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
-        QSignalSpy advanced(&backend, &PlaybackBackend::preparedTrackStarted);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
+        muzaiten::test::NativeSignalSpy advanced(backend.preparedTrackStarted);
         backend.play(url("short-8k"));
         backend.prepareNext(url("long-16k"));
         QCOMPARE(awaitRoute(m_main), m_main);
@@ -244,7 +245,7 @@ private slots:
         profile.sharedReleaseSinkOnPause = true;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.play(url("long-a"));
         QCOMPARE(awaitRoute(m_main), m_main);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
@@ -278,9 +279,9 @@ private slots:
         profile.sharedEndpoint = virtualSink;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
-        QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
-        QSignalSpy advanced(&backend, &PlaybackBackend::preparedTrackStarted);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
+        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
+        muzaiten::test::NativeSignalSpy advanced(backend.preparedTrackStarted);
         backend.play(url("short-8k"));
         backend.prepareNext(url("long-16k"));
         QCOMPARE(awaitRoute(virtualSink), virtualSink);
@@ -336,7 +337,7 @@ private slots:
         profile.sharedEndpointLabel = QStringLiteral("Late device");
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
 
         backend.play(url("long-a"));
         QCOMPARE(backend.state(), PlaybackBackend::State::Buffering);
@@ -400,8 +401,8 @@ private slots:
         profile.sharedEndpointFallback = true;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.play(url("long-a"));
         QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
@@ -482,7 +483,7 @@ private slots:
         profile.releaseSinkOnPause = true;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
+        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
         backend.play(url("long-a"));
         QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
@@ -526,7 +527,7 @@ private slots:
         profile.sharedEndpoint = preferred;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
+        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
         backend.play(url("long-a"));
         QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
@@ -561,7 +562,7 @@ private slots:
         profile.sharedEndpoint = preferred;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
+        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
         QElapsedTimer started;
         started.start();
         backend.play(url("short-8k"));
@@ -612,7 +613,7 @@ private slots:
         profile.sharedEndpointFallback = fallback;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
+        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
         backend.play(url("long-a"));
         QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
@@ -650,7 +651,7 @@ private slots:
         }
         const QString name = QStringLiteral("muz-watch-%1").arg(m_round);
         PipeWireStreamWatch watch;
-        QSignalSpy changed(&watch, &PipeWireStreamWatch::linkedSinkChanged);
+        muzaiten::test::NativeSignalSpy changed(watch.linkedSinkChanged);
         QVERIFY(watch.start(name));
         QProcess player;
         player.start(QStringLiteral("pw-cat"),
@@ -687,7 +688,7 @@ private slots:
         }
         const QString name = QStringLiteral("muz-watch-%1").arg(m_round);
         PipeWireStreamWatch watch;
-        QSignalSpy changed(&watch, &PipeWireStreamWatch::linkedSinkChanged);
+        muzaiten::test::NativeSignalSpy changed(watch.linkedSinkChanged);
         QVERIFY(watch.start(name));
         QProcess player;
         player.start(QStringLiteral("pw-cat"),
@@ -718,7 +719,7 @@ private slots:
         OutputEndpointMonitor monitor;
         QVERIFY(monitor.start(QStringLiteral("pulsesink")));
         QVERIFY(monitor.contains(m_other));
-        QSignalSpy removed(&monitor, &OutputEndpointMonitor::endpointRemoved);
+        muzaiten::test::NativeSignalSpy removed(monitor.endpointRemoved);
 
         m_graph->removeModule(m_modules.take(m_other));
         // The provider reports the removal on its own thread; it is queued here.
@@ -756,7 +757,7 @@ private slots:
         profile.sharedEndpoint = preferred;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
+        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
         backend.play(url("long-a"));
         QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);

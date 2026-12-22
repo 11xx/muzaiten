@@ -377,7 +377,7 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
     options.guessPlaceholders = true;
     const auto paths = music.entryList(QDir::Files).size();
     ScanPipeline first(music.path(), 0, legacy.trackFingerprints().value(), options);
-    QObject::connect(&first, &ScanPipeline::enumeratedReady, [&](const QVector<::Track> &rows) {
+    first.enumeratedReady.connect([&](const QVector<::Track> &rows) {
         for (const auto &track : rows) {
             const auto result = prepareFileObservation(track);
             require(!result && result.error().code == FileObservationError::NotCompleted, "Placeholder accepted");
@@ -390,7 +390,7 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
 
     QVector<::Track> completed;
     ScanPipeline fill(music.path(), pending, options);
-    QObject::connect(&fill, &ScanPipeline::batchReady, [&](const QVector<::Track> &batch) {
+    fill.batchReady.connect([&](const QVector<::Track> &batch) {
         for (const auto &row : batch) {
             legacy.upsertTrack(row);
             completed.push_back(row);
@@ -409,7 +409,7 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
 
     qsizetype remapped = 0;
     ScanPipeline rescan(music.path(), 0, legacy.trackFingerprints().value(), options);
-    QObject::connect(&rescan, &ScanPipeline::batchReady, [&](const auto &batch) { remapped += batch.size(); });
+    rescan.batchReady.connect([&](const auto &batch) { remapped += batch.size(); });
     rescan.run();
     require(remapped == 0, "Unchanged files reached the mapper again");
 

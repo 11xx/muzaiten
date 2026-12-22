@@ -68,17 +68,24 @@ void LegacyScanStore::beginSession()
 {
     if (!m_ingest) {
         m_ingest = std::make_unique<ScanIngestService>(m_library, ScanIngestService::Options{.playlists = m_playlists});
-        connect(m_ingest.get(), &ScanIngestService::stopped, this, &ScanStore::stopped);
-        connect(m_ingest.get(), &ScanIngestService::placeholdersCommitted, this, &ScanStore::placeholdersCommitted);
-        connect(m_ingest.get(), &ScanIngestService::tracksCommitted, this, &ScanStore::tracksCommitted);
-        connect(m_ingest.get(), &ScanIngestService::missingMarked, this, [this](quint64, const QStringList &paths) {
-            if (!paths.isEmpty()) emit missingCommitted(paths);
+        const auto guard = aliveToken();
+        m_ingest->stopped.connect(guard, [this]() { stopped(); });
+        m_ingest->placeholdersCommitted.connect(guard, [this](quint64 run, qsizetype rows) {
+            placeholdersCommitted(run, rows);
         });
-        connect(m_ingest.get(), &ScanIngestService::presentMarked, this, [this](quint64, const QStringList &paths) {
-            if (!paths.isEmpty()) emit presentCommitted(paths);
+        m_ingest->tracksCommitted.connect(guard, [this](quint64 run, QVector<Track> tracks) {
+            tracksCommitted(run, std::move(tracks));
         });
-        connect(m_ingest.get(), &ScanIngestService::playlistsChanged, this, &ScanStore::playlistsChanged);
-        connect(m_ingest.get(), &ScanIngestService::failed, this, &ScanStore::failed);
+        m_ingest->missingMarked.connect(guard, [this](quint64, const QStringList &paths) {
+            if (!paths.isEmpty()) missingCommitted(paths);
+        });
+        m_ingest->presentMarked.connect(guard, [this](quint64, const QStringList &paths) {
+            if (!paths.isEmpty()) presentCommitted(paths);
+        });
+        m_ingest->playlistsChanged.connect(guard, [this]() { playlistsChanged(); });
+        m_ingest->failed.connect(guard, [this](quint64 run, QString error) {
+            failed(run, std::move(error));
+        });
     }
     m_ingest->beginSession();
 }
@@ -142,7 +149,7 @@ void LegacyScanStore::whenCommitted(std::function<void()> done) { m_ingest->when
 void LegacyScanStore::shutdown()
 {
     if (m_ingest) m_ingest->shutdown();
-    else emit stopped();
+    else stopped();
 }
 
 bool LegacyScanStore::isStopped() const { return !m_ingest || m_ingest->isStopped(); }

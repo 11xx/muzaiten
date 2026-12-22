@@ -1,27 +1,31 @@
 #include "db/WalCheckpointer.h"
-#include "db/SqlUtil.h"
+#include "core/QtEventLoopBridge.h"
 #include "core/ThreadGuard.h"
+#include "db/SqlUtil.h"
+#include "native/EventLoop.h"
 #include "native/SqliteDb.h"
 
 #include <QHash>
-#include <QMetaObject>
-#include <QObject>
-#include <QPointer>
-#include <QSocketNotifier>
-#include <QTimer>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <mutex>
 #include <optional>
+#include <pthread.h>
 #include <string>
+#include <sys/epoll.h>
 #include <sys/inotify.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+class WalCheckpointWorker;
 
 namespace {
 
@@ -41,7 +45,8 @@ struct WatchSlot {
     bool wakePosted = false;
     bool stopped = false;
     WalCheckpointWorker *worker = nullptr;
-    QThread *workerThread = nullptr;
+    muzaiten::native::EventLoop *workerLoop = nullptr;
+    std::thread::id workerThreadId{};
 };
 
 struct WatchRegistry {
@@ -110,16 +115,27 @@ std::shared_ptr<WatchSlot> findWatchSlot(const QString &canonicalPath)
 
 // Lives on the checkpointer's thread; every connection it holds is opened,
 // used and closed there.
-class WalCheckpointWorker final : public QObject {
+class WalCheckpointWorker final {
 public:
-    WalCheckpointWorker(std::chrono::milliseconds pollInterval,
+    WalCheckpointWorker(muzaiten::native::EventLoop &loop,
+                        std::chrono::milliseconds pollInterval,
                         std::shared_ptr<std::atomic<bool>> idleTimerActive)
-        : m_pollInterval(pollInterval),
-          m_idleTimerActive(std::move(idleTimerActive))
+        : m_loop(loop)
+        , m_pollInterval(pollInterval)
+        , m_idleTimerActive(std::move(idleTimerActive))
+        , m_timer(loop)
+        , m_retryTimer(loop)
     {
+        m_timer.setSingleShot(true);
+        m_timer.setInterval(static_cast<int>(m_pollInterval.count()));
+        m_timer.onTimeout([this] { poll(); });
+
+        m_retryTimer.setSingleShot(false);
+        m_retryTimer.setInterval(15);
+        m_retryTimer.onTimeout([this] { retryBlockedSlots(); });
     }
 
-    ~WalCheckpointWorker() override
+    ~WalCheckpointWorker()
     {
         closeInotify();
     }
@@ -177,7 +193,8 @@ public:
         watched.dataVersion = *version;
         watched.slot = std::make_shared<WatchSlot>();
         watched.slot->worker = this;
-        watched.slot->workerThread = QThread::currentThread();
+        watched.slot->workerLoop = &m_loop;
+        watched.slot->workerThreadId = std::this_thread::get_id();
         registerWatchSlot(watched.canonicalPath, watched.slot);
         const std::filesystem::path walPath = watched.walPath;
         std::error_code ec;
@@ -189,13 +206,6 @@ public:
         }
         if (std::filesystem::exists(walPath, ec) && !ec) {
             addFileWatch(walPath);
-        }
-        if (m_timer == nullptr) {
-            m_timer = new QTimer(this);
-            m_timer->setSingleShot(true);
-            m_timer->setTimerType(Qt::CoarseTimer);
-            m_timer->setInterval(m_pollInterval);
-            connect(m_timer, &QTimer::timeout, this, [this] { poll(); });
         }
         checkAndArmIdlePoll();
         return true;
@@ -229,11 +239,9 @@ public:
     void shutdown()
     {
         closeInotify();
-        delete m_timer;
-        m_timer = nullptr;
+        m_timer.stop();
         if (m_idleTimerActive) m_idleTimerActive->store(false, std::memory_order_release);
-        delete m_retryTimer;
-        m_retryTimer = nullptr;
+        m_retryTimer.stop();
         for (Watched &watched : m_watched) {
             unregisterWatchSlot(watched.canonicalPath, watched.slot);
             if (watched.slot) {
@@ -241,6 +249,7 @@ public:
                 watched.slot->stopped = true;
                 watched.slot->retryPending = false;
                 watched.slot->worker = nullptr;
+                watched.slot->workerLoop = nullptr;
                 watched.slot->cv.notify_all();
             }
             watched.db.close();
@@ -293,13 +302,7 @@ private:
 
     void ensureRetryTimerRunning()
     {
-        if (m_retryTimer == nullptr) {
-            m_retryTimer = new QTimer(this);
-            m_retryTimer->setTimerType(Qt::PreciseTimer);
-            m_retryTimer->setInterval(std::chrono::milliseconds(15));
-            connect(m_retryTimer, &QTimer::timeout, this, [this] { retryBlockedSlots(); });
-        }
-        if (!m_retryTimer->isActive()) m_retryTimer->start();
+        if (!m_retryTimer.isActive()) m_retryTimer.start();
     }
 
     bool publishCheckpointResult(const std::shared_ptr<WatchSlot> &slot, quint64 epochToServe,
@@ -358,8 +361,8 @@ private:
             std::lock_guard lock(slot->mutex);
             if (!slot->stopped && slot->retryPending) anyPending = true;
         }
-        if (!anyPending && m_retryTimer != nullptr) {
-            m_retryTimer->stop();
+        if (!anyPending) {
+            m_retryTimer.stop();
         }
     }
 
@@ -382,9 +385,8 @@ private:
 
     void closeInotify()
     {
-        delete m_inotifyNotifier;
-        m_inotifyNotifier = nullptr;
         if (m_inotifyFd >= 0) {
+            m_loop.removeFd(m_inotifyFd);
             ::close(m_inotifyFd);
             m_inotifyFd = -1;
         }
@@ -397,10 +399,10 @@ private:
         if (m_inotifyFd >= 0) return;
         m_inotifyFd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         if (m_inotifyFd < 0) return;
-        m_inotifyNotifier = new QSocketNotifier(m_inotifyFd, QSocketNotifier::Read, this);
-        connect(m_inotifyNotifier, &QSocketNotifier::activated, this, [this] {
-            handleInotifyReadable();
-        });
+        if (!m_loop.addFd(m_inotifyFd, EPOLLIN, [this](uint32_t) { handleInotifyReadable(); })) {
+            ::close(m_inotifyFd);
+            m_inotifyFd = -1;
+        }
     }
 
     void addDirWatch(const std::filesystem::path &dir)
@@ -470,7 +472,7 @@ private:
 
     void checkAndArmIdlePoll()
     {
-        if (m_timer == nullptr) return;
+        if (m_watched.empty()) return;
         bool anyDirty = false;
         for (const Watched &watched : m_watched) {
             if (walFrames(watched) >= WalCheckpointer::kIdleCheckpointFrames) {
@@ -479,11 +481,11 @@ private:
             }
         }
         if (anyDirty) {
-            if (!m_timer->isActive()) {
-                m_timer->start();
+            if (!m_timer.isActive()) {
+                m_timer.start();
             }
             if (m_idleTimerActive) m_idleTimerActive->store(true, std::memory_order_release);
-        } else if (!m_timer->isActive()) {
+        } else if (!m_timer.isActive()) {
             if (m_idleTimerActive) m_idleTimerActive->store(false, std::memory_order_release);
         }
     }
@@ -492,11 +494,6 @@ private:
     {
         if (m_idleTimerActive) m_idleTimerActive->store(false, std::memory_order_release);
         for (Watched &watched : m_watched) {
-            // The WAL file holds a 32-byte header and then whole frames; this
-            // connection's restarts truncate it, so its size counts the frames
-            // written since. A restart by a writer that checkpoints its own
-            // commits leaves the size behind, which keeps this count high
-            // until the next restart here truncates the file.
             const qint64 frames = walFrames(watched);
             if (frames < WalCheckpointer::kIdleCheckpointFrames) continue;
             if (!watched.db.isOpen()) continue;
@@ -548,36 +545,45 @@ private:
         return res;
     }
 
+    muzaiten::native::EventLoop &m_loop;
     std::chrono::milliseconds m_pollInterval;
     std::shared_ptr<std::atomic<bool>> m_idleTimerActive;
     std::vector<Watched> m_watched;
     int m_inotifyFd = -1;
-    QSocketNotifier *m_inotifyNotifier = nullptr;
     std::unordered_map<std::string, int> m_dirWatches;
     std::unordered_map<std::string, int> m_fileWatches;
-    QTimer *m_timer = nullptr;
-    QTimer *m_retryTimer = nullptr;
+    muzaiten::native::NativeTimer m_timer;
+    muzaiten::native::NativeTimer m_retryTimer;
 };
 
 struct WalCheckpointer::State {
     std::atomic<bool> stopped{false};
     std::shared_ptr<std::atomic<bool>> idleTimerActive = std::make_shared<std::atomic<bool>>(false);
+    muzaiten::native::EventLoop workerLoop;
+    std::unique_ptr<WalCheckpointWorker> worker;
+    std::mutex waitersMutex;
+    std::vector<std::function<void()>> stopWaiters;
+    std::jthread thread;
 };
 
 WalCheckpointer::CommitOutcome WalCheckpointer::notifyWalCommit(const QString &databasePath, int walFrames)
 {
     if (walFrames < kForcedCheckpointFrames || databasePath.isEmpty()) return CommitOutcome::BelowThreshold;
     const std::shared_ptr<WatchSlot> slot = findWatchSlot(canonicalDbPath(databasePath));
-    if (!slot || QThread::currentThread() == slot->workerThread) return CommitOutcome::Unavailable;
+    if (!slot) return CommitOutcome::Unavailable;
+    {
+        std::lock_guard lock(slot->mutex);
+        if (std::this_thread::get_id() == slot->workerThreadId) return CommitOutcome::Unavailable;
+    }
     const bool onGui = ThreadGuard::onGuiThread();
     const bool waitForCheckpoint = walFrames >= kMaxWalFrames && !onGui;
     std::unique_lock lock(slot->mutex);
-    if (slot->stopped || slot->worker == nullptr) return CommitOutcome::Unavailable;
+    if (slot->stopped || slot->worker == nullptr || slot->workerLoop == nullptr) return CommitOutcome::Unavailable;
     const quint64 targetEpoch = ++slot->requestedEpoch;
     if (!slot->wakePosted) {
         slot->wakePosted = true;
         WalCheckpointWorker *worker = slot->worker;
-        QMetaObject::invokeMethod(worker, [worker, slot] { worker->checkpointSlot(slot); }, Qt::QueuedConnection);
+        slot->workerLoop->post([worker, slot]() { worker->checkpointSlot(slot); });
     }
     if (onGui) return CommitOutcome::DeferredGui;
     if (!waitForCheckpoint) return CommitOutcome::BelowThreshold;
@@ -644,22 +650,33 @@ WalCheckpointer::SlotStatus WalCheckpointer::slotStatus(const StoreFile &file)
 }
 
 WalCheckpointer::WalCheckpointer(std::chrono::milliseconds pollInterval)
-    : m_state(std::make_shared<State>()), m_thread(new QThread),
-      m_worker(new WalCheckpointWorker(pollInterval, m_state->idleTimerActive))
+    : m_state(std::make_shared<State>())
 {
     MUZAITEN_ASSERT_NOT_GUI("WalCheckpointer::WalCheckpointer");
-    m_thread->setObjectName(QStringLiteral("WalCheckpointer"));
-    m_worker->moveToThread(m_thread);
-    QObject::connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
-    QObject::connect(m_thread, &QThread::finished, m_thread,
-                     [state = m_state] { state->stopped.store(true, std::memory_order_release); }, Qt::DirectConnection);
-    QObject::connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
-    m_thread->start(QThread::LowPriority);
+    m_state->worker = std::make_unique<WalCheckpointWorker>(m_state->workerLoop, pollInterval, m_state->idleTimerActive);
+    auto state = m_state;
+    m_state->thread = std::jthread([state]() {
+        ::pthread_setname_np(::pthread_self(), "WalCheckpointer");
+        state->workerLoop.run();
+        state->worker->shutdown();
+        state->stopped.store(true, std::memory_order_release);
+        std::vector<std::function<void()>> waiters;
+        {
+            std::lock_guard lock(state->waitersMutex);
+            waiters.swap(state->stopWaiters);
+        }
+        for (auto &w : waiters) {
+            if (w) w();
+        }
+    });
 }
 
 WalCheckpointer::~WalCheckpointer()
 {
     shutdown(nullptr);
+    if (m_state && m_state->thread.joinable() && std::this_thread::get_id() != m_state->thread.get_id()) {
+        m_state->thread.join();
+    }
 }
 
 bool WalCheckpointer::isStopped() const
@@ -674,33 +691,49 @@ bool WalCheckpointer::isIdleTimerActiveForTest() const
 
 void WalCheckpointer::shutdown(QObject *context, std::function<void()> done)
 {
-    if (isStopped()) {
-        if (context && done) QMetaObject::invokeMethod(context, std::move(done), Qt::QueuedConnection);
-        return;
-    }
-    if (context && done) {
-        QPointer<QObject> guard(context);
-        const auto delivered = std::make_shared<std::atomic<bool>>(false);
-        const auto finish = [guard, delivered, done = std::move(done)] {
-            if (!delivered->exchange(true) && guard && done) done();
+    auto *callerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    if (done) {
+        auto delivered = std::make_shared<std::atomic<bool>>(false);
+        auto notify = [context, callerLoop, delivered, done = std::move(done)]() mutable {
+            if (delivered->exchange(true, std::memory_order_acq_rel)) return;
+            muzaiten::core::postToQtContext(context, *callerLoop, std::move(done));
         };
-        QObject::connect(m_thread, &QThread::finished, context, finish, Qt::QueuedConnection);
-        if (isStopped()) QMetaObject::invokeMethod(context, finish, Qt::QueuedConnection);
+        if (isStopped()) {
+            notify();
+        } else {
+            bool alreadyStopped = false;
+            {
+                std::lock_guard lock(m_state->waitersMutex);
+                if (isStopped()) {
+                    alreadyStopped = true;
+                } else {
+                    m_state->stopWaiters.push_back(notify);
+                }
+            }
+            if (alreadyStopped) {
+                notify();
+            }
+        }
     }
     if (m_shutdownRequested) return;
     m_shutdownRequested = true;
-    QMetaObject::invokeMethod(m_worker, [worker = m_worker, thread = m_thread] {
-        worker->shutdown();
-        thread->quit();
-    }, Qt::QueuedConnection);
+    auto state = m_state;
+    m_state->workerLoop.post([state]() {
+        state->worker->shutdown();
+        state->workerLoop.quit();
+    });
 }
 
 bool WalCheckpointer::watch(const StoreFile &file)
 {
     MUZAITEN_ASSERT_NOT_GUI("WalCheckpointer::watch");
     if (m_shutdownRequested || isStopped()) return false;
-    bool watching = false;
-    QMetaObject::invokeMethod(m_worker, [worker = m_worker, &file, &watching] { watching = worker->watch(file.path()); },
-                              Qt::BlockingQueuedConnection);
-    return watching;
+    std::promise<bool> promise;
+    auto future = promise.get_future();
+    const QString path = file.path();
+    auto state = m_state;
+    m_state->workerLoop.post([state, path, promise = std::move(promise)]() mutable {
+        promise.set_value(state->worker->watch(path));
+    });
+    return future.get();
 }

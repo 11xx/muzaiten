@@ -11,6 +11,9 @@
 #include "core/AsyncResult.h"
 #include "core/QueuePlaylistDiff.h"
 #include "domain/DomainCommands.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
+#include <vector>
 
 namespace muzaiten::domain { class DomainCoordinator; }
 class Database;
@@ -220,4 +223,6 @@ private:
     std::function<std::shared_ptr<const ServiceRoutingTable>()> m_serviceRouting;
     std::function<void(QVector<Track> &)> m_extensionTrackHydrator;
     std::function<void()> m_extensionQueueRestored;
+    muzaiten::native::AliveGuard m_alive;
+    std::vector<muzaiten::native::ScopedConnection> m_nativeConns;
 };

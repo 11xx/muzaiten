@@ -211,44 +211,53 @@ ScanResult scan(d::DomainCoordinator &owner, const d::CorePath &core, const std:
     qint64 found = 0, skipped = 0;
     unsigned chunks = 0, positives = 0, missing = 0;
     std::string error;
-    QObject::connect(&pipeline, &ScanPipeline::filePlacementsReady, &context, [&](ScanFileChanges files) {
-        const auto deliveryState = delivery->state();
-        validDelivery &= deliveryState.inFlight && deliveryState.emitted == int(chunks + 1)
-            && deliveryState.released == int(chunks) && !files.empty() && files.size() <= maxScanFileChanges;
-        ++chunks;
-        for (const auto &file : files) file.signature ? ++positives : ++missing;
-        auto request = owner.submit(&context, {id + "-batch-" + std::to_string(chunks),
-            d::UpdateFilePlacements{token, std::move(files)}, {}}, [&](auto result) {
-            if (!result) {
-                error = result.error().detail;
+    pipeline.filePlacementsReady.connect([&](ScanFileChanges files) {
+        QMetaObject::invokeMethod(&context, [&, files = std::move(files)]() mutable {
+            const auto deliveryState = delivery->state();
+            validDelivery &= deliveryState.inFlight && deliveryState.emitted == int(chunks + 1)
+                && deliveryState.released == int(chunks) && !files.empty() && files.size() <= maxScanFileChanges;
+            ++chunks;
+            for (const auto &file : files) file.signature ? ++positives : ++missing;
+            auto request = owner.submit(&context, {id + "-batch-" + std::to_string(chunks),
+                d::UpdateFilePlacements{token, std::move(files)}, {}}, [&](auto result) {
+                if (!result) {
+                    error = result.error().detail;
+                    delivery->close(true);
+                    return;
+                }
+                validDelivery &= !result->replayed && result->acceptedFrontier.has_value();
+                if (result->acceptedFrontier) scanResult.frontier = *result->acceptedFrontier;
+                if (cancel) pipeline.cancel();
+                delivery->release();
+            });
+            if (!request) {
+                error = request.error().detail;
                 delivery->close(true);
-                return;
             }
-            validDelivery &= !result->replayed && result->acceptedFrontier.has_value();
-            if (result->acceptedFrontier) scanResult.frontier = *result->acceptedFrontier;
-            if (cancel) pipeline.cancel();
-            delivery->release();
-        });
-        if (!request) {
-            error = request.error().detail;
-            delivery->close(true);
-        }
-    }, Qt::QueuedConnection);
-    QObject::connect(&pipeline, &ScanPipeline::batchReady, &context, [&] { tags = true; }, Qt::QueuedConnection);
-    QObject::connect(&pipeline, &ScanPipeline::enumeratedReady, &context, [&] { tags = true; }, Qt::QueuedConnection);
-    QObject::connect(&pipeline, &ScanPipeline::fingerprintsUnavailable, &context,
-        [&](const QString &reason) { error = reason.toStdString(); }, Qt::QueuedConnection);
-    QObject::connect(&pipeline, &ScanPipeline::enumerationIncomplete, &context,
-        [&] { incomplete = true; }, Qt::QueuedConnection);
-    QObject::connect(&pipeline, &ScanPipeline::finished, &context, [&](qint64 enumerated, qint64 indexed,
-        qint64 unchanged, bool stopped) {
-        found = enumerated;
-        skipped = unchanged;
-        canceled = stopped;
-        tags |= indexed != 0;
-        finished = true;
-        loop.quit();
-    }, Qt::QueuedConnection);
+        }, Qt::QueuedConnection);
+    });
+    pipeline.batchReady.connect([&](const QVector<::Track> &) {
+        QMetaObject::invokeMethod(&context, [&] { tags = true; }, Qt::QueuedConnection);
+    });
+    pipeline.enumeratedReady.connect([&](const QVector<::Track> &) {
+        QMetaObject::invokeMethod(&context, [&] { tags = true; }, Qt::QueuedConnection);
+    });
+    pipeline.fingerprintsUnavailable.connect([&](const QString &reason) {
+        QMetaObject::invokeMethod(&context, [&, reason] { error = reason.toStdString(); }, Qt::QueuedConnection);
+    });
+    pipeline.enumerationIncomplete.connect([&](const QString &, bool) {
+        QMetaObject::invokeMethod(&context, [&] { incomplete = true; }, Qt::QueuedConnection);
+    });
+    pipeline.finished.connect([&](qint64 enumerated, qint64 indexed, qint64 unchanged, bool stopped) {
+        QMetaObject::invokeMethod(&context, [&, enumerated, indexed, unchanged, stopped] {
+            found = enumerated;
+            skipped = unchanged;
+            canceled = stopped;
+            tags |= indexed != 0;
+            finished = true;
+            loop.quit();
+        }, Qt::QueuedConnection);
+    });
     QTimer::singleShot(20000, &loop, [&] {
         pipeline.cancel();
         loop.quit();

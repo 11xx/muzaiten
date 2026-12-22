@@ -837,7 +837,7 @@ QString ExtensionHost::Impl::artworkSessionAdmission(const ExtensionCatalogue::S
 std::optional<ExtensionHost::Impl::PlaybackArtwork> ExtensionHost::Impl::checkedPlaybackArtwork()
 {
     if (shuttingDown) return {};
-    const auto *source = player ? player->currentServiceArtworkSource() : nullptr;
+    const auto *source = (player != nullptr && playerAlive) ? player->currentServiceArtworkSource() : nullptr;
     if (!source || source->connectionId.isEmpty()) return {};
     auto *entry = find(source->extensionId);
     if (!entry) return {};
@@ -2940,17 +2940,25 @@ ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(QObject &
 void ExtensionHost::cancel(Async::RequestId request) { d->cancel(request); }
 void ExtensionHost::bindPlaybackArtwork(PlayerCore &player)
 {
+    d->playerConns.clear();
     d->player = &player;
-    connect(&player, &PlayerCore::playbackSessionEvent, this, [this] { d->scheduleAutoUpdate(); });
-    connect(player.backend(), &PlaybackBackend::stateChanged, this, [this] { d->scheduleAutoUpdate(); });
+    d->playerAlive = player.aliveToken();
+    const auto alive = d->alive.token();
+    d->playerConns.push_back(player.playbackSessionEvent.connectScoped(
+        alive, [this](const PlaybackSessionEvent &) { d->scheduleAutoUpdate(); }));
+    d->playerConns.push_back(player.backend()->stateChanged.connectScoped(
+        alive, [this](PlaybackBackend::State) { d->scheduleAutoUpdate(); }));
     const auto refresh = [this] { d->refreshPlaybackArtwork(); d->scheduleAutoUpdate(); };
-    connect(&player, &PlayerCore::currentTrackChanged, this, refresh);
-    connect(&player, &PlayerCore::serviceArtworkSourceChanged, this, refresh);
-    connect(&player, &PlayerCore::currentIndexChanged, this, refresh);
-    connect(&player, &PlayerCore::queueReset, this, refresh);
-    connect(&player, &PlayerCore::queueChanged, this, refresh);
-    connect(&player, &PlayerCore::queueTracksChanged, this, refresh);
-    connect(&player, &PlayerCore::playbackCleared, this, refresh);
+    d->playerConns.push_back(player.currentTrackChanged.connectScoped(
+        alive, [refresh](const Track &, bool) { refresh(); }));
+    d->playerConns.push_back(player.serviceArtworkSourceChanged.connectScoped(alive, refresh));
+    d->playerConns.push_back(player.currentIndexChanged.connectScoped(
+        alive, [refresh](int, bool) { refresh(); }));
+    d->playerConns.push_back(player.queueReset.connectScoped(alive, refresh));
+    d->playerConns.push_back(player.queueChanged.connectScoped(alive, refresh));
+    d->playerConns.push_back(player.queueTracksChanged.connectScoped(
+        alive, [refresh](const QVector<int> &) { refresh(); }));
+    d->playerConns.push_back(player.playbackCleared.connectScoped(alive, refresh));
     connect(this, &ExtensionHost::extensionsChanged, this, refresh);
 }
 

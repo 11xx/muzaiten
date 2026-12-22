@@ -5,6 +5,7 @@
 #include "app/RadioPreparation.h"
 #include "core/ScanRoot.h"
 #include "core/Track.h"
+#include "native/Signal.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/PortableCommands.h"
 #include "extensions/ExtensionCatalogue.h"
@@ -581,7 +582,8 @@ private:
     QJsonObject handlePortableIpc(const QString &command, const QJsonObject &args);
     std::shared_ptr<muzaiten::native::ScopedTempDir> m_portableTransfer;
     std::weak_ptr<muzaiten::native::ScopedTempDir> m_portableActive;
-    QPointer<QObject> m_portableRequester;
+    quint64 m_portableRequester = 0;
+    muzaiten::native::ScopedConnection m_portableDisconnectConn;
     int m_portableAncestors = 0;
     QJsonObject handleIpcCommand(const QString &command, const QJsonObject &args);
     QJsonObject dispatchIpcCommand(const QString &command, const QJsonObject &args,
@@ -1171,4 +1173,7 @@ private:
     int               m_radioSessionExploration = 30;
     TrackScorer::Weights m_radioSessionWeights;
     TrackScorer::RadioSessionDecay m_radioSessionDecay = TrackScorer::defaultSessionDecay();
+    muzaiten::native::AliveGuard m_alive;
+    std::vector<muzaiten::native::ScopedConnection> m_nativeConns;
+    std::vector<muzaiten::native::ScopedConnection> m_mprisConns;
 };

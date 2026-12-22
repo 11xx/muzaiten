@@ -1,12 +1,10 @@
 #include "playlist/import/YouTubeImport.h"
 
+#include "core/QtEventLoopBridge.h"
 #include "native/EventLoop.h"
 #include "native/Json.h"
 #include "native/Process.h"
 #include "native/Utf8.h"
-
-#include <QMetaObject>
-#include <QPointer>
 
 #include <atomic>
 #include <chrono>
@@ -165,13 +163,14 @@ struct YouTubePlaylistFetcher::ActiveFetch {
     std::jthread thread;
 };
 
-YouTubePlaylistFetcher::YouTubePlaylistFetcher(QObject *parent)
-    : QObject(parent)
+YouTubePlaylistFetcher::YouTubePlaylistFetcher()
+    : m_ownerLoop(&muzaiten::core::currentOrQtBridgedEventLoop())
 {
 }
 
 YouTubePlaylistFetcher::~YouTubePlaylistFetcher()
 {
+    m_alive.invalidate();
     teardownProcess(true);
 }
 
@@ -317,7 +316,7 @@ void YouTubePlaylistFetcher::handleStdoutChunk(const QByteArray &chunk)
     if (m_stdoutBuffer.size() + chunk.size() > kMaxStdoutBufferBytes) {
         teardownProcess(false);
         m_stdoutBuffer.clear();
-        emit error(QStringLiteral("Playlist output exceeded the size limit."));
+        error(QStringLiteral("Playlist output exceeded the size limit."));
         return;
     }
     m_stdoutBuffer += chunk;
@@ -345,7 +344,7 @@ void YouTubePlaylistFetcher::handleStdoutChunk(const QByteArray &chunk)
             if (m_entries.size() >= kMaxPlaylistEntries) {
                 teardownProcess(false);
                 m_stdoutBuffer.clear();
-                emit error(QStringLiteral("Playlist exceeded the maximum of %1 entries.").arg(kMaxPlaylistEntries));
+                error(QStringLiteral("Playlist exceeded the maximum of %1 entries.").arg(kMaxPlaylistEntries));
                 return;
             }
             m_entries.append(*entry);
@@ -354,7 +353,7 @@ void YouTubePlaylistFetcher::handleStdoutChunk(const QByteArray &chunk)
     if (offset > 0) {
         m_stdoutBuffer.remove(0, offset);
     }
-    emit progress(static_cast<int>(m_entries.size()));
+    progress(static_cast<int>(m_entries.size()));
 }
 
 void YouTubePlaylistFetcher::handleProcessFinished(int exitCode, int termSignal,
@@ -370,16 +369,16 @@ void YouTubePlaylistFetcher::handleProcessFinished(int exitCode, int termSignal,
     if (termSignal != 0 || exitCode != 0) {
         const QString stderrText =
             QString::fromUtf8(stderrData.data(), static_cast<qsizetype>(stderrData.size())).trimmed();
-        emit error(stderrText.isEmpty()
-                       ? QStringLiteral("yt-dlp failed (exit %1).").arg(exitCode)
-                       : stderrText.section(QLatin1Char('\n'), -1));
+        error(stderrText.isEmpty()
+                  ? QStringLiteral("yt-dlp failed (exit %1).").arg(exitCode)
+                  : stderrText.section(QLatin1Char('\n'), -1));
         return;
     }
     if (m_entries.isEmpty()) {
-        emit error(QStringLiteral("No tracks found in the playlist."));
+        error(QStringLiteral("No tracks found in the playlist."));
         return;
     }
-    emit finished(m_entries, m_playlistTitle);
+    finished(m_entries, m_playlistTitle);
 }
 
 void YouTubePlaylistFetcher::handleStartError(const QString &message)
@@ -391,23 +390,23 @@ void YouTubePlaylistFetcher::handleStartError(const QString &message)
     if (fetch->thread.joinable()) {
         fetch->thread.join();
     }
-    emit error(QStringLiteral("Failed to run yt-dlp: %1").arg(message));
+    error(QStringLiteral("Failed to run yt-dlp: %1").arg(message));
 }
 
 void YouTubePlaylistFetcher::fetch(const QString &url)
 {
     if (m_activeFetch) {
-        emit error(QStringLiteral("A fetch is already running."));
+        error(QStringLiteral("A fetch is already running."));
         return;
     }
     const QString trimmed = url.trimmed();
     if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('-')) || !looksLikePlaylistUrl(trimmed)) {
-        emit error(QStringLiteral("Invalid YouTube playlist URL."));
+        error(QStringLiteral("Invalid YouTube playlist URL."));
         return;
     }
     const std::string tool = findExecutableInPath("yt-dlp");
     if (tool.empty()) {
-        emit error(QStringLiteral("yt-dlp not found in PATH."));
+        error(QStringLiteral("yt-dlp not found in PATH."));
         return;
     }
 
@@ -437,9 +436,10 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
 
     auto fetchState = std::make_shared<ActiveFetch>();
     m_activeFetch = fetchState;
-    const QPointer<YouTubePlaylistFetcher> self(this);
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
 
-    fetchState->thread = std::jthread([self, fetchState, spec = std::move(spec)]() mutable {
+    fetchState->thread = std::jthread([this, ownerLoop, alive, fetchState, spec = std::move(spec)]() mutable {
         std::unique_ptr<muzaiten::native::AsyncProcess> proc;
         muzaiten::native::EventLoop::TimerId idleTimer = 0;
         std::string stderrBuf;
@@ -463,23 +463,18 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
                 return;
             }
             muzaiten::native::AsyncProcess::Callbacks callbacks;
-            callbacks.onStdout = [&, self, fetchState](std::span<const uint8_t> data) {
+            callbacks.onStdout = [&, ownerLoop, alive, fetchState](std::span<const uint8_t> data) {
                 if (fetchState->cancelled.load(std::memory_order_acquire) || data.empty()) {
                     return;
                 }
                 armIdleTimer();
                 QByteArray chunk(reinterpret_cast<const char *>(data.data()),
                                  static_cast<qsizetype>(data.size()));
-                if (self) {
-                    QMetaObject::invokeMethod(
-                        self,
-                        [self, fetchState, chunk = std::move(chunk)] {
-                            if (self && self->m_activeFetch == fetchState) {
-                                self->handleStdoutChunk(chunk);
-                            }
-                        },
-                        Qt::QueuedConnection);
-                }
+                muzaiten::native::postGuarded(*ownerLoop, alive, [this, fetchState, chunk = std::move(chunk)]() {
+                    if (m_activeFetch == fetchState) {
+                        handleStdoutChunk(chunk);
+                    }
+                });
             };
             callbacks.onStderr = [&stderrBuf](std::span<const uint8_t> data) {
                 if (stderrBuf.size() >= kMaxStderrBufferBytes || data.empty()) {
@@ -488,7 +483,7 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
                 const std::size_t take = std::min(data.size(), kMaxStderrBufferBytes - stderrBuf.size());
                 stderrBuf.append(reinterpret_cast<const char *>(data.data()), take);
             };
-            callbacks.onExit = [&, self, fetchState](int exitCode, int termSignal) {
+            callbacks.onExit = [&, ownerLoop, alive, fetchState](int exitCode, int termSignal) {
                 if (idleTimer != 0) {
                     fetchState->loop.cancelTimer(idleTimer);
                     idleTimer = 0;
@@ -497,16 +492,12 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
                 if (fetchState->cancelled.load(std::memory_order_acquire)) {
                     return;
                 }
-                if (self) {
-                    QMetaObject::invokeMethod(
-                        self,
-                        [self, fetchState, exitCode, termSignal, stderrCopy = stderrBuf] {
-                            if (self && self->m_activeFetch == fetchState) {
-                                self->handleProcessFinished(exitCode, termSignal, stderrCopy);
-                            }
-                        },
-                        Qt::QueuedConnection);
-                }
+                muzaiten::native::postGuarded(*ownerLoop, alive,
+                                              [this, fetchState, exitCode, termSignal, stderrCopy = stderrBuf]() {
+                    if (m_activeFetch == fetchState) {
+                        handleProcessFinished(exitCode, termSignal, stderrCopy);
+                    }
+                });
             };
 
             auto started = muzaiten::native::AsyncProcess::start(
@@ -515,15 +506,12 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
                 const QString msg = QString::fromUtf8(
                     started.error().data(), static_cast<qsizetype>(started.error().size()));
                 fetchState->loop.quit();
-                if (self && !fetchState->cancelled.load(std::memory_order_acquire)) {
-                    QMetaObject::invokeMethod(
-                        self,
-                        [self, fetchState, msg] {
-                            if (self && self->m_activeFetch == fetchState) {
-                                self->handleStartError(msg);
-                            }
-                        },
-                        Qt::QueuedConnection);
+                if (!fetchState->cancelled.load(std::memory_order_acquire)) {
+                    muzaiten::native::postGuarded(*ownerLoop, alive, [this, fetchState, msg]() {
+                        if (m_activeFetch == fetchState) {
+                            handleStartError(msg);
+                        }
+                    });
                 }
                 return;
             }

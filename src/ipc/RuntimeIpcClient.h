@@ -1,10 +1,11 @@
 #pragma once
 
 #include "core/RuntimeIdentity.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 
 #include <QByteArray>
 #include <QJsonObject>
-#include <QObject>
 #include <QQueue>
 #include <QString>
 #include <QStringList>
@@ -12,17 +13,13 @@
 #include <functional>
 #include <optional>
 
-class QSocketNotifier;
-
 // Headless async client for Muzaiten's newline-delimited JSON runtime socket.
 //
 // Manages connection lifecycle, automatic `hello` session negotiation and
 // `subscribe` activation, FIFO pipelined command replies separated from server
 // push events, automatic sliced `sync` recovery on `rebase-required`, and
 // explicit reconnect preserving persistent `(client_id, actor_id)` identity.
-class RuntimeIpcClient final : public QObject {
-    Q_OBJECT
-
+class RuntimeIpcClient final {
 public:
     enum class State {
         Disconnected,
@@ -30,7 +27,6 @@ public:
         Handshaking,
         Ready,
     };
-    Q_ENUM(State)
 
     struct Options {
         QString clientId;
@@ -57,9 +53,14 @@ public:
 
     using ReplyCallback = std::function<void(const QJsonObject &reply)>;
 
-    explicit RuntimeIpcClient(QObject *parent = nullptr);
-    explicit RuntimeIpcClient(Options options, QObject *parent = nullptr);
-    ~RuntimeIpcClient() override;
+    explicit RuntimeIpcClient(muzaiten::native::EventLoop *loop = nullptr);
+    explicit RuntimeIpcClient(Options options, muzaiten::native::EventLoop *loop = nullptr);
+    ~RuntimeIpcClient();
+
+    RuntimeIpcClient(const RuntimeIpcClient &) = delete;
+    RuntimeIpcClient &operator=(const RuntimeIpcClient &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     const Options &options() const { return m_options; }
     void setOptions(Options options);
@@ -103,17 +104,16 @@ public:
     bool acknowledgeRevision(quint64 revision, ReplyCallback callback = {});
     bool requestRuntimeShutdown(bool wait = false, ReplyCallback callback = {});
 
-signals:
-    void stateChanged(RuntimeIpcClient::State state);
-    void ready();
-    void disconnected();
-    void eventReceived(const QJsonObject &event);
-    void rebaseRequired(quint64 acknowledgedRevision, quint64 currentRevision, quint64 droppedDeltas);
-    void rebased(const QJsonObject &syncReply);
-    void rebaseFailed(const QString &code, const QString &error);
-    void handshakeFailed(const QString &code, const QString &error);
-    void transportError(const QString &error);
-    void protocolError(const QString &error);
+    muzaiten::native::Signal<State> stateChanged;
+    muzaiten::native::Signal<> ready;
+    muzaiten::native::Signal<> disconnected;
+    muzaiten::native::Signal<const QJsonObject &> eventReceived;
+    muzaiten::native::Signal<quint64, quint64, quint64> rebaseRequired;
+    muzaiten::native::Signal<const QJsonObject &> rebased;
+    muzaiten::native::Signal<const QString &, const QString &> rebaseFailed;
+    muzaiten::native::Signal<const QString &, const QString &> handshakeFailed;
+    muzaiten::native::Signal<const QString &> transportError;
+    muzaiten::native::Signal<const QString &> protocolError;
 
 private:
     struct PendingCommand {
@@ -135,6 +135,7 @@ private:
     void beginAutoSubscribe();
     void finishReadyTransition();
     void attachConnectedNotifiers(quint64 epoch);
+    void updateSocketWatch() noexcept;
     void onSocketConnected(quint64 epoch);
     void onSocketReadyRead(quint64 epoch);
     void onSocketWriteReady(quint64 epoch);
@@ -151,12 +152,14 @@ private:
     static QJsonObject buildSliceArgs(int offset, int limit, bool aroundCurrent);
     static QJsonObject errorReply(const QString &code, const QString &message);
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
     Options m_options;
     int m_fd = -1;
     bool m_connecting = false;
     bool m_connected = false;
-    QSocketNotifier *m_readNotifier = nullptr;
-    QSocketNotifier *m_writeNotifier = nullptr;
+    bool m_fdWatched = false;
+    bool m_watchWrite = false;
     QString m_socketPath;
     State m_state = State::Disconnected;
     quint64 m_connectionEpoch = 0;

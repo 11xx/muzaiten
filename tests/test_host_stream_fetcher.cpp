@@ -23,6 +23,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QScopeGuard>
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include "NativeTestSockets.h"
 #include <QTemporaryDir>
@@ -432,7 +433,7 @@ private slots:
             backend.prepareServiceOpening(url, info, false);
             QTRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
             backend.discardPreparedServiceOpening();
-            QSignalSpy blocked(&backend, &PlaybackBackend::serviceSourceOpenBlocked);
+            muzaiten::test::NativeSignalSpy blocked(backend.serviceSourceOpenBlocked);
             backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"range"_s}.toUri(), url);
             backend.setServiceStreamInfo(url, info);
             backend.play(url);
@@ -482,7 +483,7 @@ private slots:
         first.path = MediaRef{u"example.fetcher"_s, u"one"_s}.toUri();
         next.path = MediaRef{u"example.fetcher"_s, u"two"_s}.toUri();
         player.resetQueue({first, next});
-        QSignalSpy rendered(backend, &PlaybackBackend::firstAudioRendered);
+        muzaiten::test::NativeSignalSpy rendered(backend->firstAudioRendered);
         player.playAt(0);
         QTRY_VERIFY_WITH_TIMEOUT(!rendered.isEmpty(), 3000);
         QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 3000);
@@ -968,8 +969,8 @@ private slots:
         backend.setContinuationStallTimeoutMs(450);
         backend.setServiceSourceCheck([](const QString &) { return true; });
 
-        QSignalSpy continuationStalled(&backend, &PlaybackBackend::serviceContinuationStalled);
-        QSignalSpy deliveryStalled(&backend, &PlaybackBackend::serviceDeliveryStalled);
+        muzaiten::test::NativeSignalSpy continuationStalled(backend.serviceContinuationStalled);
+        muzaiten::test::NativeSignalSpy deliveryStalled(backend.serviceDeliveryStalled);
 
         const QString url(QStringLiteral("http://127.0.0.1:%1/held").arg(server.serverPort()));
         const auto attempt = PlaybackTiming::request();
@@ -1419,7 +1420,7 @@ private slots:
             backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
             backend.setContinuationStallTimeoutMs(350);
             backend.setServiceSourceCheck([](const QString &) { return true; });
-            QSignalSpy stalled(&backend, &PlaybackBackend::serviceContinuationStalled);
+            muzaiten::test::NativeSignalSpy stalled(backend.serviceContinuationStalled);
 
             const QString url(QStringLiteral("http://127.0.0.1:%1/backpressure").arg(server.serverPort()));
             backend.setSourceIdentity(MediaRef{QStringLiteral("example.hwm"), QStringLiteral("bp")}.toUri(), url);
@@ -1465,7 +1466,7 @@ private slots:
             backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
             backend.setContinuationStallTimeoutMs(400);
             backend.setServiceSourceCheck([](const QString &) { return true; });
-            QSignalSpy stalled(&backend, &PlaybackBackend::serviceContinuationStalled);
+            muzaiten::test::NativeSignalSpy stalled(backend.serviceContinuationStalled);
 
             const QString url(QStringLiteral("http://127.0.0.1:%1/hwm-hold").arg(server.serverPort()));
             const auto attempt = PlaybackTiming::request();
@@ -1511,8 +1512,8 @@ private slots:
             backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
             backend.setContinuationStallTimeoutMs(2500);
             backend.setServiceSourceCheck([](const QString &) { return true; });
-            QSignalSpy stalled(&backend, &PlaybackBackend::serviceContinuationStalled);
-            QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+            muzaiten::test::NativeSignalSpy stalled(backend.serviceContinuationStalled);
+            muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
 
             const QString url(QStringLiteral("http://127.0.0.1:%1/hwm-close").arg(server.serverPort()));
             backend.setSourceIdentity(MediaRef{QStringLiteral("example.hwm"), QStringLiteral("close")}.toUri(), url);
@@ -1617,7 +1618,7 @@ private slots:
             backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
             PlayerCore player(backend);
             player.setMediaResolver(&resolver);
-            QSignalSpy reports(&player, &PlayerCore::playbackSessionEvent);
+            muzaiten::test::NativeSignalSpy reports(player.playbackSessionEvent);
             Track t;
             t.path = MediaRef{QStringLiteral("example.trunc"), QStringLiteral("fail")}.toUri();
             player.resetQueue({t});
@@ -1916,10 +1917,10 @@ private slots:
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
         backend.setServiceSourceCheck([](const QString &) { return true; });
-        connect(&backend, &PlaybackBackend::errorOccurred, this, [&](const QString &msg) {
+        backend.errorOccurred.connect([&](const QString &msg) {
             observedErrors.append(msg);
         });
-        connect(&backend, &PlaybackBackend::technicalInfoChanged, this, [&](const QString &msg) {
+        backend.technicalInfoChanged.connect([&](const QString &msg) {
             observedTech.append(msg);
         });
 
@@ -1931,7 +1932,7 @@ private slots:
             attempts.append(attempt);
             backend.setTimingAttempt(attempt);
             backend.setSourceIdentity(MediaRef{QStringLiteral("example.secret"), path}.toUri(), url);
-            QSignalSpy finished(&backend, &PlaybackBackend::finished);
+            muzaiten::test::NativeSignalSpy finished(backend.finished);
             const int errBefore = observedErrors.size();
             backend.play(url);
             if (path == QLatin1String("/ok")) {
@@ -2017,7 +2018,7 @@ private slots:
         {
             const QString url(QStringLiteral("http://localhost:%1/good").arg(origin.serverPort()));
             backend.setSourceIdentity(MediaRef{QStringLiteral("example.proxy"), QStringLiteral("good")}.toUri(), url);
-            QSignalSpy finished(&backend, &PlaybackBackend::finished);
+            muzaiten::test::NativeSignalSpy finished(backend.finished);
             backend.play(url);
             QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 4000);
         }
@@ -2026,7 +2027,7 @@ private slots:
         for (const QString &path : {QStringLiteral("/redir"), QStringLiteral("/dash"), QStringLiteral("/sniff-hls")}) {
             const QString url(QStringLiteral("http://127.0.0.1:%1%2").arg(origin.serverPort()).arg(path));
             backend.setSourceIdentity(MediaRef{QStringLiteral("example.proxy"), path}.toUri(), url);
-            QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+            muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
             backend.play(url);
             QTRY_VERIFY_WITH_TIMEOUT(!errors.isEmpty(), 4000);
             backend.stop();

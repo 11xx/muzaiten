@@ -5,6 +5,7 @@
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include <QTest>
 #include <QUrl>
@@ -167,7 +168,7 @@ private slots:
             else qputenv("DBUS_SESSION_BUS_ADDRESS", saved);
         });
 
-        MprisService service(nullptr, true);
+        MprisService service(true);
         QVERIFY(!service.isRegistered());
         service.setPlaybackState(PlaybackBackend::State::Playing);
         service.unregisterService();
@@ -176,13 +177,13 @@ private slots:
 
     void fullMpris2ContractOverSdBus()
     {
-        MprisService service(nullptr, true);
+        MprisService service(true);
         QVERIFY2(service.isRegistered(), "Requires a running session bus (dbus-run-session)");
         QCOMPARE(service.serviceName(), u"org.mpris.MediaPlayer2.muzaiten"_s);
 
         // Second instance falls back to .instance<pid>.
         {
-            MprisService second(nullptr, true);
+            MprisService second(true);
             QVERIFY(second.isRegistered());
             QCOMPARE(second.serviceName(),
                      u"org.mpris.MediaPlayer2.muzaiten.instance%1"_s.arg(QCoreApplication::applicationPid()));
@@ -264,7 +265,7 @@ private slots:
         QVERIFY(getStrvProp(client.bus, svcName.constData(), kRootIface, "SupportedMimeTypes", slval));
         QVERIFY(slval.isEmpty());
 
-        QSignalSpy raiseSpy(&service, &MprisService::raiseRequested);
+        muzaiten::test::NativeSignalSpy raiseSpy(service.raiseRequested);
         QVERIFY(callWhilePumping([&] {
             ScopedError err;
             return sd_bus_call_method(client.bus, svcName.constData(), kPath, kRootIface, "Raise", &err.err, nullptr, "") >= 0;
@@ -400,9 +401,9 @@ private slots:
         QVERIFY(qFuzzyCompare(metaRating, 0.8));
 
         // 4. Writable properties.
-        QSignalSpy repeatSpy(&service, &MprisService::repeatModeRequested);
-        QSignalSpy shuffleSpy(&service, &MprisService::shuffleModeRequested);
-        QSignalSpy volumeSpy(&service, &MprisService::volumeRequested);
+        muzaiten::test::NativeSignalSpy repeatSpy(service.repeatModeRequested);
+        muzaiten::test::NativeSignalSpy shuffleSpy(service.shuffleModeRequested);
+        muzaiten::test::NativeSignalSpy volumeSpy(service.volumeRequested);
 
         QVERIFY(callWhilePumping([&] {
             ScopedError err;
@@ -429,14 +430,14 @@ private slots:
         QCOMPARE(volumeSpy.at(0).at(0).toDouble(), 1.0);
 
         // 5. Transport methods, Seek, SetPosition, and Seeked signal.
-        QSignalSpy nextSpy(&service, &MprisService::nextRequested);
-        QSignalSpy prevSpy(&service, &MprisService::previousRequested);
-        QSignalSpy pauseSpy(&service, &MprisService::pauseRequested);
-        QSignalSpy playPauseSpy(&service, &MprisService::playPauseRequested);
-        QSignalSpy stopSpy(&service, &MprisService::stopRequested);
-        QSignalSpy playSpy(&service, &MprisService::playRequested);
-        QSignalSpy relSeekSpy(&service, &MprisService::relativeSeekRequested);
-        QSignalSpy seekSpy(&service, &MprisService::seekRequested);
+        muzaiten::test::NativeSignalSpy nextSpy(service.nextRequested);
+        muzaiten::test::NativeSignalSpy prevSpy(service.previousRequested);
+        muzaiten::test::NativeSignalSpy pauseSpy(service.pauseRequested);
+        muzaiten::test::NativeSignalSpy playPauseSpy(service.playPauseRequested);
+        muzaiten::test::NativeSignalSpy stopSpy(service.stopRequested);
+        muzaiten::test::NativeSignalSpy playSpy(service.playRequested);
+        muzaiten::test::NativeSignalSpy relSeekSpy(service.relativeSeekRequested);
+        muzaiten::test::NativeSignalSpy seekSpy(service.seekRequested);
 
         for (const char *method : {"Next", "Previous", "Pause", "PlayPause", "Stop", "Play"}) {
             QVERIFY(callWhilePumping([&] {

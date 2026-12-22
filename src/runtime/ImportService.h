@@ -3,12 +3,14 @@
 #include "app/StoreFile.h"
 
 #include "core/Playlist.h"
+#include "native/EventLoop.h"
 #include <QObject>
 #include <QSet>
 #include <QStringList>
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 class QThread;
 class MpdImportWorker;
@@ -58,12 +60,13 @@ private:
     StoreFile m_databasePath;
     StoreFile m_legacyPlaylistDatabasePath;
     const bool m_selectedMpd;
-    QThread *m_mpdThread = nullptr;
-    MpdImportWorker *m_mpdWorker = nullptr;
+    std::shared_ptr<MpdImportWorker> m_mpdWorker;
+    std::jthread m_mpdThread;
     std::mutex m_mpdReplyMutex;
     std::weak_ptr<MpdWriterReply> m_activeMpdReply;
     std::atomic_bool m_mpdStopping{false};
-    QThread *m_dropThread = nullptr;
+    struct DropRunner;
+    std::shared_ptr<DropRunner> m_dropRunner;
     PlaylistDropImportWorker *m_dropWorker = nullptr;
     QStringList m_pendingFiles;
     QString m_dropError;
@@ -72,4 +75,5 @@ private:
     bool m_dropRetiring = false;
     muzaiten::domain::DomainCoordinator *m_mpdOwner = nullptr;
     bool m_stopping = false;
+    muzaiten::native::AliveGuard m_alive;
 };

@@ -9,6 +9,7 @@
 #include "db/Database.h"
 #include "scanner/TagReader.h"
 #include "scanner/RatingFilePublication.h"
+#include "core/QtEventLoopBridge.h"
 #include "scanner/CoreScanStore.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
@@ -7499,70 +7500,84 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 options.forceFullRescan = forceFull;
                 options.delivery = delivery;
 
-                QThread thread;
-                auto *pipeline = new ScanPipeline(rootDir, 0, {}, options);
-                pipeline->moveToThread(&thread);
-                QObject::connect(&thread, &QThread::started, pipeline, &ScanPipeline::run);
+                auto pipeline = std::make_unique<ScanPipeline>(rootDir, 0, QHash<QString, TrackFingerprint>{}, options);
 
                 QString scanFailure;
                 QString incompleteReason;
                 bool rootUnavailable = false;
                 bool done = false;
                 QEventLoop loop;
-                QObject context;
+                auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+                muzaiten::native::AliveGuard ctxAlive;
+                const auto ctxTok = ctxAlive.token();
+                const auto invokeSyncOnOwner = [&](std::function<void()> fn) {
+                    std::promise<void> p;
+                    auto f = p.get_future();
+                    ownerLoop->post([fn = std::move(fn), p = std::move(p)]() mutable {
+                        if (fn) fn();
+                        p.set_value();
+                    });
+                    f.wait();
+                };
                 if (onPlacementsReady) {
-                    QObject::connect(pipeline, &ScanPipeline::filePlacementsReady, &context,
+                    pipeline->filePlacementsReady.connect(ctxTok,
                         [&, ran = false](const ScanFileChanges &) mutable {
                             if (!ran) {
                                 ran = true;
-                                onPlacementsReady();
+                                invokeSyncOnOwner([&] { onPlacementsReady(); });
                             }
-                        }, Qt::BlockingQueuedConnection);
+                        });
                 }
-                const auto run = store.attach(pipeline, ScanStore::Kind::Directory, rootDir, 0, delivery);
-                QObject::connect(&store, &ScanStore::failed, &context, [&](quint64, const QString &err) {
+                const auto run = store.attach(pipeline.get(), ScanStore::Kind::Directory, rootDir, 0, delivery);
+                store.failed.connect(ctxTok, [&](quint64, const QString &err) {
                     if (scanFailure.isEmpty()) scanFailure = err;
                 });
-                QObject::connect(pipeline, &ScanPipeline::fingerprintsUnavailable, &context, [&](const QString &err) {
-                    if (scanFailure.isEmpty()) scanFailure = err;
+                pipeline->fingerprintsUnavailable.connect(ctxTok, [&, ownerLoop, ctxTok](const QString &err) {
+                    muzaiten::native::postGuarded(*ownerLoop, ctxTok, [&, err]() {
+                        if (scanFailure.isEmpty()) scanFailure = err;
+                    });
                 });
-                QObject::connect(pipeline, &ScanPipeline::enumerationIncomplete, &context,
-                    [&](const QString &reason, bool unavail) {
-                        incompleteReason = reason;
-                        rootUnavailable = unavail;
+                pipeline->enumerationIncomplete.connect(ctxTok,
+                    [&, ownerLoop, ctxTok](const QString &reason, bool unavail) {
+                        muzaiten::native::postGuarded(*ownerLoop, ctxTok, [&, reason, unavail]() {
+                            incompleteReason = reason;
+                            rootUnavailable = unavail;
+                        });
                     });
                 if (onEnumerating) {
-                    QObject::connect(pipeline, &ScanPipeline::progress, &context,
+                    pipeline->progress.connect(ctxTok,
                         [&, ran = false](qint64, qint64, qint64, const QString &phase) mutable {
                             if (!ran && phase == u"enumerating"_s) {
                                 ran = true;
-                                onEnumerating();
+                                invokeSyncOnOwner([&] { onEnumerating(); });
                             }
-                        }, Qt::BlockingQueuedConnection);
+                        });
                 }
-                QObject::connect(pipeline, &ScanPipeline::finished, &context,
-                    [&](qint64, qint64, qint64, bool canceled) {
-                        store.whenCommitted([&] {
-                            const bool stopped = canceled || delivery->state().closed;
-                            auto availability = ScanRootAvailability::Unobserved;
-                            if (!stopped && scanFailure.isEmpty()) {
-                                if (incompleteReason.isEmpty()) availability = ScanRootAvailability::Available;
-                                else if (rootUnavailable) availability = ScanRootAvailability::Unavailable;
-                            }
-                            store.stampRoot(run, !scanFailure.isEmpty() ? scanFailure
-                                : stopped ? u"Canceled"_s : incompleteReason, availability);
+                pipeline->finished.connect(ctxTok,
+                    [&, ownerLoop, ctxTok](qint64, qint64, qint64, bool canceled) {
+                        muzaiten::native::postGuarded(*ownerLoop, ctxTok, [&, canceled]() {
                             store.whenCommitted([&] {
-                                done = true;
-                                loop.quit();
+                                const bool stopped = canceled || delivery->state().closed;
+                                auto availability = ScanRootAvailability::Unobserved;
+                                if (!stopped && scanFailure.isEmpty()) {
+                                    if (incompleteReason.isEmpty()) availability = ScanRootAvailability::Available;
+                                    else if (rootUnavailable) availability = ScanRootAvailability::Unavailable;
+                                }
+                                store.stampRoot(run, !scanFailure.isEmpty() ? scanFailure
+                                    : stopped ? u"Canceled"_s : incompleteReason, availability);
+                                store.whenCommitted([&] {
+                                    done = true;
+                                    loop.quit();
+                                });
                             });
                         });
                     });
-                thread.start();
+                std::jthread thread([&pipeline]() { pipeline->run(); });
                 QTimer::singleShot(20000, &loop, &QEventLoop::quit);
                 if (!done) loop.exec();
-                thread.quit();
-                thread.wait();
-                delete pipeline;
+                ctxAlive.invalidate();
+                if (thread.joinable()) thread.join();
+                pipeline.reset();
                 store.endSession();
                 require(done, "Direct CoreScanStore scan timed out");
                 return scanFailure;

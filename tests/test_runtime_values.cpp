@@ -3,6 +3,7 @@
 #include "player/PlaybackSessionTracker.h"
 
 #include <QJsonObject>
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include <QtTest>
 
@@ -72,7 +73,7 @@ void RuntimeValuesTest::malformedMediaIdentityIsRefused()
 void RuntimeValuesTest::seekingNeverCountsAsRenderedProgress()
 {
     PlaybackSessionTracker tracker;
-    QSignalSpy events(&tracker, &PlaybackSessionTracker::eventReady);
+    muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track track;
     track.path = MediaRef{QStringLiteral("example.provider"), QStringLiteral("track")}.toUri();
     tracker.stage(track, {{QStringLiteral("correlation"), QStringLiteral("one")}}, true);
@@ -98,7 +99,7 @@ void RuntimeValuesTest::seekingNeverCountsAsRenderedProgress()
 void RuntimeValuesTest::realPlaybackAccumulatesRenderedProgress()
 {
     PlaybackSessionTracker tracker;
-    QSignalSpy events(&tracker, &PlaybackSessionTracker::eventReady);
+    muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track track;
     track.path = QStringLiteral("playing.flac");
     tracker.stage(track, QJsonObject{}, true);
@@ -117,7 +118,7 @@ void RuntimeValuesTest::realPlaybackAccumulatesRenderedProgress()
 void RuntimeValuesTest::gaplessPairsNaturalEndWithNextSession()
 {
     PlaybackSessionTracker tracker;
-    QSignalSpy events(&tracker, &PlaybackSessionTracker::eventReady);
+    muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track first;
     first.path = QStringLiteral("first.flac");
     tracker.stage(first, QJsonObject{}, false);
@@ -143,7 +144,7 @@ void RuntimeValuesTest::gaplessPairsNaturalEndWithNextSession()
 void RuntimeValuesTest::pausedPrerollIsNotAStartedPlay()
 {
     PlaybackSessionTracker tracker;
-    QSignalSpy events(&tracker, &PlaybackSessionTracker::eventReady);
+    muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track track;
     track.path = QStringLiteral("paused.flac");
     tracker.stage(track, QJsonObject{}, false);

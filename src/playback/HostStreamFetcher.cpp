@@ -2129,10 +2129,7 @@ void HostStreamSession::destroyCallbackRef(void *userData)
     delete static_cast<std::shared_ptr<HostStreamSession> *>(userData);
 }
 
-HostStreamFetcher::HostStreamFetcher(QObject *parent)
-    : QObject(parent)
-{
-}
+HostStreamFetcher::HostStreamFetcher() = default;
 
 HostStreamFetcher::~HostStreamFetcher()
 {

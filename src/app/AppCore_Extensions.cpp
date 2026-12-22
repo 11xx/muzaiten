@@ -691,9 +691,9 @@ void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, Lo
         LocalFileAdmissionReply reply;
         QPointer<QObject> interest;
         std::optional<DomainRequest> activeRequest;
-        QMetaObject::Connection cancelWatcher;
+        muzaiten::native::ScopedConnection cancelWatcher;
         ~State() {
-            if (cancelWatcher) QObject::disconnect(cancelWatcher);
+            cancelWatcher.disconnect();
         }
     };
     auto state = std::make_shared<State>();
@@ -706,10 +706,7 @@ void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, Lo
     auto step = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weakStep = step;
     auto finish = [state, weakStep](LocalFileAdmissionResult res) {
-        if (state->cancelWatcher) {
-            QObject::disconnect(state->cancelWatcher);
-            state->cancelWatcher = {};
-        }
+        state->cancelWatcher.disconnect();
         state->activeRequest.reset();
         auto done = std::move(state->reply);
         auto reqInterest = state->interest;
@@ -756,10 +753,7 @@ void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, Lo
             prepared->command.reset();
             const auto sent = m_catalogueOwner->submit(this, std::move(command),
                 [this, state, liveStep, finish, idx, prepared = std::move(*prepared)](CoreResult<CoreCommandOutcome> outcome) mutable {
-                    if (state->cancelWatcher) {
-                        QObject::disconnect(state->cancelWatcher);
-                        state->cancelWatcher = {};
-                    }
+                    state->cancelWatcher.disconnect();
                     state->activeRequest.reset();
                     if (m_shutdownStarted || (state->cancelled && state->cancelled())) {
                         finish({{}, QStringLiteral("Cancelled")});
@@ -788,7 +782,7 @@ void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, Lo
                 if (state->cancelled()) {
                     state->activeRequest->cancel();
                 } else if (m_player != nullptr) {
-                    state->cancelWatcher = QObject::connect(m_player, &PlayerCore::queueChanged, this, [state]() {
+                    state->cancelWatcher = m_player->queueChanged.connectScoped(m_alive.token(), [state]() {
                         if (state->activeRequest && state->cancelled && state->cancelled()) {
                             state->activeRequest->cancel();
                         }

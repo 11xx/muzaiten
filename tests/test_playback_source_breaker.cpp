@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -562,7 +563,7 @@ void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservatio
             makeExtTrack(u"ext.ytm"_s, u"t2"_s),
             makeExtTrack(u"ext.ytm"_s, u"t3"_s),
         });
-        QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+        muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
         player.playAt(0);
         QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
         resolver.calls.clear();
@@ -601,7 +602,7 @@ void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservatio
             makeExtTrack(u"ext.ytm"_s, u"t3"_s),
             makeExtTrack(u"ext.ytm"_s, u"t4"_s),
         });
-        QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+        muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
         player.playAt(0);
         resolver.calls.clear();
 
@@ -643,7 +644,7 @@ void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservatio
             makeExtTrack(u"ext.ytm"_s, u"t5"_s),
             makeExtTrack(u"ext.ytm"_s, u"t6"_s),
         });
-        QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+        muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
         player.playAt(0);
         resolver.calls.clear();
 
@@ -771,7 +772,7 @@ void PlaybackSourceBreakerTest::speculativePrefetchPrepareNextAndRadioRespectOpe
     });
     player.setRadioActive(true);
     player.resetQueue({makeLocalTrack(u"/music/seed.flac"_s, u"Seed"_s)}, 0, 1);
-    QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+    muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
     player.playAt(0);
     resolver.calls.clear();
 
@@ -820,7 +821,7 @@ void PlaybackSourceBreakerTest::manualPlayAndNextRunSingleHalfOpenProbe()
 
     // 1. Manual playAt on tripped source runs a SINGLE half-open probe.
     //    Failure stays stopped on t0 and NEVER cascades to t1 or Local 2!
-    QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+    muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
     player.playAt(0, true, false, true, /*userInitiated=*/true);
     QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 1);
     QCOMPARE(player.queueIndex(), 0);
@@ -921,8 +922,8 @@ void PlaybackSourceBreakerTest::authExpiredStopsImmediatelyAndRefreshesRouting()
     QCOMPARE(host.serviceRouting()->routeTrack(t0).status, ServiceRouteResult::Status::Routed);
 
     QSignalSpy routingSpy(&host, &ExtensionHost::serviceRoutingChanged);
-    QSignalSpy blockedSpy(&player, &PlayerCore::trackStartBlocked);
-    QSignalSpy skippedSpy(&player, &PlayerCore::trackStartSkipped);
+    muzaiten::test::NativeSignalSpy blockedSpy(player.trackStartBlocked);
+    muzaiten::test::NativeSignalSpy skippedSpy(player.trackStartSkipped);
     player.resetQueue({t0, t1});
     player.playAt(0);
 
@@ -1101,7 +1102,7 @@ void PlaybackSourceBreakerTest::mediaResolveReadinessTripsAndRecoversEndToEnd()
     QVERIFY(QTest::qWaitFor([&] { return player.isSourceBreakerOpen(u"example.breaker"_s, connId); }, 5000));
 
     // Attempting to resolve while readiness is unavailable is blocked immediately with ZERO wire resolves.
-    QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+    muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
     player.playAt(0);
     QVERIFY(QTest::qWaitFor([&] { return blocked.count() == 1; }, 5000));
     QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
@@ -1140,8 +1141,8 @@ void PlaybackSourceBreakerTest::localMissingFileSkippingRegressionPreserved()
                                        QStringLiteral("Playable %1").arg(i)));
     }
 
-    QSignalSpy unresolvable(&player, &PlayerCore::trackUnresolvable);
-    QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+    muzaiten::test::NativeSignalSpy unresolvable(player.trackUnresolvable);
+    muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
     player.resetQueue(queue);
     player.playAt(0);
 

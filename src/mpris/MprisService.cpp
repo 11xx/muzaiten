@@ -1,6 +1,7 @@
 #include "mpris/MprisService.h"
 
-#include "core/SdBusQtDriver.h"
+#include "core/QtEventLoopBridge.h"
+#include "core/SdBusLoopDriver.h"
 #include "core/TrackJson.h"
 #include "core/Version.h"
 #include "db/Database.h"
@@ -227,7 +228,7 @@ int appendMetadataEntryStringArray(sd_bus_message *reply, const char *key, const
 int onRootRaise(sd_bus_message *m, void *userdata, sd_bus_error *)
 {
     auto *service = static_cast<MprisService *>(userdata);
-    emit service->raiseRequested();
+    service->raiseRequested();
     return sd_bus_reply_method_return(m, "");
 }
 
@@ -283,42 +284,42 @@ int getRootSupportedMimeTypes(sd_bus *, const char *, const char *, const char *
 int onPlayerNext(sd_bus_message *m, void *userdata, sd_bus_error *)
 {
     auto *service = static_cast<MprisService *>(userdata);
-    emit service->nextRequested();
+    service->nextRequested();
     return sd_bus_reply_method_return(m, "");
 }
 
 int onPlayerPrevious(sd_bus_message *m, void *userdata, sd_bus_error *)
 {
     auto *service = static_cast<MprisService *>(userdata);
-    emit service->previousRequested();
+    service->previousRequested();
     return sd_bus_reply_method_return(m, "");
 }
 
 int onPlayerPause(sd_bus_message *m, void *userdata, sd_bus_error *)
 {
     auto *service = static_cast<MprisService *>(userdata);
-    emit service->pauseRequested();
+    service->pauseRequested();
     return sd_bus_reply_method_return(m, "");
 }
 
 int onPlayerPlayPause(sd_bus_message *m, void *userdata, sd_bus_error *)
 {
     auto *service = static_cast<MprisService *>(userdata);
-    emit service->playPauseRequested();
+    service->playPauseRequested();
     return sd_bus_reply_method_return(m, "");
 }
 
 int onPlayerStop(sd_bus_message *m, void *userdata, sd_bus_error *)
 {
     auto *service = static_cast<MprisService *>(userdata);
-    emit service->stopRequested();
+    service->stopRequested();
     return sd_bus_reply_method_return(m, "");
 }
 
 int onPlayerPlay(sd_bus_message *m, void *userdata, sd_bus_error *)
 {
     auto *service = static_cast<MprisService *>(userdata);
-    emit service->playRequested();
+    service->playRequested();
     return sd_bus_reply_method_return(m, "");
 }
 
@@ -350,11 +351,11 @@ int setPlayerLoopStatus(sd_bus *, const char *, const char *, const char *, sd_b
     auto *service = static_cast<MprisService *>(userdata);
     const QString status = QString::fromUtf8(rawStatus ? rawStatus : "");
     if (status == QStringLiteral("Track")) {
-        emit service->repeatModeRequested(RepeatMode::One);
+        service->repeatModeRequested(RepeatMode::One);
     } else if (status == QStringLiteral("Playlist")) {
-        emit service->repeatModeRequested(RepeatMode::All);
+        service->repeatModeRequested(RepeatMode::All);
     } else if (status == QStringLiteral("None")) {
-        emit service->repeatModeRequested(RepeatMode::Off);
+        service->repeatModeRequested(RepeatMode::Off);
     }
     return 0;
 }
@@ -384,7 +385,7 @@ int setPlayerShuffle(sd_bus *, const char *, const char *, const char *, sd_bus_
     const int r = sd_bus_message_read(value, "b", &on);
     if (r < 0) return r;
     auto *service = static_cast<MprisService *>(userdata);
-    emit service->shuffleModeRequested(on != 0 ? ShuffleMode::Queue : ShuffleMode::Off);
+    service->shuffleModeRequested(on != 0 ? ShuffleMode::Queue : ShuffleMode::Off);
     return 0;
 }
 
@@ -402,7 +403,7 @@ int setPlayerVolume(sd_bus *, const char *, const char *, const char *, sd_bus_m
     if (r < 0) return r;
     if (!std::isfinite(volume)) return 0;
     auto *service = static_cast<MprisService *>(userdata);
-    emit service->volumeRequested(std::clamp(volume, 0.0, 1.0));
+    service->volumeRequested(std::clamp(volume, 0.0, 1.0));
     return 0;
 }
 
@@ -486,7 +487,7 @@ struct MprisService::BusState {
     sd_bus_slot *rootSlot = nullptr;
     sd_bus_slot *playerSlot = nullptr;
     sd_bus_slot *muzaitenSlot = nullptr;
-    muzaiten::native_qt::SdBusQtDriver driver;
+    muzaiten::core::SdBusLoopDriver driver;
 
     static int onSeek(sd_bus_message *m, void *userdata, sd_bus_error *)
     {
@@ -508,7 +509,7 @@ struct MprisService::BusState {
                     target = duration;
                 }
             }
-            emit service->relativeSeekRequested(static_cast<qint64>(offsetUsec / 1000));
+            service->relativeSeekRequested(static_cast<qint64>(offsetUsec / 1000));
             service->emitSeeked(target);
         }
         return sd_bus_reply_method_return(m, "");
@@ -525,7 +526,7 @@ struct MprisService::BusState {
         if (service->canSeek() && trackPath == service->currentTrackObjectPath()) {
             const qlonglong duration = service->durationUsec();
             if (positionUsec >= 0 && (duration <= 0 || static_cast<qlonglong>(positionUsec) <= duration)) {
-                emit service->seekRequested(static_cast<qint64>(positionUsec / 1000));
+                service->seekRequested(static_cast<qint64>(positionUsec / 1000));
                 service->emitSeeked(static_cast<qlonglong>(positionUsec));
             }
         }
@@ -656,14 +657,17 @@ struct MprisService::BusState {
 #endif
 };
 
-MprisService::MprisService(QObject *parent, bool registerImmediately, PlayerCore *player)
-    : QObject(parent), m_player(player)
+MprisService::MprisService(bool registerImmediately, PlayerCore *player, muzaiten::native::EventLoop *loop)
+    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    , m_player(player)
+    , m_playerAlive(player != nullptr ? player->aliveToken() : muzaiten::native::AliveToken{})
 {
     if (registerImmediately) registerService();
 }
 
 MprisService::~MprisService()
 {
+    m_alive.invalidate();
     unregisterService();
 }
 
@@ -716,7 +720,8 @@ void MprisService::registerService()
     }
 
     m_bus = std::move(state);
-    const bool driverOk = m_objectRegistered && m_serviceRegistered && m_bus->driver.attach(this, m_bus->bus);
+    const bool driverOk = m_objectRegistered && m_serviceRegistered && m_loop != nullptr
+        && m_bus->driver.attach(*m_loop, m_bus->bus);
     m_registered = driverOk;
     if (!m_registered) {
         unregisterService();
@@ -1100,7 +1105,8 @@ QString MprisService::currentTrackJson(PlaybackBackend::State state) const
     }
 
     QJsonObject audio;
-    if (const auto rendition = m_player ? m_player->activeSource().unverifiedRenditionFor(track) : std::nullopt) {
+    if (const auto rendition = (m_player != nullptr && m_playerAlive)
+            ? m_player->activeSource().unverifiedRenditionFor(track) : std::nullopt) {
         audio = rendition->toJson();
         audio.insert(QStringLiteral("verified"), false);
     } else {

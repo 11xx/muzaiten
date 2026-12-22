@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain/DomainCoordinator.h"
+#include "native/EventLoop.h"
 #include "scanner/ScanStore.h"
 
 #include <QPointer>
@@ -11,7 +12,6 @@
 #include <unordered_map>
 
 class Database;
-class QTimer;
 
 // ScanService owns this adapter on the runtime thread. Each producer gates its
 // next delivery on a receipt from the selected generation's Core writer.
@@ -74,6 +74,7 @@ private:
 
     const muzaiten::domain::CorePath m_path;
     Database &m_configuration;
+    std::unique_ptr<QObject> m_ownerContext;
     QPointer<muzaiten::domain::DomainCoordinator> m_owner;
     std::shared_ptr<std::optional<Token>> m_activeRoot;
     std::shared_ptr<EnumeratedRoot> m_enumeratedRoot;
@@ -84,7 +85,8 @@ private:
     quint64 m_nextRequestToken = 0;
     QHash<quint64, QHash<quint64, Request>> m_inFlight;
     QHash<quint64, QVector<Track>> m_bufferedTracks;
-    QTimer *m_tracksFlushTimer = nullptr;
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::NativeTimer m_tracksFlushTimer;
     mutable int m_pendingCount = 0;
     mutable bool m_pendingCountKnown = false;
     bool m_bindingInFlight = false;

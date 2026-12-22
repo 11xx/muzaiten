@@ -138,17 +138,17 @@ void ScanIngestServiceTest::notificationsFollowTheirCommits()
     auto delivery = std::make_shared<ScanDelivery>();
     const quint64 run = service.newRun();
     QStringList events;
-    connect(&service, &ScanIngestService::placeholdersCommitted, this, [&](quint64 from, qsizetype rows) {
+    auto c1 = service.placeholdersCommitted.connectScoped([&](quint64 from, qsizetype rows) {
         QCOMPARE(from, run);
         events.append(QStringLiteral("placeholders %1 visible %2").arg(rows).arg(count(QStringLiteral("metadata_scanned = 0"))));
     });
-    connect(&service, &ScanIngestService::tracksCommitted, this, [&](quint64, const QVector<Track> &tracks) {
+    auto c2 = service.tracksCommitted.connectScoped([&](quint64, const QVector<Track> &tracks) {
         events.append(QStringLiteral("tracks %1 visible %2").arg(tracks.size()).arg(count(QStringLiteral("metadata_scanned = 1"))));
     });
-    connect(&service, &ScanIngestService::missingMarked, this, [&](quint64, const QStringList &paths) {
+    auto c3 = service.missingMarked.connectScoped([&](quint64, const QStringList &paths) {
         events.append(QStringLiteral("missing %1 visible %2").arg(paths.size()).arg(count(QStringLiteral("missing = 1"))));
     });
-    connect(&service, &ScanIngestService::failed, this, [&](quint64, const QString &error) { events.append(error); });
+    auto c4 = service.failed.connectScoped([&](quint64, const QString &error) { events.append(error); });
 
     service.beginSession();
     QVERIFY(acquire(*delivery));
@@ -193,8 +193,8 @@ void ScanIngestServiceTest::rejectedWriteFailsOnceAndClosesTheGate()
     ScanIngestService service(StoreFixtureFile::at(databasePath()));
     QStringList failures;
     QVector<quint64> committed;
-    connect(&service, &ScanIngestService::failed, this, [&](quint64, const QString &error) { failures.append(error); });
-    connect(&service, &ScanIngestService::tracksCommitted, this, [&](quint64 run, const QVector<Track> &) { committed.append(run); });
+    auto c1 = service.failed.connectScoped([&](quint64, const QString &error) { failures.append(error); });
+    auto c2 = service.tracksCommitted.connectScoped([&](quint64 run, const QVector<Track> &) { committed.append(run); });
 
     auto delivery = std::make_shared<ScanDelivery>();
     const quint64 run = service.newRun();
@@ -234,8 +234,8 @@ void ScanIngestServiceTest::secondWriterHoldingTheLockDelaysButDoesNotFailABatch
     ScanIngestService service(StoreFixtureFile::at(databasePath()));
     QStringList failures;
     int committed = 0;
-    connect(&service, &ScanIngestService::failed, this, [&](quint64, const QString &error) { failures.append(error); });
-    connect(&service, &ScanIngestService::tracksCommitted, this, [&](quint64, const QVector<Track> &) { ++committed; });
+    auto c1 = service.failed.connectScoped([&](quint64, const QString &error) { failures.append(error); });
+    auto c2 = service.tracksCommitted.connectScoped([&](quint64, const QVector<Track> &) { ++committed; });
 
     // Opens the service's connection and leaves a row the batch updates.
     auto delivery = std::make_shared<ScanDelivery>();
@@ -364,10 +364,10 @@ void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishin
     QList<QStringList> missingEvents;
     int placeholderEvents = 0;
     int tagEvents = 0;
-    connect(&store, &ScanStore::failed, this, [&](quint64, const QString &error) { failures.append(error); });
-    connect(&store, &ScanStore::missingCommitted, this, [&](const QStringList &paths) { missingEvents.append(paths); });
-    connect(&store, &ScanStore::placeholdersCommitted, this, [&](quint64, qsizetype) { ++placeholderEvents; });
-    connect(&store, &ScanStore::tracksCommitted, this, [&](quint64, const QVector<Track> &) { ++tagEvents; });
+    auto c1 = store.failed.connectScoped([&](quint64, const QString &error) { failures.append(error); });
+    auto c2 = store.missingCommitted.connectScoped([&](const QStringList &paths) { missingEvents.append(paths); });
+    auto c3 = store.placeholdersCommitted.connectScoped([&](quint64, qsizetype) { ++placeholderEvents; });
+    auto c4 = store.tracksCommitted.connectScoped([&](quint64, const QVector<Track> &) { ++tagEvents; });
 
     store.beginSession();
 

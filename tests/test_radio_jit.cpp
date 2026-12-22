@@ -6,6 +6,7 @@
 #include "app/AppCore.h"
 #include "player/PlayerCore.h"
 #undef private
+#include "NativeSignalSpy.h"
 #include "RuntimeFixture.h"
 
 #include "core/FoldKey.h"
@@ -286,7 +287,7 @@ private slots:
             return plan;
         });
 
-        QSignalSpy skippedSpy(m_core->player(), &PlayerCore::trackStartSkipped);
+        muzaiten::test::NativeSignalSpy skippedSpy(m_core->player()->trackStartSkipped);
         emit m_playback->finished();
 
         QCOMPARE(skippedSpy.count(), 1);

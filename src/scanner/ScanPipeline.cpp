@@ -8,8 +8,6 @@
 #include "scanner/ScanDelivery.h"
 #include "scanner/TagReader.h"
 
-#include <QThread>
-
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -36,7 +34,7 @@ struct ThreadCounts {
 
 ThreadCounts resolveThreads(const QString &root, const ScanPipeline::Options &options)
 {
-    const int cores = std::max(2, QThread::idealThreadCount());
+    const int cores = std::max(2, static_cast<int>(std::thread::hardware_concurrency()));
     int walkers = options.walkerThreads;
     int tags = options.tagThreads;
     if (walkers > 0 && tags > 0) {
@@ -68,9 +66,8 @@ ThreadCounts resolveThreads(const QString &root, const ScanPipeline::Options &op
 
 ScanPipeline::ScanPipeline(QString rootPath, int scanRootId,
                            QHash<QString, TrackFingerprint> fingerprints,
-                           Options options, QObject *parent)
-    : QObject(parent)
-    , m_rootPath(std::move(rootPath))
+                           Options options)
+    : m_rootPath(std::move(rootPath))
     , m_scanRootId(scanRootId)
     , m_fingerprints(std::move(fingerprints))
     , m_options(options)
@@ -78,9 +75,8 @@ ScanPipeline::ScanPipeline(QString rootPath, int scanRootId,
 }
 
 ScanPipeline::ScanPipeline(QString rootHint, QStringList fillPaths,
-                           Options options, QObject *parent)
-    : QObject(parent)
-    , m_mode(Mode::Fill)
+                           Options options)
+    : m_mode(Mode::Fill)
     , m_rootPath(std::move(rootHint))
     , m_fillPaths(std::move(fillPaths))
     , m_options(options)
@@ -100,7 +96,7 @@ void ScanPipeline::run()
             }
         }
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(testHoldMs);
-        while (!m_cancel && std::chrono::steady_clock::now() < until) QThread::msleep(1);
+        while (!m_cancel && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     if (m_mode == Mode::Fill) {
         runFill();
@@ -153,35 +149,35 @@ void ScanPipeline::runScan()
     PlacementMap placements;
     if (m_options.loadFilePlacements) {
         if (!m_options.delivery) {
-            emit fingerprintsUnavailable(QStringLiteral("File placement enumeration requires acknowledged delivery"));
-            emit finished(0, 0, 0, true);
+            fingerprintsUnavailable(QStringLiteral("File placement enumeration requires acknowledged delivery"));
+            finished(0, 0, 0, true);
             return;
         }
         if (m_fileReads) {
-            if (acquireDelivery()) emit fileScanStarted();
+            if (acquireDelivery()) fileScanStarted();
             if (!drainDelivery()) {
-                emit finished(0, 0, 0, true);
+                finished(0, 0, 0, true);
                 return;
             }
         }
         auto loaded = m_options.loadFilePlacements();
         if (!loaded) {
-            emit fingerprintsUnavailable(loaded.error());
-            emit finished(0, 0, 0, true);
+            fingerprintsUnavailable(loaded.error());
+            finished(0, 0, 0, true);
             return;
         }
         placements = std::move(*loaded);
     } else if (m_options.loadFingerprints) {
         auto loaded = m_options.loadFingerprints();
         if (!loaded) {
-            emit fingerprintsUnavailable(loaded.error());
-            emit finished(0, 0, 0, true);
+            fingerprintsUnavailable(loaded.error());
+            finished(0, 0, 0, true);
             return;
         }
         m_fingerprints = std::move(*loaded);
     }
     if (m_cancel) {
-        emit finished(0, 0, 0, true);
+        finished(0, 0, 0, true);
         return;
     }
 
@@ -204,13 +200,13 @@ void ScanPipeline::runScan()
     const int initialStatus = lstat(walkRoot.c_str(), &rootBefore);
     if (initialStatus != 0 || !S_ISDIR(rootBefore.st_mode)) {
         const bool unavailable = initialStatus == 0 || errno == ENOENT || errno == ENOTDIR;
-        emit enumerationIncomplete(QStringLiteral("Source directory is unavailable. Missing-file detection was skipped"),
+        enumerationIncomplete(QStringLiteral("Source directory is unavailable. Missing-file detection was skipped"),
             unavailable);
-        emit finished(0, 0, 0, false);
+        finished(0, 0, 0, false);
         return;
     }
 
-    emit progress(0, 0, 0, QStringLiteral("enumerating"));
+    progress(0, 0, 0, QStringLiteral("enumerating"));
 
     const ThreadCounts threads = resolveThreads(m_rootPath, m_options);
     bool incomplete = false;
@@ -226,7 +222,7 @@ void ScanPipeline::runScan()
         enumerated = static_cast<qint64>(found.size());
 
         if (m_cancel) {
-            emit finished(enumerated, 0, 0, true);
+            finished(enumerated, 0, 0, true);
             return;
         }
 
@@ -234,24 +230,24 @@ void ScanPipeline::runScan()
         const int finalStatus = lstat(walkRoot.c_str(), &rootAfter);
         if (finalStatus != 0 || rootBefore.st_dev != rootAfter.st_dev || rootBefore.st_ino != rootAfter.st_ino) {
             const bool unavailable = finalStatus == 0 ? !S_ISDIR(rootAfter.st_mode) : errno == ENOENT || errno == ENOTDIR;
-            emit enumerationIncomplete(QStringLiteral("Source directory changed during enumeration. Missing-file detection was skipped"),
+            enumerationIncomplete(QStringLiteral("Source directory changed during enumeration. Missing-file detection was skipped"),
                 unavailable);
-            emit finished(enumerated, 0, 0, false);
+            finished(enumerated, 0, 0, false);
             return;
         }
         incomplete = issue.count != 0;
         if (incomplete) {
             const auto reason = std::error_code(issue.error, std::generic_category()).message();
-            emit enumerationIncomplete(QStringLiteral("%1 could not be read (%2). Scan errors: %3. "
+            enumerationIncomplete(QStringLiteral("%1 could not be read (%2). Scan errors: %3. "
                 "Readable files will be indexed. Unseen library entries were kept.")
                 .arg(QString::fromUtf8(issue.path.data(), static_cast<qsizetype>(issue.path.size())),
                      QString::fromStdString(reason))
-                .arg(issue.count));
+                .arg(issue.count), false);
         }
         if (found.empty() && (!m_fingerprints.isEmpty() || !placements.empty()) && !incomplete) {
-            emit enumerationIncomplete(QStringLiteral("Source directory is unavailable (no audio files found). Missing-file detection was skipped"),
+            enumerationIncomplete(QStringLiteral("Source directory is unavailable (no audio files found). Missing-file detection was skipped"),
                 true);
-            emit finished(0, 0, 0, false);
+            finished(0, 0, 0, false);
             return;
         }
 
@@ -269,7 +265,7 @@ void ScanPipeline::runScan()
             qint64 indexed = 0;
             const auto totalForeground = static_cast<qint64>(foreground.size());
             const QString readingPhase = QStringLiteral("reading");
-            emit progress(enumerated, totalForeground, 0, readingPhase);
+            progress(enumerated, totalForeground, 0, readingPhase);
             constexpr std::size_t page = 128;
             for (std::size_t first = 0; !m_cancel && first < foreground.size(); first += page) {
                 const auto last = std::min(first + page, foreground.size());
@@ -277,7 +273,7 @@ void ScanPipeline::runScan()
                     std::make_move_iterator(foreground.begin() + last));
                 auto reads = m_fileReads(paths);
                 if (!reads) {
-                    emit fingerprintsUnavailable(reads.error());
+                    fingerprintsUnavailable(reads.error());
                     m_cancel = true;
                     break;
                 }
@@ -286,14 +282,14 @@ void ScanPipeline::runScan()
                 indexed += processFileReads(*reads, enumerated, totalForeground, pageBase, readingPhase);
                 const auto pageEnd = static_cast<qint64>(last);
                 if (!m_cancel && (pageCount == 0 || pageCount % 16 != 0 || pageBase + pageCount < pageEnd)) {
-                    emit progress(enumerated, totalForeground, pageEnd, readingPhase);
+                    progress(enumerated, totalForeground, pageEnd, readingPhase);
                 }
             }
             if (observed && !m_cancel) {
                 std::ranges::sort(observed->observed, {}, &ScanFileChange::relativePath);
                 observer->completed(std::move(*observed));
             }
-            emit finished(enumerated, indexed, skipped, m_cancel);
+            finished(enumerated, indexed, skipped, m_cancel);
             return;
         }
 
@@ -350,7 +346,7 @@ void ScanPipeline::runScan()
                     if (!acquireDelivery()) {
                         break;
                     }
-                    emit enumeratedReady(placeholders);
+                    enumeratedReady(placeholders);
                     placeholders = QVector<Track>();
                     placeholders.reserve(chunkSize);
                 }
@@ -362,7 +358,7 @@ void ScanPipeline::runScan()
                 present.append(path);
                 if (present.size() == presenceBatchSize) {
                     if (!acquireDelivery()) break;
-                    emit presentReady(std::exchange(present, {}));
+                    presentReady(std::exchange(present, {}));
                 }
             }
             if (!fingerprint.metadataScanned) {
@@ -377,10 +373,10 @@ void ScanPipeline::runScan()
             }
         }
         if (!m_cancel && !placeholders.isEmpty() && acquireDelivery()) {
-            emit enumeratedReady(placeholders);
+            enumeratedReady(placeholders);
         }
         if (!m_cancel && !present.isEmpty() && acquireDelivery()) {
-            emit presentReady(std::move(present));
+            presentReady(std::move(present));
         }
         // Barrier: tag reads, missing detection and finished never overtake a
         // placeholder chunk the receiver has not committed.
@@ -402,17 +398,17 @@ void ScanPipeline::runScan()
         }
     }
 
-    emit progress(enumerated, static_cast<qint64>(toRead.size()), 0, QStringLiteral("reading"));
+    progress(enumerated, static_cast<qint64>(toRead.size()), 0, QStringLiteral("reading"));
     const qint64 indexed = m_cancel ? 0 : processPaths(toRead, enumerated, QStringLiteral("reading"));
     drainDelivery();
 
     if (!m_cancel && !incomplete && !missing.isEmpty() && acquireDelivery()) {
-        emit missingReady(missing);
+        missingReady(missing);
         // Marking is a write too: finished never overtakes its commit.
         drainDelivery();
     }
 
-    emit finished(enumerated, indexed, skipped, m_cancel);
+    finished(enumerated, indexed, skipped, m_cancel);
 }
 
 qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
@@ -423,7 +419,7 @@ qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
     const auto deliver = [&] {
         if (batch.empty()) return true;
         if (!acquireDelivery()) return false;
-        emit filePlacementsReady(std::exchange(batch, {}));
+        filePlacementsReady(std::exchange(batch, {}));
         return true;
     };
     const auto append = [&](ScanFileChange change) {
@@ -495,22 +491,22 @@ void ScanPipeline::runFill()
     if (m_fileReads && !m_cancel) {
         auto selected = m_fileReads(paths);
         if (!selected) {
-            emit fingerprintsUnavailable(selected.error());
-            emit finished(0, 0, 0, true);
+            fingerprintsUnavailable(selected.error());
+            finished(0, 0, 0, true);
             return;
         }
         const auto total = static_cast<qint64>(selected->size());
         const QString fillingPhase = QStringLiteral("filling");
-        emit progress(total, total, 0, fillingPhase);
+        progress(total, total, 0, fillingPhase);
         const auto indexed = processFileReads(*selected, total, total, 0, fillingPhase);
-        emit finished(total, indexed, 0, m_cancel);
+        finished(total, indexed, 0, m_cancel);
         return;
     }
     const qint64 total = static_cast<qint64>(paths.size());
-    emit progress(total, total, 0, QStringLiteral("filling"));
+    progress(total, total, 0, QStringLiteral("filling"));
     const qint64 indexed = m_cancel ? 0 : processPaths(paths, total, QStringLiteral("filling"));
     drainDelivery();
-    emit finished(total, indexed, 0, m_cancel);
+    finished(total, indexed, 0, m_cancel);
 }
 
 qint64 ScanPipeline::processFileReads(FileReadList &files, qint64 enumerated, qint64 overallTotal,
@@ -542,12 +538,12 @@ qint64 ScanPipeline::processFileReads(FileReadList &files, qint64 enumerated, qi
             ? std::optional(content->root())
             : (witness ? muzaiten::domain::binding::FileContentProof::observeRoot(file, *witness) : std::nullopt);
         if (!acquireDelivery()) break;
-        emit fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr, content, rootIdentity);
+        fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr, content, rootIdentity);
         read += witness.has_value();
         ++processed;
         if (processed % 16 == 0 || (m_mode == Mode::Fill && processed == total)) {
             const qint64 currentProcessed = std::min(reportTotal, baseProcessed + processed);
-            emit progress(reportEnumerated, reportTotal, currentProcessed, reportPhase);
+            progress(reportEnumerated, reportTotal, currentProcessed, reportPhase);
         }
     }
     drainDelivery();
@@ -568,7 +564,7 @@ qint64 ScanPipeline::processPaths(const std::vector<std::string> &paths, qint64 
     // saturating). Starting at ceiling = burst by default; nice(10) keeps it gentle
     // so it never starves the rest of the system.
     const ThreadCounts threads = resolveThreads(m_rootPath, m_options);
-    const int cores = std::max(2, QThread::idealThreadCount());
+    const int cores = std::max(2, static_cast<int>(std::thread::hardware_concurrency()));
     int floorWorkers = 1;
     int desiredCeiling = std::max(1, threads.tags);
     switch (m_options.profile) {
@@ -727,17 +723,17 @@ qint64 ScanPipeline::processPaths(const std::vector<std::string> &paths, qint64 
             if (!acquireDelivery()) {
                 break;
             }
-            emit batchReady(batch);
+            batchReady(batch);
             batch.clear();
-            emit progress(enumerated, static_cast<qint64>(total), processed, phase);
+            progress(enumerated, static_cast<qint64>(total), processed, phase);
             adjustActiveTarget();
         }
     }
 
     if (!batch.isEmpty() && acquireDelivery()) {
-        emit batchReady(batch);
+        batchReady(batch);
     }
-    emit progress(enumerated, static_cast<qint64>(total), processed, phase);
+    progress(enumerated, static_cast<qint64>(total), processed, phase);
 
     for (std::thread &worker : workers) {
         worker.join();

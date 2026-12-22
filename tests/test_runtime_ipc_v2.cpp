@@ -1028,12 +1028,14 @@ void RuntimeIpcV2Test::pausedExtensionQueueRecovery()
     });
     qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
     const auto stores = StoreGeneration::select();
+    ExtensionHost::Paths paths = ExtensionHost::defaultPaths(stores.profile());
     const QDir fixture(fx.tempDir.path());
-    const auto media = fixture.filePath(u"stream.wav"_s);
+    const auto id = u"fixture.ipc.paused"_s;
+    const auto media = QDir(paths.cacheRoot).filePath(id + u"/stream.wav"_s);
+    QVERIFY(QDir().mkpath(QFileInfo(media).absolutePath()));
     const auto helper = fixture.filePath(u"stream.py"_s);
     const auto attempts = fixture.filePath(u"resolves.jsonl"_s);
     const auto authExpired = fixture.filePath(u"auth-expired"_s);
-    const auto id = u"fixture.ipc.paused"_s;
     QVERIFY(writeSilentWav(media, 180000));
 
     QFile script(helper);
@@ -1085,7 +1087,6 @@ for line in sys.stdin:
     script.close();
     QVERIFY(QFile::setPermissions(helper, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
 
-    ExtensionHost::Paths paths = ExtensionHost::defaultPaths(stores.profile());
     paths.manifestDirs = {fixture.filePath(u"manifests"_s)};
     paths.outboxPath = fixture.filePath(u"fixture-extension.sqlite"_s);
     QVERIFY(QDir().mkpath(paths.manifestDirs.first()));
@@ -6431,9 +6432,10 @@ void RuntimeIpcV2Test::trackEntityLinks()
     QFETCH(bool, grantRadio);
     RuntimeFixture fx;
     QVERIFY(grantRadio ? fx.seed() : fx.seedCore());
-    const QString audioPath = QDir(fx.tempDir.path()).filePath(u"entity-playback.wav"_s);
-    QVERIFY(writeSilentWav(audioPath, 60000));
     const QString id = u"fixture.ipc.entity-links"_s;
+    const QString audioPath = QDir(fx.stateRoot).filePath(u"cache/extensions/"_s + id + u"/entity-playback.wav"_s);
+    QVERIFY(QDir().mkpath(QFileInfo(audioPath).absolutePath()));
+    QVERIFY(writeSilentWav(audioPath, 60000));
     const QDir extensionDir(QDir(fx.stateRoot).filePath(u"data/extensions"_s));
     QVERIFY(QDir().mkpath(extensionDir.path()));
     const QString helper = QDir(fx.tempDir.path()).filePath(u"entity-helper.py"_s);
@@ -11701,11 +11703,11 @@ void RuntimeIpcV2Test::batchedDetailHydrationPatchesLiveQueueAndEmitsListingId()
 
     int queueChangedEmissions = 0;
     QVector<int> lastChangedRows;
-    QObject::connect(coreApp->m_player, &PlayerCore::queueTracksChanged, coreApp,
-                     [&](const QVector<int> &rows) {
-                         ++queueChangedEmissions;
-                         lastChangedRows = rows;
-                     });
+    auto queueTracksConn = coreApp->m_player->queueTracksChanged.connectScoped(
+        [&](const QVector<int> &rows) {
+            ++queueChangedEmissions;
+            lastChangedRows = rows;
+        });
 
     // Build a batched Detail page with artworkRef + listingId for all three.
     Track d0 = q0;

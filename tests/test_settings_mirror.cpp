@@ -1,12 +1,15 @@
+#include "core/QtEventLoopBridge.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
 #include "db/SqlUtil.h"
 
 #include <QEventLoop>
-#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
+
+#include <sys/epoll.h>
+#include <unistd.h>
 
 namespace {
 
@@ -40,7 +43,7 @@ bool flushMirror(const std::shared_ptr<SettingsMirror> &mirror)
 void stopMirror(const std::shared_ptr<SettingsMirror> &mirror)
 {
     QEventLoop loop;
-    QObject::connect(mirror.get(), &SettingsMirror::stopped, &loop, &QEventLoop::quit);
+    auto conn = mirror->stopped.connectScoped([&loop] { loop.quit(); });
     mirror->stop();
     loop.exec();
 }
@@ -51,9 +54,56 @@ class SettingsMirrorTest final : public QObject {
     Q_OBJECT
 
 private slots:
+    void qtEventLoopBridgeDrivesPostTimerAndFd();
     void persistSettingDoesNotRevertWhenUnrelatedDebouncedWriteFollows();
     void newerSetSettingWinsOverInFlightPersistSetting();
 };
+
+void SettingsMirrorTest::qtEventLoopBridgeDrivesPostTimerAndFd()
+{
+    auto &loop = muzaiten::core::currentOrQtBridgedEventLoop();
+    QCOMPARE(muzaiten::native::EventLoop::current(), &loop);
+
+    bool postedRan = false;
+    loop.post([&postedRan] { postedRan = true; });
+    QVERIFY(QTest::qWaitFor([&] { return postedRan; }, 2000));
+
+    int timerTicks = 0;
+    muzaiten::native::NativeTimer oneShot(loop);
+    oneShot.setSingleShot(true);
+    oneShot.onTimeout([&timerTicks] { ++timerTicks; });
+    oneShot.start(25);
+    QVERIFY(QTest::qWaitFor([&] { return timerTicks == 1; }, 2000));
+
+    int repeatTicks = 0;
+    muzaiten::native::NativeTimer repeating(loop);
+    repeating.setSingleShot(false);
+    repeating.onTimeout([&] {
+        ++repeatTicks;
+        if (repeatTicks >= 3) {
+            repeating.stop();
+        }
+    });
+    repeating.start(15);
+    QVERIFY(QTest::qWaitFor([&] { return repeatTicks >= 3; }, 2000));
+
+    int fds[2] = {-1, -1};
+    QCOMPARE(::pipe(fds), 0);
+    bool fdReadable = false;
+    char received = 0;
+    QVERIFY(loop.addFd(fds[0], EPOLLIN, [&](uint32_t) {
+        if (::read(fds[0], &received, 1) == 1) {
+            fdReadable = true;
+        }
+    }));
+    const char payload = 'Z';
+    QCOMPARE(::write(fds[1], &payload, 1), ssize_t(1));
+    QVERIFY(QTest::qWaitFor([&] { return fdReadable; }, 2000));
+    QCOMPARE(received, 'Z');
+    QVERIFY(loop.removeFd(fds[0]));
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
 
 void SettingsMirrorTest::persistSettingDoesNotRevertWhenUnrelatedDebouncedWriteFollows()
 {

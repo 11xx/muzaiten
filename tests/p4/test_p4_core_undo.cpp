@@ -1076,14 +1076,14 @@ private slots:
 
         // Record session events and reset backend call counters right before Actor A's undo.
         QVector<PlaybackSessionEvent> sessionEvents;
-        const auto evConn = connect(&player(), &PlayerCore::playbackSessionEvent, this,
-                                    [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
+        auto evConn = player().playbackSessionEvent.connectScoped(
+            [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
         m_backend->resetCallCounters();
 
         // Actor A undoes queue replacement -> restores prior queue intent around active playback
         // with ZERO stop(), ZERO seek(), ZERO play(), ZERO new listen events, and B/C stacks intact!
         const CommandReply undoReply = submitAndAwait(actorA, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit});
-        disconnect(evConn);
+        evConn.disconnect();
         QCOMPARE(undoReply.status, Async::Status::Ok);
         QCOMPARE(m_backend->stopCalls, 0);
         QCOMPARE(m_backend->seekCalls, 0);

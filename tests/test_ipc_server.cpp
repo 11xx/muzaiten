@@ -93,7 +93,7 @@ private:
 
 void IpcServerTest::init()
 {
-    m_server = new IpcServer(this);
+    m_server = new IpcServer();
     m_path = m_dir.filePath(QStringLiteral("ipc.sock"));
     m_deferred = {};
     m_server->setHandler([this](const QString &command, const QJsonObject &args) -> QJsonObject {
@@ -324,7 +324,7 @@ void IpcServerTest::deferredReplyKeepsRequestOrder()
 void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
 {
     int disconnects = 0;
-    QObject *requester = nullptr;
+    quint64 requester = 0;
     IpcServer::Reply deferred;
     m_server->setHandler([&](const QString &command, const QJsonObject &) -> QJsonObject {
         if (command == QLatin1String("later")) {
@@ -353,7 +353,7 @@ void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
     // Answering before disconnect disarms onDisconnect.
     disconnects = 0;
     deferred = {};
-    requester = nullptr;
+    requester = 0;
     {
         muzaiten::test::NativeTestSocket socket;
         socket.connectToServer(m_path);
@@ -878,10 +878,11 @@ void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
         QVERIFY(srv.lastError().contains(QStringLiteral("107")));
 
         RuntimeIpcClient client;
-        QSignalSpy errorSpy(&client, &RuntimeIpcClient::transportError);
+        QStringList errors;
+        client.transportError.connect([&](const QString &e) { errors.append(e); });
         client.connectToSocket(overlong);
-        QCOMPARE(errorSpy.count(), 1);
-        QVERIFY(errorSpy.first().first().toString().contains(QStringLiteral("107")));
+        QCOMPARE(errors.count(), 1);
+        QVERIFY(errors.first().contains(QStringLiteral("107")));
     }
 }
 

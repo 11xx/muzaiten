@@ -359,12 +359,9 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
     options.walBrakeRetry = 5ms;
     {
         ScanIngestService service(StoreFixtureFile::at(path), options);
-        connect(&service, &ScanIngestService::failed, this,
-                [&](quint64, const QString &error) { result.failures.append(error); });
-        connect(&service, &ScanIngestService::placeholdersCommitted, this,
-                [&](quint64, qsizetype) { ++result.placeholderCommits; });
-        connect(&service, &ScanIngestService::tracksCommitted, this,
-                [&](quint64, const QVector<Track> &) { ++result.tagCommits; });
+        service.failed.connect([&](quint64, const QString &error) { result.failures.append(error); });
+        service.placeholdersCommitted.connect([&](quint64, qsizetype) { ++result.placeholderCommits; });
+        service.tracksCommitted.connect([&](quint64, const QVector<Track> &) { ++result.tagCommits; });
         auto delivery = std::make_shared<ScanDelivery>();
         const quint64 run = service.newRun();
         service.beginSession();

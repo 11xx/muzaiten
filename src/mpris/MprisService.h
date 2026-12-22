@@ -2,24 +2,28 @@
 
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 
 #include <QJsonObject>
-#include <QObject>
-#include <QPointer>
 
 #include <initializer_list>
 #include <memory>
 
 class Database;
 
-class MprisService final : public QObject {
-    Q_OBJECT
-
+class MprisService final {
 public:
-    explicit MprisService(QObject *parent = nullptr, bool registerImmediately = true, PlayerCore *player = nullptr);
-    ~MprisService() override;
+    explicit MprisService(bool registerImmediately = true, PlayerCore *player = nullptr,
+                          muzaiten::native::EventLoop *loop = nullptr);
+    ~MprisService();
+
+    MprisService(const MprisService &) = delete;
+    MprisService &operator=(const MprisService &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
     void registerService();
     void unregisterService();
 
@@ -58,19 +62,18 @@ public:
     void setShuffleMode(ShuffleMode mode);
     void setArtworkUrl(const QString &url);
 
-signals:
-    void raiseRequested();
-    void repeatModeRequested(RepeatMode mode);
-    void shuffleModeRequested(ShuffleMode mode);
-    void nextRequested();
-    void previousRequested();
-    void pauseRequested();
-    void playPauseRequested();
-    void stopRequested();
-    void playRequested();
-    void seekRequested(qint64 positionMs);
-    void relativeSeekRequested(qint64 offsetMs);
-    void volumeRequested(double volume0To1);
+    muzaiten::native::Signal<> raiseRequested;
+    muzaiten::native::Signal<RepeatMode> repeatModeRequested;
+    muzaiten::native::Signal<ShuffleMode> shuffleModeRequested;
+    muzaiten::native::Signal<> nextRequested;
+    muzaiten::native::Signal<> previousRequested;
+    muzaiten::native::Signal<> pauseRequested;
+    muzaiten::native::Signal<> playPauseRequested;
+    muzaiten::native::Signal<> stopRequested;
+    muzaiten::native::Signal<> playRequested;
+    muzaiten::native::Signal<qint64> seekRequested;
+    muzaiten::native::Signal<qint64> relativeSeekRequested;
+    muzaiten::native::Signal<double> volumeRequested;
 
 private:
     struct BusState;
@@ -81,8 +84,11 @@ private:
 
     QString trackObjectPath(const Track &track) const;
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
     const Database *m_database = nullptr;
-    QPointer<PlayerCore> m_player;
+    PlayerCore *m_player = nullptr;
+    muzaiten::native::AliveToken m_playerAlive;
     std::unique_ptr<BusState> m_bus;
     QString m_serviceName;
     bool m_registered = false;

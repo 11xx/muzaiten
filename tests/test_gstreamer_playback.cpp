@@ -15,6 +15,7 @@
 #include <QFile>
 #include <QRegularExpression>
 #include <QScopeGuard>
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include "NativeTestSockets.h"
 #include <QTemporaryDir>
@@ -234,8 +235,8 @@ private slots:
         PlayerCore player(backend);
         player.setClock([&] { return resolver.now; });
         player.setMediaResolver(&resolver);
-        QSignalSpy reports(&player, &PlayerCore::playbackSessionEvent);
-        QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+        muzaiten::test::NativeSignalSpy reports(player.playbackSessionEvent);
+        muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
         Track track;
         track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
         player.resetQueue({track});
@@ -388,8 +389,8 @@ private slots:
         PlayerCore player(backend);
         player.setClock([&] { return resolver.now; });
         player.setMediaResolver(&resolver);
-        QSignalSpy reports(&player, &PlayerCore::playbackSessionEvent);
-        QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+        muzaiten::test::NativeSignalSpy reports(player.playbackSessionEvent);
+        muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
         Track track;
         track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
         player.resetQueue({track});
@@ -400,8 +401,8 @@ private slots:
         QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
         QElapsedTimer elapsed;
         elapsed.start();
-        QSignalSpy states(backend, &PlaybackBackend::stateChanged);
-        QSignalSpy positions(backend, &PlaybackBackend::positionChanged);
+        muzaiten::test::NativeSignalSpy states(backend->stateChanged);
+        muzaiten::test::NativeSignalSpy positions(backend->positionChanged);
         player.seekTo(15000);
         QTRY_VERIFY(server.offsets.size() >= 2);
         if (seekDelayMs < 0) {
@@ -410,7 +411,7 @@ private slots:
             QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
             QCOMPARE(backend->position(), 15000);
             QCOMPARE(player.playbackStallReason(), QStringLiteral("Playback timed out after audio stopped"));
-            QSignalSpy changed(&player, &PlayerCore::playbackStallChanged);
+            muzaiten::test::NativeSignalSpy changed(player.playbackStallChanged);
             resolver.invalidate(QStringLiteral("example.native"), QStringLiteral("fixture-account"), {},
                                 QStringLiteral("signed_out"));
             QVERIFY(player.playbackStallReason().isEmpty());
@@ -456,7 +457,7 @@ private slots:
         player.playAt(0);
         QTRY_VERIFY(backend->position() > 0);
         const auto second = player.queue().at(1).queueOccurrenceId;
-        connect(&player, &PlayerCore::playbackSessionEvent, &player, [&](const PlaybackSessionEvent &event) {
+        player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &event) {
             if (event.kind == PlaybackSessionEvent::Kind::Ended && event.error == QStringLiteral("stream_stalled"))
                 player.playAt(1);
         });
@@ -509,7 +510,7 @@ private slots:
             observedPipelines.append({pipeline, handler});
         };
         observePipeline();
-        connect(backend, &PlaybackBackend::technicalInfoChanged, this, observePipeline);
+        backend->technicalInfoChanged.connect([observePipeline](QString) { observePipeline(); });
         PlayerCore player(backend);
         const auto disconnectSource = qScopeGuard([&] {
             for (const auto &[pipeline, handler] : observedPipelines) {
@@ -523,8 +524,8 @@ private slots:
         };
         player.setClock([&] { return resolver.now; });
         player.setMediaResolver(&resolver);
-        QSignalSpy reports(&player, &PlayerCore::playbackSessionEvent);
-        QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy reports(player.playbackSessionEvent);
+        muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
         Track track;
         track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
         player.resetQueue({track});
@@ -559,7 +560,7 @@ private slots:
             player.seekRelative(-500);
             target = 3500;
         }
-        QSignalSpy positions(backend, &PlaybackBackend::positionChanged);
+        muzaiten::test::NativeSignalSpy positions(backend->positionChanged);
         std::exchange(resolver.replace, {})();
         QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
         QTRY_VERIFY(backend->position() >= target + 200);
@@ -635,7 +636,7 @@ private slots:
                               return GST_PAD_PROBE_OK;
                           }, &observation, nullptr);
         gst_object_unref(pad);
-        QSignalSpy positions(&backend, &PlaybackBackend::positionChanged);
+        muzaiten::test::NativeSignalSpy positions(backend.positionChanged);
         backend.resume();
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= held + 300, 3000);
@@ -671,7 +672,7 @@ private slots:
         backend.play(fileUrl(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         backend.m_sinkFactory = QStringLiteral("pipewiresink");
-        QSignalSpy positions(&backend, &PlaybackBackend::positionChanged);
+        muzaiten::test::NativeSignalSpy positions(backend.positionChanged);
         backend.reloadCurrentAtPosition(5000, PlaybackBackend::State::Playing);
         backend.seek(6000);
         QCOMPARE(backend.position(), qint64{6000});
@@ -743,7 +744,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
         backend.m_sinkFactory = QStringLiteral("pipewiresink");
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.seek(5000);
         backend.resume();
         QVERIFY(backend.m_nativePositionRestore);
@@ -808,10 +809,10 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
         backend.m_sinkFactory = QStringLiteral("pipewiresink");
-        connect(&backend, &PlaybackBackend::stateChanged, this, [&log](PlaybackBackend::State state) {
+        backend.stateChanged.connect([&log](PlaybackBackend::State state) {
             log << QStringLiteral("state:%1").arg(static_cast<int>(state));
         });
-        connect(&backend, &PlaybackBackend::errorOccurred, this, [&backend, &log, stopInCallback](const QString &) {
+        backend.errorOccurred.connect([&backend, &log, stopInCallback](const QString &) {
             log << QStringLiteral("error");
             if (stopInCallback) {
                 backend.stop();
@@ -866,13 +867,13 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
         backend.m_sinkFactory = QStringLiteral("pipewiresink");
-        connect(&backend, &PlaybackBackend::stateChanged, this, [&log](PlaybackBackend::State state) {
+        backend.stateChanged.connect([&log](PlaybackBackend::State state) {
             log << QStringLiteral("state:%1").arg(static_cast<int>(state));
         });
-        connect(&backend, &PlaybackBackend::errorOccurred, this, [&log](const QString &) {
+        backend.errorOccurred.connect([&log](const QString &) {
             log << QStringLiteral("error");
         });
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.resume();
         QVERIFY(backend.m_nativePositionRestore);
 
@@ -956,7 +957,7 @@ private slots:
         backend.play(fileUrl(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
 
         qint64 expectedOwed = 0;
         if (pauseDuringRestore) {
@@ -1067,8 +1068,8 @@ private slots:
         bool mutedAtFinished = true;
         bool restoreArmedAtFinished = true;
         qint64 pendingSeekAtFinished = 0;
-        QSignalSpy finished(&backend, &PlaybackBackend::finished);
-        const auto conn = connect(&backend, &PlaybackBackend::finished, this, [&]() {
+        muzaiten::test::NativeSignalSpy finished(backend.finished);
+        auto conn = backend.finished.connectScoped([&]() {
             gboolean muted = TRUE;
             g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
             mutedAtFinished = muted;
@@ -1089,7 +1090,7 @@ private slots:
 
         // Real pipeline EOS: a restore seek targeting past the end of a short
         // track finishes cleanly with mute lifted and restore flags cleared.
-        disconnect(conn);
+        conn.disconnect();
         finished.clear();
         backend.play(fileUrl(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
@@ -1133,13 +1134,13 @@ private slots:
         backend.pause();
         const qint64 held = backend.m_resumePositionMs;
         QVERIFY(held >= 1500);
-        connect(&backend, &PlaybackBackend::stateChanged, this, [&log](PlaybackBackend::State state) {
+        backend.stateChanged.connect([&log](PlaybackBackend::State state) {
             log << QStringLiteral("state:%1").arg(static_cast<int>(state));
         });
-        connect(&backend, &PlaybackBackend::errorOccurred, this, [&log](const QString &) {
+        backend.errorOccurred.connect([&log](const QString &) {
             log << QStringLiteral("error");
         });
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.resume();
         QVERIFY(!backend.m_nativePositionRestore);
         QCOMPARE(backend.m_pendingSeekMs, held);
@@ -1186,7 +1187,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
         backend.m_sinkFactory = QStringLiteral("pipewiresink");
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.seek(5000);
         backend.resume();
         QVERIFY(backend.m_nativePositionRestore);
@@ -1232,8 +1233,8 @@ private slots:
         backend.pause();
         backend.m_sinkFactory = QStringLiteral("pipewiresink");
         const qint64 held = backend.m_resumePositionMs;
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
-        QSignalSpy technical(&backend, &PlaybackBackend::technicalInfoChanged);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
+        muzaiten::test::NativeSignalSpy technical(backend.technicalInfoChanged);
         backend.resume();
         QVERIFY(backend.m_nativePositionRestore);
         gst_element_set_state(backend.m_playbin, GST_STATE_NULL);
@@ -1308,7 +1309,7 @@ private slots:
         backend.m_profile.mode = QStringLiteral("shared");
         backend.m_profile.sharedEndpoint = endpoint;
         backend.m_profile.sharedEndpointFallback = false;
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.resume();
         QVERIFY(backend.m_nativePositionRestore);
 
@@ -1335,7 +1336,7 @@ private slots:
         QVERIFY(!backend.m_resumeOnOutput);
 
         int stateEvents = 0;
-        connect(&backend, &PlaybackBackend::stateChanged, this, [&stateEvents](PlaybackBackend::State) {
+        backend.stateChanged.connect([&stateEvents](PlaybackBackend::State) {
             ++stateEvents;
         });
         backend.handleEndpointAdded(endpoint);
@@ -1411,7 +1412,7 @@ private slots:
         backend.pause();
         backend.seek(0);
         QCOMPARE(backend.m_resumePositionMs, qint64{0});
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.resume();
         QVERIFY(!backend.m_nativePositionRestore);
         QCOMPARE(backend.m_pendingSeekMs, qint64{0});
@@ -1450,7 +1451,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
         backend.seek(0);
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.resume();
         QCOMPARE(backend.m_pendingSeekMs, qint64{0});
 
@@ -1520,7 +1521,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
         backend.m_sinkFactory = QStringLiteral("pipewiresink");
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.resume();
         QVERIFY(backend.m_nativePositionRestore);
         backend.seek(0);
@@ -1715,13 +1716,13 @@ private slots:
         QVERIFY(writeToneWav(secondPath, 660.0, 1200));
 
         GStreamerPlaybackBackend backend;
-        QSignalSpy advanced(&backend, &PlaybackBackend::preparedTrackStarted);
-        QSignalSpy finished(&backend, &PlaybackBackend::finished);
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy advanced(backend.preparedTrackStarted);
+        muzaiten::test::NativeSignalSpy finished(backend.finished);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         QElapsedTimer elapsed;
         qint64 advanceAtMs = -1;
         qint64 positionAtAdvance = -1;
-        connect(&backend, &PlaybackBackend::preparedTrackStarted, this, [&]() {
+        backend.preparedTrackStarted.connect([&]() {
             advanceAtMs = elapsed.elapsed();
             positionAtAdvance = backend.position();
         });
@@ -1752,9 +1753,9 @@ private slots:
         Track first;
         first.path = firstPath;
         player.resetQueue({first});
-        QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
         bool suppressionArmed = false;
-        connect(backend, &PlaybackBackend::aboutToNeedNext, this, [&]() {
+        backend->aboutToNeedNext.connect([&]() {
             if (!suppressionArmed) {
                 suppressionArmed = true;
                 backend->stabilizeGaplessHandoff();
@@ -1762,8 +1763,7 @@ private slots:
             }
         });
         QStringList finishedTracks;
-        connect(&player, &PlayerCore::trackFinished, this,
-                [&](const Track &track) { finishedTracks.push_back(track.path); });
+        player.trackFinished.connect([&](const Track &track) { finishedTracks.push_back(track.path); });
 
         player.playAt(0);
         backend->prepareNext(fileUrl(secondPath));
@@ -1793,11 +1793,11 @@ private slots:
         }
 
         GStreamerPlaybackBackend backend;
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
-        QSignalSpy finished(&backend, &PlaybackBackend::finished);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
+        muzaiten::test::NativeSignalSpy finished(backend.finished);
         QVector<qint64> positionsAtAdvance;
         int current = 0;
-        connect(&backend, &PlaybackBackend::preparedTrackStarted, this, [&]() {
+        backend.preparedTrackStarted.connect([&]() {
             ++current;
             positionsAtAdvance.push_back(backend.position());
             if (current + 1 < urls.size()) {
@@ -1827,8 +1827,8 @@ private slots:
         QVERIFY(writeToneWav(secondPath, 660.0, 2500));
 
         GStreamerPlaybackBackend backend;
-        QSignalSpy needNext(&backend, &PlaybackBackend::aboutToNeedNext);
-        QSignalSpy advanced(&backend, &PlaybackBackend::preparedTrackStarted);
+        muzaiten::test::NativeSignalSpy needNext(backend.aboutToNeedNext);
+        muzaiten::test::NativeSignalSpy advanced(backend.preparedTrackStarted);
         backend.play(fileUrl(firstPath));
         backend.prepareNext(fileUrl(secondPath));
         QTRY_VERIFY_WITH_TIMEOUT(needNext.count() >= 1, 3000);
@@ -1853,10 +1853,10 @@ private slots:
         QVERIFY(writeToneWav(secondPath, 660.0, 2500));
 
         GStreamerPlaybackBackend backend;
-        QSignalSpy needNext(&backend, &PlaybackBackend::aboutToNeedNext);
-        QSignalSpy advanced(&backend, &PlaybackBackend::preparedTrackStarted);
+        muzaiten::test::NativeSignalSpy needNext(backend.aboutToNeedNext);
+        muzaiten::test::NativeSignalSpy advanced(backend.preparedTrackStarted);
         qint64 positionAtAdvance = -1;
-        connect(&backend, &PlaybackBackend::preparedTrackStarted, this, [&]() {
+        backend.preparedTrackStarted.connect([&]() {
             positionAtAdvance = backend.position();
         });
         backend.play(fileUrl(firstPath));
@@ -1900,13 +1900,11 @@ private slots:
         QStringList presented;
         QVector<qint64> positionsAtPresentation;
         QStringList finished;
-        connect(&player, &PlayerCore::currentTrackChanged, this,
-                [&](const Track &track, bool) {
+        player.currentTrackChanged.connect([&](const Track &track, bool) {
                     presented.push_back(track.path);
                     positionsAtPresentation.push_back(backend->position());
                 });
-        connect(&player, &PlayerCore::trackFinished, this,
-                [&](const Track &track) { finished.push_back(track.path); });
+        player.trackFinished.connect([&](const Track &track) { finished.push_back(track.path); });
 
         player.playAt(0);
 
@@ -1943,10 +1941,9 @@ private slots:
         auto *backend = new GStreamerPlaybackBackend;
         PlayerCore player(backend);
         player.resetQueue({first, originalNext, last});
-        QSignalSpy needNext(backend, &PlaybackBackend::aboutToNeedNext);
+        muzaiten::test::NativeSignalSpy needNext(backend->aboutToNeedNext);
         QStringList presented;
-        connect(&player, &PlayerCore::currentTrackChanged, this,
-                [&](const Track &track, bool) { presented.push_back(track.path); });
+        player.currentTrackChanged.connect([&](const Track &track, bool) { presented.push_back(track.path); });
         player.playAt(0);
         QTRY_VERIFY_WITH_TIMEOUT(needNext.count() >= 1, 3000);
 
@@ -2006,7 +2003,7 @@ private slots:
             const auto attempt = PlaybackTiming::request();
             backend.setTimingAttempt(attempt);
             backend.setSourceIdentity(MediaRef{QStringLiteral("example.host"), QStringLiteral("short")}.toUri(), url);
-            QSignalSpy finished(&backend, &PlaybackBackend::finished);
+            muzaiten::test::NativeSignalSpy finished(backend.finished);
             backend.play(url);
             QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 5000);
 
@@ -2259,12 +2256,12 @@ private slots:
                 backend.setProfile(profile);
 
                 bool pausedOnSignal = false;
-                QSignalSpy advanced(&backend, &PlaybackBackend::preparedTrackStarted);
+                muzaiten::test::NativeSignalSpy advanced(backend.preparedTrackStarted);
                 qint64 positionAtAdvance = -1;
-                connect(&backend, &PlaybackBackend::preparedTrackStarted, this, [&]() {
+                backend.preparedTrackStarted.connect([&]() {
                     positionAtAdvance = backend.position();
                 });
-                connect(&backend, &PlaybackBackend::aboutToNeedNext, this, [&]() {
+                backend.aboutToNeedNext.connect([&]() {
                     if (pausedOnSignal) return;
                     pausedOnSignal = true;
                     backend.pause();
@@ -2361,13 +2358,11 @@ private slots:
             PlayerCore player(backend);
             player.setMediaResolver(&resolver);
             QVector<PlaybackSessionEvent> events;
-            connect(&player, &PlayerCore::playbackSessionEvent, this,
-                    [&](const PlaybackSessionEvent &ev) { events.push_back(ev); });
-            QSignalSpy advanced(backend, &PlaybackBackend::preparedTrackStarted);
-            QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
+            player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) { events.push_back(ev); });
+            muzaiten::test::NativeSignalSpy advanced(backend->preparedTrackStarted);
+            muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
             qint64 positionAtAdvance = -1;
-            connect(backend, &PlaybackBackend::preparedTrackStarted, this,
-                    [&]() { positionAtAdvance = backend->position(); });
+            backend->preparedTrackStarted.connect([&]() { positionAtAdvance = backend->position(); });
 
             Track first;
             first.path = MediaRef{QStringLiteral("example.gapless"), QStringLiteral("first")}.toUri();
@@ -2411,13 +2406,11 @@ private slots:
             auto *backend = new GStreamerPlaybackBackend;
             PlayerCore player(backend);
             QVector<PlaybackSessionEvent> events;
-            connect(&player, &PlayerCore::playbackSessionEvent, this,
-                    [&](const PlaybackSessionEvent &ev) { events.push_back(ev); });
-            QSignalSpy advanced(backend, &PlaybackBackend::preparedTrackStarted);
-            QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
+            player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) { events.push_back(ev); });
+            muzaiten::test::NativeSignalSpy advanced(backend->preparedTrackStarted);
+            muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
             qint64 positionAtAdvance = -1;
-            connect(backend, &PlaybackBackend::preparedTrackStarted, this,
-                    [&]() { positionAtAdvance = backend->position(); });
+            backend->preparedTrackStarted.connect([&]() { positionAtAdvance = backend->position(); });
 
             Track first;
             first.path = localFirstPath;
@@ -2464,11 +2457,10 @@ private slots:
             auto *backend = new GStreamerPlaybackBackend;
             PlayerCore player(backend);
             QVector<PlaybackSessionEvent> events;
-            connect(&player, &PlayerCore::playbackSessionEvent, this,
-                    [&](const PlaybackSessionEvent &ev) { events.push_back(ev); });
-            QSignalSpy needNext(backend, &PlaybackBackend::aboutToNeedNext);
-            QSignalSpy advanced(backend, &PlaybackBackend::preparedTrackStarted);
-            QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
+            player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) { events.push_back(ev); });
+            muzaiten::test::NativeSignalSpy needNext(backend->aboutToNeedNext);
+            muzaiten::test::NativeSignalSpy advanced(backend->preparedTrackStarted);
+            muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
 
             Track first;
             first.path = seekFirstPath;
@@ -2561,7 +2553,7 @@ private slots:
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
 
-        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.play(fileUrl(wavPath));
         QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing
                                      && backend.position() >= 250,

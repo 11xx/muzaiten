@@ -4298,8 +4298,17 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
     if (!url.isEmpty() && !YouTubePlaylistFetcher::looksLikePlaylistUrl(url))
         return makeError(QStringLiteral("Enter a YouTube or YouTube Music playlist URL"), QStringLiteral("invalid-request"));
 
-    auto *requester = m_core.m_ipc ? m_core.m_ipc->requester() : nullptr;
-    auto reply = requester ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    const quint64 requester = m_core.m_ipc ? m_core.m_ipc->requester() : 0;
+    auto disconnected = std::make_shared<bool>(false);
+    auto cancelHook = std::make_shared<std::function<void()>>();
+    auto reply = requester != 0
+        ? m_core.m_ipc->deferReply([disconnected, cancelHook]() {
+              *disconnected = true;
+              if (*cancelHook) {
+                  (*cancelHook)();
+              }
+          })
+        : IpcServer::Reply{};
     if (!reply) {
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
@@ -4321,12 +4330,13 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
         QString error;
     };
     const QString filePath = path.isEmpty() ? QString{} : absoluteFilePathQ(path);
-    const QPointer<QObject> owner(requester);
-    auto start = [this, owner, reply, filePath, text, name, exactOnly, dryRun, overrides](
+    auto start = [this, requester, disconnected, cancelHook, reply, filePath, text, name, exactOnly, dryRun, overrides](
                      QVector<PlaylistImport::ImportEntry> fetched, QString fetchedName) {
-        if (!owner) return;
+        if (*disconnected) return;
         auto *ctx = new QObject(this);
-        connect(owner, &QObject::destroyed, ctx, &QObject::deleteLater);
+        *cancelHook = [ctxPtr = QPointer<QObject>(ctx)]() {
+            if (ctxPtr) ctxPtr->deleteLater();
+        };
         ensureLibraryReader()->read(
             ctx, 1,
             [filePath, text, name, exactOnly, fetched = std::move(fetched), fetchedName](
@@ -4451,9 +4461,9 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                 }
                 return result;
             },
-            [this, ctx, owner, reply, dryRun, overrides](Async::Result<WorkResult> result) mutable {
+            [this, ctx, requester, disconnected, reply, dryRun, overrides](Async::Result<WorkResult> result) mutable {
                 ctx->deleteLater();
-                if (!owner) return;
+                if (*disconnected) return;
                 if (!result.ok() || !result.value || !result.value->error.isEmpty()) {
                     const auto error = result.value ? result.value->error : result.error.message;
                     reply(makeError(error.isEmpty() ? QStringLiteral("Playlist import failed") : error));
@@ -4466,8 +4476,6 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                 }
                 const auto matched = std::ranges::count_if(preview.items, [](const auto &item) { return !item.trackPath.isEmpty(); });
                 preview.token = mintUuidString();
-                if (!m_playlistImportPreviews.contains(owner))
-                    connect(owner, &QObject::destroyed, this, [this](QObject *socket) { m_playlistImportPreviews.remove(socket); });
                 const QJsonObject response{
                     {QStringLiteral("dry_run"), true},
                     {QStringLiteral("exact_only"), preview.exactOnly},
@@ -4481,22 +4489,31 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                     {QStringLiteral("message"), QStringLiteral("Matched %1 of %2 tracks. All entries can be imported.")
                         .arg(matched).arg(preview.items.size())},
                 };
-                m_playlistImportPreviews.insert(owner, std::move(preview));
+                if (m_core.m_ipc && m_core.m_ipc->isRequesterConnected(requester)) {
+                    m_playlistImportPreviews.insert(requester, std::move(preview));
+                }
                 reply(response);
             });
     };
     if (url.isEmpty()) {
         start({}, {});
     } else {
-        auto *fetcher = new YouTubePlaylistFetcher(this);
-        connect(requester, &QObject::destroyed, fetcher, &QObject::deleteLater);
-        connect(fetcher, &YouTubePlaylistFetcher::finished, this,
-            [fetcher, start = std::move(start)](auto entries, auto title) {
-                fetcher->deleteLater();
+        auto fetcher = std::make_shared<YouTubePlaylistFetcher>();
+        auto holder = std::make_shared<std::shared_ptr<YouTubePlaylistFetcher>>(fetcher);
+        auto *loop = &muzaiten::core::currentOrQtBridgedEventLoop();
+        const auto alive = m_alive.token();
+        *cancelHook = [holder]() {
+            if (auto f = std::exchange(*holder, nullptr)) f->cancel();
+        };
+        fetcher->finished.connect(alive,
+            [holder, loop, start = std::move(start)](QVector<PlaylistImport::ImportEntry> entries, QString title) mutable {
+                auto owned = std::exchange(*holder, nullptr);
+                loop->post([owned = std::move(owned)]() mutable { owned.reset(); });
                 start(std::move(entries), std::move(title));
             });
-        connect(fetcher, &YouTubePlaylistFetcher::error, this, [fetcher, reply](const QString &message) {
-            fetcher->deleteLater();
+        fetcher->error.connect(alive, [holder, loop, reply](const QString &message) {
+            auto owned = std::exchange(*holder, nullptr);
+            loop->post([owned = std::move(owned)]() mutable { owned.reset(); });
             reply(makeError(message));
         });
         fetcher->fetch(url);

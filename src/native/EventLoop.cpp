@@ -611,6 +611,8 @@ void NativeTimer::start()
             st->active = false;
             st->timerId = 0;
             st->activeLoop = nullptr;
+        } else {
+            st->due = EventLoop::Clock::now() + EventLoop::Duration(std::max(0, st->intervalMs));
         }
         if (auto cb = st->callback) {
             cb();
@@ -618,6 +620,7 @@ void NativeTimer::start()
     };
 
     const auto dur = EventLoop::Duration(std::max(0, state_->intervalMs));
+    state_->due = EventLoop::Clock::now() + dur;
     if (state_->singleShot) {
         state_->timerId = loop->scheduleAfter(dur, std::move(fire));
     } else {
@@ -646,6 +649,19 @@ void NativeTimer::stop()
 bool NativeTimer::isActive() const noexcept
 {
     return state_ != nullptr && state_->active;
+}
+
+int NativeTimer::remainingTime() const noexcept
+{
+    if (!isActive()) {
+        return -1;
+    }
+    const auto now = EventLoop::Clock::now();
+    if (state_->due <= now) {
+        return 0;
+    }
+    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(state_->due - now).count();
+    return static_cast<int>(std::min<int64_t>(rem, std::numeric_limits<int>::max()));
 }
 
 void postGuarded(EventLoop &loop, AliveToken token, EventLoop::Task fn)

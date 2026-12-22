@@ -42,6 +42,7 @@
 #include <QProcess>
 #include <QScopeGuard>
 #include <QSemaphore>
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include "NativeTestSockets.h"
 #include <QTemporaryDir>
@@ -91,7 +92,7 @@ QString secretsFixturePath()
 
 class FakeBackend final : public PlaybackBackend {
 public:
-    explicit FakeBackend(QObject *parent = nullptr) : PlaybackBackend(parent) {}
+    FakeBackend() = default;
     void setProfile(const PlaybackProfile &) override {}
     void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
     void play(const QString &url) override
@@ -402,7 +403,7 @@ struct HostFixture {
             mirror->flush(QCoreApplication::instance(), [flushed](bool r) { *flushed = r; });
             ok = QTest::qWaitFor([flushed] { return flushed->has_value(); }, 5000) && flushed->value();
             auto stopped = std::make_shared<bool>(false);
-            QObject::connect(mirror.get(), &SettingsMirror::stopped, QCoreApplication::instance(), [stopped] { *stopped = true; });
+            auto stopConn = mirror->stopped.connectScoped([stopped] { *stopped = true; });
             mirror->stop();
             ok = QTest::qWaitFor([stopped] { return *stopped; }, 5000) && ok;
         }
@@ -645,7 +646,7 @@ void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitleme
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
-    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
 
     // 1. BestAvailable policy with 24/96 requested on a track whose album advertises hi-res
     //    but whose own entitlement is 16/44.1: resolves with actual 16/44.1 (never album quality).
@@ -683,7 +684,7 @@ void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitleme
     strict24.mode = QualityPolicy::Mode::Strict;
     strict24.requested = {.codec = u"flac"_s, .bitDepth = 24, .sampleRateHz = 96000, .channels = 2};
     player.setQualityPolicy(strict24);
-    QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+    muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
     player.resetQueue({makeExtTrack(id, u"track-cd-on-hires-album"_s, u"CD Only"_s)});
     player.playAt(0);
     QVERIFY(QTest::qWaitFor([&] { return skipped.count() >= 1; }, 5000));
@@ -1065,7 +1066,7 @@ void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedL
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
-    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
 
     const auto verifyRejectedAndReleased = [&](const QString &extId, const QString &expectedError) {
         const auto conn = fx.activeConnection(extId);
@@ -1091,7 +1092,7 @@ void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedL
 
         // 2. End-to-end PlayerCore playback: playback is rejected and the
         //    allocated lease is still released in the helper.
-        QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+        muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
         player.resetQueue({makeExtTrack(extId, u"item-play"_s, u"Rejected Track"_s)});
         const QString playOccurrence = player.queue().first().queueOccurrenceId;
         QVERIFY(!playOccurrence.isEmpty());
@@ -1188,7 +1189,7 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
     player.setClock([&] { return fakeClock; });
     player.setLongPauseThresholdMs(5000);
     player.setMediaResolver(&fx.host->resolver());
-    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
 
     // 1. Play track 1 with track 2 queued: active + prepared leases held; active lease prevents idle stop.
     player.resetQueue({
@@ -1397,12 +1398,12 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
-    connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
     auto track = makeExtTrack(id, u"retained-first"_s);
     track.extensionConnectionId = first.id;
-    QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
-    QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
-    QSignalSpy attempts(&player, &PlayerCore::playbackSessionEvent);
+    muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
+    muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
+    muzaiten::test::NativeSignalSpy attempts(player.playbackSessionEvent);
     player.resetQueue({track}, 0, 1);
     player.playAt(0);
     QCOMPARE(blocked.size(), 1);
@@ -1433,8 +1434,8 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     auto *lazyBackend = new FakeBackend;
     PlayerCore lazyPlayer(lazyBackend);
     lazyPlayer.setMediaResolver(&lazy.host->resolver());
-    QSignalSpy lazySkipped(&lazyPlayer, &PlayerCore::trackStartSkipped);
-    QSignalSpy lazyBlocked(&lazyPlayer, &PlayerCore::trackStartBlocked);
+    muzaiten::test::NativeSignalSpy lazySkipped(lazyPlayer.trackStartSkipped);
+    muzaiten::test::NativeSignalSpy lazyBlocked(lazyPlayer.trackStartBlocked);
     auto retained = makeExtTrack(lazyId, u"lazy-occurrence"_s);
     retained.extensionConnectionId = stored.id;
     lazyPlayer.resetQueue({retained});
@@ -1558,8 +1559,8 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     player.setClock([&] { return clock; });
     const int initialDepth = grantLease ? 16 : 24;
     player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = u"flac"_s, .bitDepth = initialDepth}});
-    connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
-    QSignalSpy finished(backend, &PlaybackBackend::finished);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
+    muzaiten::test::NativeSignalSpy finished(backend->finished);
     player.resetQueue({makeExtTrack(id, u"native-delayed"_s)});
     player.playAt(0);
     QTRY_VERIFY(backend->hasSource());
@@ -1591,7 +1592,7 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
         clock = player.activeSource().expiresAtMs + 1;
         // The producer of the next handle uses wall time. Only the old
         // handle's expiry needs the advanced clock at the reopen boundary.
-        connect(backend, &PlaybackBackend::serviceSourceOpenBlocked, this, [&] {
+        backend->serviceSourceOpenBlocked.connect([&](qint64, bool) {
             clock = QDateTime::currentMSecsSinceEpoch();
         });
     } else if (changeQuality) {
@@ -1693,9 +1694,9 @@ void ExtensionLeasesReportingTest::nativeAdvanceRequiresDurableStart()
     auto *backend = new GStreamerPlaybackBackend;
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
-    connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
-    QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
-    QSignalSpy preparedStarted(backend, &PlaybackBackend::preparedTrackStarted);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
+    muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
+    muzaiten::test::NativeSignalSpy preparedStarted(backend->preparedTrackStarted);
     const auto resolves = QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s);
     const auto run = [&] {
         player.resetQueue({makeExtTrack(id, u"native-first"_s), makeExtTrack(id, u"native-second"_s)});
@@ -1769,9 +1770,9 @@ void ExtensionLeasesReportingTest::nativeLoopbackDeliveryRefusesRedirects()
     auto *backend = new GStreamerPlaybackBackend;
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
-    connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
-    QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
-    QSignalSpy finished(backend, &PlaybackBackend::finished);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
+    muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
+    muzaiten::test::NativeSignalSpy finished(backend->finished);
     player.resetQueue({makeExtTrack(id, u"native-http"_s)});
     player.playAt(0);
     QTRY_COMPARE(finished.size(), 1);
@@ -1797,7 +1798,7 @@ void ExtensionLeasesReportingTest::activeLoopbackLeaseSurvivesIdleTimeout()
     auto *backend = new FakeBackend;
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
-    connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
 
     player.resetQueue({makeExtTrack(id, u"track-gateway"_s)});
     player.playAt(0);
@@ -1892,9 +1893,9 @@ void ExtensionLeasesReportingTest::loopbackGatewayRangeSeeking()
     auto *backend = new GStreamerPlaybackBackend;
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
-    connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
-    QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
-    QSignalSpy finished(backend, &PlaybackBackend::finished);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
+    muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
+    muzaiten::test::NativeSignalSpy finished(backend->finished);
 
     player.resetQueue({makeExtTrack(id, u"native-http"_s)});
     player.playAt(0);
@@ -2720,7 +2721,7 @@ void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUps
         auto *backend = new FakeBackend();
         PlayerCore player(backend);
         player.setMediaResolver(&badStore.host->resolver());
-        QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+        muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
         player.resetQueue({makeExtTrack(u"example.storefail"_s, u"item-1"_s)});
         player.playAt(0);
         QVERIFY(QTest::qWaitFor([&] { return skipped.count() == 1; }, 5000));
@@ -2742,7 +2743,7 @@ void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUps
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
-    QObject::connect(&player, &PlayerCore::playbackSessionEvent, &player, [&](const PlaybackSessionEvent &ev) {
+    player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) {
         capturedEvents.append(ev);
         fx.host->recordSessionEvent(ev);
     });
@@ -2823,7 +2824,7 @@ void ExtensionLeasesReportingTest::disableBehaviorAndBoundedShutdown()
     PlayerCore player(backend);
     player.setPathResolver([](const Track &t) { return t.path; });
     player.setMediaResolver(&fx.host->resolver());
-    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
 
     // Start provider playback -> helper running, active lease held, events unacked in outbox.
     player.resetQueue({makeExtTrack(id, u"item-1"_s, u"Provider Song"_s)});
@@ -3572,9 +3573,9 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
-    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
 
-    MprisService mpris(nullptr, /*registerImmediately=*/false);
+    MprisService mpris(/*registerImmediately=*/false);
     player.resetQueue({
         makeExtTrack(id, u"track-secret-url"_s, u"Secret Track"_s),
         makeExtTrack(id, u"track-gateway"_s, u"Gateway Track"_s),
@@ -4682,7 +4683,7 @@ void ExtensionLeasesReportingTest::prospectiveGaplessStartWireMarkerAndSettlemen
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
     const auto clearResolver = qScopeGuard([&] { player.setMediaResolver(nullptr); });
-    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+    player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
 
     player.resetQueue({
         makeExtTrack(id, u"item-1"_s, u"Track 1"_s),
@@ -4813,7 +4814,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
 {
     class HandoffBackend final : public PlaybackBackend {
     public:
-        explicit HandoffBackend(QObject *parent = nullptr) : PlaybackBackend(parent) {}
+        HandoffBackend() = default;
         void setProfile(const PlaybackProfile &) override {}
         void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
         void play(const QString &url) override
@@ -5094,8 +5095,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         player.setSessionClock([&] { return fakeClock; }, [&] { return fakeClock; });
         player.setMediaResolver(&resolver);
         QVector<PlaybackSessionEvent> sessionEvents;
-        QObject::connect(&player, &PlayerCore::playbackSessionEvent, &player,
-                         [&](const PlaybackSessionEvent &ev) { sessionEvents.append(ev); });
+        player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) { sessionEvents.append(ev); });
         const auto detach = qScopeGuard([&] { player.setMediaResolver(nullptr); });
 
         player.resetQueue({
@@ -5243,8 +5243,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         player.setSessionClock([&] { return fakeClock; }, [&] { return fakeClock; });
         player.setMediaResolver(&resolver);
         QVector<PlaybackSessionEvent> sessionEvents;
-        QObject::connect(&player, &PlayerCore::playbackSessionEvent, &player,
-                         [&](const PlaybackSessionEvent &ev) { sessionEvents.append(ev); });
+        player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) { sessionEvents.append(ev); });
         const auto detach = qScopeGuard([&] { player.setMediaResolver(nullptr); });
 
         player.resetQueue({

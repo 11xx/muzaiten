@@ -1,10 +1,9 @@
 #include "playback/OutputEndpointMonitor.h"
 
+#include "core/QtEventLoopBridge.h"
+#include "core/ThreadGuard.h"
 #include "playback/AudioDeviceControl.h"
 #include "playback/GStreamerInit.h"
-#include "core/ThreadGuard.h"
-
-#include <QMetaObject>
 
 #include <algorithm>
 
@@ -44,6 +43,8 @@ QString endpointLabel(GstDevice *device)
 // What a provider's bus handler needs: the monitor and the run it serves.
 struct ProviderRun {
     OutputEndpointMonitor *monitor = nullptr;
+    muzaiten::native::EventLoop *loop = nullptr;
+    muzaiten::native::AliveToken alive;
     quint64 run = 0;
 };
 
@@ -59,13 +60,14 @@ GstDeviceProvider *makeProvider(const QString &sinkFactory)
 
 } // namespace
 
-OutputEndpointMonitor::OutputEndpointMonitor(QObject *parent)
-    : QObject(parent)
+OutputEndpointMonitor::OutputEndpointMonitor(muzaiten::native::EventLoop *loop)
+    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
 {
 }
 
 OutputEndpointMonitor::~OutputEndpointMonitor()
 {
+    m_alive.invalidate();
     stop();
 }
 
@@ -130,16 +132,20 @@ bool OutputEndpointMonitor::start(const QString &sinkFactory)
                 const auto *source = static_cast<const ProviderRun *>(userData);
                 OutputEndpointMonitor *monitor = source->monitor;
                 // Dropped if the monitor is gone or this run ended meanwhile.
-                QMetaObject::invokeMethod(monitor, [monitor, run = source->run, added, name, label]() {
-                    if (run != monitor->m_run) {
-                        return;
-                    }
-                    if (added) {
-                        monitor->add(name, label);
-                    } else {
-                        monitor->remove(name);
-                    }
-                }, Qt::QueuedConnection);
+                if (source->loop != nullptr) {
+                    muzaiten::native::postGuarded(
+                        *source->loop, source->alive,
+                        [monitor, run = source->run, added, name, label]() {
+                            if (run != monitor->m_run) {
+                                return;
+                            }
+                            if (added) {
+                                monitor->add(name, label);
+                            } else {
+                                monitor->remove(name);
+                            }
+                        });
+                }
             }
             if (device != nullptr) {
                 gst_object_unref(device);
@@ -147,7 +153,7 @@ bool OutputEndpointMonitor::start(const QString &sinkFactory)
         }
         return GST_BUS_DROP;
     };
-    gst_bus_set_sync_handler(bus, handler, new ProviderRun{this, ++m_run},
+    gst_bus_set_sync_handler(bus, handler, new ProviderRun{this, m_loop, m_alive.token(), ++m_run},
                              [](gpointer data) { delete static_cast<ProviderRun *>(data); });
     gst_object_unref(bus);
 
@@ -206,7 +212,7 @@ void OutputEndpointMonitor::add(const QString &name, const QString &label)
     const bool known = m_endpoints.contains(name);
     m_endpoints.insert(name, label);
     if (!known) {
-        emit endpointAdded(name);
+        endpointAdded(name);
     }
 }
 
@@ -214,6 +220,6 @@ void OutputEndpointMonitor::remove(const QString &name)
 {
     if (m_endpoints.remove(name) > 0) {
         AudioDeviceControl::invalidateSnapshot();
-        emit endpointRemoved(name);
+        endpointRemoved(name);
     }
 }

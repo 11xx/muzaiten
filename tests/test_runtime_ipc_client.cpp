@@ -240,7 +240,7 @@ private slots:
         RuntimeIpcClient client(opts);
 
         QVector<QJsonObject> events;
-        connect(&client, &RuntimeIpcClient::eventReceived, this, [&](const QJsonObject &ev) {
+        client.eventReceived.connect([&](const QJsonObject &ev) {
             events.append(ev);
         });
 
@@ -389,7 +389,7 @@ private slots:
         RuntimeIpcClient clientB(optsB);
 
         QVector<QJsonObject> eventsB;
-        connect(&clientB, &RuntimeIpcClient::eventReceived, this, [&](const QJsonObject &ev) {
+        clientB.eventReceived.connect([&](const QJsonObject &ev) {
             eventsB.append(ev);
         });
 
@@ -421,10 +421,11 @@ private slots:
         }), 5000);
 
         // Disconnect clientA completely, then reconnect preserving persistent (client_id, actor_id).
-        QSignalSpy disconnectedSpy(&clientA, &RuntimeIpcClient::disconnected);
+        int disconnectedCount = 0;
+        clientA.disconnected.connect([&]() { ++disconnectedCount; });
         clientA.disconnectFromRuntime();
         QCOMPARE(clientA.state(), RuntimeIpcClient::State::Disconnected);
-        QCOMPARE(disconnectedSpy.count(), 1);
+        QCOMPARE(disconnectedCount, 1);
         QCOMPARE(clientA.clientId(), QStringLiteral("shell-alpha"));
         QCOMPARE(clientA.actorId(), QStringLiteral("actor-alpha"));
 
@@ -503,9 +504,10 @@ private slots:
         const auto seeded = waitCommand(writer, QStringLiteral("queue-append"), {{QStringLiteral("tracks"), rows}});
         QVERIFY(seeded && seeded->value(QStringLiteral("ok")).toBool());
 
-        QSignalSpy rebaseReqSpy(&slowClient, &RuntimeIpcClient::rebaseRequired);
+        int rebaseReqCount = 0;
+        slowClient.rebaseRequired.connect([&](quint64, quint64, quint64) { ++rebaseReqCount; });
         std::optional<QJsonObject> rebasedSync;
-        connect(&slowClient, &RuntimeIpcClient::rebased, this, [&](const QJsonObject &reply) {
+        slowClient.rebased.connect([&](const QJsonObject &reply) {
             rebasedSync = reply;
         });
 
@@ -529,7 +531,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(completedWrites, mutationBurst, 15000);
 
         // Slow client must emit rebaseRequired AND automatically recover via sliced sync.
-        QTRY_VERIFY_WITH_TIMEOUT(rebaseReqSpy.count() >= 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(rebaseReqCount >= 1, 10000);
         QTRY_VERIFY_WITH_TIMEOUT(rebasedSync.has_value(), 10000);
         QVERIFY(rebasedSync->value(QStringLiteral("ok")).toBool());
         QVERIFY(rebasedSync->value(QStringLiteral("rebased")).toBool());
@@ -542,7 +544,7 @@ private slots:
 
         // Confirm live events resume flowing cleanly after automatic rebase recovery.
         QVector<QJsonObject> postRebaseEvents;
-        connect(&slowClient, &RuntimeIpcClient::eventReceived, this, [&](const QJsonObject &ev) {
+        slowClient.eventReceived.connect([&](const QJsonObject &ev) {
             postRebaseEvents.append(ev);
         });
         const auto postMut = waitCommand(writer, QStringLiteral("volume"), {{QStringLiteral("percent"), 77}});
@@ -639,7 +641,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(admin.isReady(), 5000);
 
         QVector<QJsonObject> events;
-        connect(&admin, &RuntimeIpcClient::eventReceived, this, [&](const QJsonObject &ev) {
+        admin.eventReceived.connect([&](const QJsonObject &ev) {
             events.append(ev);
         });
 

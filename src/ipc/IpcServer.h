@@ -2,14 +2,15 @@
 
 #include "core/SecretRedactor.h"
 #include "ipc/IpcPolicy.h"
+#include "native/EventLoop.h"
 #include "native/Fs.h"
+#include "native/Signal.h"
 #include "native/Sockets.h"
 
 #include <QByteArray>
 #include <QHash>
 #include <QJsonObject>
 #include <QJsonValue>
-#include <QObject>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -18,8 +19,6 @@
 #include <functional>
 #include <memory>
 #include <optional>
-
-class QSocketNotifier;
 
 // Newline-delimited JSON command socket (the muzaiten endpoint).
 //
@@ -35,9 +34,7 @@ class QSocketNotifier;
 // top-level request_id are multiplexed: their replies echo request_id and flush
 // immediately on completion without head-of-line blocking behind other requests.
 // Requests without request_id preserve strict FIFO reply ordering.
-class IpcServer final : public QObject {
-    Q_OBJECT
-
+class IpcServer final {
 public:
     using Handler = std::function<QJsonObject(const QString &command, const QJsonObject &args)>;
     using Reply = std::function<void(const QJsonObject &payload)>;
@@ -67,7 +64,6 @@ public:
     };
 
     struct RequestContext {
-        QObject *socket = nullptr;
         quint64 connectionId = 0;
         quint64 requestSeq = 0;
         QString clientId;
@@ -113,8 +109,13 @@ public:
         QString m_lastError;
     };
 
-    explicit IpcServer(QObject *parent = nullptr);
-    ~IpcServer() override;
+    explicit IpcServer(muzaiten::native::EventLoop *loop = nullptr);
+    ~IpcServer();
+
+    IpcServer(const IpcServer &) = delete;
+    IpcServer &operator=(const IpcServer &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     void setHandler(Handler handler);
     void setLimits(ClientLimits limits);
@@ -139,12 +140,12 @@ public:
     // verified https://www.last.fm/api/auth/ launch URL in top-level "url".
     Reply deferAuthUrlReply(DisconnectHandler onDisconnect = {});
     bool isCurrentCallDeferralRefused() const;
-    QObject *requester() const;
+    quint64 requester() const;
     const RequestContext *currentRequest() const;
     quint64 currentIpcClientId() const;
     // Returns whether `requester` (from requester()) is still an open, live
     // client connection able to receive a reply.
-    bool isRequesterConnected(const QObject *requester) const;
+    bool isRequesterConnected(quint64 requester) const;
 
     // Session & subscription controls for the currently executing handler call.
     bool configureCurrentClient(const QString &clientId, const QString &actorId,
@@ -159,10 +160,10 @@ public:
     bool isCurrentClientSubscribed(const QString &domain = {}) const;
 
     // Non-blocking bounded event push to subscribed clients (or one target
-    // socket when `onlySocket` is non-null). Transitions stalled or backlogged
+    // client when `onlyClientId` is non-zero). Transitions stalled or backlogged
     // clients to rebase-required without blocking playback or healthy clients.
     void publishEvent(const QString &domain, quint64 revision, const QJsonObject &eventPayload,
-                      QObject *onlySocket = nullptr);
+                      quint64 onlyClientId = 0);
 
     // Non-blocking targeted single-client event push by connectionId
     // (`currentIpcClientId()`). Never broadcasts globally, does not require
@@ -189,9 +190,8 @@ public:
     QString serverPath() const;
     QString lastError() const;
 
-signals:
-    void clientDisconnected(quint64 clientId);
-    void clientOutboundDrained(quint64 clientId);
+    muzaiten::native::Signal<quint64> clientDisconnected;
+    muzaiten::native::Signal<quint64> clientOutboundDrained;
 
 private:
     class ClientConnection;
@@ -257,14 +257,17 @@ private:
     void tryFlushRebaseNotice(ClientConnection *socket);
     int effectiveArtworkDeferredLimit() const;
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
     muzaiten::native::UnixServerSocket m_server;
-    QSocketNotifier *m_acceptNotifier = nullptr;
+    bool m_acceptWatched = false;
     Handler m_handler;
     ClientLimits m_limits;
     const muzaiten::SecretRedactor *m_redactor = nullptr;
     muzaiten::ipc::ClientCapabilities m_defaultCapabilities = muzaiten::ipc::ClientCapabilities::legacyDefault();
     quint64 m_nextConnId = 0;
-    QHash<const QObject *, ClientConnection *> m_requesterMap;
+    QHash<quint64, ClientConnection *> m_byConnId;
+    QHash<ClientConnection *, std::shared_ptr<ClientConnection>> m_ownedClients;
     QHash<ClientConnection *, QByteArray> m_buffers;
     QHash<ClientConnection *, ReplyOrder> m_replyOrder;
     QHash<ClientConnection *, ClientSession> m_clients;

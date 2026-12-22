@@ -1,5 +1,6 @@
 #include "scanner/ArtworkCache.h"
 
+#include "core/QtEventLoopBridge.h"
 #include "db/SqlUtil.h"
 #include "extensions/ExtensionArtwork.h"
 #include "native/Crypto.h"
@@ -8,10 +9,7 @@
 #include "scanner/ArtworkSizing.h"
 
 #include <QByteArrayView>
-#include <QMetaType>
 #include <QSet>
-#include <QThread>
-#include <QTimer>
 
 #include <taglib/fileref.h>
 #include <taglib/tlist.h>
@@ -23,6 +21,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <limits>
+#include <pthread.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -372,18 +371,22 @@ ArtworkImage embeddedArt(const QString &filePath, int maxDim)
 
 } // namespace
 
-ArtworkCacheWorker::ArtworkCacheWorker(QString dbPath, QObject *parent)
-    : QObject(parent)
-    , m_dbPath(std::move(dbPath))
+ArtworkCacheWorker::ArtworkCacheWorker(QString dbPath)
+    : m_dbPath(std::move(dbPath))
+    , m_checkpointTimer(m_workerLoop)
+    , m_maintenanceTimer(m_workerLoop)
+    , m_initRetryTimer(m_workerLoop)
     , m_limits{.payloadBytes = std::numeric_limits<qint64>::max(), .rows = std::numeric_limits<qint64>::max(),
                .fileBytes = std::numeric_limits<qint64>::max()}
 {
     start();
 }
 
-ArtworkCacheWorker::ArtworkCacheWorker(QString dbPath, ArtworkRetentionLimits limits, QObject *parent)
-    : QObject(parent)
-    , m_dbPath(std::move(dbPath))
+ArtworkCacheWorker::ArtworkCacheWorker(QString dbPath, ArtworkRetentionLimits limits)
+    : m_dbPath(std::move(dbPath))
+    , m_checkpointTimer(m_workerLoop)
+    , m_maintenanceTimer(m_workerLoop)
+    , m_initRetryTimer(m_workerLoop)
     , m_budgetKnown(true)
     , m_limits(limits)
 {
@@ -392,36 +395,51 @@ ArtworkCacheWorker::ArtworkCacheWorker(QString dbPath, ArtworkRetentionLimits li
 
 void ArtworkCacheWorker::start()
 {
-    qRegisterMetaType<ArtworkImage>("ArtworkImage");
-    qRegisterMetaType<ArtworkCacheUsage>("ArtworkCacheUsage");
-    if (QObject *owner = parent()) {
-        setParent(nullptr);
-        connect(owner, &QObject::destroyed, this, &ArtworkCacheWorker::beginShutdown, Qt::DirectConnection);
-    }
-    m_thread = new QThread;
-    moveToThread(m_thread);
-    connect(m_thread, &QThread::started, this, &ArtworkCacheWorker::initialize);
-    connect(m_thread, &QThread::finished, this, [this] {
-        m_thread = nullptr;
-        emit stopped();
-    }, Qt::DirectConnection);
-    connect(m_thread, &QThread::finished, this, &QObject::deleteLater);
-    connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
-    m_thread->start();
+    m_checkpointTimer.setSingleShot(true);
+    m_checkpointTimer.setInterval(kIdleCheckpointMs);
+    m_checkpointTimer.onTimeout([this] {
+        if (m_stopping.load() || !m_persistent || !m_db.isOpen()) return;
+        if (checkpoint() && m_persistent && m_db.isOpen()) {
+            m_checkpointTimer.start(kCheckpointRetryMs);
+        }
+    });
+
+    m_maintenanceTimer.setSingleShot(true);
+    m_maintenanceTimer.onTimeout([this] {
+        m_maintenanceScheduled = false;
+        maintainStorage();
+    });
+
+    m_initRetryTimer.setSingleShot(true);
+    m_initRetryTimer.onTimeout([this] {
+        if (!m_db.isOpen() && !m_stopping.load() && m_error.isEmpty()) initialize();
+    });
+
+    m_workerLoop.post([this] { initialize(); });
+    m_thread = std::jthread([this] {
+        ::pthread_setname_np(::pthread_self(), "mzt-artwork");
+        m_workerLoop.run();
+        shutdown();
+        stopped();
+    });
 }
 
 ArtworkCacheWorker::~ArtworkCacheWorker()
 {
-    if (m_thread) qFatal("ArtworkCache must finish beginShutdown before destruction");
+    m_alive.invalidate();
+    beginShutdown();
+    if (m_thread.joinable() && std::this_thread::get_id() != m_thread.get_id()) {
+        m_thread.join();
+    }
 }
 
 void ArtworkCacheWorker::beginShutdown()
 {
     if (m_stopping.exchange(true)) return;
-    QMetaObject::invokeMethod(this, [this] {
+    m_workerLoop.post([this] {
         shutdown();
-        QThread::currentThread()->quit();
-    }, Qt::QueuedConnection);
+        m_workerLoop.quit();
+    });
 }
 
 void ArtworkCacheWorker::shutdown()
@@ -429,8 +447,10 @@ void ArtworkCacheWorker::shutdown()
     if (m_persistent && m_db.isOpen()) {
         flushPendingAccess();
     }
-    delete m_checkpointTimer;
-    m_checkpointTimer = nullptr;
+    m_checkpointTimer.stop();
+    m_maintenanceTimer.stop();
+    m_initRetryTimer.stop();
+    m_maintenanceScheduled = false;
     m_db.close();
     m_persistent = false;
     m_walDirty = false;
@@ -731,17 +751,6 @@ void ArtworkCacheWorker::initialize()
     if (!readPragma("PRAGMA page_size;", &pageSize)) return;
     m_pageSize = std::max<qint64>(512, pageSize);
     if (!applyFileLimit()) return;
-    if (m_checkpointTimer == nullptr) {
-        m_checkpointTimer = new QTimer(this);
-        m_checkpointTimer->setSingleShot(true);
-        m_checkpointTimer->setInterval(kIdleCheckpointMs);
-        connect(m_checkpointTimer, &QTimer::timeout, this, [this] {
-            if (m_stopping.load() || !m_persistent || !m_db.isOpen()) return;
-            if (checkpoint() && m_persistent && m_db.isOpen() && m_checkpointTimer != nullptr) {
-                m_checkpointTimer->start(kCheckpointRetryMs);
-            }
-        });
-    }
     m_persistent = true;
     m_walDirty = true;
     applyBudget();
@@ -764,27 +773,27 @@ bool ArtworkCacheWorker::applyFileLimit()
 void ArtworkCacheWorker::setBudgetInputs(const ArtworkBudgetInputs &inputs)
 {
     if (m_stopping.load()) return;
-    QMetaObject::invokeMethod(this, [this, inputs] {
+    muzaiten::native::postGuarded(m_workerLoop, m_alive.token(), [this, inputs] {
         if (m_stopping.load()) return;
         m_inputs = inputs;
         m_inputsKnown = true;
         applyBudget();
         emitUsageIfChanged();
         scheduleMaintenance();
-    }, Qt::QueuedConnection);
+    });
 }
 
 void ArtworkCacheWorker::requestUsage()
 {
     if (m_stopping.load()) return;
-    QMetaObject::invokeMethod(this, [this] {
+    muzaiten::native::postGuarded(m_workerLoop, m_alive.token(), [this] {
         if (m_stopping.load()) return;
         if (m_persistent && m_db.isOpen()) {
             refreshLedgerIfChanged();
         }
         m_lastUsage = usage();
-        emit usageChanged(m_lastUsage);
-    }, Qt::QueuedConnection);
+        usageChanged(m_lastUsage);
+    });
 }
 
 void ArtworkCacheWorker::applyBudget()
@@ -894,28 +903,33 @@ void ArtworkCacheWorker::emitUsageIfChanged()
     };
     if (same(current, m_lastUsage)) return;
     m_lastUsage = current;
-    emit usageChanged(current);
+    usageChanged(current);
 }
 
 void ArtworkCacheWorker::reportStatus()
 {
     if (m_stopping.load()) return;
-    if (!m_error.isEmpty()) emit cacheUnavailable(m_dbPath, m_error);
+    muzaiten::native::postGuarded(m_workerLoop, m_alive.token(), [this] {
+        if (m_stopping.load()) return;
+        if (!m_error.isEmpty()) cacheUnavailable(m_dbPath, m_error);
+    });
 }
 
 void ArtworkCacheWorker::releaseCacheMemory()
 {
-    if (m_stopping.load() || !m_persistent || !m_db.isOpen()) {
-        return;
-    }
-
-    (void)m_db.exec("PRAGMA shrink_memory;");
+    if (m_stopping.load()) return;
+    muzaiten::native::postGuarded(m_workerLoop, m_alive.token(), [this] {
+        if (m_stopping.load() || !m_persistent || !m_db.isOpen()) {
+            return;
+        }
+        (void)m_db.exec("PRAGMA shrink_memory;");
+    });
 }
 
 void ArtworkCacheWorker::clearCache()
 {
     if (m_stopping.load()) return;
-    QMetaObject::invokeMethod(this, [this] {
+    muzaiten::native::postGuarded(m_workerLoop, m_alive.token(), [this] {
         if (m_stopping.load()) return;
         m_pendingAdmissions.clear();
         m_pendingAccess.clear();
@@ -952,25 +966,25 @@ void ArtworkCacheWorker::clearCache()
             }
         }
         emitUsageIfChanged();
-    }, Qt::QueuedConnection);
+    });
 }
 
 void ArtworkCacheWorker::requestArtwork(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
                                   quint64 generation)
 {
     if (m_stopping.load()) return;
-    QMetaObject::invokeMethod(this, "handleRequest", Qt::QueuedConnection,
-                              Q_ARG(QString, token), Q_ARG(QString, directory),
-                              Q_ARG(QString, filePath), Q_ARG(int, pixelSize), Q_ARG(quint64, generation));
+    muzaiten::native::postGuarded(m_workerLoop, m_alive.token(), [this, token, directory, filePath, pixelSize, generation] {
+        handleRequest(token, directory, filePath, pixelSize, generation);
+    });
 }
 
 void ArtworkCacheWorker::requestArtworkPng(const QString &token, const QString &directory, const QString &filePath,
                                            int pixelSize, quint64 generation)
 {
     if (m_stopping.load()) return;
-    QMetaObject::invokeMethod(this, "handleRequestPng", Qt::QueuedConnection,
-                              Q_ARG(QString, token), Q_ARG(QString, directory),
-                              Q_ARG(QString, filePath), Q_ARG(int, pixelSize), Q_ARG(quint64, generation));
+    muzaiten::native::postGuarded(m_workerLoop, m_alive.token(), [this, token, directory, filePath, pixelSize, generation] {
+        handleRequestPng(token, directory, filePath, pixelSize, generation);
+    });
 }
 
 void ArtworkCacheWorker::handleRequest(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
@@ -991,7 +1005,7 @@ void ArtworkCacheWorker::handleRequest(const QString &token, const QString &dire
             }
         }
         if (!cached.isNull()) {
-            emit artworkReady(token, std::move(cached), generation);
+            artworkReady(token, std::move(cached), generation);
             return;
         }
     }
@@ -1007,12 +1021,12 @@ void ArtworkCacheWorker::handleRequest(const QString &token, const QString &dire
             }
         }
         if (!cached.isNull()) {
-            emit artworkReady(token, std::move(cached), generation);
+            artworkReady(token, std::move(cached), generation);
             return;
         }
     }
 
-    emit artworkMissing(token, generation);
+    artworkMissing(token, generation);
 }
 
 void ArtworkCacheWorker::handleRequestPng(const QString &token, const QString &directory, const QString &filePath,
@@ -1030,7 +1044,7 @@ void ArtworkCacheWorker::handleRequestPng(const QString &token, const QString &d
                 m_pendingAccess.insert(key, ++m_access);
                 scheduleMaintenance();
             }
-            emit artworkPngReady(token, key, cached->width, cached->height, std::move(cached->png), generation);
+            artworkPngReady(token, key, cached->width, cached->height, std::move(cached->png), generation);
             return;
         }
         const ArtworkImage rendered = ArtworkCodec::squareArt(ArtworkCodec::decodeFile(folder, artSize), artSize);
@@ -1038,7 +1052,7 @@ void ArtworkCacheWorker::handleRequestPng(const QString &token, const QString &d
             QByteArray png = ArtworkCodec::encodePng(rendered);
             if (!png.isEmpty()) {
                 storeBlob(key, kSourceFolder, rendered.width, rendered.height, png);
-                emit artworkPngReady(token, key, rendered.width, rendered.height, std::move(png), generation);
+                artworkPngReady(token, key, rendered.width, rendered.height, std::move(png), generation);
                 return;
             }
         }
@@ -1052,7 +1066,7 @@ void ArtworkCacheWorker::handleRequestPng(const QString &token, const QString &d
                 m_pendingAccess.insert(key, ++m_access);
                 scheduleMaintenance();
             }
-            emit artworkPngReady(token, key, cached->width, cached->height, std::move(cached->png), generation);
+            artworkPngReady(token, key, cached->width, cached->height, std::move(cached->png), generation);
             return;
         }
         const ArtworkImage rendered = ArtworkCodec::squareArt(embeddedArt(filePath, artSize), artSize);
@@ -1060,13 +1074,13 @@ void ArtworkCacheWorker::handleRequestPng(const QString &token, const QString &d
             QByteArray png = ArtworkCodec::encodePng(rendered);
             if (!png.isEmpty()) {
                 storeBlob(key, kSourceEmbedded, rendered.width, rendered.height, png);
-                emit artworkPngReady(token, key, rendered.width, rendered.height, std::move(png), generation);
+                artworkPngReady(token, key, rendered.width, rendered.height, std::move(png), generation);
                 return;
             }
         }
     }
 
-    emit artworkPngMissing(token, generation);
+    artworkPngMissing(token, generation);
 }
 
 std::optional<ArtworkCacheWorker::CachedBlob> ArtworkCacheWorker::lookupBlobPng(const QString &cacheKey)
@@ -1100,6 +1114,14 @@ ArtworkImage ArtworkCacheWorker::lookupBlob(const QString &cacheKey)
 
 void ArtworkCacheWorker::lookupExtensionRendition(QString route, quint64 token, const ExtensionArtwork::CacheKey &key)
 {
+    if (m_stopping.load()) return;
+    muzaiten::native::postGuarded(m_workerLoop, m_alive.token(), [this, route = std::move(route), token, key]() mutable {
+        handleLookupExtensionRendition(std::move(route), token, key);
+    });
+}
+
+void ArtworkCacheWorker::handleLookupExtensionRendition(QString route, quint64 token, const ExtensionArtwork::CacheKey &key)
+{
     ArtworkImage image;
     if (m_persistent && privateCache(m_dbPath, m_cacheFileIdentity)) {
         const int side = static_cast<int>(key.size);
@@ -1124,10 +1146,18 @@ void ArtworkCacheWorker::lookupExtensionRendition(QString route, quint64 token, 
             scheduleMaintenance();
         }
     }
-    emit extensionRenditionReady(route, token, std::move(image));
+    extensionRenditionReady(route, token, std::move(image));
 }
 
 void ArtworkCacheWorker::lookupExtensionRenditionPng(QString route, quint64 token, const ExtensionArtwork::CacheKey &key)
+{
+    if (m_stopping.load()) return;
+    muzaiten::native::postGuarded(m_workerLoop, m_alive.token(), [this, route = std::move(route), token, key]() mutable {
+        handleLookupExtensionRenditionPng(std::move(route), token, key);
+    });
+}
+
+void ArtworkCacheWorker::handleLookupExtensionRenditionPng(QString route, quint64 token, const ExtensionArtwork::CacheKey &key)
 {
     QString cacheKey;
     int width = 0;
@@ -1156,10 +1186,18 @@ void ArtworkCacheWorker::lookupExtensionRenditionPng(QString route, quint64 toke
             }
         }
     }
-    emit extensionRenditionPngReady(route, token, std::move(cacheKey), width, height, std::move(png));
+    extensionRenditionPngReady(route, token, std::move(cacheKey), width, height, std::move(png));
 }
 
 void ArtworkCacheWorker::storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const ArtworkImage &image)
+{
+    if (m_stopping.load()) return;
+    muzaiten::native::postGuarded(m_workerLoop, m_alive.token(), [this, key, image] {
+        handleStoreExtensionRendition(key, image);
+    });
+}
+
+void ArtworkCacheWorker::handleStoreExtensionRendition(const ExtensionArtwork::CacheKey &key, const ArtworkImage &image)
 {
     const int side = static_cast<int>(key.size);
     if (m_budgetKnown && !image.isNull() && image.size() == ArtworkSize{side, side}
@@ -1216,9 +1254,7 @@ void ArtworkCacheWorker::initializationFailed(const SqlError &error)
     // Lookups bypass the closed store until another connection lets it open.
     m_dataVersion.reset();
     m_db.close();
-    QTimer::singleShot(kInitializeRetryMs, this, [this] {
-        if (!m_db.isOpen() && !m_stopping.load() && m_error.isEmpty()) initialize();
-    });
+    m_initRetryTimer.start(kInitializeRetryMs);
 }
 
 void ArtworkCacheWorker::retryPendingAdmissions()
@@ -1239,15 +1275,13 @@ void ArtworkCacheWorker::disablePersistence(const QString &error)
     m_pendingAccess.clear();
     m_cacheFileIdentity.reset();
     m_dataVersion.reset();
-    if (m_checkpointTimer != nullptr) {
-        m_checkpointTimer->stop();
-    }
+    m_checkpointTimer.stop();
     if (m_db.isOpen()) {
         m_db.close();
     }
     if (m_error.isEmpty()) {
         m_error = error;
-        emit cacheUnavailable(m_dbPath, m_error);
+        cacheUnavailable(m_dbPath, m_error);
     }
     if (wasPersistent && !m_stopping.load()) {
         emitUsageIfChanged();
@@ -1487,10 +1521,7 @@ void ArtworkCacheWorker::scheduleMaintenance(int delayMs)
 {
     if (m_stopping.load() || m_maintenanceScheduled || !m_persistent || !m_db.isOpen()) return;
     m_maintenanceScheduled = true;
-    QTimer::singleShot(delayMs, this, [this] {
-        m_maintenanceScheduled = false;
-        maintainStorage();
-    });
+    m_maintenanceTimer.start(delayMs);
 }
 
 bool ArtworkCacheWorker::checkpoint()
@@ -1597,12 +1628,12 @@ void ArtworkCacheWorker::maintainStorage()
     // pending free pages and a large WAL are checkpointed at once.
     const bool walLarge = fileSizeOrZero(std::filesystem::path(SqlUtil::toUtf8(m_dbPath) + "-wal")) >= m_limits.walBytes / 4;
     if (!reclaim && batch == 0 && !walLarge) {
-        if (m_walDirty && m_persistent && m_db.isOpen() && m_checkpointTimer != nullptr) {
-            m_checkpointTimer->start(kIdleCheckpointMs);
+        if (m_walDirty && m_persistent && m_db.isOpen()) {
+            m_checkpointTimer.start(kIdleCheckpointMs);
         }
         return;
     }
-    if (m_checkpointTimer != nullptr) m_checkpointTimer->stop();
+    m_checkpointTimer.stop();
     const bool busy = checkpoint();
     if (!m_persistent || !m_db.isOpen() || m_stopping.load()) return;
     bool morePages = false;
@@ -1629,38 +1660,79 @@ void ArtworkCacheWorker::maintainStorage()
     if (busy || morePages) scheduleMaintenance(busy ? kCheckpointRetryMs : 0);
 }
 
-ArtworkCache::ArtworkCache(QString dbPath, QObject *parent) : QObject(parent)
+ArtworkCache::ArtworkCache(QString dbPath)
+    : m_ownerLoop(&muzaiten::core::currentOrQtBridgedEventLoop())
 {
-    attach(new ArtworkCacheWorker(std::move(dbPath)));
+    attach(std::make_unique<ArtworkCacheWorker>(std::move(dbPath)));
 }
 
-ArtworkCache::ArtworkCache(QString dbPath, ArtworkRetentionLimits limits, QObject *parent) : QObject(parent)
+ArtworkCache::ArtworkCache(QString dbPath, ArtworkRetentionLimits limits)
+    : m_ownerLoop(&muzaiten::core::currentOrQtBridgedEventLoop())
 {
-    attach(new ArtworkCacheWorker(std::move(dbPath), limits));
+    attach(std::make_unique<ArtworkCacheWorker>(std::move(dbPath), limits));
 }
 
-void ArtworkCache::attach(ArtworkCacheWorker *worker)
+void ArtworkCache::attach(std::unique_ptr<ArtworkCacheWorker> worker)
 {
-    qRegisterMetaType<ArtworkImage>("ArtworkImage");
-    qRegisterMetaType<ArtworkCacheUsage>("ArtworkCacheUsage");
-    m_worker = worker;
-    connect(worker, &ArtworkCacheWorker::cacheUnavailable, this, &ArtworkCache::cacheUnavailable);
-    connect(worker, &ArtworkCacheWorker::artworkReady, this, &ArtworkCache::artworkReady);
-    connect(worker, &ArtworkCacheWorker::artworkMissing, this, &ArtworkCache::artworkMissing);
-    connect(worker, &ArtworkCacheWorker::artworkPngReady, this, &ArtworkCache::artworkPngReady);
-    connect(worker, &ArtworkCacheWorker::artworkPngMissing, this, &ArtworkCache::artworkPngMissing);
-    connect(worker, &ArtworkCacheWorker::extensionRenditionReady, this, &ArtworkCache::extensionRenditionReady);
-    connect(worker, &ArtworkCacheWorker::extensionRenditionPngReady, this, &ArtworkCache::extensionRenditionPngReady);
-    connect(worker, &ArtworkCacheWorker::usageChanged, this, &ArtworkCache::usageChanged);
-    connect(worker, &ArtworkCacheWorker::stopped, this, [this] {
-        m_worker = nullptr;
-        emit stopped();
+    m_worker = std::move(worker);
+    const auto token = m_alive.token();
+    auto *loop = m_ownerLoop;
+    m_worker->cacheUnavailable.connect(token, [this, loop, token](QString path, QString error) {
+        muzaiten::native::postGuarded(*loop, token, [this, path = std::move(path), error = std::move(error)]() mutable {
+            cacheUnavailable(std::move(path), std::move(error));
+        });
+    });
+    m_worker->artworkReady.connect(token, [this, loop, token](QString t, ArtworkImage image, quint64 generation) {
+        muzaiten::native::postGuarded(*loop, token, [this, t = std::move(t), image = std::move(image), generation]() mutable {
+            artworkReady(std::move(t), std::move(image), generation);
+        });
+    });
+    m_worker->artworkMissing.connect(token, [this, loop, token](QString t, quint64 generation) {
+        muzaiten::native::postGuarded(*loop, token, [this, t = std::move(t), generation]() mutable {
+            artworkMissing(std::move(t), generation);
+        });
+    });
+    m_worker->artworkPngReady.connect(token, [this, loop, token](QString t, QString cacheKey, int width, int height,
+                                                                 QByteArray png, quint64 generation) {
+        muzaiten::native::postGuarded(*loop, token, [this, t = std::move(t), cacheKey = std::move(cacheKey),
+                                                     width, height, png = std::move(png), generation]() mutable {
+            artworkPngReady(std::move(t), std::move(cacheKey), width, height, std::move(png), generation);
+        });
+    });
+    m_worker->artworkPngMissing.connect(token, [this, loop, token](QString t, quint64 generation) {
+        muzaiten::native::postGuarded(*loop, token, [this, t = std::move(t), generation]() mutable {
+            artworkPngMissing(std::move(t), generation);
+        });
+    });
+    m_worker->extensionRenditionReady.connect(token, [this, loop, token](QString route, quint64 t, ArtworkImage image) {
+        muzaiten::native::postGuarded(*loop, token, [this, route = std::move(route), t, image = std::move(image)]() mutable {
+            extensionRenditionReady(std::move(route), t, std::move(image));
+        });
+    });
+    m_worker->extensionRenditionPngReady.connect(token, [this, loop, token](QString route, quint64 t, QString cacheKey,
+                                                                            int width, int height, QByteArray png) {
+        muzaiten::native::postGuarded(*loop, token, [this, route = std::move(route), t, cacheKey = std::move(cacheKey),
+                                                     width, height, png = std::move(png)]() mutable {
+            extensionRenditionPngReady(std::move(route), t, std::move(cacheKey), width, height, std::move(png));
+        });
+    });
+    m_worker->usageChanged.connect(token, [this, loop, token](ArtworkCacheUsage u) {
+        muzaiten::native::postGuarded(*loop, token, [this, u = std::move(u)]() mutable {
+            usageChanged(std::move(u));
+        });
+    });
+    m_worker->stopped.connect(token, [this, loop, token]() {
+        muzaiten::native::postGuarded(*loop, token, [this]() {
+            stopped();
+        });
     });
 }
 
 ArtworkCache::~ArtworkCache()
 {
+    m_alive.invalidate();
     beginShutdown();
+    m_worker.reset();
 }
 
 void ArtworkCache::setBudgetInputs(const ArtworkBudgetInputs &inputs)
@@ -1687,50 +1759,40 @@ void ArtworkCache::requestArtworkPng(const QString &token, const QString &direct
 
 void ArtworkCache::reportStatus()
 {
-    if (m_worker && !m_stopping.load()) QMetaObject::invokeMethod(m_worker, &ArtworkCacheWorker::reportStatus, Qt::QueuedConnection);
+    if (m_worker && !m_stopping.load()) m_worker->reportStatus();
 }
 
 void ArtworkCache::lookupExtensionRendition(QString route, quint64 token, const ExtensionArtwork::CacheKey &key)
 {
     if (!m_worker || m_stopping.load()) {
-        emit extensionRenditionReady(route, token, {});
+        extensionRenditionReady(route, token, {});
         return;
     }
-    QMetaObject::invokeMethod(m_worker, [worker = m_worker.data(), route, token, key] {
-        worker->lookupExtensionRendition(route, token, key);
-    }, Qt::QueuedConnection);
+    m_worker->lookupExtensionRendition(std::move(route), token, key);
 }
 
 void ArtworkCache::lookupExtensionRenditionPng(QString route, quint64 token, const ExtensionArtwork::CacheKey &key)
 {
     if (!m_worker || m_stopping.load()) {
-        emit extensionRenditionPngReady(route, token, {}, 0, 0, {});
+        extensionRenditionPngReady(route, token, {}, 0, 0, {});
         return;
     }
-    QMetaObject::invokeMethod(m_worker, [worker = m_worker.data(), route, token, key] {
-        worker->lookupExtensionRenditionPng(route, token, key);
-    }, Qt::QueuedConnection);
+    m_worker->lookupExtensionRenditionPng(std::move(route), token, key);
 }
 
 void ArtworkCache::storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const ArtworkImage &image)
 {
-    if (m_worker && !m_stopping.load())
-        QMetaObject::invokeMethod(m_worker, [worker = m_worker.data(), key, image] {
-            worker->storeExtensionRendition(key, image);
-        }, Qt::QueuedConnection);
+    if (m_worker && !m_stopping.load()) m_worker->storeExtensionRendition(key, image);
 }
 
 void ArtworkCache::storeExtensionRenditionRgba(const ExtensionArtwork::CacheKey &key, int side, const QByteArray &rgba)
 {
-    if (m_worker && !m_stopping.load())
-        QMetaObject::invokeMethod(m_worker, [worker = m_worker.data(), key, side, rgba] {
-            worker->storeExtensionRenditionRgba(key, side, rgba);
-        }, Qt::QueuedConnection);
+    if (m_worker && !m_stopping.load()) m_worker->storeExtensionRenditionRgba(key, side, rgba);
 }
 
 void ArtworkCache::releaseCacheMemory()
 {
-    if (m_worker && !m_stopping.load()) QMetaObject::invokeMethod(m_worker, &ArtworkCacheWorker::releaseCacheMemory, Qt::QueuedConnection);
+    if (m_worker && !m_stopping.load()) m_worker->releaseCacheMemory();
 }
 
 void ArtworkCache::clearCache()
@@ -1742,5 +1804,5 @@ void ArtworkCache::beginShutdown()
 {
     if (m_stopping.exchange(true)) return;
     if (m_worker) m_worker->beginShutdown();
-    else QMetaObject::invokeMethod(this, [this] { emit stopped(); }, Qt::QueuedConnection);
+    else muzaiten::native::postGuarded(*m_ownerLoop, m_alive.token(), [this] { stopped(); });
 }

@@ -94,7 +94,7 @@ OutputController::OutputController(PlayerCore *player, PlaybackBackend *backend,
 {
     assertOwner(this);
     Q_ASSERT(player != nullptr && backend != nullptr);
-    Q_ASSERT(player->thread() == thread() && backend->thread() == thread());
+    Q_ASSERT(thread() == QThread::currentThread());
     m_promptTimer.setSingleShot(true);
     connect(&m_promptTimer, &QTimer::timeout, this, [this]() {
         if (m_promptId == 0)
@@ -108,40 +108,44 @@ OutputController::OutputController(PlayerCore *player, PlaybackBackend *backend,
     });
     m_releaseTimer.setSingleShot(true);
     connect(&m_releaseTimer, &QTimer::timeout, this, &OutputController::releaseHeldOutputDevice);
-    connect(player, &PlayerCore::dsdTakeoverRequested, this, &OutputController::showDsdTakeoverPrompt);
-    connect(player, &PlayerCore::queueChanged, this, [this]() {
+    const auto alive = m_alive.token();
+    m_nativeConns.push_back(player->dsdTakeoverRequested.connectScoped(
+        alive, [this](const Track &track, const QString &device) { showDsdTakeoverPrompt(track, device); }));
+    m_nativeConns.push_back(player->queueChanged.connectScoped(alive, [this]() {
         if (m_issuingResume || !m_resume) return;
         if (resumeOccurrenceStillActive()) {
             m_resume->index = m_player->queueIndex();
         } else {
             invalidatePendingResume();
         }
-    });
-    connect(player, &PlayerCore::queueReset, this, &OutputController::invalidatePendingResume);
-    connect(player, &PlayerCore::playbackCleared, this, &OutputController::invalidatePendingResume);
-    connect(player, &PlayerCore::currentIndexChanged, this, [this]() {
+    }));
+    m_nativeConns.push_back(player->queueReset.connectScoped(alive, [this]() { invalidatePendingResume(); }));
+    m_nativeConns.push_back(player->playbackCleared.connectScoped(alive, [this]() { invalidatePendingResume(); }));
+    m_nativeConns.push_back(player->currentIndexChanged.connectScoped(alive, [this](int, bool) {
         if (m_issuingResume || !m_resume) return;
         if (resumeOccurrenceStillActive()) {
             m_resume->index = m_player->queueIndex();
         } else {
             invalidatePendingResume();
         }
-    });
-    connect(player, &PlayerCore::trackStartBlocked, this, &OutputController::invalidatePendingResume);
-    connect(player, &PlayerCore::trackStartSkipped, this, [this](const Track &track) {
+    }));
+    m_nativeConns.push_back(player->trackStartBlocked.connectScoped(
+        alive, [this](const QString &) { invalidatePendingResume(); }));
+    m_nativeConns.push_back(player->trackStartSkipped.connectScoped(
+        alive, [this](const Track &track, const QString &, QString) {
         if (m_resume && (m_resume->occurrenceId.isEmpty() ? m_resume->path == track.path
                                                           : m_resume->occurrenceId == track.queueOccurrenceId)) {
             invalidatePendingResume();
         }
-    });
-    connect(player, &PlayerCore::trackUnresolvable, this, [this](const Track &track) {
+    }));
+    m_nativeConns.push_back(player->trackUnresolvable.connectScoped(alive, [this](const Track &track) {
         if (m_resume && (m_resume->occurrenceId.isEmpty() ? m_resume->path == track.path
                                                           : m_resume->occurrenceId == track.queueOccurrenceId)) {
             invalidatePendingResume();
         }
-    });
-    connect(player, &PlayerCore::outputSwitchResumed, this,
-            [this](const Track &track, qint64 positionMs, bool playing) {
+    }));
+    m_nativeConns.push_back(player->outputSwitchResumed.connectScoped(
+        alive, [this](const Track &track, qint64 positionMs, bool playing) {
         if (!m_resume || m_resume->phase != ResumePhase::PendingStart)
             return;
         if (m_shuttingDown
@@ -158,8 +162,8 @@ OutputController::OutputController(PlayerCore *player, PlaybackBackend *backend,
         m_resume->positionMs = std::max<qint64>(0, positionMs);
         m_resume->playing = playing;
         settleResume(*m_resume);
-    });
-    connect(player, &PlayerCore::currentTrackChanged, this, [this](const Track &track, bool) {
+    }));
+    m_nativeConns.push_back(player->currentTrackChanged.connectScoped(alive, [this](const Track &track, bool) {
         closeDsdPrompt();
         releaseDsdDeviceForPcmTrack(track);
         if (!m_resume) return;
@@ -195,23 +199,25 @@ OutputController::OutputController(PlayerCore *player, PlaybackBackend *backend,
             }
             settleResume(*m_resume);
         }, Qt::QueuedConnection);
-    });
-    connect(player, &PlayerCore::stopAfterTriggered, this, &OutputController::invalidatePendingTransport);
-    connect(backend, &PlaybackBackend::positionChanged, this, [this](qint64) { rememberHealthyPosition(); });
-    connect(backend, &PlaybackBackend::stateChanged, this, &OutputController::handlePlaybackState);
-    connect(backend, &PlaybackBackend::errorOccurred, this, &OutputController::handlePlaybackError);
-    connect(backend, &PlaybackBackend::outputStatusChanged, this, [this]() {
+    }));
+    m_nativeConns.push_back(player->stopAfterTriggered.connectScoped(alive, [this]() { invalidatePendingTransport(); }));
+    m_nativeConns.push_back(backend->positionChanged.connectScoped(alive, [this](qint64) { rememberHealthyPosition(); }));
+    m_nativeConns.push_back(backend->stateChanged.connectScoped(
+        alive, [this](PlaybackBackend::State state) { handlePlaybackState(state); }));
+    m_nativeConns.push_back(backend->errorOccurred.connectScoped(
+        alive, [this](QString message) { handlePlaybackError(message); }));
+    m_nativeConns.push_back(backend->outputStatusChanged.connectScoped(alive, [this]() {
         emit outputStatusChanged(m_backend->outputStatus());
-    });
-    connect(backend, &PlaybackBackend::sharedEndpointChosenExternally, this,
-            [this](const QString &name, const QString &label) {
+    }));
+    m_nativeConns.push_back(backend->sharedEndpointChosenExternally.connectScoped(
+        alive, [this](const QString &name, const QString &label) {
         m_profile.sharedEndpoint = name;
         m_profile.sharedEndpointLabel = label;
         saveProfile();
         emit notice(m_profileSaveError.isEmpty()
                         ? QStringLiteral("Output set to %1, as chosen in a mixer").arg(label.isEmpty() ? name : label)
                         : QStringLiteral("Output changed for this session; could not save it: %1").arg(m_profileSaveError), 6000);
-    });
+    }));
 }
 
 void OutputController::setProfileSaver(ProfileSaver saver)

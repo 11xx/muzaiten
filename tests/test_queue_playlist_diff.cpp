@@ -14,7 +14,7 @@ namespace {
 
 class StubPlaybackBackend final : public PlaybackBackend {
 public:
-    explicit StubPlaybackBackend(QObject *parent = nullptr) : PlaybackBackend(parent) {}
+    StubPlaybackBackend() = default;
     State state() const override { return State::Stopped; }
     bool hasSource() const override { return false; }
     qint64 position() const override { return 0; }

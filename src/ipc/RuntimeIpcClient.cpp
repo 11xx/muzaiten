@@ -1,5 +1,6 @@
 #include "ipc/RuntimeIpcClient.h"
 
+#include "core/QtEventLoopBridge.h"
 #include "ipc/IpcSocket.h"
 #include "native/Crypto.h"
 #include "native/Sockets.h"
@@ -7,25 +8,23 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
-#include <QMetaObject>
-#include <QPointer>
-#include <QSocketNotifier>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <utility>
 
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-RuntimeIpcClient::RuntimeIpcClient(QObject *parent)
-    : RuntimeIpcClient(Options{}, parent)
+RuntimeIpcClient::RuntimeIpcClient(muzaiten::native::EventLoop *loop)
+    : RuntimeIpcClient(Options{}, loop)
 {
 }
 
-RuntimeIpcClient::RuntimeIpcClient(Options options, QObject *parent)
-    : QObject(parent)
+RuntimeIpcClient::RuntimeIpcClient(Options options, muzaiten::native::EventLoop *loop)
+    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
     , m_options(std::move(options))
 {
     ensurePersistentIdentity();
@@ -33,6 +32,7 @@ RuntimeIpcClient::RuntimeIpcClient(Options options, QObject *parent)
 
 RuntimeIpcClient::~RuntimeIpcClient()
 {
+    m_alive.invalidate();
     ++m_connectionEpoch;
     closeNativeSocket();
     m_inFlight.clear();
@@ -46,19 +46,30 @@ void RuntimeIpcClient::closeNativeSocket() noexcept
 {
     m_connecting = false;
     m_connected = false;
-    if (m_readNotifier != nullptr) {
-        m_readNotifier->setEnabled(false);
-        delete m_readNotifier;
-        m_readNotifier = nullptr;
-    }
-    if (m_writeNotifier != nullptr) {
-        m_writeNotifier->setEnabled(false);
-        delete m_writeNotifier;
-        m_writeNotifier = nullptr;
+    m_watchWrite = false;
+    if (m_fdWatched && m_fd >= 0 && m_loop != nullptr) {
+        m_loop->removeFd(m_fd);
+        m_fdWatched = false;
     }
     if (m_fd >= 0) {
         ::close(m_fd);
         m_fd = -1;
+    }
+}
+
+void RuntimeIpcClient::updateSocketWatch() noexcept
+{
+    if (!m_fdWatched || m_fd < 0 || m_loop == nullptr) {
+        return;
+    }
+    uint32_t events = 0;
+    if (m_connecting) {
+        events = EPOLLOUT;
+    } else if (m_connected) {
+        events = EPOLLIN | (m_watchWrite ? static_cast<uint32_t>(EPOLLOUT) : 0u);
+    }
+    if (events != 0u) {
+        m_loop->updateFd(m_fd, events);
     }
 }
 
@@ -152,7 +163,7 @@ void RuntimeIpcClient::setState(State next)
         return;
     }
     m_state = next;
-    emit stateChanged(m_state);
+    stateChanged(m_state);
 }
 
 QJsonObject RuntimeIpcClient::errorReply(const QString &code, const QString &message)
@@ -185,12 +196,12 @@ void RuntimeIpcClient::failCommands(QQueue<PendingCommand> &queue, const QString
     QQueue<PendingCommand> drained;
     drained.swap(queue);
     const QJsonObject reply = errorReply(code, message);
-    QPointer<RuntimeIpcClient> guard(this);
+    const auto guard = m_alive.token();
     while (!drained.isEmpty()) {
         PendingCommand pending = drained.dequeue();
         if (pending.callback) {
             pending.callback(reply);
-            if (guard.isNull()) {
+            if (!guard) {
                 return;
             }
         }
@@ -218,17 +229,17 @@ void RuntimeIpcClient::teardownSocket(const QString &failCode, const QString &fa
 
     setState(State::Disconnected);
 
-    QPointer<RuntimeIpcClient> guard(this);
+    const auto guard = m_alive.token();
     failCommands(inFlight, failCode, failMessage);
-    if (guard.isNull()) {
+    if (!guard) {
         return;
     }
     failCommands(queued, failCode, failMessage);
-    if (guard.isNull()) {
+    if (!guard) {
         return;
     }
     if (emitDisconnectedSignal && wasActive) {
-        emit disconnected();
+        disconnected();
     }
 }
 
@@ -239,19 +250,29 @@ void RuntimeIpcClient::connectToRuntime(const QString &stateDir)
 
 void RuntimeIpcClient::attachConnectedNotifiers(quint64 epoch)
 {
-    if (m_readNotifier == nullptr) {
-        m_readNotifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
-        connect(m_readNotifier, &QSocketNotifier::activated, this, [this, epoch]() {
-            onSocketReadyRead(epoch);
+    m_watchWrite = m_writeOffset < m_writeBuffer.size();
+    const uint32_t events = EPOLLIN | (m_watchWrite ? static_cast<uint32_t>(EPOLLOUT) : 0u);
+    if (!m_fdWatched) {
+        m_fdWatched = m_loop->addFd(m_fd, events, [this, alive = m_alive.token(), epoch](uint32_t revents) {
+            if (!alive || epoch != m_connectionEpoch) {
+                return;
+            }
+            if (m_connecting) {
+                if ((revents & (EPOLLOUT | EPOLLERR | EPOLLHUP)) != 0) {
+                    onSocketWriteReady(epoch);
+                }
+                return;
+            }
+            if ((revents & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0) {
+                onSocketReadyRead(epoch);
+            }
+            if (alive && epoch == m_connectionEpoch && m_connected && (revents & EPOLLOUT) != 0) {
+                onSocketWriteReady(epoch);
+            }
         });
+    } else {
+        m_loop->updateFd(m_fd, events);
     }
-    if (m_writeNotifier == nullptr) {
-        m_writeNotifier = new QSocketNotifier(m_fd, QSocketNotifier::Write, this);
-        connect(m_writeNotifier, &QSocketNotifier::activated, this, [this, epoch]() {
-            onSocketWriteReady(epoch);
-        });
-    }
-    m_writeNotifier->setEnabled(m_writeOffset < m_writeBuffer.size());
 }
 
 void RuntimeIpcClient::connectToSocket(const QString &socketPath)
@@ -267,7 +288,7 @@ void RuntimeIpcClient::connectToSocket(const QString &socketPath)
     m_socketPath = trimmedPath;
     QString socketError;
     if (!IpcSocket::validateSocketPath(m_socketPath, &socketError)) {
-        emit transportError(socketError);
+        transportError(socketError);
         return;
     }
 
@@ -289,9 +310,23 @@ void RuntimeIpcClient::connectToSocket(const QString &socketPath)
     if (res.inProgress) {
         m_connecting = true;
         m_connected = false;
-        m_writeNotifier = new QSocketNotifier(m_fd, QSocketNotifier::Write, this);
-        connect(m_writeNotifier, &QSocketNotifier::activated, this, [this, epoch]() {
-            onSocketWriteReady(epoch);
+        m_watchWrite = true;
+        m_fdWatched = m_loop->addFd(m_fd, EPOLLOUT, [this, alive = m_alive.token(), epoch](uint32_t revents) {
+            if (!alive || epoch != m_connectionEpoch) {
+                return;
+            }
+            if (m_connecting) {
+                if ((revents & (EPOLLOUT | EPOLLERR | EPOLLHUP)) != 0) {
+                    onSocketWriteReady(epoch);
+                }
+                return;
+            }
+            if ((revents & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0) {
+                onSocketReadyRead(epoch);
+            }
+            if (alive && epoch == m_connectionEpoch && m_connected && (revents & EPOLLOUT) != 0) {
+                onSocketWriteReady(epoch);
+            }
         });
         return;
     }
@@ -343,16 +378,18 @@ bool RuntimeIpcClient::flushWriteBuffer()
     if (m_writeOffset >= m_writeBuffer.size()) {
         m_writeBuffer.clear();
         m_writeOffset = 0;
-        if (m_writeNotifier != nullptr) {
-            m_writeNotifier->setEnabled(false);
+        if (m_watchWrite) {
+            m_watchWrite = false;
+            updateSocketWatch();
         }
     } else {
         if (m_writeOffset >= 64 * 1024) {
             m_writeBuffer.remove(0, m_writeOffset);
             m_writeOffset = 0;
         }
-        if (m_writeNotifier != nullptr) {
-            m_writeNotifier->setEnabled(true);
+        if (!m_watchWrite) {
+            m_watchWrite = true;
+            updateSocketWatch();
         }
     }
     return true;
@@ -363,10 +400,11 @@ bool RuntimeIpcClient::writeCommandImmediate(const QString &command, const QJson
 {
     if (!isConnected()) {
         if (callback) {
-            QMetaObject::invokeMethod(this, [cb = std::move(callback)]() {
+            m_loop->post([alive = m_alive.token(), cb = std::move(callback)]() {
+                if (!alive) return;
                 cb(errorReply(QStringLiteral("not-connected"),
                               QStringLiteral("Not connected to muzaiten runtime")));
-            }, Qt::QueuedConnection);
+            });
         }
         return false;
     }
@@ -389,9 +427,10 @@ bool RuntimeIpcClient::writeCommandImmediate(const QString &command, const QJson
         PendingCommand failed = m_inFlight.takeLast();
         const QString errText = QString::fromLocal8Bit(std::strerror(err));
         if (failed.callback) {
-            QMetaObject::invokeMethod(this, [cb = std::move(failed.callback), errText]() {
+            m_loop->post([alive = m_alive.token(), cb = std::move(failed.callback), errText]() {
+                if (!alive) return;
                 cb(errorReply(QStringLiteral("write-failed"), errText));
-            }, Qt::QueuedConnection);
+            });
         }
         return false;
     }
@@ -410,20 +449,22 @@ bool RuntimeIpcClient::sendCommand(const QString &command, const QJsonObject &ar
 {
     if (command.trimmed().isEmpty()) {
         if (callback) {
-            QMetaObject::invokeMethod(this, [cb = std::move(callback)]() {
+            m_loop->post([alive = m_alive.token(), cb = std::move(callback)]() {
+                if (!alive) return;
                 cb(errorReply(QStringLiteral("invalid-request"),
                               QStringLiteral("IPC command name must not be empty")));
-            }, Qt::QueuedConnection);
+            });
         }
         return false;
     }
 
     if (m_state == State::Disconnected) {
         if (callback) {
-            QMetaObject::invokeMethod(this, [cb = std::move(callback)]() {
+            m_loop->post([alive = m_alive.token(), cb = std::move(callback)]() {
+                if (!alive) return;
                 cb(errorReply(QStringLiteral("not-connected"),
                               QStringLiteral("Not connected to muzaiten runtime")));
-            }, Qt::QueuedConnection);
+            });
         }
         return false;
     }
@@ -505,7 +546,7 @@ bool RuntimeIpcClient::acknowledgeRevision(quint64 revision, ReplyCallback callb
     };
     return sendCommand(QStringLiteral("ack"), args,
                        [this, epoch, revision, cb = std::move(callback)](const QJsonObject &reply) {
-                           QPointer<RuntimeIpcClient> guard(this);
+                           const auto guard = m_alive.token();
                            if (epoch == m_connectionEpoch && reply.value(QStringLiteral("ok")).toBool()) {
                                const qint64 acked = reply.value(QStringLiteral("acknowledged_revision"))
                                    .toInteger(static_cast<qint64>(revision));
@@ -521,7 +562,7 @@ bool RuntimeIpcClient::acknowledgeRevision(quint64 revision, ReplyCallback callb
                                    triggerRebaseRecovery(epoch, m_lastAcknowledgedRevision, currentRev, dropped);
                                }
                            }
-                           if (!guard.isNull() && cb) {
+                           if (guard && cb) {
                                cb(reply);
                            }
                        });
@@ -599,11 +640,11 @@ void RuntimeIpcClient::beginHandshake()
         if (!reply.value(QStringLiteral("ok")).toBool()) {
             const QString code = reply.value(QStringLiteral("code")).toString(QStringLiteral("handshake-failed"));
             const QString err = reply.value(QStringLiteral("error")).toString(QStringLiteral("IPC hello failed"));
-            QPointer<RuntimeIpcClient> guard(this);
+            const auto guard = m_alive.token();
             teardownSocket(code, err, /*emitDisconnectedSignal=*/false);
-            if (!guard.isNull()) {
-                emit handshakeFailed(code, err);
-                emit disconnected();
+            if (guard) {
+                handshakeFailed(code, err);
+                disconnected();
             }
             return;
         }
@@ -642,11 +683,11 @@ void RuntimeIpcClient::beginAutoSubscribe()
         if (!reply.value(QStringLiteral("ok")).toBool()) {
             const QString code = reply.value(QStringLiteral("code")).toString(QStringLiteral("subscribe-failed"));
             const QString err = reply.value(QStringLiteral("error")).toString(QStringLiteral("IPC subscribe failed"));
-            QPointer<RuntimeIpcClient> guard(this);
+            const auto guard = m_alive.token();
             teardownSocket(code, err, /*emitDisconnectedSignal=*/false);
-            if (!guard.isNull()) {
-                emit handshakeFailed(code, err);
-                emit disconnected();
+            if (guard) {
+                handshakeFailed(code, err);
+                disconnected();
             }
             return;
         }
@@ -661,16 +702,16 @@ void RuntimeIpcClient::beginAutoSubscribe()
 
 void RuntimeIpcClient::finishReadyTransition()
 {
-    QPointer<RuntimeIpcClient> guard(this);
+    const auto guard = m_alive.token();
     setState(State::Ready);
-    if (guard.isNull() || m_state != State::Ready) {
+    if (!guard || m_state != State::Ready) {
         return;
     }
     flushQueuedCommands();
-    if (guard.isNull() || m_state != State::Ready) {
+    if (!guard || m_state != State::Ready) {
         return;
     }
-    emit ready();
+    ready();
 }
 
 void RuntimeIpcClient::onSocketReadyRead(quint64 epoch)
@@ -702,16 +743,16 @@ void RuntimeIpcClient::onSocketReadyRead(quint64 epoch)
         break;
     }
 
-    QPointer<RuntimeIpcClient> guard(this);
+    const auto guard = m_alive.token();
     qsizetype newline = -1;
-    while (!guard.isNull() && epoch == m_connectionEpoch
+    while (guard && epoch == m_connectionEpoch
            && (newline = m_readBuffer.indexOf('\n')) >= 0) {
         if (newline > m_options.maxInboundLineBytes) {
             const QString msg = QStringLiteral("IPC message exceeded maximum inbound line size");
             teardownSocket(QStringLiteral("protocol-error"), msg, /*emitDisconnectedSignal=*/false);
-            if (!guard.isNull()) {
-                emit protocolError(msg);
-                emit disconnected();
+            if (guard) {
+                protocolError(msg);
+                disconnected();
             }
             return;
         }
@@ -724,24 +765,24 @@ void RuntimeIpcClient::onSocketReadyRead(quint64 epoch)
         QJsonParseError parseError{};
         const QJsonDocument doc = QJsonDocument::fromJson(line, &parseError);
         if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
-            emit protocolError(QStringLiteral("Malformed JSON message from muzaiten runtime: %1")
-                                   .arg(parseError.errorString()));
+            protocolError(QStringLiteral("Malformed JSON message from muzaiten runtime: %1")
+                              .arg(parseError.errorString()));
             continue;
         }
         handleMessage(epoch, doc.object());
     }
 
-    if (!guard.isNull() && epoch == m_connectionEpoch && m_readBuffer.size() > m_options.maxInboundLineBytes) {
+    if (guard && epoch == m_connectionEpoch && m_readBuffer.size() > m_options.maxInboundLineBytes) {
         const QString msg = QStringLiteral("IPC stream exceeded maximum inbound buffer size");
         teardownSocket(QStringLiteral("protocol-error"), msg, /*emitDisconnectedSignal=*/false);
-        if (!guard.isNull()) {
-            emit protocolError(msg);
-            emit disconnected();
+        if (guard) {
+            protocolError(msg);
+            disconnected();
         }
         return;
     }
 
-    if (!guard.isNull() && epoch == m_connectionEpoch) {
+    if (guard && epoch == m_connectionEpoch) {
         if (peerClosed) {
             onSocketDisconnected(epoch);
         } else if (readErr != 0) {
@@ -773,9 +814,9 @@ void RuntimeIpcClient::onSocketError(quint64 epoch, bool isPeerClosed, const QSt
     if (isPeerClosed) {
         return;
     }
-    QPointer<RuntimeIpcClient> guard(this);
-    emit transportError(errorString);
-    if (guard.isNull() || epoch != m_connectionEpoch) {
+    const auto guard = m_alive.token();
+    transportError(errorString);
+    if (!guard || epoch != m_connectionEpoch) {
         return;
     }
     if (!isConnected()) {
@@ -833,7 +874,7 @@ void RuntimeIpcClient::handleReply(quint64 epoch, const QJsonObject &reply)
         return;
     }
     if (m_inFlight.isEmpty()) {
-        emit protocolError(QStringLiteral("Received unexpected IPC reply with no pending command"));
+        protocolError(QStringLiteral("Received unexpected IPC reply with no pending command"));
         return;
     }
     PendingCommand pending = m_inFlight.dequeue();
@@ -847,10 +888,10 @@ void RuntimeIpcClient::handleEvent(quint64 epoch, const QJsonObject &event)
     if (epoch != m_connectionEpoch) {
         return;
     }
-    QPointer<RuntimeIpcClient> guard(this);
+    const auto guard = m_alive.token();
     const QString type = event.value(QStringLiteral("type")).toString();
-    emit eventReceived(event);
-    if (guard.isNull() || epoch != m_connectionEpoch) {
+    eventReceived(event);
+    if (!guard || epoch != m_connectionEpoch) {
         return;
     }
 
@@ -879,9 +920,9 @@ void RuntimeIpcClient::triggerRebaseRecovery(quint64 epoch, quint64 acknowledged
     if (epoch != m_connectionEpoch) {
         return;
     }
-    QPointer<RuntimeIpcClient> guard(this);
-    emit rebaseRequired(acknowledgedRevision, currentRevision, droppedDeltas);
-    if (guard.isNull() || epoch != m_connectionEpoch || !m_options.autoRebaseOnRequired || m_state != State::Ready) {
+    const auto guard = m_alive.token();
+    rebaseRequired(acknowledgedRevision, currentRevision, droppedDeltas);
+    if (!guard || epoch != m_connectionEpoch || !m_options.autoRebaseOnRequired || m_state != State::Ready) {
         return;
     }
     if (m_rebaseInFlight) {
@@ -902,7 +943,7 @@ void RuntimeIpcClient::startRebaseSync(quint64 epoch)
                          if (epoch != m_connectionEpoch) {
                              return;
                          }
-                         QPointer<RuntimeIpcClient> guard(this);
+                         const auto guard = m_alive.token();
                          m_rebaseInFlight = false;
                          if (reply.value(QStringLiteral("ok")).toBool()) {
                              const qint64 wm = reply.value(QStringLiteral("effect_watermark")).toInteger(-1);
@@ -910,13 +951,13 @@ void RuntimeIpcClient::startRebaseSync(quint64 epoch)
                                  m_lastAcknowledgedRevision = std::max(m_lastAcknowledgedRevision,
                                                                        static_cast<quint64>(wm));
                              }
-                             emit rebased(reply);
+                             rebased(reply);
                          } else {
-                             emit rebaseFailed(
+                             rebaseFailed(
                                  reply.value(QStringLiteral("code")).toString(QStringLiteral("rebase-failed")),
                                  reply.value(QStringLiteral("error")).toString(QStringLiteral("Sliced sync rebase failed")));
                          }
-                         if (!guard.isNull() && epoch == m_connectionEpoch
+                         if (guard && epoch == m_connectionEpoch
                              && m_rebasePendingAgain && m_options.autoRebaseOnRequired && m_state == State::Ready) {
                              startRebaseSync(epoch);
                          }

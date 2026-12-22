@@ -1,31 +1,29 @@
 #pragma once
 
 #include "app/StoreFile.h"
-
-// Parses and matches dropped playlists over worker-owned SQL connections.
-// Commits bounded item batches before publishing value updates.
-// Cancellation preserves every committed batch.
-
-#include "playlist/PlaylistImport.h"
 #include "core/Playlist.h"
+#include "native/Signal.h"
+#include "playlist/PlaylistImport.h"
 #include "search/SearchIndex.h"
 
-#include <mutex>
-#include <QObject>
 #include <QSet>
 #include <QString>
 #include <QVector>
+
 #include <atomic>
 #include <memory>
+#include <mutex>
 
 class Database;
 class PlaylistDatabase;
 
-class PlaylistDropImportWorker : public QObject {
-    Q_OBJECT
+class PlaylistDropImportWorker {
 public:
-    PlaylistDropImportWorker(StoreFile dbPath, StoreFile playlistDbPath, QObject *parent = nullptr);
-    ~PlaylistDropImportWorker() override;
+    PlaylistDropImportWorker(StoreFile dbPath, StoreFile playlistDbPath);
+    ~PlaylistDropImportWorker();
+
+    PlaylistDropImportWorker(const PlaylistDropImportWorker &) = delete;
+    PlaylistDropImportWorker &operator=(const PlaylistDropImportWorker &) = delete;
 
     // Thread-safe: asks the run loop to stop after the current entry.
     void requestStop() { m_stop->store(true, std::memory_order_relaxed); }
@@ -36,12 +34,13 @@ public:
 
     void runFiles(QStringList paths);
 
-signals:
-    void playlistsCreated(QVector<Playlist> playlists);
-    void itemsCommitted(qint64 playlistId, QVector<PlaylistItem> items);
-    void playlistFinished(qint64 playlistId);
-    void finished(bool interrupted);
-    void error(QString message);
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
+    muzaiten::native::Signal<QVector<Playlist>> playlistsCreated;
+    muzaiten::native::Signal<qint64, QVector<PlaylistItem>> itemsCommitted;
+    muzaiten::native::Signal<qint64> playlistFinished;
+    muzaiten::native::Signal<bool> finished;
+    muzaiten::native::Signal<QString> error;
 
 private:
     struct Job {
@@ -64,4 +63,5 @@ private:
     std::shared_ptr<std::atomic_bool> m_stop = std::make_shared<std::atomic_bool>(false);
     std::mutex m_skipMutex;
     QSet<qint64> m_skip;  // playlists to stop filling individually
+    muzaiten::native::AliveGuard m_alive;
 };

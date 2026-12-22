@@ -1,4 +1,5 @@
 #include "runtime/ImportService.h"
+#include "core/QtEventLoopBridge.h"
 #include "domain/DomainCoordinator.h"
 #include "mpd/MpdImportWorker.h"
 #include "playlist/PlaylistDropImportWorker.h"
@@ -39,13 +40,23 @@ struct ImportService::MpdWriterReply {
     }
 };
 
+struct ImportService::DropRunner {
+    muzaiten::native::EventLoop loop;
+    std::unique_ptr<PlaylistDropImportWorker> worker;
+    std::jthread thread;
+};
+
 ImportService::ImportService(StoreFile databasePath, StoreFile playlistDatabasePath, bool selectedMpd, QObject *parent)
     : QObject(parent), m_databasePath(std::move(databasePath)), m_legacyPlaylistDatabasePath(std::move(playlistDatabasePath)),
       m_selectedMpd(selectedMpd) {}
 ImportService::~ImportService()
 {
+    m_alive.invalidate();
     m_mpdStopping.store(true, std::memory_order_release);
     wakeActiveMpdReply();
+    if (m_mpdThread.joinable()) {
+        m_mpdThread.join();
+    }
     Q_ASSERT(idle());
 }
 
@@ -58,8 +69,8 @@ void ImportService::wakeActiveMpdReply()
     }
     if (active) active->abort();
 }
-bool ImportService::mpdRunning() const { return m_mpdThread != nullptr; }
-bool ImportService::dropRunning() const { return m_dropThread != nullptr; }
+bool ImportService::mpdRunning() const { return m_mpdWorker != nullptr; }
+bool ImportService::dropRunning() const { return m_dropRunner != nullptr; }
 bool ImportService::idle() const { return !mpdRunning() && !dropRunning(); }
 void ImportService::importMpd(MpdImportRequest request)
 {
@@ -145,61 +156,91 @@ void ImportService::importMpd(MpdImportRequest request)
             return true;
         };
     }
-    auto *thread = new QThread(this);
-    auto *worker = new MpdImportWorker(m_databasePath, request.configPath, request.musicDirectory,
+    auto worker = std::make_shared<MpdImportWorker>(m_databasePath, request.configPath, request.musicDirectory,
         request.host, request.port, request.timeoutMs, std::move(writer), std::move(request.password));
-    m_mpdThread = thread;
     m_mpdWorker = worker;
-    worker->moveToThread(thread);
-    connect(thread, &QThread::started, worker, &MpdImportWorker::run);
-    connect(worker, &MpdImportWorker::progress, this, &ImportService::mpdProgress);
-    connect(worker, &MpdImportWorker::finished, this, [this, thread, worker](int imported, const QString &error) {
+    auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    const auto alive = m_alive.token();
+    worker->progress.connect(alive, [this, ownerLoop, alive](int imported, int total) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, imported, total]() {
+            emit mpdProgress(imported, total);
+        });
+    });
+    auto finishedResult = std::make_shared<std::pair<int, QString>>();
+    worker->finished.connect(alive, [finishedResult](int imported, QString error) {
+        finishedResult->first = imported;
+        finishedResult->second = std::move(error);
+    });
+    if (m_mpdThread.joinable()) {
+        m_mpdThread.join();
+    }
+    m_mpdThread = std::jthread([this, worker, finishedResult, ownerLoop, alive]() {
+        worker->run();
         const bool cancelled = worker->wasCancelled();
-        m_mpdWorker = nullptr;
-        connect(thread, &QThread::finished, this, [this, imported, error, cancelled] {
-            m_mpdThread = nullptr;
+        const int imported = finishedResult->first;
+        const QString error = finishedResult->second;
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, imported, error, cancelled]() {
+            if (m_mpdThread.joinable()) {
+                m_mpdThread.join();
+            }
+            m_mpdWorker.reset();
             emit mpdFinished(imported, error, cancelled);
             maybeStopped();
         });
-        thread->quit();
     });
-    connect(thread, &QThread::finished, worker, &QObject::deleteLater);
-    connect(thread, &QThread::finished, thread, [thread] {
-        thread->wait();
-        thread->deleteLater();
-    });
-    thread->start();
 }
 void ImportService::startDropWorker()
 {
-    if (m_dropThread) return;
-    auto *thread = new QThread(this);
-    auto *worker = new PlaylistDropImportWorker(m_databasePath,m_legacyPlaylistDatabasePath);
-    m_dropThread = thread; m_dropWorker = worker;
-    worker->moveToThread(thread);
-    connect(worker,&PlaylistDropImportWorker::playlistsCreated,this,[this](QVector<Playlist> playlists) {
-        for (const auto &playlist : playlists) m_importing.insert(playlist.id);
-        emit playlistsCreated(std::move(playlists));
+    if (m_dropRunner != nullptr) return;
+    auto runner = std::make_shared<DropRunner>();
+    runner->worker = std::make_unique<PlaylistDropImportWorker>(m_databasePath, m_legacyPlaylistDatabasePath);
+    m_dropRunner = runner;
+    m_dropWorker = runner->worker.get();
+    auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    const auto alive = m_alive.token();
+    m_dropWorker->playlistsCreated.connect(alive, [this, ownerLoop, alive](QVector<Playlist> playlists) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, playlists = std::move(playlists)]() mutable {
+            for (const auto &playlist : playlists) m_importing.insert(playlist.id);
+            emit playlistsCreated(std::move(playlists));
+        });
     });
-    connect(worker,&PlaylistDropImportWorker::itemsCommitted,this,[this](qint64 id,QVector<PlaylistItem> items) {
-        if (m_importing.contains(id)) emit playlistItemsAppended(id,std::move(items));
+    m_dropWorker->itemsCommitted.connect(alive, [this, ownerLoop, alive](qint64 id, QVector<PlaylistItem> items) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, id, items = std::move(items)]() mutable {
+            if (m_importing.contains(id)) emit playlistItemsAppended(id, std::move(items));
+        });
     });
-    connect(worker,&PlaylistDropImportWorker::playlistFinished,this,[this](qint64 id) { m_importing.remove(id); emit playlistFinished(id); });
-    connect(worker, &PlaylistDropImportWorker::error, this, [this](const QString &message) {
-        m_dropError = message;
+    m_dropWorker->playlistFinished.connect(alive, [this, ownerLoop, alive](qint64 id) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, id]() {
+            m_importing.remove(id);
+            emit playlistFinished(id);
+        });
     });
-    connect(worker,&PlaylistDropImportWorker::finished,this,&ImportService::finishDrops);
-    connect(thread,&QThread::finished,worker,&QObject::deleteLater);
-    connect(thread, &QThread::finished, thread, [thread] {
-        thread->wait();
-        thread->deleteLater();
+    m_dropWorker->error.connect(alive, [this, ownerLoop, alive](const QString &message) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, message]() {
+            m_dropError = message;
+        });
     });
-    connect(thread,&QThread::finished,this,[this] {
-        m_dropThread = nullptr; m_dropWorker = nullptr; m_dropBusy = false; m_dropRetiring = false;
-        if (!m_stopping && !m_pendingFiles.isEmpty()) importDroppedFiles(std::exchange(m_pendingFiles,{}));
-        maybeStopped();
+    m_dropWorker->finished.connect(alive, [this, ownerLoop, alive](bool interrupted) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, interrupted]() {
+            finishDrops(interrupted);
+        });
     });
-    thread->start();
+    runner->thread = std::jthread([this, runner, ownerLoop, alive]() {
+        runner->loop.run();
+        runner->worker.reset();
+        ownerLoop->post([this, runner, alive]() {
+            if (runner->thread.joinable()) runner->thread.join();
+            if (!alive.alive()) return;
+            if (m_dropRunner == runner) {
+                m_dropRunner.reset();
+                m_dropWorker = nullptr;
+                m_dropBusy = false;
+                m_dropRetiring = false;
+                if (!m_stopping && !m_pendingFiles.isEmpty()) importDroppedFiles(std::exchange(m_pendingFiles, {}));
+                maybeStopped();
+            }
+        });
+    });
 }
 void ImportService::importDroppedFiles(QStringList paths)
 {
@@ -207,7 +248,11 @@ void ImportService::importDroppedFiles(QStringList paths)
     if (m_dropBusy || m_dropRetiring) { m_pendingFiles.append(paths); return; }
     startDropWorker();
     m_dropBusy = true;
-    QMetaObject::invokeMethod(m_dropWorker,[worker = m_dropWorker,paths = std::move(paths)]() mutable { worker->runFiles(std::move(paths)); },Qt::QueuedConnection);
+    auto runner = m_dropRunner;
+    auto *worker = m_dropWorker;
+    runner->loop.post([worker, paths = std::move(paths)]() mutable {
+        worker->runFiles(std::move(paths));
+    });
 }
 void ImportService::finishDrops(bool interrupted)
 {
@@ -219,9 +264,15 @@ void ImportService::finishDrops(bool interrupted)
     m_importing.clear();
     m_pendingFiles.clear();
     emit dropFinished(interrupted, std::exchange(m_dropError, {}));
-    m_dropRetiring = m_dropThread != nullptr;
+    m_dropRetiring = m_dropRunner != nullptr;
     m_dropWorker = nullptr;
-    if (m_dropThread) m_dropThread->quit();
+    if (m_dropRunner != nullptr) {
+        auto runner = m_dropRunner;
+        runner->loop.post([runner]() {
+            runner->worker.reset();
+            runner->loop.quit();
+        });
+    }
 }
 void ImportService::stopPlaylistImport(qint64 id)
 {
@@ -245,7 +296,13 @@ void ImportService::shutdown()
     m_stopping = true;
     m_mpdStopping.store(true, std::memory_order_release);
     cancelMpd(); cancelDrops();
-    if (m_dropThread && !m_dropBusy) m_dropThread->quit();
+    if (m_dropRunner != nullptr && !m_dropBusy) {
+        auto runner = m_dropRunner;
+        runner->loop.post([runner]() {
+            runner->worker.reset();
+            runner->loop.quit();
+        });
+    }
     maybeStopped();
 }
 void ImportService::maybeStopped() { if (m_stopping && idle()) emit stopped(); }

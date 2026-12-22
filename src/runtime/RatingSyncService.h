@@ -184,9 +184,10 @@ private:
     std::set<quint64> m_supersededTokens;
     bool m_flushRetryScheduled = false;
     bool m_stoppedEmitted = false;
-    QThread *m_thread = nullptr;
-    RatingTagSyncWorker *m_worker = nullptr;
+    std::jthread m_thread;
+    std::shared_ptr<RatingTagSyncWorker> m_worker;
     bool m_pending = false;
     bool m_local = true;
     bool m_stopping = false;
+    muzaiten::native::AliveGuard m_alive;
 };

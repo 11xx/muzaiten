@@ -8,6 +8,7 @@
 #include <QElapsedTimer>
 #include <QCoreApplication>
 #include <QScopeGuard>
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include <QTest>
 
@@ -20,8 +21,6 @@ static QString fileUrl(const QString &path)
 
 // Fake backend: records calls, lets tests drive gapless/finished transitions.
 class FakeBackend final : public PlaybackBackend {
-    Q_OBJECT
-
 public:
     void setProfile(const PlaybackProfile &) override {}
     void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
@@ -378,7 +377,7 @@ void PlayerCoreTest::init()
 void PlayerCoreTest::playAtStartsTrackAndPreparesNext()
 {
     m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
-    QSignalSpy started(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy started(m_core.get()->currentTrackChanged);
 
     m_core->playAt(0);
 
@@ -400,7 +399,7 @@ void PlayerCoreTest::appendAndPlayJumpsToExistingEntry()
     QCOMPARE(m_core->queue().size(), 2);  // no duplicate appended
     QCOMPARE(m_core->queueIndex(), 1);
 
-    QSignalSpy aboutToAdd(m_core.get(), &PlayerCore::aboutToAddTracks);
+    muzaiten::test::NativeSignalSpy aboutToAdd(m_core.get()->aboutToAddTracks);
     m_core->appendAndPlay(makeTrack("/c"));
     QCOMPARE(aboutToAdd.count(), 1);
     QCOMPARE(m_core->queue().size(), 3);
@@ -458,7 +457,7 @@ void PlayerCoreTest::removingCurrentAdvancesPlayback()
     m_core->playAt(1);  // playing /b
     QCOMPARE(m_backend->playedUrls.last(), fileUrl("/b"));
 
-    QSignalSpy changed(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy changed(m_core.get()->currentTrackChanged);
     m_core->removeRows({1});  // remove the track that's playing
 
     QCOMPARE(m_core->queue().size(), 2);
@@ -491,7 +490,7 @@ void PlayerCoreTest::removingLastTrackClearsPlayback()
     m_core->resetQueue(makeTracks({"/a"}));
     m_core->playAt(0);
 
-    QSignalSpy cleared(m_core.get(), &PlayerCore::playbackCleared);
+    muzaiten::test::NativeSignalSpy cleared(m_core.get()->playbackCleared);
     m_core->removeRows({0});
     QVERIFY(m_core->queue().isEmpty());
     QCOMPARE(m_core->queueIndex(), -1);
@@ -504,7 +503,7 @@ void PlayerCoreTest::removalFiltersInvalidRowsAndMarksSuccessorAutomatic()
 {
     m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
     m_core->playAt(1);
-    QSignalSpy indexChanged(m_core.get(), &PlayerCore::currentIndexChanged);
+    muzaiten::test::NativeSignalSpy indexChanged(m_core.get()->currentIndexChanged);
 
     m_core->removeRows({-1, 1, 99});
 
@@ -519,7 +518,7 @@ void PlayerCoreTest::removingOtherRowDoesNotRepresentCurrentTrack()
 {
     m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
     m_core->playAt(1);
-    QSignalSpy represented(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy represented(m_core.get()->currentTrackChanged);
 
     m_core->removeRows({0});
 
@@ -532,7 +531,7 @@ void PlayerCoreTest::clearKeepingCurrentDoesNotRepresentCurrentTrack()
 {
     m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
     m_core->playAt(1);
-    QSignalSpy represented(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy represented(m_core.get()->currentTrackChanged);
 
     m_core->clearKeepingCurrent();
 
@@ -550,7 +549,7 @@ void PlayerCoreTest::unresolvableTrackSkipsWithoutLeavingOldAudio()
     });
     m_core->playAt(0);
 
-    QSignalSpy unresolvable(m_core.get(), &PlayerCore::trackUnresolvable);
+    muzaiten::test::NativeSignalSpy unresolvable(m_core.get()->trackUnresolvable);
     m_core->playAt(1);
 
     QCOMPARE(unresolvable.count(), 1);
@@ -620,8 +619,8 @@ void PlayerCoreTest::gaplessAdvanceMovesIndexWithoutReveal()
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->playAt(0);
 
-    QSignalSpy indexChanged(m_core.get(), &PlayerCore::currentIndexChanged);
-    QSignalSpy started(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy indexChanged(m_core.get()->currentIndexChanged);
+    muzaiten::test::NativeSignalSpy started(m_core.get()->currentTrackChanged);
     emit m_backend->preparedTrackStarted();
 
     QCOMPARE(m_core->queueIndex(), 1);
@@ -656,7 +655,7 @@ void PlayerCoreTest::trackFinishedEmittedOnBackendFinish()
     m_core->resetQueue(makeTracks({"/a", "/b"}), 0, 1);
     m_core->playAt(0);
 
-    QSignalSpy finished(m_core.get(), &PlayerCore::trackFinished);
+    muzaiten::test::NativeSignalSpy finished(m_core.get()->trackFinished);
     emit m_backend->finished();   // /a played out; auto-advance to /b
 
     QCOMPARE(finished.count(), 1);
@@ -675,7 +674,7 @@ void PlayerCoreTest::trackFinishedEmittedOnGaplessAdvance()
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->playAt(0);
 
-    QSignalSpy finished(m_core.get(), &PlayerCore::trackFinished);
+    muzaiten::test::NativeSignalSpy finished(m_core.get()->trackFinished);
     emit m_backend->preparedTrackStarted();   // gapless takeover; finished() never fires
 
     QCOMPARE(finished.count(), 1);
@@ -687,7 +686,7 @@ void PlayerCoreTest::backendFinishMarksNonGaplessAdvanceAutomatic()
 {
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->playAt(0);
-    QSignalSpy indexChanged(m_core.get(), &PlayerCore::currentIndexChanged);
+    muzaiten::test::NativeSignalSpy indexChanged(m_core.get()->currentIndexChanged);
 
     emit m_backend->finished();
 
@@ -735,9 +734,9 @@ void PlayerCoreTest::metadataPatchUpdatesRowsWithoutQueueReset()
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->playAt(0);
 
-    QSignalSpy queueReset(m_core.get(), &PlayerCore::queueChanged);
-    QSignalSpy rowsChanged(m_core.get(), &PlayerCore::queueTracksChanged);
-    QSignalSpy currentUpdated(m_core.get(), &PlayerCore::currentTrackUpdated);
+    muzaiten::test::NativeSignalSpy queueReset(m_core.get()->queueChanged);
+    muzaiten::test::NativeSignalSpy rowsChanged(m_core.get()->queueTracksChanged);
+    muzaiten::test::NativeSignalSpy currentUpdated(m_core.get()->currentTrackUpdated);
 
     Track patched = makeTrack(QStringLiteral("/b"));
     patched.title = QStringLiteral("patched b");
@@ -765,9 +764,9 @@ void PlayerCoreTest::missingPatchUpdatesRowsWithoutQueueReset()
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->playAt(0);
 
-    QSignalSpy queueReset(m_core.get(), &PlayerCore::queueChanged);
-    QSignalSpy rowsChanged(m_core.get(), &PlayerCore::queueTracksChanged);
-    QSignalSpy currentUpdated(m_core.get(), &PlayerCore::currentTrackUpdated);
+    muzaiten::test::NativeSignalSpy queueReset(m_core.get()->queueChanged);
+    muzaiten::test::NativeSignalSpy rowsChanged(m_core.get()->queueTracksChanged);
+    muzaiten::test::NativeSignalSpy currentUpdated(m_core.get()->currentTrackUpdated);
 
     m_core->markTracksMissing({QStringLiteral("/a"), QStringLiteral("/b")});
 
@@ -979,7 +978,7 @@ void PlayerCoreTest::previousAndDirectJumpEmitNavigationSignal()
 
     // The signal fires before the outgoing track's play event is finalized so
     // telemetry can classify Back as navigation rather than rejection.
-    QSignalSpy navigation(m_core.get(), &PlayerCore::aboutToNavigateWithoutRejecting);
+    muzaiten::test::NativeSignalSpy navigation(m_core.get()->aboutToNavigateWithoutRejecting);
     m_core->previous();
     QCOMPARE(navigation.count(), 1);
     m_core->next();
@@ -1001,8 +1000,8 @@ void PlayerCoreTest::libraryShuffleInjectsLibraryTrack()
     // A library injection is the player's own pick, not a user edit: it must
     // announce itself via aboutToInjectLibraryTrack so a playlist-backed queue
     // can keep it queue-only, and must NOT fire the user-add aboutToAddTracks.
-    QSignalSpy injected(m_core.get(), &PlayerCore::aboutToInjectLibraryTrack);
-    QSignalSpy userAdd(m_core.get(), &PlayerCore::aboutToAddTracks);
+    muzaiten::test::NativeSignalSpy injected(m_core.get()->aboutToInjectLibraryTrack);
+    muzaiten::test::NativeSignalSpy userAdd(m_core.get()->aboutToAddTracks);
 
     m_core->next();
     QCOMPARE(m_core->queue().size(), 3);
@@ -1026,8 +1025,8 @@ void PlayerCoreTest::radioShuffleAtPercent100InjectsRadioProviderTrack()
     m_core->setRadioShufflePercent(100);
     m_core->playAt(0);
 
-    QSignalSpy injected(m_core.get(), &PlayerCore::aboutToInjectLibraryTrack);
-    QSignalSpy userAdd(m_core.get(), &PlayerCore::aboutToAddTracks);
+    muzaiten::test::NativeSignalSpy injected(m_core.get()->aboutToInjectLibraryTrack);
+    muzaiten::test::NativeSignalSpy userAdd(m_core.get()->aboutToAddTracks);
 
     m_core->next();
     QVERIFY(radioCalls > 0);
@@ -1090,8 +1089,8 @@ void PlayerCoreTest::dsdTakeoverDefersThenStartsNatively()
         }
         return plan;
     });
-    QSignalSpy requested(m_core.get(), &PlayerCore::dsdTakeoverRequested);
-    QSignalSpy started(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy requested(m_core.get()->dsdTakeoverRequested);
+    muzaiten::test::NativeSignalSpy started(m_core.get()->currentTrackChanged);
 
     m_core->playAt(0);
 
@@ -1178,8 +1177,8 @@ void PlayerCoreTest::declinedDsdSkipsContiguousBlockUntilPlaybackStarts()
         }
         return plan;
     });
-    QSignalSpy requested(m_core.get(), &PlayerCore::dsdTakeoverRequested);
-    QSignalSpy skipped(m_core.get(), &PlayerCore::trackStartSkipped);
+    muzaiten::test::NativeSignalSpy requested(m_core.get()->dsdTakeoverRequested);
+    muzaiten::test::NativeSignalSpy skipped(m_core.get()->trackStartSkipped);
 
     m_core->playAt(0);
     m_core->resolveDsdTakeover(false);
@@ -1236,7 +1235,7 @@ void PlayerCoreTest::stopAfterDeadlineExpiresAfterShortDuration()
     m_core->resetQueue(makeTracks({"/a"}));
     m_core->playAt(0);
     m_backend->positionMs = 321;
-    QSignalSpy triggered(m_core.get(), &PlayerCore::stopAfterTriggered);
+    muzaiten::test::NativeSignalSpy triggered(m_core.get()->stopAfterTriggered);
 
     m_core->armStopAfterDuration(std::chrono::milliseconds{1100});
     QTest::qWait(100);
@@ -1307,7 +1306,7 @@ void PlayerCoreTest::stopAfterReplacementAfterFinalConditionDoesNotTrigger()
     m_core->playAt(0);
     m_core->armStopAfterCompletions(1);
     m_backend->commitOnStabilize = true;
-    QSignalSpy triggered(m_core.get(), &PlayerCore::stopAfterTriggered);
+    muzaiten::test::NativeSignalSpy triggered(m_core.get()->stopAfterTriggered);
 
     m_core->armStopAfterCompletions(3);
 
@@ -1401,8 +1400,8 @@ void PlayerCoreTest::stopAfterFinalGaplessAdvancePausesActualRow()
 {
     m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
     m_core->playAt(0);
-    QSignalSpy currentChanged(m_core.get(), &PlayerCore::currentTrackChanged);
-    QSignalSpy triggered(m_core.get(), &PlayerCore::stopAfterTriggered);
+    muzaiten::test::NativeSignalSpy currentChanged(m_core.get()->currentTrackChanged);
+    muzaiten::test::NativeSignalSpy triggered(m_core.get()->stopAfterTriggered);
 
     m_core->armStopAfterCompletions(1);
     emit m_backend->preparedTrackStarted();
@@ -1431,7 +1430,7 @@ void PlayerCoreTest::stagedStartResumesStoppedSourceViaToggle()
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->playAt(0);
     m_backend->loadPausedLeavesStopped = true;
-    QSignalSpy currentChanged(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy currentChanged(m_core.get()->currentTrackChanged);
 
     m_core->armStopAfterCompletions(1);
     emit m_backend->finished();
@@ -1452,7 +1451,7 @@ void PlayerCoreTest::stagedStartResumesStoppedSourceViaToggle()
 void PlayerCoreTest::pausedSilentStartDoesNotNotifyOnPlay()
 {
     m_core->resetQueue(makeTracks({"/a"}));
-    QSignalSpy currentChanged(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy currentChanged(m_core.get()->currentTrackChanged);
 
     m_core->playAt(0, /*notifyScrobbler=*/false, /*startPaused=*/true);
     QCOMPARE(currentChanged.count(), 1);
@@ -1470,7 +1469,7 @@ void PlayerCoreTest::stagedStartSurvivesQueuePreservingMutations()
 {
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->playAt(0);
-    QSignalSpy currentChanged(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy currentChanged(m_core.get()->currentTrackChanged);
 
     m_core->armStopAfterCompletions(1);
     emit m_backend->finished();
@@ -1501,7 +1500,7 @@ void PlayerCoreTest::resetQueueChangedCurrentClearsStagedStart()
 {
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->playAt(0);
-    QSignalSpy currentChanged(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy currentChanged(m_core.get()->currentTrackChanged);
 
     m_core->armStopAfterCompletions(1);
     emit m_backend->finished();
@@ -1516,8 +1515,8 @@ void PlayerCoreTest::resetQueueChangedCurrentClearsStagedStart()
 
 void PlayerCoreTest::queueResetEmitsOnceOnlyForReset()
 {
-    QSignalSpy resetSpy(m_core.get(), &PlayerCore::queueReset);
-    QSignalSpy changedSpy(m_core.get(), &PlayerCore::queueChanged);
+    muzaiten::test::NativeSignalSpy resetSpy(m_core.get()->queueReset);
+    muzaiten::test::NativeSignalSpy changedSpy(m_core.get()->queueChanged);
 
     m_core->resetQueue(makeTracks({QStringLiteral("/a")}));
     QCOMPARE(resetSpy.count(), 1);
@@ -1539,7 +1538,7 @@ void PlayerCoreTest::stopAfterOrdinaryPauseResumeDoesNotDuplicateNotification()
 {
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->playAt(0);
-    QSignalSpy currentChanged(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy currentChanged(m_core.get()->currentTrackChanged);
 
     m_core->togglePlayPause();
     m_core->togglePlayPause();
@@ -1552,7 +1551,7 @@ void PlayerCoreTest::stopAfterManualNavigationClearsStagedNotification()
 {
     m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
     m_core->playAt(0);
-    QSignalSpy currentChanged(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy currentChanged(m_core.get()->currentTrackChanged);
 
     m_core->armStopAfterCompletions(1);
     emit m_backend->finished();
@@ -1605,7 +1604,7 @@ void PlayerCoreTest::stopAfterLateSuppressionCommitsPreparedShuffleRow()
     m_core->setShuffleMode(ShuffleMode::Queue);
     m_core->playAt(2);
     m_backend->commitOnSuppression = true;
-    QSignalSpy triggered(m_core.get(), &PlayerCore::stopAfterTriggered);
+    muzaiten::test::NativeSignalSpy triggered(m_core.get()->stopAfterTriggered);
 
     m_core->armStopAfterCompletions(1);
 
@@ -1641,7 +1640,7 @@ void PlayerCoreTest::stopAfterFinalRepeatOneStagesCurrentRow()
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->setRepeatMode(RepeatMode::One);
     m_core->playAt(0);
-    QSignalSpy triggered(m_core.get(), &PlayerCore::stopAfterTriggered);
+    muzaiten::test::NativeSignalSpy triggered(m_core.get()->stopAfterTriggered);
     const int stopsBefore = m_backend->stopCalls;
 
     m_core->armStopAfterCompletions(1);
@@ -1666,7 +1665,7 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExistingRow()
     for (const Track &track : m_core->queue()) {
         queueBefore.push_back(track.path);
     }
-    QSignalSpy currentChanged(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy currentChanged(m_core.get()->currentTrackChanged);
     const int outputModesBefore = m_backend->outputModes.size();
 
     m_core->armStopAfterCompletions(1);
@@ -1922,7 +1921,7 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExtensionRow()
     const QString extension = MediaRef{QStringLiteral("example.provider"), QStringLiteral("next")}.toUri();
     m_core->resetQueue({makeTrack("/a"), makeTrack(extension)});
     m_core->playAt(0);
-    QSignalSpy currentChanged(m_core.get(), &PlayerCore::currentTrackChanged);
+    muzaiten::test::NativeSignalSpy currentChanged(m_core.get()->currentTrackChanged);
 
     m_core->armStopAfterCompletions(1);
     emit m_backend->finished();
@@ -2030,7 +2029,7 @@ void PlayerCoreTest::stopAfterFinalCompletionRejectsDsdTakeoverPlan()
         return plan;
     });
     m_core->playAt(0);
-    QSignalSpy requested(m_core.get(), &PlayerCore::dsdTakeoverRequested);
+    muzaiten::test::NativeSignalSpy requested(m_core.get()->dsdTakeoverRequested);
     const int stopsBefore = m_backend->stopCalls;
 
     m_core->armStopAfterCompletions(1);
@@ -2097,7 +2096,7 @@ void PlayerCoreTest::radioMidQueueAdvancesLinearly()
     m_core->setRadioActive(true);
     m_core->playAt(0);
 
-    QSignalSpy injected(m_core.get(), &PlayerCore::aboutToInjectLibraryTrack);
+    muzaiten::test::NativeSignalSpy injected(m_core.get()->aboutToInjectLibraryTrack);
     emit m_backend->preparedTrackStarted();
 
     QCOMPARE(m_core->queueIndex(), 1);
@@ -2123,7 +2122,7 @@ void PlayerCoreTest::radioManualAppendMidQueueAdvancesBeforeProvider()
     m_core->appendTracks(makeTracks({"/manual"}));
     radioCalls = 0;
 
-    QSignalSpy injected(m_core.get(), &PlayerCore::aboutToInjectLibraryTrack);
+    muzaiten::test::NativeSignalSpy injected(m_core.get()->aboutToInjectLibraryTrack);
     emit m_backend->finished();
 
     QCOMPARE(m_core->queueIndex(), 1);
@@ -2151,8 +2150,8 @@ void PlayerCoreTest::radioAtEndInjectsProviderPickOnAutoAdvance()
     m_core->setRadioActive(true);
     m_core->playAt(0);
 
-    QSignalSpy injected(m_core.get(), &PlayerCore::aboutToInjectLibraryTrack);
-    QSignalSpy userAdd(m_core.get(), &PlayerCore::aboutToAddTracks);
+    muzaiten::test::NativeSignalSpy injected(m_core.get()->aboutToInjectLibraryTrack);
+    muzaiten::test::NativeSignalSpy userAdd(m_core.get()->aboutToAddTracks);
     emit m_backend->finished();
 
     QCOMPARE(m_core->queue().size(), 2);
@@ -2174,7 +2173,7 @@ void PlayerCoreTest::radioAtEndInjectsProviderPickOnManualNext()
     m_core->setRadioActive(true);
     m_core->playAt(0);
 
-    QSignalSpy injected(m_core.get(), &PlayerCore::aboutToInjectLibraryTrack);
+    muzaiten::test::NativeSignalSpy injected(m_core.get()->aboutToInjectLibraryTrack);
     m_core->next();
 
     QCOMPARE(m_core->queue().size(), 2);
@@ -2632,7 +2631,7 @@ void PlayerCoreTest::preparedPullYieldsToMissingTrack()
     QCOMPARE(proposed, (QStringList{"/lib-1", "/lib-2", "/lib-3"}));
 
     vanished.insert(QStringLiteral("/lib-3"));
-    QSignalSpy unresolvable(m_core.get(), &PlayerCore::trackUnresolvable);
+    muzaiten::test::NativeSignalSpy unresolvable(m_core.get()->trackUnresolvable);
     endTrackNaturally();
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-4"));
     QCOMPARE(unresolvable.count(), 0);
@@ -2810,13 +2809,12 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setRadioActive(false);
         m_core->setRadioProvider({});
         int finishedSignals = 0;
-        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
-            [this, &finishedSignals](const Track &) {
+        auto conn = m_core->trackFinished.connectScoped([this, &finishedSignals](const Track &) {
                 ++finishedSignals;
                 m_core->removeRows({1});
             });
         emit m_backend->preparedTrackStarted();
-        disconnect(conn);
+        conn.disconnect();
 
         QCOMPARE(finishedSignals, 1);
         QCOMPARE(m_core->queue().size(), 1);
@@ -2845,12 +2843,11 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
 
         m_core->setRadioActive(false);
         m_core->setRadioProvider({});
-        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
-            [this](const Track &) {
+        auto conn = m_core->trackFinished.connectScoped([this](const Track &) {
                 m_core->resetQueue(makeTracks({"/x"}));
             });
         emit m_backend->preparedTrackStarted();
-        disconnect(conn);
+        conn.disconnect();
 
         QCOMPARE(m_core->queue().size(), 1);
         QCOMPARE(m_core->queue().first().path, QStringLiteral("/x"));
@@ -2875,13 +2872,12 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
 
         m_core->setRadioActive(false);
         m_core->setRadioProvider({});
-        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
-            [this](const Track &) {
+        auto conn = m_core->trackFinished.connectScoped([this](const Track &) {
                 m_core->resetQueue(makeTracks({"/x"}));
                 m_core->playAt(0);
             });
         emit m_backend->preparedTrackStarted();
-        disconnect(conn);
+        conn.disconnect();
 
         QCOMPARE(m_core->queue().size(), 1);
         QCOMPARE(m_core->queueIndex(), 0);
@@ -2906,8 +2902,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
 
         int finishedSignals = 0;
-        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
-            [this, &finishedSignals](const Track &) {
+        auto conn = m_core->trackFinished.connectScoped([this, &finishedSignals](const Track &) {
                 ++finishedSignals;
                 m_core->resetQueue(makeTracks({"/x", "/y"}), 0);
             });
@@ -2918,7 +2913,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         } else {
             emit m_backend->finished();
         }
-        disconnect(conn);
+        conn.disconnect();
 
         QCOMPARE(finishedSignals, 1);
         QCOMPARE(m_core->queue().size(), 2);
@@ -2982,13 +2977,12 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         QVERIFY(resolver.releasedLeases.isEmpty());
 
         int finishedSignals = 0;
-        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
-            [this, &finishedSignals](const Track &) {
+        auto conn = m_core->trackFinished.connectScoped([this, &finishedSignals](const Track &) {
                 ++finishedSignals;
                 m_core->resetQueue(makeTracks({"/x", "/y"}), 0);
             });
         emit m_backend->finished();
-        disconnect(conn);
+        conn.disconnect();
 
         QCOMPARE(finishedSignals, 1);
         QCOMPARE(m_core->queueIndex(), 0);
@@ -3010,13 +3004,12 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         QVERIFY(resolver.releasedLeases.isEmpty());
 
         const QString extUri2 = MediaRef{QStringLiteral("example.provider"), QStringLiteral("next2")}.toUri();
-        const auto connPlay = connect(m_core.get(), &PlayerCore::trackFinished, this,
-            [this, extUri2](const Track &) {
+        auto connPlay = m_core->trackFinished.connectScoped([this, extUri2](const Track &) {
                 m_core->resetQueue(makeTracks({"/x", extUri2}), 0);
                 m_core->playAt(0);
             });
         emit m_backend->finished();
-        disconnect(connPlay);
+        connPlay.disconnect();
 
         QCOMPARE(m_core->queueIndex(), 0);
         QCOMPARE(m_core->currentTrack().path, QStringLiteral("/x"));
@@ -3053,12 +3046,11 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
 
         m_core->setRadioActive(false);
         m_core->setRadioProvider({});
-        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
-            [this](const Track &) {
+        auto conn = m_core->trackFinished.connectScoped([this](const Track &) {
                 m_core->appendTracks(makeTracks({"/lib"}));
             });
         emit m_backend->preparedTrackStarted();
-        disconnect(conn);
+        conn.disconnect();
 
         QStringList queuePaths;
         for (const Track &t : m_core->queue()) queuePaths.push_back(t.path);
@@ -3415,10 +3407,9 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         resolver.releasedLeaseIds.clear();
         QStringList committed;
         QVector<PlaybackSessionEvent> sessionEvents;
-        const QMetaObject::Connection eventConn = QObject::connect(
-            m_core.get(), &PlayerCore::playbackSessionEvent,
+        auto eventConn = m_core->playbackSessionEvent.connectScoped(
             [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
-        const auto disconnectEvents = qScopeGuard([&] { QObject::disconnect(eventConn); });
+        const auto disconnectEvents = qScopeGuard([&] { eventConn.disconnect(); });
 
         const QVector<Track> candidates = {extTrack(QStringLiteral("replace-mid-admit"))};
         m_core->resetQueue(makeTracks({"/seed"}));
@@ -3473,10 +3464,9 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         resolver.releasedLeaseIds.clear();
         QStringList committed;
         QVector<PlaybackSessionEvent> sessionEvents;
-        const QMetaObject::Connection eventConn = QObject::connect(
-            m_core.get(), &PlayerCore::playbackSessionEvent,
+        auto eventConn = m_core->playbackSessionEvent.connectScoped(
             [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
-        const auto disconnectEvents = qScopeGuard([&] { QObject::disconnect(eventConn); });
+        const auto disconnectEvents = qScopeGuard([&] { eventConn.disconnect(); });
 
         const QVector<Track> candidates = {extTrack(QStringLiteral("queue-edit-mid-admit"))};
         m_core->resetQueue(makeTracks({"/seed"}));
@@ -3532,10 +3522,9 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         resolver.admitRequests.clear();
         resolver.releasedLeaseIds.clear();
         QVector<PlaybackSessionEvent> sessionEvents;
-        const QMetaObject::Connection eventConn = QObject::connect(
-            m_core.get(), &PlayerCore::playbackSessionEvent,
+        auto eventConn = m_core->playbackSessionEvent.connectScoped(
             [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
-        const auto disconnectEvents = qScopeGuard([&] { QObject::disconnect(eventConn); });
+        const auto disconnectEvents = qScopeGuard([&] { eventConn.disconnect(); });
 
         const QVector<Track> candidates = {extTrack(QStringLiteral("commit-refused"))};
         m_core->resetQueue(makeTracks({"/seed"}));
@@ -3582,10 +3571,9 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         resolver.admitRequests.clear();
         resolver.releasedLeaseIds.clear();
         QVector<PlaybackSessionEvent> sessionEvents;
-        const QMetaObject::Connection eventConn = QObject::connect(
-            m_core.get(), &PlayerCore::playbackSessionEvent,
+        auto eventConn = m_core->playbackSessionEvent.connectScoped(
             [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
-        const auto disconnectEvents = qScopeGuard([&] { QObject::disconnect(eventConn); });
+        const auto disconnectEvents = qScopeGuard([&] { eventConn.disconnect(); });
 
         const QVector<Track> candidates = {extTrack(QStringLiteral("superseded-admit-fail"))};
         m_core->resetQueue(makeTracks({"/seed"}));
@@ -3631,10 +3619,9 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         resolver.admitRequests.clear();
         resolver.releasedLeaseIds.clear();
         QVector<PlaybackSessionEvent> sessionEvents;
-        const QMetaObject::Connection eventConn = QObject::connect(
-            m_core.get(), &PlayerCore::playbackSessionEvent,
+        auto eventConn = m_core->playbackSessionEvent.connectScoped(
             [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
-        const auto disconnectEvents = qScopeGuard([&] { QObject::disconnect(eventConn); });
+        const auto disconnectEvents = qScopeGuard([&] { eventConn.disconnect(); });
 
         const QVector<Track> candidates = {extTrack(QStringLiteral("resolver-removed-on-index"))};
         m_core->resetQueue(makeTracks({"/seed"}));
@@ -3659,17 +3646,14 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         QVERIFY(!startedSessionId.isEmpty());
 
         bool detachedInIndexSignal = false;
-        const QMetaObject::Connection indexConn = QObject::connect(
-            m_core.get(), &PlayerCore::currentIndexChanged, m_core.get(),
-            [this, &detachedInIndexSignal](int index, bool) {
+        auto indexConn = m_core->currentIndexChanged.connectScoped([this, &detachedInIndexSignal](int index, bool) {
                 if (index == 1 && !detachedInIndexSignal) {
                     detachedInIndexSignal = true;
                     m_core->setMediaResolver(nullptr);
                 }
-            },
-            Qt::DirectConnection);
+            });
         const auto restoreResolver = qScopeGuard([&] {
-            QObject::disconnect(indexConn);
+            indexConn.disconnect();
             m_core->setMediaResolver(&resolver);
         });
 
@@ -3707,9 +3691,7 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
 
         QString secondSessionId;
         QVector<PlaybackSessionEvent> events;
-        const QMetaObject::Connection conn = QObject::connect(
-            &tracker, &PlaybackSessionTracker::eventReady, &tracker,
-            [&](const PlaybackSessionEvent &ev) {
+        auto conn = tracker.eventReady.connectScoped([&](const PlaybackSessionEvent &ev) {
                 events.push_back(ev);
                 if (ev.sessionId == firstStart.sessionId
                     && ev.kind == PlaybackSessionEvent::Kind::Ended
@@ -3719,9 +3701,8 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
                     secondSessionId = secondStart.sessionId;
                     tracker.publishDurableStart(secondStart);
                 }
-            },
-            Qt::DirectConnection);
-        const auto disconnectTracker = qScopeGuard([&] { QObject::disconnect(conn); });
+            });
+        const auto disconnectTracker = qScopeGuard([&] { conn.disconnect(); });
 
         tracker.settleAdmittedStart(firstStart, PlaybackSessionEvent::EndReason::Replaced);
         QVERIFY(!secondSessionId.isEmpty());
@@ -3830,7 +3811,7 @@ void PlayerCoreTest::dsdTakeoverAcceptanceRevalidatesPathBeforeCommit()
         QCOMPARE(m_core->queue().size(), 1);
         QVERIFY(committed.isEmpty());
 
-        QSignalSpy unresolvableSpy(m_core.get(), &PlayerCore::trackUnresolvable);
+        muzaiten::test::NativeSignalSpy unresolvableSpy(m_core.get()->trackUnresolvable);
         dsdResolvable = false;
         m_core->resolveDsdTakeover(true);
 
@@ -4105,7 +4086,7 @@ void PlayerCoreTest::extensionStreamResolveBackfillsMetadataAndDoesNotEmitOnRati
 
     BackfillMediaResolver resolver;
     m_core->setMediaResolver(&resolver);
-    QSignalSpy backfillSpy(m_core.get(), &PlayerCore::extensionTrackMetadataBackfilled);
+    muzaiten::test::NativeSignalSpy backfillSpy(m_core.get()->extensionTrackMetadataBackfilled);
 
     Track ext;
     ext.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("vid-bf-1")}.toUri();
@@ -4153,7 +4134,7 @@ void PlayerCoreTest::mergeExtensionTrackMetadataBackfillsDatesArtAndRatingsInPla
     t2.effectiveRating0To100 = Rating::unset;
 
     m_core->resetQueue({t1, t2});
-    QSignalSpy changedSpy(m_core.get(), &PlayerCore::queueTracksChanged);
+    muzaiten::test::NativeSignalSpy changedSpy(m_core.get()->queueTracksChanged);
 
     Track upd1;
     upd1.path = t1.path;
@@ -4241,10 +4222,10 @@ void PlayerCoreTest::startResolvedTrackBackfillSurvivesQueueDetachAndSnapshotRel
     // synchronously inside the signal handlers so the old QList buffer is freed
     // before setSourceIdentity() runs.
     QVector<Track> snapshotQueue = m_core->queue();
-    connect(m_core.get(), &PlayerCore::queueTracksChanged, this, [&](const QVector<int> &) {
+    m_core->queueTracksChanged.connect([&](const QVector<int> &) {
         snapshotQueue = m_core->queue();
     });
-    connect(m_core.get(), &PlayerCore::currentTrackChanged, this, [&](const Track &, bool) {
+    m_core->currentTrackChanged.connect([&](const Track &, bool) {
         snapshotQueue = m_core->queue();
     });
 
@@ -4319,9 +4300,9 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
         makeRow(QString(), QStringLiteral("like")),
     });
 
-    QSignalSpy rowsSpy(m_core.get(), &PlayerCore::queueTracksChanged);
-    QSignalSpy backfillSpy(m_core.get(), &PlayerCore::extensionTrackMetadataBackfilled);
-    QSignalSpy updatedSpy(m_core.get(), &PlayerCore::currentTrackUpdated);
+    muzaiten::test::NativeSignalSpy rowsSpy(m_core.get()->queueTracksChanged);
+    muzaiten::test::NativeSignalSpy backfillSpy(m_core.get()->extensionTrackMetadataBackfilled);
+    muzaiten::test::NativeSignalSpy updatedSpy(m_core.get()->currentTrackUpdated);
 
     // 1. Fresh indifferent observation from media.resolve on conn-B replaces conn-B rows only;
     //    conn-A and unpinned occurrences stay untouched and never have their connection ID rewritten.
@@ -4610,7 +4591,7 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         resolver.routesByPath.insert(t1.path, blockedRoute);
         m_core->resetQueue({t0, t1, t2}, 0, 2);
         QCOMPARE(m_core->playNextInsertIndex(), 2);
-        QSignalSpy blockedSpy(m_core.get(), &PlayerCore::trackStartBlocked);
+        muzaiten::test::NativeSignalSpy blockedSpy(m_core.get()->trackStartBlocked);
         m_core->appendAndPlay(t1);
         QCOMPARE(blockedSpy.count(), 1);
         QCOMPARE(m_core->queueIndex(), 0);
@@ -4628,8 +4609,8 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         m_core->playAt(1, true, false, true);
         QCOMPARE(m_core->queueIndex(), 1);
         resolver.routesByPath.insert(t0.path, blockedRoute);
-        QSignalSpy blockedSpy(m_core.get(), &PlayerCore::trackStartBlocked);
-        QSignalSpy navSpy(m_core.get(), &PlayerCore::aboutToNavigateWithoutRejecting);
+        muzaiten::test::NativeSignalSpy blockedSpy(m_core.get()->trackStartBlocked);
+        muzaiten::test::NativeSignalSpy navSpy(m_core.get()->aboutToNavigateWithoutRejecting);
         m_core->previous();
         m_core->previous();
         QCOMPARE(blockedSpy.count(), 2);
@@ -4678,11 +4659,11 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
             });
         m_core->setRadioActive(true);
         QVector<PlaybackSessionEvent> events;
-        connect(m_core.get(), &PlayerCore::playbackSessionEvent, this, [&](const PlaybackSessionEvent &ev) {
+        m_core->playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) {
             events.push_back(ev);
         });
-        QSignalSpy blockedSpy(m_core.get(), &PlayerCore::trackStartBlocked);
-        QSignalSpy skippedSpy(m_core.get(), &PlayerCore::trackStartSkipped);
+        muzaiten::test::NativeSignalSpy blockedSpy(m_core.get()->trackStartBlocked);
+        muzaiten::test::NativeSignalSpy skippedSpy(m_core.get()->trackStartSkipped);
         m_core->playAt(0, true, false, false);
         m_core->next();
         QCOMPARE(resolver.pending.size(), 1);
@@ -5040,7 +5021,7 @@ void PlayerCoreTest::artworkCompletionMatchesOnlyProvenAccountAndRequestedRef()
     const ExtensionTrackOwnerKey owner{old.path, ExtensionCatalogue::ObservationScope::Account,
                                         ext.id, ext.activeConnectionId};
     const QString digest(64, u'a');
-    QSignalSpy rows(m_core.get(), &PlayerCore::queueTracksChanged);
+    muzaiten::test::NativeSignalSpy rows(m_core.get()->queueTracksChanged);
     QVERIFY(m_core->updateExtensionArtwork(owner, {Digest, old.extensionArtworkRef, {}, digest, false, old.extensionAlbumKey}));
     QVERIFY(m_core->queue().at(7).extensionArtworkSha256.isEmpty());
     QCOMPARE(rows.count(), 1);
@@ -5077,10 +5058,10 @@ void PlayerCoreTest::insertContinuationTracksPreservesPlaybackPlayNextAndUndo()
     QCOMPARE(m_core->playNextInsertIndex(), 3);
     const QString playingOcc = m_core->currentOccurrenceId();
 
-    QSignalSpy idxSpy(m_core.get(), &PlayerCore::currentIndexChanged);
-    QSignalSpy trackSpy(m_core.get(), &PlayerCore::currentTrackChanged);
-    QSignalSpy recoSpy(m_core.get(), &PlayerCore::recommendationsAdded);
-    QSignalSpy addSpy(m_core.get(), &PlayerCore::aboutToAddTracks);
+    muzaiten::test::NativeSignalSpy idxSpy(m_core.get()->currentIndexChanged);
+    muzaiten::test::NativeSignalSpy trackSpy(m_core.get()->currentTrackChanged);
+    muzaiten::test::NativeSignalSpy recoSpy(m_core.get()->recommendationsAdded);
+    muzaiten::test::NativeSignalSpy addSpy(m_core.get()->aboutToAddTracks);
     const int undoBefore = m_core->undoDepthForActor(PlayerCore::defaultActorId());
 
     // Inserting at playNextInsertIndex places continuation AFTER Play Next without absorbing it.
@@ -5186,7 +5167,7 @@ void PlayerCoreTest::stopAfterStageDefersDurableStartUntilPlay()
     const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
 
     QVector<PlaybackSessionEvent> sessionEvents;
-    connect(m_core.get(), &PlayerCore::playbackSessionEvent, this, [&](const PlaybackSessionEvent &ev) {
+    m_core->playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) {
         sessionEvents.push_back(ev);
     });
     const auto startedCount = [&] {
@@ -5272,7 +5253,7 @@ void PlayerCoreTest::pausedRowRemovalDefersDurableStartUntilPlay()
     const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
 
     QVector<PlaybackSessionEvent> sessionEvents;
-    connect(m_core.get(), &PlayerCore::playbackSessionEvent, this, [&](const PlaybackSessionEvent &ev) {
+    m_core->playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) {
         sessionEvents.push_back(ev);
     });
     const auto startedCount = [&] {

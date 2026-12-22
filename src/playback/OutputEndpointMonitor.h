@@ -1,9 +1,10 @@
 #pragma once
 
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "playback/PlaybackBackend.h"
 
 #include <QHash>
-#include <QObject>
 
 using GstDeviceProvider = struct _GstDeviceProvider;
 
@@ -11,12 +12,15 @@ using GstDeviceProvider = struct _GstDeviceProvider;
 // server's own device events. It watches sinks only, through the GStreamer
 // device provider matching the transport, so the names it reports are the ones
 // that transport's sink accepts as a target, virtual sinks included.
-class OutputEndpointMonitor final : public QObject {
-    Q_OBJECT
-
+class OutputEndpointMonitor final {
 public:
-    explicit OutputEndpointMonitor(QObject *parent = nullptr);
-    ~OutputEndpointMonitor() override;
+    explicit OutputEndpointMonitor(muzaiten::native::EventLoop *loop = nullptr);
+    ~OutputEndpointMonitor();
+
+    OutputEndpointMonitor(const OutputEndpointMonitor &) = delete;
+    OutputEndpointMonitor &operator=(const OutputEndpointMonitor &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     // The device provider serving a sink factory ("pulsesink" or
     // "pipewiresink"), or empty for sinks without addressable endpoints.
@@ -34,14 +38,15 @@ public:
     QString label(const QString &name) const { return m_endpoints.value(name); }
     QVector<OutputEndpoint> endpoints() const;
 
-signals:
-    void endpointAdded(const QString &name);
-    void endpointRemoved(const QString &name);
+    muzaiten::native::Signal<const QString &> endpointAdded;
+    muzaiten::native::Signal<const QString &> endpointRemoved;
 
 private:
     void add(const QString &name, const QString &label);
     void remove(const QString &name);
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::AliveGuard m_alive;
     GstDeviceProvider *m_provider = nullptr;
     QHash<QString, QString> m_endpoints;
     // The current run, bumped by every start() and stop(). A device event

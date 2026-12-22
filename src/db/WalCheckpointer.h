@@ -3,14 +3,12 @@
 #include "app/StoreFile.h"
 
 #include <QString>
-#include <QThread>
 
 #include <chrono>
 #include <functional>
 #include <memory>
-#include <atomic>
 
-class WalCheckpointWorker;
+class QObject;
 
 // Checkpoints WAL-mode SQLite databases from its own thread, for stores whose
 // writes run on a runtime connection with automatic checkpointing turned off. A
@@ -90,6 +88,4 @@ private:
     struct State;
     std::shared_ptr<State> m_state;
     bool m_shutdownRequested = false;
-    QThread *m_thread = nullptr;
-    WalCheckpointWorker *m_worker = nullptr;
 };

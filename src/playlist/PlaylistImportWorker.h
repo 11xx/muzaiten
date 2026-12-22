@@ -1,10 +1,10 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "native/Signal.h"
 
-// Background matcher for playlist imports. Lives on its own QThread (same
-// pattern as Search::SearchWorker): builds the search index once from the
-// library DB, then resolves a whole batch of ImportEntry rows through
+// Background matcher for playlist imports. Builds the search index once from
+// the library DB, then resolves a whole batch of ImportEntry rows through
 // PlaylistMatcher, emitting progress along the way.
 
 #include "playlist/PlaylistImport.h"
@@ -13,9 +13,10 @@
 #include "search/SearchIndex.h"
 
 #include <QMetaType>
-#include <QObject>
 #include <QString>
 #include <QVector>
+
+#include <atomic>
 
 class Database;
 
@@ -25,25 +26,25 @@ struct PlaylistImportMatch {
     PlaylistMatcher::Outcome outcome;
 };
 
-class PlaylistImportWorker : public QObject {
-    Q_OBJECT
+class PlaylistImportWorker {
 public:
-    explicit PlaylistImportWorker(StoreFile dbPath, QObject *parent = nullptr);
-    ~PlaylistImportWorker() override;
+    explicit PlaylistImportWorker(StoreFile dbPath);
+    ~PlaylistImportWorker();
 
-public slots:
-    // Builds the index on first use (kept for the worker's lifetime), then
-    // matches every entry. The library is opened read-only, and a cancelled
-    // request stops between index batches or entries without emitting.
-    // Signals carry the request generation for stale-result rejection.
+    PlaylistImportWorker(const PlaylistImportWorker &) = delete;
+    PlaylistImportWorker &operator=(const PlaylistImportWorker &) = delete;
+
+    void requestInterruption() { m_interrupted.store(true, std::memory_order_release); }
+
     void matchEntries(quint64 generation, QVector<PlaylistImport::ImportEntry> entries,
                       bool exactOnly, const PlaylistImportCancellation &cancelled);
 
-signals:
-    void progress(quint64 generation, int done, int total);
-    void matched(quint64 generation, PlaylistImportMatch result);
-    void finished(quint64 generation);
-    void error(quint64 generation, QString message);
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
+    muzaiten::native::Signal<quint64, int, int> progress;
+    muzaiten::native::Signal<quint64, PlaylistImportMatch> matched;
+    muzaiten::native::Signal<quint64> finished;
+    muzaiten::native::Signal<quint64, QString> error;
 
 private:
     bool ensureIndex(quint64 generation, const PlaylistImportCancellation &cancelled);
@@ -52,6 +53,8 @@ private:
     Search::SearchIndex m_index;
     bool m_indexBuilt = false;
     Database *m_db = nullptr;  // opened on the worker thread
+    std::atomic<bool> m_interrupted{false};
+    muzaiten::native::AliveGuard m_alive;
 };
 
 Q_DECLARE_METATYPE(PlaylistImportMatch)

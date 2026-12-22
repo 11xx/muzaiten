@@ -16,6 +16,7 @@
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QScopeGuard>
+#include "../NativeSignalSpy.h"
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -241,8 +242,8 @@ private slots:
         tracker.setClock(clock.monotonicProvider(), clock.wallProvider());
 
         QVector<PlaybackSessionEvent> events;
-        connect(&tracker, &PlaybackSessionTracker::eventReady, this,
-                [&events](const PlaybackSessionEvent &ev) { events.push_back(ev); });
+        auto trackerConn = tracker.eventReady.connectScoped(
+            [&events](const PlaybackSessionEvent &ev) { events.push_back(ev); });
 
         Track a = makeServiceTrack(QStringLiteral("clock-a"), QStringLiteral("occ-clock-a"));
         Track b = makeServiceTrack(QStringLiteral("clock-b"), QStringLiteral("occ-clock-b"));
@@ -590,9 +591,8 @@ private slots:
         m_backend->setDuration(200000);
 
         QVector<PlaybackSessionEvent> sessionEvents;
-        QObject signalScope;
-        connect(&player(), &PlayerCore::playbackSessionEvent, &signalScope,
-                [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
+        auto sessionConn = player().playbackSessionEvent.connectScoped(
+            [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
 
         Track a = makeServiceTrack(QStringLiteral("gap-a"), QStringLiteral("occ-gap-a"));
         Track b = makeServiceTrack(QStringLiteral("gap-b"), QStringLiteral("occ-gap-b"));
@@ -841,7 +841,7 @@ private slots:
         QCOMPARE(player().timebaseSnapshot().rate, 1.0);
 
         // Buffering immediately publishes rate = 0.0 without extrapolating position across clock advance.
-        QSignalSpy tbSpy(&player(), &PlayerCore::timebaseChanged);
+        muzaiten::test::NativeSignalSpy tbSpy(player().timebaseChanged);
         m_backend->setBuffering(true);
         QVERIFY(tbSpy.size() >= 1);
         const auto tbBuffering = player().timebaseSnapshot();

@@ -33,6 +33,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <optional>
 #include <thread>
 
@@ -605,7 +606,7 @@ private:
     struct PlaylistUndoHistory {
         QVector<PlaylistUndoEntry> undo, redo;
     };
-    QHash<QObject *, PlaylistImportPreview> m_playlistImportPreviews;
+    QHash<quint64, PlaylistImportPreview> m_playlistImportPreviews;
     QHash<QPair<QString, QString>, PlaylistUndoHistory> m_playlistHistory;
     QSet<QString> m_playlistEditsPending;
     void commitPlaylistImport(PlaylistImportPreview preview, const QJsonArray &overrides, IpcServer::Reply reply);
@@ -753,7 +754,13 @@ private:
     QHash<QPair<quint64, int>, LibraryReadSlot> m_libraryReadSlots;
 
     // Resident SearchWorker (lazy).
-    QThread *m_searchThread = nullptr;
+    struct SearchRunner {
+        muzaiten::native::EventLoop loop;
+        std::unique_ptr<Search::SearchWorker> worker;
+        std::jthread thread;
+        std::function<void()> onExit;
+    };
+    std::shared_ptr<SearchRunner> m_searchRunner;
     Search::SearchWorker *m_searchWorker = nullptr;
     SearchIndexState m_searchState = SearchIndexState::Cold;
     int m_indexedTracks = 0;
@@ -854,4 +861,8 @@ private:
     QString m_lastPublishedStalledOccurrence;
     QString m_lastPublishedFailedInstanceId;
     QString m_lastPublishedFailedMessage;
+    muzaiten::native::ScopedConnection m_ipcDisconnectedConn;
+    muzaiten::native::ScopedConnection m_ipcOutboundDrainedConn;
+    std::vector<muzaiten::native::ScopedConnection> m_nativeConns;
+    muzaiten::native::AliveGuard m_alive;
 };

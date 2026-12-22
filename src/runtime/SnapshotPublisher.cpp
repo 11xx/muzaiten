@@ -14,38 +14,45 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
 {
     auto *player = core.player();
     auto *backend = core.backend();
+    const auto alive = m_alive.token();
     const auto structureChanged = [this] { ++m_contentRevision; invalidatePlaylistDiff(); publish(); };
-    connect(player, &PlayerCore::queueChanged, this, structureChanged);
-    connect(player, &PlayerCore::playbackStallChanged, this, &SnapshotPublisher::publish);
-    connect(player, &PlayerCore::timebaseChanged, this, &SnapshotPublisher::publish);
-    connect(player, &PlayerCore::queueUndoStateChanged, this, &SnapshotPublisher::publish);
-    connect(player, &PlayerCore::queueReset, this, [this, structureChanged] { ++m_queueResetSerial; structureChanged(); });
-    connect(player, &PlayerCore::queueTracksChanged, this, [this] { ++m_contentRevision; publish(); });
-    connect(player, &PlayerCore::currentIndexChanged, this, [this](int, bool userInitiated) {
+    const auto pub = [this] { publish(); };
+    m_nativeConns.push_back(player->queueChanged.connectScoped(alive, structureChanged));
+    m_nativeConns.push_back(player->playbackStallChanged.connectScoped(alive, pub));
+    m_nativeConns.push_back(player->timebaseChanged.connectScoped(
+        alive, [pub](const muzaiten::TimebaseSnapshot &) { pub(); }));
+    m_nativeConns.push_back(player->queueUndoStateChanged.connectScoped(alive, pub));
+    m_nativeConns.push_back(player->queueReset.connectScoped(
+        alive, [this, structureChanged] { ++m_queueResetSerial; structureChanged(); }));
+    m_nativeConns.push_back(player->queueTracksChanged.connectScoped(
+        alive, [this](const QVector<int> &) { ++m_contentRevision; publish(); }));
+    m_nativeConns.push_back(player->currentIndexChanged.connectScoped(alive, [this](int, bool userInitiated) {
         ++m_currentIndexSerial; m_userInitiated = userInitiated; invalidatePlaylistDiff(); publish();
-    });
-    connect(player, &PlayerCore::currentTrackChanged, this, [this](const Track &, bool notify) {
+    }));
+    m_nativeConns.push_back(player->currentTrackChanged.connectScoped(alive, [this](const Track &, bool notify) {
         ++m_currentTrackSerial; m_notifyScrobbler = notify; publish();
-    });
-    connect(player, &PlayerCore::currentTrackUpdated, this, [this] {
+    }));
+    m_nativeConns.push_back(player->currentTrackUpdated.connectScoped(alive, [this](const Track &) {
         ++m_contentRevision; ++m_currentTrackUpdateSerial; publish();
-    });
-    connect(player, &PlayerCore::playbackCleared, this, [this] { ++m_currentTrackSerial; invalidatePlaylistDiff(); publish(); });
-    connect(player, &PlayerCore::playNextRangeChanged, this, [this] { invalidatePlaylistDiff(); publish(); });
-    connect(player, &PlayerCore::volumeChanged, this, &SnapshotPublisher::publish);
-    connect(player, &PlayerCore::repeatModeChanged, this, &SnapshotPublisher::publish);
-    connect(player, &PlayerCore::shuffleModeChanged, this, &SnapshotPublisher::publish);
-    connect(player, &PlayerCore::libraryShufflePercentChanged, this, &SnapshotPublisher::publish);
-    connect(player, &PlayerCore::radioShufflePercentChanged, this, &SnapshotPublisher::publish);
-    connect(player, &PlayerCore::radioActiveChanged, this, &SnapshotPublisher::publish);
-    connect(player, &PlayerCore::stopAfterChanged, this, &SnapshotPublisher::publish);
-    connect(backend, &PlaybackBackend::stateChanged, this, &SnapshotPublisher::publish);
-    connect(backend, &PlaybackBackend::positionChanged, this, &SnapshotPublisher::publish);
-    connect(backend, &PlaybackBackend::durationChanged, this, &SnapshotPublisher::publish);
-    connect(backend, &PlaybackBackend::outputStatusChanged, this, &SnapshotPublisher::publish);
-    connect(backend, &PlaybackBackend::technicalInfoChanged, this, [this](QString text) {
+    }));
+    m_nativeConns.push_back(player->playbackCleared.connectScoped(
+        alive, [this] { ++m_currentTrackSerial; invalidatePlaylistDiff(); publish(); }));
+    m_nativeConns.push_back(player->playNextRangeChanged.connectScoped(
+        alive, [this] { invalidatePlaylistDiff(); publish(); }));
+    m_nativeConns.push_back(player->volumeChanged.connectScoped(alive, [pub](double) { pub(); }));
+    m_nativeConns.push_back(player->repeatModeChanged.connectScoped(alive, [pub](RepeatMode) { pub(); }));
+    m_nativeConns.push_back(player->shuffleModeChanged.connectScoped(alive, [pub](ShuffleMode) { pub(); }));
+    m_nativeConns.push_back(player->libraryShufflePercentChanged.connectScoped(alive, [pub](int) { pub(); }));
+    m_nativeConns.push_back(player->radioShufflePercentChanged.connectScoped(alive, [pub](int) { pub(); }));
+    m_nativeConns.push_back(player->radioActiveChanged.connectScoped(alive, [pub](bool) { pub(); }));
+    m_nativeConns.push_back(player->stopAfterChanged.connectScoped(alive, pub));
+    m_nativeConns.push_back(backend->stateChanged.connectScoped(alive, [pub](PlaybackBackend::State) { pub(); }));
+    m_nativeConns.push_back(backend->positionChanged.connectScoped(alive, [pub](qint64) { pub(); }));
+    m_nativeConns.push_back(backend->durationChanged.connectScoped(alive, [pub](qint64) { pub(); }));
+    m_nativeConns.push_back(backend->outputStatusChanged.connectScoped(alive, pub));
+    m_nativeConns.push_back(backend->technicalInfoChanged.connectScoped(alive, [this](QString text) {
         m_technicalInfo = std::move(text); publish();
-    });
+    }));
     connect(core.extensionHost(), &ExtensionHost::playbackArtworkChanged, this, &SnapshotPublisher::publish);
     connect(core.scanService(), &ScanService::busyChanged, this, &SnapshotPublisher::publish);
     connect(core.analysisService(), &AnalysisService::statusChanged, this, &SnapshotPublisher::publish);

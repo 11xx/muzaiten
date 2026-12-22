@@ -1,9 +1,11 @@
 #pragma once
 
 #include "core/StreamRepresentation.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "playback/PlaybackTypes.h"
 
-#include <QObject>
+#include <QMetaType>
 #include <QVector>
 
 #include <array>
@@ -41,9 +43,7 @@ struct OutputStatus {
     bool operator==(const OutputStatus &) const = default;
 };
 
-class PlaybackBackend : public QObject {
-    Q_OBJECT
-
+class PlaybackBackend {
 public:
     enum class State {
         Stopped,
@@ -52,17 +52,15 @@ public:
         Buffering,
         Error
     };
-    Q_ENUM(State)
 
     // How the next play()/loadPaused() renders audio. NativeDsd builds a
     // dedicated DSD-passthrough pipeline straight to the DAC (bit-perfect);
-    // Normal uses the ordinary decode path (incl. live DSD→PCM). Sticky until
+    // Normal uses the ordinary decode path (incl. live DSD->PCM). Sticky until
     // changed via setOutputMode().
     enum class OutputMode { Normal, NativeDsd };
-    Q_ENUM(OutputMode)
 
     // What DSD playback the backend can actually do given the installed plugins.
-    // Independent flags: a system may decode DSD→PCM, pass DSD through natively,
+    // Independent flags: a system may decode DSD->PCM, pass DSD through natively,
     // both, or neither. Lets the orchestration warn precisely about what's
     // missing instead of silently failing on a DSD track.
     struct DsdSupport {
@@ -70,12 +68,13 @@ public:
         bool pcmDecode = false;
     };
 
-    explicit PlaybackBackend(QObject *parent = nullptr)
-        : QObject(parent)
-    {
-    }
+    PlaybackBackend() = default;
+    virtual ~PlaybackBackend() = default;
 
-    ~PlaybackBackend() override = default;
+    PlaybackBackend(const PlaybackBackend &) = delete;
+    PlaybackBackend &operator=(const PlaybackBackend &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     // Polling requests a short period of analysis of the playing output.
     // A silent frame is available with zero levels. An unavailable frame
@@ -246,6 +245,7 @@ public:
     }
 
 protected:
+    void invalidateAlive() noexcept { m_alive.invalidate(); }
     void noteTransportRequest() { ++m_transportRequests; }
     bool serviceSourceMayOpen(const QString &url) const { return m_serviceSourceCheck && m_serviceSourceCheck(url); }
     std::optional<quint64> beginServiceRead(const QString &url) const
@@ -258,29 +258,30 @@ protected:
     }
     ServiceClock serviceClock() const { return m_serviceClock; }
 
-signals:
-    void firstAudioRendered(quint64 attempt);
-    void serviceOpeningReady(const QString &key);
-    void stateChanged(PlaybackBackend::State state);
-    void positionChanged(qint64 positionMs);
-    void durationChanged(qint64 durationMs);
-    void aboutToNeedNext();
-    void preparedTrackStarted();
-    void serviceHandoffInterrupted(const char *reason);
-    void finished();
-    void errorOccurred(QString message);
-    void serviceDeliveryStalled(bool started);
-    void serviceContinuationStalled(bool terminal = false);
-    void serviceSourceOpenBlocked(qint64 positionMs, bool playing);
-    void technicalInfoChanged(QString text);
-    void outputStatusChanged();
+public:
+    muzaiten::native::Signal<quint64> firstAudioRendered;
+    muzaiten::native::Signal<const QString &> serviceOpeningReady;
+    muzaiten::native::Signal<State> stateChanged;
+    muzaiten::native::Signal<qint64> positionChanged;
+    muzaiten::native::Signal<qint64> durationChanged;
+    muzaiten::native::Signal<> aboutToNeedNext;
+    muzaiten::native::Signal<> preparedTrackStarted;
+    muzaiten::native::Signal<const char *> serviceHandoffInterrupted;
+    muzaiten::native::Signal<> finished;
+    muzaiten::native::Signal<QString> errorOccurred;
+    muzaiten::native::Signal<bool> serviceDeliveryStalled;
+    muzaiten::native::Signal<bool> serviceContinuationStalled;
+    muzaiten::native::Signal<qint64, bool> serviceSourceOpenBlocked;
+    muzaiten::native::Signal<QString> technicalInfoChanged;
+    muzaiten::native::Signal<> outputStatusChanged;
     // A mixer moved playback off the preferred endpoint while that endpoint
     // stayed available: a deliberate choice made outside the app, which the
     // backend now requests in its place.
-    void sharedEndpointChosenExternally(QString name, QString label);
-    void playbackFingerprintReady(QString mediaUri, quint32 algorithm, quint64 durationMs, QByteArray rawFingerprint);
+    muzaiten::native::Signal<QString, QString> sharedEndpointChosenExternally;
+    muzaiten::native::Signal<QString, quint32, quint64, QByteArray> playbackFingerprintReady;
 
 private:
+    muzaiten::native::AliveGuard m_alive;
     quint64 m_transportRequests = 0;
     ServiceSourceCheck m_serviceSourceCheck;
     ServiceReadBegin m_serviceReadBegin;

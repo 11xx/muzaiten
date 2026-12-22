@@ -1,3 +1,4 @@
+#include "core/QtEventLoopBridge.h"
 #include "runtime/RatingSyncService.h"
 #include "runtime/CoreRatingWorker.h"
 #include "db/Database.h"
@@ -73,12 +74,14 @@ RatingSyncService::RatingSyncService(StoreFile databasePath, Database &database,
 }
 RatingSyncService::~RatingSyncService()
 {
+    m_alive.invalidate();
+    if (m_thread.joinable()) m_thread.join();
     m_coreReadPool.waitForIdle();
     Q_ASSERT(!running());
 }
 bool RatingSyncService::running() const
 {
-    return m_thread || m_activeCoreReads > 0 || m_activeCoreCommits > 0 || !m_flushQueue.empty()
+    return m_worker != nullptr || m_activeCoreReads > 0 || m_activeCoreCommits > 0 || !m_flushQueue.empty()
         || m_flushRetryScheduled || (m_publication && m_publication->running());
 }
 std::uint64_t RatingSyncService::publicationPasses() const
@@ -933,36 +936,34 @@ void RatingSyncService::start(QVector<Track> tracks, RatingTagSyncRequest::Scope
     if (tracks.isEmpty()) { emit notice(QStringLiteral("No rating tags to sync"),5000); return; }
     RatingTagSyncRequest request;
     request.scope = scope; request.tracks = std::move(tracks); request.linkRoots = m_database.linkRoots();
-    auto *thread = new QThread(this);
-    auto *worker = new RatingTagSyncWorker(m_databasePath,std::move(request));
-    m_thread = thread; m_worker = worker;
-    worker->moveToThread(thread);
-    connect(thread,&QThread::started,worker,&RatingTagSyncWorker::run);
-    connect(worker,&RatingTagSyncWorker::progress,this,[this](int checked,int total,const QString &) { emit progress(checked,total); });
-    connect(worker,&RatingTagSyncWorker::finished,this,[this,thread](const RatingTagSyncSummary &summary,const QString &error) {
-        m_worker = nullptr;
-        for (const auto &update : summary.updates) {
-            const auto current = m_database.trackRatingSnapshot(update.path);
-            if (!current.found) continue;
-            m_player.applyRatingSync(update.path,update.effectiveRating0To100);
-            m_player.updateTrackRating(update.path,current.effectiveRating0To100,current.hasUserRating);
-            emit ratingChanged(update.path,current.effectiveRating0To100,current.hasUserRating);
-        }
-        if (!summary.updates.isEmpty()) emit queueChanged();
-        emit finished(summary,error);
-        thread->quit();
+    if (m_thread.joinable()) m_thread.join();
+    auto worker = std::make_shared<RatingTagSyncWorker>(m_databasePath, std::move(request));
+    m_worker = worker;
+    auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    const auto alive = m_alive.token();
+    worker->progress.connect(alive, [this, ownerLoop, alive](int checked, int total, const QString &) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, checked, total]() {
+            emit progress(checked, total);
+        });
     });
-    connect(thread,&QThread::finished,worker,&QObject::deleteLater);
-    connect(thread, &QThread::finished, thread, [thread] {
-        thread->wait();
-        thread->deleteLater();
+    worker->finished.connect(alive, [this, ownerLoop, alive](RatingTagSyncSummary summary, QString error) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, summary = std::move(summary), error = std::move(error)]() mutable {
+            if (m_thread.joinable()) m_thread.join();
+            m_worker.reset();
+            for (const auto &update : summary.updates) {
+                const auto current = m_database.trackRatingSnapshot(update.path);
+                if (!current.found) continue;
+                m_player.applyRatingSync(update.path, update.effectiveRating0To100);
+                m_player.updateTrackRating(update.path, current.effectiveRating0To100, current.hasUserRating);
+                emit ratingChanged(update.path, current.effectiveRating0To100, current.hasUserRating);
+            }
+            if (!summary.updates.isEmpty()) emit queueChanged();
+            emit finished(summary, error);
+            if (m_stopping) { maybeEmitStopped(); return; }
+            if (std::exchange(m_pending, false)) QTimer::singleShot(0, this, &RatingSyncService::retryPending);
+        });
     });
-    connect(thread,&QThread::finished,this,[this] {
-        m_thread = nullptr; m_worker = nullptr;
-        if (m_stopping) { maybeEmitStopped(); return; }
-        if (std::exchange(m_pending,false)) QTimer::singleShot(0,this,&RatingSyncService::retryPending);
-    });
-    thread->start();
+    m_thread = std::jthread([worker]() { worker->run(); });
 }
 void RatingSyncService::syncCurrentTrack()
 {

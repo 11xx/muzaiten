@@ -1,19 +1,25 @@
 #pragma once
 
 #include "core/Track.h"
+#include "native/Deadline.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
+#include "playback/PlaybackBackend.h"
 #include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
-#include "native/Deadline.h"
-#include "playback/PlaybackBackend.h"
 
-#include <QObject>
 #include <functional>
 
-class PlaybackSessionTracker final : public QObject {
-    Q_OBJECT
+class PlaybackSessionTracker final {
 public:
     using Clock = std::function<qint64()>;
-    explicit PlaybackSessionTracker(QObject *parent = nullptr);
+    PlaybackSessionTracker();
+    ~PlaybackSessionTracker() = default;
+
+    PlaybackSessionTracker(const PlaybackSessionTracker &) = delete;
+    PlaybackSessionTracker &operator=(const PlaybackSessionTracker &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
     void setClock(Clock monotonicClock, Clock wallClock = {});
     void stage(const Track &track, const QJsonObject &context, bool userInitiated, quint64 sessionGeneration = 0);
     void stage(const Track &track, const PlayableSource &source, bool userInitiated, quint64 sessionGeneration = 0);
@@ -46,9 +52,9 @@ public:
     void sample(qint64 positionMs);
     void seek(qint64 fromMs, qint64 toMs);
     void end(PlaybackSessionEvent::EndReason reason, const QString &error = {});
-signals:
-    void eventReady(const PlaybackSessionEvent &event);
+    muzaiten::native::Signal<const PlaybackSessionEvent &> eventReady;
 private:
+    muzaiten::native::AliveGuard m_alive;
     void begin(const QString &gaplessFrom = {});
     void emitEvent(PlaybackSessionEvent::Kind kind);
     void applySource(const PlayableSource &source);

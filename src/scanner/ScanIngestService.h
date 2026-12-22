@@ -1,10 +1,10 @@
 #pragma once
 
 #include "app/StoreFile.h"
-
 #include "core/Track.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 
-#include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -13,35 +13,14 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <thread>
 
-class QThread;
 class ScanDelivery;
 
 // Commits library and playlist availability writes on its own thread. The
 // owner's thread receives commit and failure receipts. Connections open on
 // demand and close at the session's end.
-//
-// Writes run in the order they were submitted, from every producer, each in
-// its own immediate transaction: a writer on another connection (the window's
-// ratings, playlists and settings) waits at most one chunk or batch for the
-// lock, and the service waits for that writer's statement in turn. Every
-// submission carries the producer's ScanDelivery and keeps its contract: a
-// closed gate skips the write, a rejected write rolls back, reports `failed`
-// once and closes the gate, and the slot is released only after the commit.
-// Placeholder chunks are released on the service thread; tag batches and
-// availability changes after their notification has been delivered on the owner's
-// thread, so a busy owner still holds at most one unapplied batch.
-//
-// While the WAL holds more than Options::walBrakeBytes that a reader keeps from
-// being checkpointed, the release of a committed write is held and a PASSIVE
-// checkpoint retried, which brakes the producer instead of growing the file.
-//
-// Producers should be stopped before the service is destroyed. Destruction
-// finishes the running transaction, skips the writes still queued, closing and
-// releasing their gates, and closes the connection on the service thread.
-class ScanIngestService final : public QObject {
-    Q_OBJECT
-
+class ScanIngestService final {
 public:
     struct Options {
         qint64 walBrakeBytes = 64LL * 1024 * 1024;
@@ -49,12 +28,14 @@ public:
         StoreFile playlists = {};
     };
 
-    explicit ScanIngestService(StoreFile databasePath, QObject *parent = nullptr);
-    ScanIngestService(StoreFile databasePath, Options options, QObject *parent = nullptr);
-    ~ScanIngestService() override;
+    explicit ScanIngestService(StoreFile databasePath);
+    ScanIngestService(StoreFile databasePath, Options options);
+    ~ScanIngestService();
 
     ScanIngestService(const ScanIngestService &) = delete;
     ScanIngestService &operator=(const ScanIngestService &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     // Callable from any thread; each write waits for the ones submitted before.
     quint64 newRun();
@@ -64,14 +45,9 @@ public:
     void submitPresent(quint64 run, QStringList paths, std::shared_ptr<ScanDelivery> delivery);
     void reconcileAvailability(quint64 run, QString root, std::shared_ptr<ScanDelivery> delivery);
 
-    // Brackets a scan and fill run: tag batches reuse artist and album ids
-    // within it, and its end closes the connection.
     void beginSession();
     void endSession();
-    // Records a scan root's last scan, with its error text or empty on success.
     void stampScanRoot(quint64 run, int scanRootId, QString lastError);
-    // Calls `done` on the owner's thread once every write submitted before this
-    // call has been committed, rejected or skipped.
     void whenCommitted(std::function<void()> done);
 
     // Stops accepting producer work and closes the worker connection asynchronously.
@@ -81,24 +57,26 @@ public:
     // Number of held releases since construction, for diagnostics and tests.
     int walBrakeHolds() const { return m_walBrakeHolds.load(); }
 
-signals:
-    void stopped();
-    void placeholdersCommitted(quint64 run, qsizetype rows);
-    void tracksCommitted(quint64 run, QVector<Track> tracks);
-    void missingMarked(quint64 run, QStringList paths);
-    void presentMarked(quint64 run, QStringList paths);
-    void playlistsChanged();
-    // A storage failure of the run.
-    void failed(quint64 run, QString error);
+    muzaiten::native::Signal<> stopped;
+    muzaiten::native::Signal<quint64, qsizetype> placeholdersCommitted;
+    muzaiten::native::Signal<quint64, QVector<Track>> tracksCommitted;
+    muzaiten::native::Signal<quint64, QStringList> missingMarked;
+    muzaiten::native::Signal<quint64, QStringList> presentMarked;
+    muzaiten::native::Signal<> playlistsChanged;
+    muzaiten::native::Signal<quint64, QString> failed;
 
 private:
     class Worker;
 
     void post(std::function<void(Worker &)> work);
 
-    QThread *m_thread = nullptr;
-    Worker *m_worker = nullptr;
+    muzaiten::native::EventLoop *m_ownerLoop = nullptr;
+    muzaiten::native::EventLoop m_workerLoop;
+    std::unique_ptr<Worker> m_worker;
+    std::jthread m_thread;
     std::atomic<quint64> m_lastRun = 0;
     std::atomic_bool m_stopping = false;
+    std::atomic_bool m_stopped = false;
     std::atomic_int m_walBrakeHolds = 0;
+    muzaiten::native::AliveGuard m_alive;
 };

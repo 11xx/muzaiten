@@ -178,8 +178,7 @@ public:
             const bool flushedOk = QTest::qWaitFor([flushed] { return flushed->has_value(); }, 5000);
             Q_UNUSED(flushedOk);
             auto stopped = std::make_shared<bool>(false);
-            QObject::connect(mirror.get(), &SettingsMirror::stopped, QCoreApplication::instance(),
-                             [stopped] { *stopped = true; });
+            auto stopConn = mirror->stopped.connectScoped([stopped] { *stopped = true; });
             mirror->stop();
             const bool stoppedOk = QTest::qWaitFor([stopped] { return *stopped; }, 5000);
             Q_UNUSED(stoppedOk);

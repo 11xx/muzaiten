@@ -84,7 +84,7 @@ void MpdImportWorker::run()
     QString error;
     const auto fail = [&](int imported = 0) {
         m_aborted = m_cancel->load();
-        emit finished(m_aborted ? 0 : imported, m_aborted ? QString{} : error);
+        finished(m_aborted ? 0 : imported, m_aborted ? QString{} : error);
     };
     MpdClient client;
     client.setCancelFlag(m_cancel.get());
@@ -137,7 +137,7 @@ void MpdImportWorker::run()
         tracks.clear();
         batchBytes = 0;
         imported += static_cast<int>(count);
-        emit progress(imported, 0);
+        progress(imported, 0);
         return true;
     };
     const auto receive = [&](MpdTrack track) {
@@ -158,6 +158,6 @@ void MpdImportWorker::run()
         return;
     }
 
-    emit progress(imported, imported);
-    emit finished(imported, {});
+    progress(imported, imported);
+    finished(imported, {});
 }

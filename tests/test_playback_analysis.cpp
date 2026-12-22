@@ -6,6 +6,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QScopeGuard>
+#include "NativeSignalSpy.h"
 #include <QSignalSpy>
 #include "NativeTestSockets.h"
 #include <QTemporaryDir>
@@ -96,7 +97,7 @@ private slots:
         QTemporaryDir dir;
         const auto url = store(dir, QStringLiteral("changes.wav"), wav({200, 200, 3000, 3000, 0, 0}));
         QVERIFY(!url.isEmpty());
-        GStreamerPlaybackBackend backend(nullptr, GStreamerPlaybackBackend::InitPolicy::Lazy);
+        GStreamerPlaybackBackend backend(GStreamerPlaybackBackend::InitPolicy::Lazy);
         QVERIFY(empty(backend.audioAnalysis()));
         QVERIFY(!backend.isOutputInitialized());
         backend.play(url);
@@ -146,7 +147,7 @@ private slots:
         const auto next = store(dir, QStringLiteral("next.wav"), wav({3000, 3000}, 44100));
         QVERIFY(!first.isEmpty() && !next.isEmpty());
         GStreamerPlaybackBackend backend;
-        QSignalSpy started(&backend, &PlaybackBackend::preparedTrackStarted);
+        muzaiten::test::NativeSignalSpy started(backend.preparedTrackStarted);
         backend.play(first);
         backend.prepareNext(next);
         const auto bass = nextFrame(backend);

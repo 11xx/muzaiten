@@ -48,26 +48,29 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
     m_saveTimer.setTimerType(Qt::CoarseTimer);
     m_saveTimer.setInterval(5000);
     connect(&m_saveTimer, &QTimer::timeout, this, [this] { save(); });
-    connect(&m_player, &PlayerCore::stopAfterTriggered, this, &PlaybackStateKeeper::invalidateResume);
-    connect(&m_player, &PlayerCore::queueChanged, this, [this] {
+    const auto alive = m_alive.token();
+    m_nativeConns.push_back(m_player.stopAfterTriggered.connectScoped(alive, [this] { invalidateResume(); }));
+    m_nativeConns.push_back(m_player.queueChanged.connectScoped(alive, [this] {
         if (!m_issuingResume) {
             if (resumeOccurrenceStillActive()) m_resume->index = m_player.queueIndex();
             else invalidateResume();
         }
         schedule();
-    });
-    connect(&m_player, &PlayerCore::queueReset, this, [this] { invalidateResume(); schedule(); });
-    connect(&m_player, &PlayerCore::currentIndexChanged, this, [this] {
+    }));
+    m_nativeConns.push_back(m_player.queueReset.connectScoped(alive, [this] { invalidateResume(); schedule(); }));
+    m_nativeConns.push_back(m_player.currentIndexChanged.connectScoped(alive, [this](int, bool) {
         if (!m_issuingResume) {
             if (resumeOccurrenceStillActive()) m_resume->index = m_player.queueIndex();
             else invalidateResume();
         }
-    });
-    connect(&m_player, &PlayerCore::trackStartBlocked, this, &PlaybackStateKeeper::invalidateResume);
-    connect(&m_player, &PlayerCore::trackStartSkipped, this, [this](const Track &track) {
+    }));
+    m_nativeConns.push_back(m_player.trackStartBlocked.connectScoped(
+        alive, [this](const QString &) { invalidateResume(); }));
+    m_nativeConns.push_back(m_player.trackStartSkipped.connectScoped(
+        alive, [this](const Track &track, const QString &, QString) {
         if (m_resume && m_resume->path == track.path) invalidateResume();
-    });
-    connect(&m_player, &PlayerCore::currentTrackChanged, this, [this](const Track &track) {
+    }));
+    m_nativeConns.push_back(m_player.currentTrackChanged.connectScoped(alive, [this](const Track &track, bool) {
         schedule();
         if (!m_resume) return;
         if (m_resume->phase != ResumePhase::PendingStart) {
@@ -90,9 +93,11 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
             }
             settleResume(*m_resume);
         }, Qt::QueuedConnection);
-    });
-    connect(&m_backend, &PlaybackBackend::stateChanged, this, [this] { schedule(false, 250); });
-    connect(&m_backend, &PlaybackBackend::positionChanged, this, [this] { schedule(false, 5000); });
+    }));
+    m_nativeConns.push_back(m_backend.stateChanged.connectScoped(
+        alive, [this](PlaybackBackend::State) { schedule(false, 250); }));
+    m_nativeConns.push_back(m_backend.positionChanged.connectScoped(
+        alive, [this](qint64) { schedule(false, 5000); }));
 }
 
 void PlaybackStateKeeper::setResumeSettings(bool savePosition, bool restoreState)
