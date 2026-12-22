@@ -1,6 +1,5 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 
-#include "db/SqlUtil.h"
 #include "musicdata/TypeId.h"
 
 #include <QFile>
@@ -9,24 +8,70 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QScopeGuard>
 #include <QSet>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QUuid>
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <fcntl.h>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
 #include <unistd.h>
 
 namespace {
 
+using muzaiten::native::SqliteDb;
+using muzaiten::native::SqliteErrorCapture;
+using muzaiten::native::SqliteOpenOptions;
+using muzaiten::native::SqliteSavepoint;
+using muzaiten::native::SqliteStmt;
+using muzaiten::native::SqliteTransaction;
+
 const QString sessionListenPrefix = QStringLiteral("session-listen/");
 const QString pendingAckPrefix = QStringLiteral("pending-ack/");
 const QString queueEpochPrefix = QStringLiteral("queue-epoch/");
+
+std::filesystem::path toFsPath(const QString &path)
+{
+    const QByteArray encoded = QFile::encodeName(path);
+    return std::filesystem::path(std::string(encoded.constData(), static_cast<size_t>(encoded.size())));
+}
+
+QString fromUtf8(std::string_view view)
+{
+    return QString::fromUtf8(view.data(), static_cast<qsizetype>(view.size()));
+}
+
+QByteArray fromBlob(std::span<const uint8_t> bytes)
+{
+    return QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size()));
+}
+
+std::span<const uint8_t> toSpan(const QByteArray &bytes)
+{
+    return {reinterpret_cast<const uint8_t *>(bytes.constData()), static_cast<size_t>(bytes.size())};
+}
+
+bool bindText(SqliteStmt &stmt, int index, const QString &value)
+{
+    const QByteArray utf8 = value.toUtf8();
+    return stmt.bind(index, std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
+}
+
+std::string sqlPlaceholders(qsizetype count)
+{
+    std::string out;
+    if (count <= 0) return out;
+    out.reserve(static_cast<size_t>(count) * 3);
+    for (qsizetype i = 0; i < count; ++i) {
+        if (i > 0) out.append(", ");
+        out.push_back('?');
+    }
+    return out;
+}
 
 QString pendingAckKey(const QString &destination)
 {
@@ -123,18 +168,69 @@ QByteArray submissionSnapshot(const Track &track)
     return QJsonDocument(ListenHistoryStore::trackSnapshot(clean)).toJson(QJsonDocument::Compact);
 }
 
-QString nextDeliveryConnectionName()
-{
-    static std::atomic<std::uint64_t> counter{0};
-    return QStringLiteral("scrobble-delivery-%1")
-        .arg(counter.fetch_add(1, std::memory_order_relaxed) + 1);
-}
+class ScopedSavepoint final {
+public:
+    enum class Lock { Deferred, Immediate };
 
-}
+    ScopedSavepoint(SqliteDb &db, QString *error, Lock lock = Lock::Deferred)
+        : m_error(error)
+    {
+        if (lock == Lock::Immediate && !db.isInTransaction()) {
+            auto tx = SqliteTransaction::begin(db, SqliteTransaction::Mode::Immediate);
+            if (!tx) {
+                recordFailure(tx.error());
+                return;
+            }
+            m_tx = std::move(*tx);
+        }
+        auto sp = SqliteSavepoint::begin(db);
+        if (!sp) {
+            recordFailure(sp.error());
+            m_tx.reset();
+            return;
+        }
+        m_sp = std::move(*sp);
+    }
+
+    ~ScopedSavepoint() = default;
+    ScopedSavepoint(const ScopedSavepoint &) = delete;
+    ScopedSavepoint &operator=(const ScopedSavepoint &) = delete;
+
+    bool active() const { return m_sp.has_value() && m_sp->active(); }
+
+    bool commit()
+    {
+        if (!active()) return false;
+        if (auto res = m_sp->release(); !res) {
+            recordFailure(res.error());
+            return false;
+        }
+        if (m_tx) {
+            if (auto res = m_tx->commit(); !res) {
+                recordFailure(res.error());
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    void recordFailure(const std::string &err)
+    {
+        if (m_error != nullptr) *m_error = fromUtf8(err);
+        SqliteErrorCapture::record(err);
+    }
+
+    std::optional<SqliteTransaction> m_tx;
+    std::optional<SqliteSavepoint> m_sp;
+    QString *m_error = nullptr;
+};
+
+} // namespace
 
 ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
-    : m_connection(nextDeliveryConnectionName()),
-      m_generation(path.generation), m_sessionListenRun(QUuid::createUuid().toString(QUuid::WithoutBraces)),
+    : m_generation(path.generation),
+      m_sessionListenRun(QUuid::createUuid().toString(QUuid::WithoutBraces)),
       m_legacyBridge(path.legacyBridge)
 {
     if (path.isEmpty() || m_generation.isEmpty()) return;
@@ -146,35 +242,54 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
         m_error = QStringLiteral("Cannot create private scrobble delivery store");
         return;
     }
-    m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connection);
-    m_db.setDatabaseName(path.file.path());
-    m_db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
-    if (!m_db.open()) {
-        m_error = m_db.lastError().text();
+
+    SqliteOpenOptions opts;
+    opts.readOnly = false;
+    opts.createIfMissing = true;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 5000;
+    auto opened = SqliteDb::open(toFsPath(path.file.path()), opts);
+    if (!opened) {
+        m_error = fromUtf8(opened.error());
         return;
     }
-    QSqlQuery query(m_db);
-    (void)query.exec(QStringLiteral("PRAGMA cache_size=-1024"));
-    (void)query.exec(QStringLiteral("PRAGMA mmap_size=0"));
-    const bool walReady = execute(query, QStringLiteral("PRAGMA journal_mode=WAL")) && query.next()
-        && query.value(0).toString() == QStringLiteral("wal")
-        && execute(query, QStringLiteral("PRAGMA synchronous=FULL"));
-    if (walReady && execute(query, QStringLiteral("BEGIN IMMEDIATE"))) {
-        auto rollback = qScopeGuard([&] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
-        const bool schemaReady = execute(query, QStringLiteral(R"(CREATE TABLE IF NOT EXISTS scrobble_delivery(
-                generation_id TEXT NOT NULL, listen_id TEXT NOT NULL, destination_id TEXT NOT NULL,
-                listened_at INTEGER NOT NULL, track BLOB NOT NULL,
-                ready INTEGER NOT NULL CHECK(ready IN(0,1)), sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1)),
-                PRIMARY KEY(generation_id,listen_id,destination_id)) WITHOUT ROWID)"))
-            && execute(query, QStringLiteral(R"(CREATE INDEX IF NOT EXISTS scrobble_pending
-                ON scrobble_delivery(generation_id,destination_id,ready,sent,listened_at,listen_id))"))
-            && execute(query, QStringLiteral(R"(CREATE TABLE IF NOT EXISTS scrobble_meta(
-                generation_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
-                PRIMARY KEY(generation_id,key)) WITHOUT ROWID)"))
-            && execute(query, QStringLiteral("COMMIT"));
-        if (schemaReady) {
-            rollback.dismiss();
-            m_ready = ListenHistoryStore::ensureBridgedPendingOpSchema(m_db, &m_error);
+    m_db = std::move(*opened);
+
+    (void)m_db.exec("PRAGMA cache_size=-1024");
+    (void)m_db.exec("PRAGMA mmap_size=0");
+    bool walReady = false;
+    if (auto stmt = prepareChecked("PRAGMA journal_mode=WAL")) {
+        auto row = stmt->step();
+        if (!row) {
+            recordError(row.error());
+        } else if (*row && stmt->columnTextView(0) == "wal") {
+            walReady = execChecked("PRAGMA synchronous=FULL");
+        }
+    }
+    if (walReady) {
+        auto tx = SqliteTransaction::begin(m_db, SqliteTransaction::Mode::Immediate);
+        if (!tx) {
+            recordError(tx.error());
+        } else {
+            const bool schemaReady = execChecked(R"(CREATE TABLE IF NOT EXISTS scrobble_delivery(
+                    generation_id TEXT NOT NULL, listen_id TEXT NOT NULL, destination_id TEXT NOT NULL,
+                    listened_at INTEGER NOT NULL, track BLOB NOT NULL,
+                    ready INTEGER NOT NULL CHECK(ready IN(0,1)), sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1)),
+                    PRIMARY KEY(generation_id,listen_id,destination_id)) WITHOUT ROWID)")
+                && execChecked(R"(CREATE INDEX IF NOT EXISTS scrobble_pending
+                    ON scrobble_delivery(generation_id,destination_id,ready,sent,listened_at,listen_id))")
+                && execChecked(R"(CREATE TABLE IF NOT EXISTS scrobble_meta(
+                    generation_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                    PRIMARY KEY(generation_id,key)) WITHOUT ROWID)");
+            if (schemaReady) {
+                if (auto committed = tx->commit(); committed) {
+                    m_ready = ListenHistoryStore::ensureBridgedPendingOpSchema(m_db, &m_error);
+                } else {
+                    recordError(committed.error());
+                }
+            }
         }
     }
     if (!m_ready && m_error.isEmpty()) m_error = QStringLiteral("Cannot enable scrobble delivery WAL mode");
@@ -182,65 +297,80 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
 
 ScrobbleDeliveryStore::~ScrobbleDeliveryStore()
 {
-    if (!m_db.isValid()) return;
     m_db.close();
-    m_db = {};
-    QSqlDatabase::removeDatabase(m_connection);
 }
 
 void ScrobbleDeliveryStore::releaseCacheMemory()
 {
     if (m_ready && m_db.isOpen()) {
-        QSqlQuery(m_db).exec(QStringLiteral("PRAGMA shrink_memory"));
+        (void)m_db.exec("PRAGMA shrink_memory");
     }
 }
 
-bool ScrobbleDeliveryStore::execute(QSqlQuery &query, const QString &sql, const QVariantList &values) const
+bool ScrobbleDeliveryStore::recordError(std::string_view err) const
 {
-    if (query.prepare(sql)) {
-        for (const auto &value : values) query.addBindValue(value);
-        if (query.exec()) return true;
-    }
-    m_error = query.lastError().text();
-    SqlUtil::ErrorCapture::record(m_error);
+    m_error = fromUtf8(err);
+    SqliteErrorCapture::record(err);
     return false;
+}
+
+bool ScrobbleDeliveryStore::execChecked(std::string_view sql) const
+{
+    if (auto res = m_db.exec(sql); !res) {
+        return recordError(res.error());
+    }
+    return true;
+}
+
+std::optional<SqliteStmt> ScrobbleDeliveryStore::prepareChecked(std::string_view sql) const
+{
+    auto stmt = m_db.prepare(sql);
+    if (!stmt) {
+        recordError(stmt.error());
+        return std::nullopt;
+    }
+    return std::move(*stmt);
 }
 
 bool ScrobbleDeliveryStore::beginBatch()
 {
-    QSqlQuery query(m_db);
-    return execute(query, QStringLiteral("BEGIN IMMEDIATE"));
+    return execChecked("BEGIN IMMEDIATE");
 }
 
 bool ScrobbleDeliveryStore::commitBatch()
 {
-    QSqlQuery query(m_db);
-    return execute(query, QStringLiteral("COMMIT"));
+    return execChecked("COMMIT");
 }
 
 void ScrobbleDeliveryStore::rollbackBatch()
 {
-    QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK"));
+    (void)m_db.exec("ROLLBACK");
 }
 
 int ScrobbleDeliveryStore::oweSelected(const QList<Listen> &listens, const QStringList &destinations,
                                         QHash<QString, int> &added)
 {
     added.clear();
-    SqlUtil::Savepoint transaction(m_db, &m_error, SqlUtil::Savepoint::Lock::Immediate);
+    ScopedSavepoint transaction(m_db, &m_error, ScopedSavepoint::Lock::Immediate);
     if (!transaction.active()) return -1;
     QHash<QString, int> counts;
     int total = 0;
     for (const auto &listen : listens) {
         // Include staged rows. Only genuinely absent pairs may contribute to the committed count.
-        QSqlQuery query(m_db);
-        if (!execute(query, QStringLiteral("SELECT destination_id FROM scrobble_delivery "
-                "WHERE generation_id=? AND listen_id=?"), {m_generation, listen.id})) return -1;
+        auto stmt = prepareChecked("SELECT destination_id FROM scrobble_delivery "
+                                   "WHERE generation_id=? AND listen_id=?");
+        if (!stmt) return -1;
+        bindText(*stmt, 1, m_generation);
+        bindText(*stmt, 2, listen.id);
         QSet<QString> existing;
-        while (query.next()) existing.insert(query.value(0).toString());
-        if (query.lastError().isValid()) {
-            m_error = query.lastError().text();
-            return -1;
+        while (true) {
+            auto row = stmt->step();
+            if (!row) {
+                recordError(row.error());
+                return -1;
+            }
+            if (!*row) break;
+            existing.insert(fromUtf8(stmt->columnTextView(0)));
         }
         QStringList missing;
         for (const auto &destination : destinations)
@@ -267,17 +397,27 @@ int ScrobbleDeliveryStore::owe(const Listen &listen, const QStringList &destinat
     } catch (const std::exception &) {
         return -1;
     }
-    SqlUtil::Savepoint transaction(m_db, &m_error, SqlUtil::Savepoint::Lock::Deferred);
+    ScopedSavepoint transaction(m_db, &m_error, ScopedSavepoint::Lock::Deferred);
     if (!transaction.active()) return -1;
-    QSqlQuery query(m_db);
+    auto stmt = prepareChecked(R"(INSERT INTO scrobble_delivery
+        (generation_id,listen_id,destination_id,listened_at,track,ready) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(generation_id,listen_id,destination_id) DO NOTHING)");
+    if (!stmt) return -1;
     const auto snapshot = submissionSnapshot(listen.track);
     int inserted = 0;
     for (const auto &destination : destinations) {
-        if (!execute(query, QStringLiteral(R"(INSERT INTO scrobble_delivery
-            (generation_id,listen_id,destination_id,listened_at,track,ready) VALUES(?,?,?,?,?,?)
-            ON CONFLICT(generation_id,listen_id,destination_id) DO NOTHING)"),
-            {m_generation, listen.id, destination, listen.listenedAtSecs, snapshot, ready})) return -1;
-        inserted += query.numRowsAffected();
+        stmt->resetAndClear();
+        bindText(*stmt, 1, m_generation);
+        bindText(*stmt, 2, listen.id);
+        bindText(*stmt, 3, destination);
+        stmt->bind(4, listen.listenedAtSecs);
+        stmt->bindBlob(5, toSpan(snapshot));
+        stmt->bind(6, ready ? 1 : 0);
+        if (auto res = stmt->exec(); !res) {
+            recordError(res.error());
+            return -1;
+        }
+        inserted += m_db.changes();
     }
     return transaction.commit() ? inserted : -1;
 }
@@ -286,33 +426,53 @@ bool ScrobbleDeliveryStore::seedLegacy(qint64 id, qint64 listenedAt, const Track
     const QString &destination, bool sent)
 {
     if (!m_ready || m_generation != legacyGeneration || id <= 0 || destination.isEmpty()) return false;
-    QSqlQuery query(m_db);
-    return execute(query, QStringLiteral(R"(INSERT INTO scrobble_delivery
+    auto stmt = prepareChecked(R"(INSERT INTO scrobble_delivery
         (generation_id,listen_id,destination_id,listened_at,track,ready,sent) VALUES(?,?,?,?,?,1,?)
-        ON CONFLICT(generation_id,listen_id,destination_id) DO NOTHING)"),
-        {m_generation, QStringLiteral("legacy:") + QString::number(id), destination,
-            listenedAt, submissionSnapshot(track), sent});
+        ON CONFLICT(generation_id,listen_id,destination_id) DO NOTHING)");
+    if (!stmt) return false;
+    const auto snapshot = submissionSnapshot(track);
+    bindText(*stmt, 1, m_generation);
+    bindText(*stmt, 2, QStringLiteral("legacy:") + QString::number(id));
+    bindText(*stmt, 3, destination);
+    stmt->bind(4, listenedAt);
+    stmt->bindBlob(5, toSpan(snapshot));
+    stmt->bind(6, sent ? 1 : 0);
+    if (auto res = stmt->exec(); !res) return recordError(res.error());
+    return true;
 }
 
 bool ScrobbleDeliveryStore::accept(const QString &listenId)
 {
-    QSqlQuery query(m_db);
-    return execute(query, QStringLiteral("UPDATE scrobble_delivery SET ready=1 WHERE generation_id=? AND listen_id=?"),
-        {m_generation, listenId});
+    auto stmt = prepareChecked("UPDATE scrobble_delivery SET ready=1 WHERE generation_id=? AND listen_id=?");
+    if (!stmt) return false;
+    bindText(*stmt, 1, m_generation);
+    bindText(*stmt, 2, listenId);
+    if (auto res = stmt->exec(); !res) return recordError(res.error());
+    return true;
 }
 
 bool ScrobbleDeliveryStore::discard(const QString &listenId)
 {
-    return erase(QStringLiteral("listen_id=? AND ready=0"), listenId) >= 0;
+    return erase("listen_id=? AND ready=0", listenId) >= 0;
 }
 
 QStringList ScrobbleDeliveryStore::staged(int limit) const
 {
-    QSqlQuery query(m_db);
     QStringList ids;
-    if (execute(query, QStringLiteral(R"(SELECT DISTINCT listen_id FROM scrobble_delivery
-        WHERE generation_id=? AND ready=0 ORDER BY listen_id LIMIT ?)"), {m_generation, limit}))
-        while (query.next()) ids.append(query.value(0).toString());
+    auto stmt = prepareChecked(R"(SELECT DISTINCT listen_id FROM scrobble_delivery
+        WHERE generation_id=? AND ready=0 ORDER BY listen_id LIMIT ?)");
+    if (!stmt) return ids;
+    bindText(*stmt, 1, m_generation);
+    stmt->bind(2, limit);
+    while (true) {
+        auto row = stmt->step();
+        if (!row) {
+            recordError(row.error());
+            break;
+        }
+        if (!*row) break;
+        ids.append(fromUtf8(stmt->columnTextView(0)));
+    }
     return ids;
 }
 
@@ -326,31 +486,42 @@ bool ScrobbleDeliveryStore::stageSessionListen(const SessionListen &row)
 
 std::expected<std::optional<ScrobbleDeliveryStore::SessionListen>, QString> ScrobbleDeliveryStore::nextSessionListen() const
 {
-    QSqlQuery query(m_db);
-    query.setForwardOnly(true);
-    if (!execute(query, QStringLiteral(R"(SELECT key,value FROM scrobble_meta
-        WHERE generation_id=? AND key>=? AND key<? ORDER BY key)"),
-        {m_generation, sessionListenPrefix, QStringLiteral("session-listen0")})) return std::unexpected(m_error);
-    while (query.next()) {
-        const auto body = QJsonDocument::fromJson(query.value(1).toByteArray()).object();
+    auto stmt = prepareChecked(R"(SELECT key,value FROM scrobble_meta
+        WHERE generation_id=? AND key>=? AND key<? ORDER BY key)");
+    if (!stmt) return std::unexpected(m_error);
+    bindText(*stmt, 1, m_generation);
+    bindText(*stmt, 2, sessionListenPrefix);
+    stmt->bind(3, std::string_view("session-listen0"));
+    while (true) {
+        auto row = stmt->step();
+        if (!row) {
+            recordError(row.error());
+            return std::unexpected(m_error);
+        }
+        if (!*row) break;
+        const std::string_view valueView = stmt->columnTextView(1);
+        const auto body = QJsonDocument::fromJson(
+            QByteArray(valueView.data(), static_cast<qsizetype>(valueView.size()))).object();
         if (body.value(QStringLiteral("run")).toString() == m_sessionListenRun) continue;
-        SessionListen row{query.value(0).toString().sliced(sessionListenPrefix.size()),
+        SessionListen result{fromUtf8(stmt->columnTextView(0)).sliced(sessionListenPrefix.size()),
             body.value(QStringLiteral("extension")).toString(), body.value(QStringLiteral("session")).toString(),
             body.value(QStringLiteral("recording")).toString(), body.value(QStringLiteral("occurrence")).toString(),
             body.value(QStringLiteral("connection")).toString()};
-        if (row.listen.isEmpty() || row.extension.isEmpty() || row.session.isEmpty())
+        if (result.listen.isEmpty() || result.extension.isEmpty() || result.session.isEmpty())
             return std::unexpected(QStringLiteral("Invalid staged session and listen association"));
-        return row;
+        return result;
     }
-    if (query.lastError().isValid()) return std::unexpected(query.lastError().text());
     return std::nullopt;
 }
 
 bool ScrobbleDeliveryStore::retireSessionListen(const QString &listen)
 {
-    QSqlQuery query(m_db);
-    return execute(query, QStringLiteral("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?"),
-        {m_generation, sessionListenPrefix + listen});
+    auto stmt = prepareChecked("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?");
+    if (!stmt) return false;
+    bindText(*stmt, 1, m_generation);
+    bindText(*stmt, 2, sessionListenPrefix + listen);
+    if (auto res = stmt->exec(); !res) return recordError(res.error());
+    return true;
 }
 
 std::expected<ScrobbleDeliveryStore::UnsentBatch, QString> ScrobbleDeliveryStore::readUnsentBatch(
@@ -360,11 +531,11 @@ std::expected<ScrobbleDeliveryStore::UnsentBatch, QString> ScrobbleDeliveryStore
         return std::unexpected(QStringLiteral("Scrobble delivery store is not open"));
     }
     UnsentBatch batch;
-    QSqlQuery begin(m_db);
-    if (!execute(begin, QStringLiteral("BEGIN DEFERRED"))) {
+    auto tx = SqliteTransaction::begin(m_db, SqliteTransaction::Mode::Deferred);
+    if (!tx) {
+        recordError(tx.error());
         return std::unexpected(m_error);
     }
-    auto endTx = qScopeGuard([this] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
 
     const auto epoch = readQueueEpochInTx(epochGeneration(), destination);
     if (!epoch) {
@@ -375,28 +546,34 @@ std::expected<ScrobbleDeliveryStore::UnsentBatch, QString> ScrobbleDeliveryStore
         return batch;
     }
 
-    QSqlQuery query(m_db);
     // Legacy bridged rows belonging to a destination with an unverified
     // pending bridge operation remain withheld until destination reconciliation.
-    const QString sql = m_generation == legacyGeneration
-        ? QStringLiteral(R"(SELECT listen_id,listened_at,track FROM scrobble_delivery
+    const std::string_view sql = m_generation == legacyGeneration
+        ? std::string_view(R"(SELECT listen_id,listened_at,track FROM scrobble_delivery
             WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=0
               AND NOT EXISTS(SELECT 1 FROM scrobble_bridge_pending_op p
                              WHERE p.destination_id=scrobble_delivery.destination_id
                                AND COALESCE(p.adopted_applied,0)!=1)
             ORDER BY listened_at,listen_id LIMIT ?)")
-        : QStringLiteral(R"(SELECT listen_id,listened_at,track FROM scrobble_delivery
+        : std::string_view(R"(SELECT listen_id,listened_at,track FROM scrobble_delivery
             WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=0
             ORDER BY listened_at,listen_id LIMIT ?)");
-    if (!execute(query, sql, {m_generation, destination, limit})) {
+    auto stmt = prepareChecked(sql);
+    if (!stmt) {
         return std::unexpected(m_error);
     }
-    while (query.next()) {
-        batch.rows.append({query.value(0).toString(), query.value(1).toLongLong(),
-            ListenHistoryStore::trackFromSnapshot(QJsonDocument::fromJson(query.value(2).toByteArray()).object())});
-    }
-    if (query.lastError().isValid()) {
-        return std::unexpected(query.lastError().text());
+    bindText(*stmt, 1, m_generation);
+    bindText(*stmt, 2, destination);
+    stmt->bind(3, limit);
+    while (true) {
+        auto row = stmt->step();
+        if (!row) {
+            recordError(row.error());
+            return std::unexpected(m_error);
+        }
+        if (!*row) break;
+        batch.rows.append({fromUtf8(stmt->columnTextView(0)), stmt->columnInt64(1),
+            ListenHistoryStore::trackFromSnapshot(QJsonDocument::fromJson(fromBlob(stmt->columnBlobView(2))).object())});
     }
     return batch;
 }
@@ -424,17 +601,20 @@ std::expected<qint64, QString> ScrobbleDeliveryStore::readQueueEpochInTx(const Q
     if (!m_ready || generation.isEmpty() || destination.isEmpty()) {
         return std::unexpected(QStringLiteral("Scrobble delivery store is not open"));
     }
-    QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?"),
-            {generation, queueEpochKey(destination)})) {
+    auto stmt = prepareChecked("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?");
+    if (!stmt) return std::unexpected(m_error);
+    bindText(*stmt, 1, generation);
+    bindText(*stmt, 2, queueEpochKey(destination));
+    auto row = stmt->step();
+    if (!row) {
+        recordError(row.error());
         return std::unexpected(m_error);
     }
-    if (!query.next()) {
-        if (query.lastError().isValid()) return std::unexpected(query.lastError().text());
+    if (!*row) {
         return qint64(0);
     }
     bool ok = false;
-    const qint64 epoch = query.value(0).toString().toLongLong(&ok);
+    const qint64 epoch = fromUtf8(stmt->columnTextView(0)).toLongLong(&ok);
     if (!ok || epoch < 0) {
         return std::unexpected(QStringLiteral("Invalid scrobble queue epoch"));
     }
@@ -452,16 +632,19 @@ std::expected<std::optional<ScrobblePendingAck>, QString> ScrobbleDeliveryStore:
     if (!m_ready || destination.isEmpty()) {
         return std::unexpected(QStringLiteral("Scrobble delivery store is not open"));
     }
-    QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?"),
-            {epochGeneration(), pendingAckKey(destination)})) {
+    auto stmt = prepareChecked("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?");
+    if (!stmt) return std::unexpected(m_error);
+    bindText(*stmt, 1, epochGeneration());
+    bindText(*stmt, 2, pendingAckKey(destination));
+    auto row = stmt->step();
+    if (!row) {
+        recordError(row.error());
         return std::unexpected(m_error);
     }
-    if (!query.next()) {
-        if (query.lastError().isValid()) return std::unexpected(query.lastError().text());
+    if (!*row) {
         return std::nullopt;
     }
-    const QString raw = query.value(0).toString();
+    const QString raw = fromUtf8(stmt->columnTextView(0));
     if (raw.isEmpty()) return std::nullopt;
     const auto parsed = parsePendingAck(raw);
     if (!parsed) return std::unexpected(parsed.error());
@@ -474,15 +657,16 @@ PendingAckWriteResult ScrobbleDeliveryStore::savePendingAck(const QString &desti
         m_error = QStringLiteral("Invalid scrobble pending acknowledgement");
         return PendingAckWriteResult::Failed;
     }
-    QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral("BEGIN IMMEDIATE"))) return PendingAckWriteResult::Failed;
-    auto rollback = qScopeGuard([&] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
+    auto tx = SqliteTransaction::begin(m_db, SqliteTransaction::Mode::Immediate);
+    if (!tx) {
+        recordError(tx.error());
+        return PendingAckWriteResult::Failed;
+    }
 
     const QString gen = epochGeneration();
     const auto currentEpoch = readQueueEpochInTx(gen, destination);
     if (!currentEpoch) {
-        m_error = currentEpoch.error();
-        SqlUtil::ErrorCapture::record(m_error);
+        recordError(currentEpoch.error().toStdString());
         return PendingAckWriteResult::Failed;
     }
     if (*currentEpoch != ack.queueEpoch.deliveryEpoch) {
@@ -490,23 +674,37 @@ PendingAckWriteResult ScrobbleDeliveryStore::savePendingAck(const QString &desti
     }
     const QString key = pendingAckKey(destination);
     const QString serialized = serializePendingAck(ack);
-    if (!execute(query, QStringLiteral(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
-            ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)"),
-            {gen, key, serialized})) {
+    {
+        auto stmt = prepareChecked(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
+            ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)");
+        if (!stmt) return PendingAckWriteResult::Failed;
+        bindText(*stmt, 1, gen);
+        bindText(*stmt, 2, key);
+        bindText(*stmt, 3, serialized);
+        if (auto res = stmt->exec(); !res) {
+            recordError(res.error());
+            return PendingAckWriteResult::Failed;
+        }
+    }
+    {
+        auto verify = prepareChecked("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?");
+        if (!verify) return PendingAckWriteResult::Failed;
+        bindText(*verify, 1, gen);
+        bindText(*verify, 2, key);
+        auto row = verify->step();
+        if (!row) {
+            recordError(row.error());
+            return PendingAckWriteResult::Failed;
+        }
+        if (!*row || fromUtf8(verify->columnTextView(0)) != serialized) {
+            recordError("Could not persist scrobble acknowledgement receipt");
+            return PendingAckWriteResult::Failed;
+        }
+    }
+    if (auto res = tx->commit(); !res) {
+        recordError(res.error());
         return PendingAckWriteResult::Failed;
     }
-    QSqlQuery verify(m_db);
-    if (!execute(verify, QStringLiteral("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?"),
-            {gen, key})
-        || !verify.next()
-        || verify.value(0).toString() != serialized) {
-        if (m_error.isEmpty()) m_error = QStringLiteral("Could not persist scrobble acknowledgement receipt");
-        SqlUtil::ErrorCapture::record(m_error);
-        return PendingAckWriteResult::Failed;
-    }
-    verify.finish();
-    if (!execute(query, QStringLiteral("COMMIT"))) return PendingAckWriteResult::Failed;
-    rollback.dismiss();
     return PendingAckWriteResult::Saved;
 }
 
@@ -514,28 +712,31 @@ bool ScrobbleDeliveryStore::clearPendingAck(const QString &destination)
 {
     if (!m_ready) return false;
     if (destination.isEmpty()) return true;
-    QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral("BEGIN IMMEDIATE"))) return false;
-    auto rollback = qScopeGuard([&] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
+    auto tx = SqliteTransaction::begin(m_db, SqliteTransaction::Mode::Immediate);
+    if (!tx) return recordError(tx.error());
     const QString key = pendingAckKey(destination);
     const QStringList gens = (m_legacyBridge && m_generation != legacyGeneration)
         ? QStringList{m_generation, legacyGeneration}
         : QStringList{epochGeneration()};
     for (const QString &gen : gens) {
-        if (!execute(query, QStringLiteral("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?"),
-                {gen, key})) {
-            return false;
+        {
+            auto del = prepareChecked("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?");
+            if (!del) return false;
+            bindText(*del, 1, gen);
+            bindText(*del, 2, key);
+            if (auto res = del->exec(); !res) return recordError(res.error());
         }
-        QSqlQuery verify(m_db);
-        if (!execute(verify, QStringLiteral("SELECT COUNT(*) FROM scrobble_meta WHERE generation_id=? AND key=?"),
-                {gen, key})
-            || !verify.next()
-            || verify.value(0).toInt() != 0) {
-            return false;
+        {
+            auto verify = prepareChecked("SELECT COUNT(*) FROM scrobble_meta WHERE generation_id=? AND key=?");
+            if (!verify) return false;
+            bindText(*verify, 1, gen);
+            bindText(*verify, 2, key);
+            auto row = verify->step();
+            if (!row) return recordError(row.error());
+            if (!*row || verify->columnInt(0) != 0) return false;
         }
     }
-    if (!execute(query, QStringLiteral("COMMIT"))) return false;
-    rollback.dismiss();
+    if (auto res = tx->commit(); !res) return recordError(res.error());
     return true;
 }
 
@@ -545,8 +746,7 @@ DeliverySettlement ScrobbleDeliveryStore::settleDeliveredImpl(const QString &des
 {
     if (settledCount) *settledCount = 0;
     if (!m_ready || destination.isEmpty()) {
-        m_error = QStringLiteral("Scrobble delivery store is unavailable");
-        SqlUtil::ErrorCapture::record(m_error);
+        recordError("Scrobble delivery store is unavailable");
         return DeliverySettlement::Failed;
     }
     if (ids.isEmpty()) return DeliverySettlement::Settled;
@@ -556,8 +756,7 @@ DeliverySettlement ScrobbleDeliveryStore::settleDeliveredImpl(const QString &des
     uniqueIds.reserve(ids.size());
     for (const auto &id : ids) {
         if (id.isEmpty()) {
-            m_error = QStringLiteral("Invalid listen id for delivery acknowledgement");
-            SqlUtil::ErrorCapture::record(m_error);
+            recordError("Invalid listen id for delivery acknowledgement");
             return DeliverySettlement::Failed;
         }
         if (!seen.contains(id)) {
@@ -566,15 +765,16 @@ DeliverySettlement ScrobbleDeliveryStore::settleDeliveredImpl(const QString &des
         }
     }
 
-    QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral("BEGIN IMMEDIATE"))) return DeliverySettlement::Failed;
-    auto rollback = qScopeGuard([&] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
+    auto tx = SqliteTransaction::begin(m_db, SqliteTransaction::Mode::Immediate);
+    if (!tx) {
+        recordError(tx.error());
+        return DeliverySettlement::Failed;
+    }
 
     if (expectedQueueEpoch.has_value()) {
         const auto currentEpoch = readQueueEpochInTx(epochGeneration(), destination);
         if (!currentEpoch) {
-            m_error = currentEpoch.error();
-            SqlUtil::ErrorCapture::record(m_error);
+            recordError(currentEpoch.error().toStdString());
             return DeliverySettlement::Failed;
         }
         if (*currentEpoch != *expectedQueueEpoch) {
@@ -588,41 +788,55 @@ DeliverySettlement ScrobbleDeliveryStore::settleDeliveredImpl(const QString &des
     constexpr qsizetype kChunkSize = 400;
     for (qsizetype offset = 0; offset < uniqueIds.size(); offset += kChunkSize) {
         const qsizetype count = std::min(kChunkSize, uniqueIds.size() - offset);
-        const QString marks = SqlUtil::sqlPlaceholders(count);
+        const std::string marks = sqlPlaceholders(count);
 
-        QVariantList updateValues;
-        updateValues.reserve(2 + count);
-        updateValues << m_generation << destination;
-        for (qsizetype i = 0; i < count; ++i) updateValues << uniqueIds.at(offset + i);
-        if (!execute(query, QStringLiteral(
+        {
+            auto stmt = prepareChecked(
                 "UPDATE scrobble_delivery SET sent=1 "
-                "WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=0 AND listen_id IN (%1)").arg(marks),
-            updateValues)) {
-            return DeliverySettlement::Failed;
+                "WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=0 AND listen_id IN (" + marks + ")");
+            if (!stmt) return DeliverySettlement::Failed;
+            bindText(*stmt, 1, m_generation);
+            bindText(*stmt, 2, destination);
+            for (qsizetype i = 0; i < count; ++i) {
+                bindText(*stmt, static_cast<int>(3 + i), uniqueIds.at(offset + i));
+            }
+            if (auto res = stmt->exec(); !res) {
+                recordError(res.error());
+                return DeliverySettlement::Failed;
+            }
+            updated += m_db.changes();
         }
-        updated += query.numRowsAffected();
-
-        QSqlQuery verify(m_db);
-        if (!execute(verify, QStringLiteral(
+        {
+            auto verify = prepareChecked(
                 "SELECT COUNT(*), COALESCE(SUM(CASE WHEN sent=0 THEN 1 ELSE 0 END), 0) "
                 "FROM scrobble_delivery "
-                "WHERE generation_id=? AND destination_id=? AND ready=1 AND listen_id IN (%1)").arg(marks),
-            updateValues)
-            || !verify.next()) {
-            return DeliverySettlement::Failed;
+                "WHERE generation_id=? AND destination_id=? AND ready=1 AND listen_id IN (" + marks + ")");
+            if (!verify) return DeliverySettlement::Failed;
+            bindText(*verify, 1, m_generation);
+            bindText(*verify, 2, destination);
+            for (qsizetype i = 0; i < count; ++i) {
+                bindText(*verify, static_cast<int>(3 + i), uniqueIds.at(offset + i));
+            }
+            auto row = verify->step();
+            if (!row) {
+                recordError(row.error());
+                return DeliverySettlement::Failed;
+            }
+            if (!*row) return DeliverySettlement::Failed;
+            presentReady += verify->columnInt(0);
+            remainingUnsent += verify->columnInt(1);
         }
-        presentReady += verify.value(0).toInt();
-        remainingUnsent += verify.value(1).toInt();
     }
 
     if (remainingUnsent > 0 || (requireAllPresent && presentReady != uniqueIds.size())) {
-        m_error = QStringLiteral("Could not persist scrobble delivery acknowledgement");
-        SqlUtil::ErrorCapture::record(m_error);
+        recordError("Could not persist scrobble delivery acknowledgement");
         return DeliverySettlement::Failed;
     }
 
-    if (!execute(query, QStringLiteral("COMMIT"))) return DeliverySettlement::Failed;
-    rollback.dismiss();
+    if (auto res = tx->commit(); !res) {
+        recordError(res.error());
+        return DeliverySettlement::Failed;
+    }
     if (settledCount) *settledCount = updated;
     return (presentReady == uniqueIds.size() && updated == uniqueIds.size())
         ? DeliverySettlement::Settled
@@ -643,24 +857,38 @@ bool ScrobbleDeliveryStore::markSent(const QString &destination, const QStringLi
 
 int ScrobbleDeliveryStore::count(const QString &destination, bool sent) const
 {
-    QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral(R"(SELECT count(*) FROM scrobble_delivery
-        WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=?)"), {m_generation, destination, sent})
-        || !query.next()) return -1;
-    return query.value(0).toInt();
+    auto stmt = prepareChecked(R"(SELECT count(*) FROM scrobble_delivery
+        WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=?)");
+    if (!stmt) return -1;
+    bindText(*stmt, 1, m_generation);
+    bindText(*stmt, 2, destination);
+    stmt->bind(3, sent ? 1 : 0);
+    auto row = stmt->step();
+    if (!row) {
+        recordError(row.error());
+        return -1;
+    }
+    return *row ? stmt->columnInt(0) : -1;
 }
 
-int ScrobbleDeliveryStore::erase(const QString &condition, const QString &id)
+int ScrobbleDeliveryStore::erase(std::string_view condition, const QString &id)
 {
-    QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral("DELETE FROM scrobble_delivery WHERE generation_id=? AND ") + condition,
-        {m_generation, id})) return -1;
-    return query.numRowsAffected();
+    std::string sql = "DELETE FROM scrobble_delivery WHERE generation_id=? AND ";
+    sql.append(condition);
+    auto stmt = prepareChecked(sql);
+    if (!stmt) return -1;
+    bindText(*stmt, 1, m_generation);
+    bindText(*stmt, 2, id);
+    if (auto res = stmt->exec(); !res) {
+        recordError(res.error());
+        return -1;
+    }
+    return m_db.changes();
 }
 
 int ScrobbleDeliveryStore::clearPending(const QStringList &destinations)
 {
-    SqlUtil::Savepoint batch(m_db, &m_error, SqlUtil::Savepoint::Lock::Deferred);
+    ScopedSavepoint batch(m_db, &m_error, ScopedSavepoint::Lock::Deferred);
     if (!batch.active()) return -1;
     QSet<QString> seen;
     int total = 0;
@@ -676,25 +904,29 @@ int ScrobbleDeliveryStore::clearPending(const QStringList &destinations)
 
 int ScrobbleDeliveryStore::clearPending(const QString &destination)
 {
-    SqlUtil::Savepoint tx(m_db, &m_error, SqlUtil::Savepoint::Lock::Deferred);
+    ScopedSavepoint tx(m_db, &m_error, ScopedSavepoint::Lock::Deferred);
     if (!tx.active()) return -1;
-    const int cleared = erase(QStringLiteral("destination_id=? AND sent=0"), destination);
+    const int cleared = erase("destination_id=? AND sent=0", destination);
     if (cleared < 0) return -1;
-    QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral(
-            "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id=? AND destination_id=? AND sent=0"),
-            {m_generation, destination})
-        || !query.next()) {
-        return -1;
+    {
+        auto verify = prepareChecked(
+            "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id=? AND destination_id=? AND sent=0");
+        if (!verify) return -1;
+        bindText(*verify, 1, m_generation);
+        bindText(*verify, 2, destination);
+        auto row = verify->step();
+        if (!row) { recordError(row.error()); return -1; }
+        if (!*row || verify->columnInt(0) != 0) {
+            recordError("Could not clear pending scrobble deliveries");
+            return -1;
+        }
     }
-    if (query.value(0).toInt() != 0) {
-        m_error = QStringLiteral("Could not clear pending scrobble deliveries");
-        SqlUtil::ErrorCapture::record(m_error);
-        return -1;
-    }
-    if (!execute(query, QStringLiteral("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?"),
-            {m_generation, pendingAckKey(destination)})) {
-        return -1;
+    {
+        auto delAck = prepareChecked("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?");
+        if (!delAck) return -1;
+        bindText(*delAck, 1, m_generation);
+        bindText(*delAck, 2, pendingAckKey(destination));
+        if (auto res = delAck->exec(); !res) { recordError(res.error()); return -1; }
     }
     qint64 maxEpoch = 0;
     {
@@ -704,24 +936,35 @@ int ScrobbleDeliveryStore::clearPending(const QString &destination)
     }
     int bridgedCleared = 0;
     if (m_legacyBridge) {
-        if (!execute(query, QStringLiteral("UPDATE scrobble_delivery SET ready=0 WHERE generation_id=?"
-                " AND destination_id=? AND ready=1 AND sent=0"), {legacyGeneration, destination}))
-            return -1;
-        bridgedCleared = query.numRowsAffected();
-        if (!execute(query, QStringLiteral(
-                "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=0"),
-                {legacyGeneration, destination})
-            || !query.next()) {
-            return -1;
+        {
+            auto upd = prepareChecked(
+                "UPDATE scrobble_delivery SET ready=0 WHERE generation_id=?"
+                " AND destination_id=? AND ready=1 AND sent=0");
+            if (!upd) return -1;
+            bindText(*upd, 1, legacyGeneration);
+            bindText(*upd, 2, destination);
+            if (auto res = upd->exec(); !res) { recordError(res.error()); return -1; }
+            bridgedCleared = m_db.changes();
         }
-        if (query.value(0).toInt() != 0) {
-            m_error = QStringLiteral("Could not clear bridged pending scrobble deliveries");
-            SqlUtil::ErrorCapture::record(m_error);
-            return -1;
+        {
+            auto verify = prepareChecked(
+                "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=0");
+            if (!verify) return -1;
+            bindText(*verify, 1, legacyGeneration);
+            bindText(*verify, 2, destination);
+            auto row = verify->step();
+            if (!row) { recordError(row.error()); return -1; }
+            if (!*row || verify->columnInt(0) != 0) {
+                recordError("Could not clear bridged pending scrobble deliveries");
+                return -1;
+            }
         }
-        if (!execute(query, QStringLiteral("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?"),
-                {legacyGeneration, pendingAckKey(destination)})) {
-            return -1;
+        {
+            auto delAck = prepareChecked("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?");
+            if (!delAck) return -1;
+            bindText(*delAck, 1, legacyGeneration);
+            bindText(*delAck, 2, pendingAckKey(destination));
+            if (auto res = delAck->exec(); !res) { recordError(res.error()); return -1; }
         }
         const auto bridgedCur = readQueueEpochInTx(legacyGeneration, destination);
         if (!bridgedCur) { m_error = bridgedCur.error(); return -1; }
@@ -732,37 +975,47 @@ int ScrobbleDeliveryStore::clearPending(const QString &destination)
     const QStringList epochGens = (m_legacyBridge && m_generation != legacyGeneration)
         ? QStringList{m_generation, legacyGeneration}
         : QStringList{m_generation};
+    auto upsert = prepareChecked(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
+        ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)");
+    if (!upsert) return -1;
     for (const QString &gen : epochGens) {
-        if (!execute(query, QStringLiteral(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
-                ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)"),
-                {gen, epochKey, nextEpoch})) {
-            return -1;
-        }
+        upsert->resetAndClear();
+        bindText(*upsert, 1, gen);
+        bindText(*upsert, 2, epochKey);
+        bindText(*upsert, 3, nextEpoch);
+        if (auto res = upsert->exec(); !res) { recordError(res.error()); return -1; }
     }
     return tx.commit() ? (cleared + bridgedCleared) : -1;
 }
 
 int ScrobbleDeliveryStore::forgetDestination(const QString &destination)
 {
-    SqlUtil::Savepoint tx(m_db, &m_error, SqlUtil::Savepoint::Lock::Deferred);
+    ScopedSavepoint tx(m_db, &m_error, ScopedSavepoint::Lock::Deferred);
     if (!tx.active()) return -1;
-    QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral("DELETE FROM scrobble_delivery WHERE destination_id=?"), {destination}))
-        return -1;
-    const int removed = query.numRowsAffected();
-    if (!execute(query, QStringLiteral("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id=?"),
-            {destination})
-        || !query.next()) {
-        return -1;
+    int removed = 0;
+    {
+        auto del = prepareChecked("DELETE FROM scrobble_delivery WHERE destination_id=?");
+        if (!del) return -1;
+        bindText(*del, 1, destination);
+        if (auto res = del->exec(); !res) { recordError(res.error()); return -1; }
+        removed = m_db.changes();
     }
-    if (query.value(0).toInt() != 0) {
-        m_error = QStringLiteral("Could not forget scrobble deliveries");
-        SqlUtil::ErrorCapture::record(m_error);
-        return -1;
+    {
+        auto verify = prepareChecked("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id=?");
+        if (!verify) return -1;
+        bindText(*verify, 1, destination);
+        auto row = verify->step();
+        if (!row) { recordError(row.error()); return -1; }
+        if (!*row || verify->columnInt(0) != 0) {
+            recordError("Could not forget scrobble deliveries");
+            return -1;
+        }
     }
-    if (!execute(query, QStringLiteral("DELETE FROM scrobble_meta WHERE key=?"),
-            {pendingAckKey(destination)})) {
-        return -1;
+    {
+        auto delAck = prepareChecked("DELETE FROM scrobble_meta WHERE key=?");
+        if (!delAck) return -1;
+        bindText(*delAck, 1, pendingAckKey(destination));
+        if (auto res = delAck->exec(); !res) { recordError(res.error()); return -1; }
     }
     const QStringList epochGens = (m_generation != legacyGeneration)
         ? QStringList{m_generation, legacyGeneration}
@@ -775,32 +1028,49 @@ int ScrobbleDeliveryStore::forgetDestination(const QString &destination)
     }
     const QString nextEpoch = QString::number(maxEpoch + 1);
     const QString epochKey = queueEpochKey(destination);
+    auto upsert = prepareChecked(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
+        ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)");
+    if (!upsert) return -1;
     for (const QString &gen : epochGens) {
-        if (!execute(query, QStringLiteral(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
-                ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)"),
-                {gen, epochKey, nextEpoch})) {
-            return -1;
-        }
+        upsert->resetAndClear();
+        bindText(*upsert, 1, gen);
+        bindText(*upsert, 2, epochKey);
+        bindText(*upsert, 3, nextEpoch);
+        if (auto res = upsert->exec(); !res) { recordError(res.error()); return -1; }
     }
     return tx.commit() ? removed : -1;
 }
 
 QList<ListenHistoryStore::Delivery> ScrobbleDeliveryStore::deliveries(const QString &id) const
 {
-    QSqlQuery query(m_db);
     QList<ListenHistoryStore::Delivery> found;
-    if (execute(query, QStringLiteral(R"(SELECT destination_id,sent FROM scrobble_delivery
-        WHERE generation_id=? AND listen_id=? AND ready=1 ORDER BY destination_id)"), {m_generation, id}))
-        while (query.next()) found.append({query.value(0).toString(), query.value(1).toBool()});
-    if (m_legacyBridge && execute(query, QStringLiteral(R"(SELECT d.destination_id,d.sent FROM scrobble_meta m
-        JOIN scrobble_delivery d ON d.generation_id=m.generation_id AND d.listen_id=m.value
-        WHERE m.generation_id=? AND m.key=? AND d.ready=1 ORDER BY d.destination_id)"),
-        {legacyGeneration, QStringLiteral("listen/") + id})) {
-        while (query.next()) {
-            const auto target = query.value(0).toString();
-            const auto existing = std::ranges::find(found, target, &ListenHistoryStore::Delivery::destinationId);
-            if (existing == found.end()) found.append({target, query.value(1).toBool()});
-            else existing->sent = existing->sent || query.value(1).toBool();
+    if (auto stmt = prepareChecked(R"(SELECT destination_id,sent FROM scrobble_delivery
+        WHERE generation_id=? AND listen_id=? AND ready=1 ORDER BY destination_id)")) {
+        bindText(*stmt, 1, m_generation);
+        bindText(*stmt, 2, id);
+        while (true) {
+            auto row = stmt->step();
+            if (!row) { recordError(row.error()); break; }
+            if (!*row) break;
+            found.append({fromUtf8(stmt->columnTextView(0)), stmt->columnInt(1) != 0});
+        }
+    }
+    if (m_legacyBridge) {
+        if (auto stmt = prepareChecked(R"(SELECT d.destination_id,d.sent FROM scrobble_meta m
+            JOIN scrobble_delivery d ON d.generation_id=m.generation_id AND d.listen_id=m.value
+            WHERE m.generation_id=? AND m.key=? AND d.ready=1 ORDER BY d.destination_id)")) {
+            bindText(*stmt, 1, legacyGeneration);
+            bindText(*stmt, 2, QStringLiteral("listen/") + id);
+            while (true) {
+                auto row = stmt->step();
+                if (!row) { recordError(row.error()); break; }
+                if (!*row) break;
+                const auto target = fromUtf8(stmt->columnTextView(0));
+                const bool sent = stmt->columnInt(1) != 0;
+                const auto existing = std::ranges::find(found, target, &ListenHistoryStore::Delivery::destinationId);
+                if (existing == found.end()) found.append({target, sent});
+                else existing->sent = existing->sent || sent;
+            }
         }
     }
     return found;
@@ -810,10 +1080,18 @@ int ScrobbleDeliveryStore::countWithLegacy(const QString &destination, bool sent
 {
     const int native = count(destination, sent);
     if (!m_legacyBridge) return native;
-    QSqlQuery query(m_db);
-    if (execute(query, QStringLiteral("SELECT count(*) FROM scrobble_delivery WHERE generation_id=?"
-            " AND destination_id=? AND ready=1 AND sent=?"), {legacyGeneration, destination, sent}) && query.next())
-        return native + query.value(0).toInt();
+    if (auto stmt = prepareChecked("SELECT count(*) FROM scrobble_delivery WHERE generation_id=?"
+            " AND destination_id=? AND ready=1 AND sent=?")) {
+        bindText(*stmt, 1, legacyGeneration);
+        bindText(*stmt, 2, destination);
+        stmt->bind(3, sent ? 1 : 0);
+        auto row = stmt->step();
+        if (!row) {
+            recordError(row.error());
+        } else if (*row) {
+            return native + stmt->columnInt(0);
+        }
+    }
     return native;
 }
 
@@ -826,31 +1104,40 @@ QString ScrobbleDeliveryStore::metaValue(const QString &key) const
 std::expected<std::optional<QString>, QString> ScrobbleDeliveryStore::tryMetaValue(const QString &key) const
 {
     if (!m_ready) return std::unexpected(QStringLiteral("Scrobble delivery store is not open"));
-    QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?"),
-            {m_generation, key})) {
+    auto stmt = prepareChecked("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?");
+    if (!stmt) return std::unexpected(m_error);
+    bindText(*stmt, 1, m_generation);
+    bindText(*stmt, 2, key);
+    auto row = stmt->step();
+    if (!row) {
+        recordError(row.error());
         return std::unexpected(m_error);
     }
-    if (!query.next()) {
-        if (query.lastError().isValid()) return std::unexpected(query.lastError().text());
-        return std::nullopt;
-    }
-    return query.value(0).toString();
+    if (!*row) return std::nullopt;
+    return fromUtf8(stmt->columnTextView(0));
 }
 
 bool ScrobbleDeliveryStore::setMetaValue(const QString &key, const QString &value)
 {
-    QSqlQuery query(m_db);
-    return execute(query, QStringLiteral(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
-        ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)"), {m_generation, key, value.isNull() ? QStringLiteral("") : value});
+    auto stmt = prepareChecked(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
+        ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)");
+    if (!stmt) return false;
+    bindText(*stmt, 1, m_generation);
+    bindText(*stmt, 2, key);
+    bindText(*stmt, 3, value);
+    if (auto res = stmt->exec(); !res) return recordError(res.error());
+    return true;
 }
 
 bool ScrobbleDeliveryStore::removeMetaValue(const QString &key)
 {
     if (!m_ready) return false;
-    QSqlQuery query(m_db);
-    return execute(query, QStringLiteral("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?"),
-        {m_generation, key});
+    auto stmt = prepareChecked("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?");
+    if (!stmt) return false;
+    bindText(*stmt, 1, m_generation);
+    bindText(*stmt, 2, key);
+    if (auto res = stmt->exec(); !res) return recordError(res.error());
+    return true;
 }
 
 void ScrobbleQueue::select(const StoreFile &legacy, const ScrobbleDeliveryPath &delivery, const QString &destination)

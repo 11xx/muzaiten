@@ -1,9 +1,12 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -55,6 +58,12 @@ public:
     // 1-based positional bindings.
     bool bind(int index, int64_t value) noexcept;
     bool bind(int index, int value) noexcept { return bind(index, static_cast<int64_t>(value)); }
+    template <std::signed_integral T>
+        requires(!std::same_as<T, int64_t> && !std::same_as<T, int>)
+    bool bind(int index, T value) noexcept
+    {
+        return bind(index, static_cast<int64_t>(value));
+    }
     bool bind(int index, double value) noexcept;
     bool bind(int index, std::string_view value) noexcept;
     bool bind(int index, const char *value) noexcept;
@@ -65,6 +74,12 @@ public:
     [[nodiscard]] int parameterIndex(std::string_view name) const noexcept;
     bool bind(std::string_view name, int64_t value) noexcept;
     bool bind(std::string_view name, int value) noexcept { return bind(name, static_cast<int64_t>(value)); }
+    template <std::signed_integral T>
+        requires(!std::same_as<T, int64_t> && !std::same_as<T, int>)
+    bool bind(std::string_view name, T value) noexcept
+    {
+        return bind(name, static_cast<int64_t>(value));
+    }
     bool bind(std::string_view name, double value) noexcept;
     bool bind(std::string_view name, std::string_view value) noexcept;
     bool bind(std::string_view name, const char *value) noexcept;
@@ -106,7 +121,9 @@ private:
 // Isolated RAII SQLite database connection (no global connection pool).
 class SqliteDb {
 public:
-    SqliteDb() noexcept = default;
+    using WalHook = std::function<void(std::string_view dbFilename, int walFrames)>;
+
+    SqliteDb() noexcept;
     ~SqliteDb();
 
     SqliteDb(const SqliteDb &) = delete;
@@ -131,18 +148,33 @@ public:
 
     [[nodiscard]] int64_t lastInsertRowId() const noexcept;
     [[nodiscard]] int changes() const noexcept;
+    [[nodiscard]] bool isInTransaction() const noexcept;
 
     [[nodiscard]] std::expected<WalCheckpointResult, std::string> walCheckpoint(
         WalCheckpointMode mode = WalCheckpointMode::Passive);
+
+    // Registers or clears a SQLite WAL commit hook. Passing an empty callback
+    // clears any installed hook. Returns false if the database is closed.
+    bool setWalHook(WalHook hook);
+
+    [[nodiscard]] bool tableHasColumn(std::string_view table, std::string_view column);
+    [[nodiscard]] std::expected<void, std::string> ensureColumn(
+        std::string_view table,
+        std::string_view column,
+        std::string_view definition);
+    [[nodiscard]] std::expected<void, std::string> writeWalFrame();
+    [[nodiscard]] std::expected<void, std::string> validateSchemaVersion(
+        std::string_view table,
+        std::string_view key,
+        int supported);
 
     [[nodiscard]] std::string lastError() const;
     [[nodiscard]] int lastErrorCode() const noexcept;
 
 private:
-    explicit SqliteDb(sqlite3 *db) noexcept
-        : db_(db)
-    {
-    }
+    struct WalHookState;
+
+    explicit SqliteDb(sqlite3 *db) noexcept;
 
     static std::expected<SqliteDb, std::string> openImpl(
         const char *filename,
@@ -150,6 +182,24 @@ private:
         const SqliteOpenOptions &options);
 
     sqlite3 *db_ = nullptr;
+    std::unique_ptr<WalHookState> walHook_;
+};
+
+// Thread-local error capture scope for store methods whose return value alone
+// cannot distinguish an empty result from a SQLite error.
+class SqliteErrorCapture final {
+public:
+    SqliteErrorCapture() noexcept;
+    ~SqliteErrorCapture() noexcept;
+    SqliteErrorCapture(const SqliteErrorCapture &) = delete;
+    SqliteErrorCapture &operator=(const SqliteErrorCapture &) = delete;
+
+    [[nodiscard]] const std::string &error() const noexcept { return error_; }
+    static void record(std::string_view message);
+
+private:
+    SqliteErrorCapture *previous_ = nullptr;
+    std::string error_;
 };
 
 // RAII transaction guard. Automatically rolls back on scope exit unless

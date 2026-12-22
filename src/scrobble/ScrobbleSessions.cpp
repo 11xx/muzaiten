@@ -2,20 +2,41 @@
 
 #include "db/Database.h"
 #include "db/SettingsMirror.h"
-#include "db/SqlUtil.h"
 #include "scrobble/ScrobbleDestination.h"
 
-#include <QScopeGuard>
-#include <QSqlQuery>
-#include <QSqlError>
+#include <QFile>
 #include <QUuid>
 #include <atomic>
+#include <filesystem>
 #include <sodium.h>
+#include <string>
+#include <string_view>
 
 namespace {
 using Backend = ScrobbleSessions::Backend;
 using Result = ScrobbleSessions::Result;
 using Operation = ExtensionSecrets::HostOperation;
+using muzaiten::native::SqliteDb;
+using muzaiten::native::SqliteOpenOptions;
+using muzaiten::native::SqliteStmt;
+using muzaiten::native::SqliteTransaction;
+
+std::filesystem::path toFsPath(const QString &path)
+{
+    const QByteArray encoded = QFile::encodeName(path);
+    return std::filesystem::path(std::string(encoded.constData(), static_cast<size_t>(encoded.size())));
+}
+
+QString fromUtf8(std::string_view view)
+{
+    return QString::fromUtf8(view.data(), static_cast<qsizetype>(view.size()));
+}
+
+bool bindText(SqliteStmt &stmt, int index, const QString &value)
+{
+    const QByteArray utf8 = value.toUtf8();
+    return stmt.bind(index, std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
+}
 
 QString newSlot() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
 
@@ -28,57 +49,73 @@ std::optional<Backend> parseBackend(const QString &name)
 }
 
 ScrobbleSessions::ScrobbleSessions(Database &settings, ExtensionSecrets &secrets, const QString &path, RetainedSettings retained)
-    : m_settings(settings), m_retained(std::move(retained)), m_secrets(secrets), m_connection(QStringLiteral("scrobbler-sessions-") + newSlot()),
-      m_database(QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connection))
+    : m_settings(settings), m_retained(std::move(retained)), m_secrets(secrets)
 {
     if (path.isEmpty()) return;
-    m_database.setDatabaseName(path);
-    m_database.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
-    if (!m_database.open()) return;
-    // Route changes share the lifetime of the library that holds the legacy rows.
-    QSqlQuery query(m_database);
-    if (!query.exec(QStringLiteral("PRAGMA synchronous=FULL"))
-        || !query.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS scrobbler_session_routes("
-                                      "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, account TEXT NOT NULL)"))
-        || !query.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS scrobbler_session_disconnects("
-                                      "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, "
-                                      "clear_legacy INTEGER)"))
-        || !SqlUtil::ensureColumn(m_database, QStringLiteral("scrobbler_session_disconnects"),
-                                  QStringLiteral("clear_legacy"),
-                                  QStringLiteral("clear_legacy INTEGER"), nullptr)
-        || !query.exec(QStringLiteral("SELECT id, backend, slot, account FROM scrobbler_session_routes"))) return;
+    SqliteOpenOptions opts;
+    opts.readOnly = false;
+    opts.createIfMissing = true;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 5000;
+    auto opened = SqliteDb::open(toFsPath(path), opts);
+    if (!opened) return;
+    m_database = std::move(*opened);
 
-    while (query.next()) {
-        const QString backend = query.value(1).toString();
-        const auto selected = parseBackend(backend);
-        const QString slot = query.value(2).toString();
-        if ((!selected && backend != QLatin1String("disconnected"))
-            || (slot != QLatin1String("initial") && !ScrobbleDestinationConfig::isCustomId(slot))) return;
-        m_routes.insert(query.value(0).toString(), {selected, slot, query.value(3).toString()});
+    // Route changes share the lifetime of the library that holds the legacy rows.
+    if (!m_database.exec("PRAGMA synchronous=FULL")
+        || !m_database.exec("CREATE TABLE IF NOT EXISTS scrobbler_session_routes("
+                            "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, account TEXT NOT NULL)")
+        || !m_database.exec("CREATE TABLE IF NOT EXISTS scrobbler_session_disconnects("
+                            "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, "
+                            "clear_legacy INTEGER)")
+        || !m_database.ensureColumn("scrobbler_session_disconnects", "clear_legacy", "clear_legacy INTEGER")) {
+        return;
     }
-    if (query.lastError().isValid()) return;
-    if (!query.exec(QStringLiteral("SELECT id, backend, slot, clear_legacy FROM scrobbler_session_disconnects"))) return;
-    while (query.next()) {
-        const QString id = query.value(0).toString();
-        const QString backendName = query.value(1).toString();
-        const auto backend = parseBackend(backendName);
-        const QString slot = query.value(2).toString();
-        // Rows upgraded from the 3-column disconnect table carry NULL here;
-        // infer legacy cleanup from profile authority while preserving explicit 0/1 values.
-        const bool clearLegacy = query.value(3).isNull() ? !bool(m_retained) : (query.value(3).toInt() != 0);
-        if ((!backend && backendName != QLatin1String("disconnected"))
-            || (slot != QLatin1String("initial") && !ScrobbleDestinationConfig::isCustomId(slot))) return;
-        m_pendingDisconnects.insert(id, {backend, slot, clearLegacy, !backend.has_value()});
+
+    {
+        auto query = m_database.prepare("SELECT id, backend, slot, account FROM scrobbler_session_routes");
+        if (!query) return;
+        while (true) {
+            auto row = query->step();
+            if (!row) return;
+            if (!*row) break;
+            const QString backend = fromUtf8(query->columnTextView(1));
+            const auto selected = parseBackend(backend);
+            const QString slot = fromUtf8(query->columnTextView(2));
+            if ((!selected && backend != QLatin1String("disconnected"))
+                || (slot != QLatin1String("initial") && !ScrobbleDestinationConfig::isCustomId(slot))) return;
+            m_routes.insert(fromUtf8(query->columnTextView(0)),
+                            {selected, slot, fromUtf8(query->columnTextView(3))});
+        }
     }
-    m_ready = !query.lastError().isValid();
+    {
+        auto query = m_database.prepare("SELECT id, backend, slot, clear_legacy FROM scrobbler_session_disconnects");
+        if (!query) return;
+        while (true) {
+            auto row = query->step();
+            if (!row) return;
+            if (!*row) break;
+            const QString id = fromUtf8(query->columnTextView(0));
+            const QString backendName = fromUtf8(query->columnTextView(1));
+            const auto backend = parseBackend(backendName);
+            const QString slot = fromUtf8(query->columnTextView(2));
+            // Rows upgraded from the 3-column disconnect table carry NULL here;
+            // infer legacy cleanup from profile authority while preserving explicit 0/1 values.
+            const bool clearLegacy = query->columnIsNull(3) ? !bool(m_retained) : (query->columnInt(3) != 0);
+            if ((!backend && backendName != QLatin1String("disconnected"))
+                || (slot != QLatin1String("initial") && !ScrobbleDestinationConfig::isCustomId(slot))) return;
+            m_pendingDisconnects.insert(id, {backend, slot, clearLegacy, !backend.has_value()});
+        }
+    }
+    m_ready = true;
 }
 
 ScrobbleSessions::~ScrobbleSessions()
 {
     invalidateAll();
-    if (m_database.isOpen()) m_database.close();
-    m_database = QSqlDatabase();
-    QSqlDatabase::removeDatabase(m_connection);
+    m_database.close();
 }
 
 ScrobbleSessions::Value ScrobbleSessions::secret(QString text)
@@ -116,57 +153,67 @@ ScrobbleSessions::Route ScrobbleSessions::route(const QString &id) const
 
 bool ScrobbleSessions::publish(const QString &id, const Route &selected, bool keepPendingLegacyCleanup)
 {
-    QSqlQuery query(m_database);
-    if (!query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return false;
-    auto rollback = qScopeGuard([this] { QSqlQuery(m_database).exec(QStringLiteral("ROLLBACK")); });
+    auto tx = SqliteTransaction::begin(m_database, SqliteTransaction::Mode::Immediate);
+    if (!tx) return false;
     const QString expectedBackend = selected.backend ? extensionSecretBackendName(*selected.backend)
                                                      : QStringLiteral("disconnected");
     const QString expectedAccount = selected.account.isNull() ? QStringLiteral("") : selected.account;
-    if (!query.prepare(QStringLiteral("INSERT INTO scrobbler_session_routes VALUES(?,?,?,?) ON CONFLICT(id) "
-                                      "DO UPDATE SET backend=excluded.backend, slot=excluded.slot, account=excluded.account"))) return false;
-    query.addBindValue(id);
-    query.addBindValue(expectedBackend);
-    query.addBindValue(selected.slot);
-    query.addBindValue(expectedAccount);
-    if (!query.exec()) return false;
     {
-        QSqlQuery verify(m_database);
-        if (!verify.prepare(QStringLiteral(
-                "SELECT backend, slot, account FROM scrobbler_session_routes WHERE id = ?"))) return false;
-        verify.addBindValue(id);
-        if (!verify.exec() || !verify.next()) return false;
-        if (verify.value(0).isNull() || verify.value(0).toString() != expectedBackend
-            || verify.value(1).isNull() || verify.value(1).toString() != selected.slot
-            || verify.value(2).isNull() || verify.value(2).toString() != expectedAccount) return false;
+        auto stmt = m_database.prepare(
+            "INSERT INTO scrobbler_session_routes VALUES(?,?,?,?) ON CONFLICT(id) "
+            "DO UPDATE SET backend=excluded.backend, slot=excluded.slot, account=excluded.account");
+        if (!stmt) return false;
+        bindText(*stmt, 1, id);
+        bindText(*stmt, 2, expectedBackend);
+        bindText(*stmt, 3, selected.slot);
+        bindText(*stmt, 4, expectedAccount);
+        if (!stmt->exec()) return false;
+    }
+    {
+        auto verify = m_database.prepare(
+            "SELECT backend, slot, account FROM scrobbler_session_routes WHERE id = ?");
+        if (!verify) return false;
+        bindText(*verify, 1, id);
+        auto row = verify->step();
+        if (!row || !*row) return false;
+        if (verify->columnIsNull(0) || fromUtf8(verify->columnTextView(0)) != expectedBackend
+            || verify->columnIsNull(1) || fromUtf8(verify->columnTextView(1)) != selected.slot
+            || verify->columnIsNull(2) || fromUtf8(verify->columnTextView(2)) != expectedAccount) return false;
     }
     if (keepPendingLegacyCleanup) {
-        if (!query.prepare(QStringLiteral(
+        {
+            auto stmt = m_database.prepare(
                 "INSERT INTO scrobbler_session_disconnects(id, backend, slot, clear_legacy) "
                 "VALUES(?, 'disconnected', ?, 1) "
-                "ON CONFLICT(id) DO UPDATE SET backend='disconnected', slot=excluded.slot, clear_legacy=1"))) return false;
-        query.addBindValue(id);
-        query.addBindValue(selected.slot);
-        if (!query.exec()) return false;
-        QSqlQuery verify(m_database);
-        if (!verify.prepare(QStringLiteral(
-                "SELECT backend, slot, clear_legacy FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
-        verify.addBindValue(id);
-        if (!verify.exec() || !verify.next()) return false;
-        if (verify.value(0).isNull() || verify.value(0).toString() != QLatin1String("disconnected")
-            || verify.value(1).isNull() || verify.value(1).toString() != selected.slot
-            || verify.value(2).isNull() || verify.value(2).toInt() != 1) return false;
+                "ON CONFLICT(id) DO UPDATE SET backend='disconnected', slot=excluded.slot, clear_legacy=1");
+            if (!stmt) return false;
+            bindText(*stmt, 1, id);
+            bindText(*stmt, 2, selected.slot);
+            if (!stmt->exec()) return false;
+        }
+        auto verify = m_database.prepare(
+            "SELECT backend, slot, clear_legacy FROM scrobbler_session_disconnects WHERE id = ?");
+        if (!verify) return false;
+        bindText(*verify, 1, id);
+        auto row = verify->step();
+        if (!row || !*row) return false;
+        if (verify->columnIsNull(0) || fromUtf8(verify->columnTextView(0)) != QLatin1String("disconnected")
+            || verify->columnIsNull(1) || fromUtf8(verify->columnTextView(1)) != selected.slot
+            || verify->columnIsNull(2) || verify->columnInt(2) != 1) return false;
     } else {
-        if (!query.prepare(QStringLiteral("DELETE FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
-        query.addBindValue(id);
-        if (!query.exec()) return false;
-        QSqlQuery verify(m_database);
-        if (!verify.prepare(QStringLiteral(
-                "SELECT COUNT(*) FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
-        verify.addBindValue(id);
-        if (!verify.exec() || !verify.next() || verify.value(0).toInt() != 0) return false;
+        {
+            auto stmt = m_database.prepare("DELETE FROM scrobbler_session_disconnects WHERE id = ?");
+            if (!stmt) return false;
+            bindText(*stmt, 1, id);
+            if (!stmt->exec()) return false;
+        }
+        auto verify = m_database.prepare("SELECT COUNT(*) FROM scrobbler_session_disconnects WHERE id = ?");
+        if (!verify) return false;
+        bindText(*verify, 1, id);
+        auto row = verify->step();
+        if (!row || !*row || verify->columnInt(0) != 0) return false;
     }
-    if (!query.exec(QStringLiteral("COMMIT"))) return false;
-    rollback.dismiss();
+    if (!tx->commit()) return false;
     m_routes.insert(id, selected);
     if (keepPendingLegacyCleanup) {
         m_pendingDisconnects.insert(id, {std::nullopt, selected.slot, true, true});
@@ -178,52 +225,56 @@ bool ScrobbleSessions::publish(const QString &id, const Route &selected, bool ke
 
 bool ScrobbleSessions::markPendingDisconnect(const QString &id, Backend backend, const QString &slot, bool clearLegacy)
 {
-    QSqlQuery query(m_database);
-    if (!query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return false;
-    auto rollback = qScopeGuard([this] { QSqlQuery(m_database).exec(QStringLiteral("ROLLBACK")); });
+    auto tx = SqliteTransaction::begin(m_database, SqliteTransaction::Mode::Immediate);
+    if (!tx) return false;
     const QString expectedBackend = extensionSecretBackendName(backend);
     const int expectedClearLegacy = clearLegacy ? 1 : 0;
-    if (!query.prepare(QStringLiteral(
+    {
+        auto stmt = m_database.prepare(
             "INSERT INTO scrobbler_session_disconnects(id, backend, slot, clear_legacy) VALUES(?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET backend=excluded.backend, slot=excluded.slot, "
-            "clear_legacy=excluded.clear_legacy"))) return false;
-    query.addBindValue(id);
-    query.addBindValue(expectedBackend);
-    query.addBindValue(slot);
-    query.addBindValue(expectedClearLegacy);
-    if (!query.exec()) return false;
-    {
-        QSqlQuery verify(m_database);
-        if (!verify.prepare(QStringLiteral(
-                "SELECT backend, slot, clear_legacy FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
-        verify.addBindValue(id);
-        if (!verify.exec() || !verify.next()) return false;
-        if (verify.value(0).isNull() || verify.value(0).toString() != expectedBackend
-            || verify.value(1).isNull() || verify.value(1).toString() != slot
-            || verify.value(2).isNull() || verify.value(2).toInt() != expectedClearLegacy) return false;
+            "clear_legacy=excluded.clear_legacy");
+        if (!stmt) return false;
+        bindText(*stmt, 1, id);
+        bindText(*stmt, 2, expectedBackend);
+        bindText(*stmt, 3, slot);
+        stmt->bind(4, expectedClearLegacy);
+        if (!stmt->exec()) return false;
     }
-    if (!query.exec(QStringLiteral("COMMIT"))) return false;
-    rollback.dismiss();
+    {
+        auto verify = m_database.prepare(
+            "SELECT backend, slot, clear_legacy FROM scrobbler_session_disconnects WHERE id = ?");
+        if (!verify) return false;
+        bindText(*verify, 1, id);
+        auto row = verify->step();
+        if (!row || !*row) return false;
+        if (verify->columnIsNull(0) || fromUtf8(verify->columnTextView(0)) != expectedBackend
+            || verify->columnIsNull(1) || fromUtf8(verify->columnTextView(1)) != slot
+            || verify->columnIsNull(2) || verify->columnInt(2) != expectedClearLegacy) return false;
+    }
+    if (!tx->commit()) return false;
     m_pendingDisconnects.insert(id, {backend, slot, clearLegacy, false});
     return true;
 }
 
 bool ScrobbleSessions::clearPendingDisconnect(const QString &id)
 {
-    QSqlQuery query(m_database);
-    if (!query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return false;
-    auto rollback = qScopeGuard([this] { QSqlQuery(m_database).exec(QStringLiteral("ROLLBACK")); });
-    if (!query.prepare(QStringLiteral("DELETE FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
-    query.addBindValue(id);
-    if (!query.exec()) return false;
+    auto tx = SqliteTransaction::begin(m_database, SqliteTransaction::Mode::Immediate);
+    if (!tx) return false;
     {
-        QSqlQuery verify(m_database);
-        if (!verify.prepare(QStringLiteral("SELECT COUNT(*) FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
-        verify.addBindValue(id);
-        if (!verify.exec() || !verify.next() || verify.value(0).toInt() != 0) return false;
+        auto stmt = m_database.prepare("DELETE FROM scrobbler_session_disconnects WHERE id = ?");
+        if (!stmt) return false;
+        bindText(*stmt, 1, id);
+        if (!stmt->exec()) return false;
     }
-    if (!query.exec(QStringLiteral("COMMIT"))) return false;
-    rollback.dismiss();
+    {
+        auto verify = m_database.prepare("SELECT COUNT(*) FROM scrobbler_session_disconnects WHERE id = ?");
+        if (!verify) return false;
+        bindText(*verify, 1, id);
+        auto row = verify->step();
+        if (!row || !*row || verify->columnInt(0) != 0) return false;
+    }
+    if (!tx->commit()) return false;
     m_pendingDisconnects.remove(id);
     return true;
 }
@@ -465,13 +516,14 @@ void ScrobbleSessions::completeLegacyDisconnectCleanup(const QString &id, bool c
             // Verify directly against SQLite that the plaintext legacy
             // credential row is durably absent before retiring the pending
             // disconnect intent or publishing a replacement route.
-            QSqlQuery verify(m_database);
-            if (!verify.prepare(QStringLiteral("SELECT COUNT(*) FROM app_settings WHERE key = ?"))) {
+            auto verify = m_database.prepare("SELECT COUNT(*) FROM app_settings WHERE key = ?");
+            if (!verify) {
                 done(Result::Unavailable);
                 return;
             }
-            verify.addBindValue(key);
-            if (!verify.exec() || !verify.next() || verify.value(0).toInt() != 0) {
+            bindText(*verify, 1, key);
+            auto row = verify->step();
+            if (!row || !*row || verify->columnInt(0) != 0) {
                 done(Result::Unavailable);
                 return;
             }

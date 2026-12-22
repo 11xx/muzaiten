@@ -1498,11 +1498,7 @@ void TestListenHistory::bridgedMarkOwedRestoresClearedBridgedAndNativeAndPreserv
 void TestListenHistory::bridgedClearForgetAndReconcileSyncHistoryWalBeforeIntentRetirement()
 {
     auto mainSyncLevel = [](const ListenHistoryStore &store) {
-        QSqlDatabase db = QSqlDatabase::database(store.connectionName(), false);
-        if (!db.isValid() || !db.isOpen()) return -1;
-        QSqlQuery q(db);
-        if (!q.exec(QStringLiteral("PRAGMA main.synchronous")) || !q.next()) return -1;
-        return q.value(0).toInt();
+        return store.mainSynchronousLevel();
     };
     auto copyDbAndSidecars = [](const QString &srcDb, const QString &dstDb) {
         for (const QString &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {

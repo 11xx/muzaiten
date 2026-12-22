@@ -531,12 +531,15 @@ Async::RequestId LibraryReader::enqueue(QObject *context, Async::Revision revisi
         [work = std::move(work), catalogue = m_catalogue](ReadStores &owned) {
             owned.openLegacy();
             SqlUtil::ErrorCapture failures;
+            muzaiten::native::SqliteErrorCapture nativeFailures;
             Stores stores{owned.library, owned.playlists, *owned.history, owned.featureStore(),
                 owned.paths.selectedHistory.get(), owned.delivery.get(), catalogue.get(), &owned.core,
                 [&owned] { return owned.ensureDelivery(); }};
             work(stores);
             if (!failures.error().isEmpty())
                 throw AsyncStoreFault(Async::classifyStorageMessage(failures.error(), QStringLiteral("library_read")));
+            if (!nativeFailures.error().empty())
+                throw AsyncStoreFault(Async::classifyStorageMessage(QString::fromStdString(nativeFailures.error()), QStringLiteral("library_read")));
         }, [this, done = std::move(done)](Async::RequestId id, Async::Revision rev,
                                           Async::Status status, Async::Error error) mutable {
             if (status == Async::Status::Failed) emit readFailed(id, error.message);

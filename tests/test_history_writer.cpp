@@ -1,4 +1,5 @@
 #include "StoreFixtureFile.h"
+#include "native/SqliteDb.h"
 #include "scrobble/HistoryWriter.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
@@ -6,12 +7,9 @@
 #include <QFile>
 #include <QScopeGuard>
 #include <QSignalSpy>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
-#include <QUuid>
 #include <memory>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -43,23 +41,21 @@ struct Completion {
 
 int deliveryRowsFor(const QString &path, const QString &destination)
 {
-    const QString conn = QStringLiteral("hw-delivery-check-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    int rows = -1;
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-        db.setDatabaseName(path);
-        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"));
-        if (db.open()) {
-            QSqlQuery query(db);
-            if (query.prepare(QStringLiteral("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id = ?"))) {
-                query.addBindValue(destination);
-                if (query.exec() && query.next()) rows = query.value(0).toInt();
-            }
-            db.close();
-        }
-    }
-    QSqlDatabase::removeDatabase(conn);
-    return rows;
+    muzaiten::native::SqliteOpenOptions opts;
+    opts.readOnly = true;
+    opts.createIfMissing = false;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 5000;
+    auto db = muzaiten::native::SqliteDb::open(QFile::encodeName(path).constData(), opts);
+    if (!db) return -1;
+    auto stmt = db->prepare("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id = ?");
+    if (!stmt) return -1;
+    const QByteArray dest = destination.toUtf8();
+    stmt->bind(1, std::string_view(dest.constData(), static_cast<size_t>(dest.size())));
+    auto row = stmt->step();
+    return (row && *row) ? stmt->columnInt(0) : -1;
 }
 }
 
@@ -186,18 +182,13 @@ private slots:
         }
 
         // Inject a delete failure on listen_deliveries and verify both stores roll back.
-        const QString conn = QStringLiteral("hw-trigger-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
         {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(historyPath);
-            QVERIFY(db.open());
-            QSqlQuery trigger(db);
-            QVERIFY(trigger.exec(QStringLiteral(
+            auto db = muzaiten::native::SqliteDb::open(QFile::encodeName(historyPath).constData());
+            QVERIFY(db.has_value());
+            QVERIFY(db->exec(
                 "CREATE TRIGGER reject_hw_forget BEFORE DELETE ON listen_deliveries "
-                "BEGIN SELECT RAISE(ABORT, 'blocked'); END")));
-            db.close();
+                "BEGIN SELECT RAISE(ABORT, 'blocked'); END").has_value());
         }
-        QSqlDatabase::removeDatabase(conn);
 
         const auto failed = std::make_shared<Completion>();
         fixture.writer.write([other](ListenHistoryStore &store) { return store.forgetDestination(other); },

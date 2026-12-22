@@ -438,6 +438,54 @@ void testSqliteDb()
         auto row = sel->step();
         CHECK(row.has_value() && *row && sel->columnInt(0) == 1);
     }
+
+    // isInTransaction, tableHasColumn, ensureColumn, writeWalFrame, validateSchemaVersion.
+    CHECK(!db.isInTransaction());
+    {
+        auto tx = SqliteTransaction::begin(db);
+        CHECK(tx.has_value() && db.isInTransaction());
+        CHECK(tx->commit().has_value());
+    }
+    CHECK(!db.isInTransaction());
+
+    CHECK(db.tableHasColumn("items", "label"));
+    CHECK(!db.tableHasColumn("items", "extra_col"));
+    CHECK(db.ensureColumn("items", "extra_col", "extra_col INTEGER").has_value());
+    CHECK(db.tableHasColumn("items", "extra_col"));
+    // Idempotent second call.
+    CHECK(db.ensureColumn("items", "extra_col", "extra_col INTEGER").has_value());
+
+    CHECK(db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").has_value());
+    CHECK(db.validateSchemaVersion("meta", "schemaVersion", 5).has_value());
+    CHECK(db.exec("INSERT INTO meta(key, value) VALUES('schemaVersion', '5');").has_value());
+    CHECK(db.validateSchemaVersion("meta", "schemaVersion", 5).has_value());
+    CHECK(!db.validateSchemaVersion("meta", "schemaVersion", 4).has_value());
+    CHECK(db.writeWalFrame().has_value());
+
+    // setWalHook observes committed WAL frames.
+    std::string hookedPath;
+    int hookedFrames = 0;
+    CHECK(db.setWalHook([&](std::string_view file, int frames) {
+        hookedPath.assign(file);
+        hookedFrames = frames;
+    }));
+    CHECK(db.exec("INSERT INTO parents(id) VALUES (100);").has_value());
+    CHECK(!hookedPath.empty() && hookedFrames > 0);
+    CHECK(db.setWalHook({}));
+
+    // SqliteErrorCapture nesting and first-error retention.
+    {
+        SqliteErrorCapture outer;
+        {
+            SqliteErrorCapture inner;
+            SqliteErrorCapture::record("first inner");
+            SqliteErrorCapture::record("second inner");
+            CHECK(inner.error() == "first inner");
+        }
+        CHECK(outer.error().empty());
+        SqliteErrorCapture::record("outer err");
+        CHECK(outer.error() == "outer err");
+    }
 }
 
 // ---------------------------------------------------------------------------

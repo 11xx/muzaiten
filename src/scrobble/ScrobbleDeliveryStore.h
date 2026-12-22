@@ -1,13 +1,14 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "native/SqliteDb.h"
 #include "scrobble/ListenHistoryStore.h"
 
 #include <memory>
 #include <expected>
 #include <optional>
+#include <string_view>
 #include <QSet>
-#include <QVariant>
 
 struct ScrobbleDeliveryPath {
     StoreFile file;
@@ -91,11 +92,13 @@ private:
     DeliverySettlement settleDeliveredImpl(const QString &destination, const QStringList &ids,
                                            bool requireAllPresent, int *settledCount,
                                            std::optional<qint64> expectedQueueEpoch = std::nullopt);
-    bool execute(QSqlQuery &query, const QString &sql, const QVariantList &values = {}) const;
-    int erase(const QString &condition, const QString &id);
+    bool recordError(std::string_view err) const;
+    bool execChecked(std::string_view sql) const;
+    std::optional<muzaiten::native::SqliteStmt> prepareChecked(std::string_view sql) const;
+    int erase(std::string_view condition, const QString &id);
 
-    QString m_connection, m_generation, m_sessionListenRun;
-    QSqlDatabase m_db;
+    QString m_generation, m_sessionListenRun;
+    mutable muzaiten::native::SqliteDb m_db;
     bool m_legacyBridge;
     bool m_ready = false;
     mutable QString m_error;

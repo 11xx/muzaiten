@@ -1327,7 +1327,7 @@ set_tests_properties(test_scrobbling_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATF
 
 add_executable(test_listening_history_panel test_listening_history_panel.cpp)
 target_include_directories(test_listening_history_panel PRIVATE ../src)
-target_link_libraries(test_listening_history_panel PRIVATE testlib::ui_scrobble testlib::scrobble Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
+target_link_libraries(test_listening_history_panel PRIVATE testlib::ui_scrobble testlib::scrobble Qt6::Core Qt6::Gui Qt6::Sql Qt6::Widgets Qt6::Test)
 target_compile_features(test_listening_history_panel PRIVATE cxx_std_26)
 add_test(NAME test_listening_history_panel COMMAND test_listening_history_panel)
 set_tests_properties(test_listening_history_panel PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

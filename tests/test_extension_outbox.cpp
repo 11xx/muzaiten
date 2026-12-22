@@ -3,6 +3,7 @@
 #include "db/SettingsStore.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionOutbox.h"
+#include "native/SqliteDb.h"
 #include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
 
@@ -870,9 +871,8 @@ void ExtensionOutboxTest::faultyMigrationDroppingUnackedRowsFailsAndRollsBack()
                               QStringLiteral("UPDATE events SET discarded_ms=1 WHERE seq=7"),
                               QStringLiteral("UPDATE events SET hidden_ms=1 WHERE seq=7")}) {
         Box faulty(path);
-        faulty.outbox->setMigrationTestHook([fault](QSqlDatabase &db) {
-            QSqlQuery drop(db);
-            return drop.exec(fault);
+        faulty.outbox->setMigrationTestHook([fault](muzaiten::native::SqliteDb &db) {
+            return db.exec(fault.toStdString()).has_value();
         });
         const auto init = faulty.initialize();
         QVERIFY(init->done && !init->ok);

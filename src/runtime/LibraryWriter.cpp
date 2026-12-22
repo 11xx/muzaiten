@@ -90,10 +90,15 @@ public:
         bool sqlFault = false;
         try {
             SqlUtil::ErrorCapture failures;
+            muzaiten::native::SqliteErrorCapture nativeFailures;
             LibraryWriter::Stores written{library, playlists, history, delivery.get()};
             accepted = batch(written, error);
             if (!failures.error().isEmpty()) {
                 error = failures.error();
+                accepted = false;
+                sqlFault = true;
+            } else if (!nativeFailures.error().empty()) {
+                error = QString::fromStdString(nativeFailures.error());
                 accepted = false;
                 sqlFault = true;
             }

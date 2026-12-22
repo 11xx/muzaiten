@@ -11,7 +11,9 @@
 #include <functional>
 #include <optional>
 
-class QSqlDatabase;
+namespace muzaiten::native {
+class SqliteDb;
+}
 
 struct ExtensionReportGroup {
     QString extension, connection;
@@ -78,7 +80,7 @@ class ExtensionOutbox final : public QObject {
 public:
     static constexpr int currentSchemaVersion = 5;
     using Completion = std::function<void(bool, QString)>;
-    using MigrationHook = std::function<bool(QSqlDatabase &)>;
+    using MigrationHook = std::function<bool(muzaiten::native::SqliteDb &)>;
     explicit ExtensionOutbox(QString path, QObject *parent = nullptr);
     ~ExtensionOutbox() override;
     // Test-only hook invoked inside the migration transaction before commit

@@ -1467,7 +1467,9 @@ add_library(muzaiten_scrobble STATIC ${MUZAITEN_SCROBBLE_SOURCES})
 set_target_properties(muzaiten_scrobble PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_scrobble)
 muzaiten_use_qt_pch(muzaiten_scrobble)
-target_link_libraries(muzaiten_scrobble PUBLIC muzaiten_core muzaiten_sql Qt6::Core Qt6::Network Qt6::Sql PRIVATE muzaiten_version muzaiten_db muzaiten_musicdata)
+target_link_libraries(muzaiten_scrobble
+    PUBLIC muzaiten_core muzaiten_native Qt6::Core Qt6::Network
+    PRIVATE muzaiten_version muzaiten_sql muzaiten_musicdata)
 
 add_library(muzaiten_playlist STATIC ${MUZAITEN_PLAYLIST_SOURCES})
 set_target_properties(muzaiten_playlist PROPERTIES AUTOMOC ON)
@@ -1644,7 +1646,7 @@ target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_artwork
     muzaiten_artwork_engine
     muzaiten_core muzaiten_audio_fingerprint muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
-    muzaiten_mpris muzaiten_player muzaiten_playback muzaiten_playlist
+    muzaiten_mpris muzaiten_native muzaiten_player muzaiten_playback muzaiten_playlist
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
     Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD

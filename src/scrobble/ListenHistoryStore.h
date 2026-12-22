@@ -1,13 +1,13 @@
 #pragma once
 
 #include "core/Track.h"
+#include "native/SqliteDb.h"
 
 #include <QByteArray>
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
 #include <QSet>
-#include <QSqlDatabase>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -15,10 +15,6 @@
 #include <expected>
 #include <memory>
 #include <optional>
-
-namespace SqlUtil {
-class Savepoint;
-}
 
 enum class DeliverySettlement {
     Settled,
@@ -227,7 +223,7 @@ public:
     ListenHistoryStore &operator=(const ListenHistoryStore &) = delete;
 
     bool isOpen() const;
-    QString connectionName() const { return m_connectionName; }
+    int mainSynchronousLevel() const;
     bool beginBatch();
     bool commitBatch();
     void rollbackBatch();
@@ -280,7 +276,7 @@ public:
     // Forgets a destination entirely: every delivery row it owns, sent or not.
     int forgetDestination(const QString &destinationId);
 
-    static bool ensureBridgedPendingOpSchema(QSqlDatabase &database, QString *error = nullptr);
+    static bool ensureBridgedPendingOpSchema(muzaiten::native::SqliteDb &database, QString *error = nullptr);
 
     QList<HistoryRow> historyRows(int limit, int offset = 0) const;
 
@@ -337,7 +333,7 @@ private:
     bool ensureAdoptedWriteDb();
     bool reconcilePendingBridgedOps(const QStringList &targetDestinations = {},
                                     QSet<QString> *isolatedDestinations = nullptr);
-    bool reconcileAndLockBridged(std::unique_ptr<SqlUtil::Savepoint> &mainTx, bool keepCleanLocks,
+    bool reconcileAndLockBridged(std::unique_ptr<muzaiten::native::SqliteSavepoint> &mainTx, bool keepCleanLocks,
                                  const QStringList &targetDestinations = {},
                                  QSet<QString> *isolatedDestinations = nullptr);
     DeliverySettlement settleDeliveredImpl(const QString &destinationId, const QList<qint64> &ids,
@@ -348,10 +344,8 @@ private:
     QString bridgedPendingOpFilter(const QString &deliveryAlias, bool clearOnlyNonBridged = false,
                                    const QString &adoptedAlias = {}) const;
 
-    QString m_connectionName;
-    QString m_adoptedConnectionName;
-    QSqlDatabase m_db;
-    QSqlDatabase m_adoptedDb;
+    mutable muzaiten::native::SqliteDb m_db;
+    mutable muzaiten::native::SqliteDb m_adoptedDb;
     QString m_bridgedDeliveriesPath;
     QStringList m_pendingBatchCleanupOps;
     bool m_readOnly = false;

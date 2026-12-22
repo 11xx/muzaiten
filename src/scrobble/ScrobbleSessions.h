@@ -1,10 +1,10 @@
 #pragma once
 
 #include "extensions/ExtensionSecrets.h"
+#include "native/SqliteDb.h"
 #include "scrobble/ScrobbleDestination.h"
 
 #include <QHash>
-#include <QSqlDatabase>
 #include <QSet>
 
 class Database;
@@ -78,8 +78,7 @@ private:
     Database &m_settings;
     RetainedSettings m_retained;
     ExtensionSecrets &m_secrets;
-    QString m_connection;
-    QSqlDatabase m_database;
+    muzaiten::native::SqliteDb m_database;
     QHash<QString, Route> m_routes;
     QHash<QString, PendingDisconnect> m_pendingDisconnects;
     QHash<QString, Epoch> m_epochs;

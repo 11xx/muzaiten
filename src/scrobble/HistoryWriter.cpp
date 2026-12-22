@@ -1,7 +1,7 @@
 #include "scrobble/HistoryWriter.h"
 
 #include "db/AsyncStoreWorker.h"
-#include "db/SqlUtil.h"
+#include "native/SqliteDb.h"
 
 #include <stdexcept>
 #include <utility>
@@ -29,10 +29,10 @@ public:
         if (!history.beginBatch())
             throw std::runtime_error(history.lastError().toStdString());
         try {
-            SqlUtil::ErrorCapture failures;
+            muzaiten::native::SqliteErrorCapture failures;
             const qint64 value = batch(history);
-            if (!failures.error().isEmpty())
-                throw std::runtime_error(failures.error().toStdString());
+            if (!failures.error().empty())
+                throw std::runtime_error(failures.error());
             if (value < 0)
                 throw AsyncStoreRejection("History write was rejected");
             if (!history.commitBatch())

@@ -3,14 +3,54 @@
 #include <sqlite3.h>
 
 #include <atomic>
+#include <charconv>
 #include <limits>
 #include <utility>
 
 namespace muzaiten::native {
 
+struct SqliteDb::WalHookState {
+    SqliteDb::WalHook callback;
+
+    static int trampoline(void *ctx, sqlite3 *db, const char *zDb, int nFrames)
+    {
+        auto *state = static_cast<WalHookState *>(ctx);
+        if (state != nullptr && state->callback) {
+            const char *file = ::sqlite3_db_filename(db, zDb);
+            if (file != nullptr && *file != '\0') {
+                state->callback(std::string_view(file), nFrames);
+            }
+        }
+        return SQLITE_OK;
+    }
+};
+
 namespace {
 
 std::atomic<uint64_t> gNextSavepointId{1};
+thread_local SqliteErrorCapture *gActiveErrorCapture = nullptr;
+
+bool parseStrictInt64(std::string_view text, int64_t &out) noexcept
+{
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    if (text.empty()) {
+        return false;
+    }
+    const char *begin = text.data();
+    const char *end = begin + text.size();
+    int64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(begin, end, value);
+    if (ec != std::errc{} || ptr != end) {
+        return false;
+    }
+    out = value;
+    return true;
+}
 
 std::string formatSqliteError(sqlite3 *db, int rc, std::string_view context)
 {
@@ -328,6 +368,13 @@ std::string SqliteStmt::lastError() const
 // SqliteDb
 // ---------------------------------------------------------------------------
 
+SqliteDb::SqliteDb() noexcept = default;
+
+SqliteDb::SqliteDb(sqlite3 *db) noexcept
+    : db_(db)
+{
+}
+
 SqliteDb::~SqliteDb()
 {
     close();
@@ -335,6 +382,7 @@ SqliteDb::~SqliteDb()
 
 SqliteDb::SqliteDb(SqliteDb &&other) noexcept
     : db_(std::exchange(other.db_, nullptr))
+    , walHook_(std::move(other.walHook_))
 {
 }
 
@@ -343,6 +391,7 @@ SqliteDb &SqliteDb::operator=(SqliteDb &&other) noexcept
     if (this != &other) {
         close();
         db_ = std::exchange(other.db_, nullptr);
+        walHook_ = std::move(other.walHook_);
     }
     return *this;
 }
@@ -350,9 +399,13 @@ SqliteDb &SqliteDb::operator=(SqliteDb &&other) noexcept
 void SqliteDb::close() noexcept
 {
     if (db_ != nullptr) {
+        if (walHook_) {
+            ::sqlite3_wal_hook(db_, nullptr, nullptr);
+        }
         ::sqlite3_close_v2(db_);
         db_ = nullptr;
     }
+    walHook_.reset();
 }
 
 std::expected<SqliteDb, std::string> SqliteDb::open(
@@ -468,6 +521,151 @@ int64_t SqliteDb::lastInsertRowId() const noexcept
 int SqliteDb::changes() const noexcept
 {
     return db_ != nullptr ? ::sqlite3_changes(db_) : 0;
+}
+
+bool SqliteDb::isInTransaction() const noexcept
+{
+    return db_ != nullptr && ::sqlite3_get_autocommit(db_) == 0;
+}
+
+bool SqliteDb::setWalHook(WalHook hook)
+{
+    if (db_ == nullptr) {
+        return false;
+    }
+    if (!hook) {
+        ::sqlite3_wal_hook(db_, nullptr, nullptr);
+        walHook_.reset();
+        return true;
+    }
+    auto state = std::make_unique<WalHookState>();
+    state->callback = std::move(hook);
+    ::sqlite3_wal_hook(db_, &WalHookState::trampoline, state.get());
+    walHook_ = std::move(state);
+    return true;
+}
+
+bool SqliteDb::tableHasColumn(std::string_view table, std::string_view column)
+{
+    auto stmt = prepare("PRAGMA table_info(" + quoteIdent(table) + ");");
+    if (!stmt) {
+        return false;
+    }
+    while (true) {
+        auto row = stmt->step();
+        if (!row || !*row) {
+            return false;
+        }
+        if (stmt->columnTextView(1) == column) {
+            return true;
+        }
+    }
+}
+
+std::expected<void, std::string> SqliteDb::ensureColumn(
+    std::string_view table,
+    std::string_view column,
+    std::string_view definition)
+{
+    if (tableHasColumn(table, column)) {
+        return {};
+    }
+    std::string sql = "ALTER TABLE ";
+    sql.append(quoteIdent(table));
+    sql.append(" ADD COLUMN ");
+    sql.append(definition);
+    sql.push_back(';');
+    return exec(sql);
+}
+
+std::expected<void, std::string> SqliteDb::writeWalFrame()
+{
+    int userVersion = 0;
+    {
+        auto stmt = prepare("PRAGMA user_version;");
+        if (!stmt) {
+            return std::unexpected(std::move(stmt.error()));
+        }
+        auto row = stmt->step();
+        if (!row) {
+            return std::unexpected(std::move(row.error()));
+        }
+        if (!*row) {
+            return std::unexpected(std::string("PRAGMA user_version returned no row"));
+        }
+        userVersion = stmt->columnInt(0);
+    }
+    return exec("PRAGMA user_version = " + std::to_string(userVersion) + ";");
+}
+
+std::expected<void, std::string> SqliteDb::validateSchemaVersion(
+    std::string_view table,
+    std::string_view key,
+    int supported)
+{
+    {
+        auto stmt = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?;");
+        if (!stmt) {
+            return std::unexpected(std::move(stmt.error()));
+        }
+        stmt->bind(1, table);
+        auto row = stmt->step();
+        if (!row) {
+            return std::unexpected(std::move(row.error()));
+        }
+        if (!*row) {
+            return {};
+        }
+    }
+
+    const std::string sql = key.empty()
+        ? ("SELECT MAX(version) FROM " + quoteIdent(table) + ";")
+        : ("SELECT value FROM " + quoteIdent(table) + " WHERE key = ?;");
+    auto stmt = prepare(sql);
+    if (!stmt) {
+        return std::unexpected(std::move(stmt.error()));
+    }
+    if (!key.empty()) {
+        stmt->bind(1, key);
+    }
+    auto row = stmt->step();
+    if (!row) {
+        return std::unexpected(std::move(row.error()));
+    }
+    if (!*row || stmt->columnIsNull(0)) {
+        return {};
+    }
+    int64_t version = 0;
+    if (!parseStrictInt64(stmt->columnTextView(0), version) || version < 0) {
+        return std::unexpected(std::string("Invalid schema version metadata"));
+    }
+    if (version > supported) {
+        return std::unexpected(
+            "Unsupported schema version " + std::to_string(version)
+            + " (maximum supported: " + std::to_string(supported) + ")");
+    }
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// SqliteErrorCapture
+// ---------------------------------------------------------------------------
+
+SqliteErrorCapture::SqliteErrorCapture() noexcept
+    : previous_(std::exchange(gActiveErrorCapture, this))
+{
+}
+
+SqliteErrorCapture::~SqliteErrorCapture() noexcept
+{
+    gActiveErrorCapture = previous_;
+}
+
+void SqliteErrorCapture::record(std::string_view message)
+{
+    if (gActiveErrorCapture != nullptr && gActiveErrorCapture->error_.empty()) {
+        gActiveErrorCapture->error_.assign(message);
+    }
 }
 
 std::expected<WalCheckpointResult, std::string> SqliteDb::walCheckpoint(WalCheckpointMode mode)
