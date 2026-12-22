@@ -7,7 +7,7 @@
 #include "domain/binding/FileContentProof.h"
 
 #include <QTimer>
-#include <QUuid>
+#include "native/Crypto.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -127,7 +127,7 @@ VerifiedRoot verifyEnumeratedRoot(std::string_view rootPath, binding::RootIdenti
 
 std::string commandId()
 {
-    return QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    return muzaiten::native::randomUuidV4();
 }
 
 QString errorText(const CoreError &error)

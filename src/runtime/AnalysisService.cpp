@@ -4,7 +4,6 @@
 #include "native/SqliteDb.h"
 #include <QJsonDocument>
 #include <QTimer>
-#include <QVariant>
 #include <algorithm>
 #include <filesystem>
 #include <memory>
@@ -99,12 +98,12 @@ AnalysisStatus AnalysisService::status() const
 {
     if (m_process != nullptr) {
         auto value = m_status;
-        if (value.running && m_clock.isValid()) value.elapsedSecs = static_cast<double>(m_clock.elapsed()) / 1000.0;
+        if (value.running && m_clock.isValid()) value.elapsedSecs = static_cast<double>(m_clock.elapsedMs()) / 1000.0;
         return value;
     }
     if (m_model != nullptr) {
         auto value = m_modelStatus;
-        if (value.running && m_modelClock.isValid()) value.elapsedSecs = static_cast<double>(m_modelClock.elapsed()) / 1000.0;
+        if (value.running && m_modelClock.isValid()) value.elapsedSecs = static_cast<double>(m_modelClock.elapsedMs()) / 1000.0;
         return value;
     }
     if (m_waiting) {
@@ -299,7 +298,6 @@ bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
     }
     auto *process = new SemanticStatusProcess(this);
     process->setObjectName(QStringLiteral("semantic.status.process"));
-    process->setProperty("generation", QVariant::fromValue(generation));
     m_semantic = process;
     trackProcess(process);
     auto bytes = std::make_shared<QByteArray>();

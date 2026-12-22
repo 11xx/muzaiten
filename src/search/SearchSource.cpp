@@ -4,15 +4,14 @@
 #include "core/MetadataBlob.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
+#include "native/BinaryStream.h"
 #include "native/Crypto.h"
+#include "native/ScopeGuard.h"
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/LocalCatalogue.h"
 #include "scanner/DirectoryExclusion.h"
 
-#include <QDataStream>
 #include <QHash>
-#include <QIODevice>
-#include <QScopeGuard>
 #include <algorithm>
 #include <filesystem>
 #include <stdexcept>
@@ -50,21 +49,28 @@ CacheSignature buildSelectedSignature(const Database &profile, const CorePath &p
     if (!mpdRevision) throw AsyncStoreRejection(Async::errorFromCore(mpdRevision.error(), QStringLiteral("search_index")));
     auto excluded = profile.effectiveExcludedDirectories();
     const std::string excludedKey = muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(excluded);
-    QByteArray scope;
-    QDataStream stream(&scope, QIODevice::WriteOnly);
-    stream.setVersion(QDataStream::Qt_6_0);
-    stream << bool(roots) << *mpdRevision;
+    muzaiten::native::BinaryWriter scope;
+    scope.writeU8(roots ? 1u : 0u);
+    {
+        const QByteArray mpdBytes = mpdRevision->toUtf8();
+        scope.writeBe32(static_cast<uint32_t>(mpdBytes.size()));
+        scope.writeBytes(mpdBytes.constData(), static_cast<std::size_t>(mpdBytes.size()));
+    }
     if (roots) {
         std::ranges::sort(*roots);
-        for (const auto &root : *roots) stream << QByteArray(root.data(), static_cast<qsizetype>(root.size()));
+        scope.writeBe32(static_cast<uint32_t>(roots->size()));
+        for (const auto &root : *roots) {
+            scope.writeBe32(static_cast<uint32_t>(root.size()));
+            scope.writeBytes(root);
+        }
     }
-    stream << QByteArray(excludedKey.data(), static_cast<qsizetype>(excludedKey.size()));
+    scope.writeBe32(static_cast<uint32_t>(excludedKey.size()));
+    scope.writeBytes(excludedKey);
     CacheSignature signature = IndexCache::sourceSignature(QString::fromStdString(revision->writerOrigin),
         AppPaths::dataDir(path.profilePaths(), false), 0);
     signature.coreGeneration = QString::fromStdString(revision->localGeneration);
     signature.coreWriterOrigin = QString::fromStdString(revision->writerOrigin);
-    signature.coreScopeDigest = QString::fromStdString(muzaiten::native::sha256Hex(
-        std::string_view(scope.constData(), static_cast<std::size_t>(scope.size()))));
+    signature.coreScopeDigest = QString::fromStdString(muzaiten::native::sha256Hex(scope.bytes()));
     signature.catalogueRevision = revision->revision;
     if (outRoots) *outRoots = std::move(roots);
     if (outExcluded) *outExcluded = std::move(excluded);
@@ -298,7 +304,7 @@ CacheSignature liveSignature(Database &profile, const CorePath *path)
 {
     if (!path) return IndexCache::currentSignature(profile);
     if (!profile.beginTransaction()) return {};
-    const auto rollback = qScopeGuard([&profile] { profile.rollbackTransaction(); });
+    const auto rollback = muzaiten::native::makeScopeGuard([&profile] { profile.rollbackTransaction(); });
     try {
         return SelectedSearchSource(profile, *path).signature();
     } catch (const std::exception &) {

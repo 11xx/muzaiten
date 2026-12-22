@@ -41,10 +41,10 @@ using namespace muzaiten::musicdata;
 namespace {
 class CapturePlayback final : public PlaybackBackend {
 public:
-    QList<QUrl> starts;
+    QList<QString> starts;
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QUrl &url) override { starts.append(url); change(State::Playing); }
-    void prepareNext(const QUrl &) override {}
+    void play(const QString &url) override { starts.append(url); change(State::Playing); }
+    void prepareNext(const QString &) override {}
     void pause() override { change(State::Paused); }
     void resume() override { change(State::Playing); }
     void stop() override { change(State::Stopped); }
@@ -916,7 +916,8 @@ private slots:
             QVERIFY(!reply.isEmpty() && !reply.contains(u"error"_s));
         }
         if (available) {
-            QTRY_COMPARE(backend->starts.sliced(priorStarts), QList<QUrl>{QUrl::fromLocalFile(path)});
+            QTRY_COMPARE(backend->starts.sliced(priorStarts),
+                         QList<QString>{QString::fromUtf8(QUrl::fromLocalFile(path).toEncoded())});
             const auto &playing = runtime.core().player()->currentTrack();
             if (phase == u"play"_s) QCOMPARE(playing.queueOccurrenceId, occurrence);
             QVERIFY(playing.localCatalogue && playing.hasUserRating);

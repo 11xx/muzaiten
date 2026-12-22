@@ -723,7 +723,7 @@ QJsonObject RuntimeIpcV2::handleScrobblerSetEnabled(const QJsonObject &args)
 QJsonObject RuntimeIpcV2::handleScrobblerAdd(const QJsonObject &args)
 {
     QString rawToken = args.value(QStringLiteral("token")).toString();
-    const auto wipeToken = qScopeGuard([&rawToken] { wipeQString(rawToken); });
+    const auto wipeToken = muzaiten::native::makeScopeGuard([&rawToken] { wipeQString(rawToken); });
 
     const QString kindRaw = args.value(QStringLiteral("kind")).toString().trimmed().toLower();
     const QString kind = kindRaw.isEmpty() ? QStringLiteral("custom") : kindRaw;
@@ -781,7 +781,7 @@ QJsonObject RuntimeIpcV2::handleScrobblerAdd(const QJsonObject &args)
 
     const QString trimmedToken = rawToken.trimmed();
     QString tokenCopy = trimmedToken;
-    const auto wipeCopy = qScopeGuard([&tokenCopy] { wipeQString(tokenCopy); });
+    const auto wipeCopy = muzaiten::native::makeScopeGuard([&tokenCopy] { wipeQString(tokenCopy); });
     wipeQString(rawToken);
 
     if (tokenCopy.isEmpty()) {
@@ -923,7 +923,7 @@ QJsonObject RuntimeIpcV2::handleScrobblerCredentialsSet(const QJsonObject &args)
     QString rawApiSecret = args.contains(QStringLiteral("api_secret"))
         ? args.value(QStringLiteral("api_secret")).toString()
         : args.value(QStringLiteral("shared_secret")).toString();
-    const auto wipeAllSecrets = qScopeGuard([&rawToken, &rawApiKey, &rawApiSecret] {
+    const auto wipeAllSecrets = muzaiten::native::makeScopeGuard([&rawToken, &rawApiKey, &rawApiSecret] {
         wipeQString(rawToken);
         wipeQString(rawApiKey);
         wipeQString(rawApiSecret);
@@ -955,13 +955,13 @@ QJsonObject RuntimeIpcV2::handleScrobblerCredentialsSet(const QJsonObject &args)
     if (id == ScrobbleDestinationConfig::lastFmId()) {
         if (hasApiKey) {
             QString k = rawApiKey.trimmed();
-            const auto wipeK = qScopeGuard([&k] { wipeQString(k); });
+            const auto wipeK = muzaiten::native::makeScopeGuard([&k] { wipeQString(k); });
             if (k.isEmpty()) m_core.scrobbleSettings().removeSetting(QStringLiteral("lastfm.apiKey"));
             else m_core.scrobbleSettings().setSetting(QStringLiteral("lastfm.apiKey"), k);
         }
         if (hasApiSecret) {
             QString s = rawApiSecret.trimmed();
-            const auto wipeS = qScopeGuard([&s] { wipeQString(s); });
+            const auto wipeS = muzaiten::native::makeScopeGuard([&s] { wipeQString(s); });
             if (s.isEmpty()) m_core.scrobbleSettings().removeSetting(QStringLiteral("lastfm.sharedSecret"));
             else m_core.scrobbleSettings().setSetting(QStringLiteral("lastfm.sharedSecret"), s);
         }
@@ -1079,7 +1079,7 @@ QJsonObject RuntimeIpcV2::handleScrobblerCredentialsSet(const QJsonObject &args)
     }
 
     QString trimmedToken = rawToken.trimmed();
-    const auto wipeTrimmed = qScopeGuard([&trimmedToken] { wipeQString(trimmedToken); });
+    const auto wipeTrimmed = muzaiten::native::makeScopeGuard([&trimmedToken] { wipeQString(trimmedToken); });
     wipeQString(rawToken);
     auto secretVal = ScrobbleSessions::secret(std::move(trimmedToken));
     wipeQString(trimmedToken);
@@ -1413,13 +1413,13 @@ QJsonObject RuntimeIpcV2::handleScrobblerLastFmAuthBegin(const QJsonObject &args
     };
 
     *urlConn = connect(&m_core, &AppCore::lastFmAuthenticationUrlReady, this,
-                       [doneFlag, cleanup, sharedReply](const QUrl &url) mutable {
+                       [doneFlag, cleanup, sharedReply](const QString &url) mutable {
                            if (*doneFlag) return;
                            *doneFlag = true;
                            cleanup();
                            if (*sharedReply) {
                                (*sharedReply)({
-                                   {QStringLiteral("url"), url.toString(QUrl::FullyEncoded)},
+                                   {QStringLiteral("url"), url},
                                    {QStringLiteral("message"),
                                     QStringLiteral("Open the authorization URL in your browser to complete Last.fm sign-in.")},
                                });

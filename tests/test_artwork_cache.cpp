@@ -100,7 +100,7 @@ struct TestImage {
     }
 
     bool isNull() const { return img.isNull(); }
-    QSize size() const { return img.size(); }
+    ArtworkSize size() const { return img.size(); }
     bool hasAlphaChannel() const { return img.format == ArtworkImage::Format::Rgba8888; }
 
     void fill(QRgb color)
@@ -487,9 +487,9 @@ private slots:
             QVERIFY(db.scalar(QStringLiteral("SELECT coalesce(sum(length(data)), 0) FROM artwork_blobs")) <= 80 * 1024);
             QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
         }
-        QCOMPARE(request(*worker, directory, 1, 256).size(), QSize(256, 256));
+        QCOMPARE(request(*worker, directory, 1, 256).size(), (ArtworkSize{256, 256}));
         QVERIFY(db.scalar(QStringLiteral("SELECT coalesce(sum(length(data)), 0) FROM artwork_blobs")) <= 80 * 1024);
-        QCOMPARE(request(*worker, directory, 1, 128).size(), QSize(128, 128));
+        QCOMPARE(request(*worker, directory, 1, 128).size(), (ArtworkSize{128, 128}));
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size() == 0, 5000);
         QVERIFY(QFileInfo(path).size() < 2 * 1024 * 1024);
     }
@@ -974,10 +974,10 @@ private slots:
         {
             QByteArray gray(4 * 4, static_cast<char>(120));
             const QByteArray png = encodeTestPng(4, 4, 8, PNG_COLOR_TYPE_GRAY, PNG_INTERLACE_NONE, gray);
-            QCOMPARE(ArtworkCodec::decodePngSize(png), std::optional<QSize>(QSize(4, 4)));
+            QCOMPARE(ArtworkCodec::decodePngSize(png), std::optional<ArtworkSize>(ArtworkSize{4, 4}));
             const ArtworkImage img = ArtworkCodec::decodeBytes(png, 128);
             QCOMPARE(img.format, ArtworkImage::Format::Rgb888);
-            QCOMPARE(img.size(), QSize(4, 4));
+            QCOMPARE(img.size(), (ArtworkSize{4, 4}));
             QCOMPARE(static_cast<uchar>(img.pixels.at(0)), uchar(120));
             QCOMPARE(static_cast<uchar>(img.pixels.at(1)), uchar(120));
             QCOMPARE(static_cast<uchar>(img.pixels.at(2)), uchar(120));
@@ -1013,7 +1013,7 @@ private slots:
             const QByteArray png = encodeTestPng(4, 4, 16, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_ADAM7, rgb16);
             const ArtworkImage img = ArtworkCodec::decodePng(png);
             QCOMPARE(img.format, ArtworkImage::Format::Rgb888);
-            QCOMPARE(img.size(), QSize(4, 4));
+            QCOMPARE(img.size(), (ArtworkSize{4, 4}));
             QCOMPARE(static_cast<uchar>(img.pixels.at(0)), uchar(0xaa));
             QCOMPARE(static_cast<uchar>(img.pixels.at(1)), uchar(0x44));
             QCOMPARE(static_cast<uchar>(img.pixels.at(2)), uchar(0x11));
@@ -1026,7 +1026,7 @@ private slots:
             QVERIFY(bomb.size() >= 33);
             qToBigEndian<quint32>(30000U, bomb.data() + 16);
             qToBigEndian<quint32>(30000U, bomb.data() + 20);
-            QCOMPARE(ArtworkCodec::decodePngSize(bomb), std::optional<QSize>(QSize(30000, 30000)));
+            QCOMPARE(ArtworkCodec::decodePngSize(bomb), std::optional<ArtworkSize>(ArtworkSize{30000, 30000}));
             QVERIFY(ArtworkCodec::decodePng(bomb).isNull());
             QVERIFY(ArtworkCodec::decodePng(bomb.left(20)).isNull());
         }
@@ -1046,7 +1046,7 @@ private slots:
             const ArtworkImage img = ArtworkCodec::decodeBytes(jpg, 128);
             QVERIFY(!img.isNull());
             QCOMPARE(img.format, ArtworkImage::Format::Rgb888);
-            QCOMPARE(img.size(), QSize(128, 128));
+            QCOMPARE(img.size(), (ArtworkSize{128, 128}));
             QVERIFY(std::abs(int(static_cast<uchar>(img.pixels.at(0))) - 200) <= 3);
             QVERIFY(std::abs(int(static_cast<uchar>(img.pixels.at(1))) - 60) <= 3);
             QVERIFY(std::abs(int(static_cast<uchar>(img.pixels.at(2))) - 30) <= 3);
@@ -1059,7 +1059,7 @@ private slots:
             const ArtworkImage img = ArtworkCodec::decodeBytes(jpg, 128);
             QVERIFY(!img.isNull());
             QCOMPARE(img.format, ArtworkImage::Format::Rgb888);
-            QCOMPARE(img.size(), QSize(32, 32));
+            QCOMPARE(img.size(), (ArtworkSize{32, 32}));
             QVERIFY(std::abs(int(static_cast<uchar>(img.pixels.at(0))) - 140) <= 3);
             QCOMPARE(img.pixels.at(0), img.pixels.at(1));
             QCOMPARE(img.pixels.at(1), img.pixels.at(2));
@@ -1096,7 +1096,7 @@ private slots:
             const ArtworkImage img24 = ArtworkCodec::decodeBytes(bmp24, 128);
             QVERIFY(!img24.isNull());
             QCOMPARE(img24.format, ArtworkImage::Format::Rgb888);
-            QCOMPARE(img24.size(), QSize(5, 3));
+            QCOMPARE(img24.size(), (ArtworkSize{5, 3}));
             // Top row (y=0) must match rows[0], bottom row (y=2) must match rows[2].
             QCOMPARE(static_cast<uchar>(img24.pixels.at(0)), uchar(220));
             QCOMPARE(static_cast<uchar>(img24.pixels.at(1)), uchar(10));
@@ -1110,7 +1110,7 @@ private slots:
             const ArtworkImage img32 = ArtworkCodec::decodeBytes(bmp32, 128);
             QVERIFY(!img32.isNull());
             QCOMPARE(img32.format, ArtworkImage::Format::Rgba8888);
-            QCOMPARE(img32.size(), QSize(5, 3));
+            QCOMPARE(img32.size(), (ArtworkSize{5, 3}));
             const qsizetype row1 = img32.stride();
             QCOMPARE(static_cast<uchar>(img32.pixels.at(row1 + 0)), uchar(10));
             QCOMPARE(static_cast<uchar>(img32.pixels.at(row1 + 1)), uchar(210));
@@ -1153,7 +1153,7 @@ private slots:
             const QByteArrayView view(reinterpret_cast<const char *>(encoded), static_cast<qsizetype>(encodedSize));
             const ArtworkImage scaled = ArtworkCodec::decodeBytes(view, 128);
             QCOMPARE(scaled.format, ArtworkImage::Format::Rgb888);
-            QCOMPARE(scaled.size(), QSize(128, 128));
+            QCOMPARE(scaled.size(), (ArtworkSize{128, 128}));
             QCOMPARE(static_cast<uchar>(scaled.pixels.at(0)), uchar(35));
             QCOMPARE(static_cast<uchar>(scaled.pixels.at(1)), uchar(145));
             QCOMPARE(static_cast<uchar>(scaled.pixels.at(2)), uchar(215));
@@ -1166,7 +1166,7 @@ private slots:
             QCOMPARE(f.write(view.data(), view.size()), view.size());
             f.close();
             const TestImage fetched = request(*worker, webpDir, 1, 128);
-            QCOMPARE(fetched.size(), QSize(128, 128));
+            QCOMPARE(fetched.size(), (ArtworkSize{128, 128}));
             QCOMPARE(fetched.pixel(64, 64), qRgb(35, 145, 215));
         }
 #endif
@@ -1185,7 +1185,7 @@ private slots:
             QVERIFY(!jxl.isEmpty());
             const ArtworkImage decoded = ArtworkCodec::decodeBytes(jxl, 128);
             QCOMPARE(decoded.format, ArtworkImage::Format::Rgba8888);
-            QCOMPARE(decoded.size(), QSize(16, 16));
+            QCOMPARE(decoded.size(), (ArtworkSize{16, 16}));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(0)), uchar(180));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(1)), uchar(70));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(2)), uchar(240));
@@ -1198,7 +1198,7 @@ private slots:
             QCOMPARE(f.write(jxl), jxl.size());
             f.close();
             const TestImage fetched = request(*worker, jxlDir, 2, 128);
-            QCOMPARE(fetched.size(), QSize(128, 128));
+            QCOMPARE(fetched.size(), (ArtworkSize{128, 128}));
             QCOMPARE(fetched.pixel(64, 64), qRgba(180, 70, 240, 255));
         }
 #endif
@@ -1231,7 +1231,7 @@ private slots:
             TIFFClose(tif);
             const ArtworkImage decoded = ArtworkCodec::decodeFile(tiffPath, 128);
             QCOMPARE(decoded.format, ArtworkImage::Format::Rgba8888);
-            QCOMPARE(decoded.size(), QSize(8, 8));
+            QCOMPARE(decoded.size(), (ArtworkSize{8, 8}));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(0)), uchar(60));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(1)), uchar(180));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(2)), uchar(90));
@@ -1261,7 +1261,7 @@ private slots:
 
             const ArtworkImage decoded = ArtworkCodec::decodeFile(gifPath, 128);
             QCOMPARE(decoded.format, ArtworkImage::Format::Rgba8888);
-            QCOMPARE(decoded.size(), QSize(4, 4));
+            QCOMPARE(decoded.size(), (ArtworkSize{4, 4}));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(3)), uchar(0));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(4)), uchar(240));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(5)), uchar(120));
@@ -1283,7 +1283,7 @@ private slots:
         }
         const ArtworkImage upscaled = ArtworkCodec::squareArt(smallOpaque, 128);
         QCOMPARE(upscaled.format, ArtworkImage::Format::Rgb888);
-        QCOMPARE(upscaled.size(), QSize(128, 128));
+        QCOMPARE(upscaled.size(), (ArtworkSize{128, 128}));
         const QByteArray opaquePng = ArtworkCodec::encodePng(upscaled);
         QCOMPARE(static_cast<uchar>(opaquePng.at(25)), uchar(2));
 
@@ -1329,7 +1329,7 @@ private slots:
         QCOMPARE(missW, 128);
         QCOMPARE(missH, 128);
         QCOMPARE(static_cast<uchar>(missPng.at(25)), uchar(2));
-        QCOMPARE(ArtworkCodec::decodePngSize(missPng), std::optional<QSize>(QSize(128, 128)));
+        QCOMPARE(ArtworkCodec::decodePngSize(missPng), std::optional<ArtworkSize>(ArtworkSize{128, 128}));
 
         // Corrupt source while keeping mtime+size so only a direct PNG cache hit can succeed.
         QFile coverFile(albumDir + QStringLiteral("/cover.png"));
@@ -1356,7 +1356,7 @@ private slots:
         QCOMPARE(pngMissing.first().at(1).toULongLong(), quint64(9));
 
         // Extension rendition PNG store/lookup round-trip.
-        const QUuid route = QUuid::createUuid();
+        const QString route = QStringLiteral("route-ext-1");
         const ExtensionArtwork::CacheKey extKey{QStringLiteral("a1b2c3d4"), ExtensionArtwork::Size::Row};
         const int side = static_cast<int>(extKey.size);
         QSignalSpy extPngReady(worker.get(), &ArtworkCache::extensionRenditionPngReady);
@@ -1378,13 +1378,13 @@ private slots:
         extPngReady.clear();
         worker->lookupExtensionRenditionPng(route, 2, extKey);
         QTRY_COMPARE_WITH_TIMEOUT(extPngReady.size(), 1, 5000);
-        QCOMPARE(extPngReady.first().at(0).toUuid(), route);
+        QCOMPARE(extPngReady.first().at(0).toString(), route);
         QCOMPARE(extPngReady.first().at(1).toULongLong(), quint64(2));
         QCOMPARE(extPngReady.first().at(3).toInt(), side);
         QCOMPARE(extPngReady.first().at(4).toInt(), side);
         const QByteArray extPng = extPngReady.first().at(5).toByteArray();
         QVERIFY(!extPng.isEmpty());
-        QCOMPARE(ArtworkCodec::decodePngSize(extPng), std::optional<QSize>(QSize(side, side)));
+        QCOMPARE(ArtworkCodec::decodePngSize(extPng), std::optional<ArtworkSize>(ArtworkSize{side, side}));
     }
 };
 

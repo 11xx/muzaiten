@@ -19,7 +19,7 @@ void ContractFakeBackend::setTimingAttempt(quint64 attempt)
     m_timingAttempt = attempt;
 }
 
-void ContractFakeBackend::play(const QUrl &url)
+void ContractFakeBackend::play(const QString &url)
 {
     noteTransportRequest();
     ++playCalls;
@@ -32,7 +32,7 @@ void ContractFakeBackend::play(const QUrl &url)
     }
 }
 
-void ContractFakeBackend::loadPaused(const QUrl &url)
+void ContractFakeBackend::loadPaused(const QString &url)
 {
     noteTransportRequest();
     ++loadPausedCalls;
@@ -43,18 +43,18 @@ void ContractFakeBackend::loadPaused(const QUrl &url)
     emit stateChanged(m_state);
 }
 
-void ContractFakeBackend::prepareNext(const QUrl &url)
+void ContractFakeBackend::prepareNext(const QString &url)
 {
     ++prepareNextCalls;
     preparedUrls.push_back(url);
 }
 
-void ContractFakeBackend::setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl)
+void ContractFakeBackend::setSourceIdentity(const QString &stableMediaUri, const QString &resolvedUrl)
 {
     sourceIdentities.push_back({stableMediaUri, resolvedUrl});
 }
 
-void ContractFakeBackend::setServiceStreamInfo(const QUrl &resolvedUrl, const ServiceStreamInfo &info)
+void ContractFakeBackend::setServiceStreamInfo(const QString &resolvedUrl, const ServiceStreamInfo &info)
 {
     Q_UNUSED(resolvedUrl);
     if (info.readFinished) {
@@ -87,7 +87,7 @@ void ContractFakeBackend::withdrawServiceHandoff()
     armedHandoffAttempt = 0;
 }
 
-void ContractFakeBackend::prepareServiceOpening(const QUrl &url, const ServiceStreamInfo &info, bool preload)
+void ContractFakeBackend::prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool preload)
 {
     Q_UNUSED(preload);
     if (simulateOpenings) {
@@ -102,7 +102,7 @@ void ContractFakeBackend::prepareServiceOpening(const QUrl &url, const ServiceSt
     }
 }
 
-bool ContractFakeBackend::preparedServiceOpeningUsable(const QUrl &url, const QString &openingKey) const
+bool ContractFakeBackend::preparedServiceOpeningUsable(const QString &url, const QString &openingKey) const
 {
     return simulateOpenings && url == preparedOpeningUrl
         && (openingKey.isEmpty() || openingKey == preparedOpeningKey);
@@ -110,11 +110,11 @@ bool ContractFakeBackend::preparedServiceOpeningUsable(const QUrl &url, const QS
 
 void ContractFakeBackend::discardPreparedServiceOpening()
 {
-    preparedOpeningUrl = QUrl{};
+    preparedOpeningUrl.clear();
     preparedOpeningKey.clear();
 }
 
-void ContractFakeBackend::fetchSpeculativeOpening(const QUrl &, const ServiceStreamInfo &info, SpeculativeDone done)
+void ContractFakeBackend::fetchSpeculativeOpening(const QString &, const ServiceStreamInfo &info, SpeculativeDone done)
 {
     if (info.readFinished) {
         info.readFinished();

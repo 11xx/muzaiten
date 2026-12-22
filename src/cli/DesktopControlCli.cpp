@@ -3,10 +3,10 @@
 #include "app/TimingControl.h"
 #include "domain/CoreStore.h"
 #include "ipc/IpcSocket.h"
+#include "native/Deadline.h"
+#include "native/ScopeGuard.h"
 #include "native/Sockets.h"
 
-#include <QDeadlineTimer>
-#include <QScopeGuard>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -131,14 +131,14 @@ std::optional<int> exitStatus(int process, int statFd)
 }
 
 QString connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, const QString &stateDir,
-                              const QDeadlineTimer &deadline, bool wait)
+                              const muzaiten::native::Deadline &deadline, bool wait)
 {
     const auto path = IpcSocket::controlPath(stateDir);
     QString socketError;
     if (!IpcSocket::validateSocketPath(path, &socketError)) return socketError;
     const std::string encodedPath = path.toStdString();
     int inotifyFd = -1;
-    const auto closeInotify = qScopeGuard([&] {
+    const auto closeInotify = muzaiten::native::makeScopeGuard([&] {
         if (inotifyFd >= 0) ::close(inotifyFd);
     });
     if (wait) {
@@ -155,16 +155,16 @@ QString connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, const 
         }
     }
     for (;;) {
-        if (socket.connect(encodedPath, static_cast<int>(deadline.remainingTime()))) return {};
+        if (socket.connect(encodedPath, static_cast<int>(deadline.remainingTimeMs()))) return {};
         if (!wait) return u"No running desktop owns this profile"_s;
-        const auto remaining = deadline.remainingTime();
+        const auto remaining = deadline.remainingTimeMs();
         if (deadline.hasExpired() || remaining <= 0) return u"Timed out waiting for the profile owner"_s;
         if (inotifyFd < 0) return u"The profile runtime directory is unavailable"_s;
         socket.close();
         pollfd pfd{inotifyFd, POLLIN, 0};
         int ready = 0;
         do {
-            const auto left = deadline.remainingTime();
+            const auto left = deadline.remainingTimeMs();
             if (left <= 0) return u"Timed out waiting for the profile owner"_s;
             ready = ::poll(&pfd, 1, static_cast<int>(left));
         } while (ready < 0 && errno == EINTR);
@@ -221,7 +221,7 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
         }
     }
     if (command == u"ui-state" && (wait || timeout != 5000)) return fail(u"ui state takes no options"_s);
-    QDeadlineTimer deadline(timeout, Qt::PreciseTimer);
+    muzaiten::native::Deadline deadline(timeout);
     const auto generation = StoreGeneration::process();
     if (const auto core = generation.selectedCore())
         args.insert(u"store_generation"_s, QString::fromStdString(core->generationId().text()));
@@ -231,7 +231,7 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
     if (playback) {
         args.insert(u"profile"_s, IpcSocket::profileId(stateDir));
         const std::string encodedServer = IpcSocket::serverPath(stateDir).toStdString();
-        if (!socket.connect(encodedServer, static_cast<int>(deadline.remainingTime())))
+        if (!socket.connect(encodedServer, static_cast<int>(deadline.remainingTimeMs())))
             return fail(u"No running runtime owns this profile"_s);
     } else if (const auto error = connectToDesktopOwner(socket, stateDir, deadline, awaitOwner); !error.isEmpty()) {
         return fail(error);
@@ -239,7 +239,7 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
     int statFd = -1;
     pid_t pid = 0;
     int process = -1;
-    const auto closeFds = qScopeGuard([&] {
+    const auto closeFds = muzaiten::native::makeScopeGuard([&] {
         if (statFd >= 0) ::close(statFd);
         if (process >= 0) ::close(process);
     });
@@ -256,12 +256,12 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
             }
         }
     }
-    args.insert(u"timeout_ms"_s, deadline.remainingTime());
+    args.insert(u"timeout_ms"_s, static_cast<qint64>(deadline.remainingTimeMs()));
     const QJsonObject request{{u"command"_s, command}, {u"args"_s, args}};
     const QByteArray encodedRequest = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
     (void)socket.writeAll(std::string_view(encodedRequest.constData(), static_cast<size_t>(encodedRequest.size())),
-                          static_cast<int>(deadline.remainingTime()));
-    const auto replyLine = socket.readLine(16 * 1024 * 1024, static_cast<int>(deadline.remainingTime()));
+                          static_cast<int>(deadline.remainingTimeMs()));
+    const auto replyLine = socket.readLine(16 * 1024 * 1024, static_cast<int>(deadline.remainingTimeMs()));
     QJsonObject result;
     if (replyLine.has_value()) {
         result = QJsonDocument::fromJson(QByteArray(replyLine->data(), static_cast<qsizetype>(replyLine->size()))).object();
@@ -277,7 +277,7 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
         pollfd event{process, POLLIN, 0};
         int ready;
         do {
-            ready = ::poll(&event, 1, static_cast<int>(deadline.remainingTime()));
+            ready = ::poll(&event, 1, static_cast<int>(deadline.remainingTimeMs()));
         } while (ready < 0 && errno == EINTR);
         if (ready <= 0 || !(event.revents & POLLIN)) return fail(u"Timed out waiting for process exit"_s);
         const auto code = exitStatus(process, statFd).value_or(result.value(u"exit_code"_s).toInt(-1));

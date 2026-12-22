@@ -2,8 +2,7 @@
 
 #include "core/Album.h"
 #include "core/Track.h"
-
-#include <QCollator>
+#include "native/Utf8.h"
 
 namespace MusicSort {
 
@@ -33,18 +32,14 @@ int cmpInt(qint64 a, qint64 b)
 
 int cmpStr(const QString &a, const QString &b)
 {
-    // Natural ordering: embedded numbers compare by value, so "2" sorts before
-    // "11" instead of character-by-character ("11" before "2"). Case-insensitive.
-    // thread_local, not static: QCollator::compare() mutates the underlying ICU
-    // collator state, so a single shared instance is not safe for the concurrent
-    // sorts that run on UI and worker threads.
-    thread_local const QCollator collator = [] {
-        QCollator c;
-        c.setNumericMode(true);
-        c.setCaseSensitivity(Qt::CaseInsensitive);
-        return c;
-    }();
-    return collator.compare(a, b);
+    if (a == b) {
+        return 0;
+    }
+    const QByteArray utf8A = a.toUtf8();
+    const QByteArray utf8B = b.toUtf8();
+    return muzaiten::native::compareNaturalCaseInsensitive(
+        std::string_view(utf8A.constData(), static_cast<size_t>(utf8A.size())),
+        std::string_view(utf8B.constData(), static_cast<size_t>(utf8B.size())));
 }
 
 } // namespace

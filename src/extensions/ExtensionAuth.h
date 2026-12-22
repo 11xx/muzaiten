@@ -1,11 +1,10 @@
 #pragma once
 
 #include "extensions/ExtensionProcess.h"
+#include "native/Deadline.h"
 
-#include <QDeadlineTimer>
 #include <QList>
 #include <QPointer>
-#include <QUrl>
 #include <variant>
 
 namespace ExtensionSignIn {
@@ -15,9 +14,9 @@ bool validMaskedValue(const QString &value);
 struct Confirm {};
 struct Choice { QString id, label; };
 struct Choose { QList<Choice> options; };
-struct OpenUrl { QUrl url; QString callbackTicket; };
+struct OpenUrl { QString url; QString callbackTicket; };
 struct Loopback { QString path; };
-struct DeviceCode { QUrl url; QString code; };
+struct DeviceCode { QString url; QString code; };
 struct MaskedInput { QString credential; };
 using Form = std::variant<Confirm, Choose, OpenUrl, Loopback, DeviceCode, MaskedInput>;
 
@@ -35,14 +34,14 @@ struct View {
 
 class Launch final {
 public:
-    Launch(QUrl url, QDeadlineTimer expires) : m_url(std::move(url)), m_expires(expires) {}
-    QUrl claim();
+    Launch(QString url, muzaiten::native::Deadline expires) : m_url(std::move(url)), m_expires(expires) {}
+    QString claim();
     bool claimed() const { return m_status == Status::Claimed; }
     void revoke();
 private:
     enum class Status { Pending, Claimed, Revoked };
-    const QUrl m_url;
-    const QDeadlineTimer m_expires;
+    const QString m_url;
+    const muzaiten::native::Deadline m_expires;
     std::atomic<Status> m_status = Status::Pending;
 };
 }
@@ -84,7 +83,7 @@ private:
     std::function<void()> m_changed;
     State m_state = State::Pending;
     QTimer m_timer;
-    QDeadlineTimer m_deadline;
+    muzaiten::native::Deadline m_deadline;
     Async::RequestId m_beginRequest;
     QString m_firstTicket;
     bool m_beginAccepted = false, m_continue = false, m_nativeUnavailable = false;

@@ -10,7 +10,7 @@
 #include "core/Playlist.h"
 #include "search/SearchIndex.h"
 
-#include <QMutex>
+#include <mutex>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -62,6 +62,6 @@ private:
     StoreFile m_playlistDbPath;
     PlaylistDatabase *m_playlists = nullptr;
     std::shared_ptr<std::atomic_bool> m_stop = std::make_shared<std::atomic_bool>(false);
-    QMutex m_skipMutex;
+    std::mutex m_skipMutex;
     QSet<qint64> m_skip;  // playlists to stop filling individually
 };

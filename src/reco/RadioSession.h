@@ -12,8 +12,7 @@
 #include <QVector>
 
 #include <functional>
-
-class QRandomGenerator;
+#include <random>
 
 // A radio recommendation session: turns a scored candidate pool into a
 // constraint-sequenced stream of picks. Seeded Start Radio sessions keep the
@@ -47,7 +46,7 @@ public:
                  TrackScorer::Candidate seed,
                  int exploration0To100,
                  qint64 nowSecs,
-                 QRandomGenerator *rng = nullptr,
+                 std::mt19937_64 *rng = nullptr,
                  TrackScorer::Weights weights = TrackScorer::defaultWeights(),
                  QHash<qint64, QVector<float>> embeddingsByGroup = {},
                  TrackScorer::RadioSessionDecay sessionDecay = TrackScorer::defaultSessionDecay());
@@ -59,7 +58,7 @@ public:
                  QHash<QString, double> genreIdf,
                  int exploration0To100,
                  qint64 nowSecs,
-                 QRandomGenerator *rng = nullptr,
+                 std::mt19937_64 *rng = nullptr,
                  TrackScorer::Weights weights = TrackScorer::defaultWeights(),
                  QHash<qint64, QVector<float>> embeddingsByGroup = {},
                  TrackScorer::RadioSessionDecay sessionDecay = TrackScorer::defaultSessionDecay());
@@ -71,7 +70,7 @@ public:
                  ContextMode contextMode,
                  int exploration0To100,
                  qint64 nowSecs,
-                 QRandomGenerator *rng = nullptr,
+                 std::mt19937_64 *rng = nullptr,
                  TrackScorer::Weights weights = TrackScorer::defaultWeights(),
                  QHash<qint64, QVector<float>> embeddingsByGroup = {},
                  TrackScorer::RadioSessionDecay sessionDecay = TrackScorer::defaultSessionDecay());
@@ -209,7 +208,7 @@ private:
     int m_generatedPickCount = 0;
     int m_exploration = 30;
     qint64 m_nowSecs = 0;
-    QRandomGenerator *m_rng = nullptr;
+    std::mt19937_64 *m_rng = nullptr;
 
     QStringList m_recentArtists;              // last 3 played/picked (folded, consecutive-deduped)
     QList<QStringList> m_playedGenres;        // last 3 played tracks' folded genres

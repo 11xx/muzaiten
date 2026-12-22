@@ -1,15 +1,23 @@
 #include "native/BackgroundHttpClient.h"
+#include "native/BinaryStream.h"
 #include "native/Crypto.h"
+#include "native/Deadline.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/HttpClient.h"
 #include "native/Json.h"
+#include "native/Log.h"
+#include "native/LruCache.h"
 #include "native/NetAddr.h"
 #include "native/Process.h"
+#include "native/ScopeGuard.h"
+#include "native/Signal.h"
 #include "native/Sockets.h"
 #include "native/SqliteDb.h"
 #include "native/ThreadPool.h"
+#include "native/Url.h"
 #include "native/Utf8.h"
+#include "native/Xml.h"
 
 #include <atomic>
 #include <chrono>
@@ -1620,6 +1628,378 @@ void testSockets()
     tcpServer.close();
 }
 
+// ---------------------------------------------------------------------------
+// 13. Signal, NativeTimer, EventLoop additions, ScopeGuard, Deadline,
+//     LruCache, BinaryStream, Log
+// ---------------------------------------------------------------------------
+
+void testSignal()
+{
+    Signal<int, std::string> sig;
+    CHECK(sig.empty());
+    CHECK(sig.slotCount() == 0);
+
+    std::vector<int> values;
+    std::string lastLabel;
+    const auto id1 = sig.connect([&](int v, std::string s) {
+        values.push_back(v);
+        lastLabel = std::move(s);
+    });
+    CHECK(id1 != 0);
+    CHECK(sig.slotCount() == 1);
+
+    sig.emit(7, "seven");
+    sig(9, "nine");
+    CHECK((values == std::vector<int>{7, 9}));
+    CHECK(lastLabel == "nine");
+
+    // ScopedConnection disconnects automatically on scope exit.
+    int scopedCalls = 0;
+    {
+        ScopedConnection conn = sig.connectScoped([&](int, std::string) { ++scopedCalls; });
+        CHECK(conn.connected());
+        sig(1, "a");
+        CHECK(scopedCalls == 1);
+    }
+    sig(2, "b");
+    CHECK(scopedCalls == 1);
+
+    // AliveToken guarded slots skip and prune after AliveGuard dies.
+    int guardedCalls = 0;
+    {
+        AliveGuard guard;
+        sig.connect(guard.token(), [&](int, std::string) { ++guardedCalls; });
+        CHECK(sig.slotCount() == 2);
+        sig(3, "c");
+        CHECK(guardedCalls == 1);
+    }
+    sig(4, "d");
+    CHECK(guardedCalls == 1);
+    CHECK(sig.slotCount() == 1);
+
+    // Re-entrancy: slot disconnects another slot and connects a new one mid-emit.
+    Signal<> reentrant;
+    int firstCount = 0;
+    int secondCount = 0;
+    int addedCount = 0;
+    Signal<>::ConnectionId secondId = 0;
+    reentrant.connect([&]() {
+        ++firstCount;
+        if (firstCount == 1) {
+            CHECK(reentrant.disconnect(secondId));
+            reentrant.connect([&]() { ++addedCount; });
+        }
+    });
+    secondId = reentrant.connect([&]() { ++secondCount; });
+    reentrant();
+    CHECK(firstCount == 1);
+    CHECK(secondCount == 0);
+    CHECK(addedCount == 0);
+    reentrant();
+    CHECK(firstCount == 2);
+    CHECK(secondCount == 0);
+    CHECK(addedCount == 1);
+
+    // Re-entrancy: slot destroys the Signal owner mid-emit without UAF.
+    auto owner = std::make_unique<Signal<int>>();
+    int afterDestroy = 0;
+    owner->connect([&](int) {
+        owner.reset();
+    });
+    owner->connect([&](int x) {
+        afterDestroy = x;
+    });
+    owner->emit(42);
+    CHECK(owner == nullptr);
+    CHECK(afterDestroy == 42);
+
+    // ScopedConnection safely outlives destroyed Signal.
+    ScopedConnection dangling;
+    {
+        Signal<> ephemeral;
+        dangling = ephemeral.connectScoped([]() {});
+        CHECK(dangling.connected());
+    }
+    CHECK(!dangling.connected());
+    dangling.disconnect();
+}
+
+void testEventLoopAdditionsAndNativeTimer()
+{
+    EventLoop loop;
+    CHECK(loop.pollFd() >= 0);
+    CHECK(loop.nextTimeoutMs() == -1);
+    CHECK(EventLoop::current() == nullptr);
+
+    // EventLoopScope sets and restores EventLoop::current().
+    {
+        EventLoopScope scope(&loop);
+        CHECK(EventLoop::current() == &loop);
+    }
+    CHECK(EventLoop::current() == nullptr);
+
+    // pollFd() becomes readable when work is posted to the loop.
+    loop.post([]() {});
+    pollfd pfd{loop.pollFd(), POLLIN, 0};
+    CHECK(::poll(&pfd, 1, 100) == 1);
+    CHECK((pfd.revents & POLLIN) != 0);
+    CHECK(loop.runOnce(0));
+
+    // nextTimeoutMs() reports positive delay when a future timer is scheduled.
+    const auto tid = loop.scheduleAfter(std::chrono::milliseconds(80), []() {});
+    const int nextMs = loop.nextTimeoutMs();
+    CHECK(nextMs >= 1 && nextMs <= 120);
+    CHECK(loop.cancelTimer(tid));
+    CHECK(loop.nextTimeoutMs() == -1);
+
+    // NativeTimer single-shot, move-only, and auto-cancel on destruction.
+    int singleFires = 0;
+    bool activeInsideCallback = true;
+    EventLoop *seenCurrent = nullptr;
+    {
+        NativeTimer timer(loop);
+        timer.setSingleShot(true);
+        timer.onTimeout([&]() {
+            ++singleFires;
+            activeInsideCallback = timer.isActive();
+            seenCurrent = EventLoop::current();
+            loop.quit();
+        });
+        timer.start(10);
+        CHECK(timer.isActive());
+
+        // Move timer while active.
+        NativeTimer movedTimer = std::move(timer);
+        CHECK(!timer.isActive());
+        CHECK(movedTimer.isActive());
+        loop.run();
+        CHECK(!movedTimer.isActive());
+    }
+    CHECK(singleFires == 1);
+    CHECK(!activeInsideCallback);
+    CHECK(seenCurrent == &loop);
+
+    // NativeTimer repeating bound implicitly via EventLoop::current().
+    int repeatFires = 0;
+    {
+        EventLoopScope scope(&loop);
+        NativeTimer repeater;
+        repeater.setSingleShot(false);
+        repeater.onTimeout([&]() {
+            ++repeatFires;
+            if (repeatFires == 3) {
+                repeater.stop();
+                loop.quit();
+            }
+        });
+        repeater.start(10);
+        CHECK(repeater.isActive());
+        loop.run();
+        CHECK(!repeater.isActive());
+    }
+    CHECK(repeatFires == 3);
+
+    // Destroyed NativeTimer cancels itself before firing.
+    int destroyedFires = 0;
+    {
+        NativeTimer doomed(loop);
+        doomed.setSingleShot(true);
+        doomed.onTimeout([&]() { ++destroyedFires; });
+        doomed.start(10);
+    }
+    loop.scheduleAfter(std::chrono::milliseconds(40), [&]() { loop.quit(); });
+    loop.run();
+    CHECK(destroyedFires == 0);
+}
+
+void testScopeGuardAndDeadline()
+{
+    int count = 0;
+    {
+        auto g1 = makeScopeGuard([&]() { count += 10; });
+        auto g2 = makeScopeGuard([&]() { count += 100; });
+        g2.dismiss();
+    }
+    CHECK(count == 10);
+
+    int value = 5;
+    {
+        ScopedValueRollback rollback(value, 99);
+        CHECK(value == 99);
+    }
+    CHECK(value == 5);
+    {
+        ScopedValueRollback rollback(value, 77);
+        CHECK(value == 77);
+        rollback.commit();
+    }
+    CHECK(value == 77);
+
+    // Deadline.
+    const Deadline defaultExpired;
+    CHECK(!defaultExpired.isForever());
+    CHECK(defaultExpired.hasExpired());
+    CHECK(defaultExpired.remainingTimeMs() == 0);
+
+    const Deadline inf = Deadline::forever();
+    CHECK(inf.isForever());
+    CHECK(!inf.hasExpired());
+    CHECK(inf.remainingTimeMs() == -1);
+
+    const Deadline soon(40);
+    CHECK(!soon.isForever());
+    CHECK(!soon.hasExpired());
+    CHECK(soon.remainingTimeMs() > 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    CHECK(soon.hasExpired());
+    CHECK(soon.remainingTimeMs() == 0);
+
+    // ElapsedTimer.
+    ElapsedTimer et;
+    CHECK(!et.isValid());
+    et.start();
+    CHECK(et.isValid());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(et.elapsedMs() >= 15);
+    CHECK(et.nsecsElapsed() >= 15'000'000);
+    CHECK(et.hasExpired(10));
+    const int64_t prev = et.restart();
+    CHECK(prev >= 15);
+    et.invalidate();
+    CHECK(!et.isValid());
+}
+
+void testLruCacheAndBinaryStreamAndLog()
+{
+    // LruCache cost-bounded eviction and LRU promotion.
+    LruCache<std::string, int> cache(10);
+    CHECK(cache.insert("a", 1, 4));
+    CHECK(cache.insert("b", 2, 4));
+    CHECK(cache.totalCost() == 8);
+    CHECK(cache.object("a") != nullptr && *cache.object("a") == 1); // promote "a"
+    CHECK(cache.insert("c", 3, 4)); // evicts "b"
+    CHECK(!cache.contains("b"));
+    CHECK(cache.contains("a") && cache.contains("c"));
+    CHECK(cache.totalCost() == 8);
+    CHECK(!cache.insert("huge", 99, 11)); // exceeds maxCost
+    auto taken = cache.take("a");
+    CHECK(taken.has_value() && *taken == 1);
+    CHECK(!cache.contains("a"));
+    CHECK(cache.totalCost() == 4);
+
+    // BinaryWriter / BinaryReader round-trip.
+    BinaryWriter writer;
+    writer.writeU8(0xAB);
+    writer.writeBe16(0x1234);
+    writer.writeBe32(0x12345678u);
+    writer.writeBe64(0x0102030405060708ull);
+    writer.writeLe16(0x1234);
+    writer.writeLe32(0x12345678u);
+    writer.writeLe64(0x0102030405060708ull);
+    writer.writeBytes(std::string_view("hello"));
+
+    BinaryReader reader(writer.bytes());
+    uint8_t u8 = 0;
+    uint16_t be16 = 0, le16 = 0;
+    uint32_t be32 = 0, le32 = 0;
+    uint64_t be64 = 0, le64 = 0;
+    std::span<const uint8_t> tail;
+    CHECK(reader.readU8(u8) && u8 == 0xAB);
+    CHECK(reader.readBe16(be16) && be16 == 0x1234);
+    CHECK(reader.readBe32(be32) && be32 == 0x12345678u);
+    CHECK(reader.readBe64(be64) && be64 == 0x0102030405060708ull);
+    CHECK(reader.readLe16(le16) && le16 == 0x1234);
+    CHECK(reader.readLe32(le32) && le32 == 0x12345678u);
+    CHECK(reader.readLe64(le64) && le64 == 0x0102030405060708ull);
+    CHECK(reader.readBytes(5, tail));
+    CHECK(std::string_view(reinterpret_cast<const char *>(tail.data()), tail.size()) == "hello");
+    CHECK(reader.atEnd() && reader.ok());
+    CHECK(!reader.readU8(u8));
+    CHECK(!reader.ok());
+
+    // Log filter rules.
+    setLogFilterRules("muzaiten.*.debug=false\nmuzaiten.test.debug=true");
+    CHECK(!isLogEnabled("muzaiten.other", LogLevel::Debug));
+    CHECK(isLogEnabled("muzaiten.test", LogLevel::Debug));
+    CHECK(isLogEnabled("muzaiten.other", LogLevel::Warn));
+    CHECK(formatLogString("n=%d s=%s", 42, "ok") == "n=42 s=ok");
+
+    // Natural case-insensitive comparison.
+    CHECK(compareNaturalCaseInsensitive("Track 2", "Track 11") < 0);
+    CHECK(compareNaturalCaseInsensitive("track 10", "TRACK 2") > 0);
+    CHECK(compareNaturalCaseInsensitive("Björk 2", "björk 10") < 0);
+    CHECK(compareNaturalCaseInsensitive("abc", "ABC") == 0);
+
+    // XmlReader (entities, CDATA, attributes, self-closing, malformed).
+    {
+        XmlReader xml(R"(<?xml version="1.0"?><lfm status="ok"><error code="9">Bad &amp; &lt;key&gt; &#x41;</error><empty/></lfm>)");
+        bool sawLfm = false;
+        std::string errText;
+        int errCode = 0;
+        int emptyClose = 0;
+        while (!xml.atEnd()) {
+            xml.readNext();
+            if (xml.isStartElement() && xml.name() == "lfm") {
+                sawLfm = xml.attribute("status") == std::optional<std::string_view>("ok");
+            } else if (xml.isStartElement() && xml.name() == "error") {
+                errCode = std::stoi(std::string(*xml.attribute("code")));
+                errText = xml.readElementText(true);
+            } else if (xml.isEndElement() && xml.name() == "empty") {
+                ++emptyClose;
+            }
+        }
+        CHECK(!xml.hasError());
+        CHECK(sawLfm);
+        CHECK(errCode == 9);
+        CHECK(errText == "Bad & <key> A");
+        CHECK(emptyClose == 1);
+    }
+    {
+        XmlReader bad("<lfm><unclosed></lfm>");
+        while (!bad.atEnd()) bad.readNext();
+        CHECK(bad.hasError());
+    }
+
+    // Url parsing and formatting.
+    {
+        auto u = parseUrl("https://example.com:8443/path?a=1#frag");
+        CHECK(u.has_value());
+        CHECK(u->scheme == "https");
+        CHECK(u->host == "example.com");
+        CHECK(u->port == 8443);
+        CHECK(u->origin() == "https://example.com:8443");
+        CHECK(u->toString() == "https://example.com:8443/path?a=1#frag");
+
+        auto v6 = parseUrl("http://[::1]:8080/stream");
+        CHECK(v6.has_value());
+        CHECK(v6->ipv6Host);
+        CHECK(v6->host == "::1");
+        CHECK(v6->port == 8080);
+        CHECK(formatHttpEndpoint(v6->host, v6->port) == "http://[::1]:8080");
+
+        CHECK(!parseUrl("relative/path").has_value());
+        CHECK(!parseUrl("https://bad host/a").has_value());
+        CHECK(!parseUrl("https://example.com/%ZZ").has_value());
+        CHECK(localPathFromFileUrlFlexible("file://localhost/tmp/a.flac") == std::optional<std::string>("/tmp/a.flac"));
+
+        // utf8ToUtf16Strict preserves leading U+FEFF BOM, embedded NUL, and supplementary emoji.
+        const std::string withBom("\xEF\xBB\xBF" "hi" "\0" "\xF0\x9F\x99\x82", 10);
+        const auto decoded = utf8ToUtf16Strict(withBom);
+        CHECK(decoded.has_value());
+        if (decoded) {
+            CHECK(decoded->size() == 6);
+            CHECK((*decoded)[0] == static_cast<char16_t>(0xFEFF));
+            CHECK((*decoded)[1] == u'h');
+            CHECK((*decoded)[2] == u'i');
+            CHECK((*decoded)[3] == static_cast<char16_t>(0));
+            CHECK((*decoded)[4] == static_cast<char16_t>(0xD83D));
+            CHECK((*decoded)[5] == static_cast<char16_t>(0xDE42));
+        }
+        CHECK(!utf8ToUtf16Strict(std::string_view("\xC0\xAF", 2)).has_value());
+        CHECK(!utf8ToUtf16Strict(std::string_view("\xED\xA0\x80", 3)).has_value());
+    }
+}
+
 } // namespace
 
 int main()
@@ -1642,6 +2022,10 @@ int main()
         {"Fs", &testFs},
         {"NetAddr", &testNetAddr},
         {"Sockets", &testSockets},
+        {"Signal", &testSignal},
+        {"EventLoop additions and NativeTimer", &testEventLoopAdditionsAndNativeTimer},
+        {"ScopeGuard and Deadline", &testScopeGuardAndDeadline},
+        {"LruCache, BinaryStream, and Log", &testLruCacheAndBinaryStreamAndLog},
     };
 
     for (const auto &tc : cases) {

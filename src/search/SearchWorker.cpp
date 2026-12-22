@@ -12,7 +12,7 @@
 #include "search/SearchSource.h"
 
 #include <QPointer>
-#include <QScopeGuard>
+#include "native/ScopeGuard.h"
 #include <QThread>
 #include <QTimerEvent>
 #include <chrono>
@@ -338,7 +338,7 @@ CacheSignature SearchWorker::currentLiveSignature()
     if (!m_core) return IndexCache::currentSignature(*m_db);
     using namespace muzaiten::domain;
     if (!m_db->beginTransaction()) return {};
-    const auto rollback = qScopeGuard([this] { m_db->rollbackTransaction(); });
+    const auto rollback = muzaiten::native::makeScopeGuard([this] { m_db->rollbackTransaction(); });
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!m_coreReader || !m_coreReader->matchesPath(*m_core)) {
             m_coreReader.reset();
@@ -399,7 +399,7 @@ void SearchWorker::startSelectedBuild(quint64 generation, const CacheSignature &
                     } else if (!bgDb.beginTransaction()) {
                         outcome->error = Async::classifyStorageMessage(bgDb.lastError(), QStringLiteral("search_index"));
                     } else {
-                        const auto rollback = qScopeGuard([&bgDb] { bgDb.rollbackTransaction(); });
+                        const auto rollback = muzaiten::native::makeScopeGuard([&bgDb] { bgDb.rollbackTransaction(); });
                         auto compiled = muzaiten::projections::compileCatalogueProjection(
                             bgDb, *core, budgets, isCancelled, /*writeProjectionFile=*/true);
                         outcome->signature = compiled.signature;
@@ -500,7 +500,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
             emitBuildError(Async::classifyStorageMessage(m_db->lastError(), QStringLiteral("search_index")));
             return;
         }
-        const auto rollback = qScopeGuard([this] { m_db->rollbackTransaction(); });
+        const auto rollback = muzaiten::native::makeScopeGuard([this] { m_db->rollbackTransaction(); });
         if (!m_coreReader || !m_coreReader->matchesPath(*m_core)) {
             m_coreReader.reset();
             auto opened = CoreStore::openReusableReader(*m_core);

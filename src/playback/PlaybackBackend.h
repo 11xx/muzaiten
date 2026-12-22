@@ -4,7 +4,6 @@
 #include "playback/PlaybackTypes.h"
 
 #include <QObject>
-#include <QUrl>
 #include <QVector>
 
 #include <array>
@@ -92,15 +91,15 @@ public:
 
     virtual void setProfile(const PlaybackProfile &profile) = 0;
     virtual void setTimingAttempt(quint64) {}
-    virtual void play(const QUrl &url) = 0;
+    virtual void play(const QString &url) = 0;
     // Load the source into a prerolled-but-paused state without ever producing
     // audio output. Default falls back to play()+pause() for backends that
     // cannot distinguish the two; backends that can should override.
-    virtual void loadPaused(const QUrl &url) { play(url); pause(); }
-    virtual void prepareNext(const QUrl &url) = 0;
+    virtual void loadPaused(const QString &url) { play(url); pause(); }
+    virtual void prepareNext(const QString &url) = 0;
     // Registers an ephemeral resolved address for diagnostic redaction and
     // identifies service sources whose opens require the owner's authority.
-    virtual void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl)
+    virtual void setSourceIdentity(const QString &stableMediaUri, const QString &resolvedUrl)
     {
         Q_UNUSED(stableMediaUri);
         Q_UNUSED(resolvedUrl);
@@ -122,7 +121,7 @@ public:
         QString leaseId;
         std::function<void()> readFinished;
     };
-    virtual void setServiceStreamInfo(const QUrl &resolvedUrl, const ServiceStreamInfo &info)
+    virtual void setServiceStreamInfo(const QString &resolvedUrl, const ServiceStreamInfo &info)
     {
         Q_UNUSED(resolvedUrl);
         Q_UNUSED(info);
@@ -133,14 +132,14 @@ public:
     virtual void commitClaimedServiceHandoff() {}
     // A claimed handoff publishes preparedTrackStarted synchronously before a mutation.
     virtual void withdrawServiceHandoff() {}
-    virtual void prepareServiceOpening(const QUrl &, const ServiceStreamInfo &info, bool)
+    virtual void prepareServiceOpening(const QString &, const ServiceStreamInfo &info, bool)
     {
         if (info.readFinished) info.readFinished();
     }
-    virtual bool preparedServiceOpeningUsable(const QUrl &, const QString & = {}) const { return false; }
+    virtual bool preparedServiceOpeningUsable(const QString &, const QString & = {}) const { return false; }
     virtual void discardPreparedServiceOpening() {}
     using SpeculativeDone = std::function<void(bool)>;
-    virtual void fetchSpeculativeOpening(const QUrl &, const ServiceStreamInfo &info, SpeculativeDone done)
+    virtual void fetchSpeculativeOpening(const QString &, const ServiceStreamInfo &info, SpeculativeDone done)
     {
         if (info.readFinished) info.readFinished();
         if (done) done(false);
@@ -155,9 +154,9 @@ public:
     {
         Q_UNUSED(stableMediaUri);
     }
-    using ServiceSourceCheck = std::function<bool(const QUrl &)>;
+    using ServiceSourceCheck = std::function<bool(const QString &)>;
     void setServiceSourceCheck(ServiceSourceCheck check) { m_serviceSourceCheck = std::move(check); }
-    using ServiceReadBegin = std::function<std::optional<quint64>(const QUrl &)>;
+    using ServiceReadBegin = std::function<std::optional<quint64>(const QString &)>;
     using ServiceReadEnd = std::function<void(quint64)>;
     void setServiceReadHooks(ServiceReadBegin begin, ServiceReadEnd end)
     {
@@ -248,8 +247,8 @@ public:
 
 protected:
     void noteTransportRequest() { ++m_transportRequests; }
-    bool serviceSourceMayOpen(const QUrl &url) const { return m_serviceSourceCheck && m_serviceSourceCheck(url); }
-    std::optional<quint64> beginServiceRead(const QUrl &url) const
+    bool serviceSourceMayOpen(const QString &url) const { return m_serviceSourceCheck && m_serviceSourceCheck(url); }
+    std::optional<quint64> beginServiceRead(const QString &url) const
     {
         return m_serviceReadBegin ? m_serviceReadBegin(url) : std::nullopt;
     }

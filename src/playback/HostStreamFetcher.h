@@ -7,7 +7,6 @@
 #include <QByteArray>
 #include <QObject>
 #include <QString>
-#include <QUrl>
 
 #include <atomic>
 #include <functional>
@@ -42,7 +41,7 @@ enum class StreamContinuationState {
 };
 
 struct NetworkStreamRequest {
-    QUrl url;
+    QString url;
     QString deliveryKind;
     StreamRepresentation representation;
     QString codec;
@@ -110,7 +109,7 @@ public:
     HostStreamSession &operator=(const HostStreamSession &) = delete;
 
     // Validates URL, loopback/direct policy, and expiry without touching the network.
-    static bool validateUrlPolicy(QUrl &url, const QString &deliveryKind);
+    static bool validateUrlPolicy(QString &url, const QString &deliveryKind);
 
     struct RuntimeHooks {
         quint64 timingAttempt = 0;

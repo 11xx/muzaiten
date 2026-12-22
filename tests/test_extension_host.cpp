@@ -1941,7 +1941,7 @@ void ExtensionHostTest::secretsWipeAndPassphraseAreCowSafeAndGuardDeleteIfEqual(
     std::optional<ExtensionSecrets::Result> observed;
     secrets.request(QStringLiteral("example.ext"), QByteArray("fp"), QStringLiteral("conn"),
                     QStringLiteral("slot"), ExtensionSecrets::Operation::DeleteIfEqual,
-                    QByteArray("val"), QDeadlineTimer(1000), [] { return true; },
+                    QByteArray("val"), muzaiten::native::Deadline(1000), [] { return true; },
                     [&](ExtensionSecrets::Result r, QByteArrayView) { observed = r; });
     QVERIFY(observed.has_value());
     QCOMPARE(*observed, ExtensionSecrets::Result::Unsupported);

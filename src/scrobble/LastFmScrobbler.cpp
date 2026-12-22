@@ -2,16 +2,14 @@
 
 #include "native/Crypto.h"
 #include "native/Fs.h"
+#include "native/Log.h"
 
-#include <QLoggingCategory>
 #include <QMetaObject>
 
 #include <algorithm>
 #include <chrono>
 #include <string>
 #include <string_view>
-
-Q_LOGGING_CATEGORY(lastFmLog, "muzaiten.lastfm")
 
 namespace {
 
@@ -170,7 +168,7 @@ QString LastFmScrobbler::RouteKey::digest() const
     };
     feed("muzaiten.scrobble.route.v1");
     feed("lastfm");
-    feedQ(apiEndpoint.toString());
+    feedQ(apiEndpoint);
     feedQ(apiKey);
     feedQ(sharedSecret);
     feedQ(sessionKey);
@@ -496,7 +494,7 @@ void LastFmScrobbler::configureWithPermit(ScrobblePermit permit, bool enabled, b
                        history, delivery, /*updatePermit=*/true, preserveSameRouteInFlight, credentialPending);
 }
 
-void LastFmScrobbler::setApiEndpoint(QUrl endpoint)
+void LastFmScrobbler::setApiEndpoint(QString endpoint)
 {
     if (m_apiEndpoint != endpoint) {
         m_inFlightScrobble.reset();
@@ -717,7 +715,8 @@ void LastFmScrobbler::submitNowPlaying(const Track &track)
         return;
     }
     if (!LastFmApi::hasMinimumMetadata(track)) {
-        qCWarning(lastFmLog) << "cannot submit Last.fm now-playing without tagged title and artist" << track.path;
+        muzaiten::native::logWarn("muzaiten.lastfm",
+            "cannot submit Last.fm now-playing without tagged title and artist " + track.path.toStdString());
         return;
     }
     if (LastFmApi::isKnownTooShortToScrobble(track)) {
@@ -776,7 +775,7 @@ bool LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind, con
     const QByteArray requestBody = LastFmApi::formBody(params);
     muzaiten::native::HttpRequest request;
     request.method = "POST";
-    request.url = m_apiEndpoint.toEncoded().toStdString();
+    request.url = m_apiEndpoint.toStdString();
     request.timeout = std::chrono::milliseconds(30000);
     request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
     request.headers.push_back({"Content-Type", "application/x-www-form-urlencoded; charset=UTF-8"});
@@ -933,7 +932,7 @@ void LastFmScrobbler::handleAuthTokenResponse(const LastFmApi::Response &respons
             std::string_view(apiKeyUtf8.constData(), static_cast<size_t>(apiKeyUtf8.size())))
         + "&token=" + muzaiten::native::urlEncodeComponent(
             std::string_view(tokenUtf8.constData(), static_cast<size_t>(tokenUtf8.size())));
-    emit authenticationUrlReady(m_authAttempt, QUrl::fromEncoded(QByteArray::fromStdString(authUrl)));
+    emit authenticationUrlReady(m_authAttempt, QString::fromStdString(authUrl));
 
     // Poll auth.getSession until the user authorizes in the browser, so the
     // session is picked up automatically with no further interaction.
@@ -991,7 +990,7 @@ void LastFmScrobbler::handleNowPlayingResponse(const LastFmApi::Response &respon
     }
 
     const QString message = responseErrorText(response, transportMessage);
-    qCWarning(lastFmLog) << message;
+    muzaiten::native::logWarn("muzaiten.lastfm", message.toStdString());
     emit submissionFailed(message);
 }
 
@@ -1097,7 +1096,7 @@ void LastFmScrobbler::settleCompletedScrobble()
 
     const LastFmApi::FailureAction action = LastFmApi::scrobbleFailureAction(outcome.response, outcome.networkError);
     const QString message = responseErrorText(outcome.response, outcome.transportMessage);
-    qCWarning(lastFmLog) << message;
+    muzaiten::native::logWarn("muzaiten.lastfm", message.toStdString());
 
     if (action == LastFmApi::FailureAction::DropSubmitted) {
         if (!outcome.submittedIds.isEmpty()) {
@@ -1173,7 +1172,7 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
 
     const LastFmApi::FailureAction action = LastFmApi::scrobbleFailureAction(response, networkError);
     const QString message = responseErrorText(response, transportMessage);
-    qCWarning(lastFmLog) << message;
+    muzaiten::native::logWarn("muzaiten.lastfm", message.toStdString());
 
     switch (action) {
     case LastFmApi::FailureAction::RetryLater:

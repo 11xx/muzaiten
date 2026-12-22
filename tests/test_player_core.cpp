@@ -13,6 +13,11 @@
 
 #include <algorithm>
 
+static QString fileUrl(const QString &path)
+{
+    return QString::fromUtf8(QUrl::fromLocalFile(path).toEncoded());
+}
+
 // Fake backend: records calls, lets tests drive gapless/finished transitions.
 class FakeBackend final : public PlaybackBackend {
     Q_OBJECT
@@ -20,7 +25,7 @@ class FakeBackend final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
     void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
-    void play(const QUrl &url) override
+    void play(const QString &url) override
     {
         noteTransportRequest();
         m_source = url;
@@ -28,7 +33,7 @@ public:
         playedUrls.push_back(url);
         emit firstAudioRendered(std::exchange(m_timingAttempt, 0));
     }
-    void loadPaused(const QUrl &url) override
+    void loadPaused(const QString &url) override
     {
         noteTransportRequest();
         m_source = url;
@@ -37,8 +42,8 @@ public:
         loadedPausedUrls.push_back(url);
         loadedPausedPositions.push_back(positionMs);
     }
-    void prepareNext(const QUrl &url) override { preparedUrls.push_back(url); }
-    void prepareServiceOpening(const QUrl &url, const ServiceStreamInfo &info, bool) override
+    void prepareNext(const QString &url) override { preparedUrls.push_back(url); }
+    void prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool) override
     {
         if (simulateOpenings) {
             preparedOpeningUrl = url;
@@ -46,17 +51,17 @@ public:
         }
         if (info.readFinished) info.readFinished();
     }
-    bool preparedServiceOpeningUsable(const QUrl &url, const QString &openingKey = {}) const override
+    bool preparedServiceOpeningUsable(const QString &url, const QString &openingKey = {}) const override
     {
         return simulateOpenings && url == preparedOpeningUrl
             && (openingKey.isEmpty() || openingKey == preparedOpeningKey);
     }
     void discardPreparedServiceOpening() override
     {
-        preparedOpeningUrl = QUrl{};
+        preparedOpeningUrl.clear();
         preparedOpeningKey.clear();
     }
-    void fetchSpeculativeOpening(const QUrl &, const ServiceStreamInfo &info, SpeculativeDone done) override
+    void fetchSpeculativeOpening(const QString &, const ServiceStreamInfo &info, SpeculativeDone done) override
     {
         if (info.readFinished) info.readFinished();
         if (done) done(true);
@@ -96,7 +101,7 @@ public:
         outputModes.push_back(mode);
         outputDevices.push_back(device);
     }
-    void setSourceIdentity(const QString &stableMediaUri, const QUrl &streamUrl) override
+    void setSourceIdentity(const QString &stableMediaUri, const QString &streamUrl) override
     {
         sourceIdentities.push_back({stableMediaUri, streamUrl});
     }
@@ -112,7 +117,7 @@ public:
             m_source = preparedUrls.last();
         }
     }
-    QUrl currentSource() const { return m_source; }
+    QString currentSource() const { return m_source; }
     void stabilizeGaplessHandoff() override
     {
         ++stabilizeCalls;
@@ -122,14 +127,14 @@ public:
         }
     }
 
-    QVector<QUrl> playedUrls;
-    QVector<QUrl> loadedPausedUrls;
+    QVector<QString> playedUrls;
+    QVector<QString> loadedPausedUrls;
     QVector<qint64> loadedPausedPositions;
-    QVector<QUrl> preparedUrls;
-    QUrl preparedUrlAtSuppression;
+    QVector<QString> preparedUrls;
+    QString preparedUrlAtSuppression;
     QVector<OutputMode> outputModes;
     QVector<QString> outputDevices;
-    QVector<QPair<QString, QUrl>> sourceIdentities;
+    QVector<QPair<QString, QString>> sourceIdentities;
     qint64 lastSeekMs = -1;
     double lastVolume = -1.0;
     qint64 positionMs = 0;
@@ -144,13 +149,13 @@ public:
     bool loadPausedLeavesStopped = false;
     bool simulateOpenings = false;
     QString preparedOpeningKey;
-    QUrl preparedOpeningUrl;
+    QString preparedOpeningUrl;
     struct PurgeCall { QString extension, connection, lease; };
     QVector<PurgeCall> purgedOpenings;
 
 private:
     quint64 m_timingAttempt = 0;
-    QUrl m_source;
+    QString m_source;
     State m_state = State::Stopped;
 };
 
@@ -160,7 +165,7 @@ public:
     {
         Async::Result<PlayableSource> result;
         result.status = Async::Status::Ok;
-        result.value = PlayableSource{QUrl(QStringLiteral("https://example.invalid/stream")), 0, {}, false};
+        result.value = PlayableSource{QString(QStringLiteral("https://example.invalid/stream")), 0, {}, false};
         done(result);
         return ++m_lastRequest;
     }
@@ -189,7 +194,7 @@ public:
         auto done = std::move(requests[row].done);
         Async::Result<PlayableSource> result;
         result.status = Async::Status::Ok;
-        result.value = PlayableSource{QUrl(QStringLiteral("https://example.invalid/stream")), expiry, {}, false};
+        result.value = PlayableSource{QString(QStringLiteral("https://example.invalid/stream")), expiry, {}, false};
         done(std::move(result));
     }
 };
@@ -381,9 +386,9 @@ void PlayerCoreTest::playAtStartsTrackAndPreparesNext()
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
     QCOMPARE(started.count(), 1);
     QCOMPARE(m_backend->playedUrls.size(), 1);
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/a"));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl("/a"));
     // The gapless "next" buffer must point at the following queue row.
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
 }
 
 void PlayerCoreTest::appendAndPlayJumpsToExistingEntry()
@@ -412,7 +417,7 @@ void PlayerCoreTest::appendAndPlayJumpsToExistingEntry()
     });
     m_core->appendAndPlay(selected);
     QCOMPARE(m_core->queue().size(), 2);
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile(selected.path));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl(selected.path));
 }
 
 void PlayerCoreTest::playTracksNextInsertsAfterCurrent()
@@ -430,7 +435,7 @@ void PlayerCoreTest::playTracksNextInsertsAfterCurrent()
     QCOMPARE(m_core->queue().at(3).path, QStringLiteral("/z"));
     QCOMPARE(m_core->playNextInsertIndex(), 4);
     // The prepared next must follow the new order.
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/x"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/x"));
 }
 
 void PlayerCoreTest::queueMutationStabilizesAudibleSuccessorBeforeReordering()
@@ -451,7 +456,7 @@ void PlayerCoreTest::removingCurrentAdvancesPlayback()
 {
     m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
     m_core->playAt(1);  // playing /b
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl("/b"));
 
     QSignalSpy changed(m_core.get(), &PlayerCore::currentTrackChanged);
     m_core->removeRows({1});  // remove the track that's playing
@@ -461,7 +466,7 @@ void PlayerCoreTest::removingCurrentAdvancesPlayback()
     // It advances onto and plays the successor (/c) rather than leaving the
     // removed /b audio playing.
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/c"));
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/c"));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl("/c"));
     QCOMPARE(changed.last().at(0).value<Track>().path, QStringLiteral("/c"));
     QCOMPARE(changed.last().at(1).toBool(), true);  // new track playing → scrobbler notified
 }
@@ -477,7 +482,7 @@ void PlayerCoreTest::removingCurrentWhilePausedStaysPausedOnNext()
     QCOMPARE(m_core->queueIndex(), 1);
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/c"));
     // Stay paused, but on the new current so the backend source matches the queue.
-    QCOMPARE(m_backend->loadedPausedUrls.last(), QUrl::fromLocalFile("/c"));
+    QCOMPARE(m_backend->loadedPausedUrls.last(), fileUrl("/c"));
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
 }
 
@@ -552,7 +557,7 @@ void PlayerCoreTest::unresolvableTrackSkipsWithoutLeavingOldAudio()
     QCOMPARE(unresolvable.first().at(0).value<Track>().path, QStringLiteral("/missing"));
     QCOMPARE(m_core->queueIndex(), 2);
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/c"));
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/c"));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl("/c"));
 }
 
 void PlayerCoreTest::allUnresolvableRepeatQueueStops()
@@ -589,12 +594,12 @@ void PlayerCoreTest::playControlsRestartCurrentAfterBackendError()
     m_backend->fail();
     m_core->play();
     QCOMPARE(m_backend->playedUrls.size(), 2);
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/a"));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl("/a"));
 
     m_backend->fail();
     m_core->togglePlayPause();
     QCOMPARE(m_backend->playedUrls.size(), 3);
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/a"));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl("/a"));
 }
 
 void PlayerCoreTest::toggleWhileWaitingForOutputPauses()
@@ -626,7 +631,7 @@ void PlayerCoreTest::gaplessAdvanceMovesIndexWithoutReveal()
     QCOMPARE(started.count(), 1);
     QCOMPARE(started.last().at(1).toBool(), true);  // scrobbler notified
     // End of queue: prepared next cleared.
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl());
+    QCOMPARE(m_backend->preparedUrls.last(), QString());
 }
 
 void PlayerCoreTest::finishedAtEndOfQueueStops()
@@ -643,7 +648,7 @@ void PlayerCoreTest::finishedAtEndOfQueueStops()
     m_core->resetQueue(makeTracks({"/a", "/b"}), 0, 1);
     emit m_backend->finished();
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl("/b"));
 }
 
 void PlayerCoreTest::trackFinishedEmittedOnBackendFinish()
@@ -798,7 +803,7 @@ void PlayerCoreTest::repeatAllGaplesslyPreparesFirstTrack()
     m_core->setRepeatMode(RepeatMode::All);
     m_core->playAt(1);
     // On the last track the gapless buffer points at the wrap target.
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/a"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/a"));
 
     emit m_backend->preparedTrackStarted();
     QCOMPARE(m_core->queueIndex(), 0);
@@ -811,13 +816,13 @@ void PlayerCoreTest::repeatOneReplaysCurrentTrack()
     m_core->setRepeatMode(RepeatMode::One);
     m_core->playAt(0);
     // Repeat-one does not gaplessly preload anything.
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl());
+    QCOMPARE(m_backend->preparedUrls.last(), QString());
 
     const int playsBefore = m_backend->playedUrls.size();
     emit m_backend->finished();
     QCOMPARE(m_core->queueIndex(), 0);
     QCOMPARE(m_backend->playedUrls.size(), playsBefore + 1);
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/a"));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl("/a"));
 
     // A manual Next still moves on rather than re-looping.
     m_core->next();
@@ -1003,7 +1008,7 @@ void PlayerCoreTest::libraryShuffleInjectsLibraryTrack()
     QCOMPARE(m_core->queue().size(), 3);
     QCOMPARE(m_core->queue().last().path, QStringLiteral("/lib"));
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib"));
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/lib"));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl("/lib"));
     QCOMPARE(injected.count(), 1);
     QCOMPARE(injected.first().first().value<Track>().path, QStringLiteral("/lib"));
     QCOMPARE(userAdd.count(), 0);
@@ -1098,7 +1103,7 @@ void PlayerCoreTest::dsdTakeoverDefersThenStartsNatively()
     m_core->resolveDsdTakeover(true);
 
     QCOMPARE(started.count(), 1);
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile(dsd.path));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl(dsd.path));
     QCOMPARE(m_backend->outputModes.last(), PlaybackBackend::OutputMode::NativeDsd);
     QCOMPARE(m_backend->outputDevices.last(), QStringLiteral("hw:3"));
 }
@@ -1182,7 +1187,7 @@ void PlayerCoreTest::declinedDsdSkipsContiguousBlockUntilPlaybackStarts()
     QCOMPARE(requested.count(), 1);
     QCOMPARE(skipped.count(), 2);
     QCOMPARE(m_core->queueIndex(), 2);
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile(pcm.path));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl(pcm.path));
     QCOMPARE(m_backend->outputModes.last(), PlaybackBackend::OutputMode::Normal);
 
     // The suppression ends only after an actual successful playback transition.
@@ -1320,17 +1325,17 @@ void PlayerCoreTest::stopAfterReplacementAndCancellationRestorePreparation()
     m_core->playAt(0);
     m_core->armStopAfterCompletions(1);
     QVERIFY(m_backend->gaplessStopPending);
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl());
+    QCOMPARE(m_backend->preparedUrls.last(), QString());
 
     m_core->armStopAfterMinutes(1);
     QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::Deadline);
     QVERIFY(!m_backend->gaplessStopPending);
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
 
     m_core->cancelStopAfter();
     QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
     QVERIFY(!m_backend->gaplessStopPending);
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
 }
 
 void PlayerCoreTest::stopAfterManualStopDisarms()
@@ -1408,7 +1413,7 @@ void PlayerCoreTest::stopAfterFinalGaplessAdvancePausesActualRow()
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
     QCOMPARE(m_backend->pauseCalls, 1);
     QCOMPARE(triggered.count(), 1);
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/c"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/c"));
     QCOMPARE(currentChanged.last().at(0).value<Track>().path, QStringLiteral("/b"));
     QCOMPARE(currentChanged.last().at(1).toBool(), false);
 
@@ -1584,14 +1589,14 @@ void PlayerCoreTest::prepareNextKeepsNestedPreparationTarget()
     QVERIFY(reentered);
     QCOMPARE(m_core->queueIndex(), 0);
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
-    QCOMPARE(m_backend->currentSource(), QUrl::fromLocalFile("/a"));
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->currentSource(), fileUrl("/a"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
 
     emit m_backend->preparedTrackStarted();
 
     QCOMPARE(m_core->queueIndex(), 1);
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
-    QCOMPARE(m_backend->currentSource(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->currentSource(), fileUrl("/b"));
 }
 
 void PlayerCoreTest::stopAfterLateSuppressionCommitsPreparedShuffleRow()
@@ -1607,10 +1612,10 @@ void PlayerCoreTest::stopAfterLateSuppressionCommitsPreparedShuffleRow()
     QCOMPARE(triggered.count(), 1);
     QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
     QVERIFY(!m_backend->preparedUrlAtSuppression.isEmpty());
-    QCOMPARE(m_core->currentTrack().path, m_backend->preparedUrlAtSuppression.toLocalFile());
-    const QString restoredPath = m_backend->preparedUrlAtSuppression.toLocalFile() == QStringLiteral("/a")
+    QCOMPARE(m_core->currentTrack().path, QUrl(m_backend->preparedUrlAtSuppression).toLocalFile());
+    const QString restoredPath = QUrl(m_backend->preparedUrlAtSuppression).toLocalFile() == QStringLiteral("/a")
         ? QStringLiteral("/b") : QStringLiteral("/a");
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile(restoredPath));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl(restoredPath));
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
 }
 
@@ -1646,7 +1651,7 @@ void PlayerCoreTest::stopAfterFinalRepeatOneStagesCurrentRow()
     QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
     QCOMPARE(m_core->queueIndex(), 0);
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
-    QCOMPARE(m_backend->loadedPausedUrls.last(), QUrl::fromLocalFile("/a"));
+    QCOMPARE(m_backend->loadedPausedUrls.last(), fileUrl("/a"));
     QCOMPARE(m_backend->loadedPausedPositions.last(), 0);
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
     QCOMPARE(m_backend->stopCalls, stopsBefore);
@@ -1675,9 +1680,9 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExistingRow()
     QCOMPARE(queueAfter, queueBefore);
     QCOMPARE(m_core->queueIndex(), 1);
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
-    QCOMPARE(m_backend->loadedPausedUrls.last(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->loadedPausedUrls.last(), fileUrl("/b"));
     QCOMPARE(m_backend->loadedPausedPositions.last(), 0);
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/c"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/c"));
     QCOMPARE(m_backend->outputModes.size(), outputModesBefore + 1);
     QCOMPARE(m_backend->outputModes.last(), PlaybackBackend::OutputMode::Normal);
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
@@ -1766,7 +1771,7 @@ void PlayerCoreTest::supersededPlayRejectsLateResolve()
     m_core->playAt(0);
     QVERIFY(resolver.cancelled.contains(pending + 1));
     resolver.complete(pending);
-    QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile(QStringLiteral("/local"))});
+    QCOMPARE(m_backend->playedUrls, QVector<QString>{fileUrl(QStringLiteral("/local"))});
 }
 
 void PlayerCoreTest::expiredPreparedLeaseResolvesAgain()
@@ -1812,7 +1817,7 @@ void PlayerCoreTest::preparedQueueEditAndDeeperPushback()
             purposes.append(purpose);
             const int id = ++nextId;
             PlayableSource source;
-            source.url = QUrl(QStringLiteral("http://127.0.0.1:9/%1").arg(id));
+            source.url = QString(QStringLiteral("http://127.0.0.1:9/%1").arg(id));
             source.local = false;
             source.extensionId = QStringLiteral("example.provider");
             source.mediaPath = track.path;
@@ -1924,7 +1929,7 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExtensionRow()
 
     QCOMPARE(m_core->currentTrack().path, extension);
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
-    QCOMPARE(m_backend->loadedPausedUrls.last(), QUrl(QStringLiteral("https://example.invalid/stream")));
+    QCOMPARE(m_backend->loadedPausedUrls.last(), QString(QStringLiteral("https://example.invalid/stream")));
     QVERIFY(!currentChanged.isEmpty());
     QVERIFY(!currentChanged.last().at(1).toBool());
 
@@ -2152,7 +2157,7 @@ void PlayerCoreTest::radioAtEndInjectsProviderPickOnAutoAdvance()
 
     QCOMPARE(m_core->queue().size(), 2);
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio"));
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/radio"));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl("/radio"));
     QCOMPARE(injected.count(), 1);
     QCOMPARE(injected.first().first().value<Track>().path, QStringLiteral("/radio"));
     QCOMPARE(userAdd.count(), 0);  // radio picks are never user edits
@@ -2462,9 +2467,9 @@ void PlayerCoreTest::queueShuffleNextRepicksPreparedRow()
 
     int repicked = 0;
     for (int step = 0; step < 40; ++step) {
-        const QUrl prepared = m_backend->preparedUrls.last();
+        const QString prepared = m_backend->preparedUrls.last();
         m_core->next();
-        if (QUrl::fromLocalFile(m_core->currentTrack().path) != prepared) {
+        if (fileUrl(m_core->currentTrack().path) != prepared) {
             ++repicked;
         }
     }
@@ -2520,7 +2525,7 @@ void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
     m_core->setShuffleMode(ShuffleMode::Library);
     m_core->setLibraryShufflePercent(0);
     m_core->playAt(0);
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
     QVERIFY(proposed.isEmpty());
 
     m_core->setLibraryShufflePercent(100);
@@ -2535,7 +2540,7 @@ void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
     // Lowering 100% -> 0% re-preloads an in-queue row for a natural transition
     // without drawing again.
     m_core->setLibraryShufflePercent(0);
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
     endTrackNaturally();
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
     QCOMPARE(m_core->queue().size(), 3);
@@ -2547,7 +2552,7 @@ void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
     m_core->setShuffleMode(ShuffleMode::Library);
     m_core->setLibraryShufflePercent(0);
     m_core->playAt(0);
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
     m_core->setLibraryShufflePercent(100);
     m_core->next();
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-1"));
@@ -2570,7 +2575,7 @@ void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
     m_core->setShuffleMode(ShuffleMode::Radio);
     m_core->setRadioShufflePercent(0);
     m_core->playAt(0);
-    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
     QVERIFY(radioProposed.isEmpty());
 
     m_core->setRadioShufflePercent(100);
@@ -2687,7 +2692,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         }
         m_core->playAt(0);
         QCOMPARE(m_backend->playedUrls.size(), 1);
-        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+        QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
         QCOMPARE(m_backend->stopCalls, 0);
 
         mutateInactive();
@@ -2754,7 +2759,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         });
         m_core->setRadioActive(true);
         m_core->playAt(0);
-        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+        QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
         QVERIFY(stopProposed.isEmpty());
 
         m_core->setRadioActive(false);
@@ -2800,7 +2805,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         });
         m_core->setRadioActive(true);
         m_core->playAt(0);
-        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+        QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
 
         m_core->setRadioActive(false);
         m_core->setRadioProvider({});
@@ -2836,7 +2841,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         });
         m_core->setRadioActive(true);
         m_core->playAt(0);
-        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+        QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
 
         m_core->setRadioActive(false);
         m_core->setRadioProvider({});
@@ -2866,7 +2871,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         });
         m_core->setRadioActive(true);
         m_core->playAt(0);
-        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+        QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
 
         m_core->setRadioActive(false);
         m_core->setRadioProvider({});
@@ -2882,7 +2887,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         QCOMPARE(m_core->queueIndex(), 0);
         QCOMPARE(m_core->currentTrack().path, QStringLiteral("/x"));
         QCOMPARE(m_backend->stopCalls, 0);
-        QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/x"));
+        QCOMPARE(m_backend->playedUrls.last(), fileUrl("/x"));
     }
 
     // Synchronous trackFinished handler calling resetQueue([/x, /y], 0) without
@@ -2897,8 +2902,8 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setShuffleMode(ShuffleMode::Off);
         m_core->resetQueue(makeTracks({"/a", "/b"}));
         m_core->playAt(0);
-        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile("/a")});
-        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+        QCOMPARE(m_backend->playedUrls, QVector<QString>{fileUrl("/a")});
+        QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
 
         int finishedSignals = 0;
         const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
@@ -2908,7 +2913,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
             });
         if (gaplessPath) {
             m_backend->onGaplessTrackAdvanced();
-            QCOMPARE(m_backend->currentSource(), QUrl::fromLocalFile("/b"));
+            QCOMPARE(m_backend->currentSource(), fileUrl("/b"));
             emit m_backend->preparedTrackStarted();
         } else {
             emit m_backend->finished();
@@ -2920,7 +2925,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/x"));
         QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/y"));
         QCOMPARE(m_core->queueIndex(), 0);
-        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile("/a")});
+        QCOMPARE(m_backend->playedUrls, QVector<QString>{fileUrl("/a")});
         QCOMPARE(m_backend->stopCalls, 1);
         QVERIFY(!m_backend->hasSource());
     }
@@ -2937,7 +2942,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
                 Async::Result<PlayableSource> result;
                 result.status = Async::Status::Ok;
                 PlayableSource source;
-                source.url = QUrl(QStringLiteral("https://example.invalid/stream"));
+                source.url = QString(QStringLiteral("https://example.invalid/stream"));
                 source.local = false;
                 source.extensionId = QStringLiteral("example.provider");
                 source.mediaPath = track.path;
@@ -2987,7 +2992,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
 
         QCOMPARE(finishedSignals, 1);
         QCOMPARE(m_core->queueIndex(), 0);
-        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile("/a")});
+        QCOMPARE(m_backend->playedUrls, QVector<QString>{fileUrl("/a")});
         QCOMPARE(m_backend->stopCalls, 1);
         QVERIFY(!m_backend->hasSource());
         // Lease must be released at completion before detaching the resolver.
@@ -3044,7 +3049,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         });
         m_core->setRadioActive(true);
         m_core->playAt(0);
-        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+        QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
 
         m_core->setRadioActive(false);
         m_core->setRadioProvider({});
@@ -3208,7 +3213,7 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QUrl(url);
+            src.url = url;
             src.local = false;
             src.extensionId = QStringLiteral("ext.demo");
             src.mediaPath = req.track.path;
@@ -3317,7 +3322,7 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         QCOMPARE(m_core->queue().size(), 2);
         QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/local-fallback.flac"));
         QCOMPARE(committed, QStringList{"/local-fallback.flac"});
-        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile(QStringLiteral("/local-fallback.flac"))});
+        QCOMPARE(m_backend->playedUrls, QVector<QString>{fileUrl(QStringLiteral("/local-fallback.flac"))});
     }
 
     // (b) Durable admission failure: row stays out of queue, 0 commits, lease released.
@@ -3775,7 +3780,7 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         QCOMPARE(m_core->queue().at(1).path, candidates.first().path);
         QCOMPARE(committed, QStringList{candidates.first().path});
         QVERIFY(resolver.releasedLeaseIds.isEmpty());
-        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl(QStringLiteral("https://example.invalid/admit-ok"))});
+        QCOMPARE(m_backend->playedUrls, QVector<QString>{QString(QStringLiteral("https://example.invalid/admit-ok"))});
     }
 }
 
@@ -3872,7 +3877,7 @@ void PlayerCoreTest::dsdTakeoverAcceptanceRevalidatesPathBeforeCommit()
         QCOMPARE(m_core->queue().size(), 2);
         QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/live-fallback.flac"));
         QCOMPARE(committed, QStringList{"/live-fallback.flac"});
-        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile(QStringLiteral("/live-fallback.flac"))});
+        QCOMPARE(m_backend->playedUrls, QVector<QString>{fileUrl(QStringLiteral("/live-fallback.flac"))});
     }
 }
 
@@ -3968,7 +3973,7 @@ void PlayerCoreTest::patchExtensionIdentityPreservesServiceArtworkAndBackfillsDu
             Async::Result<PlayableSource> result;
             result.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QUrl(QStringLiteral("https://example.invalid/stream"));
+            src.url = QString(QStringLiteral("https://example.invalid/stream"));
             src.mediaPath = track.path;
             src.queueOccurrenceId = track.queueOccurrenceId;
             src.connectionId = track.extensionConnectionId;
@@ -4077,7 +4082,7 @@ void PlayerCoreTest::extensionStreamResolveBackfillsMetadataAndDoesNotEmitOnRati
             Async::Result<PlayableSource> result;
             result.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QUrl(QStringLiteral("file:///tmp/backfill-stream.opus"));
+            src.url = QString(QStringLiteral("file:///tmp/backfill-stream.opus"));
             src.extensionId = QStringLiteral("org.muzaiten.ytm");
             src.mediaPath = track.path;
             src.queueOccurrenceId = track.queueOccurrenceId;
@@ -4201,7 +4206,7 @@ void PlayerCoreTest::startResolvedTrackBackfillSurvivesQueueDetachAndSnapshotRel
         Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
         {
             PlayableSource src;
-            src.url = QUrl(QStringLiteral("http://127.0.0.1:42421/stream/") + track.title);
+            src.url = QString(QStringLiteral("http://127.0.0.1:42421/stream/") + track.title);
             src.extensionId = QStringLiteral("org.muzaiten.ytm");
             src.mediaPath = track.path;
             src.connectionId = QStringLiteral("conn-1");
@@ -4253,8 +4258,8 @@ void PlayerCoreTest::startResolvedTrackBackfillSurvivesQueueDetachAndSnapshotRel
     QCOMPARE(m_core->queue().at(1).albumTitle, QStringLiteral("Recovered Album"));
     QVERIFY(!m_backend->sourceIdentities.isEmpty());
     QCOMPARE(m_backend->sourceIdentities.last().first, t2.path);
-    QCOMPARE(m_backend->sourceIdentities.last().second, QUrl(QStringLiteral("http://127.0.0.1:42421/stream/Track2")));
-    QCOMPARE(m_backend->playedUrls.last(), QUrl(QStringLiteral("http://127.0.0.1:42421/stream/Track2")));
+    QCOMPARE(m_backend->sourceIdentities.last().second, QString(QStringLiteral("http://127.0.0.1:42421/stream/Track2")));
+    QCOMPARE(m_backend->playedUrls.last(), QString(QStringLiteral("http://127.0.0.1:42421/stream/Track2")));
 }
 
 void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
@@ -4267,7 +4272,7 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
         {
             ++resolveCount;
             PlayableSource src;
-            src.url = QUrl(QStringLiteral("http://127.0.0.1:42422/stream/%1").arg(resolveCount));
+            src.url = QString(QStringLiteral("http://127.0.0.1:42422/stream/%1").arg(resolveCount));
             src.extensionId = QStringLiteral("example.ext");
             src.mediaPath = track.path;
             src.connectionId = track.extensionConnectionId.isEmpty() ? nextConnectionId : track.extensionConnectionId;
@@ -4524,7 +4529,7 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
             res.request = id;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QUrl(QStringLiteral("https://example.invalid/%1").arg(id));
+            src.url = QString(QStringLiteral("https://example.invalid/%1").arg(id));
             src.local = false;
             src.extensionId = QStringLiteral("ext.demo");
             src.connectionId = QStringLiteral("conn-1");
@@ -4739,7 +4744,7 @@ void PlayerCoreTest::publicListingDuplicateMetadataAndArtworkPreservation()
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QUrl(QStringLiteral("https://example.invalid/pub"));
+            src.url = QString(QStringLiteral("https://example.invalid/pub"));
             src.local = false;
             src.extensionId = QStringLiteral("ext.pub");
             src.connectionId = QStringLiteral("conn-A"); // Active connection on a connected extension.
@@ -4831,7 +4836,7 @@ void PlayerCoreTest::mediaResolveProvisionalArtworkNeverOverwritesRealCover()
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QUrl(QStringLiteral("https://example.invalid/stream"));
+            src.url = QString(QStringLiteral("https://example.invalid/stream"));
             src.local = false;
             src.extensionId = QStringLiteral("ext.ytm");
             src.connectionId = nextConnectionId;
@@ -5155,7 +5160,7 @@ void PlayerCoreTest::stopAfterStageDefersDurableStartUntilPlay()
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QUrl(QStringLiteral("https://example.invalid/staged-stream"));
+            src.url = QString(QStringLiteral("https://example.invalid/staged-stream"));
             src.local = false;
             src.extensionId = QStringLiteral("ext.report");
             src.mediaPath = track.path;
@@ -5241,7 +5246,7 @@ void PlayerCoreTest::pausedRowRemovalDefersDurableStartUntilPlay()
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QUrl(QStringLiteral("https://example.invalid/paused-replacement"));
+            src.url = QString(QStringLiteral("https://example.invalid/paused-replacement"));
             src.local = false;
             src.extensionId = QStringLiteral("ext.report");
             src.mediaPath = track.path;
@@ -5344,7 +5349,7 @@ void PlayerCoreTest::pausedAndStagedResolveFailureStopsWithoutAudibleSkip()
     };
 
     const QString extFail = MediaRef{QStringLiteral("ext.offline"), QStringLiteral("bad-1")}.toUri();
-    const QUrl localFollowing = QUrl::fromLocalFile(QStringLiteral("/c"));
+    const QString localFollowing = fileUrl(QStringLiteral("/c"));
 
     // (1) Stop-after stage onto a failing extension row stops and presents it without playing /c.
     {
@@ -5471,7 +5476,7 @@ void PlayerCoreTest::audibleUserStartResolveFailureStillSkipsForward()
     QCOMPARE(m_core->queueIndex(), 1);
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/next"));
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile(QStringLiteral("/next")));
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl(QStringLiteral("/next")));
 }
 
 void PlayerCoreTest::insertTracksAtPreservesPlayNextAboveCurrentAndAfterBoundary()

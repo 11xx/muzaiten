@@ -20,20 +20,20 @@
 #include "extensions/ServiceRouting.h"
 #include "features/FeatureStore.h"
 #include "musicdata/ReaderRules.h"
+#include "native/ScopeGuard.h"
+#include "native/Utf8.h"
 #include "projections/CatalogueCompiler.h"
 #include "reco/SelectedRadioLibrary.h"
 #include "scanner/DirectoryExclusion.h"
 #include "scrobble/ListenHistoryStore.h"
 
-#include <QCollator>
 #include <QHash>
 #include <QJsonDocument>
 #include <QMap>
-#include <QMutex>
-#include <QMutexLocker>
-#include <QScopeGuard>
 #include <QSet>
 #include <QVarLengthArray>
+
+#include <mutex>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -217,20 +217,20 @@ private:
 
 namespace {
 struct BudgetState {
-    mutable QMutex mutex;
+    mutable std::mutex mutex;
     LibraryReader::ReadBudgets value;
     std::atomic_bool reindexPending{false};
 
     LibraryReader::ReadBudgets snapshot() const
     {
-        QMutexLocker lock(&mutex);
+        std::scoped_lock lock(mutex);
         return value;
     }
 
     void set(LibraryReader::ReadBudgets next)
     {
         {
-            QMutexLocker lock(&mutex);
+            std::scoped_lock lock(mutex);
             value = next;
         }
         reindexPending.store(true);
@@ -243,18 +243,18 @@ struct BudgetState {
 };
 
 struct RoutingState {
-    mutable QMutex mutex;
+    mutable std::mutex mutex;
     std::shared_ptr<const ServiceRoutingTable> value = ServiceRoutingTable::empty();
 
     std::shared_ptr<const ServiceRoutingTable> snapshot() const
     {
-        QMutexLocker lock(&mutex);
+        std::scoped_lock lock(mutex);
         return value ? value : ServiceRoutingTable::empty();
     }
 
     void set(std::shared_ptr<const ServiceRoutingTable> next)
     {
-        QMutexLocker lock(&mutex);
+        std::scoped_lock lock(mutex);
         value = next ? std::move(next) : ServiceRoutingTable::empty();
     }
 };
@@ -308,7 +308,7 @@ public:
         auto publishedMapped = std::make_shared<bool>(false);
         workers.submitCancellable(&projectionContext, ++buildRevision,
             [path, payload = std::move(payload), activity = scanActivity, publishedMapped](ReadStores &owned, const auto &cancelled) mutable {
-                const auto cleanupWorker = qScopeGuard([&] {
+                const auto cleanupWorker = muzaiten::native::makeScopeGuard([&] {
                     payload = {};
                     owned.core.shrinkMemory();
                     owned.library.shrinkCacheMemory();
@@ -692,43 +692,17 @@ int cmpInt64(qint64 a, qint64 b) noexcept
 
 int cmpQStringNatural(const QString &a, const QString &b)
 {
-    thread_local const QCollator collator = [] {
-        QCollator c;
-        c.setNumericMode(true);
-        c.setCaseSensitivity(Qt::CaseInsensitive);
-        return c;
-    }();
-    return collator.compare(a, b);
+    if (a == b) return 0;
+    const QByteArray utf8A = a.toUtf8();
+    const QByteArray utf8B = b.toUtf8();
+    return muzaiten::native::compareNaturalCaseInsensitive(
+        std::string_view(utf8A.constData(), static_cast<std::size_t>(utf8A.size())),
+        std::string_view(utf8B.constData(), static_cast<std::size_t>(utf8B.size())));
 }
 
 int cmpUtf8Natural(std::string_view a, std::string_view b)
 {
-    if (a == b) return 0;
-    thread_local const QCollator collator = [] {
-        QCollator c;
-        c.setNumericMode(true);
-        c.setCaseSensitivity(Qt::CaseInsensitive);
-        return c;
-    }();
-    auto isAscii = [](std::string_view sv) noexcept {
-        for (const unsigned char c : sv) {
-            if (c >= 0x80) return false;
-        }
-        return true;
-    };
-    if (isAscii(a) && isAscii(b)) {
-        QVarLengthArray<char16_t, 128> bufA;
-        QVarLengthArray<char16_t, 128> bufB;
-        bufA.resize(static_cast<qsizetype>(a.size()));
-        bufB.resize(static_cast<qsizetype>(b.size()));
-        for (std::size_t i = 0; i < a.size(); ++i) bufA[static_cast<qsizetype>(i)] = static_cast<unsigned char>(a[i]);
-        for (std::size_t i = 0; i < b.size(); ++i) bufB[static_cast<qsizetype>(i)] = static_cast<unsigned char>(b[i]);
-        return collator.compare(QStringView(bufA.constData(), bufA.size()),
-                                QStringView(bufB.constData(), bufB.size()));
-    }
-    const QString qa = QString::fromUtf8(a.data(), static_cast<qsizetype>(a.size()));
-    const QString qb = QString::fromUtf8(b.data(), static_cast<qsizetype>(b.size()));
-    return collator.compare(qa, qb);
+    return muzaiten::native::compareNaturalCaseInsensitive(a, b);
 }
 
 bool containsAsciiCi(std::string_view haystack, std::string_view needleLower) noexcept
@@ -3065,7 +3039,7 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
             if (!path) {
                 if (!owned.library.beginTransaction())
                     throw AsyncStoreRejection(Async::classifyStorageMessage(owned.library.lastError(), QStringLiteral("track_flags")));
-                const auto rollback = qScopeGuard([&] { owned.library.rollbackTransaction(); });
+                const auto rollback = muzaiten::native::makeScopeGuard([&] { owned.library.rollbackTransaction(); });
                 muzaiten::native::SqliteErrorCapture errors;
                 for (const auto &track : tracks) {
                     if (cancelled()) return;

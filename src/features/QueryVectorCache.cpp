@@ -4,7 +4,7 @@
 #include "db/SqlUtil.h"
 #include "native/Fs.h"
 
-#include <QtEndian>
+#include "native/BinaryStream.h"
 
 #include <chrono>
 #include <cmath>
@@ -29,7 +29,7 @@ QByteArray blobFromVector(const QVector<float> &vector)
         quint32 raw = 0;
         static_assert(sizeof(raw) == sizeof(float));
         std::memcpy(&raw, &vector.at(i), sizeof(raw));
-        qToLittleEndian<quint32>(raw, data + i * static_cast<qsizetype>(sizeof(quint32)));
+        muzaiten::native::writeLe32(data + i * static_cast<qsizetype>(sizeof(quint32)), raw);
     }
     return blob;
 }
@@ -43,7 +43,7 @@ QVector<float> vectorFromBlob(const QByteArray &blob, int dim)
     vector.reserve(dim);
     const auto *data = reinterpret_cast<const uchar *>(blob.constData());
     for (int i = 0; i < dim; ++i) {
-        const quint32 raw = qFromLittleEndian<quint32>(data + i * static_cast<int>(sizeof(quint32)));
+        const quint32 raw = muzaiten::native::readLe32(data + i * static_cast<int>(sizeof(quint32)));
         float value = 0.0F;
         std::memcpy(&value, &raw, sizeof(value));
         if (!std::isfinite(value)) {

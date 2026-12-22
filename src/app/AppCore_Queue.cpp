@@ -414,7 +414,7 @@ void AppCore::maybeRestoreRadioSession()
     QJsonParseError parseError;
     const QJsonDocument document = QJsonDocument::fromJson(rawState.toUtf8(), &parseError);
     if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-        qInfo("radio-restore: clearing malformed session state JSON");
+        muzaiten::native::logInfof("radio-restore: clearing malformed session state JSON");
         clearRadioSessionState();
         return;
     }
@@ -451,11 +451,11 @@ void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, q
             }
             if (!prepared.storesOpen) {
                 if (m_selectedHistory) {
-                    qWarning("radio-restore: worker stores unavailable (%s); skipping selected restore",
+                    muzaiten::native::logWarnf("radio-restore: worker stores unavailable (%s); skipping selected restore",
                              qPrintable(prepared.error));
                     return;
                 }
-                qWarning("radio-restore: preparing on the runtime thread; worker stores unavailable: %s",
+                muzaiten::native::logWarnf("radio-restore: preparing on the runtime thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
                 prepared.result = prepareRestoredRadio(radioSources(), request);
             } else if (radioPreparationOutdated(prepared.libraryRevision, attempt)) {
@@ -513,7 +513,7 @@ void AppCore::finishRestoredRadioSession(const RestoredRadioRequest &request, Re
     }
     if (!restored.session) {
         if (!restored.discardReason.isEmpty()) {
-            qInfo("radio-restore: clearing %s", qPrintable(restored.discardReason));
+            muzaiten::native::logInfof("radio-restore: clearing %s", qPrintable(restored.discardReason));
         }
         clearRadioSessionState();
         return;
@@ -668,12 +668,12 @@ void AppCore::prepareRadioShuffleSession(const QString &currentPath, quint64 syn
             }
             if (!prepared.storesOpen) {
                 if (m_selectedHistory) {
-                    qWarning("radio shuffle: worker stores unavailable (%s); skipping selected shuffle preparation",
+                    muzaiten::native::logWarnf("radio shuffle: worker stores unavailable (%s); skipping selected shuffle preparation",
                              qPrintable(prepared.error));
                     finishRadioShuffleSession({});
                     return;
                 }
-                qWarning("radio shuffle: preparing on the runtime thread; worker stores unavailable: %s",
+                muzaiten::native::logWarnf("radio shuffle: preparing on the runtime thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
                 prepared.result = prepareShuffleRadio(radioSources(), currentPath);
             } else if (radioPreparationOutdated(prepared.libraryRevision, attempt)) {
@@ -875,13 +875,13 @@ void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install i
             }
             if (!prepared.storesOpen) {
                 if (m_selectedHistory) {
-                    qWarning("radio: worker stores unavailable (%s); failing selected radio start",
+                    muzaiten::native::logWarnf("radio: worker stores unavailable (%s); failing selected radio start",
                              qPrintable(prepared.error));
                     setRadioStartPreparing(false);
                     report(RadioStartOutcome::Unavailable);
                     return;
                 }
-                qWarning("radio: preparing on the runtime thread; worker stores unavailable: %s",
+                muzaiten::native::logWarnf("radio: preparing on the runtime thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
                 prepared.result = prepare(radioSources());
             } else if (radioPreparationOutdated(prepared.libraryRevision, attempt)) {
@@ -926,12 +926,12 @@ void AppCore::prepareSeededRadioStart(const QStringList &seedPaths, quint64 requ
             }
             if (!prepared.storesOpen) {
                 if (m_selectedHistory) {
-                    qWarning("radio: worker stores unavailable (%s); stopping selected seeded radio start",
+                    muzaiten::native::logWarnf("radio: worker stores unavailable (%s); stopping selected seeded radio start",
                              qPrintable(prepared.error));
                     stopRadio();
                     return;
                 }
-                qWarning("radio: preparing on the runtime thread; worker stores unavailable: %s",
+                muzaiten::native::logWarnf("radio: preparing on the runtime thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
                 finishSeededRadioStart(prepareSeededRadio(radioSources(), seedPaths));
                 return;
@@ -3274,7 +3274,7 @@ void AppCore::finishQueueRequest(quint64 request)
 QStringList AppCore::appendContinuation(QVector<Track> tracks, bool generated, int insertAt)
 {
     if (tracks.isEmpty()) return {};
-    QScopedValueRollback appending(m_appendingContinuation, true);
+    muzaiten::native::ScopedValueRollback appending(m_appendingContinuation, true);
     if (tracks.first().hasServiceSource()) hydrateExtensionTracks(tracks);
     m_queueSession->setPlaylistMirrorSuppressed(true);
     QStringList ids;
@@ -3344,7 +3344,7 @@ QJsonObject AppCore::installServiceRadio(QVector<Track> tracks, QString seedPath
                                          const QString &actor)
 {
     if (tracks.isEmpty() || m_shutdownStarted) return {{QStringLiteral("error"), QStringLiteral("Empty radio")}};
-    QScopedValueRollback setting(m_settingDynamicQueue, true);
+    muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, true);
     clearDynamicQueueContinuation();
     const Track current = m_player->currentTrack();
     const bool keep = m_playback->hasSource() && m_playback->state() != PlaybackBackend::State::Stopped
@@ -3434,7 +3434,7 @@ void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
     const QPointer<AppCore> guard(this);
     auto done = [guard, request, initialSession, targetExtension, targetConnectionId](Async::Result<ExtensionRadioPage> result) {
         if (!guard) return;
-        const auto finish = qScopeGuard([&] { guard->finishQueueRequest(request); });
+        const auto finish = muzaiten::native::makeScopeGuard([&] { guard->finishQueueRequest(request); });
         if (!guard->acceptQueueRequest(request) || !result.ok() || !result.value) return;
         const auto &queue = guard->m_player->queue();
         const QString seedOcc = guard->m_queueRequest->seedOccurrenceId;
@@ -3514,7 +3514,7 @@ void AppCore::requestCataloguePage(quint64 request)
     const QPointer<AppCore> guard(this);
     auto deliver = [guard, request, cont](Async::Result<Result> reply) {
         if (!guard) return;
-        const auto finish = qScopeGuard([&] { guard->finishQueueRequest(request); });
+        const auto finish = muzaiten::native::makeScopeGuard([&] { guard->finishQueueRequest(request); });
         if (!guard->m_queueRequest || guard->m_queueRequest->id != request || guard->m_shutdownStarted
             || !guard->m_dynamicQueueContinuation
             || guard->m_dynamicQueueContinuation->continuationId != cont.continuationId
@@ -3584,8 +3584,8 @@ void AppCore::requestCataloguePage(quint64 request)
         const bool finite = live.kind == QLatin1String("finite");
         const bool empty = tracks.isEmpty();
         if (finite && empty && !next.isNull() && live.consecutiveEmptyPages >= 8) {
-            qWarning().nospace() << "Stopping finite queue continuation for " << cont.extensionId
-                                 << " after " << live.consecutiveEmptyPages << " consecutive empty pages";
+            muzaiten::native::logWarnf("Stopping finite queue continuation for %s after %d consecutive empty pages",
+                                       qPrintable(cont.extensionId), live.consecutiveEmptyPages);
             live.retryManually = true;
             live.consecutiveEmptyPages = 0;
         }

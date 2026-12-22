@@ -7,12 +7,12 @@
 #include "fs/FilePublish.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
+#include "native/Log.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QSocketNotifier>
-#include <QtLogging>
 
 #include <algorithm>
 #include <array>
@@ -898,7 +898,7 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
         m_owner.observeDurableFrontiers(this, [this](const Cut &cut) { observe(cut); });
         // Defer the initial launch check so startup UI and store initialization
         // do not immediately compete with a background checkpoint rollover.
-        const auto now = m_clock.elapsed();
+        const auto now = m_clock.elapsedMs();
         m_firstDirty = now;
         m_latestDirty = now;
         m_retryAfter = now + startupDelayMs;
@@ -1190,7 +1190,7 @@ void RecoveryFolder::resetFailureBackoff()
 
 void RecoveryFolder::markDirty(bool immediate)
 {
-    const auto now = m_clock.elapsed();
+    const auto now = m_clock.elapsedMs();
     if (!m_firstDirty || immediate) m_firstDirty = now;
     m_latestDirty = now;
     if (immediate) {
@@ -1204,7 +1204,7 @@ void RecoveryFolder::schedule()
 {
     if (m_stopped || m_job || m_unavailable || m_pausedOnFailure || m_bulkActive || !m_firstDirty) return;
     const auto deadline = std::max(m_retryAfter, std::min(m_latestDirty + quietMs, *m_firstDirty + maximumDelayMs));
-    m_timer.start(static_cast<int>(std::max<qint64>(0, deadline - m_clock.elapsed())));
+    m_timer.start(static_cast<int>(std::max<qint64>(0, deadline - m_clock.elapsedMs())));
 }
 
 void RecoveryFolder::start()
@@ -1256,7 +1256,7 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
         if (!save(m_choice)) m_error = u"The checkpoint was verified, but its status could not be saved."_s;
         QString uiConfigError;
         if (!snapshotUiConfig(m_profile, pathOf(m_choice), &uiConfigError)) {
-            qWarning("RecoveryFolder: companion UI configuration snapshot skipped: %s",
+            muzaiten::native::logWarnf("RecoveryFolder: companion UI configuration snapshot skipped: %s",
                 qPrintable(uiConfigError));
         }
         if (current()) m_firstDirty.reset();
@@ -1272,7 +1272,7 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
             // Another paired reader can briefly occupy the only read lane.
             ++m_consecutiveFailures;
             const int shift = std::min(m_consecutiveFailures - 1, 3);
-            m_retryAfter = m_clock.elapsed() + (retryDelayMs << shift);
+            m_retryAfter = m_clock.elapsedMs() + (retryDelayMs << shift);
             if (!m_firstDirty) markDirty();
         } else if (modifiedAfterVerify || isTransientResourceRefusal(result.error())
             || code == CoreErrorCode::Storage) {
@@ -1281,7 +1281,7 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
             ++m_consecutiveFailures;
             static constexpr std::array<qint64, 3> backoffMs{60000, 300000, 1800000};
             if (m_consecutiveFailures <= static_cast<int>(backoffMs.size())) {
-                m_retryAfter = m_clock.elapsed() + backoffMs[static_cast<std::size_t>(m_consecutiveFailures - 1)];
+                m_retryAfter = m_clock.elapsedMs() + backoffMs[static_cast<std::size_t>(m_consecutiveFailures - 1)];
                 if (modifiedAfterVerify && !m_firstDirty) markDirty();
             } else {
                 m_pausedOnFailure = true;

@@ -5,7 +5,6 @@
 #include <QByteArray>
 #include <QByteArrayView>
 #include <QSet>
-#include <QSize>
 #include <QString>
 
 #include <functional>
@@ -43,7 +42,7 @@ ArtworkImage squareArt(const ArtworkImage &source, int artSize);
 QByteArray encodePng(const ArtworkImage &image);
 
 // Reads PNG dimensions from the IHDR header without decoding pixel data.
-std::optional<QSize> decodePngSize(QByteArrayView png);
+std::optional<ArtworkSize> decodePngSize(QByteArrayView png);
 
 // Decodes a PNG payload directly into an ArtworkImage.
 ArtworkImage decodePng(QByteArrayView png);

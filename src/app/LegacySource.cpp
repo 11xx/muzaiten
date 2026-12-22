@@ -12,7 +12,8 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QSet>
-#include <QtEndian>
+#include "native/BinaryStream.h"
+#include "native/Log.h"
 
 #include <sqlite3.h>
 
@@ -296,7 +297,7 @@ void validateWal(const SourceFile &wal, const SourceFile &source, int pageSize, 
             static_cast<std::size_t>(frame.size()));
         checksum.add(frameBytes.first(8));
         checksum.add(frameBytes.subspan(24));
-        if (!qFromBigEndian<quint32>(frame.constData()) || !checksum.matches(frame.constData() + 16))
+        if (frame.size() < 24 || !muzaiten::native::readBe32(frameBytes.data()) || !checksum.matches(frame.constData() + 16))
             source.fail(QStringLiteral("Invalid frame in the current SQLite WAL"));
     }
 }
@@ -313,7 +314,7 @@ struct LockedStore {
                 (header[18] != 1 && header[18] != 2) || header[18] != header[19])
                 main.fail(QStringLiteral("Invalid SQLite database header"));
             walMode = header[18] == 2;
-            pageSize = qFromBigEndian<quint16>(header.constData() + 16);
+            pageSize = muzaiten::native::readBe16(header.constData() + 16);
             if (pageSize == 1) pageSize = 65536;
             if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)))
                 main.fail(QStringLiteral("Invalid SQLite page size"));
@@ -403,7 +404,7 @@ public:
         try {
             removeCut();
         } catch (const StartupStorage::Failure &failure) {
-            qWarning("%s", failure.what());
+            muzaiten::native::logWarn(failure.what());
         }
     }
 

@@ -2,7 +2,7 @@
 #include "db/WalCheckpointer.h"
 
 #include <QStringList>
-#include <QUuid>
+#include "native/Crypto.h"
 
 #include <utility>
 
@@ -87,7 +87,7 @@ bool execStmt(muzaiten::native::SqliteStmt &stmt, QString *error)
 
 Savepoint::Savepoint(muzaiten::native::SqliteDb &database, QString *error, Lock lock)
     : m_database(database)
-    , m_name("sp_" + QUuid::createUuid().toString(QUuid::Id128).toStdString())
+    , m_name("sp_" + muzaiten::native::randomHex(16))
     , m_error(error)
 {
     if (lock == Lock::Immediate) {

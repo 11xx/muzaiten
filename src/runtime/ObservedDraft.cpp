@@ -9,6 +9,7 @@
 #include "runtime/ObservedPlayback.h"
 
 #include "native/Crypto.h"
+#include "native/Log.h"
 
 #include <QJsonDocument>
 #include <algorithm>
@@ -450,7 +451,7 @@ QString QueueSession::appendObservedPage(const ObservedPlaylists &store, const Q
     QString reason;
     const auto observation = store.observe(page, &reason, revision);
     if (observation.isEmpty()) {
-        qWarning() << "Could not save queue playlist observation:" << reason;
+        muzaiten::native::logWarnf("Could not save queue playlist observation: %s", qPrintable(reason));
         return skip();
     }
     const auto accepted = observation["revision"_L1].toString();

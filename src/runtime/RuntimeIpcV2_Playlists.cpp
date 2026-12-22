@@ -114,37 +114,41 @@ QVector<PlaylistImport::ImportEntry> parseXspfFile(const QString &filePath, QStr
         if (errorOut) *errorOut = QStringLiteral("Could not open playlist file: %1").arg(filePath);
         return {};
     }
-    QXmlStreamReader xml(QByteArray(bytesOpt->data(), static_cast<qsizetype>(bytesOpt->size())));
+    muzaiten::native::XmlReader xml(*bytesOpt);
+    auto readTextQ = [&xml]() {
+        const std::string text = xml.readElementText(true);
+        return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size())).trimmed();
+    };
     QVector<PlaylistImport::ImportEntry> entries;
     bool inTrackList = false;
     bool inTrack = false;
     PlaylistImport::ImportEntry current;
     while (!xml.atEnd()) {
         const auto token = xml.readNext();
-        if (token == QXmlStreamReader::StartElement) {
-            const QString name = xml.name().toString().toLower();
-            if (name == QLatin1String("tracklist")) {
+        if (token == muzaiten::native::XmlReader::Token::StartElement) {
+            const std::string name = muzaiten::native::toLowerAscii(xml.name());
+            if (name == "tracklist") {
                 inTrackList = true;
-            } else if (inTrackList && name == QLatin1String("track")) {
+            } else if (inTrackList && name == "track") {
                 inTrack = true;
                 current = {};
-            } else if (!inTrackList && !inTrack && name == QLatin1String("title")) {
-                const QString title = xml.readElementText().trimmed();
+            } else if (!inTrackList && !inTrack && name == "title") {
+                const QString title = readTextQ();
                 if (playlistTitleOut && playlistTitleOut->isEmpty()) *playlistTitleOut = title;
             } else if (inTrack) {
-                if (name == QLatin1String("location")) current.directPath = xml.readElementText().trimmed();
-                else if (name == QLatin1String("title")) current.title = xml.readElementText().trimmed();
-                else if (name == QLatin1String("creator")) current.artist = xml.readElementText().trimmed();
-                else if (name == QLatin1String("album")) current.album = xml.readElementText().trimmed();
-                else if (name == QLatin1String("annotation")) current.comment = xml.readElementText().trimmed();
-                else if (name == QLatin1String("duration")) {
-                    const qint64 ms = xml.readElementText().trimmed().toLongLong();
+                if (name == "location") current.directPath = readTextQ();
+                else if (name == "title") current.title = readTextQ();
+                else if (name == "creator") current.artist = readTextQ();
+                else if (name == "album") current.album = readTextQ();
+                else if (name == "annotation") current.comment = readTextQ();
+                else if (name == "duration") {
+                    const qint64 ms = readTextQ().toLongLong();
                     if (ms > 0) current.durationMs = ms;
                 }
             }
-        } else if (token == QXmlStreamReader::EndElement) {
-            const QString name = xml.name().toString().toLower();
-            if (name == QLatin1String("track") && inTrack) {
+        } else if (token == muzaiten::native::XmlReader::Token::EndElement) {
+            const std::string name = muzaiten::native::toLowerAscii(xml.name());
+            if (name == "track" && inTrack) {
                 inTrack = false;
                 if (!current.directPath.isEmpty() || !current.title.isEmpty()) {
                     if (current.title.isEmpty() && !current.directPath.isEmpty()) {
@@ -157,13 +161,13 @@ QVector<PlaylistImport::ImportEntry> parseXspfFile(const QString &filePath, QStr
                     }
                     entries.push_back(std::move(current));
                 }
-            } else if (name == QLatin1String("tracklist")) {
+            } else if (name == "tracklist") {
                 inTrackList = false;
             }
         }
     }
     if (xml.hasError() && errorOut) {
-        *errorOut = QStringLiteral("Invalid XSPF playlist XML: %1").arg(xml.errorString());
+        *errorOut = QStringLiteral("Invalid XSPF playlist XML: %1").arg(QString::fromStdString(xml.errorString()));
         return {};
     }
     return entries;

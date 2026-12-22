@@ -3,9 +3,9 @@
 #include "app/AppPaths.h"
 #include "native/Fs.h"
 #include "native/Json.h"
+#include "native/Log.h"
 #include "reco/RadioProfileExchange.h"
 
-#include <QDebug>
 #include <QSet>
 
 #include <algorithm>
@@ -210,13 +210,13 @@ bool RadioProfileStore::load(const QByteArray &legacyWeightsJson, bool persistLe
     }
     const auto text = muzaiten::native::readFileText(fsPath);
     if (!text) {
-        qWarning().noquote() << "Could not read radio profiles:" << path;
+        muzaiten::native::logWarnf("Could not read radio profiles: %s", qPrintable(path));
         restoreFactoryDefaults();
         return false;
     }
     const auto document = muzaiten::native::parseJson(*text);
     if (!document || !document->is_object()) {
-        qWarning().noquote() << "Ignoring malformed radio profiles:" << path;
+        muzaiten::native::logWarnf("Ignoring malformed radio profiles: %s", qPrintable(path));
         restoreFactoryDefaults();
         return false;
     }
@@ -231,7 +231,7 @@ bool RadioProfileStore::load(const QByteArray &legacyWeightsJson, bool persistLe
             RadioProfile profile;
             QString error;
             if (!profileFromJson(value, &profile, &error) || names.contains(profile.name)) {
-                qWarning().noquote() << "Ignoring malformed radio profiles:" << path << error;
+                muzaiten::native::logWarnf("Ignoring malformed radio profiles: %s %s", qPrintable(path), qPrintable(error));
                 restoreFactoryDefaults();
                 return false;
             }
@@ -241,7 +241,7 @@ bool RadioProfileStore::load(const QByteArray &legacyWeightsJson, bool persistLe
     }
     const QString active = toQString(muzaiten::native::getString(*document, "activeProfile"));
     if (loaded.isEmpty() || !names.contains(active)) {
-        qWarning().noquote() << "Ignoring malformed radio profiles:" << path;
+        muzaiten::native::logWarnf("Ignoring malformed radio profiles: %s", qPrintable(path));
         restoreFactoryDefaults();
         return false;
     }
@@ -258,7 +258,7 @@ bool RadioProfileStore::load(const QByteArray &legacyWeightsJson, bool persistLe
                     RadioProfile snapshot;
                     QString error;
                     if (!profileFromJson(snapshotValue, &snapshot, &error)) {
-                        qWarning().noquote() << "Ignoring malformed radio profile history:" << path << error;
+                        muzaiten::native::logWarnf("Ignoring malformed radio profile history: %s %s", qPrintable(path), qPrintable(error));
                         restoreFactoryDefaults();
                         return false;
                     }
@@ -313,7 +313,7 @@ bool RadioProfileStore::save() const
     const std::string bytes = muzaiten::native::dumpJson(root, 4) + "\n";
     const auto written = muzaiten::native::atomicWriteFile(std::filesystem::path(toStdString(path)), bytes);
     if (!written) {
-        qWarning().noquote() << "Could not save radio profiles:" << path;
+        muzaiten::native::logWarnf("Could not save radio profiles: %s", qPrintable(path));
         return false;
     }
     return true;

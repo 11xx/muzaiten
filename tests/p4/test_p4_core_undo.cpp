@@ -354,7 +354,7 @@ private slots:
         QCOMPARE(player().queueIndex(), 0);
         QVERIFY(!player().currentOccurrenceId().isEmpty());
         QVERIFY(player().currentOccurrenceId() != QStringLiteral("occ-old-1"));
-        QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile(QStringLiteral("/music/T1.flac")));
+        QCOMPARE(m_backend->playedUrls.last(), QStringLiteral("file:///music/T1.flac"));
     }
 
     // ---- I2: Duplicate recordings never match by path in resetQueue / QueueSession ----

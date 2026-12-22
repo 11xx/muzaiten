@@ -262,7 +262,7 @@ void ExtensionHost::Impl::deliverCatalogue(QObject *owner, quint64 generation, A
         } else if (reason.isEmpty()) {
             if (wireCode == u"stale_cursor"_s && !pending.replay && it->pagination.canRestart()) {
                 pending.replay.emplace();
-                pending.replayDeadline = QDeadlineTimer(60000);
+                pending.replayDeadline = muzaiten::native::Deadline(60000);
                 auto params = it->params;
                 params.insert(u"refresh"_s, true);
                 it->pending.emplace(std::move(pending));
@@ -345,7 +345,7 @@ void ExtensionHost::Impl::deliverCatalogue(QObject *owner, quint64 generation, A
                 while (entry->publicProvenanceOrder.size() >= maxProvenanceEntries) {
                     const ExtensionTrackOwnerKey evicted = entry->publicProvenanceOrder.takeFirst();
                     entry->publicProvenance.remove(evicted);
-                    QMutexLocker lock(&publicCache->mutex);
+                    std::scoped_lock lock(publicCache->mutex);
                     publicCache->checkedByOwnerKey.remove(evicted.cacheKey());
                 }
                 entry->publicProvenanceOrder.append(key);
@@ -361,7 +361,7 @@ void ExtensionHost::Impl::deliverCatalogue(QObject *owner, quint64 generation, A
             if (const auto *dur = std::get_if<quint64>(&prov.fields.durationMs); dur && *dur > 0)
                 checkedDurationMs = static_cast<qint64>(*dur);
             {
-                QMutexLocker lock(&publicCache->mutex);
+                std::scoped_lock lock(publicCache->mutex);
                 publicCache->checkedByOwnerKey.insert(key.cacheKey(), PublicExtensionMetadata{
                     checkedTitle,
                     checkedDurationMs,
@@ -1447,7 +1447,7 @@ void ExtensionHost::Impl::artworkWireRequest(Async::RequestId request, const Art
                         QJsonObject params)
 {
     auto *entry = find(pending.session.extension);
-    entry->process->request(request, method, std::move(params), static_cast<int>(pending.permit->deadline.remainingTime()),
+    entry->process->request(request, method, std::move(params), static_cast<int>(pending.permit->deadline.remainingTimeMs()),
         [this, request](auto reply) {
             QTimer::singleShot(0, q, [this, request, reply = std::move(reply)]() mutable {
                 artworkWireReply(request, std::move(reply));

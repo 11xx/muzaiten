@@ -30,14 +30,14 @@ void captureMessages(QtMsgType type, const QMessageLogContext &context, const QS
     else if (originalHandler) originalHandler(type, context, message);
 }
 
-bool openSignInUrl(const QUrl &url)
+bool openSignInUrl(const QString &url)
 {
     if (url.isEmpty()) return false;
     const auto program = QStandardPaths::findExecutable(u"xdg-open"_s);
     if (program.isEmpty()) return false;
     QProcess launcher;
     launcher.setProgram(program);
-    launcher.setArguments({url.toString(QUrl::FullyEncoded)});
+    launcher.setArguments({url});
     launcher.setStandardInputFile(QProcess::nullDevice());
     launcher.setStandardOutputFile(QProcess::nullDevice());
     launcher.setStandardErrorFile(QProcess::nullDevice());
@@ -125,7 +125,7 @@ public:
             if (owner != m_owner) return;
             const auto permit = result.ok() ? *result.value : std::shared_ptr<ExtensionSignIn::Launch>{};
             if (!permit) { refresh(); return; }
-            const QUrl url = permit->claim();
+            const QString url = permit->claim();
             const bool opened = openSignInUrl(url);
             m_client.post([id, owner, ticket, opened](AppCore &core) {
                 if (auto *host = core.extensionHost()) host->signInLaunched(id, owner, ticket, opened);

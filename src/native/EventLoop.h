@@ -122,6 +122,18 @@ public:
 
     [[nodiscard]] bool isOnLoopThread() const noexcept;
 
+    // Returns the underlying epoll file descriptor for external polling
+    // (for example, bridging into another outer event loop).
+    [[nodiscard]] int pollFd() const noexcept { return epollFd_; }
+
+    // Returns milliseconds until the next due timer, 0 if a timer is already
+    // due, or -1 if no timers are scheduled.
+    [[nodiscard]] int nextTimeoutMs() const;
+
+    // Returns the EventLoop active on the current thread (inside run()/runOnce()
+    // or an active EventLoopScope), or nullptr if none is bound.
+    [[nodiscard]] static EventLoop *current() noexcept;
+
     // Posts a callback onto the loop thread. Safe to call from any thread.
     void post(Task task);
 
@@ -193,16 +205,76 @@ private:
     std::mutex postMutex_;
     std::deque<Task> postQueue_;
 
-    std::mutex timerMutex_;
+    mutable std::mutex timerMutex_;
     TimerId nextTimerId_ = 1;
     uint64_t nextTimerSeq_ = 1;
     std::unordered_map<TimerId, std::shared_ptr<TimerEntry>> timers_;
-    std::priority_queue<TimerHeapItem, std::vector<TimerHeapItem>, TimerHeapCompare> timerHeap_;
+    mutable std::priority_queue<TimerHeapItem, std::vector<TimerHeapItem>, TimerHeapCompare> timerHeap_;
 
     std::mutex fdMutex_;
     uint64_t nextFdGeneration_ = 1;
     std::unordered_map<int, std::shared_ptr<FdWatch>> fdWatches_;
     std::unordered_map<uint64_t, std::shared_ptr<FdWatch>> watchesByGen_;
+};
+
+// RAII scope binding EventLoop::current() on the current thread.
+class EventLoopScope {
+public:
+    explicit EventLoopScope(EventLoop *loop) noexcept;
+    ~EventLoopScope();
+
+    EventLoopScope(const EventLoopScope &) = delete;
+    EventLoopScope &operator=(const EventLoopScope &) = delete;
+    EventLoopScope(EventLoopScope &&) = delete;
+    EventLoopScope &operator=(EventLoopScope &&) = delete;
+
+private:
+    EventLoop *prev_ = nullptr;
+};
+
+// RAII move-only timer bound to an EventLoop (or EventLoop::current() when
+// started). Automatically cancels its scheduled timer on destruction.
+class NativeTimer {
+public:
+    NativeTimer();
+    explicit NativeTimer(EventLoop &loop);
+    ~NativeTimer();
+
+    NativeTimer(const NativeTimer &) = delete;
+    NativeTimer &operator=(const NativeTimer &) = delete;
+    NativeTimer(NativeTimer &&other) noexcept;
+    NativeTimer &operator=(NativeTimer &&other) noexcept;
+
+    void setLoop(EventLoop *loop);
+    void setSingleShot(bool singleShot);
+    [[nodiscard]] bool isSingleShot() const noexcept;
+
+    void setInterval(int ms);
+    [[nodiscard]] int interval() const noexcept;
+
+    void onTimeout(std::function<void()> callback);
+
+    void start();
+    void start(int ms);
+    void stop();
+
+    [[nodiscard]] bool isActive() const noexcept;
+
+private:
+    struct State {
+        EventLoop *explicitLoop = nullptr;
+        EventLoop *activeLoop = nullptr;
+        EventLoop::TimerId timerId = 0;
+        uint64_t generation = 0;
+        int intervalMs = 0;
+        bool singleShot = false;
+        bool active = false;
+        std::function<void()> callback;
+    };
+
+    void ensureState();
+
+    std::shared_ptr<State> state_;
 };
 
 // Posts fn to loop and invokes it only if token is still alive when executed.

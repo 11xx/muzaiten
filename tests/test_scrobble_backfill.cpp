@@ -10,6 +10,7 @@
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ListenTracker.h"
 #include "scrobble/ScrobbleBackfill.h"
+#include "native/Log.h"
 
 #include <QDir>
 #include <QJsonArray>
@@ -1005,7 +1006,14 @@ void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
         [](QtMsgType, const QMessageLogContext &, const QString &msg) {
             capturedLogs.push_back(msg);
         });
-    const auto restoreLogs = qScopeGuard([&] { qInstallMessageHandler(previousHandler); });
+    auto prevSink = muzaiten::native::setLogSink(
+        [](muzaiten::native::LogLevel, std::string_view, std::string_view msg) {
+            capturedLogs.push_back(QString::fromUtf8(msg.data(), static_cast<qsizetype>(msg.size())));
+        });
+    const auto restoreLogs = qScopeGuard([&] {
+        qInstallMessageHandler(previousHandler);
+        muzaiten::native::setLogSink(std::move(prevSink));
+    });
 
     // 1. HTTP 403 with Last.fm JSON error envelope must fail terminally on the
     //    first request with parsed error code/message and never leak api_key.

@@ -8,7 +8,6 @@
 #include "scanner/ScanDelivery.h"
 #include "scanner/TagReader.h"
 
-#include <QLoggingCategory>
 #include <QThread>
 
 #include <algorithm>
@@ -27,8 +26,6 @@
 
 #include <sys/resource.h>
 #include <sys/stat.h>
-
-Q_LOGGING_CATEGORY(scanPipelineLog, "muzaiten.scan")
 
 namespace {
 

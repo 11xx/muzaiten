@@ -25,7 +25,7 @@
 #include <QCoreApplication>
 #include <QHash>
 #include <QMetaObject>
-#include <QScopeGuard>
+#include "native/ScopeGuard.h"
 #include <QThread>
 #include <QTimer>
 #include <atomic>
@@ -552,7 +552,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     hostState.activeActorId = effectiveActor;
     hostState.activeMintedPlayInstanceId.clear();
     hostState.deferredMilestones.clear();
-    const auto finishExecuteScope = qScopeGuard([&hostState] {
+    const auto finishExecuteScope = muzaiten::native::makeScopeGuard([&hostState] {
         hostState.inExecuteCommand = false;
         hostState.activeRequest = 0;
         hostState.activeCommandId = 0;

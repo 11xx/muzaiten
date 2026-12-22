@@ -182,7 +182,7 @@ void ListenTracker::playbackStateChanged(bool playing)
     }
 
     if (!playing && m_segmentTimer.isValid()) {
-        m_accumulatedMs += m_segmentTimer.elapsed();
+        m_accumulatedMs += m_segmentTimer.elapsedMs();
     } else if (playing) {
         m_segmentTimer.restart();
     }
@@ -238,5 +238,5 @@ qint64 ListenTracker::requiredListenMs(const Track &track, Policy policy) const
 
 qint64 ListenTracker::playedMs() const
 {
-    return m_accumulatedMs + (m_playing && m_segmentTimer.isValid() ? m_segmentTimer.elapsed() : 0);
+    return m_accumulatedMs + (m_playing && m_segmentTimer.isValid() ? m_segmentTimer.elapsedMs() : 0);
 }

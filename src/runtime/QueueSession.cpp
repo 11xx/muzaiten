@@ -1,3 +1,4 @@
+#include "native/Log.h"
 #include "runtime/QueueSession.h"
 #include "extensions/PublicListingRoute.h"
 #include "app/LegacyConversion.h"
@@ -1845,8 +1846,8 @@ bool QueueSession::submitCore(muzaiten::domain::CoreCommand command, bool curren
     const std::uint64_t seq = current ? ++m_coreSaveSeq : 0;
     const auto report = [this, current, seq](const CoreError &error) {
         if (current) {
-            qWarning("QueueSession: Core queue save failed (code=%d): %s",
-                     static_cast<int>(error.code), error.detail.c_str());
+            muzaiten::native::logWarnf("QueueSession: Core queue save failed (code=%d): %s",
+                                       static_cast<int>(error.code), error.detail.c_str());
             if (seq == m_coreSaveSeq) {
                 m_savedStructureFingerprint.clear();
                 m_coreCursor.reset();

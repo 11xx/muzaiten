@@ -6,7 +6,7 @@
 #include "scanner/TagRatingWriter.h"
 #include "scanner/TagReader.h"
 
-#include <QUuid>
+#include "native/Crypto.h"
 #include <QThread>
 
 RatingTagSyncWorker::RatingTagSyncWorker(StoreFile databasePath, RatingTagSyncRequest request)
@@ -23,7 +23,7 @@ void RatingTagSyncWorker::cancel()
 void RatingTagSyncWorker::run()
 {
     RatingTagSyncSummary summary;
-    Database database(QStringLiteral("rating-sync-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    Database database(QStringLiteral("rating-sync-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
     if (!database.open(m_databasePath.path())) {
         emit finished(summary, database.lastError());
         return;

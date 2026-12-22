@@ -8,7 +8,7 @@
 #include "native/Fs.h"
 
 #include <QCoreApplication>
-#include <QIODevice>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 
@@ -585,8 +585,8 @@ struct MprisService::BusState {
             r = sd_bus_message_append(reply, "{sv}", "xesam:userRating", "d", rating);
             if (r < 0) return r;
         }
-        if (service->m_artworkUrl.isValid() && !service->m_artworkUrl.isEmpty()) {
-            r = appendMetadataEntryString(reply, "mpris:artUrl", service->m_artworkUrl.toString());
+        if (!service->m_artworkUrl.trimmed().isEmpty()) {
+            r = appendMetadataEntryString(reply, "mpris:artUrl", service->m_artworkUrl.trimmed());
             if (r < 0) return r;
         }
         return sd_bus_message_close_container(reply);
@@ -756,7 +756,7 @@ QString MprisService::playbackStatus() const
     return QStringLiteral("Stopped");
 }
 
-QVariantMap MprisService::metadata() const
+QJsonObject MprisService::metadata() const
 {
     return buildMetadata(m_track);
 }
@@ -963,12 +963,12 @@ void MprisService::emitSeeked(qlonglong positionUsec)
     m_bus->driver.flush();
 }
 
-QVariantMap MprisService::buildMetadata(const Track &track) const
+QJsonObject MprisService::buildMetadata(const Track &track) const
 {
-    QVariantMap map;
+    QJsonObject map;
     map.insert(QStringLiteral("mpris:trackid"), trackObjectPath(track));
     if (track.durationMs > 0 || m_durationMs > 0) {
-        map.insert(QStringLiteral("mpris:length"), msToUsec(track.durationMs > 0 ? track.durationMs : m_durationMs));
+        map.insert(QStringLiteral("mpris:length"), static_cast<qint64>(msToUsec(track.durationMs > 0 ? track.durationMs : m_durationMs)));
     }
     if (const auto path = TrackJson::publicPath(track.path); !path.isEmpty()) {
         map.insert(QStringLiteral("xesam:url"),
@@ -982,10 +982,10 @@ QVariantMap MprisService::buildMetadata(const Track &track) const
     }
     const QString artist = artistForTrack(track);
     if (!artist.isEmpty()) {
-        map.insert(QStringLiteral("xesam:artist"), QStringList{artist});
+        map.insert(QStringLiteral("xesam:artist"), QJsonArray{artist});
     }
     if (!track.albumArtistName.trimmed().isEmpty()) {
-        map.insert(QStringLiteral("xesam:albumArtist"), QStringList{track.albumArtistName.trimmed()});
+        map.insert(QStringLiteral("xesam:albumArtist"), QJsonArray{track.albumArtistName.trimmed()});
     }
     if (!track.albumTitle.trimmed().isEmpty()) {
         map.insert(QStringLiteral("xesam:album"), track.albumTitle.trimmed());
@@ -999,13 +999,13 @@ QVariantMap MprisService::buildMetadata(const Track &track) const
     if (track.effectiveRating0To100 >= 0) {
         map.insert(QStringLiteral("xesam:userRating"), static_cast<double>(track.effectiveRating0To100) / 100.0);
     }
-    if (m_artworkUrl.isValid() && !m_artworkUrl.isEmpty()) {
-        map.insert(QStringLiteral("mpris:artUrl"), m_artworkUrl.toString());
+    if (!m_artworkUrl.trimmed().isEmpty()) {
+        map.insert(QStringLiteral("mpris:artUrl"), m_artworkUrl.trimmed());
     }
     return map;
 }
 
-void MprisService::setArtworkUrl(const QUrl &url)
+void MprisService::setArtworkUrl(const QString &url)
 {
     if (m_artworkUrl == url) {
         return;
@@ -1095,8 +1095,8 @@ QString MprisService::currentTrackJson(PlaybackBackend::State state) const
     if (!musicbrainz.isEmpty()) {
         trackObj.insert(QStringLiteral("musicbrainz"), musicbrainz);
     }
-    if (m_artworkUrl.isValid() && !m_artworkUrl.isEmpty()) {
-        insertString(trackObj, QStringLiteral("artwork_url"), m_artworkUrl.toString());
+    if (!m_artworkUrl.trimmed().isEmpty()) {
+        insertString(trackObj, QStringLiteral("artwork_url"), m_artworkUrl.trimmed());
     }
 
     QJsonObject audio;

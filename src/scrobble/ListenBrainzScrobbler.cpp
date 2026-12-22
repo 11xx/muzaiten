@@ -1,19 +1,17 @@
 #include "scrobble/ListenBrainzScrobbler.h"
 
 #include "native/Crypto.h"
+#include "native/Log.h"
 #include "scrobble/ListenBrainzUrl.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLoggingCategory>
 #include <QMetaObject>
 
 #include <algorithm>
 #include <chrono>
 #include <string>
 #include <string_view>
-
-Q_LOGGING_CATEGORY(listenBrainzLog, "muzaiten.listenbrainz")
 
 namespace {
 constexpr int maxListensPerImport = 99;
@@ -825,7 +823,8 @@ bool ListenBrainzScrobbler::hasMinimumMetadata(const Track &track, bool warn) co
 {
     const bool ok = !trackTitle(track).isEmpty() && !artistName(track).isEmpty();
     if (!ok && warn) {
-        qCWarning(listenBrainzLog) << m_displayName << "cannot submit track without title and artist" << track.path;
+        muzaiten::native::logWarn("muzaiten.listenbrainz",
+            m_displayName.toStdString() + " cannot submit track without title and artist " + track.path.toStdString());
     }
     return ok;
 }
@@ -857,7 +856,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
         }
         const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
         const QString message = QStringLiteral("%1 submission failed (%2): %3").arg(m_displayName, statusText, errorString);
-        qCWarning(listenBrainzLog) << message;
+        muzaiten::native::logWarn("muzaiten.listenbrainz", message.toStdString());
         if (status == 401 || status == 403) {
             disableScrobbling(QStringLiteral("%1 rejected its token. Scrobbling to it has been disabled.").arg(m_displayName));
             return;
@@ -963,7 +962,7 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
     if (!ok) {
         const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
         const QString message = QStringLiteral("%1 submission failed (%2): %3").arg(m_displayName, statusText, errorString);
-        qCWarning(listenBrainzLog) << message;
+        muzaiten::native::logWarn("muzaiten.listenbrainz", message.toStdString());
         if (status == 401 || status == 403) {
             disableScrobbling(QStringLiteral("%1 rejected its token. Scrobbling to it has been disabled.").arg(m_displayName));
             return;

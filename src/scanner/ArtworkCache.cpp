@@ -10,7 +10,6 @@
 #include <QByteArrayView>
 #include <QMetaType>
 #include <QSet>
-#include <QSize>
 #include <QThread>
 #include <QTimer>
 
@@ -1080,7 +1079,7 @@ std::optional<ArtworkCacheWorker::CachedBlob> ArtworkCacheWorker::lookupBlobPng(
     if (auto row = stmt->step(); row && *row) {
         QByteArray data = SqlUtil::columnBytes(*stmt, 0);
         if (const auto dims = ArtworkCodec::decodePngSize(data)) {
-            result = CachedBlob{dims->width(), dims->height(), std::move(data)};
+            result = CachedBlob{dims->width, dims->height, std::move(data)};
         }
     }
     return result;
@@ -1099,7 +1098,7 @@ ArtworkImage ArtworkCacheWorker::lookupBlob(const QString &cacheKey)
     return image;
 }
 
-void ArtworkCacheWorker::lookupExtensionRendition(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key)
+void ArtworkCacheWorker::lookupExtensionRendition(QString route, quint64 token, const ExtensionArtwork::CacheKey &key)
 {
     ArtworkImage image;
     if (m_persistent && privateCache(m_dbPath, m_cacheFileIdentity)) {
@@ -1114,9 +1113,9 @@ void ArtworkCacheWorker::lookupExtensionRendition(QUuid route, quint64 token, co
             stmt->bind(5, side * side * 5 + 1024);
             if (auto row = stmt->step(); row && *row) {
                 const QByteArray data = SqlUtil::columnBytes(*stmt, 0);
-                if (ArtworkCodec::decodePngSize(data) == QSize(side, side)) {
+                if (ArtworkCodec::decodePngSize(data) == ArtworkSize{side, side}) {
                     ArtworkImage decoded = ArtworkCodec::decodePng(data);
-                    if (decoded.size() == QSize(side, side)) image = std::move(decoded);
+                    if (decoded.size() == ArtworkSize{side, side}) image = std::move(decoded);
                 }
             }
         }
@@ -1128,7 +1127,7 @@ void ArtworkCacheWorker::lookupExtensionRendition(QUuid route, quint64 token, co
     emit extensionRenditionReady(route, token, std::move(image));
 }
 
-void ArtworkCacheWorker::lookupExtensionRenditionPng(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key)
+void ArtworkCacheWorker::lookupExtensionRenditionPng(QString route, quint64 token, const ExtensionArtwork::CacheKey &key)
 {
     QString cacheKey;
     int width = 0;
@@ -1146,7 +1145,7 @@ void ArtworkCacheWorker::lookupExtensionRenditionPng(QUuid route, quint64 token,
             stmt->bind(5, side * side * 5 + 1024);
             if (auto row = stmt->step(); row && *row) {
                 QByteArray data = SqlUtil::columnBytes(*stmt, 0);
-                if (ArtworkCodec::decodePngSize(data) == QSize(side, side)) {
+                if (ArtworkCodec::decodePngSize(data) == ArtworkSize{side, side}) {
                     cacheKey = blob;
                     width = side;
                     height = side;
@@ -1163,7 +1162,7 @@ void ArtworkCacheWorker::lookupExtensionRenditionPng(QUuid route, quint64 token,
 void ArtworkCacheWorker::storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const ArtworkImage &image)
 {
     const int side = static_cast<int>(key.size);
-    if (m_budgetKnown && !image.isNull() && image.size() == QSize(side, side)
+    if (m_budgetKnown && !image.isNull() && image.size() == ArtworkSize{side, side}
         && canWrite() && privateCache(m_dbPath, m_cacheFileIdentity)) {
         storeBlob(extensionBlobKey(key), kSourceExtension, image.width, image.height,
                   ArtworkCodec::encodePng(image));
@@ -1691,7 +1690,7 @@ void ArtworkCache::reportStatus()
     if (m_worker && !m_stopping.load()) QMetaObject::invokeMethod(m_worker, &ArtworkCacheWorker::reportStatus, Qt::QueuedConnection);
 }
 
-void ArtworkCache::lookupExtensionRendition(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key)
+void ArtworkCache::lookupExtensionRendition(QString route, quint64 token, const ExtensionArtwork::CacheKey &key)
 {
     if (!m_worker || m_stopping.load()) {
         emit extensionRenditionReady(route, token, {});
@@ -1702,7 +1701,7 @@ void ArtworkCache::lookupExtensionRendition(QUuid route, quint64 token, const Ex
     }, Qt::QueuedConnection);
 }
 
-void ArtworkCache::lookupExtensionRenditionPng(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key)
+void ArtworkCache::lookupExtensionRenditionPng(QString route, quint64 token, const ExtensionArtwork::CacheKey &key)
 {
     if (!m_worker || m_stopping.load()) {
         emit extensionRenditionPngReady(route, token, {}, 0, 0, {});

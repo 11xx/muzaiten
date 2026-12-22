@@ -3,7 +3,7 @@
 #include "core/StereoWave.h"
 #include "features/Sha256Stream.h"
 
-#include <QScopeGuard>
+#include "native/ScopeGuard.h"
 #include <QStringList>
 
 #include <algorithm>
@@ -74,7 +74,7 @@ QString contentKey(const QString &path, const ScanReadWitness &expected, qint64 
     const QByteArray encodedPath = path.toUtf8();
     const int fd = open(encodedPath.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return {};
-    const QScopeGuard closeFd([fd] { close(fd); });
+    const auto closeFd = muzaiten::native::makeScopeGuard([fd] { close(fd); });
     const auto current = [fd] {
         struct stat info {};
         return fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;

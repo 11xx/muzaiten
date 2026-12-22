@@ -49,20 +49,20 @@
 #include "core/Version.h"
 #include "indexer/FeaturesMain.h"
 
+#include "core/ConsoleWriter.h"
 #include "native/Crypto.h"
+#include "native/Deadline.h"
 #include "native/Fs.h"
 #include "native/Process.h"
+#include "native/ScopeGuard.h"
 #include "native/Sockets.h"
 
 #include <QCoreApplication>
-#include <QDeadlineTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
-#include <QScopeGuard>
 #include <QStringList>
-#include <QTextStream>
 #include <QThread>
 
 #include <algorithm>
@@ -911,8 +911,7 @@ void printGenreReportTable(const QVector<GenreCuration::ReportRow> &rows, int ta
         sampleWidth = std::max(sampleWidth, static_cast<int>(row.sampleArtists.join(QStringLiteral(", ")).size()));
     }
 
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     out << "genre-report: " << rows.size() << " genres, " << taggedTrackTotal << " tagged tracks\n";
     out << QStringLiteral("%1  %2  %3  %4  %5  %6  %7\n")
                .arg(QStringLiteral("genre"), -genreWidth)
@@ -937,8 +936,7 @@ void printGenreReportTable(const QVector<GenreCuration::ReportRow> &rows, int ta
 
 void printGenreReportTsv(const QVector<GenreCuration::ReportRow> &rows, int taggedTrackTotal)
 {
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     out << "# vocabulary_size\t" << rows.size() << "\ttagged_track_total\t" << taggedTrackTotal << '\n';
     out << "genre\tdf\tidf\tcanonical\tstatus\tsample_artists\tflags\n";
     for (const GenreCuration::ReportRow &row : rows) {
@@ -955,8 +953,7 @@ void printGenreReportTsv(const QVector<GenreCuration::ReportRow> &rows, int tagg
 
 void printRadioReasons(const QJsonObject &response)
 {
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
 
     if (!response.value(QStringLiteral("active")).toBool()) {
         out << "radio: inactive\n";
@@ -1138,8 +1135,7 @@ void printRadioLearnPlain(const WeightLearner::Result &learned,
                           const QString &profileName,
                           bool dryRun)
 {
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     out << "radio-learn: " << learned.sampleCount << " labeled picks ("
         << learned.positiveLabels << " early skips)\n";
     out << "samples: " << load.playSamples << " from plays, " << load.removalSamples
@@ -1257,8 +1253,7 @@ int runRadioLearn(QStringList arguments, bool json)
     }
 
     if (json) {
-        QTextStream out(stdout);
-        out.setEncoding(QStringConverter::Utf8);
+        muzaiten::core::ConsoleWriter out(stdout);
         out << QString::fromUtf8(QJsonDocument(QJsonObject{
             {QStringLiteral("ok"), true},
             {QStringLiteral("dry_run"), dryRun},
@@ -1309,7 +1304,7 @@ int runRadioTaste(QStringList arguments)
         if (!TasteProfiles::load(&profiles, &error)) {
             return fail(error);
         }
-        QTextStream out(stdout);
+        muzaiten::core::ConsoleWriter out(stdout);
         for (auto it = profiles.begin(); it != profiles.end(); ++it) {
             out << it.key() << '\n';
         }
@@ -1367,11 +1362,10 @@ int runRadioTaste(QStringList arguments)
     if (!TasteProfiles::encode(profile, &preview, &error)) {
         return fail(error);
     }
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     out << QString::fromUtf8(preview);
     out.flush();
-    QTextStream diagnostics(stderr);
+    muzaiten::core::ConsoleWriter diagnostics(stderr);
     diagnostics << TasteProfiles::contentsDescription() << '\n';
     diagnostics.flush();
     if (exporting) {
@@ -1460,8 +1454,7 @@ int runRadioProfileExchange(const QString &verb, QStringList arguments, bool jso
     }
     QByteArray preview;
     RadioProfileExchange::encode(profile, true, &preview, &error);
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
         out << QString::fromUtf8(QJsonDocument(QJsonObject{
             {QStringLiteral("ok"), true},
@@ -1524,8 +1517,7 @@ int runRadioWeights(QStringList arguments, bool json)
         return fail(QStringLiteral("could not load radio profiles"));
     }
 
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
 
     if (verb == QLatin1String("get")) {
         const QByteArray active = activeWeightsJson(profiles);
@@ -1815,7 +1807,7 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
     int stdinFd = stdinPipe[1];
     bool pipeClosed = false;
     auto oldSigPipe = std::signal(SIGPIPE, SIG_IGN);
-    const auto restoreSigPipe = qScopeGuard([oldSigPipe] {
+    const auto restoreSigPipe = muzaiten::native::makeScopeGuard([oldSigPipe] {
         std::signal(SIGPIPE, oldSigPipe);
     });
     const auto closeStdin = [&stdinFd] {
@@ -1851,7 +1843,7 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
     closeStdin();
     if (!load.ok) {
         (void)::kill(fzfPid, SIGTERM);
-        const QDeadlineTimer grace(2000);
+        const muzaiten::native::Deadline grace(2000);
         int st = 0;
         while (::waitpid(fzfPid, &st, WNOHANG) == 0) {
             if (grace.hasExpired()) {
@@ -1937,7 +1929,7 @@ int runSearch(QStringList arguments, bool json)
             {QStringLiteral("reason"), load.cacheReason}, {QStringLiteral("used_cache"), load.usedCache},
             {QStringLiteral("rebuilt"), load.rebuilt}, {QStringLiteral("source_revision"), load.sourceRevision},
             {QStringLiteral("track_count"), load.trackCount}};
-        QTextStream(stdout) << QJsonDocument(info).toJson(QJsonDocument::Compact) << '\n';
+        muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(info).toJson(QJsonDocument::Compact) << '\n';
         return 0;
     }
 
@@ -1961,8 +1953,7 @@ int runSearch(QStringList arguments, bool json)
         records.resize(limit);
     }
 
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
 
     if (json) {
         QJsonArray array;
@@ -2137,8 +2128,7 @@ int runSemanticSearch(QStringList arguments, bool json)
         return fail(rankError);
     }
 
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     if (jsonOut) {
         QJsonArray array;
         for (const SemanticSearchResult &result : results) {
@@ -2198,8 +2188,7 @@ int runGenreReport(QStringList arguments, bool json)
         rows = GenreCuration::buildReportRows(db, &taggedTrackTotal);
     }
     if (json) {
-        QTextStream out(stdout);
-        out.setEncoding(QStringConverter::Utf8);
+        muzaiten::core::ConsoleWriter out(stdout);
         out << QString::fromUtf8(QJsonDocument(genreRowsToJson(rows)).toJson(QJsonDocument::Compact)) << '\n';
     } else if (plain) {
         printGenreReportTsv(rows, taggedTrackTotal);
@@ -2215,8 +2204,7 @@ int runFeaturesStatus(QStringList arguments, bool json)
         return fail(QStringLiteral("features-status does not take arguments"));
     }
 
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     const QString path = featuresDbPath();
     if (!pathExists(path)) {
         const QString message = QStringLiteral("features.sqlite not found");
@@ -2310,8 +2298,7 @@ int runDuplicateGroups(QStringList arguments, bool json)
         return fail(db.lastError());
     }
 
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     std::optional<CoreStore> core;
     SelectedRadioLibrary::Files files;
     QHash<qint64, QString> pins;
@@ -2976,8 +2963,7 @@ int runPinCopy(QStringList arguments, bool json)
         }
     }
 
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
         out << QString::fromUtf8(QJsonDocument(QJsonObject{
             {QStringLiteral("ok"), true},
@@ -3020,8 +3006,7 @@ int runUnpinCopy(QStringList arguments, bool json)
         }
     }
 
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
         out << QString::fromUtf8(QJsonDocument(QJsonObject{
             {QStringLiteral("ok"), true},
@@ -3129,8 +3114,7 @@ int runRadioGenre(QStringList arguments, bool json)
         return fail(QStringLiteral("radio-genre %1 needs exactly one genre").arg(verb));
     }
     const auto generation = StoreGeneration::process();
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     if (verb == QLatin1String("list")) {
         const auto settings = readGenreSettings(generation);
         if (!settings) return fail(settings.error());
@@ -3188,8 +3172,7 @@ int runGenreAlias(QStringList arguments, bool json)
         return fail(QStringLiteral("genre-alias set needs exactly alias and canonical arguments"));
     }
     const auto generation = StoreGeneration::process();
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
+    muzaiten::core::ConsoleWriter out(stdout);
     if (verb == QLatin1String("list")) {
         const auto settings = readGenreSettings(generation);
         if (!settings) return fail(settings.error());
@@ -3272,13 +3255,13 @@ int openPeerPidFd(int socketFd)
     return fd;
 }
 
-bool waitPidFdExit(int pidFd, const QDeadlineTimer &deadline)
+bool waitPidFdExit(int pidFd, const muzaiten::native::Deadline &deadline)
 {
     if (pidFd < 0) return true;
     pollfd event{pidFd, POLLIN, 0};
     int ready = 0;
     do {
-        const qint64 remaining = deadline.remainingTime();
+        const qint64 remaining = deadline.remainingTimeMs();
         if (remaining <= 0) return false;
         ready = ::poll(&event, 1, static_cast<int>(std::min<qint64>(remaining, std::numeric_limits<int>::max())));
     } while (ready < 0 && errno == EINTR);
@@ -4131,7 +4114,7 @@ int main(int argc, char **argv) try
                 return 0;
             }
 
-            QDeadlineTimer waitDeadline(timeoutMs, Qt::PreciseTimer);
+            muzaiten::native::Deadline waitDeadline(timeoutMs);
             QJsonObject readyInfo;
             bool becameReady = false;
             while (!waitDeadline.hasExpired()) {
@@ -4544,13 +4527,13 @@ int main(int argc, char **argv) try
     const QString serverPath = IpcSocket::serverPath(stateDir);
     const std::string encodedServerPath = serverPath.toStdString();
     const std::string_view serverPathView(encodedServerPath);
-    const QDeadlineTimer connectDeadline(connectTimeoutMs, Qt::PreciseTimer);
+    const muzaiten::native::Deadline connectDeadline(connectTimeoutMs);
     muzaiten::native::UnixClientSocket socket;
     if (!socket.connect(serverPathView, connectTimeoutMs)) {
         muzaiten::native::UnixClientSocket owner;
         const bool starting = connectToDesktopOwner(owner, stateDir, connectDeadline, true).isEmpty();
         socket.close();
-        if (!socket.connect(serverPathView, static_cast<int>(connectDeadline.remainingTime()))) {
+        if (!socket.connect(serverPathView, static_cast<int>(connectDeadline.remainingTimeMs()))) {
             if (!starting) return fail(QStringLiteral("cannot connect to %1 (is muzaiten running?)").arg(serverPath));
             const QString message = QStringLiteral("The desktop is starting. Wait for startup --wait runtime_ready.");
             if (!json) return fail(message);
@@ -4568,7 +4551,7 @@ int main(int argc, char **argv) try
     }
 
     int runtimePeerPidFd = -1;
-    const auto closeRuntimePidFd = qScopeGuard([&] {
+    const auto closeRuntimePidFd = muzaiten::native::makeScopeGuard([&] {
         if (runtimePeerPidFd >= 0) ::close(runtimePeerPidFd);
     });
     if (command == QLatin1String("runtime-shutdown") && runtimeStopWait) {
@@ -4583,11 +4566,11 @@ int main(int argc, char **argv) try
     const int waitTimeoutMs = releaseRequest ? 120000
         : (command == QLatin1String("runtime-shutdown") && runtimeStopWait) ? runtimeStopTimeoutMs
         : deferredRadioStart ? radioStartClientTimeoutMs : replyTimeoutMs;
-    QDeadlineTimer deadline(waitTimeoutMs);
+    muzaiten::native::Deadline deadline(waitTimeoutMs);
     if (!socket.writeAll(std::string_view(encodedRequest.constData(), static_cast<size_t>(encodedRequest.size())), waitTimeoutMs)) {
         return fail(QStringLiteral("no reply from muzaiten"));
     }
-    const auto replyLine = socket.readLine(64 * 1024 * 1024, static_cast<int>(deadline.remainingTime()));
+    const auto replyLine = socket.readLine(64 * 1024 * 1024, static_cast<int>(deadline.remainingTimeMs()));
     if (!replyLine.has_value()) {
         return fail(QStringLiteral("no reply from muzaiten"));
     }

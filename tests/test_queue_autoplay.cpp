@@ -178,7 +178,7 @@ private slots:
         core.player()->playAt(0);
         AppCore::DynamicQueueContinuation cont;
         cont.kind = u"unknown"_s;
-        cont.nextCursor = QUuid::createUuid();
+        cont.nextCursor = QUuid::createUuid().toString(QUuid::WithoutBraces);
         cont.tail = core.player()->queue()[0].queueOccurrenceId;
         core.m_dynamicQueueContinuation = cont;
         core.setQueueAutoplay(true);

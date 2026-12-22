@@ -1057,7 +1057,7 @@ private slots:
         ExtensionSecrets::Result putRes = ExtensionSecrets::Result::Unavailable;
         secrets.request(QStringLiteral("test.ext"), QByteArrayLiteral("fp-1"), QStringLiteral("conn-1"),
                         QStringLiteral("oauth"), ExtensionSecrets::Operation::Put, canarySessionMem.toUtf8(),
-                        QDeadlineTimer(5000), [] { return true; },
+                        muzaiten::native::Deadline(5000), [] { return true; },
                         [&](ExtensionSecrets::Result r, QByteArrayView) { putRes = r; putDone = true; });
         QVERIFY(QTest::qWaitFor([&] { return putDone; }, 2000));
         QCOMPARE(putRes, ExtensionSecrets::Result::Ok);

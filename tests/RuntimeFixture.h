@@ -17,9 +17,9 @@ namespace RuntimeTest {
 class InertPlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QUrl &url) override { m_source = url; setState(State::Playing); }
-    void loadPaused(const QUrl &url) override { m_source = url; setState(State::Paused); }
-    void prepareNext(const QUrl &) override {}
+    void play(const QString &url) override { m_source = url; setState(State::Playing); }
+    void loadPaused(const QString &url) override { m_source = url; setState(State::Paused); }
+    void prepareNext(const QString &) override {}
     void pause() override { setState(State::Paused); }
     void resume() override { setState(State::Playing); }
     void stop() override { m_source.clear(); setState(State::Stopped); }
@@ -31,7 +31,7 @@ public:
     qint64 duration() const override { return 180000; }
 private:
     void setState(State state) { m_state = state; emit stateChanged(state); }
-    QUrl m_source;
+    QString m_source;
     State m_state = State::Stopped;
     qint64 m_position = 0;
 };

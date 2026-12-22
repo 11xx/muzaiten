@@ -5,11 +5,12 @@
 #include "playback/PlaybackBackend.h"
 #include "core/ThreadGuard.h"
 #include "features/AudioFingerprint.h"
+#include "native/Deadline.h"
+#include "native/ThreadPool.h"
 
-#include <QElapsedTimer>
-#include <QMutex>
 #include <QTimer>
-#include <QThreadPool>
+
+#include <mutex>
 #include <QStringList>
 
 #include <atomic>
@@ -42,19 +43,19 @@ public:
     AudioAnalysis audioAnalysis() override;
     void setProfile(const PlaybackProfile &profile) override;
     void setTimingAttempt(quint64 attempt) override { m_nextTimingAttempt = attempt; }
-    void play(const QUrl &url) override;
-    void loadPaused(const QUrl &url) override;
+    void play(const QString &url) override;
+    void loadPaused(const QString &url) override;
     bool canArmServiceHandoff() const override;
     bool armServiceHandoff(quint64 generation, quint64 attempt) override;
     void commitClaimedServiceHandoff() override;
     void withdrawServiceHandoff() override;
-    void prepareNext(const QUrl &url) override;
-    void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl) override;
-    void setServiceStreamInfo(const QUrl &resolvedUrl, const ServiceStreamInfo &info) override;
-    void prepareServiceOpening(const QUrl &url, const ServiceStreamInfo &info, bool wholeTrack) override;
-    bool preparedServiceOpeningUsable(const QUrl &url, const QString &openingKey = {}) const override;
+    void prepareNext(const QString &url) override;
+    void setSourceIdentity(const QString &stableMediaUri, const QString &resolvedUrl) override;
+    void setServiceStreamInfo(const QString &resolvedUrl, const ServiceStreamInfo &info) override;
+    void prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool wholeTrack) override;
+    bool preparedServiceOpeningUsable(const QString &url, const QString &openingKey = {}) const override;
     void discardPreparedServiceOpening() override;
-    void fetchSpeculativeOpening(const QUrl &url, const ServiceStreamInfo &info, SpeculativeDone done) override;
+    void fetchSpeculativeOpening(const QString &url, const ServiceStreamInfo &info, SpeculativeDone done) override;
     void cancelSpeculativeOpening() override;
     void purgeServiceOpenings(const QString &extensionId = {}, const QString &connectionId = {},
                               const QString &leaseId = {}) override;
@@ -104,7 +105,7 @@ public:
 private:
     void assertRuntimeEntry() const;
     void ensureGStreamerReady();
-    bool acceptsSource(const QUrl &url) const;
+    bool acceptsSource(const QString &url) const;
     static void aboutToFinishCallback(GstElement *playbin, void *userData);
     // Links avdemux_dsf's dynamically-added src pad to dsdconvert (userData).
     static void dsdPadAddedCallback(GstElement *demux, GstPad *pad, void *userData);
@@ -116,7 +117,7 @@ private:
     bool buildDsdPipeline(const QString &filePath, QString *error);
     // Native-DSD analogue of play()/loadPaused(): tears down whatever pipeline is
     // live, builds the DSD passthrough graph for |url|, and drives it to target.
-    void playDsd(const QUrl &url, State targetState);
+    void playDsd(const QString &url, State targetState);
 
     static void sourceSetupCallback(GstElement *playbin, GstElement *source, void *userData);
     bool useHostFetcherFor(const QString &uri) const;
@@ -142,19 +143,19 @@ private:
     void failPendingTimingOpen();
     void rebuildPipeline(bool resetPosition = true);
     void retirePipeline();
-    void startSource(const QUrl &url, State target);
-    void openPlaybin(const QUrl &url, State target, qint64 positionMs = 0);
-    bool waitForRetirement(const QUrl &url, State target, bool native);
+    void startSource(const QString &url, State target);
+    void openPlaybin(const QString &url, State target, qint64 positionMs = 0);
+    bool waitForRetirement(const QString &url, State target, bool native);
     bool canOpenAfterRetirement(bool native) const;
     void retirementFinished(bool exclusive);
     struct WaitingStart {
-        QUrl url;
+        QString url;
         State target;
         bool native;
         qint64 seekMs = -1;
     };
     std::optional<WaitingStart> m_waitingStart;
-    QThreadPool m_retirements;
+    muzaiten::native::ThreadPool m_retirements{2, "mzt-gst-retire"};
     int m_closingGraphs = 0;
     int m_closingExclusive = 0;
     bool m_graphActivated = false;
@@ -272,7 +273,7 @@ private:
     // reopened since alsasink holds its PCM from READY.
     bool prepareDirectOpen();
     // Hold a native DSD start until its device is present.
-    void deferDsdStart(const QUrl &url, State targetState, const QString &label);
+    void deferDsdStart(const QString &url, State targetState, const QString &label);
     void publishOutputStatus();
     void pauseInternal(bool release);
     void requestTransportState(State targetState);
@@ -283,7 +284,7 @@ private:
     void publishObservedState(State observedState);
     void updateState(State state);
     void resetTimeline(qint64 positionMs = 0, qint64 durationMs = 0);
-    QString uriForUrl(const QUrl &url) const;
+    QString uriForUrl(const QString &url) const;
     // Whether two profiles differ in any field that requires tearing down and
     // rebuilding the pipeline (sink/device/mode/...).  Read-ahead is not such a
     // field — it can change live without interrupting playback.
@@ -294,12 +295,12 @@ private:
     // the existing poll timer; holds a private O_RDONLY fd on the current file
     // purely to issue advice (the kernel caches per-inode, so this also benefits
     // playbin's own filesrc reads).  No file data is copied into app memory.
-    void startReadAhead(const QUrl &url);
+    void startReadAhead(const QString &url);
     void pumpReadAhead(qint64 positionMs);
     void stopReadAhead();
     // Best-effort: pull the first read-ahead window of |url| into the page cache
     // now, then drop the fd.  Used to warm the gapless-next track's head.
-    void warmFileHead(const QUrl &url) const;
+    void warmFileHead(const QString &url) const;
 
     PlaybackProfile m_profile;
     QStringList m_redactedSourceUris;
@@ -315,7 +316,7 @@ private:
     std::shared_ptr<HostStreamSession> m_preparedSession;
     std::shared_ptr<std::atomic<bool>> m_preparedContinuationAllowed;
     ServiceStreamInfo m_preparedSessionInfo;
-    QUrl m_preparedSessionUrl;
+    QString m_preparedSessionUrl;
     bool m_preparedOpeningSignaled = false;
     bool m_preparedWholeTrack = false;
     std::unique_ptr<HostStreamFetcher> m_specFetcher;
@@ -324,7 +325,7 @@ private:
     std::shared_ptr<std::atomic<bool>> m_specContinuationAllowed;
     ServiceStreamInfo m_specSessionInfo;
     SpeculativeDone m_specDone;
-    QElapsedTimer m_specElapsed;
+    muzaiten::native::ElapsedTimer m_specElapsed;
     OpeningCache m_openings;
     QTimer m_openingTimer;
     std::optional<StreamFetcherMode> m_fetcherModeOverride;
@@ -348,7 +349,7 @@ private:
     OutputMode m_pendingOutputMode = OutputMode::Normal;
     QString m_dsdDevice;
     QTimer m_pollTimer;
-    mutable QMutex m_mutex;
+    mutable std::mutex m_mutex;
     QString m_currentUri;
     // The uri actually audible right now. Lags m_currentUri between
     // about-to-finish (which swaps m_currentUri to the queued next track) and
@@ -373,7 +374,7 @@ private:
     QByteArray m_streamTargetUtf8;
     // Serializes this backend's writes of the sink's target, which happen on
     // the runtime thread and, for format reopens, on the streaming thread.
-    QMutex m_sinkTargetMutex;
+    std::mutex m_sinkTargetMutex;
     // A card returned from exclusive use is pinned for the first stream only:
     // it dodges a transient default while the card's sink is rebuilt, and must
     // not outlive that into a lasting choice.
@@ -414,7 +415,7 @@ private:
     OutputStatus m_publishedStatus;
     double m_volume = 1.0;
     QTimer m_transitionTimer;
-    QElapsedTimer m_serviceProgress;
+    muzaiten::native::ElapsedTimer m_serviceProgress;
     std::atomic<quint64> m_sinkBuffers{0};
     quint64 m_observedSinkBuffers = 0;
     quint64 m_observedSkipDroppedBuffers = 0;
@@ -469,7 +470,7 @@ private:
     void handleSinkBufferForFingerprint(GstBuffer *buffer);
     void handleSinkEosForFingerprint();
     std::atomic<bool> m_fpArmed{false};
-    QMutex m_fpMutex;
+    std::mutex m_fpMutex;
     QString m_fpTargetUri;
     quint64 m_fpGeneration = 0;
     PcmSampleFormat m_fpFormat = PcmSampleFormat::Unsupported;

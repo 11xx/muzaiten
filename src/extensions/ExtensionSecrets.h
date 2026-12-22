@@ -1,7 +1,7 @@
 #pragma once
 
 #include "extensions/ExtensionTypes.h"
-#include <QDeadlineTimer>
+#include "native/Deadline.h"
 #include <QObject>
 #include <optional>
 #include <functional>
@@ -67,7 +67,7 @@ public:
                   const QStringList &registeredSlots, ExtensionSecretBackend source, ExtensionSecretBackend destination,
                   bool removeVaultSource, Active active, TransferReply reply);
     void request(const QString &extension, const QByteArray &fingerprint, const QString &connection,
-                 const QString &slot, Operation operation, QByteArray value, QDeadlineTimer deadline,
+                 const QString &slot, Operation operation, QByteArray value, muzaiten::native::Deadline deadline,
                  Active active, Reply reply);
     enum class HostOperation { Get, Copy, Delete, Probe };
     void requestScrobbler(ExtensionSecretBackend backend, const QString &destination, const QString &incarnation,

@@ -6,11 +6,11 @@
 #include "features/AnalysisSource.h"
 #include "features/FeatureStoreIndexes.h"
 #include "indexer/DspVersion.h"
+#include "native/BinaryStream.h"
+#include "native/Log.h"
 #include "projections/FeaturesProjection.h"
 
-#include <QDebug>
 #include <QSet>
-#include <QtEndian>
 
 #include <algorithm>
 #include <charconv>
@@ -118,7 +118,7 @@ QVector<float> embeddingFromBlob(const QByteArray &blob, int dim)
     vector.reserve(dim);
     const auto *data = reinterpret_cast<const uchar *>(blob.constData());
     for (int i = 0; i < dim; ++i) {
-        const quint32 raw = qFromLittleEndian<quint32>(data + i * static_cast<int>(sizeof(quint32)));
+        const quint32 raw = muzaiten::native::readLe32(data + i * static_cast<int>(sizeof(quint32)));
         float value = 0.0F;
         static_assert(sizeof(value) == sizeof(raw));
         std::memcpy(&value, &raw, sizeof(value));
@@ -190,8 +190,8 @@ FeatureStore::FeatureStore(const QString &path)
 
     auto opened = SqliteDb::open(SqlUtil::fsPath(path), readOnlyOptions());
     if (!opened) {
-        qWarning("FeatureStore: failed to open %s read-only: %s",
-                 qPrintable(path), opened.error().c_str());
+        muzaiten::native::logWarnf("FeatureStore: failed to open %s read-only: %s",
+                                   qPrintable(path), opened.error().c_str());
         close();
         return;
     }
@@ -203,7 +203,7 @@ FeatureStore::FeatureStore(const QString &path)
 
     auto versionQuery = SqlUtil::prepare(m_db, "SELECT value FROM meta WHERE key = 'schema_version';");
     if (!versionQuery || !SqlUtil::step(*versionQuery)) {
-        qWarning("FeatureStore: %s has no readable schema_version", qPrintable(path));
+        muzaiten::native::logWarnf("FeatureStore: %s has no readable schema_version", qPrintable(path));
         close();
         return;
     }
@@ -213,9 +213,9 @@ FeatureStore::FeatureStore(const QString &path)
     const int version = versionText.toInt(&ok);
     versionQuery.reset();
     if (!ok || !isSupportedSchemaVersion(version)) {
-        qWarning("FeatureStore: unsupported features.sqlite schema %s at %s (supported %d..%d)",
-                 qPrintable(versionText), qPrintable(path),
-                 kMinSupportedSchemaVersion, kMaxSupportedSchemaVersion);
+        muzaiten::native::logWarnf("FeatureStore: unsupported features.sqlite schema %s at %s (supported %d..%d)",
+                                   qPrintable(versionText), qPrintable(path),
+                                   kMinSupportedSchemaVersion, kMaxSupportedSchemaVersion);
         close();
         return;
     }

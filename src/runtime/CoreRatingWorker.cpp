@@ -195,13 +195,12 @@ CoreResult<NextWork> readNext(const CorePath &path, std::int64_t cursor, bool re
 CoreRatingWorker::CoreRatingWorker(DomainCoordinator &coordinator, QObject *parent)
     : QObject(parent), owner(coordinator)
 {
-    files.setMaxThreadCount(1);
 }
 
 template<class Work, class Reply>
 void CoreRatingWorker::onFileLane(Work work, Reply reply)
 {
-    files.start([this, work = std::move(work), reply = std::move(reply)]() mutable {
+    files.submitDetached([this, work = std::move(work), reply = std::move(reply)]() mutable {
         auto value = work();
         QMetaObject::invokeMethod(this, [reply = std::move(reply), value = std::move(value)]() mutable {
             reply(std::move(value));

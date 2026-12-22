@@ -4,7 +4,6 @@
 
 #include <QPair>
 #include <QString>
-#include <QUrl>
 #include <QVector>
 
 #include <optional>
@@ -22,20 +21,20 @@ public:
 
     void setProfile(const PlaybackProfile &profile) override;
     void setTimingAttempt(quint64 attempt) override;
-    void play(const QUrl &url) override;
-    void loadPaused(const QUrl &url) override;
-    void prepareNext(const QUrl &url) override;
-    void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl) override;
-    void setServiceStreamInfo(const QUrl &resolvedUrl, const ServiceStreamInfo &info) override;
+    void play(const QString &url) override;
+    void loadPaused(const QString &url) override;
+    void prepareNext(const QString &url) override;
+    void setSourceIdentity(const QString &stableMediaUri, const QString &resolvedUrl) override;
+    void setServiceStreamInfo(const QString &resolvedUrl, const ServiceStreamInfo &info) override;
 
     bool canArmServiceHandoff() const override;
     bool armServiceHandoff(quint64 generation, quint64 attempt) override;
     void withdrawServiceHandoff() override;
 
-    void prepareServiceOpening(const QUrl &url, const ServiceStreamInfo &info, bool preload) override;
-    bool preparedServiceOpeningUsable(const QUrl &url, const QString &openingKey = {}) const override;
+    void prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool preload) override;
+    bool preparedServiceOpeningUsable(const QString &url, const QString &openingKey = {}) const override;
     void discardPreparedServiceOpening() override;
-    void fetchSpeculativeOpening(const QUrl &url, const ServiceStreamInfo &info, SpeculativeDone done) override;
+    void fetchSpeculativeOpening(const QString &url, const ServiceStreamInfo &info, SpeculativeDone done) override;
     void purgeServiceOpenings(const QString &extensionId = {}, const QString &connectionId = {},
                               const QString &leaseId = {}) override;
     void setGaplessStopPending(bool pending) override;
@@ -68,7 +67,7 @@ public:
     void clearSourceStartPendingOverride();
     void resetCallCounters();
 
-    QUrl currentSource() const { return m_source; }
+    QString currentSource() const { return m_source; }
 
     // Configuration flags
     bool autoEmitFirstAudio = true;
@@ -94,25 +93,25 @@ public:
     quint64 armedHandoffGeneration = 0;
     quint64 armedHandoffAttempt = 0;
 
-    QVector<QUrl> playedUrls;
-    QVector<QUrl> loadedPausedUrls;
-    QVector<QUrl> preparedUrls;
+    QVector<QString> playedUrls;
+    QVector<QString> loadedPausedUrls;
+    QVector<QString> preparedUrls;
     QVector<qint64> seekPositions;
-    QVector<QPair<QString, QUrl>> sourceIdentities;
+    QVector<QPair<QString, QString>> sourceIdentities;
     QVector<OutputMode> outputModes;
     QVector<QString> outputDevices;
     double lastVolume = -1.0;
     qint64 lastSeekMs = -1;
     bool gaplessStopPending = false;
     QVector<bool> gaplessStopPendingHistory;
-    QUrl preparedOpeningUrl;
+    QString preparedOpeningUrl;
     QString preparedOpeningKey;
     PlaybackProfile lastProfile{};
     struct PurgeCall { QString extensionId; QString connectionId; QString leaseId; };
     QVector<PurgeCall> purgedOpenings;
 
 private:
-    QUrl m_source;
+    QString m_source;
     State m_state = State::Stopped;
     qint64 m_positionMs = 0;
     qint64 m_durationMs = 180000;

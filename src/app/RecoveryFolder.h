@@ -2,8 +2,8 @@
 
 #include "app/AppPaths.h"
 #include "domain/Checkpoint.h"
+#include "native/Deadline.h"
 
-#include <QElapsedTimer>
 #include <QJsonObject>
 #include <QTimer>
 
@@ -78,7 +78,7 @@ private:
     bool m_bulkActive = false;
     bool m_stopped = false;
     int m_consecutiveFailures = 0;
-    QElapsedTimer m_clock;
+    muzaiten::native::ElapsedTimer m_clock;
     std::optional<qint64> m_firstDirty;
     qint64 m_latestDirty = 0;
     qint64 m_retryAfter = 0;

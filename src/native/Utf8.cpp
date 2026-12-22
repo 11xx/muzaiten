@@ -245,4 +245,152 @@ bool containsCaseInsensitive(std::string_view haystack, std::string_view needle)
     return foldedHaystack.find(foldedNeedle) != std::string::npos;
 }
 
+namespace {
+
+bool isAsciiDigit(char ch) noexcept
+{
+    return ch >= '0' && ch <= '9';
+}
+
+int compareNaturalRaw(std::string_view a, std::string_view b, bool foldAsciiCase) noexcept
+{
+    size_t ia = 0;
+    size_t ib = 0;
+    int zeroRunTiebreak = 0;
+
+    while (ia < a.size() && ib < b.size()) {
+        if (isAsciiDigit(a[ia]) && isAsciiDigit(b[ib])) {
+            const size_t startA = ia;
+            const size_t startB = ib;
+            while (ia < a.size() && a[ia] == '0') {
+                ++ia;
+            }
+            while (ib < b.size() && b[ib] == '0') {
+                ++ib;
+            }
+            const size_t sigA = ia;
+            const size_t sigB = ib;
+            while (ia < a.size() && isAsciiDigit(a[ia])) {
+                ++ia;
+            }
+            while (ib < b.size() && isAsciiDigit(b[ib])) {
+                ++ib;
+            }
+            const size_t lenA = ia - sigA;
+            const size_t lenB = ib - sigB;
+            if (lenA != lenB) {
+                return lenA < lenB ? -1 : 1;
+            }
+            for (size_t k = 0; k < lenA; ++k) {
+                if (a[sigA + k] != b[sigB + k]) {
+                    return a[sigA + k] < b[sigB + k] ? -1 : 1;
+                }
+            }
+            if (zeroRunTiebreak == 0) {
+                const size_t totalA = ia - startA;
+                const size_t totalB = ib - startB;
+                if (totalA != totalB) {
+                    zeroRunTiebreak = totalA < totalB ? -1 : 1;
+                }
+            }
+            continue;
+        }
+
+        const unsigned char ca = static_cast<unsigned char>(
+            foldAsciiCase ? lowerAsciiChar(a[ia]) : a[ia]);
+        const unsigned char cb = static_cast<unsigned char>(
+            foldAsciiCase ? lowerAsciiChar(b[ib]) : b[ib]);
+        if (ca != cb) {
+            return ca < cb ? -1 : 1;
+        }
+        ++ia;
+        ++ib;
+    }
+
+    if (ia < a.size()) {
+        return 1;
+    }
+    if (ib < b.size()) {
+        return -1;
+    }
+    return zeroRunTiebreak;
+}
+
+} // namespace
+
+int compareNaturalCaseInsensitive(std::string_view a, std::string_view b)
+{
+    if (a == b) {
+        return 0;
+    }
+    if (isPureAscii(a) && isPureAscii(b)) {
+        return compareNaturalRaw(a, b, true);
+    }
+    const std::string foldedA = caseFold(a);
+    const std::string foldedB = caseFold(b);
+    return compareNaturalRaw(foldedA, foldedB, false);
+}
+
+std::optional<std::u16string> utf8ToUtf16Strict(std::string_view text)
+{
+    const auto *bytes = reinterpret_cast<const uint8_t *>(text.data());
+    const size_t n = text.size();
+    std::u16string out;
+    out.reserve(n);
+    size_t i = 0;
+
+    while (i < n) {
+        const uint8_t b0 = bytes[i];
+        if (b0 <= 0x7Fu) {
+            out.push_back(static_cast<char16_t>(b0));
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= n) return std::nullopt;
+            const uint8_t b1 = bytes[i + 1];
+            if ((b1 & 0xC0u) != 0x80u) return std::nullopt;
+            const uint32_t cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+            out.push_back(static_cast<char16_t>(cp));
+            i += 2;
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2 >= n) return std::nullopt;
+            const uint8_t b1 = bytes[i + 1];
+            const uint8_t b2 = bytes[i + 2];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return std::nullopt;
+            if (b0 == 0xE0u && b1 < 0xA0u) return std::nullopt;
+            if (b0 == 0xEDu && b1 >= 0xA0u) return std::nullopt;
+            const uint32_t cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+            out.push_back(static_cast<char16_t>(cp));
+            i += 3;
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3 >= n) return std::nullopt;
+            const uint8_t b1 = bytes[i + 1];
+            const uint8_t b2 = bytes[i + 2];
+            const uint8_t b3 = bytes[i + 3];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                return std::nullopt;
+            }
+            if (b0 == 0xF0u && b1 < 0x90u) return std::nullopt;
+            if (b0 == 0xF4u && b1 > 0x8Fu) return std::nullopt;
+            const uint32_t cp = ((b0 & 0x07u) << 18)
+                | ((b1 & 0x3Fu) << 12)
+                | ((b2 & 0x3Fu) << 6)
+                | (b3 & 0x3Fu);
+            const uint32_t adjusted = cp - 0x10000u;
+            out.push_back(static_cast<char16_t>(0xD800u + (adjusted >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00u + (adjusted & 0x3FFu)));
+            i += 4;
+            continue;
+        }
+        return std::nullopt;
+    }
+
+    return out;
+}
+
 } // namespace muzaiten::native

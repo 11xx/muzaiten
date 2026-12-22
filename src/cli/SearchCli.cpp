@@ -7,7 +7,7 @@
 #include "search/SearchRecord.h"
 #include "search/SearchSource.h"
 
-#include <QScopeGuard>
+#include "native/ScopeGuard.h"
 
 #include <filesystem>
 
@@ -90,7 +90,7 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
         result.error = db.lastError();
         return result;
     }
-    auto rollback = qScopeGuard([&db] { db.rollbackTransaction(); });
+    auto rollback = muzaiten::native::makeScopeGuard([&db] { db.rollbackTransaction(); });
     if (core) {
         try {
             const Search::SelectedSearchSource source(db, *core);
@@ -193,7 +193,7 @@ LoadResult streamRecords(const StoreFile &library, const std::function<void(cons
         result.error = db.lastError();
         return result;
     }
-    const auto rollback = qScopeGuard([&db] { db.rollbackTransaction(); });
+    const auto rollback = muzaiten::native::makeScopeGuard([&db] { db.rollbackTransaction(); });
     const auto current = Search::IndexCache::currentSignature(db);
     if (!current.valid()) {
         result.error = QStringLiteral("Search content revision is unavailable");

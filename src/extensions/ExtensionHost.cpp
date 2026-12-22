@@ -107,11 +107,10 @@ std::optional<ExtensionSecrets::Operation> secretMethod(const QString &method)
 }
 std::optional<QString> secretText(QByteArrayView bytes)
 {
-    QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::Stateless
-        | QStringConverter::Flag::ConvertInitialBom);
-    QString text = decoder.decode(bytes);
-    if (decoder.hasError()) return {};
-    return text;
+    const std::string_view sv(bytes.data(), static_cast<std::size_t>(bytes.size()));
+    auto utf16 = muzaiten::native::utf8ToUtf16Strict(sv);
+    if (!utf16) return {};
+    return QString(reinterpret_cast<const QChar *>(utf16->data()), static_cast<qsizetype>(utf16->size()));
 }
 
 QJsonObject requestedCapabilities(const ExtensionStatus &status)
@@ -532,7 +531,7 @@ void ExtensionHost::Impl::finishLaunch(const QString &id)
     resolveLaunchCompletion(id, true, {});
 }
 
-void ExtensionHost::Impl::checkLaunch(const QString &id, const QDeadlineTimer &deadline)
+void ExtensionHost::Impl::checkLaunch(const QString &id, const muzaiten::native::Deadline &deadline)
 {
     auto *entry = find(id);
     if (!entry) {
@@ -542,7 +541,7 @@ void ExtensionHost::Impl::checkLaunch(const QString &id, const QDeadlineTimer &d
     if (deadline.hasExpired()) return rollbackRelease(id, u"handshake_timeout"_s);
     entry->checkingLaunch = true;
     const auto directory = releases.records().value(id).toObject().value("directory");
-    const auto remaining = std::max<qint64>(0, deadline.remainingTime());
+    const auto remaining = std::max<qint64>(0, deadline.remainingTimeMs());
     QTimer::singleShot(std::chrono::milliseconds(remaining), q, [this, id, directory] {
         auto *current = find(id);
         if (!shuttingDown && current && current->checkingLaunch
@@ -1564,7 +1563,7 @@ void ExtensionHost::Impl::requestSecret(Entry &entry, quint64 generation, Extens
     }
 
     const auto id = entry.manifest.status.id;
-    const QDeadlineTimer deadline(incoming->remainingMs(), Qt::PreciseTimer);
+    const muzaiten::native::Deadline deadline(incoming->remainingMs());
     secrets.request(id, row->credentialFingerprint, ref->id, slot, operation, std::move(value), deadline,
         [incoming, permit] { return *permit && incoming->active(); },
         [this, id, ref = *ref, generation, operation, incoming, permit, reply = std::move(reply)]
@@ -1857,7 +1856,7 @@ void ExtensionHost::Impl::updateActive(Entry &entry, int active)
     // A continuous positive count cannot keep an otherwise idle helper alive indefinitely.
     if (!entry.activeHoldStarted && active > 0) {
         entry.activeHoldStarted = true;
-        entry.activeUntil = QDeadlineTimer(timing.activeWorkMs);
+        entry.activeUntil = muzaiten::native::Deadline(timing.activeWorkMs);
     }
     entry.activeWork = active;
 }
@@ -3441,7 +3440,7 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                         std::filesystem::remove_all(std::filesystem::path(path.toStdString()).parent_path(), rmEc);
                     }
                 };
-                auto discardInactive = qScopeGuard(cleanupStaged);
+                auto discardInactive = muzaiten::native::makeScopeGuard(cleanupStaged);
                 if (d->shuttingDown || (operation != u"install" && !onlineReleaseChecks())
                     || (automatic && !d->autoEnabled(id)))
                     return failed(u"Release operation canceled"_s);
@@ -3658,7 +3657,7 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                         if (currentEntry && currentEntry->approval.enabled && !currentEntry->approval.fingerprint.isEmpty())
                             record.insert("migrate_from", QString::fromLatin1(currentEntry->approval.fingerprint));
                     }
-                    const QDeadlineTimer launchDeadline(d->timing.launchProbationMs);
+                    const muzaiten::native::Deadline launchDeadline(d->timing.launchProbationMs);
                     if (!d->releases.save(ext, record)) {
                         if (d->releases.records().value(ext).toObject() == record)
                             d->rollbackRelease(ext, u"activation_failed"_s);

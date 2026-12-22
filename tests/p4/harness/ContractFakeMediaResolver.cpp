@@ -110,7 +110,7 @@ PlayableSource ContractFakeMediaResolver::makeSourceFor(const Track &track, qint
         ext = ref->extensionId;
     }
     PlayableSource src;
-    src.url = QUrl(QStringLiteral("https://example.invalid/stream/%1").arg(leaseNum));
+    src.url = QStringLiteral("https://example.invalid/stream/%1").arg(leaseNum);
     src.expiresAtMs = expiresAtMs;
     src.local = false;
     src.extensionId = ext;

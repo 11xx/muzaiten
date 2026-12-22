@@ -434,9 +434,11 @@ QJsonObject serializeSignInView(const QString &extensionId, const ExtensionSignI
             promptKind = QStringLiteral("open_url");
             actionLabel = QStringLiteral("Open browser");
             promptLabel = QStringLiteral("Browser sign-in");
-            launchUrl = open->url.toString(QUrl::FullyEncoded);
+            launchUrl = open->url;
             verificationUri = launchUrl;
-            statusText = QStringLiteral("Open %1 in the browser?").arg(open->url.authority());
+            const auto parsedOpen = muzaiten::native::parseUrl(open->url.toStdString());
+            const QString openAuthority = parsedOpen ? QString::fromStdString(parsedOpen->authority) : open->url;
+            statusText = QStringLiteral("Open %1 in the browser?").arg(openAuthority);
             canLaunch = true;
         } else if (std::holds_alternative<Loopback>(prompt.form)) {
             stage = prompt.waiting ? QStringLiteral("loopback_waiting") : QStringLiteral("loopback");
@@ -450,7 +452,7 @@ QJsonObject serializeSignInView(const QString &extensionId, const ExtensionSignI
             promptKind = QStringLiteral("device_code");
             actionLabel = QStringLiteral("Open browser");
             promptLabel = QStringLiteral("Device code");
-            launchUrl = device->url.toString(QUrl::FullyEncoded);
+            launchUrl = device->url;
             verificationUri = launchUrl;
             userCode = device->code;
             statusText = QStringLiteral("Copy or note this code before opening the browser.");
@@ -900,7 +902,7 @@ QJsonObject RuntimeIpcV2::observeCatalogueResult(const QJsonObject &result, QStr
     route->observedRevision = record.value(QStringLiteral("revision")).toString();
     if (record.isEmpty()) {
         if (errorOut) *errorOut = error;
-        qWarning() << "Could not save playlist observation:" << error;
+        muzaiten::native::logWarnf("Could not save playlist observation: %s", qPrintable(error));
         return {};
     }
     notifyPlaylistsChanged();
@@ -1127,7 +1129,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
 
     m_openingCatalogueRoute = routeId;
     m_openingCatalogueError.reset();
-    const auto resetOpening = qScopeGuard([this] {
+    const auto resetOpening = muzaiten::native::makeScopeGuard([this] {
         m_openingCatalogueRoute = {};
         m_openingCatalogueError.reset();
     });
@@ -1952,7 +1954,7 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInAnswer(const QJsonObject &args)
     }
 
     QString value;
-    const auto wipeValue = qScopeGuard([&value] { wipeQString(value); });
+    const auto wipeValue = muzaiten::native::makeScopeGuard([&value] { wipeQString(value); });
     if (args.contains(QStringLiteral("value"))) {
         if (!args.value(QStringLiteral("value")).isString()) {
             return makeError(QStringLiteral("extension-signin-answer \"value\" must be a string"),
@@ -2018,8 +2020,8 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInLaunch(const QJsonObject &args)
         return makeError(QStringLiteral("Sign-in launch URL is unavailable for this ticket"),
                          QStringLiteral("unavailable"));
     }
-    const QUrl url = permit->claim();
-    if (!url.isValid() || url.isEmpty()) {
+    const QString url = permit->claim();
+    if (url.isEmpty()) {
         return makeError(QStringLiteral("Sign-in launch permit expired or was already claimed"),
                          QStringLiteral("unavailable"));
     }
@@ -2028,7 +2030,7 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInLaunch(const QJsonObject &args)
         : true;
     m_core.m_extensions->signInLaunched(id, owner, ticket, opened);
     return {
-        {QStringLiteral("url"), url.toString(QUrl::FullyEncoded)},
+        {QStringLiteral("url"), url},
         {QStringLiteral("opened"), opened},
         {QStringLiteral("view"), serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)},
     };
@@ -2120,7 +2122,7 @@ QJsonObject RuntimeIpcV2::handleExtensionVaultOpen(const QJsonObject &args)
     }
     const bool create = args.value(QStringLiteral("create")).toBool(false);
     QString rawPassphrase = args.value(QStringLiteral("passphrase")).toString();
-    const auto wipeRaw = qScopeGuard([&rawPassphrase] { wipeQString(rawPassphrase); });
+    const auto wipeRaw = muzaiten::native::makeScopeGuard([&rawPassphrase] { wipeQString(rawPassphrase); });
     auto pass = ExtensionSecrets::passphrase(std::move(rawPassphrase));
     wipeQString(rawPassphrase);
     if (!pass) {

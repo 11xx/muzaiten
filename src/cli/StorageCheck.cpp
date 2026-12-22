@@ -2,10 +2,10 @@
 
 #include "app/StartupStorage.h"
 #include "app/StoreGeneration.h"
+#include "core/ConsoleWriter.h"
 #include "core/StartupTiming.h"
 
 #include <QJsonDocument>
-#include <QTextStream>
 
 int runStorageCheck()
 {
@@ -21,6 +21,6 @@ int runStorageCheck()
     } catch (const StartupStorage::Failure &failure) {
         report = failure.report;
     }
-    QTextStream(stdout) << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
+    muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
     return report.ok() ? 0 : 2;
 }

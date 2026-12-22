@@ -3,7 +3,7 @@
 #include "domain/DomainCoordinator.h"
 #include "scanner/RatingFilePublication.h"
 
-#include <QThreadPool>
+#include "native/ThreadPool.h"
 
 #include <cstdint>
 #include <set>
@@ -51,7 +51,7 @@ private:
     void idle();
 
     muzaiten::domain::DomainCoordinator &owner;
-    QThreadPool files;
+    muzaiten::native::ThreadPool files{1, "mzt-rating-file"};
     std::int64_t cursor = 0, retriedIntent = 0;
     std::uint64_t finishedPasses = 0;
     std::set<std::int64_t> deferredJournals;

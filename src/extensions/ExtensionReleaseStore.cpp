@@ -1,4 +1,5 @@
 #include "extensions/ExtensionReleaseStore.h"
+#include "extensions/ExtensionReleaseWorkerEmbed.h"
 #include "core/Version.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
@@ -10,7 +11,6 @@
 #include <QJsonDocument>
 #include <QMetaObject>
 #include <QPointer>
-#include <QResource>
 #include <QSet>
 #include <algorithm>
 #include <array>
@@ -296,8 +296,6 @@ ExtensionReleaseStore::~ExtensionReleaseStore()
 
 ExtensionReleaseStore::ExtensionReleaseStore(QString root) : m_root(std::move(root))
 {
-    static std::once_flag resources;
-    std::call_once(resources, [] { Q_INIT_RESOURCE(extension_release_worker); });
     if (m_root.isEmpty()) return;
     std::error_code ec;
     const std::filesystem::path rootFs(m_root.toStdString());
@@ -490,8 +488,9 @@ void ExtensionReleaseStore::cancelDownload()
 void ExtensionReleaseStore::prepare(QObject *owner, QString operation, const QJsonObject &choices,
                                     const QStringList &local, std::function<void(QJsonObject)> done)
 {
-    const QResource scriptRes(u":/release/release_worker.py"_s);
-    const QByteArray scriptBytes = scriptRes.isValid() ? scriptRes.uncompressedData() : QByteArray{};
+    const auto embedded = muzaiten::extensions::embeddedExtensionReleaseWorker();
+    const QByteArray scriptBytes(reinterpret_cast<const char *>(embedded.data()),
+                                 static_cast<qsizetype>(embedded.size()));
     if (m_root.isEmpty() || scriptBytes.isEmpty()) {
         done({{"error", u"Managed extension installer unavailable"_s}});
         return;

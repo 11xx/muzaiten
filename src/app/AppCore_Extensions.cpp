@@ -176,7 +176,7 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
             if (!m_queueSession->hasObservedLink()) m_queueSession->markQueueAsSpontaneous();
             m_queueSession->setPlaylistMirrorSuppressed(true);
         }
-        QScopedValueRollback setting(m_settingDynamicQueue, placement == QueuePlacement::Replace && continuation.has_value());
+        muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, placement == QueuePlacement::Replace && continuation.has_value());
         auto receipt = submitQueueTracks(tracks, placement, play);
         m_queueSession->setPlaylistMirrorSuppressed(false);
         if (placement == QueuePlacement::Replace) {
@@ -365,7 +365,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
             if (!m_queueSession->hasObservedLink()) m_queueSession->markQueueAsSpontaneous();
             m_queueSession->setPlaylistMirrorSuppressed(true);
         }
-        QScopedValueRollback setting(m_settingDynamicQueue, placement == QueuePlacement::Replace && continuation.has_value());
+        muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, placement == QueuePlacement::Replace && continuation.has_value());
         auto receipt = submitQueueTracks(tracks, placement, play, startIndex);
         if (placement == QueuePlacement::Replace && !observed.isEmpty()) {
             m_queueSession->linkObserved(observed, keys, sourceRows);
@@ -1870,7 +1870,7 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive, b
             }
         }
     }
-    const auto patchLiveQueueOnce = qScopeGuard([this, &tracks, fresherLive, patchLiveQueue]() {
+    const auto patchLiveQueueOnce = muzaiten::native::makeScopeGuard([this, &tracks, fresherLive, patchLiveQueue]() {
         if (patchLiveQueue && m_player && !tracks.isEmpty()) {
             if (m_player->mergeExtensionTrackMetadata(tracks, fresherLive) && m_queueSession) {
                 m_queueSession->scheduleQueueStateSave();
@@ -2243,13 +2243,13 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
     if (usesConnections) {
         const QString openConnectionId = m_extensions->activeConnectionId(extId);
         if (!routed || targetConnectionId.isEmpty() || openConnectionId.isEmpty() || openConnectionId != targetConnectionId) {
-            qInfo("extension-feedback: skipping feedback for %s (%s)",
+            muzaiten::native::logInfof("extension-feedback: skipping feedback for %s (%s)",
                   qPrintable(extId),
                   targetConnectionId.isEmpty() ? "occurrence is unpinned" : "occurrence connection is not open");
             return;
         }
     } else if (!targetConnectionId.isEmpty()) {
-        qInfo("extension-feedback: skipping feedback for %s (extension does not use connections for pinned occurrence)",
+        muzaiten::native::logInfof("extension-feedback: skipping feedback for %s (extension does not use connections for pinned occurrence)",
               qPrintable(extId));
         return;
     }
@@ -2306,7 +2306,7 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
                 if (dislikeUnsupported && guard->m_extensions) {
                     guard->m_extensionsWithoutDislike.insert(extId);
                     if (usesConnections && guard->m_extensions->activeConnectionId(extId) != targetConnectionId) {
-                        qInfo("extension-feedback: skipping fallback feedback for %s (occurrence connection is no longer open)",
+                        muzaiten::native::logInfof("extension-feedback: skipping fallback feedback for %s (occurrence connection is no longer open)",
                               qPrintable(extId));
                         return;
                     }

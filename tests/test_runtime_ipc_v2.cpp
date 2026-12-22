@@ -54,6 +54,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QUrl>
 #include <QUuid>
 #include <QVector>
@@ -1313,8 +1314,8 @@ void RuntimeIpcV2Test::playbackSpectrum()
         }
         void setProfile(const PlaybackProfile &) override {}
         void setTimingAttempt(quint64 value) override { attempt = value; }
-        void play(const QUrl &) override { resume(); emit firstAudioRendered(attempt); }
-        void prepareNext(const QUrl &) override {}
+        void play(const QString &) override { resume(); emit firstAudioRendered(attempt); }
+        void prepareNext(const QString &) override {}
         void pause() override { current = State::Paused; emit stateChanged(current); }
         void resume() override { current = State::Playing; emit stateChanged(current); }
         void stop() override { current = State::Stopped; emit stateChanged(current); }
@@ -9735,7 +9736,7 @@ void RuntimeIpcV2Test::artworkPostDeliverySigningAndScanHoldback()
     ipc->enqueuePostDeliveryArtworkSigning(job);
     QTRY_VERIFY_WITH_TIMEOUT(ipc->m_inFlightArtworkSignKeys.isEmpty(), 5000);
     QVERIFY(ipc->m_pendingArtworkObservations.empty());
-    QVERIFY(!ipc->m_deferredArtworkSigns.isEmpty());
+    QVERIFY(!ipc->m_deferredArtworkSigns.empty());
     {
         std::scoped_lock lock(ipc->m_artworkSignMutex);
         ipc->m_artworkSignerBinOverride.clear();

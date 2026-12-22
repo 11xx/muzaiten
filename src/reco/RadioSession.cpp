@@ -2,17 +2,19 @@
 
 #include "core/FoldKey.h"
 #include "core/GenreTags.h"
+#include "native/Crypto.h"
 #include "native/Json.h"
 
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QRandomGenerator>
 #include <QVarLengthArray>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -65,6 +67,30 @@ constexpr int kMaximumCandidateYear = 9999;
 constexpr double kMaximumCandidateTempoBpm = 1000.0;
 constexpr double kMaximumCandidateEnergy = 1.0;
 constexpr quint64 kOwnedRngMultiplier = 2685821657736338717ULL;
+
+std::mt19937_64 &threadLocalRng()
+{
+    thread_local std::mt19937_64 engine = [] {
+        uint64_t seed = 0x9e3779b97f4a7c15ULL;
+        const auto bytes = muzaiten::native::randomBytes(sizeof(seed));
+        if (bytes.size() == sizeof(seed)) {
+            std::memcpy(&seed, bytes.data(), sizeof(seed));
+        }
+        return std::mt19937_64(seed);
+    }();
+    return engine;
+}
+
+quint64 drawExternalU64(std::mt19937_64 *rng)
+{
+    return (rng != nullptr ? *rng : threadLocalRng())();
+}
+
+double drawExternalDouble(std::mt19937_64 *rng)
+{
+    constexpr double kUnit = 1.0 / 9007199254740992.0;
+    return static_cast<double>(drawExternalU64(rng) >> 11) * kUnit;
+}
 
 // Keep only the most recent `limit` entries of a consecutive-deduped artist list.
 void pushRecentArtist(QStringList &artists, const QString &folded, int limit)
@@ -542,7 +568,7 @@ RadioSession::RadioSession(QVector<TrackScorer::Candidate> pool,
                            TrackScorer::Candidate seed,
                            int exploration0To100,
                            qint64 nowSecs,
-                           QRandomGenerator *rng,
+                           std::mt19937_64 *rng,
                            TrackScorer::Weights weights,
                            QHash<qint64, QVector<float>> embeddingsByGroup,
                            TrackScorer::RadioSessionDecay sessionDecay)
@@ -555,7 +581,7 @@ RadioSession::RadioSession(QVector<TrackScorer::Candidate> pool,
     , m_sessionDecay(std::move(sessionDecay))
     , m_exploration(std::clamp(exploration0To100, 0, 100))
     , m_nowSecs(nowSecs)
-    , m_rng(rng != nullptr ? rng : QRandomGenerator::global())
+    , m_rng(rng)
 {
     // Stoplisted placeholder genres ("Other", "Unknown", ...) must never anchor
     // the rolling mood window — filter at the chokepoint where the seed's
@@ -580,7 +606,7 @@ RadioSession::RadioSession(QVector<TrackScorer::Candidate> pool,
                            QHash<QString, double> genreIdf,
                            int exploration0To100,
                            qint64 nowSecs,
-                           QRandomGenerator *rng,
+                           std::mt19937_64 *rng,
                            TrackScorer::Weights weights,
                            QHash<qint64, QVector<float>> embeddingsByGroup,
                            TrackScorer::RadioSessionDecay sessionDecay)
@@ -597,7 +623,7 @@ RadioSession::RadioSession(QVector<TrackScorer::Candidate> pool,
                            ContextMode contextMode,
                            int exploration0To100,
                            qint64 nowSecs,
-                           QRandomGenerator *rng,
+                           std::mt19937_64 *rng,
                            TrackScorer::Weights weights,
                            QHash<qint64, QVector<float>> embeddingsByGroup,
                            TrackScorer::RadioSessionDecay sessionDecay)
@@ -612,7 +638,7 @@ RadioSession::RadioSession(QVector<TrackScorer::Candidate> pool,
     , m_sessionDecay(std::move(sessionDecay))
     , m_exploration(std::clamp(exploration0To100, 0, 100))
     , m_nowSecs(nowSecs)
-    , m_rng(rng != nullptr ? rng : QRandomGenerator::global())
+    , m_rng(rng)
 {
     for (TrackScorer::Candidate &anchor : m_anchors) {
         anchor.genresFolded = GenreTags::informative(anchor.genresFolded);
@@ -629,7 +655,7 @@ RadioSession::RadioSession(QVector<TrackScorer::Candidate> pool,
 
     m_usesOwnedRng = m_contextMode == ContextMode::MovingContext || m_anchors.size() > 1;
     if (m_usesOwnedRng) {
-        m_ownedRngState = m_rng->generate64();
+        m_ownedRngState = drawExternalU64(m_rng);
         if (m_ownedRngState == 0) {
             m_ownedRngState = 1;
         }
@@ -758,7 +784,7 @@ quint64 RadioSession::ownedBounded(quint64 bound)
 double RadioSession::drawRandomDouble()
 {
     if (!m_usesOwnedRng) {
-        return m_rng->generateDouble();
+        return drawExternalDouble(m_rng);
     }
     constexpr double kUnit = 1.0 / 9007199254740992.0;
     return static_cast<double>(nextOwnedRandom() >> 11) * kUnit;
@@ -1184,7 +1210,7 @@ QVector<Track> RadioSession::nextTracks(int count, const QSet<QString> &excludeP
 
             bool producedPick = false;
             while (!topWindow.isEmpty() && failedResolutions < kMaxFailedResolutionsPerCall) {
-                const int chosenIndex = chooseFromWindow(topWindow, m_rng->generateDouble());
+                const int chosenIndex = chooseFromWindow(topWindow, drawExternalDouble(m_rng));
                 const ScoredEntry chosenEntry = topWindow.takeAt(chosenIndex);
                 const TrackScorer::Candidate &chosen = *chosenEntry.second;
                 const Track resolved = resolveTrack(chosen.path);

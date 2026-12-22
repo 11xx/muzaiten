@@ -1,6 +1,8 @@
 #include "ExportPublicationFixture.h"
 #include "fs/FilePublish.h"
 #include "reco/RadioProfile.h"
+#include "native/Log.h"
+#include "native/ScopeGuard.h"
 #include "reco/RadioProfileExchange.h"
 
 #include <QFile>
@@ -106,8 +108,17 @@ void RadioProfileTest::corruptStorageFallsBack()
     file.close();
 
     RadioProfileStore store;
-    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Ignoring malformed radio profiles: .*")));
+    QStringList warnings;
+    auto prevSink = muzaiten::native::setLogSink([&](muzaiten::native::LogLevel level, std::string_view, std::string_view msg) {
+        if (level == muzaiten::native::LogLevel::Warn) {
+            warnings.push_back(QString::fromUtf8(msg.data(), static_cast<qsizetype>(msg.size())));
+        }
+    });
+    const auto restoreSink = muzaiten::native::makeScopeGuard([&] { muzaiten::native::setLogSink(std::move(prevSink)); });
     QVERIFY(!store.load());
+    QVERIFY(std::ranges::any_of(warnings, [](const QString &w) {
+        return w.startsWith(QStringLiteral("Ignoring malformed radio profiles: "));
+    }));
     QCOMPARE(store.profiles().size(), 1);
     QCOMPARE(store.activeProfileName(), QStringLiteral("Default"));
 }
@@ -410,8 +421,17 @@ void RadioProfileTest::failedImportKeepsMemoryAndStorage()
     RadioProfile imported = original;
     imported.name = QStringLiteral("Other");
     QString error;
-    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Could not save radio profiles: .*")));
+    QStringList warnings;
+    auto prevSink = muzaiten::native::setLogSink([&](muzaiten::native::LogLevel level, std::string_view, std::string_view msg) {
+        if (level == muzaiten::native::LogLevel::Warn) {
+            warnings.push_back(QString::fromUtf8(msg.data(), static_cast<qsizetype>(msg.size())));
+        }
+    });
+    const auto restoreSink = muzaiten::native::makeScopeGuard([&] { muzaiten::native::setLogSink(std::move(prevSink)); });
     QVERIFY(!store.importProfile(imported, false, false, &error));
+    QVERIFY(std::ranges::any_of(warnings, [](const QString &w) {
+        return w.startsWith(QStringLiteral("Could not save radio profiles: "));
+    }));
     QCOMPARE(store.activeProfile(), original);
     QCOMPARE(store.profiles().size(), 1);
     QVERIFY(QFileInfo(RadioProfileStore::storagePath()).isDir());

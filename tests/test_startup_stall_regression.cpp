@@ -44,9 +44,9 @@ class StubPlaybackBackend final : public PlaybackBackend {
 public:
     explicit StubPlaybackBackend(QObject *parent = nullptr) : PlaybackBackend(parent) {}
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QUrl &) override {}
-    void loadPaused(const QUrl &) override {}
-    void prepareNext(const QUrl &) override {}
+    void play(const QString &) override {}
+    void loadPaused(const QString &) override {}
+    void prepareNext(const QString &) override {}
     void pause() override {}
     void resume() override {}
     void stop() override {}
@@ -463,7 +463,7 @@ private slots:
         QCOMPARE(backend.isOutputInitialized(), false);
 
         // First playback lazily initializes GStreamer and plays cleanly.
-        backend.play(QUrl::fromLocalFile(wav));
+        backend.play(QString::fromUtf8(QUrl::fromLocalFile(wav).toEncoded()));
         QCOMPARE(backend.isOutputInitialized(), true);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 5000);
         backend.stop();

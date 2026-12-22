@@ -1,6 +1,7 @@
 #include "extensions/ExtensionMediaResolver.h"
 #include "core/MediaRef.h"
 #include "native/NetAddr.h"
+#include "native/Url.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -350,7 +351,9 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
                 ? delivery.value(QStringLiteral("kind")).toString()
                 : handle.value(QStringLiteral("delivery_kind")).toString();
             const QString text = handle.value(QStringLiteral("url")).toString();
-            QUrl url(text, QUrl::StrictMode);
+            const std::string rawText = text.toStdString();
+            auto parsedUrl = muzaiten::native::parseUrl(rawText);
+            QString url = parsedUrl ? QString::fromStdString(parsedUrl->toString()) : QString();
             const auto contextVal = handle.contains(QStringLiteral("report_context"))
                 ? handle.value(QStringLiteral("report_context"))
                 : body.value(QStringLiteral("report_context"));
@@ -371,26 +374,34 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
                 if (ttl > 0 && ttl <= 86400000LL) expiry = currentWallMs() + ttl;
             }
 
-            if (url.scheme() == QStringLiteral("http") && url.host() == QStringLiteral("localhost"))
-                url.setHost(QStringLiteral("127.0.0.1"));
-            const QByteArray hostUtf8 = url.host().toUtf8();
-            const bool loopback = muzaiten::native::isLoopbackIp(
-                std::string_view(hostUtf8.constData(), static_cast<size_t>(hostUtf8.size())));
-            const bool localAllowed = url.isLocalFile() && isAbsoluteLocalPath(url.toLocalFile())
-                && (url.host().isEmpty() || url.host() == QStringLiteral("localhost"))
+            if (parsedUrl && parsedUrl->scheme == "http"
+                && muzaiten::native::toLowerAscii(parsedUrl->host) == "localhost") {
+                parsedUrl->host = "127.0.0.1";
+                parsedUrl->ipv6Host = false;
+                url = QString::fromStdString(parsedUrl->toString());
+            }
+            const bool loopback = parsedUrl && muzaiten::native::isLoopbackIp(parsedUrl->host);
+            const auto localPathOpt = (parsedUrl && parsedUrl->isLocalFile())
+                ? muzaiten::native::localPathFromFileUrlFlexible(rawText)
+                : std::nullopt;
+            const QString localPath = localPathOpt ? QString::fromStdString(*localPathOpt) : QString();
+            const bool localAllowed = parsedUrl && parsedUrl->isLocalFile() && localPathOpt.has_value()
+                && isAbsoluteLocalPath(localPath)
+                && (parsedUrl->host.empty() || muzaiten::native::toLowerAscii(parsedUrl->host) == "localhost")
                 && m_hooks.allowedLocalRoots
-                && confinedRegularLocalFile(url.toLocalFile(), m_hooks.allowedLocalRoots(extensionId));
-            const bool allowed = url.scheme() == QStringLiteral("https")
-                || (url.scheme() == QStringLiteral("http") && loopback)
-                || localAllowed;
+                && confinedRegularLocalFile(localPath, m_hooks.allowedLocalRoots(extensionId));
+            const bool allowed = parsedUrl && (parsedUrl->scheme == "https"
+                || (parsedUrl->scheme == "http" && loopback)
+                || localAllowed);
             const bool kindOk = deliveryKind.isEmpty() || deliveryKind == QStringLiteral("direct")
                 || (deliveryKind == QStringLiteral("loopback-gateway") && loopback
-                    && url.scheme() == QStringLiteral("http"));
+                    && parsedUrl && parsedUrl->scheme == "http");
 
             const qint64 nowMs = currentWallMs();
-            const bool basicValid = url.isValid() && !text.isEmpty() && text.toUtf8().size() <= 16384
-                && allowed && kindOk && url.userInfo().isEmpty()
-                && !((url.scheme() == QStringLiteral("https") || url.scheme() == QStringLiteral("http")) && url.host().isEmpty())
+            const bool basicValid = parsedUrl.has_value() && !text.isEmpty() && rawText.size() <= 16384
+                && allowed && kindOk && parsedUrl->userInfo.empty()
+                && parsedUrl->authority.find('@') == std::string::npos
+                && !((parsedUrl->scheme == "https" || parsedUrl->scheme == "http") && parsedUrl->host.empty())
                 && expiry > nowMs + kLeaseSafetyMarginMs
                 && contextVal.isObject()
                 && QJsonDocument(context).toJson(QJsonDocument::Compact).size() <= 4096

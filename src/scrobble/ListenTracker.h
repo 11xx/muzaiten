@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/Track.h"
+#include "native/Deadline.h"
 
-#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
 #include <QTimer>
@@ -95,5 +95,5 @@ private:
     qint64 m_startedAtSecs = 0;
     qint64 m_requiredMs = 0;
     qint64 m_accumulatedMs = 0;
-    QElapsedTimer m_segmentTimer;
+    muzaiten::native::ElapsedTimer m_segmentTimer;
 };

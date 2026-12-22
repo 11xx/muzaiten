@@ -18,7 +18,7 @@
 #include "reco/WeightLearnerData.h"
 #include "scrobble/ListenHistoryStore.h"
 
-#include <QRandomGenerator>
+#include <random>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
@@ -1502,7 +1502,7 @@ void RadioTest::sessionDepthDecaysBehavioralWeights()
         pool.push_back(makeCandidate(QStringLiteral("/track%1").arg(i), QStringLiteral("artist%1").arg(i),
                                      {}, 0, 100));
     }
-    QRandomGenerator rng(71u);
+    std::mt19937_64 rng(71u);
     RadioSession session(pool, {}, {}, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(6, {}, resolvePathToTrack);
@@ -1598,7 +1598,7 @@ void RadioTest::mutationGenerationMovesEvenWhenNoPickResolves()
     };
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(7u);
+    std::mt19937_64 rng(7u);
     RadioSession session(pool, {}, {}, QVector<TrackScorer::Candidate>{seed},
                          RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &rng);
 
@@ -1633,7 +1633,7 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
     // 1. All-unresolvable draw leaves mutationGeneration and constraints intact
     // so the candidate remains eligible once resolvable again.
     {
-        QRandomGenerator rng(7u);
+        std::mt19937_64 rng(7u);
         RadioSession session({unresolvable}, {}, {}, seed, 0, 1'000'000'000, &rng);
         const quint64 before = session.mutationGeneration();
         const QVector<Track> empty = session.nextTracks(1, {}, [](const QString &) { return Track{}; });
@@ -1649,7 +1649,7 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
     // 2. Unresolvable draw falls through without blocking same songKey, same
     // artist, or album cap for the remaining playable candidates.
     {
-        QRandomGenerator rng(11u);
+        std::mt19937_64 rng(11u);
         RadioSession session({unresolvable, sameSongAndArtist, secondFromSameAlbum},
                              {}, {}, seed, 0, 1'000'000'000, &rng);
         const QVector<Track> picks = session.nextTracks(2, {}, [&](const QString &path) {
@@ -1680,7 +1680,7 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
 
         // Single-anchor permanent mode.
         {
-            QRandomGenerator rng(17u);
+            std::mt19937_64 rng(17u);
             RadioSession session(largePool, {}, {}, seed, 0, 1'000'000'000, &rng);
             const quint64 before = session.mutationGeneration();
             int resolveCalls = 0;
@@ -1696,7 +1696,7 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
 
         // Moving-context mode.
         {
-            QRandomGenerator rng(19u);
+            std::mt19937_64 rng(19u);
             RadioSession session(largePool, {}, {}, QVector<TrackScorer::Candidate>{seed},
                                  RadioSession::ContextMode::MovingContext, 0, 1'000'000'000, &rng);
             int resolveCalls = 0;
@@ -1726,7 +1726,7 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
                 path, QStringLiteral("artist-%1").arg(i), {QStringLiteral("rock")}, 2000, rating, true,
                 QStringLiteral("album-%1").arg(i), QStringLiteral("song-%1").arg(i)));
         }
-        QRandomGenerator rng(23u);
+        std::mt19937_64 rng(23u);
         RadioSession session(pool, {}, {}, seed, 0, 1'000'000'000, &rng);
         int resolveCalls = 0;
         const QVector<Track> picks = session.nextTracks(1, {}, [&](const QString &path) {
@@ -1760,7 +1760,7 @@ void RadioTest::artistThrottleNeverPicksSameArtistConsecutively()
 
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(12345u);
+    std::mt19937_64 rng(12345u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(8, {}, resolvePathToTrack);
@@ -1793,7 +1793,7 @@ void RadioTest::albumCapLimitsTracksPerAlbum()
 
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(999u);
+    std::mt19937_64 rng(999u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(9, {}, resolvePathToTrack);
@@ -1817,7 +1817,7 @@ void RadioTest::songKeyDedupUsesRecordingMbid()
     };
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(11u);
+    std::mt19937_64 rng(11u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(2, {}, resolvePathToTrack);
@@ -1837,7 +1837,7 @@ void RadioTest::songKeyDedupFallsBackToArtistTitle()
     };
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(12u);
+    std::mt19937_64 rng(12u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(2, {}, resolvePathToTrack);
@@ -1864,7 +1864,7 @@ void RadioTest::albumCapUsesReleaseGroupKey()
 
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(13u);
+    std::mt19937_64 rng(13u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(9, {}, resolvePathToTrack);
@@ -1886,7 +1886,7 @@ void RadioTest::noRepeatsWithinSession()
     }
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(7u);
+    std::mt19937_64 rng(7u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(20, {}, resolvePathToTrack);  // more than the pool
@@ -1907,7 +1907,7 @@ void RadioTest::excludePathsAreRespected()
     }
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(3u);
+    std::mt19937_64 rng(3u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QSet<QString> exclude{QStringLiteral("/t0"), QStringLiteral("/t3")};
@@ -1942,14 +1942,14 @@ void RadioTest::rollingContextDriftsGenreWindow()
     // empty map (the default) makes every genre score as IDF 0.
     const QHash<QString, double> genreIdf{{QStringLiteral("pop"), 2.0}, {QStringLiteral("rock"), 2.0}};
 
-    QRandomGenerator rngA(42u);
+    std::mt19937_64 rngA(42u);
     RadioSession noDrift(buildPool(), {}, genreIdf, seed, 30, 1'000'000'000, &rngA);
     const QVector<Track> before = noDrift.nextTracks(1, {}, resolvePathToTrack);
     QCOMPARE(before.size(), 1);
     QVERIFY2(!noDrift.reasonFor(before.first().path).contains(QStringLiteral("genre")),
              "genre matched before any rock was played");
 
-    QRandomGenerator rngB(42u);
+    std::mt19937_64 rngB(42u);
     RadioSession drifted(buildPool(), {}, genreIdf, seed, 30, 1'000'000'000, &rngB);
     for (int i = 0; i < 3; ++i) {
         drifted.notePlayed(resolvePathToTrack(QStringLiteral("/r%1").arg(i)));
@@ -1976,7 +1976,7 @@ void RadioTest::rollingSonicContextUsesPlayedMean()
     };
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"), {}, 0, -1, false,
                                                 QStringLiteral("album-seed"), QStringLiteral("song-seed"), 60.0, 0.0);
-    QRandomGenerator rng(7u);
+    std::mt19937_64 rng(7u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     session.notePlayed(resolvePathToTrack(QStringLiteral("/feed-a")));
@@ -2006,7 +2006,7 @@ void RadioTest::anchorlessInitialContextUsesScalarsAndEmbedding()
                       2000, -1, false, QStringLiteral("album-current"), QStringLiteral("song-current"),
                       120.0, 0.5, 1),
     };
-    QRandomGenerator rng(9u);
+    std::mt19937_64 rng(9u);
     RadioSession session(pool, {}, {{QStringLiteral("rock"), 1.0}}, 30, 1'000'000'000, &rng,
                          TrackScorer::defaultWeights(), embeddings);
     // Radio Shuffle remains anchorless, but registers the enriched current
@@ -2032,7 +2032,7 @@ void RadioTest::substitutedBestCopyFeedsRollingContext()
                       QStringLiteral("album-target"), QStringLiteral("song-target"), 100.0, 0.4),
     };
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"), {});
-    QRandomGenerator rng(9u);
+    std::mt19937_64 rng(9u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     // Force the dup pick, substituted by the resolver to a non-pool best copy.
@@ -2078,7 +2078,7 @@ void RadioTest::rollingAudioContextUsesSeedAndPlayedEmbeddings()
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"), {}, 0, -1, false,
                                                 QStringLiteral("album-seed"), QStringLiteral("song-seed"),
                                                 -1.0, -1.0, 1);
-    QRandomGenerator rng(8u);
+    std::mt19937_64 rng(8u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng,
                          TrackScorer::defaultWeights(), embeddings);
 
@@ -2100,7 +2100,7 @@ void RadioTest::reasonForNonEmptyOnPick()
                                                        {QStringLiteral("rock")}, 2000, 90, true)};
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(1u);
+    std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
@@ -2115,7 +2115,7 @@ void RadioTest::reasonComponentsRoundTripFromPick()
                                                        {QStringLiteral("rock")}, 2000, 90, true)};
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(1u);
+    std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
@@ -2134,7 +2134,7 @@ void RadioTest::resolvedPickStoresReasonUnderResolvedPath()
     };
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(1u);
+    std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QSet<QString> excludeBest{QStringLiteral("/best-copy.flac")};
@@ -2175,7 +2175,7 @@ void RadioTest::deferredResolutionAliasesWorkerPick()
     };
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(1u);
+    std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> workerPicks = session.nextTracks(1, {}, resolvePathToTrack);
@@ -2197,7 +2197,7 @@ void RadioTest::pickReasonsEnumeratesStoredComponents()
     };
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(1u);
+    std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(2, {}, resolvePathToTrack);
@@ -2290,7 +2290,7 @@ void RadioTest::setExplorationTakesEffectOnSubsequentPicks()
         makeCandidate(QStringLiteral("/b"), QStringLiteral("artist-b"), {}),
     };
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"), {});
-    QRandomGenerator rng(1u);
+    std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, /*exploration=*/0, 1'000'000'000, &rng);
 
     const QVector<Track> first = session.nextTracks(1, {}, resolvePathToTrack);
@@ -2325,7 +2325,7 @@ void RadioTest::batchOfFifteenRespectsThrottlesAndIsDistinct()
     }
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(2024u);
+    std::mt19937_64 rng(2024u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(15, {}, resolvePathToTrack);
@@ -2335,7 +2335,7 @@ void RadioTest::batchOfFifteenRespectsThrottlesAndIsDistinct()
         paths.push_back(pick.path);
     }
     std::reverse(pool.begin(), pool.end());
-    QRandomGenerator replayRng(2024u);
+    std::mt19937_64 replayRng(2024u);
     RadioSession replay(pool, {}, {}, seed, 30, 1'000'000'000, &replayRng);
     QStringList expectedPaths;
     for (const Track &pick : replay.nextTracks(15, {}, resolvePathToTrack)) expectedPaths.push_back(pick.path);
@@ -2372,12 +2372,12 @@ void RadioTest::movingBatchMatchesRepeatedSingles()
         {QStringLiteral("rock"), 2.0},
         {QStringLiteral("jazz"), 2.0},
     };
-    QRandomGenerator batchRng(2025u);
+    std::mt19937_64 batchRng(2025u);
     RadioSession batch(pool, {}, genreIdf, anchors, RadioSession::ContextMode::MovingContext,
                        30, 1'000'000'000, &batchRng);
     const QVector<Track> batchPicks = batch.nextTracks(6, {}, resolvePathToTrack);
 
-    QRandomGenerator singleRng(2025u);
+    std::mt19937_64 singleRng(2025u);
     RadioSession singles(pool, {}, genreIdf, anchors, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &singleRng);
     QVector<Track> singlePicks;
@@ -2399,12 +2399,12 @@ void RadioTest::movingPendingArtistThrottlePersistsAcrossCalls()
                                      -1, false, QStringLiteral("album%1\n%2").arg(artist).arg(i)));
     }
 
-    QRandomGenerator batchRng(2026u);
+    std::mt19937_64 batchRng(2026u);
     RadioSession batch(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                        30, 1'000'000'000, &batchRng);
     const QVector<Track> batchPicks = batch.nextTracks(8, {}, resolvePathToTrack);
 
-    QRandomGenerator singleRng(2026u);
+    std::mt19937_64 singleRng(2026u);
     RadioSession singles(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &singleRng);
     QVector<Track> singlePicks;
@@ -2424,7 +2424,7 @@ void RadioTest::retainPendingPathsReportsNoOpRemovalAndReorder()
         makeCandidate(QStringLiteral("/pending-b"), QStringLiteral("artist-b"), {QStringLiteral("rock")}),
         makeCandidate(QStringLiteral("/pending-c"), QStringLiteral("artist-c"), {QStringLiteral("rock")}),
     };
-    QRandomGenerator rng(37u);
+    std::mt19937_64 rng(37u);
     RadioSession session(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
     QCOMPARE(session.nextTracks(2, {}, resolvePathToTrack).size(), 2);
@@ -2458,8 +2458,8 @@ void RadioTest::movingConfirmationReplacesPendingContext()
         {QStringLiteral("rock"), 4.0},
         {QStringLiteral("jazz"), 4.0},
     };
-    QRandomGenerator confirmedRng(31u);
-    QRandomGenerator pendingRng(31u);
+    std::mt19937_64 confirmedRng(31u);
+    std::mt19937_64 pendingRng(31u);
     RadioSession confirmed(pool, {}, genreIdf, anchors, RadioSession::ContextMode::MovingContext,
                            30, 1'000'000'000, &confirmedRng);
     RadioSession pending(pool, {}, genreIdf, anchors, RadioSession::ContextMode::MovingContext,
@@ -2511,8 +2511,8 @@ void RadioTest::movingPendingInvalidationDoesNotConfirm()
         {QStringLiteral("rock"), 4.0},
         {QStringLiteral("jazz"), 4.0},
     };
-    QRandomGenerator retainedRng(32u);
-    QRandomGenerator invalidatedRng(32u);
+    std::mt19937_64 retainedRng(32u);
+    std::mt19937_64 invalidatedRng(32u);
     RadioSession retained(pool, {}, genreIdf, anchors, RadioSession::ContextMode::MovingContext,
                           30, 1'000'000'000, &retainedRng);
     RadioSession invalidated(pool, {}, genreIdf, anchors, RadioSession::ContextMode::MovingContext,
@@ -2552,7 +2552,7 @@ void RadioTest::movingConfirmedContextSurvivesPendingReconciliation()
         {QStringLiteral("rock"), 4.0},
         {QStringLiteral("jazz"), 4.0},
     };
-    QRandomGenerator rng(33u);
+    std::mt19937_64 rng(33u);
     RadioSession session(pool, {}, genreIdf, anchors, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
     const QSet<QString> holdFuture{QStringLiteral("/future")};
@@ -2624,7 +2624,7 @@ void RadioTest::movingWeightedContextUsesConfirmedFields()
             makeCandidate(QStringLiteral("/played-genre"), QStringLiteral("played"), {QStringLiteral("jazz")}),
             makeCandidate(QStringLiteral("/target-genre"), QStringLiteral("target"), {QStringLiteral("jazz")}),
         };
-        QRandomGenerator rng(1u);
+        std::mt19937_64 rng(1u);
         RadioSession session(pool, {}, {{QStringLiteral("jazz"), 2.0}}, {},
                              RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &rng);
         session.notePlayed(resolvePathToTrack(QStringLiteral("/played-genre")));
@@ -2638,7 +2638,7 @@ void RadioTest::movingWeightedContextUsesConfirmedFields()
             makeCandidate(QStringLiteral("/played-year"), QStringLiteral("played"), {}, 1990),
             makeCandidate(QStringLiteral("/target-year"), QStringLiteral("target"), {}, 1990),
         };
-        QRandomGenerator rng(2u);
+        std::mt19937_64 rng(2u);
         RadioSession session(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                              30, 1'000'000'000, &rng);
         session.notePlayed(resolvePathToTrack(QStringLiteral("/played-year")));
@@ -2654,7 +2654,7 @@ void RadioTest::movingWeightedContextUsesConfirmedFields()
             makeCandidate(QStringLiteral("/target-sonic"), QStringLiteral("target"), {}, 0, -1, false,
                           {}, {}, 120.0, 0.5),
         };
-        QRandomGenerator rng(3u);
+        std::mt19937_64 rng(3u);
         RadioSession session(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                              30, 1'000'000'000, &rng);
         session.notePlayed(resolvePathToTrack(QStringLiteral("/played-sonic")));
@@ -2676,7 +2676,7 @@ void RadioTest::movingWeightedContextUsesConfirmedFields()
             makeCandidate(QStringLiteral("/target-audio"), QStringLiteral("target"), {}, 0, -1, false,
                           {}, {}, -1.0, -1.0, 2),
         };
-        QRandomGenerator rng(4u);
+        std::mt19937_64 rng(4u);
         RadioSession session(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                              30, 1'000'000'000, &rng, TrackScorer::defaultWeights(), embeddings);
         session.notePlayed(resolvePathToTrack(QStringLiteral("/played-audio")));
@@ -2691,7 +2691,7 @@ void RadioTest::movingWeightedContextUsesDecayedFields()
     const auto historyState = [](const QVector<TrackScorer::Candidate> &history,
                                  const QHash<QString, double> &genreIdf,
                                  const QHash<qint64, QVector<float>> &embeddings) {
-        QRandomGenerator rng(501u);
+        std::mt19937_64 rng(501u);
         RadioSession session(history, {}, genreIdf, {}, RadioSession::ContextMode::MovingContext,
                              30, 1'000'000'000, &rng, TrackScorer::defaultWeights(), embeddings);
         session.notePlayed(resolvePathToTrack(history.at(0).path));
@@ -2702,7 +2702,7 @@ void RadioTest::movingWeightedContextUsesDecayedFields()
                                  const QHash<QString, double> &genreIdf,
                                  const QHash<qint64, QVector<float>> &embeddings,
                                  const QString &component) {
-        QRandomGenerator rng(502u);
+        std::mt19937_64 rng(502u);
         RadioSession session({std::move(target)}, {}, genreIdf, {},
                              RadioSession::ContextMode::MovingContext, 30, 1'000'000'000,
                              &rng, TrackScorer::defaultWeights(), embeddings);
@@ -2806,7 +2806,7 @@ void RadioTest::movingRestoredStateValidatesSnapshots()
     const TrackScorer::Candidate live = makeCandidate(
         QStringLiteral("/live"), QStringLiteral("live"), {QStringLiteral("live")}, 2020, 80, true,
         QStringLiteral("live\nalbum"), QStringLiteral("song:live"), 120.0, 0.5, 7);
-    QRandomGenerator rng(503u);
+    std::mt19937_64 rng(503u);
     RadioSession source({live}, {}, {{QStringLiteral("live"), 2.0}}, {},
                         RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &rng);
     source.notePlayed(resolvePathToTrack(live.path));
@@ -2869,7 +2869,7 @@ void RadioTest::movingRestoredStateValidatesSnapshots()
 
 void RadioTest::movingRestoredHistoryIsBounded()
 {
-    QRandomGenerator rng(504u);
+    std::mt19937_64 rng(504u);
     RadioSession session({}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
     QJsonObject state = session.constraintState();
@@ -2908,7 +2908,7 @@ void RadioTest::movingRestoredHistoryIsBounded()
 
 void RadioTest::movingRestoredConfirmedRowsFilterBeforeBound()
 {
-    QRandomGenerator rng(506u);
+    std::mt19937_64 rng(506u);
     RadioSession session({}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
     QJsonObject state = session.constraintState();
@@ -2948,7 +2948,7 @@ void RadioTest::movingRestoredConfirmedRowsFilterBeforeBound()
 
 void RadioTest::movingPendingOnlyGhostSnapshotIsRejected()
 {
-    QRandomGenerator rng(507u);
+    std::mt19937_64 rng(507u);
     RadioSession session({}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
     QJsonObject state = session.constraintState();
@@ -2984,7 +2984,7 @@ void RadioTest::movingAliasCollisionRejectsUnrelatedDestination()
     const TrackScorer::Candidate destination = makeCandidate(
         QStringLiteral("/alias-destination"), QStringLiteral("destination"), {QStringLiteral("jazz")}, 1990,
         -1, false, QStringLiteral("destination\nalbum"), QStringLiteral("song:destination"));
-    QRandomGenerator rng(508u);
+    std::mt19937_64 rng(508u);
     RadioSession session({source, destination}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
     QJsonObject state = session.constraintState();
@@ -3024,8 +3024,8 @@ void RadioTest::movingSinglePermanentVectorPreservesLegacySequence()
     }
     const TrackScorer::Candidate seed = makeCandidate(
         QStringLiteral("/legacy-seed"), QStringLiteral("legacy-seed"), {QStringLiteral("rock")}, 2000);
-    QRandomGenerator legacyRng(505u);
-    QRandomGenerator vectorRng(505u);
+    std::mt19937_64 legacyRng(505u);
+    std::mt19937_64 vectorRng(505u);
     RadioSession legacy(pool, {}, {{QStringLiteral("rock"), 2.0}}, seed,
                         30, 1'000'000'000, &legacyRng);
     RadioSession vector(pool, {}, {{QStringLiteral("rock"), 2.0}}, {seed},
@@ -3034,7 +3034,7 @@ void RadioTest::movingSinglePermanentVectorPreservesLegacySequence()
 
     QCOMPARE(trackPaths(legacy.nextTracks(5, {}, resolvePathToTrack)),
              trackPaths(vector.nextTracks(5, {}, resolvePathToTrack)));
-    QCOMPARE(legacyRng.generate64(), vectorRng.generate64());
+    QCOMPARE(legacyRng(), vectorRng());
     const QJsonObject legacyState = legacy.constraintState();
     QVERIFY(!legacyState.contains(QStringLiteral("pendingPaths")));
     QVERIFY(!legacyState.contains(QStringLiteral("rngState")));
@@ -3052,8 +3052,8 @@ void RadioTest::movingAnchorsRoundRobinIsReproducible()
         makeCandidate(QStringLiteral("/anchor1"), QStringLiteral("anchor1"), {}),
         makeCandidate(QStringLiteral("/anchor2"), QStringLiteral("anchor2"), {}),
     };
-    QRandomGenerator rngA(34u);
-    QRandomGenerator rngB(34u);
+    std::mt19937_64 rngA(34u);
+    std::mt19937_64 rngB(34u);
     RadioSession first(pool, {}, {}, anchors, RadioSession::ContextMode::MovingContext,
                        30, 1'000'000'000, &rngA);
     RadioSession second(pool, {}, {}, anchors, RadioSession::ContextMode::MovingContext,
@@ -3119,7 +3119,7 @@ void RadioTest::multiAnchorSchedulingAndExclusion()
                                           {QStringLiteral("jazz"), 4.0}};
 
     const auto checkMode = [&](RadioSession::ContextMode mode) {
-        QRandomGenerator rng(77u);
+        std::mt19937_64 rng(77u);
         RadioSession session(pool, {}, genreIdf, anchors, mode, 30, 1'000'000'000, &rng);
         const QVector<Track> picks = session.nextTracks(2, {}, resolvePathToTrack);
         QCOMPARE(picks.size(), 2);
@@ -3158,8 +3158,8 @@ void RadioTest::movingConstraintStateRoundTrips()
         {QStringLiteral("genre0"), 2.0},
         {QStringLiteral("genre1"), 2.0},
     };
-    QRandomGenerator originalRng(35u);
-    QRandomGenerator restoredRng(35u);
+    std::mt19937_64 originalRng(35u);
+    std::mt19937_64 restoredRng(35u);
     RadioSession original(pool, {}, genreIdf, anchors, RadioSession::ContextMode::MovingContext,
                           30, 1'000'000'000, &originalRng);
     RadioSession restored(pool, {}, genreIdf, anchors, RadioSession::ContextMode::MovingContext,
@@ -3199,7 +3199,7 @@ void RadioTest::movingStateRestoresAliasesAndRngAcrossReorderedAnchors()
         makeCandidate(QStringLiteral("/restore-anchor1"), QStringLiteral("anchor1"), {}),
         makeCandidate(QStringLiteral("/restore-anchor2"), QStringLiteral("anchor2"), {}),
     };
-    QRandomGenerator originalRng(88u);
+    std::mt19937_64 originalRng(88u);
     RadioSession original(pool, {}, {}, anchors, RadioSession::ContextMode::MovingContext,
                           30, 1'000'000'000, &originalRng);
     QCOMPARE(original.nextTracks(1, {}, resolvePathToTrack).size(), 1);
@@ -3208,8 +3208,8 @@ void RadioTest::movingStateRestoresAliasesAndRngAcrossReorderedAnchors()
     QVERIFY(state.value(QStringLiteral("anchorRoundOrder")).toArray().first().isString());
 
     const QVector<TrackScorer::Candidate> reordered{anchors.at(2), anchors.at(0), anchors.at(1)};
-    QRandomGenerator restoredRng(999u);
-    restoredRng.generate64();
+    std::mt19937_64 restoredRng(999u);
+    (void)restoredRng();
     RadioSession restored(pool, {}, {}, reordered, RadioSession::ContextMode::MovingContext,
                           30, 1'000'000'000, &restoredRng);
 
@@ -3231,7 +3231,7 @@ void RadioTest::movingUnresolvedAttemptsDoNotRecordState()
         makeCandidate(QStringLiteral("/unresolved-anchor0"), QStringLiteral("anchor0"), {}),
         makeCandidate(QStringLiteral("/unresolved-anchor1"), QStringLiteral("anchor1"), {}),
     };
-    QRandomGenerator rng(90u);
+    std::mt19937_64 rng(90u);
     RadioSession session(pool, {}, {}, anchors, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
     QStringList attempts;
@@ -3258,7 +3258,7 @@ void RadioTest::movingUnresolvedAttemptsDoNotRecordState()
                                           QStringLiteral("same-album-artist%1").arg(i), {}, 2000,
                                           -1, false, QStringLiteral("same-album")));
     }
-    QRandomGenerator albumRng(91u);
+    std::mt19937_64 albumRng(91u);
     RadioSession albumSession(sameAlbum, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                               30, 1'000'000'000, &albumRng);
     int albumAttempts = 0;
@@ -3318,7 +3318,7 @@ void RadioTest::movingAliasRewritesPendingIdentity()
         QStringLiteral("/target-rock"), QStringLiteral("target-rock"), {QStringLiteral("rock")});
     const TrackScorer::Candidate targetJazz = makeCandidate(
         QStringLiteral("/target-jazz"), QStringLiteral("target-jazz"), {QStringLiteral("jazz")});
-    QRandomGenerator scoringRng(92u);
+    std::mt19937_64 scoringRng(92u);
     RadioSession scoring({pool.first(), targetRock, targetJazz}, {},
                          {{QStringLiteral("rock"), 4.0}, {QStringLiteral("jazz"), 4.0}}, {},
                          RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &scoringRng);
@@ -3397,14 +3397,14 @@ void RadioTest::anchorlessSessionDriftsFromPlayedContext()
     };
     const QHash<QString, double> genreIdf{{QStringLiteral("rock"), 2.0}};
 
-    QRandomGenerator rngA(44u);
+    std::mt19937_64 rngA(44u);
     RadioSession noContext(buildPool(), {}, genreIdf, 30, 1'000'000'000, &rngA);
     const QVector<Track> before = noContext.nextTracks(1, {}, resolvePathToTrack);
     QCOMPARE(before.size(), 1);
     QVERIFY2(!noContext.reasonFor(before.first().path).contains(QStringLiteral("genre")),
              "anchorless session had genre context before notePlayed");
 
-    QRandomGenerator rngB(44u);
+    std::mt19937_64 rngB(44u);
     RadioSession drifted(buildPool(), {}, genreIdf, 30, 1'000'000'000, &rngB);
     drifted.notePlayed(resolvePathToTrack(QStringLiteral("/feed")));
     const QVector<Track> after = drifted.nextTracks(1, {}, resolvePathToTrack);
@@ -3422,7 +3422,7 @@ void RadioTest::syntheticArtistSeedThrottlesSeedArtistAndIsNotPickable()
     };
     TrackScorer::Candidate seed = ArtistRadio::syntheticSeedCandidate(
         QStringLiteral("Seed Artist"), {QStringLiteral("rock")}, 2000);
-    QRandomGenerator rng(7u);
+    std::mt19937_64 rng(7u);
     RadioSession session(pool, {}, {{QStringLiteral("rock"), 2.0}}, seed, 30, 1'000'000'000, &rng);
 
     const QVector<Track> picks = session.nextTracks(2, {}, resolvePathToTrack);
@@ -4589,7 +4589,7 @@ void RadioTest::artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsE
     const TrackScorer::Candidate singleRepSeed = ArtistRadio::syntheticSeedCandidate(
         QStringLiteral("Contrast Artist"), {QStringLiteral("rock")}, 2000, 10);
     {
-        QRandomGenerator rng(12345u);
+        std::mt19937_64 rng(12345u);
         RadioSession control(pool, {}, genreIdf, singleRepSeed, /*exploration=*/0, 1'700'000'000,
                              &rng, TrackScorer::defaultWeights(), embeddings);
         const QVector<Track> picks = control.nextTracks(2, {}, resolvePathToTrack);
@@ -4611,7 +4611,7 @@ void RadioTest::artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsE
     // Pinned mode: core-match scores decisively higher than outlier-match, and
     // Contrast Artist's other track remains eligible once artist throttling clears.
     {
-        QRandomGenerator rng(12345u);
+        std::mt19937_64 rng(12345u);
         RadioSession pinned(pool, {}, genreIdf, multiSeed, /*exploration=*/0, 1'700'000'000,
                             &rng, TrackScorer::defaultWeights(), embeddings);
         const QVector<Track> picks = pinned.nextTracks(5, {}, resolvePathToTrack);
@@ -4627,7 +4627,7 @@ void RadioTest::artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsE
 
     // Drift (MovingContext) mode: core-match likewise gets the multi-recording centroid audio score.
     {
-        QRandomGenerator rng(12345u);
+        std::mt19937_64 rng(12345u);
         RadioSession drift(pool, {}, genreIdf, QVector<TrackScorer::Candidate>{multiSeed},
                            RadioSession::ContextMode::MovingContext, /*exploration=*/0, 1'700'000'000,
                            &rng, TrackScorer::defaultWeights(), embeddings);
@@ -5051,7 +5051,7 @@ void RadioTest::radioSessionThrottlesMultiArtistTokens()
         makeCand(QStringLiteral("/other.flac"), QStringLiteral("Artist D"), QStringLiteral("D1")),
     };
     const QHash<QString, double> idf{{QStringLiteral("electronic"), 2.0}};
-    QRandomGenerator rng(77);
+    std::mt19937_64 rng(77);
     RadioSession session(pool, {}, idf, seed, /*exploration=*/0, 1'700'000'000, &rng);
     const QVector<Track> picks = session.nextTracks(1, {}, [](const QString &path) {
         Track t;
@@ -5082,7 +5082,7 @@ void RadioTest::radioSessionUnifiesAlbumGroupCapWithReleaseGroupMbid()
         makeCand(QStringLiteral("/t3.flac"), QStringLiteral("Artist 3"), QStringLiteral("Album (Remaster)")),
     };
     const QHash<QString, double> idf{{QStringLiteral("jazz"), 2.0}};
-    QRandomGenerator rng(99);
+    std::mt19937_64 rng(99);
     RadioSession session(pool, {}, idf, /*exploration=*/0, 1'700'000'000, &rng);
 
     // Note the seed track with the same releaseGroupId (different album title);
@@ -5123,7 +5123,7 @@ void RadioTest::radioSessionBoltzmannExplorationScalesWindowAndSpread()
     QSet<QString> lowExpPicks;
     QSet<QString> highExpPicks;
     for (quint32 seed = 1; seed <= 80; ++seed) {
-        QRandomGenerator rngLow(seed);
+        std::mt19937_64 rngLow(seed);
         RadioSession lowSession(pool, {}, idf, /*exploration=*/0, 1'700'000'000, &rngLow);
         const auto lowPick = lowSession.nextTracks(1, {}, [](const QString &p) {
             Track t; t.path = p; return t;
@@ -5131,7 +5131,7 @@ void RadioTest::radioSessionBoltzmannExplorationScalesWindowAndSpread()
         QCOMPARE(lowPick.size(), 1);
         lowExpPicks.insert(lowPick.first().path);
 
-        QRandomGenerator rngHigh(seed);
+        std::mt19937_64 rngHigh(seed);
         RadioSession highSession(pool, {}, idf, /*exploration=*/100, 1'700'000'000, &rngHigh);
         const auto highPick = highSession.nextTracks(1, {}, [](const QString &p) {
             Track t; t.path = p; return t;
@@ -5193,7 +5193,7 @@ void RadioTest::radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossD
         return t;
     };
 
-    QRandomGenerator batchRng(20261128);
+    std::mt19937_64 batchRng(20261128);
     RadioSession batchSession(pool, affinities, idf, seed, /*exploration=*/30, 1'700'000'000,
                               &batchRng, TrackScorer::defaultWeights(), {}, decay);
     const QVector<Track> batchPicks = batchSession.nextTracks(8, {}, resolve);

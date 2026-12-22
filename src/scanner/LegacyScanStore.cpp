@@ -6,7 +6,7 @@
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
 
-#include <QUuid>
+#include "native/Crypto.h"
 
 LegacyScanStore::LegacyScanStore(StoreFile library, Database &database, StoreFile playlists)
     : m_library(std::move(library)), m_database(database), m_playlists(std::move(playlists))
@@ -57,7 +57,7 @@ void LegacyScanStore::clearPendingFill(std::function<void(bool ok, QString error
 
 std::expected<QHash<QString, TrackFingerprint>, QString> LegacyScanStore::fingerprints(const QString &root) const
 {
-    Database reader(QStringLiteral("scan-fingerprints-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    Database reader(QStringLiteral("scan-fingerprints-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
     if (!reader.openReadOnly(m_library.path())) return std::unexpected(reader.lastError());
     auto selected = reader.trackFingerprints(root);
     if (selected) selected->remove(root);

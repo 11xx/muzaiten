@@ -5,9 +5,9 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 
+#include <QJsonObject>
 #include <QObject>
 #include <QPointer>
-#include <QVariantMap>
 
 #include <initializer_list>
 #include <memory>
@@ -32,7 +32,7 @@ public:
     QString serviceName() const;
 
     QString playbackStatus() const;
-    QVariantMap metadata() const;
+    QJsonObject metadata() const;
     QString currentTrackJson() const;
     QString currentTrackJson(PlaybackBackend::State state) const;
     double volume() const;
@@ -56,7 +56,7 @@ public:
     void setQueueCapabilities(bool canGoPrevious, bool canGoNext, bool canPlay);
     void setRepeatMode(RepeatMode mode);
     void setShuffleMode(ShuffleMode mode);
-    void setArtworkUrl(const QUrl &url);
+    void setArtworkUrl(const QString &url);
 
 signals:
     void raiseRequested();
@@ -77,7 +77,7 @@ private:
 
     void emitPropertiesChanged(const char *interfaceName, std::initializer_list<const char *> names);
     void emitSeeked(qlonglong positionUsec);
-    QVariantMap buildMetadata(const Track &track) const;
+    QJsonObject buildMetadata(const Track &track) const;
 
     QString trackObjectPath(const Track &track) const;
 
@@ -99,5 +99,5 @@ private:
     bool m_canPlay = false;
     RepeatMode m_repeatMode = RepeatMode::Off;
     ShuffleMode m_shuffleMode = ShuffleMode::Off;
-    QUrl m_artworkUrl;
+    QString m_artworkUrl;
 };

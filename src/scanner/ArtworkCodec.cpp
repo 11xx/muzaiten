@@ -1,10 +1,9 @@
 #include "scanner/ArtworkCodec.h"
 
+#include "native/BinaryStream.h"
 #include "native/Fs.h"
-
-#include <QLoggingCategory>
-#include <QScopeGuard>
-#include <QtEndian>
+#include "native/Log.h"
+#include "native/ScopeGuard.h"
 
 #include <filesystem>
 #include <string>
@@ -326,7 +325,7 @@ ArtworkImage decodeJpeg(QByteArrayView data, int maxDim)
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = jpegErrorExit;
     jerr.pub.output_message = jpegOutputMessage;
-    const auto cleanup = qScopeGuard([&] { jpeg_destroy_decompress(&cinfo); });
+    const auto cleanup = muzaiten::native::makeScopeGuard([&] { jpeg_destroy_decompress(&cinfo); });
 
     ArtworkImage out;
     QByteArray cmykRow;
@@ -347,7 +346,7 @@ ArtworkImage decodeWebp(QByteArrayView data, int maxDim)
     if (!WebPInitDecoderConfig(&config)) {
         return {};
     }
-    const auto cleanup = qScopeGuard([&] { WebPFreeDecBuffer(&config.output); });
+    const auto cleanup = muzaiten::native::makeScopeGuard([&] { WebPFreeDecBuffer(&config.output); });
 
     const auto *bytes = reinterpret_cast<const uint8_t *>(data.data());
     const auto size = static_cast<size_t>(data.size());
@@ -362,9 +361,9 @@ ArtworkImage decodeWebp(QByteArrayView data, int maxDim)
     int outW = config.input.width;
     int outH = config.input.height;
     if (maxDim > 0 && (outW > maxDim || outH > maxDim)) {
-        const QSize scaled = QSize(outW, outH).scaled(maxDim, maxDim, Qt::KeepAspectRatio);
-        outW = std::max(1, scaled.width());
-        outH = std::max(1, scaled.height());
+        const ArtworkSize scaled = ArtworkSize{outW, outH}.scaledKeepingAspect(maxDim, maxDim);
+        outW = std::max(1, scaled.width);
+        outH = std::max(1, scaled.height);
         config.options.use_scaling = 1;
         config.options.scaled_width = outW;
         config.options.scaled_height = outH;
@@ -491,7 +490,7 @@ void warnJxlUnavailableOnce()
             "JPEG XL artwork could not be decoded because %1 is unavailable on this system. "
             "Rebuild Muzaiten against the installed libjxl to restore JPEG XL support.")
             .arg(QStringLiteral(MUZAITEN_JXL_SONAME));
-        qWarning().noquote() << msg;
+        muzaiten::native::logWarn(msg.toStdString());
         std::function<void(const QString &)> handler;
         {
             std::lock_guard<std::mutex> lock(warningHandlerMutex());
@@ -519,7 +518,7 @@ ArtworkImage decodeJxl(QByteArrayView data)
     if (!dec) {
         return {};
     }
-    const auto cleanup = qScopeGuard([&] { jxl->decoderDestroy(dec); });
+    const auto cleanup = muzaiten::native::makeScopeGuard([&] { jxl->decoderDestroy(dec); });
 
     if (jxl->setUnpremultiplyAlpha(dec, JXL_TRUE) != JXL_DEC_SUCCESS) {
         return {};
@@ -608,16 +607,16 @@ ArtworkImage decodeBmp(QByteArrayView data)
         return {};
     }
     const auto *raw = data.data();
-    const quint32 pixelOffset = qFromLittleEndian<quint32>(raw + 10);
-    const quint32 dibSize = qFromLittleEndian<quint32>(raw + 14);
+    const quint32 pixelOffset = muzaiten::native::readLe32(raw + 10);
+    const quint32 dibSize = muzaiten::native::readLe32(raw + 14);
     if (dibSize < 40 || static_cast<quint64>(dibSize) + 14 > static_cast<quint64>(data.size())) {
         return {};
     }
-    const qint32 rawWidth = qFromLittleEndian<qint32>(raw + 18);
-    const qint32 rawHeight = qFromLittleEndian<qint32>(raw + 22);
-    const quint16 planes = qFromLittleEndian<quint16>(raw + 26);
-    const quint16 bitCount = qFromLittleEndian<quint16>(raw + 28);
-    const quint32 compression = qFromLittleEndian<quint32>(raw + 30);
+    const qint32 rawWidth = static_cast<qint32>(muzaiten::native::readLe32(raw + 18));
+    const qint32 rawHeight = static_cast<qint32>(muzaiten::native::readLe32(raw + 22));
+    const quint16 planes = muzaiten::native::readLe16(raw + 26);
+    const quint16 bitCount = muzaiten::native::readLe16(raw + 28);
+    const quint32 compression = muzaiten::native::readLe32(raw + 30);
 
     if (planes != 1 || rawWidth <= 0 || rawHeight == 0 || rawHeight == std::numeric_limits<qint32>::min()) {
         return {};
@@ -685,16 +684,16 @@ ArtworkImage decodeBmp(QByteArrayView data)
         if (maskEnd > static_cast<quint64>(data.size())) {
             return {};
         }
-        rMask = qFromLittleEndian<quint32>(raw + 54);
-        gMask = qFromLittleEndian<quint32>(raw + 58);
-        bMask = qFromLittleEndian<quint32>(raw + 62);
-        aMask = (dibSize >= 56) ? qFromLittleEndian<quint32>(raw + 66) : 0U;
+        rMask = muzaiten::native::readLe32(raw + 54);
+        gMask = muzaiten::native::readLe32(raw + 58);
+        bMask = muzaiten::native::readLe32(raw + 62);
+        aMask = (dibSize >= 56) ? muzaiten::native::readLe32(raw + 66) : 0U;
         explicitAlphaMask = (aMask != 0U);
         if (rMask == 0U || gMask == 0U || bMask == 0U) {
             return {};
         }
     } else if (dibSize >= 108) {
-        aMask = qFromLittleEndian<quint32>(raw + 66);
+        aMask = muzaiten::native::readLe32(raw + 66);
         explicitAlphaMask = (aMask != 0U);
     }
 
@@ -722,7 +721,7 @@ ArtworkImage decodeBmp(QByteArrayView data)
             }
         } else {
             for (int x = 0; x < width; ++x) {
-                const quint32 pixel = qFromLittleEndian<quint32>(src + x * 4);
+                const quint32 pixel = muzaiten::native::readLe32(src + x * 4);
                 const uchar a = explicitAlphaMask ? extractMaskedChannel(pixel, aMask) : 255;
                 if (a != 0) anyNonZeroAlpha = true;
                 dst[x * 4 + 0] = extractMaskedChannel(pixel, rMask);
@@ -829,7 +828,7 @@ ArtworkImage decodeTiff(QByteArrayView data)
     if (!opts) {
         return {};
     }
-    const auto freeOpts = qScopeGuard([&] { TIFFOpenOptionsFree(opts); });
+    const auto freeOpts = muzaiten::native::makeScopeGuard([&] { TIFFOpenOptionsFree(opts); });
     TIFFOpenOptionsSetErrorHandlerExtR(opts, tiffSilentHandler, nullptr);
     TIFFOpenOptionsSetWarningHandlerExtR(opts, tiffSilentHandler, nullptr);
     TIFFOpenOptionsSetMaxSingleMemAlloc(opts, static_cast<tmsize_t>(kMaxDecodePixelBytes));
@@ -843,7 +842,7 @@ ArtworkImage decodeTiff(QByteArrayView data)
     if (!tif) {
         return {};
     }
-    const auto closeTif = qScopeGuard([&] { TIFFClose(tif); });
+    const auto closeTif = muzaiten::native::makeScopeGuard([&] { TIFFClose(tif); });
 
     uint32_t w = 0;
     uint32_t h = 0;
@@ -908,7 +907,7 @@ ArtworkImage decodeGif(QByteArrayView data)
     if (!gif) {
         return {};
     }
-    const auto cleanup = qScopeGuard([&] {
+    const auto cleanup = muzaiten::native::makeScopeGuard([&] {
         int closeError = 0;
         DGifCloseFile(gif, &closeError);
     });
@@ -1306,7 +1305,7 @@ const QSet<QString> &supportedImageExtensions()
     return extensions;
 }
 
-std::optional<QSize> decodePngSize(QByteArrayView png)
+std::optional<ArtworkSize> decodePngSize(QByteArrayView png)
 {
     if (png.size() < 33) {
         return std::nullopt;
@@ -1315,18 +1314,18 @@ std::optional<QSize> decodePngSize(QByteArrayView png)
     if (std::memcmp(png.data(), kPngSig, 8) != 0) {
         return std::nullopt;
     }
-    const quint32 ihdrLen = qFromBigEndian<quint32>(png.data() + 8);
+    const quint32 ihdrLen = muzaiten::native::readBe32(png.data() + 8);
     if (ihdrLen != 13 || std::memcmp(png.data() + 12, "IHDR", 4) != 0) {
         return std::nullopt;
     }
-    const quint32 w = qFromBigEndian<quint32>(png.data() + 16);
-    const quint32 h = qFromBigEndian<quint32>(png.data() + 20);
+    const quint32 w = muzaiten::native::readBe32(png.data() + 16);
+    const quint32 h = muzaiten::native::readBe32(png.data() + 20);
     if (w == 0 || h == 0
         || w > static_cast<quint32>(std::numeric_limits<int>::max())
         || h > static_cast<quint32>(std::numeric_limits<int>::max())) {
         return std::nullopt;
     }
-    return QSize(static_cast<int>(w), static_cast<int>(h));
+    return ArtworkSize{static_cast<int>(w), static_cast<int>(h)};
 }
 
 ArtworkImage decodePng(QByteArrayView data)
@@ -1340,7 +1339,7 @@ ArtworkImage decodePng(QByteArrayView data)
         return {};
     }
     png_infop info = png_create_info_struct(png);
-    const auto cleanup = qScopeGuard([&] { png_destroy_read_struct(&png, &info, nullptr); });
+    const auto cleanup = muzaiten::native::makeScopeGuard([&] { png_destroy_read_struct(&png, &info, nullptr); });
     if (!info) {
         return {};
     }
@@ -1372,7 +1371,7 @@ QByteArray encodePng(const ArtworkImage &image)
         return {};
     }
     png_infop info = png_create_info_struct(png);
-    const auto cleanup = qScopeGuard([&] { png_destroy_write_struct(&png, &info); });
+    const auto cleanup = muzaiten::native::makeScopeGuard([&] { png_destroy_write_struct(&png, &info); });
     if (!info) {
         return {};
     }
@@ -1469,9 +1468,9 @@ ArtworkImage squareArt(const ArtworkImage &source, int artSize)
     if (source.isNull() || artSize <= 0) {
         return {};
     }
-    const QSize fit = QSize(source.width, source.height).scaled(artSize, artSize, Qt::KeepAspectRatio);
-    const int scaledW = std::max(1, fit.width());
-    const int scaledH = std::max(1, fit.height());
+    const ArtworkSize fit = ArtworkSize{source.width, source.height}.scaledKeepingAspect(artSize, artSize);
+    const int scaledW = std::max(1, fit.width);
+    const int scaledH = std::max(1, fit.height);
     const bool fillsSquare = (scaledW == artSize && scaledH == artSize);
     const int left = (artSize - scaledW) / 2;
     const int top = (artSize - scaledH) / 2;

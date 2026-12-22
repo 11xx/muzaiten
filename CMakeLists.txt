@@ -810,6 +810,7 @@ add_library(muzaiten_native STATIC
     src/native/EventLoop.cpp
     src/native/Fs.cpp
     src/native/HttpClient.cpp
+    src/native/Log.cpp
     src/native/NetAddr.cpp
     src/native/Process.cpp
     src/native/Sockets.cpp
@@ -1073,12 +1074,30 @@ muzaiten_require_headless(muzaiten_artwork "")
 set_source_files_properties(src/extensions/ExtensionSecrets.cpp PROPERTIES
     SKIP_PRECOMPILE_HEADERS ON
 )
-add_library(muzaiten_runtime STATIC ${MUZAITEN_RUNTIME_SOURCES})
+set(MUZAITEN_RELEASE_WORKER_EMBED "${CMAKE_CURRENT_BINARY_DIR}/generated/ExtensionReleaseWorkerEmbed.cpp")
+add_custom_command(
+    OUTPUT "${MUZAITEN_RELEASE_WORKER_EMBED}"
+    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_file.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/extensions/release_worker.py"
+        "${MUZAITEN_RELEASE_WORKER_EMBED}"
+        "muzaiten::extensions"
+        "embeddedExtensionReleaseWorker"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/extensions/release_worker.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_file.py"
+    VERBATIM
+)
+set_source_files_properties("${MUZAITEN_RELEASE_WORKER_EMBED}" PROPERTIES
+    SKIP_PRECOMPILE_HEADERS ON
+    SKIP_AUTOMOC ON
+)
+add_library(muzaiten_runtime STATIC
+    ${MUZAITEN_RUNTIME_SOURCES}
+    "${MUZAITEN_RELEASE_WORKER_EMBED}"
+)
 set_target_properties(muzaiten_runtime PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_runtime)
 muzaiten_use_qt_pch(muzaiten_runtime)
-qt_add_resources(muzaiten_runtime extension_release_worker PREFIX "/release"
-    BASE src/extensions FILES src/extensions/release_worker.py)
 target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_artwork
     muzaiten_artwork_engine

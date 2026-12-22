@@ -4,8 +4,8 @@
 
 #include "core/FoldKey.h"
 #include "native/Fs.h"
+#include "native/Log.h"
 
-#include <QLoggingCategory>
 #include <QMetaObject>
 #include <QSet>
 #include <QTimer>
@@ -14,8 +14,6 @@
 #include <chrono>
 #include <string>
 #include <string_view>
-
-Q_LOGGING_CATEGORY(scrobbleBackfillLog, "muzaiten.backfill")
 
 namespace {
 
@@ -440,8 +438,9 @@ void ScrobbleBackfill::handleListenBrainzPage(const muzaiten::native::HttpRespon
             if (m_rateLimitRetries < kMaxRateLimitRetries) {
                 ++m_rateLimitRetries;
                 const int delay = std::max(nextDelay, 15 * 1000);
-                qCWarning(scrobbleBackfillLog)
-                    << "ListenBrainz rate-limited the import (HTTP 429); waiting" << delay / 1000 << "s";
+                muzaiten::native::logWarn("muzaiten.backfill",
+                    muzaiten::native::formatLogString(
+                        "ListenBrainz rate-limited the import (HTTP 429); waiting %d s", delay / 1000));
                 m_timer->start(delay);
                 return;
             }
@@ -453,9 +452,10 @@ void ScrobbleBackfill::handleListenBrainzPage(const muzaiten::native::HttpRespon
         // Persist the cursor so the next run resumes; retry with backoff first.
         if (m_pageRetries < kMaxPageRetries) {
             const int delay = retryDelayMs(m_pageRetries++);
-            qCWarning(scrobbleBackfillLog).nospace()
-                << "ListenBrainz page failed (HTTP " << httpStatus << ", " << errorText
-                << "); retry in " << delay << " ms";
+            muzaiten::native::logWarn("muzaiten.backfill",
+                muzaiten::native::formatLogString(
+                    "ListenBrainz page failed (HTTP %d, %s); retry in %d ms",
+                    httpStatus, qPrintable(errorText), delay));
             m_timer->start(delay);
             return;
         }
@@ -647,9 +647,10 @@ void ScrobbleBackfill::handleLastFmPage(const muzaiten::native::HttpResponse &re
         }
         if (m_pageRetries < kMaxPageRetries) {
             const int delay = retryDelayMs(m_pageRetries++);
-            qCWarning(scrobbleBackfillLog).nospace()
-                << "Last.fm page failed (HTTP " << httpStatus << ", " << errorText
-                << "); retry in " << delay << " ms";
+            muzaiten::native::logWarn("muzaiten.backfill",
+                muzaiten::native::formatLogString(
+                    "Last.fm page failed (HTTP %d, %s); retry in %d ms",
+                    httpStatus, qPrintable(errorText), delay));
             m_timer->start(delay);
             return;
         }

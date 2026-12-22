@@ -17,6 +17,7 @@
 #include "musicdata/TypeId.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
+#include "native/ScopeGuard.h"
 #include "runtime/LocalCatalogue.h"
 #include "scanner/TagReader.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
@@ -25,9 +26,7 @@
 #include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QScopeGuard>
 #include <QSet>
-#include <QVariant>
 
 #include <algorithm>
 #include <array>
@@ -1915,7 +1914,7 @@ bool PlaybackWitnesses::visitOriginal(CoreStore &core, std::string_view recordin
             if (!stmt) return false;
             stmt->bindText(1, file);
             stmt->bindText(2, recording);
-            const auto reset = qScopeGuard([stmt] { stmt->reset(); });
+            const auto reset = muzaiten::native::makeScopeGuard([stmt] { stmt->reset(); });
             if (!stmt->next()) return false;
             const auto path = std::string(stmt->text(0));
             if (!pathEnabled(path, roots)) return false;
@@ -2188,7 +2187,7 @@ void publishRelinks(const std::filesystem::path &state, const RelinkPreview &pre
         fail(CoreErrorCode::Storage, "Cannot stage reviewed playback witnesses");
     }
     bool keepStaged = false;
-    const auto cleanupStage = qScopeGuard([&] {
+    const auto cleanupStage = muzaiten::native::makeScopeGuard([&] {
         ::close(stageFd);
         if (!keepStaged) ::unlink(stageTemplate.c_str());
     });

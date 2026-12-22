@@ -92,9 +92,14 @@
 #include "native/Crypto.h"
 #include "native/Fs.h"
 
+#include "native/Log.h"
+#include "native/ScopeGuard.h"
+#include "native/Url.h"
+#include "native/Utf8.h"
+#include "native/Xml.h"
+
 #include <QJsonDocument>
 #include <QPointer>
-#include <QScopeGuard>
 #include <QThread>
 #include <QTimer>
 #include <QSocketNotifier>
@@ -102,8 +107,6 @@
 #include <pthread.h>
 #include <set>
 #include <sys/resource.h>
-#include <QUrl>
-#include <QXmlStreamReader>
 
 #include <algorithm>
 #include <atomic>

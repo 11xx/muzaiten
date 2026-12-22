@@ -293,7 +293,7 @@ private slots:
         service.setQueueCapabilities(true, true, true);
         service.setRepeatMode(RepeatMode::All);
         service.setShuffleMode(ShuffleMode::Queue);
-        service.setArtworkUrl(QUrl(u"file:///tmp/cover.jpg"_s));
+        service.setArtworkUrl(u"file:///tmp/cover.jpg"_s);
         drainClientSignals();
 
         QVERIFY(!capture.changedInterfaces.empty());

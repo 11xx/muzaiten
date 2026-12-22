@@ -46,6 +46,7 @@
 #include "NativeTestSockets.h"
 #include <QTemporaryDir>
 #include <QThreadPool>
+#include <QElapsedTimer>
 #include <QTest>
 #include <QUuid>
 
@@ -93,7 +94,7 @@ public:
     explicit FakeBackend(QObject *parent = nullptr) : PlaybackBackend(parent) {}
     void setProfile(const PlaybackProfile &) override {}
     void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
-    void play(const QUrl &url) override
+    void play(const QString &url) override
     {
         noteTransportRequest();
         m_current = url;
@@ -103,7 +104,7 @@ public:
         setState(State::Playing);
         emit positionChanged(0);
     }
-    void loadPaused(const QUrl &url) override
+    void loadPaused(const QString &url) override
     {
         noteTransportRequest();
         m_current = url;
@@ -112,11 +113,11 @@ public:
         playUrls.append(url);
         setState(State::Paused);
     }
-    void prepareNext(const QUrl &url) override
+    void prepareNext(const QString &url) override
     {
         m_prepared = url;
     }
-    void setServiceStreamInfo(const QUrl &, const ServiceStreamInfo &info) override
+    void setServiceStreamInfo(const QString &, const ServiceStreamInfo &info) override
     {
         if (allowServiceHandoff && info.readFinished) info.readFinished();
     }
@@ -135,7 +136,7 @@ public:
         m_armedGeneration = 0;
         m_armedAttempt = 0;
     }
-    void prepareServiceOpening(const QUrl &url, const ServiceStreamInfo &info, bool) override
+    void prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool) override
     {
         if (allowServiceHandoff) {
             m_preparedOpeningUrl = url;
@@ -144,7 +145,7 @@ public:
             if (!info.openingKey.isEmpty()) emit serviceOpeningReady(info.openingKey);
         }
     }
-    bool preparedServiceOpeningUsable(const QUrl &url, const QString &openingKey) const override
+    bool preparedServiceOpeningUsable(const QString &url, const QString &openingKey) const override
     {
         return allowServiceHandoff && url == m_preparedOpeningUrl
             && (openingKey.isEmpty() || openingKey == m_preparedOpeningKey);
@@ -206,11 +207,11 @@ public:
     }
     void triggerNaturalEnd() { emit finished(); }
 
-    QUrl m_current;
-    QUrl m_prepared;
-    QUrl m_preparedOpeningUrl;
+    QString m_current;
+    QString m_prepared;
+    QString m_preparedOpeningUrl;
     QString m_preparedOpeningKey;
-    QVector<QUrl> playUrls;
+    QVector<QString> playUrls;
     QVector<qint64> seeks;
     State m_state = State::Stopped;
     bool m_hasSource = false;
@@ -1279,7 +1280,7 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
                     return id;
                 }
                 PlayableSource src;
-                src.url = QUrl::fromLocalFile(u"/tmp/fast-b.wav"_s);
+                src.url = u"file:///tmp/fast-b.wav"_s;
                 src.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 3600000;
                 src.lease = {u"example.guard"_s, u"lease-fast-"_s + QString::number(id), track.queueOccurrenceId, u"c1"_s, 1, 1, src.expiresAtMs};
                 done({id, 0, Async::Status::Ok, std::move(src), {}});
@@ -1304,15 +1305,15 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
         QVERIFY(static_cast<bool>(guardResolver.staleDone));
         guardPlayer.playAt(1);
         QCOMPARE(guardPlayer.queueIndex(), 1);
-        QCOMPARE(guardBackend->m_current, QUrl::fromLocalFile(u"/tmp/fast-b.wav"_s));
+        QCOMPARE(guardBackend->m_current, u"file:///tmp/fast-b.wav"_s);
         // Now deliver the stale resolve for occurrence A: MUST NOT hijack occurrence B and MUST release its lease!
         PlayableSource staleSrc;
-        staleSrc.url = QUrl::fromLocalFile(u"/tmp/stale-a.wav"_s);
+        staleSrc.url = u"file:///tmp/stale-a.wav"_s;
         staleSrc.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 3600000;
         staleSrc.lease = {u"example.guard"_s, u"lease-stale-a"_s, guardResolver.staleOcc, u"c1"_s, 1, 1, staleSrc.expiresAtMs};
         guardResolver.staleDone({1, 0, Async::Status::Ok, std::move(staleSrc), {}});
         QCOMPARE(guardPlayer.queueIndex(), 1);
-        QCOMPARE(guardBackend->m_current, QUrl::fromLocalFile(u"/tmp/fast-b.wav"_s));
+        QCOMPARE(guardBackend->m_current, u"file:///tmp/fast-b.wav"_s);
         QVERIFY(guardResolver.released.contains(u"lease-stale-a"_s));
         guardPlayer.setMediaResolver(nullptr);
     }
@@ -3581,7 +3582,7 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
     player.playAt(0);
     QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
     mpris.setTrack(player.currentTrack());
-    const QByteArray mprisMeta1 = QJsonDocument(QJsonObject::fromVariantMap(mpris.metadata())).toJson(QJsonDocument::Compact);
+    const QByteArray mprisMeta1 = QJsonDocument(mpris.metadata()).toJson(QJsonDocument::Compact);
     const QByteArray mprisJson1 = mpris.currentTrackJson().toUtf8();
     backend->advancePosition(20);
     player.next();
@@ -3589,7 +3590,7 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
         return player.queueIndex() == 1 && backend->state() == PlaybackBackend::State::Playing;
     }, 5000));
     mpris.setTrack(player.currentTrack());
-    const QByteArray mprisMeta2 = QJsonDocument(QJsonObject::fromVariantMap(mpris.metadata())).toJson(QJsonDocument::Compact);
+    const QByteArray mprisMeta2 = QJsonDocument(mpris.metadata()).toJson(QJsonDocument::Compact);
     const QByteArray mprisJson2 = mpris.currentTrackJson().toUtf8();
     backend->advancePosition(20);
     player.stop();
@@ -4815,7 +4816,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         explicit HandoffBackend(QObject *parent = nullptr) : PlaybackBackend(parent) {}
         void setProfile(const PlaybackProfile &) override {}
         void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
-        void play(const QUrl &url) override
+        void play(const QString &url) override
         {
             noteTransportRequest();
             m_current = url;
@@ -4825,7 +4826,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             setState(State::Playing);
             emit positionChanged(0);
         }
-        void loadPaused(const QUrl &url) override
+        void loadPaused(const QString &url) override
         {
             noteTransportRequest();
             m_current = url;
@@ -4834,7 +4835,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             playUrls.append(url);
             setState(State::Paused);
         }
-        void prepareNext(const QUrl &url) override { m_prepared = url; }
+        void prepareNext(const QString &url) override { m_prepared = url; }
         void pause() override { if (m_hasSource) setState(State::Paused); }
         void resume() override { if (m_hasSource) setState(State::Playing); }
         void stop() override
@@ -4876,7 +4877,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
                 ++withdrawCalls;
             }
         }
-        void prepareServiceOpening(const QUrl &url, const ServiceStreamInfo &info, bool) override
+        void prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool) override
         {
             discardPreparedServiceOpening();
             m_preparedOpeningUrl = url;
@@ -4884,7 +4885,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             m_preparedReadFinished = info.readFinished;
             emit serviceOpeningReady(info.openingKey);
         }
-        bool preparedServiceOpeningUsable(const QUrl &url, const QString &openingKey = {}) const override
+        bool preparedServiceOpeningUsable(const QString &url, const QString &openingKey = {}) const override
         {
             return !m_preparedOpeningUrl.isEmpty() && url == m_preparedOpeningUrl
                 && (openingKey.isEmpty() || openingKey == m_preparedOpeningKey);
@@ -4926,10 +4927,10 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             m_boundaryClosed = false;
         }
 
-        QVector<QUrl> playUrls;
-        QUrl m_current;
-        QUrl m_prepared;
-        QUrl m_preparedOpeningUrl;
+        QVector<QString> playUrls;
+        QString m_current;
+        QString m_prepared;
+        QString m_preparedOpeningUrl;
         QString m_preparedOpeningKey;
         std::function<void()> m_preparedReadFinished;
         std::function<void()> m_activeReadFinished;
@@ -5026,7 +5027,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             liveReads.remove(reservation);
         }
 
-        QString completeNext(const QUrl &url, qint64 expiresAtMs, const QString &streamTag = {})
+        QString completeNext(const QString &url, qint64 expiresAtMs, const QString &streamTag = {})
         {
             Q_ASSERT(!pending.isEmpty());
             auto req = std::move(pending.front());
@@ -5104,7 +5105,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         const QString occB = player.queue().at(1).queueOccurrenceId;
         player.playAt(0);
         QCOMPARE(resolver.pending.size(), 1);
-        const QString leaseA = resolver.completeNext(QUrl(u"http://127.0.0.1/a"_s), fakeClock + 3'600'000);
+        const QString leaseA = resolver.completeNext(u"http://127.0.0.1/a"_s, fakeClock + 3'600'000);
         QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
         QCOMPARE(backend->playUrls.size(), 1);
         const QString sessionA = player.currentPlaybackSessionId();
@@ -5114,7 +5115,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         QCOMPARE(resolver.pending.size(), 1);
         QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::PrepareNext);
         const qint64 initialBExpiry = fakeClock + 225'000;
-        const QString leaseB1 = resolver.completeNext(QUrl(u"http://127.0.0.1/b-v1"_s), initialBExpiry, u"b-v1"_s);
+        const QString leaseB1 = resolver.completeNext(u"http://127.0.0.1/b-v1"_s, initialBExpiry, u"b-v1"_s);
         QVERIFY(!player.hasArmedServiceHandoff());
 
         // Enter the 8s arming window with enough margin above requiredUntil (210s < 225s) to arm.
@@ -5137,7 +5138,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         QVERIFY(resolver.maxProjectedLeases <= resolver.peakLiveLeases);
         QVERIFY(resolver.maxConcurrentLeases <= resolver.peakLiveLeases);
 
-        const QUrl refreshedUrl(u"http://127.0.0.1/b-v2"_s);
+        const QString refreshedUrl(u"http://127.0.0.1/b-v2"_s);
         const QString leaseB2 = resolver.completeNext(refreshedUrl, fakeClock + 3'600'000, u"b-v2"_s);
         QVERIFY(player.hasArmedServiceHandoff());
         QCOMPARE(backend->armCalls, 2);
@@ -5196,9 +5197,9 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         });
         const QString occB = player.queue().at(1).queueOccurrenceId;
         player.playAt(0);
-        const QString leaseA = resolver.completeNext(QUrl(u"http://127.0.0.1/long-a"_s), fakeClock + 3'600'000);
+        const QString leaseA = resolver.completeNext(u"http://127.0.0.1/long-a"_s, fakeClock + 3'600'000);
         backend->triggerFirstAudio();
-        const QString leaseB1 = resolver.completeNext(QUrl(u"http://127.0.0.1/short-b-v1"_s), fakeClock + 60'000);
+        const QString leaseB1 = resolver.completeNext(u"http://127.0.0.1/short-b-v1"_s, fakeClock + 60'000);
 
         // Approaching the boundary well after leaseB1 expired: proactively refreshes before arming.
         fakeClock += 165'000;
@@ -5208,7 +5209,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         QVERIFY(resolver.releasedLeases.contains(leaseB1));
         QVERIFY(resolver.maxProjectedLeases <= resolver.peakLiveLeases);
 
-        const QUrl refreshedUrl(u"http://127.0.0.1/short-b-v2"_s);
+        const QString refreshedUrl(u"http://127.0.0.1/short-b-v2"_s);
         const QString leaseB2 = resolver.completeNext(refreshedUrl, fakeClock + 3'600'000);
 
         fakeClock += 8'000;
@@ -5252,9 +5253,9 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         });
         const QString occB = player.queue().at(1).queueOccurrenceId;
         player.playAt(0);
-        const QString leaseA = resolver.completeNext(QUrl(u"http://127.0.0.1/fail-a"_s), fakeClock + 3'600'000);
+        const QString leaseA = resolver.completeNext(u"http://127.0.0.1/fail-a"_s, fakeClock + 3'600'000);
         backend->triggerFirstAudio();
-        const QString leaseB1 = resolver.completeNext(QUrl(u"http://127.0.0.1/fail-b-v1"_s), fakeClock + 225'000);
+        const QString leaseB1 = resolver.completeNext(u"http://127.0.0.1/fail-b-v1"_s, fakeClock + 225'000);
 
         fakeClock += 172'000;
         backend->advancePosition(172'000);
@@ -5283,7 +5284,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         QCOMPARE(resolver.pending.size(), 1);
         QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
         QCOMPARE(resolver.pending.front().track.queueOccurrenceId, occB);
-        const QString leaseB2 = resolver.completeNext(QUrl(u"http://127.0.0.1/fail-b-fallback"_s), fakeClock + 3'600'000);
+        const QString leaseB2 = resolver.completeNext(u"http://127.0.0.1/fail-b-fallback"_s, fakeClock + 3'600'000);
         QCOMPARE(backend->playUrls.size(), 2);
         QCOMPARE(player.currentOccurrenceId(), occB);
         QCOMPARE(player.activeSource().lease.leaseId, leaseB2);

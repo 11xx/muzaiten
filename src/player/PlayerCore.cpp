@@ -10,11 +10,13 @@
 
 #include <QHash>
 #include <QJsonArray>
+#include "native/Fs.h"
+#include "native/Log.h"
+#include "native/ScopeGuard.h"
+
 #include <QJsonDocument>
 #include <QPointer>
-#include <QScopeGuard>
 #include <QSet>
-#include <QUrl>
 
 #include <algorithm>
 #include <chrono>
@@ -38,7 +40,14 @@ Track queueOccurrence(Track track, const QVector<Track> &queue)
     return track;
 }
 
-PlayableSource localSource(const QUrl &url)
+QString localFileUrl(const QString &path)
+{
+    return path.isEmpty()
+        ? QString()
+        : QString::fromStdString(muzaiten::native::fileUrlFromLocalPath(path.toStdString()));
+}
+
+PlayableSource localSource(const QString &url)
 {
     PlayableSource source;
     source.url = url;
@@ -300,9 +309,9 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
 {
     Q_ASSERT(m_backend != nullptr);
     m_backend->setParent(this);
-    m_backend->setServiceSourceCheck([this](const QUrl &url) { return canOpenServiceSource(url); });
+    m_backend->setServiceSourceCheck([this](const QString &url) { return canOpenServiceSource(url); });
     m_backend->setServiceReadHooks(
-        [this](const QUrl &url) -> std::optional<quint64> {
+        [this](const QString &url) -> std::optional<quint64> {
             if (!m_mediaResolver || url != m_activeSource.url) return std::nullopt;
             const QString extId = !m_activeSource.extensionId.isEmpty()
                 ? m_activeSource.extensionId : m_activeSource.lease.extensionId;
@@ -1402,7 +1411,7 @@ void PlayerCore::withdrawPendingServiceSource()
     m_backend->stop();
 }
 
-bool PlayerCore::canOpenServiceSource(const QUrl &url) const
+bool PlayerCore::canOpenServiceSource(const QString &url) const
 {
     return m_mediaResolver && m_sessionTracker->hasSession()
         && !m_pendingServiceStart && !m_pendingServiceResume && !m_activeLeaseInvalidated
@@ -1584,7 +1593,7 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
                 if (updated.metadataBackfilled) emit guard->extensionTrackMetadataBackfilled(guard->m_currentTrack);
             }
             guard->m_inOutputSwitch = true;
-            const auto clearOutputSwitch = qScopeGuard([guard] {
+            const auto clearOutputSwitch = muzaiten::native::makeScopeGuard([guard] {
                 if (guard) guard->m_inOutputSwitch = false;
             });
             guard->m_sessionTracker->beginOutputSwitch(position);
@@ -1767,7 +1776,7 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
         }
         const quint64 generation = m_startGeneration;
         m_inOutputSwitch = true;
-        const auto clearOutputSwitch = qScopeGuard([this] { m_inOutputSwitch = false; });
+        const auto clearOutputSwitch = muzaiten::native::makeScopeGuard([this] { m_inOutputSwitch = false; });
         m_sessionTracker->beginOutputSwitch(positionMs);
         m_backend->setSourceIdentity(track.path, m_activeSource.url);
         m_backend->setServiceStreamInfo(
@@ -1806,13 +1815,13 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
     }
     const quint64 generation = m_startGeneration;
     m_inOutputSwitch = true;
-    const auto clearOutputSwitch = qScopeGuard([this] { m_inOutputSwitch = false; });
+    const auto clearOutputSwitch = muzaiten::native::makeScopeGuard([this] { m_inOutputSwitch = false; });
     m_sessionTracker->beginOutputSwitch(positionMs);
     m_backend->setOutputMode(plan.action == PlaybackStartPlan::Action::NativeDsd
                                  ? PlaybackBackend::OutputMode::NativeDsd
                                  : PlaybackBackend::OutputMode::Normal,
                              plan.device);
-    const QUrl url = QUrl::fromLocalFile(playbackPath);
+    const QString url = localFileUrl(playbackPath);
     m_activeSource = localSource(url);
     m_backend->setSourceIdentity(track.path, url);
     if (playing) m_backend->play(url);
@@ -1886,7 +1895,7 @@ bool PlayerCore::acceptTrack(const Track &track) const
 {
     if (track.path.isEmpty()) return false;
     if (!m_trackGuard || m_trackGuard(track)) return true;
-    qWarning("PlayerCore rejected unadmitted track in Core mode: %s", qPrintable(track.path));
+    muzaiten::native::logWarnf("PlayerCore rejected unadmitted track in Core mode: %s", qPrintable(track.path));
     return false;
 }
 
@@ -2473,7 +2482,7 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
 void PlayerCore::startTrack(Track track, const QString &playbackPath, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan, quint64 timingAttempt)
 {
-    auto source = localSource(QUrl::fromLocalFile(playbackPath));
+    auto source = localSource(localFileUrl(playbackPath));
     source.timingAttempt = timingAttempt;
     startResolvedTrack(std::move(track), std::move(source),
                        notifyScrobbler, startPaused, plan);
@@ -2887,7 +2896,7 @@ void PlayerCore::skipCurrentTrack(const QString &excludePath)
         return;
     }
     m_skipInProgress = true;
-    const auto cleanup = qScopeGuard([this] {
+    const auto cleanup = muzaiten::native::makeScopeGuard([this] {
         m_skipInProgress = false;
         m_skipPending = false;
         m_transientExcludePaths.clear();
@@ -3216,7 +3225,7 @@ PlayerCore::StopAfterStatus PlayerCore::stopAfterStatus() const
     StopAfterStatus status;
     status.mode = m_stopAfterMode;
     if (m_stopAfterMode == StopAfterMode::Deadline) {
-        status.remainingMs = std::max<qint64>(0, m_stopAfterDeadline.remainingTime());
+        status.remainingMs = std::max<qint64>(0, m_stopAfterDeadline.remainingTimeMs());
     } else if (m_stopAfterMode == StopAfterMode::NaturalCompletions) {
         status.remainingCompletions = m_stopAfterRemainingCompletions;
     }
@@ -3233,7 +3242,7 @@ void PlayerCore::armStopAfterDuration(std::chrono::milliseconds duration)
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     m_backend->stabilizeGaplessHandoff();
     m_stopAfterMode = StopAfterMode::Deadline;
-    m_stopAfterDeadline = QDeadlineTimer(duration, Qt::PreciseTimer);
+    m_stopAfterDeadline = muzaiten::native::Deadline(duration);
     m_stopAfterRemainingCompletions = 0;
     prepareNext();
     emit stopAfterChanged();
@@ -3245,7 +3254,7 @@ void PlayerCore::armStopAfterCompletions(int count)
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     m_backend->stabilizeGaplessHandoff();
     m_stopAfterMode = StopAfterMode::NaturalCompletions;
-    m_stopAfterDeadline = QDeadlineTimer();
+    m_stopAfterDeadline = muzaiten::native::Deadline();
     m_stopAfterRemainingCompletions = std::max(1, count);
     m_preservePreparedNextForStopAfter = m_stopAfterRemainingCompletions == 1;
     prepareNext();
@@ -5898,7 +5907,7 @@ void PlayerCore::prepareNext()
                 reusedTarget = m_preparedNext;
             } else if (!isDsdTrack(m_currentTrack) && !isDsdTrack(candidate)) {
                 const QString nextPath = resolvePath(candidate);
-                const QUrl expectedUrl = nextPath.isEmpty() ? QUrl() : QUrl::fromLocalFile(nextPath);
+                const QString expectedUrl = localFileUrl(nextPath);
                 if (m_preparedSource.url == expectedUrl) {
                     if (m_backendGaplessCleared && !expectedUrl.isEmpty()) {
                         m_backend->setGaplessStopPending(false);
@@ -6029,11 +6038,11 @@ void PlayerCore::prepareNext()
         if (!*completed) m_prepareResolveRequest = request;
         return;
     }
-    m_preparedSource = localSource(nextPath.isEmpty() ? QUrl() : QUrl::fromLocalFile(nextPath));
+    m_preparedSource = localSource(localFileUrl(nextPath));
     m_backend->setSourceIdentity(candidate.path, m_preparedSource.url);
-    const QUrl preparedUrl = stopGapless || nextPath.isEmpty()
-        ? QUrl()
-        : QUrl::fromLocalFile(nextPath);
+    const QString preparedUrl = stopGapless || nextPath.isEmpty()
+        ? QString()
+        : localFileUrl(nextPath);
     m_backendGaplessCleared = preparedUrl.isEmpty();
     m_backend->prepareNext(preparedUrl);
 }
@@ -6052,7 +6061,7 @@ void PlayerCore::scheduleStopAfterDeadlineWakeup()
     if (m_stopAfterMode != StopAfterMode::Deadline) {
         return;
     }
-    const qint64 remaining = m_stopAfterDeadline.remainingTime();
+    const qint64 remaining = m_stopAfterDeadline.remainingTimeMs();
     if (remaining <= 0) {
         m_stopAfterTimer.start(0);
         return;
@@ -6066,7 +6075,7 @@ void PlayerCore::handleStopAfterDeadlineWakeup()
     if (m_stopAfterMode != StopAfterMode::Deadline) {
         return;
     }
-    const qint64 remaining = m_stopAfterDeadline.remainingTime();
+    const qint64 remaining = m_stopAfterDeadline.remainingTimeMs();
     if (remaining > 0) {
         emit stopAfterChanged();
         scheduleStopAfterDeadlineWakeup();
@@ -6094,7 +6103,7 @@ void PlayerCore::disarmStopAfter(bool restoreGaplessPreparation)
 {
     const bool wasArmed = m_stopAfterMode != StopAfterMode::None;
     m_stopAfterTimer.stop();
-    m_stopAfterDeadline = QDeadlineTimer();
+    m_stopAfterDeadline = muzaiten::native::Deadline();
     m_stopAfterMode = StopAfterMode::None;
     m_stopAfterRemainingCompletions = 0;
     m_preservePreparedNextForStopAfter = false;
@@ -7197,7 +7206,7 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
             m_startUserInitiated = false;
             playCurrent({false, true, /*stagedStart=*/true});
         } else {
-            m_activeSource = localSource(QUrl::fromLocalFile(candidatePath));
+            m_activeSource = localSource(localFileUrl(candidatePath));
             m_activePlaybackDetachedByReset = false;
             m_sessionTracker->stage(candidate, m_activeSource, false, ++m_playbackSessionGeneration);
             m_backend->loadPaused(m_activeSource.url);
@@ -7212,7 +7221,7 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
 void PlayerCore::onPreparedTrackStarted()
 {
     auto service = std::exchange(m_serviceHandoff, {});
-    const auto settleUnused = qScopeGuard([&] {
+    const auto settleUnused = muzaiten::native::makeScopeGuard([&] {
         if (service && service->admitted)
             m_sessionTracker->settleAdmittedStart(*service->admitted, PlaybackSessionEvent::EndReason::Replaced);
     });

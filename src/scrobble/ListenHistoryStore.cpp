@@ -9,7 +9,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QScopeGuard>
+#include "native/ScopeGuard.h"
 #include <QSet>
 #include <QStringList>
 
@@ -1604,14 +1604,14 @@ bool ListenHistoryStore::reconcileAndLockBridged(std::unique_ptr<SqliteSavepoint
         } else if (!acquireMainWriteLock()) {
             return false;
         }
-        auto releaseMain = qScopeGuard([&mainTx] { mainTx.reset(); });
+        auto releaseMain = muzaiten::native::makeScopeGuard([&mainTx] { mainTx.reset(); });
 
         if (auto res = m_adoptedDb.exec("BEGIN IMMEDIATE"); !res) {
             m_lastError = fromUtf8(res.error());
             SqliteErrorCapture::record(res.error());
             return false;
         }
-        auto rollbackAdopted = qScopeGuard([this] { (void)m_adoptedDb.exec("ROLLBACK"); });
+        auto rollbackAdopted = muzaiten::native::makeScopeGuard([this] { (void)m_adoptedDb.exec("ROLLBACK"); });
 
         struct PendingOp {
             QString opId;
@@ -2374,7 +2374,7 @@ DeliverySettlement ListenHistoryStore::settleDeliveredImpl(const QString &destin
         }
         holdingAdoptedLock = true;
     }
-    auto releaseAdopted = qScopeGuard([this, &holdingAdoptedLock] {
+    auto releaseAdopted = muzaiten::native::makeScopeGuard([this, &holdingAdoptedLock] {
         if (holdingAdoptedLock) {
             (void)m_adoptedDb.exec("ROLLBACK");
         }
@@ -2718,7 +2718,7 @@ int ListenHistoryStore::clearPending(const QStringList &destinationIds)
     int bridgedCleared = 0;
     int nativeCleared = 0;
 
-    auto rollbackAdopted = qScopeGuard([this] { (void)m_adoptedDb.exec("ROLLBACK"); });
+    auto rollbackAdopted = muzaiten::native::makeScopeGuard([this] { (void)m_adoptedDb.exec("ROLLBACK"); });
 
     for (const QString &destinationId : uniqueDestinations) {
         DestPlan plan;
@@ -3065,7 +3065,7 @@ int ListenHistoryStore::markOwed(const QHash<QString, QList<qint64>> &idsByDesti
     int nativeAdded = 0;
     int mainRowsInserted = 0;
 
-    auto rollbackAdopted = qScopeGuard([this] { (void)m_adoptedDb.exec("ROLLBACK"); });
+    auto rollbackAdopted = muzaiten::native::makeScopeGuard([this] { (void)m_adoptedDb.exec("ROLLBACK"); });
 
     for (const RequestEntry &req : requests) {
         DestPlan plan;
@@ -3430,7 +3430,7 @@ int ListenHistoryStore::forgetDestination(const QString &destinationId)
     int bridgedRemoved = 0;
     int nativeRemoved = 0;
 
-    auto rollbackAdopted = qScopeGuard([this] { (void)m_adoptedDb.exec("ROLLBACK"); });
+    auto rollbackAdopted = muzaiten::native::makeScopeGuard([this] { (void)m_adoptedDb.exec("ROLLBACK"); });
 
     {
         auto maxQuery = prepareChecked(m_db,

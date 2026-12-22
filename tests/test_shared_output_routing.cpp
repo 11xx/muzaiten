@@ -804,9 +804,9 @@ private:
         return m_dir.filePath(QString::fromLatin1(name) + QStringLiteral(".wav"));
     }
 
-    QUrl url(const char *name) const
+    QString url(const char *name) const
     {
-        return QUrl::fromLocalFile(path(name));
+        return QString::fromUtf8(QUrl::fromLocalFile(path(name)).toEncoded());
     }
 
     std::unique_ptr<PrivateAudioGraph> m_graph;

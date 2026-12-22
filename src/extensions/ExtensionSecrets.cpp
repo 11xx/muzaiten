@@ -11,7 +11,6 @@
 #include <QPointer>
 #include <QQueue>
 #include <QSet>
-#include <QStringDecoder>
 #include <sodium.h>
 #include <QTimer>
 #include <atomic>
@@ -42,7 +41,7 @@ struct Task {
     QByteArray key;
     Value value;
     Operation operation;
-    QDeadlineTimer deadline;
+    muzaiten::native::Deadline deadline;
     ExtensionSecrets::Active active;
     ExtensionSecrets::Reply reply;
     QByteArray *pinnedKeyring = nullptr;
@@ -196,7 +195,7 @@ public:
     }
 
 private:
-    int remaining() const { return static_cast<int>(qMax<qint64>(1, task.deadline.remainingTime())); }
+    int remaining() const { return static_cast<int>(qMax<qint64>(1, task.deadline.remainingTimeMs())); }
 
     GVariant *attributes() const
     {
@@ -496,7 +495,7 @@ public:
     }
 
     template<typename Work, typename Done>
-    void launch(QDeadlineTimer deadline, Work work, Done done, bool extensionRequest = false, bool isTransfer = false)
+    void launch(muzaiten::native::Deadline deadline, Work work, Done done, bool extensionRequest = false, bool isTransfer = false)
     {
         using Output = std::invoke_result_t<Work, GCancellable *, GCancellable *>;
         running = true;
@@ -509,7 +508,7 @@ public:
         timer->setSingleShot(true);
         timer->setTimerType(Qt::PreciseTimer);
         QObject::connect(timer, &QTimer::timeout, timer, [cancel] { g_cancellable_cancel(cancel.get()); });
-        timer->start(static_cast<int>(qMax<qint64>(1, deadline.remainingTime())));
+        timer->start(static_cast<int>(qMax<qint64>(1, deadline.remainingTimeMs())));
         muzaiten::native_qt::runOnGlobalPool(
             q,
             [work = std::move(work), cancel, stopCancel]() mutable {
@@ -745,7 +744,7 @@ void ExtensionSecrets::openVault(bool create, Value passphrase)
         return;
     }
     d->vaultState.opening = true;
-    const QDeadlineTimer deadline(8000, Qt::PreciseTimer);
+    const muzaiten::native::Deadline deadline(8000);
     const auto epoch = d->vaultEpoch;
     d->launch(deadline, [root = d->stores.stateRoot, scope = d->stores.vaultScope, create, epoch, deadline,
                          passphrase = std::move(passphrase)](GCancellable *, GCancellable *) {
@@ -796,7 +795,7 @@ void ExtensionSecrets::transfer(const QString &extension, const QByteArray &fing
             if (auto value = d->stores.memory.value(key)) worker.memory.insert(key, std::move(value));
         keys.append({slot, std::move(key)});
     }
-    const QDeadlineTimer deadline(30000, Qt::PreciseTimer);
+    const muzaiten::native::Deadline deadline(30000);
     auto current = [selection = d->selection, vault = d->vaultEpoch, usesVault, active = std::move(active)] {
         return *selection && (!usesVault || *vault) && active();
     };
@@ -805,7 +804,7 @@ void ExtensionSecrets::transfer(const QString &extension, const QByteArray &fing
         TransferReport report;
         QByteArray keyringOwner;
         for (const auto &[slot, key] : keys) {
-            auto slotDeadline = QDeadlineTimer(8000, Qt::PreciseTimer);
+            auto slotDeadline = muzaiten::native::Deadline(8000);
             if (deadline < slotDeadline) slotDeadline = deadline;
             Task task{key, {}, Operation::Get, slotDeadline, current, {}, &keyringOwner};
             report.entries.append(copySlot(worker, source, destination, slot, std::move(task), cancel, stopCancel, removeVaultSource));
@@ -818,7 +817,7 @@ void ExtensionSecrets::transfer(const QString &extension, const QByteArray &fing
 }
 
 void ExtensionSecrets::request(const QString &extension, const QByteArray &fingerprint, const QString &connection,
-                               const QString &slot, Operation operation, QByteArray value, QDeadlineTimer deadline,
+                               const QString &slot, Operation operation, QByteArray value, muzaiten::native::Deadline deadline,
                                Active active, Reply reply)
 {
     auto input = value.isEmpty() ? Value{} : owned(std::move(value));
@@ -849,7 +848,7 @@ void ExtensionSecrets::discard(const QString &extension, const QByteArray &finge
         return;
     }
     if (d->stopped || d->pending.size() + d->running >= maxPending) { reply(Result::Busy, {}); return; }
-    d->pending.enqueue({key, {}, Operation::Delete, QDeadlineTimer(8000, Qt::PreciseTimer),
+    d->pending.enqueue({key, {}, Operation::Delete, muzaiten::native::Deadline(8000),
         [epoch = d->vaultEpoch, backend] { return backend != Backend::Passphrase || *epoch; },
         std::move(reply), nullptr, false, backend, false, false, true});
     d->dispatch();
@@ -869,7 +868,7 @@ void ExtensionSecrets::requestScrobbler(Backend backend, const QString &destinat
     const bool verify = operation == HostOperation::Copy;
     const bool probeDestination = operation == HostOperation::Probe;
     Task task{d->scrobblerKey(destination, incarnation), std::move(value), access,
-        QDeadlineTimer(8000, Qt::PreciseTimer),
+        muzaiten::native::Deadline(8000),
         [epoch = d->vaultEpoch, vault, active = std::move(active)] { return (!vault || *epoch) && active(); },
         std::move(reply), nullptr, backend == Backend::Keyring && operation != HostOperation::Delete, backend, verify,
         probeDestination};

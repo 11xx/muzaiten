@@ -1,7 +1,7 @@
 #pragma once
 
 #include "extensions/ExtensionArtwork.h"
-#include <QDeadlineTimer>
+#include "native/Deadline.h"
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -9,7 +9,7 @@
 namespace ExtensionArtwork {
 struct Root;
 struct Permit {
-    QDeadlineTimer deadline{deadlineMs, Qt::PreciseTimer};
+    muzaiten::native::Deadline deadline{deadlineMs};
     std::atomic_bool canceled = false;
     bool active() const { return !canceled && !deadline.hasExpired(); }
 };

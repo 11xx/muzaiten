@@ -2,17 +2,15 @@
 
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
+#include "native/Crypto.h"
+#include "native/Log.h"
 #include "scanner/ScanDelivery.h"
 
-#include <QLoggingCategory>
 #include <QThread>
-#include <QUuid>
 
 #include <filesystem>
 #include <string>
 #include <thread>
-
-Q_LOGGING_CATEGORY(scanIngestLog, "muzaiten.scan.ingest")
 
 namespace {
 
@@ -232,7 +230,7 @@ private:
     {
         if (!m_playlists) {
             m_playlists = std::make_unique<PlaylistDatabase>(
-                QStringLiteral("scan-playlists-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+                QStringLiteral("scan-playlists-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
             m_playlistsOpen = m_playlists->openForScan(m_options.playlists.path(), m_databasePath.path());
         }
         return m_playlistsOpen;
@@ -305,7 +303,7 @@ private:
             return false;
         }
         auto database = std::make_unique<Database>(
-            QStringLiteral("scan-ingest-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+            QStringLiteral("scan-ingest-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
         if (!database->open(m_databasePath.path())) {
             m_error = database->lastError();
             return false;
@@ -325,7 +323,7 @@ private:
         if (inTransaction) {
             m_database->rollbackTransaction();
         }
-        qCWarning(scanIngestLog).noquote() << "scan write rejected:" << error;
+        muzaiten::native::logWarn("muzaiten.scan.ingest", "scan write rejected: " + error.toStdString());
         notify([run, error](ScanIngestService &service) { emit service.failed(run, error); });
         delivery.close(true);
         delivery.release();

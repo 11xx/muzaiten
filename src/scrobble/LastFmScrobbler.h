@@ -8,10 +8,11 @@
 #include "scrobble/LastFmApi.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
+#include "native/Url.h"
+
 #include <QList>
 #include <QObject>
 #include <QTimer>
-#include <QUrl>
 
 #include <memory>
 #include <optional>
@@ -39,7 +40,7 @@ public slots:
     // uploadAllowed=false is the offline buffer: credentials stay configured
     // and history keeps accumulating, but nothing is sent (no scrobbles, no
     // now-playing) until uploads are re-allowed.
-    void setApiEndpoint(QUrl endpoint);
+    void setApiEndpoint(QString endpoint);
     void configure(bool enabled, bool uploadAllowed, const QString &apiKey, const QString &sharedSecret, const QString &sessionKey, const StoreFile &history, const ScrobbleDeliveryPath &delivery = {});
     void trackStarted(const Track &track);
     void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);
@@ -63,7 +64,7 @@ signals:
     void submissionFailed(QString message);
     void backlogProcessed(int sentCount, int skippedCount, int remainingCount);
     void disabledAfterFailures(QString message);
-    void authenticationUrlReady(quint64 attempt, QUrl url);
+    void authenticationUrlReady(quint64 attempt, QString url);
     void authenticationSucceeded(quint64 attempt, QString username, QString sessionKey);
     void authenticationFailed(quint64 attempt, QString message);
 
@@ -79,7 +80,7 @@ private:
         Scrobble,
     };
     struct RouteKey {
-        QUrl apiEndpoint;
+        QString apiEndpoint;
         QString apiKey;
         QString sharedSecret;
         QString sessionKey;
@@ -89,7 +90,7 @@ private:
         bool operator==(const RouteKey &other) const = default;
         bool isValid() const
         {
-            return apiEndpoint.isValid() && !apiEndpoint.isEmpty()
+            return muzaiten::native::parseUrl(apiEndpoint.toStdString()).has_value()
                 && !apiKey.isEmpty() && !sharedSecret.isEmpty() && !sessionKey.isEmpty();
         }
         QString digest() const;
@@ -154,7 +155,7 @@ private:
     QTimer *m_pendingAckRetryTimer = nullptr;
     QTimer *m_authPollTimer = nullptr;
     QTimer *m_trackStartNowPlayingTimer = nullptr;
-    QUrl m_apiEndpoint{QStringLiteral("https://ws.audioscrobbler.com/2.0/")};
+    QString m_apiEndpoint{QStringLiteral("https://ws.audioscrobbler.com/2.0/")};
     ScrobbleQueue m_history;
     bool m_enabled = false;
     bool m_uploadAllowed = true;

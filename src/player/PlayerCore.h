@@ -6,9 +6,9 @@
 #include "core/Track.h"
 #include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
+#include "native/Deadline.h"
 #include "player/PlaybackSourceBreaker.h"
 
-#include <QDeadlineTimer>
 #include <QHash>
 #include <QObject>
 #include <random>
@@ -538,7 +538,7 @@ private:
     void disarmServiceHandoff(const char *reason);
     qint64 seekPosition() const;
     void revalidateAndResumeActive(qint64 resumePositionMs, bool playing);
-    bool canOpenServiceSource(const QUrl &url) const;
+    bool canOpenServiceSource(const QString &url) const;
     void recoverServiceSource(qint64 positionMs, bool playing);
     void handleServiceContinuationStalled(bool terminal);
     void withdrawPendingServiceSource();
@@ -747,7 +747,7 @@ private:
     QHash<quint64, QString> m_activeReadReservations;
     QString m_preparedOccurrenceId;
     quint64 m_preparedSourceGeneration = 0;
-    QDeadlineTimer m_stopAfterDeadline;
+    muzaiten::native::Deadline m_stopAfterDeadline;
     QTimer m_stopAfterTimer;
     StopAfterMode m_stopAfterMode = StopAfterMode::None;
     int m_stopAfterRemainingCompletions = 0;

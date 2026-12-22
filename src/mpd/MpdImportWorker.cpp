@@ -4,7 +4,7 @@
 #include "mpd/MpdClient.h"
 #include "native/Fs.h"
 
-#include <QUuid>
+#include "native/Crypto.h"
 
 #include <cerrno>
 #include <fcntl.h>
@@ -94,7 +94,7 @@ void MpdImportWorker::run()
         return;
     }
 
-    Database database(QStringLiteral("mpd-import-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    Database database(QStringLiteral("mpd-import-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
     AdvisoryFileLock importLock;
     auto writer = m_writer;
     if (!writer) {
@@ -126,7 +126,7 @@ void MpdImportWorker::run()
         }
     } while (more);
 
-    const QString batchId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString batchId = QString::fromStdString(muzaiten::native::randomUuidV4());
     QVector<MpdTrack> tracks;
     qsizetype batchBytes = 0;
     int imported = 0;

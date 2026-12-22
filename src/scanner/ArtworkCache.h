@@ -8,7 +8,6 @@
 #include <QObject>
 #include <QPointer>
 #include <QString>
-#include <QUuid>
 
 #include <QtTypes>
 
@@ -101,8 +100,8 @@ public:
     // encoded PNG bytes directly so cache hits avoid decoding and re-encoding.
     void requestArtworkPng(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
                            quint64 generation);
-    void lookupExtensionRendition(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key);
-    void lookupExtensionRenditionPng(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key);
+    void lookupExtensionRendition(QString route, quint64 token, const ExtensionArtwork::CacheKey &key);
+    void lookupExtensionRenditionPng(QString route, quint64 token, const ExtensionArtwork::CacheKey &key);
     void storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const ArtworkImage &image);
     void storeExtensionRenditionRgba(const ExtensionArtwork::CacheKey &key, int side, const QByteArray &rgba);
 
@@ -122,8 +121,8 @@ signals:
     void artworkMissing(QString token, quint64 generation);
     void artworkPngReady(QString token, QString cacheKey, int width, int height, QByteArray png, quint64 generation);
     void artworkPngMissing(QString token, quint64 generation);
-    void extensionRenditionReady(QUuid route, quint64 token, ArtworkImage image);
-    void extensionRenditionPngReady(QUuid route, quint64 token, QString cacheKey, int width, int height, QByteArray png);
+    void extensionRenditionReady(QString route, quint64 token, ArtworkImage image);
+    void extensionRenditionPngReady(QString route, quint64 token, QString cacheKey, int width, int height, QByteArray png);
     void usageChanged(ArtworkCacheUsage usage);
 
 private slots:
@@ -245,8 +244,8 @@ public:
                         int pixelSize, quint64 generation);
     void requestArtworkPng(const QString &token, const QString &directory, const QString &filePath,
                            int pixelSize, quint64 generation);
-    void lookupExtensionRendition(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key);
-    void lookupExtensionRenditionPng(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key);
+    void lookupExtensionRendition(QString route, quint64 token, const ExtensionArtwork::CacheKey &key);
+    void lookupExtensionRenditionPng(QString route, quint64 token, const ExtensionArtwork::CacheKey &key);
     void storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const ArtworkImage &image);
     void storeExtensionRenditionRgba(const ExtensionArtwork::CacheKey &key, int side, const QByteArray &rgba);
     Q_INVOKABLE void reportStatus();
@@ -261,8 +260,8 @@ signals:
     void artworkMissing(QString token, quint64 generation);
     void artworkPngReady(QString token, QString cacheKey, int width, int height, QByteArray png, quint64 generation);
     void artworkPngMissing(QString token, quint64 generation);
-    void extensionRenditionReady(QUuid route, quint64 token, ArtworkImage image);
-    void extensionRenditionPngReady(QUuid route, quint64 token, QString cacheKey, int width, int height, QByteArray png);
+    void extensionRenditionReady(QString route, quint64 token, ArtworkImage image);
+    void extensionRenditionPngReady(QString route, quint64 token, QString cacheKey, int width, int height, QByteArray png);
     void usageChanged(ArtworkCacheUsage usage);
 private:
     void attach(ArtworkCacheWorker *worker);

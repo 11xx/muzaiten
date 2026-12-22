@@ -57,7 +57,7 @@ public:
         state->unavailable = std::move(unavailable);
         state->cancelPreparation = std::move(cancelPreparation);
         state->finalizeReply = std::move(finalizeReply);
-        state->deadline = QDeadlineTimer(m_deadlineMs, Qt::PreciseTimer);
+        state->deadline = muzaiten::native::Deadline(m_deadlineMs);
         state->reply = ipc->deferReply([state]() {
             state->disconnected = true;
             state->stopTimer();
@@ -125,11 +125,11 @@ public:
                         return;
                     }
                     if (!state->expireIfOverdue() && state->timer != nullptr) {
-                        const qint64 remaining = state->deadline.remainingTime();
+                        const qint64 remaining = state->deadline.remainingTimeMs();
                         state->timer->start(static_cast<int>(std::clamp<qint64>(remaining, 1, kMaxDeferredRadioTimeoutMs)));
                     }
                 });
-                const qint64 remaining = m_state->deadline.remainingTime();
+                const qint64 remaining = m_state->deadline.remainingTimeMs();
                 timer->start(static_cast<int>(std::clamp<qint64>(remaining, 0, kMaxDeferredRadioTimeoutMs)));
             }
             return {};
@@ -158,7 +158,7 @@ private:
         QPointer<QObject> requester;
         IpcServer::Reply reply;
         QPointer<QTimer> timer;
-        QDeadlineTimer deadline;
+        muzaiten::native::Deadline deadline;
         std::function<void(quint64)> cancelPreparation;
         std::function<QJsonObject(QJsonObject)> finalizeReply;
         QString key;
@@ -862,7 +862,7 @@ bool AppCore::setupIpcHandler()
     }
     m_ipcStateDir = AppPaths::stateDir(m_stores.profile(), true);
     if (!m_ipc->listenForRuntime(m_ipcStateDir)) {
-        qWarning("muzaiten: IPC socket unavailable: %s", qPrintable(m_ipc->lastError()));
+        muzaiten::native::logWarnf("muzaiten: IPC socket unavailable: %s", qPrintable(m_ipc->lastError()));
         return false;
     }
     return true;
@@ -1790,7 +1790,7 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
     m_ipcDeferredFinalizer = [finalizeReply](QJsonObject payload) mutable {
         return finalizeReply(std::move(payload), /*synchronous=*/false);
     };
-    const auto finishIpcScope = qScopeGuard([this] {
+    const auto finishIpcScope = muzaiten::native::makeScopeGuard([this] {
         m_inIpcCommand = false;
         m_ipcActiveCommandId = 0;
         m_ipcActiveActorId.clear();
@@ -2729,7 +2729,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         QJsonArray results;
         if (m_selectedHistory) {
             if (!m_database->beginTransaction()) return error(QStringLiteral("Search snapshot is unavailable"));
-            const auto rollback = qScopeGuard([this] { m_database->rollbackTransaction(); });
+            const auto rollback = muzaiten::native::makeScopeGuard([this] { m_database->rollbackTransaction(); });
             try {
                 const Search::SelectedSearchSource source(*m_database, m_selectedHistory->corePath());
                 Search::SearchIndex index;

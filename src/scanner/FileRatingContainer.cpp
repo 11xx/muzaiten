@@ -1,7 +1,7 @@
 #include "scanner/FileRatingContainer.h"
 
-#include <QStringDecoder>
-#include <QtEndian>
+#include "native/BinaryStream.h"
+#include "native/Utf8.h"
 
 #include <sodium/crypto_hash_sha256.h>
 
@@ -145,21 +145,58 @@ constexpr qsizetype maxHeaderBytes = 16 * 1024 * 1024;
 constexpr qsizetype maxRatingTextBytes = 256 * 1024;
 constexpr qsizetype maxCommentFields = 65536;
 
-quint32 little32(QByteArrayView data) { return qFromLittleEndian<quint32>(data.data()); }
-quint32 big32(QByteArrayView data) { return qFromBigEndian<quint32>(data.data()); }
+quint32 little32(QByteArrayView data) { return muzaiten::native::readLe32(data.data()); }
+quint32 big32(QByteArrayView data) { return muzaiten::native::readBe32(data.data()); }
 
 void appendLittle32(QByteArray &out, quint32 value)
 {
     std::array<char, 4> bytes;
-    qToLittleEndian(value, bytes.data());
+    muzaiten::native::writeLe32(bytes.data(), value);
     out.append(bytes.data(), bytes.size());
 }
 
 void appendBig32(QByteArray &out, quint32 value)
 {
     std::array<char, 4> bytes;
-    qToBigEndian(value, bytes.data());
+    muzaiten::native::writeBe32(bytes.data(), value);
     out.append(bytes.data(), bytes.size());
+}
+
+std::optional<QString> decodeStrictUtf8(QByteArrayView text)
+{
+    const std::string_view sv(text.data(), static_cast<std::size_t>(text.size()));
+    auto utf16 = muzaiten::native::utf8ToUtf16Strict(sv);
+    if (!utf16) {
+        return {};
+    }
+    return QString(reinterpret_cast<const QChar *>(utf16->data()), static_cast<qsizetype>(utf16->size()));
+}
+
+std::optional<QString> decodeStrictUtf16(QByteArrayView text, bool littleEndian)
+{
+    if (text.size() % 2 != 0) {
+        return {};
+    }
+    const qsizetype count = text.size() / 2;
+    std::vector<char16_t> units;
+    units.reserve(static_cast<std::size_t>(count));
+    for (qsizetype i = 0; i < count; ++i) {
+        const uint16_t u = littleEndian
+            ? muzaiten::native::readLe16(text.data() + i * 2)
+            : muzaiten::native::readBe16(text.data() + i * 2);
+        units.push_back(static_cast<char16_t>(u));
+    }
+    for (std::size_t i = 0; i < units.size(); ++i) {
+        const uint16_t u = static_cast<uint16_t>(units[i]);
+        if (u >= 0xD800u && u <= 0xDBFFu) {
+            if (i + 1 >= units.size()) return {};
+            const uint16_t low = static_cast<uint16_t>(units[++i]);
+            if (low < 0xDC00u || low > 0xDFFFu) return {};
+        } else if (u >= 0xDC00u && u <= 0xDFFFu) {
+            return {};
+        }
+    }
+    return QString(reinterpret_cast<const QChar *>(units.data()), static_cast<qsizetype>(units.size()));
 }
 
 uint byte(char value) { return static_cast<unsigned char>(value); }
@@ -226,10 +263,9 @@ std::expected<Comments, Error> comments(QByteArrayView input, FileRatingFields &
             const auto text = entry->sliced(eq + 1);
             ratingBytes += text.size();
             if (ratingBytes > maxRatingTextBytes) return std::unexpected(Error::TooLarge);
-            QStringDecoder decoder(QStringDecoder::Utf8, QStringDecoder::Flag::Stateless | QStringDecoder::Flag::ConvertInitialBom);
-            auto value = QString(decoder(text));
-            if (decoder.hasError()) return std::unexpected(Error::Unsupported);
-            addValue(*field, std::move(value));
+            auto value = decodeStrictUtf8(text);
+            if (!value) return std::unexpected(Error::Unsupported);
+            addValue(*field, std::move(*value));
         } else {
             ++otherCount;
             if (rawWitness) appendLengthPrefixed(others, *entry);
@@ -364,27 +400,29 @@ void appendSyncsafe(QByteArray &out, quint32 value)
         out.append(static_cast<char>((value >> shift) & 127u));
 }
 
-std::optional<QString> decodeId3(QByteArrayView text, uint encoding, QStringDecoder::Encoding &endian)
+enum class Id3Utf16Endian { Unspecified, Little, Big };
+
+std::optional<QString> decodeId3(QByteArrayView text, uint encoding, Id3Utf16Endian &endian)
 {
     if (encoding == 0) return QString::fromLatin1(text);
-    auto codec = QStringDecoder::Utf8;
     if (encoding == 1) {
         if (text.startsWith(QByteArrayView("\xff\xfe", 2))) {
-            endian = QStringDecoder::Utf16LE;
+            endian = Id3Utf16Endian::Little;
             text.slice(2);
         } else if (text.startsWith(QByteArrayView("\xfe\xff", 2))) {
-            endian = QStringDecoder::Utf16BE;
+            endian = Id3Utf16Endian::Big;
             text.slice(2);
         }
-        if (endian == QStringDecoder::Utf16 && !text.empty()) return {};
-        codec = endian;
-    } else if (encoding == 2) {
-        codec = QStringDecoder::Utf16BE;
+        if (endian == Id3Utf16Endian::Unspecified) {
+            if (!text.empty()) return {};
+            return QString();
+        }
+        return decodeStrictUtf16(text, endian == Id3Utf16Endian::Little);
     }
-    QStringDecoder decoder(codec, QStringDecoder::Flag::Stateless | QStringDecoder::Flag::ConvertInitialBom);
-    auto value = QString(decoder(text));
-    if (decoder.hasError()) return {};
-    return value;
+    if (encoding == 2) {
+        return decodeStrictUtf16(text, false);
+    }
+    return decodeStrictUtf8(text);
 }
 
 std::expected<bool, Error> id3Rating(QByteArrayView payload, FileRatingFields &fields, qsizetype &ratingBytes)
@@ -400,7 +438,7 @@ std::expected<bool, Error> id3Rating(QByteArrayView payload, FileRatingFields &f
         }
         return text.size();
     };
-    auto endian = QStringDecoder::Utf16;
+    auto endian = Id3Utf16Endian::Unspecified;
     const auto endDescription = separator(payload);
     const auto desc = decodeId3(payload.first(endDescription), encoding, endian);
     if (!desc) return std::unexpected(Error::Unsupported);
@@ -586,7 +624,7 @@ QByteArray renderTagPage(const OggPage &original, QByteArrayView payload, bool f
     page.append(fullSegments, static_cast<char>(255));
     if (finished) page.append(static_cast<char>(payload.size() % 255));
     page.append(payload);
-    qToLittleEndian(oggCrc(page), page.data() + 22);
+    muzaiten::native::writeLe32(page.data() + 22, oggCrc(page));
     return page;
 }
 
@@ -610,7 +648,7 @@ std::expected<RatingContainerHeader, Error> opus(RawFdReader &file, bool rawWitn
             || !singlePacketPrefix(*tag))
             return std::unexpected(Error::Unsupported);
         const bool finished = byte(tag->lacing().back()) != 255;
-        const auto granule = qFromLittleEndian<qint64>(tag->bytes.constData() + 6);
+        const auto granule = static_cast<qint64>(muzaiten::native::readLe64(tag->bytes.constData() + 6));
         if (granule != (finished ? 0 : -1)) return std::unexpected(Error::Unsupported);
         if (file.pos() > maxHeaderBytes || number > 1024) return std::unexpected(Error::TooLarge);
         packet.append(tag->body());

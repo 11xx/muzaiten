@@ -505,7 +505,7 @@ signals:
     void scrobbleRemovalChanged(QString id, ScrobbleRemovalStatus status);
     void lastFmAuthenticationSucceeded(QString username);
     void lastFmAuthenticationFailed(QString message);
-    void lastFmAuthenticationUrlReady(QUrl url);
+    void lastFmAuthenticationUrlReady(QString url);
     void backfillStatusChanged();
     // A destination switched itself off after repeated delivery failures.
     void scrobbleDestinationDisabled(QString destinationId, QString message);

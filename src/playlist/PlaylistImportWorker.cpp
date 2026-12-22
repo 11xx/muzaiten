@@ -3,7 +3,7 @@
 #include "db/Database.h"
 #include "playlist/PlaylistMatchIndex.h"
 
-#include <QUuid>
+#include "native/Crypto.h"
 #include <QThread>
 
 PlaylistImportWorker::PlaylistImportWorker(StoreFile dbPath, QObject *parent)
@@ -25,7 +25,7 @@ bool PlaylistImportWorker::ensureIndex(quint64 generation,
     }
     if (m_db == nullptr) {
         const QString connName = QStringLiteral("playlist-import-%1")
-                                     .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+                                     .arg(QString::fromStdString(muzaiten::native::randomUuidV4()));
         m_db = new Database(connName);
         if (!m_db->openReadOnly(m_dbPath.path())) {
             const QString err = m_db->lastError();

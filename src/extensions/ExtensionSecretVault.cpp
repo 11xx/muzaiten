@@ -1,8 +1,8 @@
 #include "extensions/ExtensionSecretVault.h"
+#include "native/BinaryStream.h"
+#include "native/ScopeGuard.h"
 
-#include <QMutex>
-#include <QScopeGuard>
-#include <QtEndian>
+#include <mutex>
 #include <sodium.h>
 #include <cerrno>
 #include <cstring>
@@ -135,9 +135,9 @@ Result readExactly(int fd, char *target, qsizetype size)
 Result headerResult(QByteArrayView header, QByteArrayView scope)
 {
     if (header.first(magic.size()) != magic) return Result::Damaged;
-    if (qFromBigEndian<quint32>(header.data() + magic.size()) != version) return Result::Unsupported;
-    if (qFromBigEndian<quint32>(header.data() + magic.size() + 4) != ops
-        || qFromBigEndian<quint32>(header.data() + magic.size() + 8) != memory)
+    if (muzaiten::native::readBe32(header.data() + magic.size()) != version) return Result::Unsupported;
+    if (muzaiten::native::readBe32(header.data() + magic.size() + 4) != ops
+        || muzaiten::native::readBe32(header.data() + magic.size() + 8) != memory)
         return Result::Unsupported;
     if (header.sliced(prefixSize - saltSize - scopeSize, scopeSize) != scope) return Result::WrongProfile;
     return Result::Ok;
@@ -254,7 +254,7 @@ private:
 
 void appendNumber(QByteArray &buffer, quint32 number)
 {
-    const auto big = qToBigEndian(number);
+    const auto big = muzaiten::native::toBigEndian(number);
     buffer.append(reinterpret_cast<const char *>(&big), sizeof big);
 }
 
@@ -275,7 +275,7 @@ bool parse(QByteArrayView plain, Records &records)
     while (!plain.isEmpty()) {
         if (plain.size() < slotSize + 4 || records.size() >= maxSlots) return false;
         const auto slot = plain.first(slotSize);
-        const auto size = qFromBigEndian<quint32>(plain.data() + slotSize);
+        const auto size = muzaiten::native::readBe32(plain.data() + slotSize);
         plain = plain.sliced(slotSize + 4);
         if (size == 0 || size > ExtensionSecrets::maxValueBytes || size > plain.size()) return false;
         const auto value = plain.first(size);
@@ -322,7 +322,7 @@ public:
         for (const auto &[slot, value] : records) {
             std::memcpy(plain.raw() + offset, slot.data(), static_cast<size_t>(slot.size()));
             offset += slot.size();
-            const quint32 bigSize = qToBigEndian(static_cast<quint32>(value.size()));
+            const quint32 bigSize = muzaiten::native::toBigEndian(static_cast<quint32>(value.size()));
             std::memcpy(plain.raw() + offset, &bigSize, sizeof bigSize);
             offset += sizeof bigSize;
             std::memcpy(plain.raw() + offset, value.data(), static_cast<size_t>(value.size()));
@@ -364,9 +364,9 @@ Opened open(const QString &stateRoot, QByteArrayView scope, bool create, QByteAr
     if (create && read == Result::Ok) return {Result::Conflict, {}};
     if (read != (create ? Result::Missing : Result::Ok)) return {read, {}};
 
-    static QMutex derivation;
-    if (!derivation.tryLock()) return {Result::Busy, {}};
-    const auto unlock = qScopeGuard([] { derivation.unlock(); });
+    static std::mutex derivation;
+    if (!derivation.try_lock()) return {Result::Busy, {}};
+    const auto unlock = muzaiten::native::makeScopeGuard([] { derivation.unlock(); });
     if (!current()) return {Result::Cancelled, {}};
 
     const auto prefix = create ? makePrefix(scope) : QByteArrayView(file).first(prefixSize).toByteArray();

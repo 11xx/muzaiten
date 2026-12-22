@@ -28,14 +28,13 @@
 #include "player/PlaybackSessionEvent.h"
 #include "player/PlayerCore.h"
 #include "playback/PlaybackBackend.h"
-#include <QScopeGuard>
+#include "native/Deadline.h"
+#include "native/ScopeGuard.h"
+#include "native/Utf8.h"
 
 #include <QCoreApplication>
-#include <QDeadlineTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QMutex>
-#include <QMutexLocker>
 #include <QPointer>
 #include <QSet>
 #include <QThread>
@@ -43,6 +42,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <filesystem>
 #include <mutex>
 #include <set>
@@ -189,7 +189,7 @@ public:
         QString errorConnection;
         int activeWork = 0;
         bool activeHoldStarted = false;
-        QDeadlineTimer activeUntil;
+        muzaiten::native::Deadline activeUntil;
         bool enabled = false, fetching = false, ackWriting = false, blocked = false;
         bool backlogNotice = false, managingReports = false, reportWakeAttempted = false;
         QVector<ExtensionReportGroup> reports;
@@ -283,7 +283,7 @@ public:
         ExtensionCatalogue::Reply done;
         std::optional<Async::Result<QJsonObject>> wireReply;
         std::optional<ExtensionCatalogue::Wire::QueueReplay> replay = {};
-        QDeadlineTimer replayDeadline = {};
+        muzaiten::native::Deadline replayDeadline = {};
     };
     struct CatalogueNavigation {
         ExtensionCatalogue::Session session;
@@ -423,7 +423,7 @@ public:
     QPointer<muzaiten::domain::DomainCoordinator> catalogueOwner;
     ExtensionQueueBridge queueBridge;
     struct PublicCacheState {
-        mutable QMutex mutex;
+        mutable std::mutex mutex;
         QHash<QString, PublicExtensionMetadata> checkedByOwnerKey;
         QHash<QString, PublicExtensionMetadata> cachedByOwnerKey;
         QVector<QString> cachedOrder;
@@ -469,7 +469,7 @@ public:
     bool hasLocalManifestOnDisk(const QString &id) const;
     void resolveLaunchCompletion(const QString &id, bool ok, const QString &code);
     void finishLaunch(const QString &id);
-    void checkLaunch(const QString &id, const QDeadlineTimer &deadline);
+    void checkLaunch(const QString &id, const muzaiten::native::Deadline &deadline);
     void rollbackRelease(const QString &id, const QString &code);
     void resumeReleaseApprovals();
     void startReportStorage();

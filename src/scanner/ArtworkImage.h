@@ -2,10 +2,34 @@
 
 #include <QByteArray>
 #include <QMetaType>
-#include <QSize>
 #include <QtTypes>
 
+#include <cstdint>
 #include <cstring>
+
+struct ArtworkSize {
+    int width = 0;
+    int height = 0;
+
+    [[nodiscard]] constexpr bool isEmpty() const noexcept { return width <= 0 || height <= 0; }
+    [[nodiscard]] constexpr bool isValid() const noexcept { return width >= 0 && height >= 0; }
+
+    // Equivalent to QSize::scaled(maxW, maxH, Qt::KeepAspectRatio).
+    [[nodiscard]] constexpr ArtworkSize scaledKeepingAspect(int maxW, int maxH) const noexcept
+    {
+        if (width <= 0 || height <= 0 || maxW <= 0 || maxH <= 0) {
+            return {0, 0};
+        }
+        const int64_t rw = (static_cast<int64_t>(maxH) * width + height / 2) / height;
+        if (rw <= maxW) {
+            return {static_cast<int>(rw), maxH};
+        }
+        const int64_t rh = (static_cast<int64_t>(maxW) * height + width / 2) / width;
+        return {maxW, static_cast<int>(rh)};
+    }
+
+    constexpr bool operator==(const ArtworkSize &) const noexcept = default;
+};
 
 // Tightly packed 8-bit RGB/RGBA image buffer usable in headless runtimes.
 // Scanlines carry no padding: byte count is width * bytesPerPixel() * height.
@@ -51,7 +75,7 @@ struct ArtworkImage {
         return static_cast<quint64>(pixels.size()) != expected;
     }
 
-    [[nodiscard]] QSize size() const noexcept
+    [[nodiscard]] ArtworkSize size() const noexcept
     {
         return {width, height};
     }

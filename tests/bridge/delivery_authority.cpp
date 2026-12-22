@@ -196,7 +196,7 @@ private slots:
         core.extensionHost()->nativeSecrets().selectBackend(Backend::Passphrase);
         core.extensionHost()->nativeSecrets().request(u"fixture.ext"_s, QByteArrayLiteral("fp"), u"conn"_s,
             u"slot"_s, ExtensionSecrets::Operation::Put, QByteArrayLiteral("value"),
-            QDeadlineTimer(5000, Qt::PreciseTimer), [] { return true; },
+            muzaiten::native::Deadline(5000), [] { return true; },
             [extResult](Result r, QByteArrayView) { *extResult = r; });
         core.scrobbleSecrets().requestScrobbler(Backend::Passphrase, target, u"initial"_s,
             ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
@@ -226,7 +226,7 @@ private slots:
         QVERIFY(core.stores().legacyBridge());
 
         QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "setApiEndpoint",
-                                          Qt::BlockingQueuedConnection, Q_ARG(QUrl, QUrl(endpoint))));
+                                          Qt::BlockingQueuedConnection, Q_ARG(QString, endpoint)));
         core.setScrobbleOffline(false);
 
         const auto delivery = StoreGeneration::select().scrobbleDelivery();
@@ -250,7 +250,7 @@ private slots:
 
         const int sentBefore = core.listenHistory()->sentCount(ScrobbleDestinationConfig::lastFmId());
         QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "setApiEndpoint",
-                                          Qt::BlockingQueuedConnection, Q_ARG(QUrl, QUrl(endpoint))));
+                                          Qt::BlockingQueuedConnection, Q_ARG(QString, endpoint)));
         core.setScrobbleOffline(false);
 
         QTRY_COMPARE_WITH_TIMEOUT(core.listenHistory()->sentCount(ScrobbleDestinationConfig::lastFmId()),
@@ -346,7 +346,7 @@ private slots:
         QVERIFY(core.stores().legacyBridge());
 
         QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "setApiEndpoint",
-                                          Qt::BlockingQueuedConnection, Q_ARG(QUrl, QUrl(endpoint))));
+                                          Qt::BlockingQueuedConnection, Q_ARG(QString, endpoint)));
         core.setScrobbleOffline(false);
 
         const auto delivery = StoreGeneration::select().scrobbleDelivery();

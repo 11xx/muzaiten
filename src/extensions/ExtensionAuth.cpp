@@ -1,4 +1,5 @@
 #include "extensions/ExtensionAuth.h"
+#include "native/Url.h"
 #include "extensions/ExtensionSecrets.h"
 #include "native/Crypto.h"
 #include "native/Sockets.h"
@@ -116,12 +117,13 @@ QString bounded(const QJsonObject &object, const QString &key, qsizetype limit)
     return value;
 }
 
-QUrl httpsUrl(const QJsonObject &params)
+QString httpsUrl(const QJsonObject &params)
 {
-    const QUrl url(bounded(params, QStringLiteral("url"), 4096), QUrl::StrictMode);
-    if (!url.isValid() || url.scheme() != QStringLiteral("https") || url.host().isEmpty()
-        || url.authority().contains(QLatin1Char('@'))) return {};
-    return url;
+    const QString raw = bounded(params, QStringLiteral("url"), 4096);
+    const auto parsed = muzaiten::native::parseUrl(raw.toStdString());
+    if (!parsed || parsed->scheme != "https" || parsed->host.empty()
+        || parsed->authority.find('@') != std::string::npos) return {};
+    return QString::fromStdString(parsed->toString());
 }
 
 std::optional<Form> parseForm(const QJsonObject &params)
@@ -175,7 +177,7 @@ bool ExtensionSignIn::validMaskedValue(const QString &value)
         && value.toUtf8().size() <= byteLimit;
 }
 
-QUrl Launch::claim()
+QString Launch::claim()
 {
     auto expected = Status::Pending;
     if (m_expires.hasExpired() || !m_status.compare_exchange_strong(expected, Status::Claimed)) return {};
@@ -190,7 +192,7 @@ void Launch::revoke()
 
 class ExtensionAuth::Callback final : public QObject {
 public:
-    Callback(QString path, QDeadlineTimer expiry, std::function<bool(QString, QJsonObject)> terminal)
+    Callback(QString path, muzaiten::native::Deadline expiry, std::function<bool(QString, QJsonObject)> terminal)
         : m_path(path.toLatin1()), m_state(token()), m_expiry(expiry), m_terminal(std::move(terminal))
     {
     }
@@ -420,7 +422,7 @@ private:
     QSet<Conn *> m_conns;
     const QByteArray m_path;
     const QString m_state;
-    const QDeadlineTimer m_expiry;
+    const muzaiten::native::Deadline m_expiry;
     std::shared_ptr<Launch> m_launch;
     std::function<bool(QString, QJsonObject)> m_terminal;
     bool m_armed = false;
@@ -428,7 +430,7 @@ private:
 
 struct ExtensionAuth::Ticket {
     Prompt prompt;
-    QDeadlineTimer expiry;
+    muzaiten::native::Deadline expiry;
     QPointer<Callback> callback;
     std::shared_ptr<Launch> launch;
     ~Ticket()
@@ -442,7 +444,7 @@ ExtensionAuth::ExtensionAuth(ExtensionProcess &process, ExtensionConnectionRef c
                              QString owner, Async::RequestId beginRequest, std::function<void()> changed, QObject *parent)
     : QObject(parent), m_process(&process), m_connection(std::move(connection)), m_extensionName(std::move(name)),
       m_owner(std::move(owner)), m_flow(token()), m_changed(std::move(changed)),
-      m_deadline(maxFlowMs, Qt::PreciseTimer), m_beginRequest(beginRequest)
+      m_deadline(maxFlowMs), m_beginRequest(beginRequest)
 {
     m_timer.setSingleShot(true);
     m_timer.setTimerType(Qt::PreciseTimer);
@@ -484,8 +486,10 @@ View ExtensionAuth::view() const
     if (auto *ticket = visible(); active() && m_beginAccepted && ticket && !ticket->launch) {
         result.prompt = ticket->prompt;
         if (ticket->callback) result.prompt->waiting = ticket->callback->armed();
-        const auto destinationOnly = [](QUrl &url) {
-            url = url.adjusted(QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment);
+        const auto destinationOnly = [](QString &url) {
+            if (const auto parsed = muzaiten::native::parseUrl(url.toStdString())) {
+                url = QString::fromStdString(parsed->origin());
+            }
         };
         if (auto *browser = std::get_if<OpenUrl>(&result.prompt->form)) destinationOnly(browser->url);
         if (auto *device = std::get_if<DeviceCode>(&result.prompt->form)) destinationOnly(device->url);
@@ -523,11 +527,11 @@ void ExtensionAuth::request(const QJsonObject &params, const std::shared_ptr<Ext
         return;
     }
     const auto id = token();
-    const auto interval = std::min(lifetime, m_deadline.remainingTime());
+    const auto interval = std::min(lifetime, static_cast<qint64>(m_deadline.remainingTimeMs()));
     if (interval <= 0 || !incoming->active()) { reply({}, QStringLiteral("timeout")); return; }
     auto ticket = std::make_unique<Ticket>();
     ticket->prompt = {id, purpose, std::move(*form), false};
-    ticket->expiry = QDeadlineTimer(interval, Qt::PreciseTimer);
+    ticket->expiry = muzaiten::native::Deadline(interval);
     QJsonObject details{{QStringLiteral("ticket"), id}, {QStringLiteral("expires_in_ms"), interval}};
     if (const auto *loop = std::get_if<Loopback>(&ticket->prompt.form)) {
         auto *callback = new Callback(loop->path, ticket->expiry, [this, id](QString outcome, QJsonObject answer) {
@@ -582,7 +586,7 @@ std::shared_ptr<Launch> ExtensionAuth::prepareLaunch(const QString &id)
     auto *ticket = visible();
     if (!active() || !m_beginAccepted || !live() || !ticket || ticket->prompt.ticket != id
         || ticket->launch || ticket->expiry.hasExpired() || m_deadline.hasExpired()) return {};
-    QUrl url;
+    QString url;
     if (const auto *open = std::get_if<OpenUrl>(&ticket->prompt.form)) {
         url = open->url;
         if (!open->callbackTicket.isEmpty()) {
@@ -621,9 +625,9 @@ void ExtensionAuth::checkDeadline()
     if (m_loopback && m_loopback->expiry.hasExpired()) complete(m_loopback->prompt.ticket, QStringLiteral("timed_out"));
     if (m_foreground && m_foreground->expiry.hasExpired()) complete(m_foreground->prompt.ticket, QStringLiteral("timed_out"));
     if (!active()) return;
-    auto remaining = m_deadline.remainingTime();
-    if (m_loopback) remaining = std::min(remaining, m_loopback->expiry.remainingTime());
-    if (m_foreground) remaining = std::min(remaining, m_foreground->expiry.remainingTime());
+    auto remaining = m_deadline.remainingTimeMs();
+    if (m_loopback) remaining = std::min(remaining, m_loopback->expiry.remainingTimeMs());
+    if (m_foreground) remaining = std::min(remaining, m_foreground->expiry.remainingTimeMs());
     m_timer.start(static_cast<int>(std::max<qint64>(1, remaining)));
 }
 

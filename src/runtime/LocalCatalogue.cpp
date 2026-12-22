@@ -14,11 +14,9 @@
 #include "musicdata/TypeId.h"
 #include "runtime/CoreErrorClassify.h"
 #include "scanner/TagRating.h"
+#include "native/BinaryStream.h"
+#include "native/LruCache.h"
 #include "scanner/TagReader.h"
-
-#include <QCache>
-#include <QDataStream>
-#include <QIODevice>
 #include <QSet>
 #include <QVarLengthArray>
 #include <algorithm>
@@ -418,11 +416,11 @@ qsizetype textBytes(const QStringList &values)
 
 struct ArtistAliasLookup {
     LocalArtistAliases preloaded;
-    QCache<QString, QString> fallback;
+    muzaiten::native::LruCache<QString, QString> fallback;
 
     ArtistAliasLookup(CoreStore &core, qsizetype budget, const std::function<bool()> &cancelled)
         : preloaded(requireRead(core.localArtistAliases(static_cast<std::size_t>(budget), cancelled))),
-          fallback(preloaded.complete ? 0 : budget) {}
+          fallback(preloaded.complete ? 0u : static_cast<size_t>(std::max<qsizetype>(0, budget))) {}
 
     QString canonical(std::string_view nativeId, const QString &id, CoreStore &core)
     {
@@ -433,8 +431,8 @@ struct ArtistAliasLookup {
         if (const auto *cached = fallback.object(id)) return *cached;
         auto resolved = displayText(requireRead(core.localArtistCanonical(nativeId)));
         if (resolved == id) resolved = id;
-        const auto cost = mapNodeOverhead + sizeof(QString) + textBytes(id) + textBytes(resolved);
-        fallback.insert(id, new QString(resolved), cost);
+        const auto cost = static_cast<size_t>(mapNodeOverhead + sizeof(QString) + textBytes(id) + textBytes(resolved));
+        fallback.insert(id, resolved, cost);
         return resolved;
     }
 };
@@ -675,20 +673,26 @@ enum EvidenceField : quint8 {
     OriginalRecording = 8
 };
 
-QList<QByteArray> utf8Ids(const QStringList &ids)
+void writeUtf8Id(muzaiten::native::BinaryWriter &out, const QString &id)
 {
-    QList<QByteArray> bytes;
-    bytes.reserve(ids.size());
-    for (const auto &id : ids) bytes.push_back(id.toUtf8());
-    return bytes;
+    const QByteArray bytes = id.toUtf8();
+    out.writeBe32(static_cast<uint32_t>(bytes.size()));
+    out.writeBytes(bytes.constData(), static_cast<size_t>(bytes.size()));
 }
 
-QList<QByteArray> utf8Ids(const std::vector<std::string> &ids)
+void writeUtf8Ids(muzaiten::native::BinaryWriter &out, const QStringList &ids)
 {
-    QList<QByteArray> bytes;
-    bytes.reserve(static_cast<qsizetype>(ids.size()));
-    for (const auto &id : ids) bytes.push_back(QByteArray::fromStdString(id));
-    return bytes;
+    out.writeBe32(static_cast<uint32_t>(ids.size()));
+    for (const auto &id : ids) writeUtf8Id(out, id);
+}
+
+void writeUtf8Ids(muzaiten::native::BinaryWriter &out, const std::vector<std::string> &ids)
+{
+    out.writeBe32(static_cast<uint32_t>(ids.size()));
+    for (const auto &id : ids) {
+        out.writeBe32(static_cast<uint32_t>(id.size()));
+        out.writeBytes(id);
+    }
 }
 
 QByteArray packBrowseEvidence(const LocalCatalogueIdentity &identity, const BrowseAlbum &album, const SourceBinding *binding)
@@ -698,43 +702,68 @@ QByteArray packBrowseEvidence(const LocalCatalogueIdentity &identity, const Brow
     if (identity.albumArtists == album.commonAlbumArtists) shared |= CommonAlbumArtists;
     if (identity.recording == identity.observedRecording) shared |= ObservedRecording;
     if (identity.canonicalRecording == identity.recording) shared |= OriginalRecording;
-    QByteArray result;
-    QDataStream out(&result, QIODevice::WriteOnly);
-    out << shared << identity.observedRecording.toUtf8();
-    if (!(shared & AlbumRelease)) out << identity.release.toUtf8();
-    if (!(shared & CommonAlbumArtists)) out << utf8Ids(identity.albumArtists);
-    if (!(shared & ObservedRecording)) out << identity.recording.toUtf8();
-    if (!(shared & OriginalRecording)) out << identity.canonicalRecording.toUtf8();
-    if (binding) out << utf8Ids(binding->links) << utf8Ids(binding->playsRecording);
-    else out << QList<QByteArray>{} << QList<QByteArray>{};
-    result.squeeze();
-    return result;
+    muzaiten::native::BinaryWriter out;
+    out.writeU8(shared);
+    writeUtf8Id(out, identity.observedRecording);
+    if (!(shared & AlbumRelease)) writeUtf8Id(out, identity.release);
+    if (!(shared & CommonAlbumArtists)) writeUtf8Ids(out, identity.albumArtists);
+    if (!(shared & ObservedRecording)) writeUtf8Id(out, identity.recording);
+    if (!(shared & OriginalRecording)) writeUtf8Id(out, identity.canonicalRecording);
+    if (binding) {
+        writeUtf8Ids(out, binding->links);
+        writeUtf8Ids(out, binding->playsRecording);
+    } else {
+        out.writeBe32(0);
+        out.writeBe32(0);
+    }
+    const auto &raw = out.bytes();
+    return QByteArray(reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size()));
 }
 
-QString readId(QDataStream &stream)
+std::string_view readUtf8View(muzaiten::native::BinaryReader &stream)
 {
-    QByteArray id;
-    stream >> id;
-    return QString::fromUtf8(id);
+    uint32_t len = 0;
+    std::span<const uint8_t> bytes;
+    if (!stream.readBe32(len) || !stream.readBytes(len, bytes)) return {};
+    return std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size());
 }
 
-QStringList readIds(QDataStream &stream)
+QString readId(muzaiten::native::BinaryReader &stream)
 {
-    QList<QByteArray> ids;
-    stream >> ids;
+    const auto sv = readUtf8View(stream);
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
+QStringList readIds(muzaiten::native::BinaryReader &stream)
+{
+    uint32_t count = 0;
+    if (!stream.readBe32(count)) return {};
     QStringList result;
-    result.reserve(ids.size());
-    for (const auto &id : ids) result.push_back(QString::fromUtf8(id));
+    result.reserve(static_cast<qsizetype>(count));
+    for (uint32_t i = 0; i < count; ++i) result.push_back(readId(stream));
     return result;
+}
+
+void skipId(muzaiten::native::BinaryReader &stream)
+{
+    uint32_t len = 0;
+    if (stream.readBe32(len)) (void)stream.skip(len);
+}
+
+void skipIds(muzaiten::native::BinaryReader &stream)
+{
+    uint32_t count = 0;
+    if (!stream.readBe32(count)) return;
+    for (uint32_t i = 0; i < count; ++i) skipId(stream);
 }
 
 } // namespace
 
 LocalCatalogueIdentity BrowseAlbum::identity(const BrowseFile &source) const
 {
-    QDataStream in(source.evidence);
-    quint8 shared = 0;
-    in >> shared;
+    muzaiten::native::BinaryReader in(source.evidence.constData(), static_cast<size_t>(source.evidence.size()));
+    uint8_t shared = 0;
+    (void)in.readU8(shared);
     LocalCatalogueIdentity result;
     result.artistKey = artistKey;
     result.albumKey = display.browseId;
@@ -751,22 +780,14 @@ LocalCatalogueIdentity BrowseAlbum::identity(const BrowseFile &source) const
 
 std::string BrowseAlbum::recordingId(const BrowseFile &source) const
 {
-    QDataStream in(source.evidence);
-    quint8 shared = 0;
-    QByteArray observed;
-    in >> shared >> observed;
-    if (shared & ObservedRecording) return observed.toStdString();
-    if (!(shared & AlbumRelease)) {
-        QByteArray skipped;
-        in >> skipped;
-    }
-    if (!(shared & CommonAlbumArtists)) {
-        QList<QByteArray> skipped;
-        in >> skipped;
-    }
-    QByteArray recording;
-    in >> recording;
-    return recording.toStdString();
+    muzaiten::native::BinaryReader in(source.evidence.constData(), static_cast<size_t>(source.evidence.size()));
+    uint8_t shared = 0;
+    (void)in.readU8(shared);
+    const auto observed = readUtf8View(in);
+    if (shared & ObservedRecording) return std::string(observed);
+    if (!(shared & AlbumRelease)) skipId(in);
+    if (!(shared & CommonAlbumArtists)) skipIds(in);
+    return std::string(readUtf8View(in));
 }
 
 BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
@@ -787,7 +808,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
     }
     ArtistAliasLookup aliases(core, std::max<qsizetype>(1, creditCacheBytes), cancelled);
     if (cancelled()) return {};
-    QCache<QString, EditionSummary> editions(std::max<qsizetype>(1, editionCacheBytes));
+    muzaiten::native::LruCache<QString, EditionSummary> editions(static_cast<size_t>(std::max<qsizetype>(1, editionCacheBytes)));
     BrowseBudget budget{totalBudget, creditCacheBytes + editionCacheBytes, indexLimit, 0};
     const bool trackFiltered = groupMode == BrowseGroupMode::TrackArtist
         || groupMode == BrowseGroupMode::Genre
@@ -811,8 +832,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
     QString prevObsDir, prevObsTitle, prevObsArtist, prevObsAlbumKey;
     Value prevObsReleaseFields;
     bool hasPrevObs = false;
-    QByteArray obsCoordsBuf;
-    obsCoordsBuf.reserve(512);
+    muzaiten::native::BinaryWriter obsCoordsBuf(512);
     requireRead(core.visitLocalCatalogue(result.roots, [&](LocalCatalogueFile file) {
         if (!showPlaceholders && file.observedRecording.empty()) return;
         const auto path = representablePath(file.path);
@@ -863,11 +883,11 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                             if (cancelled()) return;
                             edition = &*openedEdition;
                             if (reusable) {
-                                const auto cost = editionBytes(identity.release, *edition);
+                                const auto cost = static_cast<size_t>(editionBytes(identity.release, *edition));
                                 if (cost <= editions.maxCost()) {
-                                    auto *held = new EditionSummary(std::move(*openedEdition));
-                                    editions.insert(identity.release, held, cost);
-                                    edition = held;
+                                    if (editions.insert(identity.release, std::move(*openedEdition), cost)) {
+                                        edition = editions.object(identity.release);
+                                    }
                                 }
                             }
                             const auto heldSlot = std::ranges::lower_bound(edition->layout, identity.slot, {}, &EditionSummary::Slot::id);
@@ -911,22 +931,21 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 if (sameAsPrev) {
                     identity.albumKey = prevObsAlbumKey;
                 } else {
-                    obsCoordsBuf.resize(0);
-                    QDataStream key(&obsCoordsBuf, QIODevice::WriteOnly);
-                    key << dir << observedTitle << artistLabel;
+                    obsCoordsBuf.clear();
+                    writeUtf8Id(obsCoordsBuf, dir);
+                    writeUtf8Id(obsCoordsBuf, observedTitle);
+                    writeUtf8Id(obsCoordsBuf, artistLabel);
                     for (const auto *field : obsFields) {
                         if (const auto *value = releaseField(field)) {
                             const auto encoded = musicdata::encodeRecord(*value);
-                            key << QByteArray::fromRawData(reinterpret_cast<const char *>(encoded.data()),
-                                static_cast<qsizetype>(encoded.size()));
+                            obsCoordsBuf.writeBe32(static_cast<uint32_t>(encoded.size()));
+                            obsCoordsBuf.writeBytes(encoded);
                         } else {
-                            key << QByteArray();
+                            obsCoordsBuf.writeBe32(0xFFFFFFFFu);
                         }
                     }
                     identity.albumKey = QStringLiteral("core-obs-album/")
-                        + QString::fromStdString(muzaiten::native::sha256Hex(std::span<const uint8_t>(
-                            reinterpret_cast<const uint8_t *>(obsCoordsBuf.constData()),
-                            static_cast<size_t>(obsCoordsBuf.size()))));
+                        + QString::fromStdString(muzaiten::native::sha256Hex(obsCoordsBuf.bytes()));
                     nextObsTitle = observedTitle;
                     nextObsArtist = artistLabel;
                     nextObsAlbumKey = identity.albumKey;

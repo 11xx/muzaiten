@@ -13,13 +13,15 @@
 #include "app/TimingControl.h"
 #include "app/LegacyConversion.h"
 #include "app/LegacySource.h"
+#include "core/ConsoleWriter.h"
 #include "core/NativePoolQt.h"
 #include "native/Crypto.h"
+#include "native/Deadline.h"
 #include "native/Fs.h"
+#include "native/Log.h"
 #include "native/Process.h"
+#include "native/ScopeGuard.h"
 #include <QPointer>
-#include <QScopedValueRollback>
-#include <QTextStream>
 #include <cstring>
 
 #include "app/AppPaths.h"
@@ -80,7 +82,6 @@
 #include "runtime/ObservedPlaylists.h"
 #include "runtime/ObservedPlayback.h"
 #include "runtime/LocalCatalogue.h"
-#include <QScopeGuard>
 #include "runtime/OutputController.h"
 #include "runtime/PlaybackStateKeeper.h"
 #include "runtime/ScanService.h"
@@ -97,7 +98,6 @@
 #include "db/SettingsMirror.h"
 
 #include <QCoreApplication>
-#include <QDeadlineTimer>
 #include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>

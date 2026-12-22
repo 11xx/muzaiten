@@ -2,11 +2,12 @@
 
 #include <QStringList>
 
-class QDeadlineTimer;
+#include "native/Deadline.h"
+
 namespace muzaiten::native {
 class UnixClientSocket;
 }
 
 QString connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, const QString &stateDir,
-                              const QDeadlineTimer &deadline, bool wait);
+                              const muzaiten::native::Deadline &deadline, bool wait);
 int runDesktopControlCli(const QString &command, QStringList arguments, bool json);

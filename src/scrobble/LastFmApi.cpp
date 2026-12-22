@@ -2,10 +2,11 @@
 
 #include "native/Crypto.h"
 #include "native/Fs.h"
-
-#include <QXmlStreamReader>
+#include "native/Utf8.h"
+#include "native/Xml.h"
 
 #include <algorithm>
+#include <charconv>
 #include <string>
 #include <string_view>
 
@@ -18,16 +19,25 @@ bool shouldSign(const QString &key)
     return key != QStringLiteral("api_sig") && key != QStringLiteral("format") && key != QStringLiteral("callback");
 }
 
-int intAttribute(const QXmlStreamAttributes &attributes, const QStringView name, int fallback = -1)
+int intAttribute(const muzaiten::native::XmlReader &reader, std::string_view name, int fallback = -1)
 {
-    bool ok = false;
-    const int value = attributes.value(name).toInt(&ok);
-    return ok ? value : fallback;
+    const auto attr = reader.attribute(name);
+    if (!attr || attr->empty()) {
+        return fallback;
+    }
+    int value = 0;
+    const auto [ptr, ec] = std::from_chars(attr->data(), attr->data() + attr->size(), value);
+    return (ec == std::errc{} && ptr == attr->data() + attr->size()) ? value : fallback;
 }
 
-QString lowerName(const QXmlStreamReader &reader)
+std::string lowerName(const muzaiten::native::XmlReader &reader)
 {
-    return reader.name().toString().toLower();
+    return muzaiten::native::toLowerAscii(reader.name());
+}
+
+QString qTrimmed(std::string_view sv)
+{
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size())).trimmed();
 }
 
 } // namespace
@@ -118,13 +128,13 @@ QByteArray formBody(const Params &params)
 Response parseXml(const QByteArray &body)
 {
     Response response;
-    QXmlStreamReader reader(body);
+    muzaiten::native::XmlReader reader(std::string_view(body.constData(), static_cast<size_t>(body.size())));
     bool inScrobble = false;
     int scrobbleIgnoredCode = 0;
     while (!reader.atEnd()) {
         reader.readNext();
         if (reader.isEndElement()) {
-            if (inScrobble && lowerName(reader) == QStringLiteral("scrobble")) {
+            if (inScrobble && lowerName(reader) == "scrobble") {
                 response.ignoredCodes.push_back(scrobbleIgnoredCode);
                 inScrobble = false;
                 scrobbleIgnoredCode = 0;
@@ -135,27 +145,27 @@ Response parseXml(const QByteArray &body)
             continue;
         }
 
-        const QString name = lowerName(reader);
-        if (name == QStringLiteral("lfm")) {
+        const std::string name = lowerName(reader);
+        if (name == "lfm") {
             response.parsed = true;
-            response.ok = reader.attributes().value(QStringLiteral("status")) == QStringLiteral("ok");
-        } else if (name == QStringLiteral("error")) {
-            response.errorCode = intAttribute(reader.attributes(), QStringLiteral("code"), 0);
-            response.errorMessage = reader.readElementText(QXmlStreamReader::SkipChildElements).trimmed();
-        } else if (name == QStringLiteral("token")) {
-            response.token = reader.readElementText(QXmlStreamReader::SkipChildElements).trimmed();
-        } else if (name == QStringLiteral("name")) {
-            response.sessionName = reader.readElementText(QXmlStreamReader::SkipChildElements).trimmed();
-        } else if (name == QStringLiteral("key")) {
-            response.sessionKey = reader.readElementText(QXmlStreamReader::SkipChildElements).trimmed();
-        } else if (name == QStringLiteral("scrobbles")) {
-            response.accepted = intAttribute(reader.attributes(), QStringLiteral("accepted"));
-            response.ignored = intAttribute(reader.attributes(), QStringLiteral("ignored"));
-        } else if (name == QStringLiteral("scrobble")) {
+            response.ok = reader.attribute("status") == std::optional<std::string_view>("ok");
+        } else if (name == "error") {
+            response.errorCode = intAttribute(reader, "code", 0);
+            response.errorMessage = qTrimmed(reader.readElementText(true));
+        } else if (name == "token") {
+            response.token = qTrimmed(reader.readElementText(true));
+        } else if (name == "name") {
+            response.sessionName = qTrimmed(reader.readElementText(true));
+        } else if (name == "key") {
+            response.sessionKey = qTrimmed(reader.readElementText(true));
+        } else if (name == "scrobbles") {
+            response.accepted = intAttribute(reader, "accepted");
+            response.ignored = intAttribute(reader, "ignored");
+        } else if (name == "scrobble") {
             inScrobble = true;
             scrobbleIgnoredCode = 0;
-        } else if (name == QStringLiteral("ignoredmessage")) {
-            const int code = intAttribute(reader.attributes(), QStringLiteral("code"), 0);
+        } else if (name == "ignoredmessage") {
+            const int code = intAttribute(reader, "code", 0);
             if (inScrobble) {
                 scrobbleIgnoredCode = code;
             } else {

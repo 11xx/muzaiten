@@ -5,6 +5,7 @@
 #include "app/StartupStorage.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
+#include "core/ConsoleWriter.h"
 #include "core/PlaybackTiming.h"
 #include "core/StartupTiming.h"
 #include "core/ThreadJoin.h"
@@ -16,15 +17,12 @@
 #include "scanner/TagReader.h"
 
 #include <QCoreApplication>
-#include <QDebug>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLoggingCategory>
-#include <QTextStream>
 #include <QThread>
 #include "native/Fs.h"
+#include "native/Log.h"
 #include "native/ThreadPool.h"
-#include <QThreadPool>
 #include <QTimer>
 
 #include <taglib/tdebuglistener.h>
@@ -59,7 +57,7 @@ public:
         if (!file.isEmpty()) {
             line += QStringLiteral("  [while reading %1]").arg(file);
         }
-        qWarning().noquote() << line;
+        muzaiten::native::logWarn(line.toStdString());
     }
 
 private:
@@ -69,9 +67,9 @@ private:
 void configureLogging(bool verbose)
 {
     if (verbose) {
-        QLoggingCategory::setFilterRules(QStringLiteral("muzaiten.*.debug=true\nmuzaiten.*.info=true"));
+        muzaiten::native::setLogFilterRules("muzaiten.*.debug=true\nmuzaiten.*.info=true");
     } else {
-        QLoggingCategory::setFilterRules(QStringLiteral("muzaiten.*.debug=false\nmuzaiten.*.info=false"));
+        muzaiten::native::setLogFilterRules("muzaiten.*.debug=false\nmuzaiten.*.info=false");
     }
     static auto *tagLibListener = new TagLibQtDebugListener(verbose);
     TagLib::setDebugListener(tagLibListener);
@@ -226,7 +224,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
 
         if (checkStorage) {
             const auto health = StartupStorage::inspect(generation, !generation.selectedHistory());
-            QTextStream(stdout) << QJsonDocument(health.json()).toJson(QJsonDocument::Compact) << '\n';
+            muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(health.json()).toJson(QJsonDocument::Compact) << '\n';
             exitCode = health.ok() ? 0 : 2;
             StartupTiming::mark("runtime_exit", exitCode == 0);
             return exitCode;
@@ -243,9 +241,9 @@ int runMuzaitenRuntime(int argc, char *argv[])
                     {QStringLiteral("error"), msg},
                     {QStringLiteral("phases"), TimingHistory::instance().timeline()},
                 };
-                QTextStream(stdout) << QJsonDocument(report).toJson(QJsonDocument::Compact) << '\n';
+                muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(report).toJson(QJsonDocument::Compact) << '\n';
             }
-            QTextStream(stderr) << msg << '\n';
+            muzaiten::core::ConsoleWriter(stderr) << msg << '\n';
             StartupTiming::mark("runtime_exit", false);
             return 1;
         }
@@ -282,14 +280,14 @@ int runMuzaitenRuntime(int argc, char *argv[])
 
         QObject::connect(&host, &RuntimeHost::quitRequested, &app, requestShutdown);
         QObject::connect(&host, &RuntimeHost::environmentReady, &app, [](const RuntimeEnvironment &env) {
-            QTextStream errors(stderr);
+            muzaiten::core::ConsoleWriter errors(stderr);
             for (const auto &warning : env.storageWarnings) {
-                errors << warning << Qt::endl;
+                errors << warning << '\n';
             }
         });
         QObject::connect(&host, &RuntimeHost::startupFailed, &app,
             [&result, &probeResult, startupProbe, &requestShutdown](const StartupStorage::Report &report) {
-                QTextStream(stderr) << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
+                muzaiten::core::ConsoleWriter(stderr) << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
                 StartupTiming::mark("runtime_ready", false);
                 result = 2;
                 if (startupProbe && probeResult.isEmpty()) {
@@ -322,7 +320,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
                 poolStopping = true;
                 auto *join = QThread::create([] {
                     muzaiten::native::ThreadPool::global().waitForIdle();
-                    QThreadPool::globalInstance()->waitForDone();
+                    muzaiten::native::ThreadPool::global().waitForIdle();
                 });
                 QObject::connect(join, &QThread::finished, join, [join] { ThreadJoin::deleteWhenJoined(join); });
                 QObject::connect(join, &QObject::destroyed, &app, [&app, &shutdownTimer, &result, clean] {
@@ -361,7 +359,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
             if (exitCode != 0) {
                 probeResult.insert(QStringLiteral("ok"), false);
             }
-            QTextStream(stdout) << QJsonDocument(probeResult).toJson(QJsonDocument::Compact) << '\n';
+            muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(probeResult).toJson(QJsonDocument::Compact) << '\n';
         }
         profileLock.release();
     } catch (const StoreGeneration::Refusal &failure) {
@@ -370,7 +368,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
             {{QStringLiteral("generation"), failure.path, QString::fromUtf8(failure.what()), true}},
             QStringLiteral("selection"),
         };
-        QTextStream(checkStorage ? stdout : stderr)
+        muzaiten::core::ConsoleWriter(checkStorage ? stdout : stderr)
             << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
         exitCode = 2;
     }

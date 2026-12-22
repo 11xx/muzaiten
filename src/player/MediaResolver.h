@@ -7,7 +7,6 @@
 #include "core/Track.h"
 
 #include <QJsonObject>
-#include <QUrl>
 #include <functional>
 #include <optional>
 
@@ -151,7 +150,7 @@ struct ResolvedTrackMetadata {
 };
 
 struct PlayableSource {
-    QUrl url;
+    QString url;
     qint64 expiresAtMs = 0;
     QJsonObject reportContext;
     bool local = true;

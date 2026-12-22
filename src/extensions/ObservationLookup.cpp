@@ -5,7 +5,7 @@
 #include "domain/DomainCommands.h"
 #include "musicdata/TransformRecords.h"
 
-#include <QDebug>
+#include "native/Log.h"
 #include <array>
 #include <atomic>
 
@@ -375,11 +375,10 @@ ExtensionObservationMatch resolveExtensionObservation(
         if (legacyAnnotated) {
             if (accountAnnotated) {
                 const auto count = g_observationPairConflicts.fetch_add(1, std::memory_order_relaxed) + 1;
-                qWarning() << "observation_pair_conflict"
-                           << "ext=" << ref->extensionId << "key=" << ref->item
-                           << "legacy=" << QString::fromStdString(legacyMatch.recordingId)
-                           << "account=" << QString::fromStdString(accountMatch.recordingId)
-                           << "conflicts=" << count;
+                muzaiten::native::logWarnf("observation_pair_conflict ext=%s key=%s legacy=%s account=%s conflicts=%llu",
+                    qPrintable(ref->extensionId), qPrintable(ref->item),
+                    legacyMatch.recordingId.c_str(), accountMatch.recordingId.c_str(),
+                    static_cast<unsigned long long>(count));
                 legacyMatch.pairConflict = true;
             }
             return legacyMatch;
@@ -572,11 +571,10 @@ std::optional<std::string> resolveCatalogueItemObservation(
                     if (recordingHasPersonalAnnotations(core, listener, *legacyRec)) {
                         if (recordingHasPersonalAnnotations(core, listener, *directAccount)) {
                             const auto count = g_observationPairConflicts.fetch_add(1, std::memory_order_relaxed) + 1;
-                            qWarning() << "observation_pair_conflict"
-                                       << "ext=" << session.extension << "key=" << fallbackKey
-                                       << "legacy=" << QString::fromStdString(*legacyRec)
-                                       << "account=" << QString::fromStdString(*directAccount)
-                                       << "conflicts=" << count;
+                            muzaiten::native::logWarnf("observation_pair_conflict ext=%s key=%s legacy=%s account=%s conflicts=%llu",
+                                qPrintable(session.extension), qPrintable(fallbackKey),
+                                legacyRec->c_str(), directAccount->c_str(),
+                                static_cast<unsigned long long>(count));
                         }
                         return legacyRec;
                     }

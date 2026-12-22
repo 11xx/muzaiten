@@ -1,4 +1,5 @@
 #include "player/LocalMediaResolver.h"
+#include "native/Fs.h"
 #include "core/MediaRef.h"
 
 #include <utility>
@@ -16,7 +17,7 @@ Async::RequestId LocalMediaResolver::resolve(const Track &track, ResolvePurpose,
     if (!path.isEmpty()) {
         result.status = Async::Status::Ok;
         PlayableSource source;
-        source.url = QUrl::fromLocalFile(path);
+        source.url = QString::fromStdString(muzaiten::native::fileUrlFromLocalPath(path.toStdString()));
         source.local = true;
         result.value = std::move(source);
     } else {

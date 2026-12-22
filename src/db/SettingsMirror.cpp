@@ -4,15 +4,14 @@
 
 #include <QCoreApplication>
 #include <QMetaObject>
-#include <QMutex>
-#include <QMutexLocker>
 #include <QPointer>
-#include <QReadWriteLock>
 #include <QThread>
 #include <QTimer>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <utility>
 
 namespace {
@@ -22,7 +21,7 @@ struct PendingEdit {
 };
 
 struct MirrorState {
-    QReadWriteLock lock;
+    std::shared_mutex lock;
     QHash<QString, QString> values;
     QHash<QString, PendingEdit> pending;
     QHash<QString, std::uint64_t> keyEditSeq;
@@ -51,7 +50,7 @@ public:
         idleCloseTimer->setTimerType(Qt::CoarseTimer);
         idleCloseTimer->setInterval(30000);
         connect(idleCloseTimer, &QTimer::timeout, this, [this] {
-            QReadLocker guard(&state->lock);
+            std::shared_lock guard(state->lock);
             if (!state->pending.isEmpty()) return;
             guard.unlock();
             closeDb();
@@ -72,7 +71,7 @@ public:
     {
         if (!db.isOpen()) return;
         {
-            QReadLocker guard(&state->lock);
+            std::shared_lock guard(state->lock);
             if (state->pending.isEmpty()) {
                 guard.unlock();
                 closeDb();
@@ -93,13 +92,13 @@ public:
         QHash<QString, PendingEdit> pendingEdits;
         Async::Revision revision;
         {
-            QWriteLocker guard(&state->lock);
+            std::unique_lock guard(state->lock);
             pendingEdits.swap(state->pending);
             revision = state->revision;
         }
         QHash<QString, std::optional<QString>> edits;
         {
-            QReadLocker guard(&state->lock);
+            std::shared_lock guard(state->lock);
             for (auto it = pendingEdits.cbegin(); it != pendingEdits.cend(); ++it) {
                 if (state->persistedKeySeq.value(it.key(), 0) < it.value().seq) {
                     edits.insert(it.key(), it.value().value);
@@ -110,7 +109,7 @@ public:
         bool ok = true;
         if (!edits.isEmpty()) {
             ok = open(error) && persist(edits, error);
-            QWriteLocker guard(&state->lock);
+            std::unique_lock guard(state->lock);
             if (ok) {
                 for (auto it = pendingEdits.cbegin(); it != pendingEdits.cend(); ++it) {
                     if (edits.contains(it.key())) {
@@ -132,13 +131,13 @@ public:
                 }
             }
         } else if (!pendingEdits.isEmpty()) {
-            QWriteLocker guard(&state->lock);
+            std::unique_lock guard(state->lock);
             if (state->pending.isEmpty()) {
                 state->persisted = revision;
             }
         }
         if (db.isOpen()) {
-            QReadLocker guard(&state->lock);
+            std::shared_lock guard(state->lock);
             if (state->pending.isEmpty() && idleCloseTimer) idleCloseTimer->start();
         }
         const auto owner = state->owner;
@@ -161,7 +160,7 @@ public:
         single.insert(key, value);
         const bool ok = persist(single, error);
         if (db.isOpen()) {
-            QReadLocker guard(&state->lock);
+            std::shared_lock guard(state->lock);
             if (state->pending.isEmpty() && idleCloseTimer) idleCloseTimer->start();
         }
         return ok;
@@ -171,7 +170,7 @@ public:
         if (!db.isOpen()) return true;
         bool disableCheckpoint;
         {
-            QReadLocker guard(&state->lock);
+            std::shared_lock guard(state->lock);
             disableCheckpoint = state->autoCheckpointDisabled;
         }
         if (!policyReady) {
@@ -247,7 +246,7 @@ private:
     bool checkpointDisabled = false;
 };
 
-QMutex registryLock;
+std::mutex registryLock;
 QHash<QString, std::weak_ptr<SettingsMirror>> registry;
 }
 
@@ -272,7 +271,7 @@ public:
         QObject::connect(thread, &QThread::finished, owner, [state = state, owner, writer = thread.data()] {
             writer->wait();
             {
-                QWriteLocker guard(&state->lock);
+                std::unique_lock guard(state->lock);
                 state->stopped = true;
             }
             emit owner->stopped();
@@ -297,9 +296,9 @@ std::shared_ptr<SettingsMirror> SettingsMirror::acquire(const QString &path, Tab
     }
     const QString absolute = SqlUtil::fromUtf8((ec ? rawPath : resolved).string());
     const QString key = absolute + (table == Table::State ? QStringLiteral(":state") : QStringLiteral(":library"));
-    QMutexLocker guard(&registryLock);
+    std::scoped_lock guard(registryLock);
     if (auto existing = registry.value(key).lock()) {
-        QReadLocker stateGuard(&existing->m_impl->state->lock);
+        std::shared_lock stateGuard(existing->m_impl->state->lock);
         if (!existing->m_impl->state->stopping && !existing->m_impl->state->stopped)
             return existing;
     }
@@ -327,13 +326,13 @@ SettingsMirror::~SettingsMirror()
 
 QString SettingsMirror::setting(const QString &key, const QString &fallback) const
 {
-    QReadLocker guard(&m_impl->state->lock);
+    std::shared_lock guard(m_impl->state->lock);
     return m_impl->state->values.value(key, fallback);
 }
 
 QStringList SettingsMirror::settingKeys(const QString &prefix) const
 {
-    QReadLocker guard(&m_impl->state->lock);
+    std::shared_lock guard(m_impl->state->lock);
     QStringList keys;
     for (auto it = m_impl->state->values.cbegin(); it != m_impl->state->values.cend(); ++it)
         if (it.key().startsWith(prefix)) keys.push_back(it.key());
@@ -345,7 +344,7 @@ bool SettingsMirror::setSetting(const QString &key, const QString &value)
 {
     if (key.isEmpty()) return false;
     {
-        QWriteLocker guard(&m_impl->state->lock);
+        std::unique_lock guard(m_impl->state->lock);
         if (m_impl->state->stopping) return false;
         const std::uint64_t seq = ++m_impl->state->editSeq;
         m_impl->state->values.insert(key, value);
@@ -373,7 +372,7 @@ void SettingsMirror::persistSetting(const QString &key, const QString &value,
         }
         return;
     }
-    QWriteLocker guard(&m_impl->state->lock);
+    std::unique_lock guard(m_impl->state->lock);
     if (m_impl->state->stopping) {
         if (recipient && done) {
             QMetaObject::invokeMethod(recipient, [recipient, done = std::move(done)] {
@@ -391,14 +390,14 @@ void SettingsMirror::persistSetting(const QString &key, const QString &value,
             QString error;
             bool alreadySupersededOnDisk = false;
             {
-                QReadLocker lock(&state->lock);
+                std::shared_lock lock(state->lock);
                 alreadySupersededOnDisk = state->persistedKeySeq.value(key, 0) > mySeq;
             }
             const bool ok = alreadySupersededOnDisk ? true : worker->persistSingle(key, value, error);
             Async::Revision committedRevision = queuedRevision;
             bool appliedToMemory = false;
             if (ok) {
-                QWriteLocker lock(&state->lock);
+                std::unique_lock lock(state->lock);
                 auto &persistedSeq = state->persistedKeySeq[key];
                 if (mySeq > persistedSeq) {
                     persistedSeq = mySeq;
@@ -445,7 +444,7 @@ bool SettingsMirror::removeSetting(const QString &key)
 {
     if (key.isEmpty()) return false;
     {
-        QWriteLocker guard(&m_impl->state->lock);
+        std::unique_lock guard(m_impl->state->lock);
         if (m_impl->state->stopping) return false;
         const std::uint64_t seq = ++m_impl->state->editSeq;
         m_impl->state->values.remove(key);
@@ -458,12 +457,12 @@ bool SettingsMirror::removeSetting(const QString &key)
     return true;
 }
 
-Async::Revision SettingsMirror::revision() const { QReadLocker guard(&m_impl->state->lock); return m_impl->state->revision; }
-Async::Revision SettingsMirror::persistedRevision() const { QReadLocker guard(&m_impl->state->lock); return m_impl->state->persisted; }
+Async::Revision SettingsMirror::revision() const { std::shared_lock guard(m_impl->state->lock); return m_impl->state->revision; }
+Async::Revision SettingsMirror::persistedRevision() const { std::shared_lock guard(m_impl->state->lock); return m_impl->state->persisted; }
 
 bool SettingsMirror::disableAutoCheckpoint()
 {
-    QWriteLocker guard(&m_impl->state->lock);
+    std::unique_lock guard(m_impl->state->lock);
     if (m_impl->state->stopping) return false;
     m_impl->state->autoCheckpointDisabled = true;
     const auto revision = m_impl->state->revision;
@@ -480,7 +479,7 @@ bool SettingsMirror::disableAutoCheckpoint()
 
 void SettingsMirror::flush(QObject *context, std::function<void(bool)> done)
 {
-    QWriteLocker guard(&m_impl->state->lock);
+    std::unique_lock guard(m_impl->state->lock);
     const auto revision = m_impl->state->revision;
     QPointer<QObject> recipient(context ? context : this);
     QPointer<SettingsMirror> owner(this);
@@ -497,7 +496,7 @@ void SettingsMirror::flush(QObject *context, std::function<void(bool)> done)
 
 void SettingsMirror::releaseCacheMemory()
 {
-    QReadLocker guard(&m_impl->state->lock);
+    std::shared_lock guard(m_impl->state->lock);
     if (m_impl->state->stopping || m_impl->state->stopped) return;
     QMetaObject::invokeMethod(m_impl->worker, [worker = m_impl->worker] {
         worker->shrinkMemory();
@@ -506,7 +505,7 @@ void SettingsMirror::releaseCacheMemory()
 
 void SettingsMirror::stop()
 {
-    QWriteLocker guard(&m_impl->state->lock);
+    std::unique_lock guard(m_impl->state->lock);
     if (m_impl->state->stopped) {
         QMetaObject::invokeMethod(this, [this] { emit stopped(); }, Qt::QueuedConnection);
         return;

@@ -18,7 +18,7 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QProcessEnvironment>
-#include <QRandomGenerator>
+#include <random>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -32,13 +32,13 @@ public:
         outputMode = mode;
         outputDevice = device;
     }
-    void play(const QUrl &url) override
+    void play(const QString &url) override
     {
         m_source = url;
         m_state = State::Playing;
         emit stateChanged(m_state);
     }
-    void prepareNext(const QUrl &) override {}
+    void prepareNext(const QString &) override {}
     void pause() override
     {
         m_state = State::Paused;
@@ -66,7 +66,7 @@ public:
     QString outputDevice;
 
 private:
-    QUrl m_source;
+    QString m_source;
     State m_state = State::Stopped;
 };
 
@@ -208,7 +208,7 @@ private slots:
             emit m_playback->finished();
         }
 
-        QRandomGenerator referenceRng(kSessionSeed);
+        std::mt19937_64 referenceRng(kSessionSeed);
         RadioSession reference = session(library, &referenceRng);
         reference.notePlayed(m_seed);
         QSet<QString> exclude{m_seed.path};
@@ -620,7 +620,7 @@ private:
         return library;
     }
 
-    static RadioSession session(const QVector<LibraryTrack> &library, QRandomGenerator *rng,
+    static RadioSession session(const QVector<LibraryTrack> &library, std::mt19937_64 *rng,
                                 int exploration = 30)
     {
         QVector<TrackScorer::Candidate> candidates;
@@ -654,7 +654,7 @@ private:
     std::unique_ptr<RuntimeFixture> m_runtime;
     AppCore *m_core = nullptr;
     FakePlayback *m_playback = nullptr;
-    QRandomGenerator m_rng;
+    std::mt19937_64 m_rng;
     Track m_seed;
 };
 

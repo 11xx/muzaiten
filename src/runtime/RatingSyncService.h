@@ -7,7 +7,7 @@
 
 #include "scanner/RatingTagSyncWorker.h"
 #include <QObject>
-#include <QThreadPool>
+#include "native/ThreadPool.h"
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -168,7 +168,7 @@ private:
     Database &m_database;
     PlayerCore &m_player;
     CoreRatingWorker *m_publication = nullptr;
-    QThreadPool m_coreReadPool;
+    muzaiten::native::ThreadPool m_coreReadPool{1, "mzt-rating-sync"};
     int m_activeCoreReads = 0;
     std::size_t m_activeCoreCommits = 0;
     std::deque<PendingFlushEdit> m_flushQueue;

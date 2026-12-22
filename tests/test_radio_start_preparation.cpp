@@ -26,7 +26,7 @@
 #include "NativeTestSockets.h"
 #include <QProcess>
 #include <QProcessEnvironment>
-#include <QRandomGenerator>
+#include <random>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtEndian>
@@ -45,8 +45,8 @@ namespace {
 class FakePlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QUrl &url) override { m_source = url; m_state = State::Playing; }
-    void prepareNext(const QUrl &) override {}
+    void play(const QString &url) override { m_source = url; m_state = State::Playing; }
+    void prepareNext(const QString &) override {}
     void pause() override { m_state = State::Paused; }
     void resume() override { m_state = State::Playing; }
     void stop() override { m_source.clear(); m_state = State::Stopped; }
@@ -57,7 +57,7 @@ public:
     qint64 position() const override { return 0; }
     qint64 duration() const override { return 180000; }
 private:
-    QUrl m_source;
+    QString m_source;
     State m_state = State::Stopped;
 };
 
@@ -138,7 +138,7 @@ private slots:
         QVector<TrackScorer::Candidate> pool = sources.candidatePool(
             GenreTags::informative(seedGenres), genreAliases, ignoredRadioGenres, resolvedSongKeys, {seed.path});
         QHash<qint64, QVector<float>> embeddings = sources.embeddingsForSession(pool, {anchor});
-        QRandomGenerator synchronousRng(20261019);
+        std::mt19937_64 synchronousRng(20261019);
         RadioSession synchronous(std::move(pool), sources.affinities(resolvedSongKeys),
                                  sources.genreIdf(genreAliases, ignoredRadioGenres), anchor, core.radioExploration(),
                                  QDateTime::currentSecsSinceEpoch(), &synchronousRng, core.radioScoringWeights(),
@@ -156,7 +156,7 @@ private slots:
             QVERIFY2(stores.isOpen(), qPrintable(stores.error()));
             QCOMPARE(stores.libraryRevision(), core.liveLibraryRevision());
         }
-        QRandomGenerator workerRng(20261019);
+        std::mt19937_64 workerRng(20261019);
         core.m_radioSessionFactory.makeSeeded = [&workerRng](
             QVector<TrackScorer::Candidate> sessionPool, QHash<QString, TrackScorer::Affinity> sessionAffinities,
             QHash<QString, double> sessionGenreIdf, TrackScorer::Candidate sessionSeed, int exploration,
@@ -472,7 +472,7 @@ private slots:
         const QString name = QStringLiteral("Preparation seed");
         QString error;
         QVERIFY2(TasteProfiles::importProfile(name, taste, false, false, &error), qPrintable(error));
-        QRandomGenerator rng(20261019);
+        std::mt19937_64 rng(20261019);
         core.m_radioSessionFactory.makeAnchorless = [&rng](
             QVector<TrackScorer::Candidate> sessionPool, QHash<QString, TrackScorer::Affinity> sessionAffinities,
             QHash<QString, double> sessionGenreIdf, int exploration, qint64 nowSecs,
@@ -1275,7 +1275,7 @@ private slots:
             req.nowSecs = 1'700'000'000;
             req.weights = TrackScorer::defaultWeights();
             req.sessionDecay = TrackScorer::defaultSessionDecay();
-            QRandomGenerator rng(777u);
+            std::mt19937_64 rng(777u);
             auto fresh = anchorMode == QStringLiteral("pinned")
                 ? std::make_unique<RadioSession>(inputs.pool, inputs.affinities, inputs.genreIdf,
                     inputs.seedCandidate, req.exploration, req.nowSecs, &rng, req.weights,

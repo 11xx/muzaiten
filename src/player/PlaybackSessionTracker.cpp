@@ -141,7 +141,7 @@ std::optional<qint64> PlaybackSessionTracker::gaplessElapsedMs() const
         return std::max<qint64>(0, m_monotonicClock() - m_gaplessStartMs);
     }
     if (!m_gaplessElapsed.isValid()) return std::nullopt;
-    return m_gaplessElapsed.elapsed();
+    return m_gaplessElapsed.elapsedMs();
 }
 
 void PlaybackSessionTracker::applySource(const PlayableSource &source)

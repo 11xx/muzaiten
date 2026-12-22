@@ -371,7 +371,7 @@ void ExtensionHost::Impl::clearCheckedProvenance(Entry &entry)
 {
     const QString cachedPrefix = QStringLiteral("ext-owner|0|") + entry.manifest.status.id + QLatin1Char('|');
     {
-        QMutexLocker lock(&publicCache->mutex);
+        std::scoped_lock lock(publicCache->mutex);
         for (auto it = entry.publicProvenance.cbegin(); it != entry.publicProvenance.cend(); ++it)
             publicCache->checkedByOwnerKey.remove(it.key().cacheKey());
         publicCache->cachedOrder.removeIf([&](const QString &key) {
@@ -404,7 +404,7 @@ PublicMetadataCacheLookup ExtensionHost::Impl::makePublicCacheLookup(std::shared
         }
         if (ownerKeys.isEmpty()) return std::nullopt;
         PublicExtensionMetadata out;
-        QMutexLocker lock(&state->mutex);
+        std::scoped_lock lock(state->mutex);
         const auto merge = [&](const QHash<QString, PublicExtensionMetadata> &map) {
             for (const QString &key : ownerKeys) {
                 if (const auto it = map.constFind(key); it != map.cend()) {
@@ -472,7 +472,7 @@ void ExtensionHost::Impl::requestLibraryRead(Entry &entry, quint64 generation, c
     const auto publicLookup = makePublicCacheLookup(routing);
     const QString id = entry.manifest.status.id;
     entry.idleSince = now();
-    const QDeadlineTimer deadline(750, Qt::PreciseTimer);
+    const muzaiten::native::Deadline deadline(750);
     const auto job = libraryRead = entry.libraryRead = std::make_shared<LibraryReadJob>(
         [corePath, id, connId, request = *parsed, position, allowFileLocators,
          liveQueue = std::move(liveQueue), routing, publicLookup, incoming, deadline](const std::atomic_bool &permit) {
@@ -917,7 +917,7 @@ void ExtensionHost::notePublicTrackMetadata(const QString &ownerCacheKey, const 
     if (!ownerCacheKey.startsWith(QStringLiteral("ext-owner|0|"))) return;
     if (title.isEmpty() && durationMs <= 0) return;
     constexpr qsizetype kMaxCachedPublicMetadata = 4096;
-    QMutexLocker lock(&d->publicCache->mutex);
+    std::scoped_lock lock(d->publicCache->mutex);
     if (!d->publicCache->cachedByOwnerKey.contains(ownerCacheKey)) {
         while (d->publicCache->cachedOrder.size() >= kMaxCachedPublicMetadata) {
             d->publicCache->cachedByOwnerKey.remove(d->publicCache->cachedOrder.takeFirst());

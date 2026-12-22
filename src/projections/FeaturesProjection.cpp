@@ -7,7 +7,7 @@
 
 #include <QByteArray>
 #include <QHash>
-#include <QtEndian>
+#include "native/BinaryStream.h"
 
 #include <algorithm>
 #include <cmath>
@@ -132,7 +132,7 @@ bool decodeNormalizedFloat16(const QByteArray &blob, int dim, std::vector<std::u
     std::vector<float> tmp(static_cast<std::size_t>(dim));
     double normSq = 0.0;
     for (int i = 0; i < dim; ++i) {
-        const quint32 raw = qFromLittleEndian<quint32>(data + i * 4);
+        const quint32 raw = muzaiten::native::readLe32(data + i * 4);
         float v = 0.0F;
         std::memcpy(&v, &raw, sizeof(v));
         if (!std::isfinite(v)) return false;

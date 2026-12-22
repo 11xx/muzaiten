@@ -14,9 +14,9 @@
 #include "runtime/ArtworkTelemetry.h"
 #include "runtime/ScanService.h"
 #include "scrobble/ScrobbleDestination.h"
+#include "native/LruCache.h"
 #include "search/SearchWorker.h"
 
-#include <QCache>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -225,6 +225,14 @@ private:
     };
 
     using ArtworkSubject = QPair<QString, QString>;
+    struct ArtworkSubjectHash {
+        std::size_t operator()(const ArtworkSubject &s) const noexcept
+        {
+            const std::size_t h1 = std::hash<QString>{}(s.first);
+            const std::size_t h2 = std::hash<QString>{}(s.second);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
     struct ArtworkEvidenceSource {
         quint64 original = 0;
         std::string digest;
@@ -786,11 +794,11 @@ private:
     std::size_t m_artworkSignQueuedBytes = 0;
     quint64 m_artworkEvidenceEpoch = 1;
     quint64 m_nextArtworkOriginal = 0;
-    QCache<quint64, std::vector<std::uint8_t>> m_artworkOriginals{kMaxArtworkSignBytes};
-    QCache<ArtworkSubject, ArtworkEvidenceSource> m_artworkEvidenceSources{1024};
-    QCache<ArtworkSubject, std::string> m_originalRecoveryAttempts{512};
-    QCache<QString, qint64> m_deferredArtworkSigns{1024};
-    QCache<QString, ArtworkSignJob> m_localArtworkSources{1024};
+    muzaiten::native::LruCache<quint64, std::vector<std::uint8_t>> m_artworkOriginals{kMaxArtworkSignBytes};
+    muzaiten::native::LruCache<ArtworkSubject, ArtworkEvidenceSource, ArtworkSubjectHash> m_artworkEvidenceSources{1024};
+    muzaiten::native::LruCache<ArtworkSubject, std::string, ArtworkSubjectHash> m_originalRecoveryAttempts{512};
+    muzaiten::native::LruCache<QString, qint64> m_deferredArtworkSigns{1024};
+    muzaiten::native::LruCache<QString, ArtworkSignJob> m_localArtworkSources{1024};
     QSet<QString> m_localArtworkEvidenceLookups;
     static constexpr int kArtworkObservationFlushDelayMs = 250;
     static constexpr std::size_t kArtworkObservationImmediateThreshold = 32;

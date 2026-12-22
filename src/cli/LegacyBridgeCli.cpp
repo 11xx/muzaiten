@@ -10,7 +10,7 @@
 
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QTextStream>
+#include "core/ConsoleWriter.h"
 
 #include <csignal>
 #include <filesystem>
@@ -60,9 +60,9 @@ int refuse(const StartupStorage::Report &report, bool json)
     if (json) {
         auto result = report.json();
         result.insert(QStringLiteral("schema"), QStringLiteral("muzaiten-legacy-source/1"));
-        QTextStream(stdout) << QJsonDocument(result).toJson(QJsonDocument::Compact) << '\n';
+        muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(result).toJson(QJsonDocument::Compact) << '\n';
     } else {
-        QTextStream(stderr) << report.summary() << '\n';
+        muzaiten::core::ConsoleWriter(stderr) << report.summary() << '\n';
     }
     return cancelled ? 130 : 2;
 }
@@ -74,7 +74,7 @@ int runRelink(const QString &verb, QStringList arguments, bool json, const std::
     const bool includeDiffering = arguments == QStringList{QStringLiteral("--include-differing")};
     const bool compatibleOnly = arguments == QStringList{QStringLiteral("--compatible-only")};
     if ((!arguments.isEmpty() && !includeDiffering && !compatibleOnly) || (confirm && digest.isEmpty())) {
-        QTextStream(stderr) << "Usage: muzaiten [--json] legacy-bridge relink-preview [--compatible-only|--include-differing]\n"
+        muzaiten::core::ConsoleWriter(stderr) << "Usage: muzaiten [--json] legacy-bridge relink-preview [--compatible-only|--include-differing]\n"
             << "       muzaiten [--json] legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n";
         return 1;
     }
@@ -93,15 +93,15 @@ int runRelink(const QString &verb, QStringList arguments, bool json, const std::
             case Unopened: code = "Unopened"; break;
             default: break;
             }
-            QTextStream(stdout) << QJsonDocument(QJsonObject{{"schema", "muzaiten-legacy-relink/1"},
+            muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(QJsonObject{{"schema", "muzaiten-legacy-relink/1"},
                 {"code", code}, {"error", message}}).toJson(QJsonDocument::Compact) << '\n';
         } else {
-            QTextStream(stderr) << message << '\n';
+            muzaiten::core::ConsoleWriter(stderr) << message << '\n';
         }
         return cancelled ? 130 : 2;
     }
 
-    QTextStream out(stdout);
+    muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
         out << QJsonDocument(*result).toJson(QJsonDocument::Compact) << '\n';
         return 0;
@@ -142,7 +142,7 @@ int runRelink(const QString &verb, QStringList arguments, bool json, const std::
 int runReconcileIdentities(const QStringList &arguments, bool json, const std::function<bool()> &stopped)
 {
     if (!arguments.isEmpty()) {
-        QTextStream(stderr) << "Usage: muzaiten [--json] legacy-bridge reconcile-identities\n";
+        muzaiten::core::ConsoleWriter(stderr) << "Usage: muzaiten [--json] legacy-bridge reconcile-identities\n";
         return 1;
     }
     const auto generation = StoreGeneration::process({}, StoreGeneration::DomainSelection::Enabled);
@@ -159,17 +159,17 @@ int runReconcileIdentities(const QStringList &arguments, bool json, const std::f
             case Unopened: code = "Unopened"; break;
             default: break;
             }
-            QTextStream(stdout) << QJsonDocument(QJsonObject{
+            muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(QJsonObject{
                 {QStringLiteral("schema"), QStringLiteral("muzaiten-legacy-identity-reconcile/1")},
                 {QStringLiteral("code"), QString::fromLatin1(code)},
                 {QStringLiteral("error"), message}}).toJson(QJsonDocument::Compact) << '\n';
         } else {
-            QTextStream(stderr) << message << '\n';
+            muzaiten::core::ConsoleWriter(stderr) << message << '\n';
         }
         return cancelled ? 130 : 2;
     }
 
-    QTextStream out(stdout);
+    muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
         const QJsonObject payload{
             {QStringLiteral("schema"), QStringLiteral("muzaiten-legacy-identity-reconcile/1")},
@@ -227,7 +227,7 @@ int runLegacyBridge(QStringList arguments, bool json)
     }
     if (!relinking && !reconciling && !readingFacts && !inspecting && ((!preparing && !action) || arguments.size() < required || badOptions ||
             (action && (arguments.at(4) != QLatin1String("--prior") || arguments.at(5) != QLatin1String("legacy"))))) {
-        QTextStream(stderr) << "Usage: muzaiten [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
+        muzaiten::core::ConsoleWriter(stderr) << "Usage: muzaiten [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
             << "       muzaiten [--json] legacy-bridge prepare WORKSPACE OPERATION SOURCE_DIGEST [--media-root DIRECTORY]\n"
             << "       muzaiten [--json] legacy-bridge confirm|rollback|resume|recover-matches WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
             << "       resume also accepts --current-source INSPECTED_SHA256 after reviewing the current legacy library\n"
@@ -255,7 +255,7 @@ int runLegacyBridge(QStringList arguments, bool json)
             if (!facts)
                 return refuse({{{verb, {}, QString::fromStdString(facts.error().detail), true}},
                     QStringLiteral("legacy-source")}, json);
-            QTextStream(stdout) << QJsonDocument(*facts).toJson(json ? QJsonDocument::Compact : QJsonDocument::Indented) << '\n';
+            muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(*facts).toJson(json ? QJsonDocument::Compact : QJsonDocument::Indented) << '\n';
             return 0;
         }
         if (generation.selectedHistory()) {
@@ -354,13 +354,13 @@ int runLegacyBridge(QStringList arguments, bool json)
                         LegacySource::visitPlaylistMatches(*source, command, options, origin, sourceGeneration, visit);
                     }, options.stopped);
             if (!prepared) return abort(QString::fromStdString(prepared.error().detail));
-            QTextStream(stdout) << QJsonDocument(*prepared).toJson(json ? QJsonDocument::Compact : QJsonDocument::Indented)
+            muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(*prepared).toJson(json ? QJsonDocument::Compact : QJsonDocument::Indented)
                 << '\n';
             return 0;
         }
         const auto source = LegacySource::capture(generation, options);
         const auto &preview = source->preview();
-        QTextStream out(stdout);
+        muzaiten::core::ConsoleWriter out(stdout);
         if (json) {
             out << QJsonDocument(preview).toJson(QJsonDocument::Compact) << '\n';
         } else {

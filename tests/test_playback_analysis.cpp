@@ -50,11 +50,11 @@ QByteArray wav(std::initializer_list<int> tones, int rate = 48000)
     return data;
 }
 
-QUrl store(const QTemporaryDir &dir, const QString &name, const QByteArray &wav)
+QString store(const QTemporaryDir &dir, const QString &name, const QByteArray &wav)
 {
     QFile file(dir.filePath(name));
     if (!file.open(QIODevice::WriteOnly) || file.write(wav) != wav.size()) return {};
-    return QUrl::fromLocalFile(file.fileName());
+    return QString::fromUtf8(QUrl::fromLocalFile(file.fileName()).toEncoded());
 }
 
 Analysis nextFrame(PlaybackBackend &backend)
@@ -95,7 +95,7 @@ private slots:
     {
         QTemporaryDir dir;
         const auto url = store(dir, QStringLiteral("changes.wav"), wav({200, 200, 3000, 3000, 0, 0}));
-        QVERIFY(url.isValid());
+        QVERIFY(!url.isEmpty());
         GStreamerPlaybackBackend backend(nullptr, GStreamerPlaybackBackend::InitPolicy::Lazy);
         QVERIFY(empty(backend.audioAnalysis()));
         QVERIFY(!backend.isOutputInitialized());
@@ -144,7 +144,7 @@ private slots:
         QTemporaryDir dir;
         const auto first = store(dir, QStringLiteral("first.wav"), wav({200, 200}));
         const auto next = store(dir, QStringLiteral("next.wav"), wav({3000, 3000}, 44100));
-        QVERIFY(first.isValid() && next.isValid());
+        QVERIFY(!first.isEmpty() && !next.isEmpty());
         GStreamerPlaybackBackend backend;
         QSignalSpy started(&backend, &PlaybackBackend::preparedTrackStarted);
         backend.play(first);
@@ -252,10 +252,10 @@ private slots:
                 socket->disconnectFromHost();
             });
         });
-        const QUrl url(QStringLiteral("http://127.0.0.1:%1/audio.wav").arg(server.serverPort()));
+        const QString url = QStringLiteral("http://127.0.0.1:%1/audio.wav").arg(server.serverPort());
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(host ? StreamFetcherMode::Host : StreamFetcherMode::GStreamer);
-        backend.setServiceSourceCheck([](const QUrl &) { return true; });
+        backend.setServiceSourceCheck([](const QString &) { return true; });
         backend.setSourceIdentity(QStringLiteral("muzaiten-ext:test/tone"), url);
         backend.play(url);
         const auto frame = nextFrame(backend);

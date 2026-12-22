@@ -23,13 +23,14 @@
 #include "indexer/StagingBuffer.h"
 #include "core/Version.h"
 
+#include "native/BinaryStream.h"
+#include "native/ScopeGuard.h"
+
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QScopeGuard>
 #include <QSet>
-#include <QtEndian>
 
 #include <algorithm>
 #include <array>
@@ -1373,7 +1374,8 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
         char *data = decoded.pcm.bytes();
         for (std::size_t index = 0; index < sampleCount; ++index) {
             char *sample = data + index * sizeof(float);
-            qToUnaligned(qFromLittleEndian<quint32>(sample), sample);
+            const uint32_t value = muzaiten::native::readLe32(sample);
+            std::memcpy(sample, &value, sizeof(value));
         }
     }
     decoded.durationMs = static_cast<qint64>(
@@ -1516,7 +1518,7 @@ void stageCandidates(const std::vector<Candidate> &pending, std::atomic_size_t &
                 }
             }
         }
-        const auto closeFd = qScopeGuard([&fd] {
+        const auto closeFd = muzaiten::native::makeScopeGuard([&fd] {
             if (fd >= 0) {
                 ::close(fd);
                 fd = -1;
@@ -1887,8 +1889,8 @@ std::vector<qint32> decodeFingerprint(const QByteArray &blob)
     values.reserve(static_cast<std::size_t>(count));
     const auto *data = reinterpret_cast<const uchar *>(blob.constData());
     for (qsizetype index = 0; index < count; ++index) {
-        values.push_back(qFromLittleEndian<qint32>(
-            data + index * static_cast<qsizetype>(sizeof(qint32))));
+        values.push_back(static_cast<qint32>(muzaiten::native::readLe32(
+            data + index * static_cast<qsizetype>(sizeof(qint32)))));
     }
     return values;
 }
@@ -3296,7 +3298,7 @@ void checkpointFeaturesWal(SqliteDb &database, bool nonBlocking = false)
     // nonblocking TRUNCATE first so an idle store shrinks its WAL to zero, and
     // immediately fall back to PASSIVE when another connection holds a snapshot.
     (void)database.exec("PRAGMA busy_timeout = 0;");
-    const auto restoreTimeout = qScopeGuard([&database] {
+    const auto restoreTimeout = muzaiten::native::makeScopeGuard([&database] {
         (void)database.exec("PRAGMA busy_timeout = 5000;");
     });
     if (!nonBlocking) {

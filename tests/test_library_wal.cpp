@@ -36,8 +36,8 @@ namespace {
 class FakePlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QUrl &url) override { m_source = url; m_state = State::Playing; }
-    void prepareNext(const QUrl &) override {}
+    void play(const QString &url) override { m_source = url; m_state = State::Playing; }
+    void prepareNext(const QString &) override {}
     void pause() override { m_state = State::Paused; }
     void resume() override { m_state = State::Playing; }
     void stop() override { m_source.clear(); m_state = State::Stopped; }
@@ -49,7 +49,7 @@ public:
     qint64 duration() const override { return 180000; }
 
 private:
-    QUrl m_source;
+    QString m_source;
     State m_state = State::Stopped;
 };
 

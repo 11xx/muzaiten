@@ -18,7 +18,7 @@
 #include <QJsonDocument>
 #include <QProcess>
 #include <QProcessEnvironment>
-#include <QRandomGenerator>
+#include <random>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -737,7 +737,7 @@ void TasteProfileTest::twoInstallations()
     QVERIFY(db.open(b + QStringLiteral("/data/library.sqlite")));
     const auto pool = poolFor(db, b + QStringLiteral("/data/features.sqlite"));
     QCOMPARE(pool.size(), 200);
-    QRandomGenerator baselineRng(1701), seededRng(1701), absentRng(1701);
+    std::mt19937_64 baselineRng(1701), seededRng(1701), absentRng(1701);
     RadioSession baseline(pool, {}, {{"jazz", 1.6}, {"rock", 0.3}}, 30, 100000, &baselineRng);
     RadioSession seeded(pool, {}, {{"jazz", 1.6}, {"rock", 0.3}}, 30, 100000, &seededRng);
     seeded.setTasteProfile(QStringLiteral("Source taste"), seeds.value(QStringLiteral("Source taste")));
@@ -904,7 +904,7 @@ void TasteProfileTest::constraintsAndSessionSnapshots()
         pool.append(candidate);
     }
     pool = RadioFilters::excludeFlaggedCandidates(pool, {"7"});
-    QRandomGenerator rng(77);
+    std::mt19937_64 rng(77);
     RadioSession session(pool, {}, {}, 30, 100, &rng);
     session.setTasteProfile(QStringLiteral("Snapshot seed"), profile);
     auto copy = session;

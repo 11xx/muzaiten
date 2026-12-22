@@ -12,7 +12,7 @@
 
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QScopeGuard>
+#include "native/ScopeGuard.h"
 
 #include <algorithm>
 
@@ -232,7 +232,7 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
         : (track.localCatalogue ? track.localCatalogue->canonicalRecording.toStdString() : std::string{});
     const auto done = [this, id, association = command.association, accepted = std::move(accepted), staged,
                        listenFileId, listenRecId, startedAt](CoreResult<NativeListenOutcome> result) {
-        const auto drained = qScopeGuard([this] { finishSelectedListen(); });
+        const auto drained = muzaiten::native::makeScopeGuard([this] { finishSelectedListen(); });
         if (!result) {
             // An ambiguous write leaves the private effects for recovery at
             // the next acknowledged History cut.

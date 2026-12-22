@@ -22,7 +22,7 @@ class BreakerFakeBackend final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
     void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
-    void play(const QUrl &url) override
+    void play(const QString &url) override
     {
         noteTransportRequest();
         m_source = url;
@@ -30,18 +30,18 @@ public:
         playedUrls.push_back(url);
         emit firstAudioRendered(std::exchange(m_timingAttempt, 0));
     }
-    void loadPaused(const QUrl &url) override
+    void loadPaused(const QString &url) override
     {
         noteTransportRequest();
         m_source = url;
         m_state = State::Paused;
     }
-    void prepareNext(const QUrl &url) override { preparedUrls.push_back(url); }
-    void prepareServiceOpening(const QUrl &, const ServiceStreamInfo &info, bool) override
+    void prepareNext(const QString &url) override { preparedUrls.push_back(url); }
+    void prepareServiceOpening(const QString &, const ServiceStreamInfo &info, bool) override
     {
         if (info.readFinished) info.readFinished();
     }
-    void fetchSpeculativeOpening(const QUrl &, const ServiceStreamInfo &info, SpeculativeDone done) override
+    void fetchSpeculativeOpening(const QString &, const ServiceStreamInfo &info, SpeculativeDone done) override
     {
         if (info.readFinished) info.readFinished();
         if (done) done(true);
@@ -63,11 +63,11 @@ public:
 
     void finishCurrent() { emit finished(); }
 
-    QVector<QUrl> playedUrls;
-    QVector<QUrl> preparedUrls;
+    QVector<QString> playedUrls;
+    QVector<QString> preparedUrls;
 
 private:
-    QUrl m_source;
+    QString m_source;
     State m_state = State::Stopped;
     quint64 m_timingAttempt = 0;
 };
@@ -186,7 +186,7 @@ private:
     {
         const auto ref = MediaRef::fromUri(track.path);
         PlayableSource src;
-        src.url = QUrl(u"https://example.invalid/stream/"_s + (ref ? ref->item : u"item"_s));
+        src.url = u"https://example.invalid/stream/"_s + (ref ? ref->item : u"item"_s);
         src.local = false;
         src.extensionId = ref ? ref->extensionId : QString{};
         src.connectionId = track.extensionConnectionId;
@@ -226,7 +226,7 @@ Async::Result<PlayableSource> makeOkSource(const Track &track, qint64 nowMs = 10
 {
     const auto ref = MediaRef::fromUri(track.path);
     PlayableSource src;
-    src.url = QUrl(u"https://example.invalid/audio/"_s + (ref ? ref->item : u"item"_s));
+    src.url = u"https://example.invalid/audio/"_s + (ref ? ref->item : u"item"_s);
     src.expiresAtMs = nowMs + 600000;
     src.local = false;
     src.extensionId = ref ? ref->extensionId : QString{};

@@ -3,6 +3,7 @@
 #include "core/PlaybackTiming.h"
 #include "native/EventLoop.h"
 #include "native/HttpClient.h"
+#include "native/Url.h"
 
 #include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
@@ -205,7 +206,7 @@ public:
     {
         if (!session || session->isCancelled()) return;
 
-        QUrl url = session->m_request.url;
+        QString url = session->m_request.url;
         if (!HostStreamSession::validateUrlPolicy(url, session->m_request.deliveryKind)
             || session->isExpired()) {
             session->emitTimingStage("fetcher-open", false);
@@ -328,12 +329,12 @@ private:
         if (ctx == nullptr || session->isCancelled()) return;
         abortCurrentReply(session);
 
-        const QUrl &url = session->m_request.url;
-        const bool loopback = url.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) == 0;
+        const QString &url = session->m_request.url;
+        const bool loopback = url.startsWith(QLatin1String("http://"), Qt::CaseInsensitive);
 
         muzaiten::native::HttpRequest req;
         req.method = "GET";
-        req.url = url.toEncoded().toStdString();
+        req.url = url.toStdString();
         req.redirectPolicy = muzaiten::native::RedirectPolicy::None;
         req.connectTimeout = std::chrono::milliseconds(15000);
         req.timeout = std::chrono::milliseconds(0);
@@ -1192,23 +1193,27 @@ HostStreamSession::~HostStreamSession()
     detachAppsrc();
 }
 
-bool HostStreamSession::validateUrlPolicy(QUrl &url, const QString &deliveryKind)
+bool HostStreamSession::validateUrlPolicy(QString &url, const QString &deliveryKind)
 {
-    if (!url.isValid() || url.isRelative()) return false;
-    if (url.toEncoded().size() > kMaxUrlBytes) return false;
-    if (!url.userInfo().isEmpty() || url.host().isEmpty()) return false;
+    const std::string raw = url.toStdString();
+    if (raw.size() > static_cast<std::size_t>(kMaxUrlBytes)) return false;
+    auto parsed = muzaiten::native::parseUrl(raw);
+    if (!parsed || !parsed->hasAuthority) return false;
+    if (!parsed->userInfo.empty() || parsed->authority.find('@') != std::string::npos || parsed->host.empty()) return false;
 
-    const QString scheme = url.scheme().toLower();
-    if (scheme == QLatin1String("http")
-        && url.host().compare(QLatin1String("localhost"), Qt::CaseInsensitive) == 0) {
-        url.setHost(QStringLiteral("127.0.0.1"));
+    const std::string &scheme = parsed->scheme;
+    if (scheme == "http" && muzaiten::native::toLowerAscii(parsed->host) == "localhost") {
+        parsed->host = "127.0.0.1";
+        parsed->ipv6Host = false;
+        url = QString::fromStdString(parsed->toString());
     }
 
-    const bool loopback = isLoopbackIpLiteral(url.host());
+    const QString hostQ = QString::fromStdString(parsed->host);
+    const bool loopback = isLoopbackIpLiteral(hostQ);
     if (deliveryKind == QLatin1String("loopback-gateway")) {
-        return scheme == QLatin1String("http") && loopback;
+        return scheme == "http" && loopback;
     }
-    return scheme == QLatin1String("https") || (scheme == QLatin1String("http") && loopback);
+    return scheme == "https" || (scheme == "http" && loopback);
 }
 
 qint64 HostStreamSession::monotonicMs()

@@ -4,7 +4,7 @@
 #include "playlist/PlaylistImportWorker.h"
 #include "playlist/PlaylistMatchIndex.h"
 #include "playlist/PlaylistParseWorker.h"
-#include <QUuid>
+#include "native/Crypto.h"
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -71,7 +71,7 @@ bool PlaylistDropImportWorker::ensureIndex()
     if (m_indexBuilt) return true;
     if (m_stop->load(std::memory_order_relaxed)) return false;
     if (!m_db) {
-        m_db = new Database(QStringLiteral("playlist-drop-import-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        m_db = new Database(QStringLiteral("playlist-drop-import-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
         if (!m_db->openReadOnly(m_dbPath.path())) {
             const auto message = m_db->lastError(); delete m_db; m_db = nullptr;
             emit error(message); return false;
@@ -86,18 +86,18 @@ bool PlaylistDropImportWorker::ensurePlaylists()
 {
     if (m_playlists) return true;
     if (m_playlistDbPath.isEmpty()) return false;
-    m_playlists = new PlaylistDatabase(QStringLiteral("playlist-drop-write-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    m_playlists = new PlaylistDatabase(QStringLiteral("playlist-drop-write-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
     if (m_playlists->open(m_playlistDbPath.path())) return true;
     const auto message = m_playlists->lastError(); delete m_playlists; m_playlists = nullptr;
     emit error(message); return false;
 }
 void PlaylistDropImportWorker::skipPlaylist(qint64 playlistId)
 {
-    QMutexLocker lock(&m_skipMutex); m_skip.insert(playlistId);
+    std::scoped_lock lock(m_skipMutex); m_skip.insert(playlistId);
 }
 bool PlaylistDropImportWorker::isSkipped(qint64 playlistId)
 {
-    QMutexLocker lock(&m_skipMutex); return m_skip.contains(playlistId);
+    std::scoped_lock lock(m_skipMutex); return m_skip.contains(playlistId);
 }
 bool PlaylistDropImportWorker::commitBatch(qint64 playlistId, QVector<PlaylistItem> &items)
 {

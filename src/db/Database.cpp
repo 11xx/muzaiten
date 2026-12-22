@@ -16,7 +16,7 @@
 #include "native/Fs.h"
 
 #include <QHash>
-#include <QScopeGuard>
+#include "native/ScopeGuard.h"
 #include <QStringList>
 
 #include <sqlite3.h>
@@ -3348,7 +3348,7 @@ bool Database::applyMpdImport(const MpdCatalogue::Step &step, const std::atomic_
     namespace MpdSql = MpdCatalogue::Sql;
     more = false;
     if (cancelled.load() || !beginImmediateTransaction()) return false;
-    auto rollback = qScopeGuard([this] { rollbackTransaction(); });
+    auto rollback = muzaiten::native::makeScopeGuard([this] { rollbackTransaction(); });
     const auto execWith = [&]<class... Args>(const char *sql, const Args &...args) {
         auto stmt = SqlUtil::prepare(m_db, std::string_view(sql), &m_lastError);
         if (!stmt) return false;

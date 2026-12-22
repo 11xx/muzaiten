@@ -78,7 +78,7 @@ public:
 signals:
     void scrobbleCredentialsChanged(QString id);
     void scrobbleRemovalChanged(QString id, ScrobbleRemovalStatus status);
-    void lastFmAuthenticationUrlReady(QUrl url);
+    void lastFmAuthenticationUrlReady(QString url);
     void lastFmAuthenticationSucceeded(QString username);
     void lastFmAuthenticationFailed(QString message);
     void scrobbleTokenValidated(QString destinationId, quint64 requestId, ScrobbleTestResult result);

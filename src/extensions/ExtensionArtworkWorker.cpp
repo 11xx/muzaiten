@@ -1,10 +1,8 @@
 #include "extensions/ExtensionArtworkWorker.h"
+#include "native/BinaryStream.h"
 #include "native/Crypto.h"
-
-#include <QDataStream>
-#include <QScopeGuard>
-#include <QSize>
-#include <QtEndian>
+#include "native/ScopeGuard.h"
+#include "scanner/ArtworkImage.h"
 #include <algorithm>
 #include <cerrno>
 #include <csetjmp>
@@ -30,14 +28,21 @@ std::optional<CacheKey> cacheKey(const ExtensionCatalogue::Session &session,
                                  const ExtensionCatalogue::Artwork &descriptor, Size size)
 {
     if (!descriptor.sha256) return {};
-    QByteArray identity;
-    QDataStream fields(&identity, QIODevice::WriteOnly);
-    fields.setVersion(QDataStream::Qt_6_0);
-    fields << QByteArray("extension-artwork-v1") << session.extension << session.fingerprint << session.connection.id
-           << descriptor.ref << *descriptor.sha256 << qint32(descriptor.width.value_or(0))
-           << qint32(descriptor.height.value_or(0)) << qint32(size);
-    const std::string hex = muzaiten::native::sha256Hex(
-        std::string_view(identity.constData(), static_cast<size_t>(identity.size())));
+    muzaiten::native::BinaryWriter fields;
+    auto writeField = [&](std::string_view sv) {
+        fields.writeBe32(static_cast<uint32_t>(sv.size()));
+        fields.writeBytes(sv);
+    };
+    writeField("extension-artwork-v1");
+    writeField(session.extension.toStdString());
+    writeField(std::string_view(session.fingerprint.constData(), static_cast<size_t>(session.fingerprint.size())));
+    writeField(session.connection.id.toStdString());
+    writeField(descriptor.ref.toStdString());
+    writeField(std::string_view(descriptor.sha256->constData(), static_cast<size_t>(descriptor.sha256->size())));
+    fields.writeBe32(static_cast<uint32_t>(descriptor.width.value_or(0)));
+    fields.writeBe32(static_cast<uint32_t>(descriptor.height.value_or(0)));
+    fields.writeBe32(static_cast<uint32_t>(static_cast<int>(size)));
+    const std::string hex = muzaiten::native::sha256Hex(fields.bytes());
     return CacheKey{QString::fromLatin1(hex.data(), static_cast<qsizetype>(hex.size())), size};
 }
 
@@ -57,9 +62,9 @@ DecodeHook currentDecodeHook()
 QByteArray squareRendition(const Image &image, Size size, const Permit &permit)
 {
     const int side = static_cast<int>(size);
-    const auto fit = QSize(image.width, image.height).scaled(side, side, Qt::KeepAspectRatio);
+    const auto fit = ArtworkSize{image.width, image.height}.scaledKeepingAspect(side, side);
     // A very thin source still occupies one pixel on its short axis.
-    const int width = std::max(1, fit.width()), height = std::max(1, fit.height());
+    const int width = std::max(1, fit.width), height = std::max(1, fit.height);
     const int left = (side - width) / 2, top = (side - height) / 2;
     QByteArray square(qsizetype(side) * side * 4, '\0');
     auto *output = reinterpret_cast<uchar *>(square.data());
@@ -214,7 +219,7 @@ bool decodePng(Image &image, const ExtensionCatalogue::Artwork &descriptor, cons
     bool ended = false;
     bool seenData = false, dataEnded = false;
     for (qsizetype offset = 8; offset + 12 <= bytes.size() && permit.active();) {
-        const qsizetype length = qFromBigEndian<quint32>(bytes.data() + offset);
+        const qsizetype length = muzaiten::native::readBe32(bytes.data() + offset);
         if (length > bytes.size() - offset - 12) return false;
         const auto type = bytes.sliced(offset + 4, 4);
         if (offset == 8 && (type != QByteArrayView("IHDR") || length != 13)) return false;
@@ -238,7 +243,7 @@ bool decodePng(Image &image, const ExtensionCatalogue::Artwork &descriptor, cons
         } else {
             // These chunks are absent from the decoder's input, so check their CRC here.
             const auto crc = crc32(0, reinterpret_cast<const Bytef *>(type.data()), static_cast<uInt>(length + 4));
-            if (crc != qFromBigEndian<quint32>(type.data() + length + 4)) return false;
+            if (crc != muzaiten::native::readBe32(type.data() + length + 4)) return false;
         }
         offset += length + 12;
         if (type == QByteArrayView("IEND")) {
@@ -247,8 +252,8 @@ bool decodePng(Image &image, const ExtensionCatalogue::Artwork &descriptor, cons
         }
     }
     if (!ended || !seenData || raster.size() < 33) return false;
-    const auto w = qFromBigEndian<quint32>(raster.constData() + 16);
-    const auto h = qFromBigEndian<quint32>(raster.constData() + 20);
+    const auto w = muzaiten::native::readBe32(raster.constData() + 16);
+    const auto h = muzaiten::native::readBe32(raster.constData() + 20);
     if (w > maxDimension || h > maxDimension || quint64(w) * h * 4 > maxPixelsBytes) {
         error = u"image_limit"_s;
         return false;
@@ -256,7 +261,7 @@ bool decodePng(Image &image, const ExtensionCatalogue::Artwork &descriptor, cons
     auto *png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, pngFailure, pngFailure);
     if (!png) return false;
     auto *info = png_create_info_struct(png);
-    const auto cleanup = qScopeGuard([&] { png_destroy_read_struct(&png, &info, nullptr); });
+    const auto cleanup = muzaiten::native::makeScopeGuard([&] { png_destroy_read_struct(&png, &info, nullptr); });
     if (!info) return false;
     PngInput input{raster};
     png_set_read_fn(png, &input, pngRead);
@@ -325,7 +330,7 @@ bool decodeJpeg(Image &image, const ExtensionCatalogue::Artwork &descriptor, con
     jpeg.err = jpeg_std_error(&handler.manager);
     handler.manager.error_exit = jpegFailure;
     handler.manager.emit_message = jpegMessage;
-    const auto cleanup = qScopeGuard([&] { jpeg_destroy_decompress(&jpeg); });
+    const auto cleanup = muzaiten::native::makeScopeGuard([&] { jpeg_destroy_decompress(&jpeg); });
     return jpegRows(jpeg, handler, image, descriptor, permit, error, rendition);
 }
 }

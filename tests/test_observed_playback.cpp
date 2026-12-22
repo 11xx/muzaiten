@@ -22,9 +22,9 @@ public:
     qint64 position() const override { return 0; }
     qint64 duration() const override { return 0; }
     void setProfile(const PlaybackProfile &) override {}
-    void prepareNext(const QUrl &) override {}
-    void play(const QUrl &) override {}
-    void loadPaused(const QUrl &) override {}
+    void prepareNext(const QString &) override {}
+    void play(const QString &) override {}
+    void loadPaused(const QString &) override {}
     void pause() override {}
     void resume() override {}
     void stop() override {}

@@ -6,7 +6,6 @@
 #include "scanner/DirectoryExclusion.h"
 
 #include <QHash>
-#include <QUuid>
 
 #include <filesystem>
 #include <limits>
@@ -82,7 +81,25 @@ bool Database::ensureSearchRevision()
         if (auto row = stmt->step(); row && *row) {
             bool ok = false;
             const qint64 revision = SqlUtil::columnString(*stmt, 1).toLongLong(&ok);
-            identityValid = !QUuid(SqlUtil::columnString(*stmt, 0)).isNull() && ok && revision >= 0
+            const auto isValidNonNullUuid = [](QStringView s) noexcept {
+                if (s.size() == 38 && s.front() == u'{' && s.back() == u'}') {
+                    s = s.mid(1, 36);
+                }
+                if (s.size() != 36) return false;
+                bool anyNonZero = false;
+                for (qsizetype i = 0; i < 36; ++i) {
+                    const char16_t u = s[i].unicode();
+                    if (i == 8 || i == 13 || i == 18 || i == 23) {
+                        if (u != u'-') return false;
+                        continue;
+                    }
+                    const bool hex = (u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f') || (u >= u'A' && u <= u'F');
+                    if (!hex) return false;
+                    if (u != u'0') anyNonZero = true;
+                }
+                return anyNonZero;
+            };
+            identityValid = isValidNonNullUuid(SqlUtil::columnString(*stmt, 0)) && ok && revision >= 0
                 && validRevisionToken(SqlUtil::columnString(*stmt, 2));
         }
     }
@@ -146,7 +163,7 @@ bool Database::ensureSearchRevision()
                 "INSERT INTO search_content_state (singleton, database_id, revision, revision_token) VALUES(1, ?, 0, lower(hex(randomblob(16))));",
                 &m_lastError);
             if (!ins) return false;
-            SqlUtil::bindText(*ins, 1, QUuid::createUuid().toString(QUuid::WithoutBraces));
+            SqlUtil::bindText(*ins, 1, QString::fromStdString(muzaiten::native::randomUuidV4()));
             if (!SqlUtil::execStmt(*ins, &m_lastError)) return false;
         }
         for (const auto &table : trackedTables()) {

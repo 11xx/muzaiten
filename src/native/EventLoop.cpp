@@ -18,12 +18,30 @@ namespace {
 constexpr int kMaxEpollEvents = 64;
 constexpr uint64_t kWakeupToken = 0;
 
+thread_local EventLoop *tCurrentEventLoop = nullptr;
+
 int currentTid() noexcept
 {
     return static_cast<int>(::gettid());
 }
 
 } // namespace
+
+EventLoop *EventLoop::current() noexcept
+{
+    return tCurrentEventLoop;
+}
+
+EventLoopScope::EventLoopScope(EventLoop *loop) noexcept
+    : prev_(tCurrentEventLoop)
+{
+    tCurrentEventLoop = loop;
+}
+
+EventLoopScope::~EventLoopScope()
+{
+    tCurrentEventLoop = prev_;
+}
 
 EventLoop::EventLoop()
     : ownerTid_(currentTid())
@@ -331,6 +349,28 @@ bool EventLoop::drainDueTimers()
     return true;
 }
 
+int EventLoop::nextTimeoutMs() const
+{
+    std::scoped_lock lock(timerMutex_);
+    while (!timerHeap_.empty()) {
+        const auto &top = timerHeap_.top();
+        auto it = timers_.find(top.id);
+        if (it == timers_.end() || it->second->cancelled || top.due != it->second->due) {
+            timerHeap_.pop();
+            continue;
+        }
+        const auto now = Clock::now();
+        if (top.due <= now) {
+            return 0;
+        }
+        const auto diffNs = std::chrono::duration_cast<std::chrono::nanoseconds>(top.due - now).count();
+        const int64_t diffMs = (diffNs + 999'999) / 1'000'000;
+        const int64_t clamped = std::min<int64_t>(diffMs, std::numeric_limits<int>::max());
+        return static_cast<int>(std::max<int64_t>(1, clamped));
+    }
+    return -1;
+}
+
 int EventLoop::computePollTimeoutMs(int callerTimeoutMs, bool alreadyDidWork)
 {
     if (alreadyDidWork || quitRequested_.load(std::memory_order_acquire)) {
@@ -344,30 +384,7 @@ int EventLoop::computePollTimeoutMs(int callerTimeoutMs, bool alreadyDidWork)
         }
     }
 
-    int timerWaitMs = -1;
-    {
-        std::scoped_lock lock(timerMutex_);
-        while (!timerHeap_.empty()) {
-            const auto &top = timerHeap_.top();
-            auto it = timers_.find(top.id);
-            if (it == timers_.end() || it->second->cancelled || top.due != it->second->due) {
-                timerHeap_.pop();
-                continue;
-            }
-            const auto now = Clock::now();
-            if (top.due <= now) {
-                timerWaitMs = 0;
-            } else {
-                const auto diffNs = std::chrono::duration_cast<std::chrono::nanoseconds>(top.due - now).count();
-                // Round up to avoid waking 1ms early and spinning.
-                const int64_t diffMs = (diffNs + 999'999) / 1'000'000;
-                const int64_t clamped = std::min<int64_t>(diffMs, std::numeric_limits<int>::max());
-                timerWaitMs = static_cast<int>(std::max<int64_t>(1, clamped));
-            }
-            break;
-        }
-    }
-
+    const int timerWaitMs = nextTimeoutMs();
     if (callerTimeoutMs < 0) {
         return timerWaitMs;
     }
@@ -379,6 +396,7 @@ int EventLoop::computePollTimeoutMs(int callerTimeoutMs, bool alreadyDidWork)
 
 bool EventLoop::runOnce(int timeoutMs)
 {
+    EventLoopScope loopScope(this);
     const int prevTid = ownerTid_.exchange(currentTid(), std::memory_order_acq_rel);
     runningCount_.fetch_add(1, std::memory_order_acq_rel);
 
@@ -470,6 +488,7 @@ bool EventLoop::runOnce(int timeoutMs)
 
 void EventLoop::run()
 {
+    EventLoopScope loopScope(this);
     const int prevTid = ownerTid_.exchange(currentTid(), std::memory_order_acq_rel);
     runningCount_.fetch_add(1, std::memory_order_acq_rel);
 
@@ -488,6 +507,145 @@ void EventLoop::run()
     while (!quitRequested_.load(std::memory_order_acquire)) {
         runOnce(-1);
     }
+}
+
+NativeTimer::NativeTimer()
+    : state_(std::make_shared<State>())
+{
+}
+
+NativeTimer::NativeTimer(EventLoop &loop)
+    : state_(std::make_shared<State>())
+{
+    state_->explicitLoop = &loop;
+}
+
+NativeTimer::~NativeTimer()
+{
+    stop();
+}
+
+NativeTimer::NativeTimer(NativeTimer &&other) noexcept
+    : state_(std::move(other.state_))
+{
+}
+
+NativeTimer &NativeTimer::operator=(NativeTimer &&other) noexcept
+{
+    if (this != &other) {
+        stop();
+        state_ = std::move(other.state_);
+    }
+    return *this;
+}
+
+void NativeTimer::ensureState()
+{
+    if (state_ == nullptr) {
+        state_ = std::make_shared<State>();
+    }
+}
+
+void NativeTimer::setLoop(EventLoop *loop)
+{
+    ensureState();
+    stop();
+    state_->explicitLoop = loop;
+}
+
+void NativeTimer::setSingleShot(bool singleShot)
+{
+    ensureState();
+    state_->singleShot = singleShot;
+}
+
+bool NativeTimer::isSingleShot() const noexcept
+{
+    return state_ != nullptr && state_->singleShot;
+}
+
+void NativeTimer::setInterval(int ms)
+{
+    ensureState();
+    state_->intervalMs = std::max(0, ms);
+}
+
+int NativeTimer::interval() const noexcept
+{
+    return state_ != nullptr ? state_->intervalMs : 0;
+}
+
+void NativeTimer::onTimeout(std::function<void()> callback)
+{
+    ensureState();
+    state_->callback = std::move(callback);
+}
+
+void NativeTimer::start(int ms)
+{
+    setInterval(ms);
+    start();
+}
+
+void NativeTimer::start()
+{
+    ensureState();
+    stop();
+
+    EventLoop *loop = state_->explicitLoop != nullptr ? state_->explicitLoop : EventLoop::current();
+    if (loop == nullptr) {
+        return;
+    }
+
+    const uint64_t gen = ++state_->generation;
+    state_->activeLoop = loop;
+    state_->active = true;
+
+    std::weak_ptr<State> weakState = state_;
+    auto fire = [weakState, gen]() {
+        auto st = weakState.lock();
+        if (st == nullptr || !st->active || st->generation != gen) {
+            return;
+        }
+        if (st->singleShot) {
+            st->active = false;
+            st->timerId = 0;
+            st->activeLoop = nullptr;
+        }
+        if (auto cb = st->callback) {
+            cb();
+        }
+    };
+
+    const auto dur = EventLoop::Duration(std::max(0, state_->intervalMs));
+    if (state_->singleShot) {
+        state_->timerId = loop->scheduleAfter(dur, std::move(fire));
+    } else {
+        state_->timerId = loop->scheduleEvery(dur, std::move(fire));
+    }
+    if (state_->timerId == 0) {
+        state_->active = false;
+        state_->activeLoop = nullptr;
+    }
+}
+
+void NativeTimer::stop()
+{
+    if (state_ == nullptr) {
+        return;
+    }
+    ++state_->generation;
+    if (state_->active && state_->activeLoop != nullptr && state_->timerId != 0) {
+        state_->activeLoop->cancelTimer(state_->timerId);
+    }
+    state_->active = false;
+    state_->timerId = 0;
+    state_->activeLoop = nullptr;
+}
+
+bool NativeTimer::isActive() const noexcept
+{
+    return state_ != nullptr && state_->active;
 }
 
 void postGuarded(EventLoop &loop, AliveToken token, EventLoop::Task fn)

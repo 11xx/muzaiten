@@ -3,7 +3,7 @@
 #include "app/StoreFile.h"
 #include "runtime/SemanticStatusProcess.h"
 
-#include <QElapsedTimer>
+#include "native/Deadline.h"
 #include <QJsonObject>
 #include <QObject>
 #include <QPointer>
@@ -74,8 +74,8 @@ private:
     QJsonObject m_result;
     AnalysisStatus m_status;
     AnalysisStatus m_modelStatus;
-    QElapsedTimer m_clock;
-    QElapsedTimer m_modelClock;
+    muzaiten::native::ElapsedTimer m_clock;
+    muzaiten::native::ElapsedTimer m_modelClock;
     bool m_indexes = false;
     bool m_waiting = false;
     bool m_restart = false;

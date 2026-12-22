@@ -3,9 +3,9 @@
 #include "core/Track.h"
 #include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
+#include "native/Deadline.h"
 #include "playback/PlaybackBackend.h"
 
-#include <QElapsedTimer>
 #include <QObject>
 #include <functional>
 
@@ -63,8 +63,8 @@ private:
     PlaybackBackend::State m_state = PlaybackBackend::State::Stopped;
     Clock m_monotonicClock;
     Clock m_wallClock;
-    QElapsedTimer m_clock;
-    QElapsedTimer m_gaplessElapsed;
+    muzaiten::native::ElapsedTimer m_clock;
+    muzaiten::native::ElapsedTimer m_gaplessElapsed;
     qint64 m_monotonicStartMs = 0;
     qint64 m_gaplessStartMs = 0;
     bool m_monotonicValid = false;

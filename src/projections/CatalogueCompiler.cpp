@@ -6,6 +6,7 @@
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "domain/CoreStore.h"
+#include "native/BinaryStream.h"
 #include "native/Crypto.h"
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/LocalCatalogue.h"
@@ -13,9 +14,7 @@
 #include "scanner/LibraryScanner.h"
 #include "search/SearchRecord.h"
 
-#include <QDataStream>
 #include <QHash>
-#include <QIODevice>
 
 #include <algorithm>
 #include <filesystem>
@@ -130,24 +129,29 @@ std::string buildCatalogueStamp(const Database &profile,
     if (!mpdRevision) throw AsyncStoreRejection(Async::errorFromCore(mpdRevision.error(), QStringLiteral("search_index")));
     const auto excluded = profile.effectiveExcludedDirectories();
     const std::string excludedKey = muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(excluded);
-    QByteArray scope;
-    QDataStream stream(&scope, QIODevice::WriteOnly);
-    stream.setVersion(QDataStream::Qt_6_0);
-    stream << bool(roots) << *mpdRevision;
+    muzaiten::native::BinaryWriter scope;
+    scope.writeU8(roots ? 1u : 0u);
+    {
+        const QByteArray mpdBytes = mpdRevision->toUtf8();
+        scope.writeBe32(static_cast<uint32_t>(mpdBytes.size()));
+        scope.writeBytes(mpdBytes.constData(), static_cast<std::size_t>(mpdBytes.size()));
+    }
     if (roots) {
         std::ranges::sort(*roots);
+        scope.writeBe32(static_cast<uint32_t>(roots->size()));
         for (const auto &root : *roots) {
-            stream << QByteArray(root.data(), static_cast<qsizetype>(root.size()));
+            scope.writeBe32(static_cast<uint32_t>(root.size()));
+            scope.writeBytes(root);
         }
     }
-    stream << QByteArray(excludedKey.data(), static_cast<qsizetype>(excludedKey.size()));
+    scope.writeBe32(static_cast<uint32_t>(excludedKey.size()));
+    scope.writeBytes(excludedKey);
     Search::CacheSignature sig = Search::IndexCache::sourceSignature(
         QString::fromStdString(revision->writerOrigin),
         AppPaths::dataDir(path.profilePaths(), false), 0);
     sig.coreGeneration = QString::fromStdString(revision->localGeneration);
     sig.coreWriterOrigin = QString::fromStdString(revision->writerOrigin);
-    sig.coreScopeDigest = QString::fromStdString(muzaiten::native::sha256Hex(
-        std::string_view(scope.constData(), static_cast<std::size_t>(scope.size()))));
+    sig.coreScopeDigest = QString::fromStdString(muzaiten::native::sha256Hex(scope.bytes()));
     sig.catalogueRevision = revision->revision;
     if (mpdRevisionOut) *mpdRevisionOut = mpdRevision->toStdString();
     if (rootsOut) *rootsOut = std::move(roots);

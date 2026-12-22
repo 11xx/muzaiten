@@ -70,11 +70,10 @@ std::optional<muzaiten::domain::AnnotationValue> personalAnnotationValue(const Q
 RatingSyncService::RatingSyncService(StoreFile databasePath, Database &database, PlayerCore &player, QObject *parent, bool isolated)
     : QObject(parent), m_isolated(isolated), m_databasePath(std::move(databasePath)), m_database(database), m_player(player)
 {
-    m_coreReadPool.setMaxThreadCount(1);
 }
 RatingSyncService::~RatingSyncService()
 {
-    m_coreReadPool.waitForDone();
+    m_coreReadPool.waitForIdle();
     Q_ASSERT(!running());
 }
 bool RatingSyncService::running() const
@@ -441,7 +440,7 @@ void RatingSyncService::applyIsolatedRatingInternal(const Track &track, int rati
         return;
     }
     ++m_activeCoreReads;
-    m_coreReadPool.start([this, guard = QPointer(this), attempt = std::move(attempt), allowDuringShutdown]() mutable {
+    m_coreReadPool.submitDetached([this, guard = QPointer(this), attempt = std::move(attempt), allowDuringShutdown]() mutable {
         auto prepared = prepareLocalRating(*attempt);
         if (!guard) return;
         QMetaObject::invokeMethod(guard,

@@ -558,8 +558,8 @@ void ListenBrainzMultiDestinationTest::inFlightLastFmDeduplicatesAcrossDisconnec
 
     HoldingHttpServer server;
     QVERIFY(server.listen(0));
-    const QUrl endpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
-    const QUrl movedEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/moved").arg(server.serverPort()));
+    const QString endpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
+    const QString movedEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/moved").arg(server.serverPort()));
     const QByteArray okXml = QByteArrayLiteral(
         R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
     const QByteArray invalidSessionXml = QByteArrayLiteral(
@@ -673,7 +673,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
         LastFmScrobbler worker;
-        worker.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort())));
+        worker.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
         worker.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
                          historyFile, {ledgerFile, {}, true});
         QCOMPARE(server.paths.size(), 0);
@@ -786,7 +786,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
         LastFmScrobbler worker;
-        worker.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort())));
+        worker.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
         QSignalSpy failed(&worker, &LastFmScrobbler::submissionFailed);
 
         auto configure = [&](bool online) {
@@ -918,7 +918,7 @@ void ListenBrainzMultiDestinationTest::credentialPendingAndRetryPreserveInFlight
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
         LastFmScrobbler worker;
-        worker.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort())));
+        worker.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
 
         auto p1 = makeScrobblePermit();
         worker.configureWithPermit(p1, true, true, QStringLiteral("key"), QStringLiteral("sec"),
@@ -1036,7 +1036,7 @@ void ListenBrainzMultiDestinationTest::clearPendingWhilePostInFlightDoesNotStall
 
         QVERIFY(store.recordListen(makeTrack(QStringLiteral("ClearedInFlight")), 1001, {dst}) > 0);
         if (lastfm) {
-            fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
             fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
                          historyFile);
         } else {
@@ -1155,7 +1155,7 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
         QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
 
         if (lastfm) {
-            fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
             fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
                          historyFile, {ledgerFile, {}, true});
         } else {
@@ -1279,7 +1279,7 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
             QVERIFY(server.listen(0));
 
             LastFmScrobbler worker;
-            worker.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort())));
+            worker.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
             QSignalSpy disabled(&worker, &LastFmScrobbler::disabledAfterFailures);
 
             auto p1 = makeScrobblePermit();
@@ -1379,7 +1379,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
 
         // Open the worker before the pending mark_owed intent is created.
         if (lastfm) {
-            fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
             fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
                          historyFile, {ledgerFile, {}, true});
         } else {
@@ -1486,7 +1486,7 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
         QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
 
         if (lastfm) {
-            fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
             fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
                          historyFile, {ledgerFile, {}, true});
         } else {
@@ -1560,7 +1560,7 @@ void ListenBrainzMultiDestinationTest::singleDestinationDisableAndReenableDoesNo
                 QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
 
                 if (lastfm) {
-                    fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                    fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
                     fm.configure(true, true, QStringLiteral("key"), QStringLiteral("sec"), QStringLiteral("sk"), historyFile);
                 } else {
                     lb.configure(dst, QStringLiteral("LB"), apiRoot, true, true, QStringLiteral("tok"), historyFile);
@@ -1678,7 +1678,7 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         LastFmScrobbler fm;
         QSignalSpy fmFail(&fm, &LastFmScrobbler::submissionFailed);
         QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
-        fm.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort())));
+        fm.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
         fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
                      historyFile, {ledgerFile, {}, true});
 
@@ -1758,7 +1758,7 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
         auto permit1 = makeScrobblePermit();
         QMetaObject::Connection revokeOnSkip;
         if (lastfm) {
-            fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
             revokeOnSkip = connect(&fm, &LastFmScrobbler::backlogProcessed, this, [permit1](int, int skipped, int) {
                 if (skipped > 0) revokeScrobblePermit(permit1);
             }, Qt::DirectConnection);
@@ -1879,7 +1879,7 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
 
             auto p1 = makeScrobblePermit();
             if (lastfm) {
-                firstFm->setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                firstFm->setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
                 firstFm->configureWithPermit(p1, true, true, QStringLiteral("key"), QStringLiteral("secret-1"),
                                              QStringLiteral("session-1"), historyFile, {ledgerFile, {}, true});
             } else {
@@ -1956,7 +1956,7 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
                 // Boot offline first, then come back online.
                 auto pBootOffline = makeScrobblePermit();
                 if (lastfm) {
-                    restartedFm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                    restartedFm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
                     restartedFm.configureWithPermit(pBootOffline, true, false, QStringLiteral("key"),
                                                     QStringLiteral("secret-1"), QString(),
                                                     historyFile, {ledgerFile, {}, true});
@@ -2066,7 +2066,7 @@ void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrela
     QVERIFY(fmServer.listen(0));
 
     LastFmScrobbler fm;
-    fm.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(fmServer.serverPort())));
+    fm.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(fmServer.serverPort()));
     fm.configure(true, true, QStringLiteral("key"), QStringLiteral("sec"), QStringLiteral("sk"),
                  historyFile, {ledgerFile, {}, true});
 
@@ -2156,7 +2156,7 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
 
             auto p1 = makeScrobblePermit();
             if (lastfm) {
-                firstFm->setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                firstFm->setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
                 firstFm->configureWithPermit(p1, true, true, QStringLiteral("key"), QStringLiteral("sec"),
                                              QStringLiteral("sk"), historyFile, deliveryPath);
             } else {
@@ -2217,7 +2217,7 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
 
             auto pOnline = makeScrobblePermit();
             if (lastfm) {
-                restartedFm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                restartedFm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
                 restartedFm.configureWithPermit(pOnline, true, true, QStringLiteral("key"), QStringLiteral("sec"),
                                                 QStringLiteral("sk"), historyFile, deliveryPath);
             } else {
@@ -2293,7 +2293,7 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
 
             auto p1 = makeScrobblePermit();
             if (lastfm) {
-                firstFm->setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                firstFm->setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
                 firstFm->configureWithPermit(p1, true, true, QStringLiteral("key"), QStringLiteral("sec"),
                                              QStringLiteral("sk"), historyFile, deliveryPath);
             } else {
@@ -2341,7 +2341,7 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
 
             auto pOnline = makeScrobblePermit();
             if (lastfm) {
-                restartedFm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                restartedFm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
                 restartedFm.configureWithPermit(pOnline, true, true, QStringLiteral("key"), QStringLiteral("sec"),
                                                 QStringLiteral("sk"), historyFile, deliveryPath);
             } else {
@@ -2511,7 +2511,7 @@ void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNative
 
             auto permit = makeScrobblePermit();
             if (lastfm) {
-                fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
                 fm.configureWithPermit(permit, true, true, QStringLiteral("key"), QStringLiteral("sec"),
                                        QStringLiteral("sk"), historyFile, {ledgerFile, {}, true});
             } else {
@@ -2602,7 +2602,7 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
 
         auto permit = makeScrobblePermit();
         if (lastfm) {
-            fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
             connect(&fm, &LastFmScrobbler::backlogProcessed, this, [&](int, int skipped, int) {
                 if (skipped > 0) runInterleave();
             }, Qt::DirectConnection);

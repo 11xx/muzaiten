@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QtEndian>
+#include "native/BinaryStream.h"
 
 #include <array>
 #include <cstdint>
@@ -23,7 +23,7 @@ std::optional<Payload> payload(std::uint64_t size, const Read &read)
     std::array<char, 12> header;
     if (size < header.size() || !read(0, header)) return {};
     if (std::string_view(header.data(), 4) != "RIFF" || std::string_view(header.data() + 8, 4) != "WAVE"
-        || std::uint64_t(qFromLittleEndian<std::uint32_t>(header.data() + 4)) + 8 != size) return {};
+        || std::uint64_t(muzaiten::native::readLe32(header.data() + 4)) + 8 != size) return {};
 
     std::uint32_t rate = 0, payload = 0;
     std::uint64_t start = 0, offset = header.size();
@@ -31,18 +31,18 @@ std::optional<Payload> payload(std::uint64_t size, const Read &read)
         std::array<char, 8> chunk;
         if (chunks >= 64 || size - offset < chunk.size() || !read(offset, chunk)) return {};
         const std::string_view name(chunk.data(), 4);
-        const auto length = qFromLittleEndian<std::uint32_t>(chunk.data() + 4);
+        const auto length = muzaiten::native::readLe32(chunk.data() + 4);
         offset += chunk.size();
         const auto padded = std::uint64_t(length) + (length % 2);
         if (padded > size - offset) return {};
         if (name == "fmt ") {
             std::array<char, 16> format;
             if (rate || length != format.size() || !read(offset, format)) return {};
-            const auto field = [&](unsigned at) { return qFromLittleEndian<std::uint16_t>(format.data() + at); };
-            rate = qFromLittleEndian<std::uint32_t>(format.data() + 4);
+            const auto field = [&](unsigned at) { return muzaiten::native::readLe16(format.data() + at); };
+            rate = muzaiten::native::readLe32(format.data() + 4);
             if (field(0) != 1 || field(2) != 2 || field(12) != 4 || field(14) != 16
                 || rate < 8000 || rate > 192000
-                || qFromLittleEndian<std::uint32_t>(format.data() + 8) != 4 * rate) return {};
+                || muzaiten::native::readLe32(format.data() + 8) != 4 * rate) return {};
         } else if (name == "data") {
             if (start || !rate || length == 0 || length % 4) return {};
             start = offset;

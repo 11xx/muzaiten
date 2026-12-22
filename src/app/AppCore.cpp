@@ -634,7 +634,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
                     const auto history = muzaiten::domain::HistoryStore::open(*m_selectedHistory);
                     if (history) m_backfillStatus.storedTotal = static_cast<int>(history->importedListenCount().value_or(0));
                 }
-                qInfo("scrobble-backfill[%s]: processed %d, stored %d this run (%d total)",
+                muzaiten::native::logInfof("scrobble-backfill[%s]: processed %d, stored %d this run (%d total)",
                       qPrintable(source), processed, inserted, m_backfillStatus.storedTotal);
                 emit backfillStatusChanged();
             });
@@ -647,7 +647,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
                 m_backfillStatus.inserted = inserted;
                 m_backfillStatus.totalListens = total;
                 m_backfillStatus.lastMessage = message;
-                qInfo("scrobble-backfill[%s]: done: %s (processed %d, stored %d)",
+                muzaiten::native::logInfof("scrobble-backfill[%s]: done: %s (processed %d, stored %d)",
                       qPrintable(source), qPrintable(message), processed, inserted);
                 emit backfillStatusChanged();
                 const auto lb = ScrobbleDestinationConfig::listenBrainzId();
@@ -662,7 +662,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
                 m_backfillStatus.service = source;
                 m_backfillStatus.running = false;
                 m_backfillStatus.lastMessage = message;
-                qWarning("scrobble-backfill[%s]: failed: %s", qPrintable(source), qPrintable(message));
+                muzaiten::native::logWarnf("scrobble-backfill[%s]: failed: %s", qPrintable(source), qPrintable(message));
                 emit backfillStatusChanged();
                 const auto lb = ScrobbleDestinationConfig::listenBrainzId();
                 if (std::exchange(m_backfillResumePending, false)) {
@@ -677,7 +677,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
                 // maybeAutoResume re-checks the canceled flag when it fires.
                 if (source == ListenHistoryStore::ListenBrainz
                     && message != QLatin1String("aborted")) {
-                    qInfo("scrobble-backfill[listenbrainz]: will retry in 10 minutes");
+                    muzaiten::native::logInfof("scrobble-backfill[listenbrainz]: will retry in 10 minutes");
                     QTimer::singleShot(10 * 60 * 1000, this,
                                        [this]() { maybeAutoResumeListenBrainzBackfill(); });
                 }
@@ -699,7 +699,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     setupMprisWiring();
     setupScrobbleWiring();
     connect(m_lastFmScrobbler, &LastFmScrobbler::authenticationUrlReady, this,
-            [this](quint64 attempt, const QUrl &url) {
+            [this](quint64 attempt, const QString &url) {
         if (attempt == m_lastFmAuthAttempt && m_lastFmAuthPermit && scrobbleCurrent(m_lastFmAuthPermit))
             emit lastFmAuthenticationUrlReady(url);
     });
@@ -1367,7 +1367,7 @@ void AppCore::sweepOrphanScrobbleTokens()
     const QStringList tokenKeys = settings.settingKeys(ScrobbleDestinationConfig::customTokenSettingPrefix());
     for (const QString &key : ScrobbleDestinationConfig::orphanTokenKeys(tokenKeys, loaded)) {
         if (!settings.removeSetting(key)) {
-            qWarning("AppCore: failed to remove orphan scrobble token setting: %s", qPrintable(key));
+            muzaiten::native::logWarnf("AppCore: failed to remove orphan scrobble token setting: %s", qPrintable(key));
         }
     }
 }
@@ -1824,7 +1824,7 @@ void AppCore::maintainFeatureIndexes()
     }
     const QString binary = featuresBinary();
     if (binary.isEmpty()) {
-        QTextStream(stderr) << "feature index maintenance skipped: muzaiten was not found next to the app or on PATH\n";
+        muzaiten::core::ConsoleWriter(stderr) << "feature index maintenance skipped: muzaiten was not found next to the app or on PATH\n";
         return;
     }
     auto job = std::make_shared<FeatureIndexJob>();
@@ -1874,7 +1874,7 @@ void AppCore::maintainFeatureIndexes()
 void AppCore::finishFeatureIndexMaintenance(const QString &failure)
 {
     if (!failure.isEmpty()) {
-        QTextStream(stderr) << "feature index maintenance failed: " << failure << '\n';
+        muzaiten::core::ConsoleWriter(stderr) << "feature index maintenance failed: " << failure << '\n';
     }
     m_featureIndexJob.reset();
     m_analysisService->setIndexMaintenanceRunning(false);
@@ -2165,7 +2165,7 @@ void AppCore::setupMprisWiring()
         std::optional<muzaiten::domain::CoreStore> core;
         ExtensionObservationMatch extMatch;
         const bool prevInTrackChange = std::exchange(m_inCurrentTrackChanged, true);
-        const auto restoreInTrackChange = qScopeGuard([this, prevInTrackChange] {
+        const auto restoreInTrackChange = muzaiten::native::makeScopeGuard([this, prevInTrackChange] {
             m_inCurrentTrackChanged = prevInTrackChange;
         });
 
@@ -2831,7 +2831,7 @@ void AppCore::saveAdoptedSharedEndpoint(const QString &name, const QString &labe
     profile.sharedEndpoint = name;
     profile.sharedEndpointLabel = label;
     if (!saveActivePlaybackProfile(profile)) {
-        qWarning("muzaiten: could not save mixer-chosen output: %s", qPrintable(m_playbackProfileSaveError));
+        muzaiten::native::logWarnf("muzaiten: could not save mixer-chosen output: %s", qPrintable(m_playbackProfileSaveError));
     }
 }
 
@@ -3030,7 +3030,7 @@ void AppCore::maybeAutoResumeListenBrainzBackfill()
     if (m_shutdownStarted) return;
     if (m_demo) return;
     if (m_backfillRunning || m_backfillCredentialPending || !canResumeListenBrainzBackfill()) return;
-    qInfo("scrobble-backfill: resuming interrupted ListenBrainz import");
+    muzaiten::native::logInfof("scrobble-backfill: resuming interrupted ListenBrainz import");
     startListenBrainzBackfill(false);
 }
 

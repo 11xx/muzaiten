@@ -3,9 +3,8 @@
 #include "core/ScanReadWitness.h"
 #include "native/Crypto.h"
 
-#include <QIODevice>
-#include <QDataStream>
-#include <QScopeGuard>
+#include "native/BinaryStream.h"
+#include "native/ScopeGuard.h"
 
 #include <sodium/crypto_hash_sha256.h>
 
@@ -130,15 +129,18 @@ struct Attributes {
 
     QByteArray fingerprint() const
     {
-        QByteArray encoded;
-        QDataStream stream(&encoded, QIODevice::WriteOnly);
-        stream.setVersion(QDataStream::Qt_6_0);
-        stream << owner << group << mode;
-        for (const auto &[key, value] : extended) stream << key << value;
-        if (flags & FS_NOCOMP_FL) stream << qint32(FS_NOCOMP_FL);
-        const auto hash = muzaiten::native::sha256Bytes(
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(encoded.constData()),
-                                     static_cast<std::size_t>(encoded.size())));
+        muzaiten::native::BinaryWriter stream;
+        stream.writeBe32(owner);
+        stream.writeBe32(group);
+        stream.writeBe32(mode);
+        for (const auto &[key, value] : extended) {
+            stream.writeBe32(static_cast<uint32_t>(key.size()));
+            stream.writeBytes(key.constData(), static_cast<std::size_t>(key.size()));
+            stream.writeBe32(static_cast<uint32_t>(value.size()));
+            stream.writeBytes(value.constData(), static_cast<std::size_t>(value.size()));
+        }
+        if (flags & FS_NOCOMP_FL) stream.writeBe32(static_cast<uint32_t>(FS_NOCOMP_FL));
+        const auto hash = muzaiten::native::sha256Bytes(stream.bytes());
         return QByteArray(reinterpret_cast<const char *>(hash.data()), static_cast<qsizetype>(hash.size()));
     }
 };
@@ -308,7 +310,7 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
     pending.sideInode = sideInfo->st_ino;
     if (!safeSide(side, pending.parentDevice, pending.sideInode))
         return std::unexpected(QStringLiteral("Cannot secure private rating work"));
-    auto remove = qScopeGuard([&] {
+    auto remove = muzaiten::native::makeScopeGuard([&] {
         unlinkat(side, "output", 0);
         unlinkat(target.parent, pending.sideName.c_str(), AT_REMOVEDIR);
     });

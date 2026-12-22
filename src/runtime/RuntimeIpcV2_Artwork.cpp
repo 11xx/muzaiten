@@ -1500,7 +1500,7 @@ void RuntimeIpcV2::flushArtworkReadyQueues()
 {
     if (m_shuttingDown || m_core.m_ipc == nullptr || m_flushingArtworkReadyQueues) return;
     m_flushingArtworkReadyQueues = true;
-    const auto resetFlushing = qScopeGuard([this] { m_flushingArtworkReadyQueues = false; });
+    const auto resetFlushing = muzaiten::native::makeScopeGuard([this] { m_flushingArtworkReadyQueues = false; });
     bool anyPending = false;
     for (auto it = m_artworkSyncClients.begin(); it != m_artworkSyncClients.end(); ++it) {
         auto &queue = it->readyQueue;
@@ -3911,7 +3911,7 @@ quint64 RuntimeIpcV2::retainArtworkOriginal(const PendingExtensionArtworkRequest
     // Charge staged originals before intake. A token alone cannot pin memory in a delayed callback.
     const auto token = ++m_nextArtworkOriginal;
     const auto charge = std::max<qsizetype>(64 * 1024, static_cast<qsizetype>(bytes.size()));
-    m_artworkOriginals.insert(token, new std::vector<std::uint8_t>(bytes), charge);
+    m_artworkOriginals.insert(token, bytes, static_cast<size_t>(charge));
     return token;
 }
 
@@ -3938,7 +3938,7 @@ void RuntimeIpcV2::acceptExtensionArtwork(const PendingExtensionArtworkRequest &
     const ArtworkSubject key{req.subjectUri, req.subjectConnectionId};
     if (const auto *prior = m_artworkEvidenceSources.object(key); prior && prior->original != original)
         m_artworkOriginals.remove(prior->original);
-    m_artworkEvidenceSources.insert(key, new ArtworkEvidenceSource{original, digest, req.artworkRef, declaredPublic});
+    m_artworkEvidenceSources.insert(key, ArtworkEvidenceSource{original, digest, req.artworkRef, declaredPublic});
     reconcileExtensionArtwork(req.subjectUri, req.subjectConnectionId, digest);
 }
 
@@ -3975,7 +3975,7 @@ void RuntimeIpcV2::recoverArtworkOriginal(const ArtworkSyncItem &item, const muz
     if (!record || !*record) return;
     const auto held = core->resolveArtworkForSubject(recording, "", true);
     if (!held) return;
-    m_originalRecoveryAttempts.insert(key, new std::string(digest));
+    m_originalRecoveryAttempts.insert(key, digest);
     if (std::ranges::any_of(held->direct, [&](const auto &art) {
             return art.sha256Hex == digest && !art.placeholderBytes.empty() && !art.paletteBytes.empty();
         })) return;
@@ -4056,7 +4056,7 @@ void RuntimeIpcV2::reconcileLocalArtwork(const QString &directory, const QString
         job.expectedSha256Hex = digest;
         job.localSourcePath = source->localSourcePath;
         job.audioFilePath = path.toUtf8().toStdString();
-        m_localArtworkSources.insert(path, new ArtworkSignJob(job));
+        m_localArtworkSources.insert(path, job);
         enqueuePostDeliveryArtworkSigning(std::move(job));
         return;
     }
@@ -4135,7 +4135,7 @@ void RuntimeIpcV2::releaseArtworkSignKey(const QString &dedupKey, bool markAccep
         m_submittedArtworkSignKeys.insert(dedupKey);
         m_deferredArtworkSigns.remove(dedupKey);
     } else {
-        m_deferredArtworkSigns.insert(dedupKey, new qint64(nowEpochMs() + 1000));
+        m_deferredArtworkSigns.insert(dedupKey, nowEpochMs() + 1000);
     }
 }
 
@@ -4200,7 +4200,7 @@ void RuntimeIpcV2::artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard)
     (void)::setpriority(PRIO_PROCESS, 0, 10);
 
     std::shared_ptr<muzaiten::artwork::ArtworkSignerClient> signer;
-    QCache<QByteArray, muzaiten::artwork::ArtworkSignResult> measurements(512);
+    muzaiten::native::LruCache<QByteArray, muzaiten::artwork::ArtworkSignResult> measurements(512);
     std::optional<muzaiten::domain::CoreStore> coreReader;
     QString openCoreFilePath;
     std::string openCoreGeneration;
@@ -4399,8 +4399,8 @@ void RuntimeIpcV2::artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard)
                 postReleaseKey(job.dedupKey, false);
                 continue;
             }
-            measured = new muzaiten::artwork::ArtworkSignResult(std::move(result));
-            measurements.insert(measurement, measured);
+            measurements.insert(measurement, std::move(result));
+            measured = measurements.object(measurement);
         }
         const auto &signedArt = *measured;
 
