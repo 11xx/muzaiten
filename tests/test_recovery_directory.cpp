@@ -175,7 +175,7 @@ void RecoveryDirectoryTest::acceptsExistingParent()
     QVERIFY(QDir().mkpath(parent));
     QVERIFY(makeLink(parent, area.filePath(u"shortcut"_s)));
 
-    RecoveryFolder recovery(*m_owner, m_profile, nullptr);
+    RecoveryFolder recovery(*m_owner, m_profile);
     const auto message = recovery.choose(area.path() + u"/"_s + selection);
     QVERIFY2(message.isEmpty(), qPrintable(message));
     const auto destination = child(parent);
@@ -242,7 +242,7 @@ void RecoveryDirectoryTest::refusesUnsafeChoices()
     QCOMPARE(::mkdir(QFile::encodeName(child(linkedMarker)).constData(), 0700), 0);
     QVERIFY(makeLink(marker(child(area.path())), marker(child(linkedMarker))));
 
-    RecoveryFolder recovery(*m_owner, m_profile, nullptr);
+    RecoveryFolder recovery(*m_owner, m_profile);
     const auto accepted = recovery.choose(area.path());
     QVERIFY2(accepted.isEmpty(), qPrintable(accepted));
     QFile choice(m_choiceFile);
@@ -282,14 +282,14 @@ void RecoveryDirectoryTest::detectsReplacementAtSavedPath()
     QVERIFY(QDir().mkpath(other));
     QVERIFY(makeLink(original, link));
     {
-        RecoveryFolder recovery(*m_owner, m_profile, nullptr);
+        RecoveryFolder recovery(*m_owner, m_profile);
         const auto message = recovery.choose(link);
         QVERIFY2(message.isEmpty(), qPrintable(message));
     }
     QVERIFY(QFile::remove(link));
     QVERIFY(makeLink(other, link));
 
-    RecoveryFolder reopened(*m_owner, m_profile, nullptr);
+    RecoveryFolder reopened(*m_owner, m_profile);
     const auto saved = child(original);
     reopened.retry();
     QCOMPARE(reopened.status().value(u"folder"_s).toString(), saved);
@@ -430,7 +430,7 @@ void RecoveryDirectoryTest::pausesAutomaticRetriesOnDeterministicFailure()
     const QDir area(QDir(m_root).filePath(u"deterministic-pause"_s));
     QVERIFY(QDir().mkpath(area.path()));
 
-    RecoveryFolder recovery(*m_owner, m_profile, nullptr);
+    RecoveryFolder recovery(*m_owner, m_profile);
     const auto chosen = recovery.choose(area.path());
     QVERIFY2(chosen.isEmpty(), qPrintable(chosen));
     QVERIFY(QTest::qWaitFor([&] { return recovery.status().value(u"current"_s).toBool(); }, 15000));
@@ -460,7 +460,7 @@ void RecoveryDirectoryTest::pausesAutomaticRetriesOnDeterministicFailure()
     QVERIFY(!recovery.status().value(u"current"_s).toBool());
 
     int busyTransitions = 0;
-    QObject::connect(&recovery, &RecoveryFolder::changed, &recovery, [&] {
+    auto changedConn = recovery.changed.connectScoped([&] {
         if (recovery.status().value(u"busy"_s).toBool()) ++busyTransitions;
     });
 
@@ -655,7 +655,7 @@ void RecoveryDirectoryTest::uiConfigSnapshotRoundTripAndStaleCleanup()
 
     const QString liveParent = area.filePath(u"live-parent"_s);
     QVERIFY(QDir().mkpath(liveParent));
-    RecoveryFolder recovery(*m_owner, m_profile, nullptr);
+    RecoveryFolder recovery(*m_owner, m_profile);
     const QString chosen = recovery.choose(liveParent);
     QVERIFY2(chosen.isEmpty(), qPrintable(chosen));
     QVERIFY(QTest::qWaitFor([&] { return recovery.status().value(u"current"_s).toBool(); }, 15000));

@@ -1,5 +1,4 @@
 #include "db/SettingsMirror.h"
-#include "core/QtEventLoopBridge.h"
 #include "db/SqlUtil.h"
 #include "native/EventLoop.h"
 #include "native/SqliteDb.h"
@@ -274,7 +273,7 @@ public:
     {
         state->owner = owner;
         state->ownerAlive = std::move(ownerAlive);
-        state->ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+        state->ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
         state->path = std::move(path);
         state->table = table;
         state->values = std::move(values);
@@ -394,36 +393,31 @@ bool SettingsMirror::setSetting(const QString &key, const QString &value)
 }
 
 void SettingsMirror::persistSetting(const QString &key, const QString &value,
-                                    QObject *context, std::function<void(bool, QString)> done)
+                                    muzaiten::native::AliveToken context, std::function<void(bool, QString)> done)
 {
     auto *ownerLoop = m_impl->state->ownerLoop;
     const auto ownerAlive = m_alive.token();
+    const auto postDone = [ownerLoop, ownerAlive, context](std::function<void()> fn) {
+        if (!context.isEmpty()) {
+            muzaiten::native::postGuarded(*ownerLoop, context, std::move(fn));
+        } else {
+            muzaiten::native::postGuarded(*ownerLoop, ownerAlive, std::move(fn));
+        }
+    };
     if (key.isEmpty()) {
         if (done) {
-            if (context != nullptr) {
-                muzaiten::core::postToQtContext(context, *ownerLoop, [done = std::move(done)]() mutable {
-                    done(false, QStringLiteral("Setting key is empty."));
-                });
-            } else {
-                muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [done = std::move(done)]() mutable {
-                    done(false, QStringLiteral("Setting key is empty."));
-                });
-            }
+            postDone([done = std::move(done)]() mutable {
+                done(false, QStringLiteral("Setting key is empty."));
+            });
         }
         return;
     }
     std::unique_lock guard(m_impl->state->lock);
     if (m_impl->state->stopping) {
         if (done) {
-            if (context != nullptr) {
-                muzaiten::core::postToQtContext(context, *ownerLoop, [done = std::move(done)]() mutable {
-                    done(false, QStringLiteral("Settings store is shutting down."));
-                });
-            } else {
-                muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [done = std::move(done)]() mutable {
-                    done(false, QStringLiteral("Settings store is shutting down."));
-                });
-            }
+            postDone([done = std::move(done)]() mutable {
+                done(false, QStringLiteral("Settings store is shutting down."));
+            });
         }
         return;
     }
@@ -481,15 +475,10 @@ void SettingsMirror::persistSetting(const QString &key, const QString &value,
                 });
             }
             if (done) {
-                if (context != nullptr) {
-                    muzaiten::core::postToQtContext(context, *ownerLoop, [ok, error, done = std::move(done)]() mutable {
-                        done(ok, error);
-                    });
-                } else {
-                    muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [ok, error, done = std::move(done)]() mutable {
-                        done(ok, error);
-                    });
-                }
+                const auto deliveryToken = !context.isEmpty() ? context : ownerAlive;
+                muzaiten::native::postGuarded(*ownerLoop, deliveryToken, [ok, error, done = std::move(done)]() mutable {
+                    done(ok, error);
+                });
             }
         });
 }
@@ -545,29 +534,24 @@ bool SettingsMirror::disableAutoCheckpoint()
     return true;
 }
 
-void SettingsMirror::flush(QObject *context, std::function<void(bool)> done)
+void SettingsMirror::flush(muzaiten::native::AliveToken context, std::function<void(bool)> done)
 {
     std::unique_lock guard(m_impl->state->lock);
     const auto revision = m_impl->state->revision;
     auto *ownerLoop = m_impl->state->ownerLoop;
     const auto ownerAlive = m_alive.token();
+    const auto deliveryToken = !context.isEmpty() ? context : ownerAlive;
     if (m_impl->state->stopping) {
         if (done) {
-            if (context != nullptr) {
-                muzaiten::core::postToQtContext(context, *ownerLoop, [done = std::move(done)]() mutable {
-                    done(false);
-                });
-            } else {
-                muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [done = std::move(done)]() mutable {
-                    done(false);
-                });
-            }
+            muzaiten::native::postGuarded(*ownerLoop, deliveryToken, [done = std::move(done)]() mutable {
+                done(false);
+            });
         }
         return;
     }
     auto *worker = m_impl->worker.get();
     auto *owner = this;
-    m_impl->workerLoop.post([worker, owner, ownerLoop, ownerAlive, context, revision, done = std::move(done)]() mutable {
+    m_impl->workerLoop.post([worker, owner, ownerLoop, ownerAlive, deliveryToken, revision, done = std::move(done)]() mutable {
         const bool ok = worker->drain();
         if (ownerAlive.alive()) {
             muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [owner, revision, ok]() {
@@ -575,15 +559,9 @@ void SettingsMirror::flush(QObject *context, std::function<void(bool)> done)
             });
         }
         if (done) {
-            if (context != nullptr) {
-                muzaiten::core::postToQtContext(context, *ownerLoop, [ok, done = std::move(done)]() mutable {
-                    done(ok);
-                });
-            } else {
-                muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [ok, done = std::move(done)]() mutable {
-                    done(ok);
-                });
-            }
+            muzaiten::native::postGuarded(*ownerLoop, deliveryToken, [ok, done = std::move(done)]() mutable {
+                done(ok);
+            });
         }
     });
 }

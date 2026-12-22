@@ -610,11 +610,11 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
         CoreClient primeClient(primeHost, QStringLiteral("p4-scale-prime"));
         QString primeErr;
         QEventLoop primeLoop;
-        QObject::connect(&primeHost, &RuntimeHost::startupFailed, &primeLoop, [&](const StartupStorage::Report &r) {
+        auto failConn = primeHost.startupFailed.connectScoped([&](const StartupStorage::Report &r) {
             primeErr = r.summary();
             primeLoop.quit();
         });
-        QObject::connect(&primeClient, &CoreClient::ready, &primeLoop, &QEventLoop::quit);
+        auto readyConn = primeClient.ready.connectScoped([&] { primeLoop.quit(); });
         primeHost.start(StoreGeneration::select(), gen);
         if (!primeClient.isReady() && primeErr.isEmpty()) {
             QTimer::singleShot(30000, &primeLoop, &QEventLoop::quit);
@@ -636,7 +636,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
         }
         bool stopped = false;
         QEventLoop stopLoop;
-        QObject::connect(&primeHost, &RuntimeHost::stopped, &stopLoop, [&](bool) {
+        auto stopConn = primeHost.stopped.connectScoped([&](bool) {
             stopped = true;
             stopLoop.quit();
         });
@@ -1039,11 +1039,11 @@ private slots:
 
         QString startupErr;
         QEventLoop startLoop;
-        connect(&host, &RuntimeHost::startupFailed, this, [&](const StartupStorage::Report &r) {
+        auto failConn = host.startupFailed.connectScoped([&](const StartupStorage::Report &r) {
             startupErr = r.summary();
             startLoop.quit();
         });
-        connect(&client, &CoreClient::ready, this, [&] { startLoop.quit(); });
+        auto readyConn = client.ready.connectScoped([&] { startLoop.quit(); });
         host.start(StoreGeneration::select(), *gen);
         if (!client.isReady() && startupErr.isEmpty()) {
             QTimer::singleShot(15000, &startLoop, &QEventLoop::quit);
@@ -1161,7 +1161,7 @@ private slots:
 
         bool stopped = false;
         QEventLoop stopLoop;
-        connect(&host, &RuntimeHost::stopped, this, [&](bool) {
+        auto stopConn = host.stopped.connectScoped([&](bool) {
             stopped = true;
             stopLoop.quit();
         });
@@ -1236,11 +1236,11 @@ private slots:
 
             QString startupErr;
             QEventLoop startLoop;
-            connect(&host, &RuntimeHost::startupFailed, this, [&](const StartupStorage::Report &r) {
+            auto failConn = host.startupFailed.connectScoped([&](const StartupStorage::Report &r) {
                 startupErr = r.summary();
                 startLoop.quit();
             });
-            connect(&client, &CoreClient::ready, this, [&] { startLoop.quit(); });
+            auto readyConn = client.ready.connectScoped([&] { startLoop.quit(); });
 
             const auto tStart = std::chrono::steady_clock::now();
             host.start(StoreGeneration::select(), *gen);
@@ -1260,7 +1260,7 @@ private slots:
                     .kind = ::CoreCommand::Kind::SetVolume,
                     .number = volumePercent,
                 });
-                const auto conn = connect(&client, &CoreClient::commandFinished, this,
+                auto conn = client.commandFinished.connectScoped(
                     [reqId, &reply, &cmdLoop](const CommandReply &r) {
                         if (r.request == reqId) {
                             reply = r;
@@ -1272,7 +1272,7 @@ private slots:
                     cmdLoop.exec();
                 }
                 const auto t1 = std::chrono::steady_clock::now();
-                disconnect(conn);
+                conn.disconnect();
                 Q_ASSERT(reply.has_value() && reply->status == Async::Status::Ok);
                 return std::chrono::duration<double, std::milli>(t1 - t0).count();
             };
@@ -1284,10 +1284,11 @@ private slots:
             // then inspect QueueSession::coreSnapshotRefreshCount() and trigger an unchanged serviceRoutingChanged().
             bool settled = false;
             QEventLoop settleLoop;
+            muzaiten::native::AliveGuard settleGuard;
             QTimer poll;
             poll.setInterval(5);
             connect(&poll, &QTimer::timeout, this, [&] {
-                client.query(&settleLoop, [](AppCore &c) {
+                client.query(settleGuard.token(), [](AppCore &c) {
                     const bool storageReady = c.extensionHost()->handleIpc(QStringLiteral("extensions-status"), {})
                         .value(QStringLiteral("storage_ready")).toBool();
                     return QJsonObject{
@@ -1312,7 +1313,8 @@ private slots:
             // Trigger unchanged serviceRoutingChanged() and read final startup refresh count.
             std::optional<QJsonObject> routingCheck;
             QEventLoop checkLoop;
-            client.query(&checkLoop, [](AppCore &c) {
+            muzaiten::native::AliveGuard checkGuard;
+            client.query(checkGuard.token(), [](AppCore &c) {
                 c.queueSession()->serviceRoutingChanged();
                 QCoreApplication::processEvents();
                 return QJsonObject{
@@ -1345,7 +1347,7 @@ private slots:
 
             bool stopped = false;
             QEventLoop stopLoop;
-            connect(&host, &RuntimeHost::stopped, this, [&](bool) {
+            auto stopConn = host.stopped.connectScoped([&](bool) {
                 stopped = true;
                 stopLoop.quit();
             });

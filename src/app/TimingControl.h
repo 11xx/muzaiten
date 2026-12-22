@@ -1,6 +1,5 @@
 #pragma once
 
-#include "core/QtEventLoopBridge.h"
 #include "core/TimingHistory.h"
 #include "ipc/IpcServer.h"
 #include "native/EventLoop.h"
@@ -80,7 +79,7 @@ inline QJsonObject handle(IpcServer &server, const QString &command, const QJson
     if (auto value = snapshot()) return *value;
 
     if (!timeout) return error(u"Timed out waiting for timing stage"_s);
-    auto &loop = muzaiten::core::currentOrQtBridgedEventLoop();
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
     struct WaitState {
         muzaiten::native::NativeTimer timer;
         muzaiten::native::ScopedConnection conn;

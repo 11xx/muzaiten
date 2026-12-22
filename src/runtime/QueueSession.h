@@ -4,7 +4,6 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
-#include <QObject>
 #include <QSet>
 #include <QStringList>
 #include <QVector>
@@ -21,17 +20,21 @@ class PlayerCore;
 class PlaylistDatabase;
 class SettingsStore;
 class ObservedPlaylists;
-class QTimer;
 struct Track;
 struct ScanRoot;
 class ServiceRoutingTable;
 namespace muzaiten::domain { class CoreStore; }
 
-class QueueSession final : public QObject {
-    Q_OBJECT
+class QueueSession final {
 public:
     explicit QueueSession(PlayerCore &player, Database &database, PlaylistDatabase &playlists,
-                                SettingsStore &state, QObject *parent, bool legacyPlaylists = true);
+                          SettingsStore &state, bool legacyPlaylists = true);
+    ~QueueSession();
+
+    QueueSession(const QueueSession &) = delete;
+    QueueSession &operator=(const QueueSession &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
     void bindCore(muzaiten::domain::DomainCoordinator &owner);
     void setCoreSourceDirectories(const QVector<ScanRoot> &roots);
     void setExtensionTrackHydrator(std::function<void(QVector<Track> &)> hydrate,
@@ -139,12 +142,12 @@ public:
     void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited,
                                int regularLimit = 15, int radioLimit = 15);
     void saveCurrentQueueAs(const QString &name);
-signals:
-    void failed(const QString &error);
-    void sourceChanged();
-    void autoplayRunChanged();
-    void snapshotsChanged();
-    void playlistItemsChanged();
+    muzaiten::native::Signal<const QString &> failed;
+    muzaiten::native::Signal<> sourceChanged;
+    muzaiten::native::Signal<> autoplayRunChanged;
+    muzaiten::native::Signal<> snapshotsChanged;
+    muzaiten::native::Signal<> playlistItemsChanged;
+
 private:
     void finishExtensionEnqueue(const muzaiten::domain::CoreCommandOutcome *outcome,
                                bool playNext, const QString &admittedKey, quint64 admittedRevision);
@@ -166,12 +169,13 @@ private:
     void prepareQueueForLibraryInjection(const Track &track);
     QByteArray currentQueueStructureFingerprint() const;
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
     PlayerCore &m_player;
     Database &m_database;
     PlaylistDatabase &m_playlists;
     const bool m_legacyPlaylists;
     SettingsStore &m_state;
-    QTimer *m_saveTimer;
+    muzaiten::native::NativeTimer m_saveTimer;
     QString m_queueId;
     QString m_queueSourceKind = QStringLiteral("queue");
     qint64 m_queueSourcePlaylistId = 0;

@@ -1,8 +1,8 @@
 #pragma once
 
-#include <functional>
+#include "native/EventLoop.h"
 
-class QObject;
+#include <functional>
 
 // GStreamer's first initialization can rebuild the plugin registry, which
 // takes seconds on a cold cache. The desktop runtime starts it on a detached
@@ -19,9 +19,9 @@ void ensureInitialized();
 
 bool isReady();
 
-// Starts initialization if needed. Called on the thread of `context`, it
-// calls `ready` at once when GStreamer is initialized, otherwise later on that
-// thread. Nothing is called once `context` has been destroyed.
-void whenReady(QObject *context, std::function<void()> ready);
+// Starts initialization if needed. Called on `loop`'s thread, it calls `ready`
+// at once when GStreamer is initialized, otherwise posts it onto `loop` once
+// ready while `guard` is alive.
+void whenReady(muzaiten::native::EventLoop &loop, muzaiten::native::AliveToken guard, std::function<void()> ready);
 
 } // namespace GStreamerInit

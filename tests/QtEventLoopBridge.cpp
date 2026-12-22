@@ -1,14 +1,13 @@
-#include "core/QtEventLoopBridge.h"
+#include "QtEventLoopBridge.h"
 
 #include <QAbstractEventDispatcher>
 #include <QCoreApplication>
 #include <QMetaObject>
-#include <QPointer>
 #include <QThread>
 
 #include <mutex>
 
-namespace muzaiten::core {
+namespace muzaiten::test_support {
 
 namespace {
 
@@ -49,12 +48,10 @@ struct ThreadBridgeSlot {
     }
 };
 
-} // namespace
-
-muzaiten::native::EventLoop &currentOrQtBridgedEventLoop()
+muzaiten::native::EventLoop *qtEventLoopFallback()
 {
     if (auto *cur = muzaiten::native::EventLoop::current()) {
-        return *cur;
+        return cur;
     }
 
     if (auto *app = QCoreApplication::instance(); app != nullptr && QThread::currentThread() == app->thread()) {
@@ -62,7 +59,7 @@ muzaiten::native::EventLoop &currentOrQtBridgedEventLoop()
         {
             std::scoped_lock lock(holder.mutex);
             if (holder.bridge != nullptr) {
-                return holder.bridge->loop();
+                return &holder.bridge->loop();
             }
             if (!holder.postRoutineRegistered) {
                 qAddPostRoutine(cleanupMainQtEventLoopBridge);
@@ -76,7 +73,7 @@ muzaiten::native::EventLoop &currentOrQtBridgedEventLoop()
             std::scoped_lock lock(holder.mutex);
             holder.bridge = std::move(created);
         }
-        return *loopPtr;
+        return loopPtr;
     }
 
     if (QAbstractEventDispatcher::instance() != nullptr) {
@@ -90,33 +87,22 @@ muzaiten::native::EventLoop &currentOrQtBridgedEventLoop()
                 }, Qt::DirectConnection);
             }
         }
-        return slot.bridge->loop();
+        return &slot.bridge->loop();
     }
 
     thread_local muzaiten::native::EventLoop fallbackLoop;
-    return fallbackLoop;
+    return &fallbackLoop;
 }
 
-void postToQtContext(QObject *context, muzaiten::native::EventLoop &fallbackLoop,
-                     muzaiten::native::EventLoop::Task fn)
-{
-    if (!fn) {
-        return;
+struct QtEventLoopFallbackRegistrar {
+    QtEventLoopFallbackRegistrar() noexcept
+    {
+        muzaiten::native::EventLoop::setFallbackProvider(&qtEventLoopFallback);
     }
-    if (context == nullptr) {
-        fallbackLoop.post(std::move(fn));
-        return;
-    }
-    QPointer<QObject> guard(context);
-    auto sharedFn = std::make_shared<muzaiten::native::EventLoop::Task>(std::move(fn));
-    QMetaObject::invokeMethod(
-        context,
-        [guard, sharedFn]() {
-            if (guard && sharedFn && *sharedFn) {
-                (*sharedFn)();
-            }
-        },
-        Qt::QueuedConnection);
-}
+};
 
-} // namespace muzaiten::core
+[[maybe_unused]] const QtEventLoopFallbackRegistrar kRegisterQtEventLoopFallback{};
+
+} // namespace
+
+} // namespace muzaiten::test_support

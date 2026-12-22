@@ -1,6 +1,5 @@
 #include "extensions/ExtensionActivationCheck.h"
 
-#include "core/QtEventLoopBridge.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Process.h"
@@ -224,7 +223,7 @@ struct ExtensionActivationCheckRunner::RunState {
 };
 
 ExtensionActivationCheckRunner::ExtensionActivationCheckRunner(muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_timer(*m_loop)
 {
     m_timer.setSingleShot(true);

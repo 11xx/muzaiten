@@ -4,7 +4,7 @@
 
 #include "core/Playlist.h"
 #include "native/EventLoop.h"
-#include <QObject>
+#include "native/Signal.h"
 #include <QSet>
 #include <QStringList>
 #include <atomic>
@@ -12,7 +12,6 @@
 #include <mutex>
 #include <thread>
 
-class QThread;
 class MpdImportWorker;
 class PlaylistDropImportWorker;
 namespace muzaiten::domain { class DomainCoordinator; }
@@ -25,13 +24,17 @@ struct MpdImportRequest {
     int timeoutMs = 5000;
     QString password;
 };
-Q_DECLARE_METATYPE(MpdImportRequest)
 
-class ImportService final : public QObject {
-    Q_OBJECT
+class ImportService final {
 public:
-    ImportService(StoreFile databasePath, StoreFile playlistDatabasePath, bool selectedMpd, QObject *parent = nullptr);
-    ~ImportService() override;
+    ImportService(StoreFile databasePath, StoreFile playlistDatabasePath, bool selectedMpd);
+    ~ImportService();
+
+    ImportService(const ImportService &) = delete;
+    ImportService &operator=(const ImportService &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
     void bindCore(muzaiten::domain::DomainCoordinator &owner) { m_mpdOwner = &owner; }
     bool mpdRunning() const;
     bool dropRunning() const;
@@ -42,15 +45,16 @@ public:
     void cancelMpd();
     void cancelDrops();
     void shutdown();
-signals:
-    void mpdProgress(int imported, int total);
-    void mpdFinished(int imported, QString error, bool canceled);
-    void playlistsCreated(QVector<Playlist> playlists);
-    void playlistItemsAppended(qint64 playlistId, QVector<PlaylistItem> items);
-    void playlistFinished(qint64 playlistId);
-    void dropFinished(bool interrupted, const QString &error);
-    void notice(QString message, int timeoutMs);
-    void stopped();
+
+    muzaiten::native::Signal<int, int> mpdProgress;
+    muzaiten::native::Signal<int, QString, bool> mpdFinished;
+    muzaiten::native::Signal<QVector<Playlist>> playlistsCreated;
+    muzaiten::native::Signal<qint64, QVector<PlaylistItem>> playlistItemsAppended;
+    muzaiten::native::Signal<qint64> playlistFinished;
+    muzaiten::native::Signal<bool, const QString &> dropFinished;
+    muzaiten::native::Signal<QString, int> notice;
+    muzaiten::native::Signal<> stopped;
+
 private:
     struct MpdWriterReply;
     void wakeActiveMpdReply();

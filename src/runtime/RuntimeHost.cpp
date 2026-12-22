@@ -1,4 +1,3 @@
-#include "core/ThreadJoin.h"
 #include "runtime/RuntimeHost.h"
 #include "core/StartupTiming.h"
 
@@ -21,20 +20,23 @@
 #include "scanner/CoreScanStore.h"
 
 #include "native/Crypto.h"
+#include "native/ScopeGuard.h"
 #include "native/Signal.h"
 
-#include <QCoreApplication>
 #include <QHash>
-#include <QMetaObject>
-#include "native/ScopeGuard.h"
-#include <QThread>
-#include <QTimer>
 #include <atomic>
 #include <algorithm>
 #include <chrono>
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <pthread.h>
+#include <thread>
+
+struct RuntimeHost::ThreadRunner {
+    muzaiten::native::EventLoop loop;
+    std::thread thread;
+};
 
 struct RuntimeHost::State {
     struct DedupEntry {
@@ -59,8 +61,9 @@ struct RuntimeHost::State {
         bool terminalEmitted = false;
     };
 
-    QPointer<AppCore> core;
-    QPointer<SnapshotPublisher> publisher;
+    std::unique_ptr<AppCore> core;
+    std::unique_ptr<SnapshotPublisher> publisher;
+    muzaiten::native::AliveGuard runtimeAlive;
     std::vector<muzaiten::native::ScopedConnection> nativeConns;
     std::atomic<bool> stopping = false;
     bool waitingForCatalogue = false;
@@ -115,20 +118,22 @@ StartupStorage::Issue catalogueIssue(const muzaiten::domain::CoreError &error,
     return issue;
 }
 
-void deliverCommand(const QPointer<RuntimeHost> &receiver, CommandReply reply)
+void deliverCommand(muzaiten::native::EventLoop *hostLoop, RuntimeHost *receiver,
+                    muzaiten::native::AliveToken hostAlive, CommandReply reply)
 {
-    if (!receiver) return;
-    QMetaObject::invokeMethod(receiver, [receiver, reply = std::move(reply)] {
-        if (receiver) emit receiver->commandFinished(reply);
-    }, Qt::QueuedConnection);
+    if (!hostLoop || !receiver || !hostAlive.alive()) return;
+    muzaiten::native::postGuarded(*hostLoop, std::move(hostAlive), [receiver, reply = std::move(reply)]() mutable {
+        receiver->commandFinished(std::move(reply));
+    });
 }
 
-void deliverMilestone(const QPointer<RuntimeHost> &receiver, CommandMilestone milestone)
+void deliverMilestone(muzaiten::native::EventLoop *hostLoop, RuntimeHost *receiver,
+                      muzaiten::native::AliveToken hostAlive, CommandMilestone milestone)
 {
-    if (!receiver) return;
-    QMetaObject::invokeMethod(receiver, [receiver, milestone = std::move(milestone)] {
-        if (receiver) emit receiver->commandMilestone(milestone);
-    }, Qt::QueuedConnection);
+    if (!hostLoop || !receiver || !hostAlive.alive()) return;
+    muzaiten::native::postGuarded(*hostLoop, std::move(hostAlive), [receiver, milestone = std::move(milestone)]() mutable {
+        receiver->commandMilestone(std::move(milestone));
+    });
 }
 
 QByteArray computeCommandPayloadHash(const CoreCommand &command)
@@ -633,7 +638,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     case Kind::RemoveRows: core.recordUserQueueRemovals(rows); player->removeRows(rows, effectiveActor); break;
     case Kind::DeduplicateQueue: {
         const int removed = player->deduplicateQueue(effectiveActor);
-        emit core.notice(removed > 0
+        core.notice(removed > 0
             ? (removed == 1 ? QStringLiteral("Removed 1 duplicate track from queue")
                             : QStringLiteral("Removed %1 duplicate tracks from queue").arg(removed))
             : QStringLiteral("No duplicate tracks in queue"), 3000);
@@ -645,7 +650,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
             ? player->undoQueueEditForActor(effectiveActor, command.undoPolicy)
             : player->redoQueueEditForActor(effectiveActor, command.undoPolicy);
         if (outcome.status == PlayerCore::UndoStatus::Applied) {
-            emit core.notice(command.kind == Kind::UndoQueueEdit
+            core.notice(command.kind == Kind::UndoQueueEdit
                 ? QStringLiteral("Undid queue edit")
                 : QStringLiteral("Redid queue edit"), 2500);
         } else if (outcome.status == PlayerCore::UndoStatus::Conflict) {
@@ -738,15 +743,15 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         }
         break;
     case Kind::StartArtistRadio:
-        if (!core.startArtistRadio(command.text, {.beforeQueueReplaced = {}, .finished = [owner = QPointer<AppCore>(&core)](AppCore::RadioStartOutcome outcome) {
-                if (owner && outcome == AppCore::RadioStartOutcome::Unavailable)
-                    emit owner->notice(QStringLiteral("Start Artist Radio: artist or candidate pool is unavailable"), 5000);
+        if (!core.startArtistRadio(command.text, {.beforeQueueReplaced = {}, .finished = [&core, coreAlive = core.aliveToken()](AppCore::RadioStartOutcome outcome) {
+                if (coreAlive.alive() && outcome == AppCore::RadioStartOutcome::Unavailable)
+                    core.notice(QStringLiteral("Start Artist Radio: artist or candidate pool is unavailable"), 5000);
             }, .stillAccepted = {}, .commitAcceptance = {}})) result.status = Async::Status::Failed;
         break;
     case Kind::StartTasteRadio: {
-        const auto started = core.startTasteRadio(command.text, {.beforeQueueReplaced = {}, .finished = [owner = QPointer<AppCore>(&core)](AppCore::RadioStartOutcome outcome) {
-            if (owner && outcome == AppCore::RadioStartOutcome::Unavailable)
-                emit owner->notice(QStringLiteral("Taste radio: seed or candidate pool is unavailable"), 5000);
+        const auto started = core.startTasteRadio(command.text, {.beforeQueueReplaced = {}, .finished = [&core, coreAlive = core.aliveToken()](AppCore::RadioStartOutcome outcome) {
+            if (coreAlive.alive() && outcome == AppCore::RadioStartOutcome::Unavailable)
+                core.notice(QStringLiteral("Taste radio: seed or candidate pool is unavailable"), 5000);
         }, .stillAccepted = {}, .commitAcceptance = {}});
         if (started != AppCore::TasteRadioStart::Started) {
             result.status = Async::Status::Failed;
@@ -757,9 +762,9 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         break;
     }
     case Kind::StartMix:
-        if (!core.startMix(command.text, {.beforeQueueReplaced = {}, .finished = [owner = QPointer<AppCore>(&core)](AppCore::RadioStartOutcome outcome) {
-                if (owner && outcome == AppCore::RadioStartOutcome::Unavailable)
-                    emit owner->notice(QStringLiteral("Not enough listening data for this mix yet"), 5000);
+        if (!core.startMix(command.text, {.beforeQueueReplaced = {}, .finished = [&core, coreAlive = core.aliveToken()](AppCore::RadioStartOutcome outcome) {
+                if (coreAlive.alive() && outcome == AppCore::RadioStartOutcome::Unavailable)
+                    core.notice(QStringLiteral("Not enough listening data for this mix yet"), 5000);
             }, .stillAccepted = {}, .commitAcceptance = {}})) result.status = Async::Status::Failed;
         break;
     case Kind::StopRadio: core.stopRadio(); break;
@@ -778,7 +783,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     if (result.status == Async::Status::Failed) {
         if (result.error.code.isEmpty())
             result.error = {QStringLiteral("command_refused"), QStringLiteral("The requested action is unavailable")};
-        emit core.notice(result.error.message, 5000);
+        core.notice(result.error.message, 5000);
     }
     publisher.publish();
     const Async::Revision watermark = publisher.revision();
@@ -795,49 +800,40 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     return execOutcome;
 }
 
-namespace {
-
-bool isHeadlessRuntimeProcess()
+RuntimeHost::RuntimeHost() : RuntimeHost(Mode::Threaded, {}) {}
+RuntimeHost::RuntimeHost(Mode mode, BackendFactory factory)
+    : m_hostLoop(&muzaiten::native::EventLoop::requireCurrent())
+    , m_state(std::make_shared<State>())
+    , m_mode(mode)
+    , m_backendFactory(std::move(factory))
 {
-    const auto *app = QCoreApplication::instance();
-    if (!app) return false;
-    if (app->property("muzaiten.headlessRuntime").isValid()) {
-        return app->property("muzaiten.headlessRuntime").toBool();
-    }
-    return !app->inherits("QGuiApplication");
-}
-
-} // namespace
-
-RuntimeHost::RuntimeHost(QObject *parent) : RuntimeHost(Mode::Threaded, {}, parent) {}
-RuntimeHost::RuntimeHost(Mode mode, BackendFactory factory, QObject *parent)
-    : QObject(parent), m_state(std::make_shared<State>()), m_mode(mode), m_backendFactory(std::move(factory))
-{
-    qRegisterMetaType<std::shared_ptr<const ServiceRoutingTable>>("std::shared_ptr<const ServiceRoutingTable>");
-    // The desktop runtime plays through GStreamer and overlaps its plugin scan
-    // with window construction. Headless runtime defers GStreamer init lazily
-    // until first playback or audio-device inspection.
-    if (m_mode == Mode::Threaded && !m_backendFactory && !isHeadlessRuntimeProcess()) GStreamerInit::begin();
 }
 
 RuntimeHost::~RuntimeHost()
 {
+    m_alive.invalidate();
     if (!m_stopping) shutdown();
     // A stalled backend owns its thread until process exit. Destruction of the
-    // frontend must neither join it nor destroy a running QThread.
-    if (m_thread != nullptr) disconnect(m_thread, nullptr, this, nullptr);
+    // frontend must neither join a stalled thread nor terminate it abruptly.
+    if (m_runner && m_runner->thread.joinable()) {
+        if (m_drained && m_runner->thread.get_id() != std::this_thread::get_id()) {
+            m_runner->thread.join();
+        } else {
+            m_runner->thread.detach();
+        }
+    }
 }
 
 AppCore *RuntimeHost::inlineRuntime() const
 {
-    if (m_mode != Mode::Inline || !m_dispatcher || m_dispatcher->thread() != QThread::currentThread()) return nullptr;
-    return m_state->core.data();
+    if (m_mode != Mode::Inline || m_runtimeLoop == nullptr || m_runtimeTid != std::this_thread::get_id()) return nullptr;
+    return m_state->core.get();
 }
 
 SnapshotPublisher *RuntimeHost::inlinePublisher() const
 {
-    if (m_mode != Mode::Inline || !m_dispatcher || m_dispatcher->thread() != QThread::currentThread()) return nullptr;
-    return m_state->publisher.data();
+    if (m_mode != Mode::Inline || m_runtimeLoop == nullptr || m_runtimeTid != std::this_thread::get_id()) return nullptr;
+    return m_state->publisher.get();
 }
 
 QString RuntimeHost::storeGeneration() const
@@ -854,11 +850,11 @@ void RuntimeHost::setStoreGeneration(QString generation)
     }
     if (m_mode == Mode::Inline && m_state->core) {
         m_state->core->setIpcStoreGeneration(generation);
-    } else if (m_dispatcher) {
+    } else if (m_runtimeLoop != nullptr) {
         const auto state = m_state;
-        QMetaObject::invokeMethod(m_dispatcher, [state, generation = std::move(generation)]() mutable {
+        muzaiten::native::postGuarded(*m_runtimeLoop, state->runtimeAlive.token(), [state, generation = std::move(generation)]() mutable {
             if (state->core) state->core->setIpcStoreGeneration(std::move(generation));
-        }, Qt::QueuedConnection);
+        });
     }
 }
 
@@ -877,11 +873,11 @@ void RuntimeHost::bumpIncarnation()
     }
     if (m_mode == Mode::Inline && m_state->core) {
         m_state->core->bumpIpcIncarnation();
-    } else if (m_dispatcher) {
+    } else if (m_runtimeLoop != nullptr) {
         const auto state = m_state;
-        QMetaObject::invokeMethod(m_dispatcher, [state] {
+        muzaiten::native::postGuarded(*m_runtimeLoop, state->runtimeAlive.token(), [state] {
             if (state->core) state->core->bumpIpcIncarnation();
-        }, Qt::QueuedConnection);
+        });
     }
 }
 
@@ -893,11 +889,11 @@ void RuntimeHost::setClock(std::function<qint64()> clock)
     }
     if (m_mode == Mode::Inline && m_state->core) {
         m_state->core->setIpcClock(clock);
-    } else if (m_dispatcher) {
+    } else if (m_runtimeLoop != nullptr) {
         const auto state = m_state;
-        QMetaObject::invokeMethod(m_dispatcher, [state, clock = std::move(clock)]() mutable {
+        muzaiten::native::postGuarded(*m_runtimeLoop, state->runtimeAlive.token(), [state, clock = std::move(clock)]() mutable {
             if (state->core) state->core->setIpcClock(std::move(clock));
-        }, Qt::QueuedConnection);
+        });
     }
 }
 
@@ -911,11 +907,11 @@ void RuntimeHost::setDedupPolicy(qint64 windowMs, int maxEntriesPerActor)
     }
     if (m_mode == Mode::Inline && m_state->core) {
         m_state->core->setIpcDedupPolicy(windowMs, capped);
-    } else if (m_dispatcher) {
+    } else if (m_runtimeLoop != nullptr) {
         const auto state = m_state;
-        QMetaObject::invokeMethod(m_dispatcher, [state, windowMs, capped] {
+        muzaiten::native::postGuarded(*m_runtimeLoop, state->runtimeAlive.token(), [state, windowMs, capped] {
             if (state->core) state->core->setIpcDedupPolicy(windowMs, capped);
-        }, Qt::QueuedConnection);
+        });
     }
 }
 
@@ -941,13 +937,13 @@ CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand
         hostIncarnation = m_state->incarnation;
     }
 
-    if (m_stopping || !m_dispatcher) {
+    if (m_stopping || m_runtimeLoop == nullptr) {
         return {CommandAdmission::Status::Refused, request, effectiveCommandId, 0, hostIncarnation,
                 effectiveActor, {}, {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}, false};
     }
 
-    const QPointer<RuntimeHost> receiver(this);
-    if (m_mode == Mode::Inline && m_dispatcher->thread() == QThread::currentThread()) {
+    const auto hostAlive = m_alive.token();
+    if (m_mode == Mode::Inline && m_runtimeTid == std::this_thread::get_id()) {
         if (m_state->stopping || m_state->waitingForCatalogue || !m_state->core || !m_state->publisher) {
             return {CommandAdmission::Status::Refused, request, effectiveCommandId, 0, hostIncarnation,
                     effectiveActor, {}, {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}, false};
@@ -960,12 +956,12 @@ CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand
             CommandReply failed{request, m_state->publisher->queueRevision(), Async::Status::Failed,
                                 {QStringLiteral("command_failed"), QStringLiteral("The runtime command failed")},
                                 false, hostIncarnation, effectiveActor};
-            deliverCommand(receiver, failed);
+            deliverCommand(m_hostLoop, this, hostAlive, failed);
             return {CommandAdmission::Status::Refused, request, effectiveCommandId, atEpoch, hostIncarnation,
                     effectiveActor, {}, failed.error, false};
         }
 
-        deliverCommand(receiver, outcome.reply);
+        deliverCommand(m_hostLoop, this, hostAlive, outcome.reply);
         if (outcome.reply.status == Async::Status::Failed) {
             return {CommandAdmission::Status::Refused, request, effectiveCommandId, atEpoch,
                     outcome.reply.incarnation, outcome.reply.actorId, {}, outcome.reply.error,
@@ -974,9 +970,9 @@ CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand
 
         if (!outcome.reply.deduplicated) {
             // Covering snapshot at outcome.effectWatermark has already been queued
-            // onto `receiver` via SnapshotPublisher::publish(), so FIFO delivery
+            // onto `this` via SnapshotPublisher::publish(), so FIFO delivery
             // guarantees subscribed channels observe state >= effectWatermark first.
-            deliverMilestone(receiver, CommandMilestone{
+            deliverMilestone(m_hostLoop, this, hostAlive, CommandMilestone{
                 request,
                 effectiveCommandId,
                 outcome.reply.actorId,
@@ -990,7 +986,7 @@ CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand
                 {},
             });
             for (const auto &milestone : outcome.deferredMilestones) {
-                deliverMilestone(receiver, milestone);
+                deliverMilestone(m_hostLoop, this, hostAlive, milestone);
             }
         }
         return {CommandAdmission::Status::Admitted, request, effectiveCommandId, atEpoch,
@@ -1072,6 +1068,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
     using namespace muzaiten::domain;
     if (m_started || m_stopping) return;
     m_started = true;
+    auto *hostLoop = m_hostLoop;
+    const auto hostAlive = m_alive.token();
     auto pair = generation.selectedHistory();
     if (catalogue) {
         try {
@@ -1079,14 +1077,14 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
         } catch (const StoreGeneration::Refusal &failure) {
             const StartupStorage::Report report{{{QStringLiteral("catalogue"), failure.path,
                 QString::fromUtf8(failure.what()), true}}, QStringLiteral("initialize")};
-            QMetaObject::invokeMethod(this, [this, report] { emit startupFailed(report); }, Qt::QueuedConnection);
+            muzaiten::native::postGuarded(*hostLoop, hostAlive, [this, report] { startupFailed(report); });
             return;
         }
         auto path = HistoryPath::checked(generation.profile(), *catalogue);
         if (!path) {
             const StartupStorage::Report report{{{QStringLiteral("catalogue"), {},
                 QString::fromStdString(path.error().detail), true}}, QStringLiteral("initialize")};
-            QMetaObject::invokeMethod(this, [this, report] { emit startupFailed(report); }, Qt::QueuedConnection);
+            muzaiten::native::postGuarded(*hostLoop, hostAlive, [this, report] { startupFailed(report); });
             return;
         }
         pair = std::make_shared<const HistoryPath>(std::move(*path));
@@ -1097,28 +1095,27 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             m_state->storeGeneration = QString::fromStdString(pair->corePath().generationId().text());
         }
     }
-    m_dispatcher = new QObject;
     if (m_mode == Mode::Threaded) {
-        m_thread = new QThread;
-        m_thread->setObjectName(QStringLiteral("muzaiten-runtime"));
-        m_dispatcher->moveToThread(m_thread);
-        connect(m_thread, &QThread::finished, m_dispatcher, &QObject::deleteLater);
-        connect(m_thread, &QThread::finished, m_thread, [thread = m_thread.data()] {
-            ThreadJoin::deleteWhenJoined(thread);
-        });
+        m_runner = std::make_shared<ThreadRunner>();
+        m_runtimeLoop = &m_runner->loop;
+    } else {
+        m_runtimeLoop = m_hostLoop;
+        m_runtimeTid = std::this_thread::get_id();
     }
-    const QPointer<RuntimeHost> receiver(this);
+    auto *runtimeLoop = m_runtimeLoop;
     const auto state = m_state;
-    const QPointer<QObject> dispatcher = m_dispatcher;
+    const auto runtimeAlive = state->runtimeAlive.token();
     const auto factory = m_backendFactory;
-    const bool demo = qApp && !qApp->property("muzaiten.demoScreensDir").toString().isEmpty();
-    const bool awaitGStreamer = m_mode == Mode::Threaded && !factory && !isHeadlessRuntimeProcess();
-    const auto construct = [receiver, state, dispatcher, factory, generation, demo, pair = std::move(pair)] {
-        if (state->stopping || !dispatcher) return;
+    auto *receiver = this;
+    const auto postHost = [hostLoop, hostAlive](muzaiten::native::EventLoop::Task fn) {
+        muzaiten::native::postGuarded(*hostLoop, hostAlive, std::move(fn));
+    };
+    const auto construct = [receiver, hostLoop, hostAlive, runtimeLoop, runtimeAlive, state, factory, generation, pair = std::move(pair), postHost] {
+        if (state->stopping || !runtimeAlive.alive()) return;
         try {
             state->waitingForCatalogue = bool(pair);
-            state->core = new AppCore(generation, factory ? factory() : nullptr, dispatcher,
-                pair ? &*pair : nullptr, demo);
+            state->core = std::make_unique<AppCore>(generation, factory ? factory() : nullptr,
+                pair ? &*pair : nullptr, false);
             auto &core = *state->core;
             {
                 QString initialGen;
@@ -1140,18 +1137,20 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 core.setIpcDedupPolicy(initialWindowMs, initialMaxEntries);
             }
             StartupTiming::mark("runtime_services_constructed");
-            state->publisher = new SnapshotPublisher(core, dispatcher);
-            auto *publisher = state->publisher.data();
-            auto *host = receiver.data();
-            if (!host) return;
-            QObject::connect(publisher, &SnapshotPublisher::snapshotChanged, host, [receiver, state](PlayerSnapshot snapshot) {
-                state->latestSnapshotRevision.store(snapshot.revision, std::memory_order_release);
-                if (receiver) emit receiver->snapshotChanged(std::move(snapshot));
-            }, Qt::QueuedConnection);
-            const QPointer<QObject> dispGuard(dispatcher);
-            core.player()->playInstanceChanged.connect(
-                [dispGuard, state](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const QString &) {
-                    if (!dispGuard || playInstanceId.isEmpty()) return;
+            state->publisher = std::make_unique<SnapshotPublisher>(core);
+            auto *publisher = state->publisher.get();
+            if (!hostAlive.alive()) return;
+            state->nativeConns.push_back(publisher->snapshotChanged.connectScoped(
+                runtimeAlive, [receiver, state, postHost](PlayerSnapshot snapshot) {
+                    state->latestSnapshotRevision.store(snapshot.revision, std::memory_order_release);
+                    postHost([receiver, snapshot = std::move(snapshot)]() mutable {
+                        receiver->snapshotChanged(std::move(snapshot));
+                    });
+                }));
+            state->nativeConns.push_back(core.player()->playInstanceChanged.connectScoped(
+                runtimeAlive,
+                [runtimeLoop, runtimeAlive, state](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const QString &) {
+                    if (playInstanceId.isEmpty()) return;
                     if (piState == muzaiten::PlayInstanceState::None) {
                         state->trackedPlayInstances.remove(playInstanceId);
                         return;
@@ -1162,9 +1161,9 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         // after playInstanceChanged and erase the entry themselves. Defer
                         // fallback cleanup so terminal transitions that do not emit a milestone
                         // (such as Paused -> Ended) cannot leak tracked entries.
-                        QMetaObject::invokeMethod(dispGuard.data(), [dispGuard, state, playInstanceId] {
-                            if (dispGuard) state->trackedPlayInstances.remove(playInstanceId);
-                        }, Qt::QueuedConnection);
+                        muzaiten::native::postGuarded(*runtimeLoop, runtimeAlive, [state, playInstanceId] {
+                            state->trackedPlayInstances.remove(playInstanceId);
+                        });
                         return;
                     }
                     if (!state->inExecuteCommand) return;
@@ -1181,10 +1180,10 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                             false,
                         });
                     }
-                });
-            core.player()->playInstanceDurable.connect(
-                [dispGuard, receiver, state](const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId) {
-                    if (!dispGuard) return;
+                }));
+            state->nativeConns.push_back(core.player()->playInstanceDurable.connectScoped(
+                runtimeAlive,
+                [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId) {
                     auto it = state->trackedPlayInstances.find(playInstanceId);
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted || it->durableEmitted) return;
                     it->durableEmitted = true;
@@ -1210,11 +1209,11 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     milestone.effectWatermark = state->publisher->revision();
                     milestone.queueRevision = state->publisher->queueRevision();
                     state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
-                    deliverMilestone(receiver, std::move(milestone));
-                });
-            core.player()->playInstanceFirstAudible.connect(
-                [dispGuard, receiver, state](const muzaiten::PlayInstanceId &playInstanceId) {
-                    if (!dispGuard) return;
+                    deliverMilestone(hostLoop, receiver, hostAlive, std::move(milestone));
+                }));
+            state->nativeConns.push_back(core.player()->playInstanceFirstAudible.connectScoped(
+                runtimeAlive,
+                [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId) {
                     auto it = state->trackedPlayInstances.find(playInstanceId);
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
                     it->terminalEmitted = true;
@@ -1241,12 +1240,12 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     milestone.effectWatermark = state->publisher->revision();
                     milestone.queueRevision = state->publisher->queueRevision();
                     state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
-                    deliverMilestone(receiver, std::move(milestone));
-                });
-            core.player()->playInstanceSuperseded.connect(
-                [dispGuard, receiver, state](const muzaiten::PlayInstanceId &playInstanceId,
-                                             const muzaiten::PlayInstanceId &supersededByPlayInstanceId) {
-                    if (!dispGuard) return;
+                    deliverMilestone(hostLoop, receiver, hostAlive, std::move(milestone));
+                }));
+            state->nativeConns.push_back(core.player()->playInstanceSuperseded.connectScoped(
+                runtimeAlive,
+                [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId,
+                                                       const muzaiten::PlayInstanceId &supersededByPlayInstanceId) {
                     auto it = state->trackedPlayInstances.find(playInstanceId);
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
                     it->terminalEmitted = true;
@@ -1273,12 +1272,12 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     milestone.effectWatermark = state->publisher->revision();
                     milestone.queueRevision = state->publisher->queueRevision();
                     state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
-                    deliverMilestone(receiver, std::move(milestone));
-                });
-            core.player()->playInstanceFailed.connect(
-                [dispGuard, receiver, state](const muzaiten::PlayInstanceId &playInstanceId,
-                                             const QString &errorCode, const QString &errorMessage) {
-                    if (!dispGuard) return;
+                    deliverMilestone(hostLoop, receiver, hostAlive, std::move(milestone));
+                }));
+            state->nativeConns.push_back(core.player()->playInstanceFailed.connectScoped(
+                runtimeAlive,
+                [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId,
+                                                       const QString &errorCode, const QString &errorMessage) {
                     auto it = state->trackedPlayInstances.find(playInstanceId);
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
                     it->terminalEmitted = true;
@@ -1305,140 +1304,101 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     milestone.effectWatermark = state->publisher->revision();
                     milestone.queueRevision = state->publisher->queueRevision();
                     state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
-                    deliverMilestone(receiver, std::move(milestone));
-                });
-            QObject::connect(&core, &AppCore::notice, host, &RuntimeHost::notice, Qt::QueuedConnection);
-            QObject::connect(&core, &AppCore::showWindowRequested, host, &RuntimeHost::showWindowRequested, Qt::QueuedConnection);
-            QObject::connect(&core, &AppCore::releaseWindowRequested, host, &RuntimeHost::releaseWindowRequested, Qt::QueuedConnection);
-            QObject::connect(&core, &AppCore::quitRequested, host, &RuntimeHost::quitRequested, Qt::QueuedConnection);
-            QObject::connect(&core, &AppCore::backfillStatusChanged, host, &RuntimeHost::backfillStatusChanged, Qt::QueuedConnection);
-            QObject::connect(&core, &AppCore::scrobbleDestinationDisabled, host, &RuntimeHost::scrobbleDestinationDisabled, Qt::QueuedConnection);
-            QObject::connect(&core, &AppCore::featureIndexMaintenanceFinished, host, &RuntimeHost::featureIndexMaintenanceFinished, Qt::QueuedConnection);
-            QObject::connect(&core, &AppCore::lastFmAuthenticationUrlReady, host, &RuntimeHost::lastFmAuthenticationUrlReady, Qt::QueuedConnection);
-            QObject::connect(&core, &AppCore::lastFmAuthenticationSucceeded, host, &RuntimeHost::lastFmAuthenticationSucceeded, Qt::QueuedConnection);
-            QObject::connect(&core, &AppCore::lastFmAuthenticationFailed, host, &RuntimeHost::lastFmAuthenticationFailed, Qt::QueuedConnection);
-            QObject::connect(&core, &AppCore::scrobbleCredentialsChanged, host, &RuntimeHost::scrobbleCredentialsChanged, Qt::QueuedConnection);
-            QObject::connect(&core, &AppCore::scrobbleRemovalChanged, host, &RuntimeHost::scrobbleRemovalChanged, Qt::QueuedConnection);
-            state->nativeConns.push_back(core.listenBrainzHub()->tokenValidated.connectScoped(
-                [receiver](const QString &id, quint64 requestId, const ScrobbleTestResult &result) {
-                    if (!receiver) return;
-                    QMetaObject::invokeMethod(receiver, [receiver, id, requestId, result] {
-                        if (receiver) emit receiver->scrobbleTokenValidated(id, requestId, result);
-                    }, Qt::QueuedConnection);
+                    deliverMilestone(hostLoop, receiver, hostAlive, std::move(milestone));
                 }));
-            state->nativeConns.push_back(core.listenBrainzHub()->backlogProcessed.connectScoped(
-                [receiver](const QString &id, int sent, int skipped, int remaining) {
-                    if (!receiver) return;
-                    QMetaObject::invokeMethod(receiver, [receiver, id, sent, skipped, remaining] {
-                        if (receiver) emit receiver->scrobbleBacklogProcessed(id, sent, skipped, remaining);
-                    }, Qt::QueuedConnection);
-                }));
-            state->nativeConns.push_back(core.listenBrainzHub()->submissionFailed.connectScoped(
-                [receiver](const QString &id, const QString &message) {
-                    if (!receiver) return;
-                    QMetaObject::invokeMethod(receiver, [receiver, id, message] {
-                        if (receiver) emit receiver->scrobbleSubmissionFailed(id, message);
-                    }, Qt::QueuedConnection);
-                }));
+
+            const auto forward = [&](auto &srcSignal, auto RuntimeHost::*dstMember) {
+                state->nativeConns.push_back(srcSignal.connectScoped(
+                    runtimeAlive,
+                    [receiver, postHost, dstMember](auto... args) {
+                        postHost([receiver, dstMember, ...args = std::move(args)]() mutable {
+                            (receiver->*dstMember)(std::move(args)...);
+                        });
+                    }));
+            };
+
+            forward(core.notice, &RuntimeHost::notice);
+            forward(core.showWindowRequested, &RuntimeHost::showWindowRequested);
+            forward(core.releaseWindowRequested, &RuntimeHost::releaseWindowRequested);
+            forward(core.quitRequested, &RuntimeHost::quitRequested);
+            forward(core.backfillStatusChanged, &RuntimeHost::backfillStatusChanged);
+            forward(core.scrobbleDestinationDisabled, &RuntimeHost::scrobbleDestinationDisabled);
+            forward(core.featureIndexMaintenanceFinished, &RuntimeHost::featureIndexMaintenanceFinished);
+            forward(core.lastFmAuthenticationUrlReady, &RuntimeHost::lastFmAuthenticationUrlReady);
+            forward(core.lastFmAuthenticationSucceeded, &RuntimeHost::lastFmAuthenticationSucceeded);
+            forward(core.lastFmAuthenticationFailed, &RuntimeHost::lastFmAuthenticationFailed);
+            forward(core.scrobbleCredentialsChanged, &RuntimeHost::scrobbleCredentialsChanged);
+            forward(core.scrobbleRemovalChanged, &RuntimeHost::scrobbleRemovalChanged);
+            forward(core.listenBrainzHub()->tokenValidated, &RuntimeHost::scrobbleTokenValidated);
+            forward(core.listenBrainzHub()->backlogProcessed, &RuntimeHost::scrobbleBacklogProcessed);
+            forward(core.listenBrainzHub()->submissionFailed, &RuntimeHost::scrobbleSubmissionFailed);
             state->nativeConns.push_back(core.lastFmScrobbler()->backlogProcessed.connectScoped(
-                [receiver](int sent, int skipped, int remaining) {
-                    if (!receiver) return;
-                    QMetaObject::invokeMethod(receiver, [receiver, sent, skipped, remaining] {
-                        if (receiver) emit receiver->scrobbleBacklogProcessed(
-                            ScrobbleDestinationConfig::lastFmId(), sent, skipped, remaining);
-                    }, Qt::QueuedConnection);
+                runtimeAlive, [receiver, postHost](int sent, int skipped, int remaining) {
+                    postHost([receiver, sent, skipped, remaining] {
+                        receiver->scrobbleBacklogProcessed(ScrobbleDestinationConfig::lastFmId(), sent, skipped, remaining);
+                    });
                 }));
             state->nativeConns.push_back(core.lastFmScrobbler()->submissionFailed.connectScoped(
-                [receiver](const QString &message) {
-                    if (!receiver) return;
-                    QMetaObject::invokeMethod(receiver, [receiver, message] {
-                        if (receiver) emit receiver->scrobbleSubmissionFailed(
-                            ScrobbleDestinationConfig::lastFmId(), message);
-                    }, Qt::QueuedConnection);
+                runtimeAlive, [receiver, postHost](const QString &message) {
+                    postHost([receiver, message] {
+                        receiver->scrobbleSubmissionFailed(ScrobbleDestinationConfig::lastFmId(), message);
+                    });
                 }));
-            state->nativeConns.push_back(core.extensionHost()->extensionsChanged.connectScoped([receiver] {
-                if (!receiver) return;
-                QMetaObject::invokeMethod(receiver, [receiver] {
-                    if (receiver) emit receiver->extensionsChanged();
-                }, Qt::QueuedConnection);
-            }));
-            state->nativeConns.push_back(core.extensionHost()->serviceRoutingChanged.connectScoped(
-                [receiver](std::shared_ptr<const ServiceRoutingTable> routing) {
-                    if (!receiver) return;
-                    QMetaObject::invokeMethod(receiver, [receiver, routing = std::move(routing)] {
-                        if (receiver) emit receiver->serviceRoutingChanged(routing);
-                    }, Qt::QueuedConnection);
-                }));
-            state->nativeConns.push_back(core.extensionHost()->catalogueUpdated.connectScoped(
-                [receiver](const ExtensionCatalogue::Update &update) {
-                    if (!receiver) return;
-                    QMetaObject::invokeMethod(receiver, [receiver, update] {
-                        if (receiver) emit receiver->catalogueUpdated(update);
-                    }, Qt::QueuedConnection);
-                }));
-            state->nativeConns.push_back(core.extensionHost()->catalogueArtworkUpdated.connectScoped(
-                [receiver](const ExtensionArtwork::RouteImage &update) {
-                    if (!receiver) return;
-                    QMetaObject::invokeMethod(receiver, [receiver, update] {
-                        if (receiver) emit receiver->catalogueArtworkUpdated(update);
-                    }, Qt::QueuedConnection);
-                }));
-            state->nativeConns.push_back(core.extensionHost()->playbackArtworkReady.connectScoped(
-                [receiver](const ExtensionArtwork::PlaybackImage &update) {
-                    if (!receiver) return;
-                    QMetaObject::invokeMethod(receiver, [receiver, update] {
-                        if (receiver) emit receiver->playbackArtworkReady(update);
-                    }, Qt::QueuedConnection);
-                }));
-            QObject::connect(core.scanService(), &ScanService::progress, host, &RuntimeHost::scanProgress, Qt::QueuedConnection);
-            QObject::connect(core.scanService(), &ScanService::finished, host, &RuntimeHost::scanFinished, Qt::QueuedConnection);
-            QObject::connect(core.scanService(), &ScanService::busyChanged, host, &RuntimeHost::scanBusyChanged, Qt::QueuedConnection);
-            QObject::connect(core.scanService(), &ScanService::libraryChanged, host, &RuntimeHost::libraryChanged, Qt::QueuedConnection);
-            QObject::connect(core.scanService(), &ScanService::playlistsChanged, host, &RuntimeHost::playlistsChanged, Qt::QueuedConnection);
-            QObject::connect(core.scanService(), &ScanService::tracksCommitted, host, &RuntimeHost::tracksCommitted, Qt::QueuedConnection);
-            QObject::connect(core.scanService(), &ScanService::tracksMarkedMissing, host, &RuntimeHost::tracksMarkedMissing, Qt::QueuedConnection);
-            QObject::connect(core.importService(), &ImportService::mpdProgress, host, &RuntimeHost::importMpdProgress, Qt::QueuedConnection);
-            QObject::connect(core.importService(), &ImportService::mpdFinished, host, &RuntimeHost::importMpdFinished, Qt::QueuedConnection);
+            forward(core.extensionHost()->extensionsChanged, &RuntimeHost::extensionsChanged);
+            forward(core.extensionHost()->serviceRoutingChanged, &RuntimeHost::serviceRoutingChanged);
+            forward(core.extensionHost()->catalogueUpdated, &RuntimeHost::catalogueUpdated);
+            forward(core.extensionHost()->catalogueArtworkUpdated, &RuntimeHost::catalogueArtworkUpdated);
+            forward(core.extensionHost()->playbackArtworkReady, &RuntimeHost::playbackArtworkReady);
+            forward(core.scanService()->progress, &RuntimeHost::scanProgress);
+            forward(core.scanService()->finished, &RuntimeHost::scanFinished);
+            forward(core.scanService()->busyChanged, &RuntimeHost::scanBusyChanged);
+            forward(core.scanService()->libraryChanged, &RuntimeHost::libraryChanged);
+            forward(core.scanService()->playlistsChanged, &RuntimeHost::playlistsChanged);
+            forward(core.scanService()->tracksCommitted, &RuntimeHost::tracksCommitted);
+            forward(core.scanService()->tracksMarkedMissing, &RuntimeHost::tracksMarkedMissing);
+            forward(core.importService()->mpdProgress, &RuntimeHost::importMpdProgress);
+            forward(core.importService()->mpdFinished, &RuntimeHost::importMpdFinished);
             if (!pair) {
-                QObject::connect(core.importService(), &ImportService::playlistsCreated, host, &RuntimeHost::importPlaylistsCreated, Qt::QueuedConnection);
-                QObject::connect(core.importService(), &ImportService::playlistItemsAppended, host, &RuntimeHost::importPlaylistItemsAppended, Qt::QueuedConnection);
-                QObject::connect(core.importService(), &ImportService::playlistFinished, host, &RuntimeHost::importPlaylistFinished, Qt::QueuedConnection);
-                QObject::connect(core.importService(), &ImportService::dropFinished, host, &RuntimeHost::importDropFinished, Qt::QueuedConnection);
+                forward(core.importService()->playlistsCreated, &RuntimeHost::importPlaylistsCreated);
+                forward(core.importService()->playlistItemsAppended, &RuntimeHost::importPlaylistItemsAppended);
+                forward(core.importService()->playlistFinished, &RuntimeHost::importPlaylistFinished);
+                forward(core.importService()->dropFinished, &RuntimeHost::importDropFinished);
             }
-            QObject::connect(core.ratingSyncService(), &RatingSyncService::ratingChanged, host, &RuntimeHost::ratingChanged, Qt::QueuedConnection);
-            QObject::connect(core.ratingSyncService(), &RatingSyncService::queueChanged, host, &RuntimeHost::ratingQueueChanged, Qt::QueuedConnection);
-            QObject::connect(core.ratingSyncService(), &RatingSyncService::progress, host, &RuntimeHost::ratingProgress, Qt::QueuedConnection);
-            QObject::connect(core.ratingSyncService(), &RatingSyncService::finished, host, &RuntimeHost::ratingFinished, Qt::QueuedConnection);
-            QObject::connect(core.ratingSyncService(), &RatingSyncService::albumRatingChanged, host, &RuntimeHost::albumRatingChanged, Qt::QueuedConnection);
-            QObject::connect(core.analysisService(), &AnalysisService::statusChanged, host, &RuntimeHost::analysisStatusChanged, Qt::QueuedConnection);
-            QObject::connect(core.analysisService(), &AnalysisService::finished, host, &RuntimeHost::analysisFinished, Qt::QueuedConnection);
-            QObject::connect(core.analysisService(), &AnalysisService::semanticStatusFinished, host, &RuntimeHost::semanticStatusFinished, Qt::QueuedConnection);
-            QObject::connect(core.analysisService(), &AnalysisService::semanticModelProgress, host, &RuntimeHost::semanticModelProgress, Qt::QueuedConnection);
-            QObject::connect(core.analysisService(), &AnalysisService::semanticModelFinished, host, &RuntimeHost::semanticModelFinished, Qt::QueuedConnection);
-            core.player()->trackUnresolvable.connect([receiver](const Track &track) {
-                if (!receiver) return;
-                QMetaObject::invokeMethod(receiver, [receiver, track] {
-                    if (receiver) emit receiver->playerEvent(QStringLiteral("unresolvable"), track, {});
-                }, Qt::QueuedConnection);
-            });
-            core.player()->trackStartSkipped.connect([receiver](const Track &track, const QString &reason, QString code) {
-                if (!receiver) return;
-                QMetaObject::invokeMethod(receiver, [receiver, track, reason, code = std::move(code)] {
-                    if (receiver) emit receiver->playerEvent(QStringLiteral("skipped"), track, reason, code);
-                }, Qt::QueuedConnection);
-            });
-            core.player()->stopAfterTriggered.connect([receiver] {
-                if (!receiver) return;
-                QMetaObject::invokeMethod(receiver, [receiver] {
-                    if (receiver) emit receiver->playerEvent(QStringLiteral("stop-after"), {}, {});
-                }, Qt::QueuedConnection);
-            });
-            core.backend()->errorOccurred.connect([receiver](QString reason) {
-                if (!receiver) return;
-                QMetaObject::invokeMethod(receiver, [receiver, reason = std::move(reason)] {
-                    if (receiver) emit receiver->playerEvent(QStringLiteral("error"), {}, reason);
-                }, Qt::QueuedConnection);
-            });
+            forward(core.ratingSyncService()->ratingChanged, &RuntimeHost::ratingChanged);
+            forward(core.ratingSyncService()->queueChanged, &RuntimeHost::ratingQueueChanged);
+            forward(core.ratingSyncService()->progress, &RuntimeHost::ratingProgress);
+            forward(core.ratingSyncService()->finished, &RuntimeHost::ratingFinished);
+            forward(core.ratingSyncService()->albumRatingChanged, &RuntimeHost::albumRatingChanged);
+            forward(core.analysisService()->statusChanged, &RuntimeHost::analysisStatusChanged);
+            forward(core.analysisService()->finished, &RuntimeHost::analysisFinished);
+            forward(core.analysisService()->semanticStatusFinished, &RuntimeHost::semanticStatusFinished);
+            forward(core.analysisService()->semanticModelProgress, &RuntimeHost::semanticModelProgress);
+            forward(core.analysisService()->semanticModelFinished, &RuntimeHost::semanticModelFinished);
+
+            state->nativeConns.push_back(core.player()->trackUnresolvable.connectScoped(
+                runtimeAlive, [receiver, postHost](const Track &track) {
+                    postHost([receiver, track] {
+                        receiver->playerEvent(QStringLiteral("unresolvable"), track, {}, {});
+                    });
+                }));
+            state->nativeConns.push_back(core.player()->trackStartSkipped.connectScoped(
+                runtimeAlive, [receiver, postHost](const Track &track, const QString &reason, QString code) {
+                    postHost([receiver, track, reason, code = std::move(code)] {
+                        receiver->playerEvent(QStringLiteral("skipped"), track, reason, code);
+                    });
+                }));
+            state->nativeConns.push_back(core.player()->stopAfterTriggered.connectScoped(
+                runtimeAlive, [receiver, postHost] {
+                    postHost([receiver] {
+                        receiver->playerEvent(QStringLiteral("stop-after"), {}, {}, {});
+                    });
+                }));
+            state->nativeConns.push_back(core.backend()->errorOccurred.connectScoped(
+                runtimeAlive, [receiver, postHost](QString reason) {
+                    postHost([receiver, reason = std::move(reason)] {
+                        receiver->playerEvent(QStringLiteral("error"), {}, reason, {});
+                    });
+                }));
             RetainedLastFmApplicationConfig retainedLastFm;
             if (core.m_deliveryPath.legacyBridge && core.m_selectedHistory) {
                 retainedLastFm.apiKey = core.m_retainedScrobbles.value(QStringLiteral("lastfm.apiKey")).trimmed();
@@ -1456,29 +1416,34 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 core.ratingSyncService()->isolated(),
                 pair ? std::make_shared<const CorePath>(pair->corePath()) : nullptr, core.m_selectedHistory, core.m_deliveryPath,
                 core.extensionHost()->serviceRouting(), activeGeneration};
-            QMetaObject::invokeMethod(host, [receiver, environment = std::move(environment)] {
-                if (receiver) emit receiver->environmentReady(environment);
-            }, Qt::QueuedConnection);
+            postHost([receiver, environment = std::move(environment)]() mutable {
+                receiver->environmentReady(std::move(environment));
+            });
             publisher->publish();
-            const auto ready = [receiver, state, pair](CoreResult<void> opened) {
+            const auto onOpened = [receiver, runtimeLoop, runtimeAlive, state, pair, postHost](CoreResult<void> opened) {
                 if (opened) {
                     if (pair) StartupTiming::mark("storage_ready");
                     state->waitingForCatalogue = false;
                     if (!state->stopping && state->core && state->core->m_coreScanStore) {
                         auto &runtime = *state->core;
                         runtime.m_coreScanStore->refreshPendingCount();
-                        runtime.m_recoveryFolder = new RecoveryFolder(*runtime.m_catalogueOwner, runtime.stores().profile(), &runtime);
+                        runtime.m_recoveryFolder = std::make_unique<RecoveryFolder>(*runtime.m_catalogueOwner, runtime.stores().profile());
                         runtime.updateRecoveryBulkActivity();
-                        if (receiver)
-                            QObject::connect(runtime.m_recoveryFolder, &RecoveryFolder::changed, receiver,
-                                &RuntimeHost::recoveryFolderChanged, Qt::QueuedConnection);
+                        state->nativeConns.push_back(runtime.m_recoveryFolder->changed.connectScoped(
+                            runtimeAlive, [receiver, postHost] {
+                                postHost([receiver] { receiver->recoveryFolderChanged(); });
+                            }));
                         runtime.m_selectedSessionStarted = true;
                         runtime.m_extensions->startReportStorage();
                         runtime.sweepOrphanScrobbleTokens();
                         runtime.recoverScrobbleDelivery();
                         state->core->recoverSelectedSessionListens();
                         state->core->reconfigureScrobblers();
-                        QTimer::singleShot(20000, state->core.data(), &AppCore::maybeAutoResumeListenBrainzBackfill);
+                        const auto coreAlive = state->core->aliveToken();
+                        auto *corePtr = state->core.get();
+                        runtimeLoop->scheduleAfter(std::chrono::milliseconds(20000), [corePtr, coreAlive] {
+                            if (coreAlive.alive()) corePtr->maybeAutoResumeListenBrainzBackfill();
+                        });
                         StartupTiming::mark("recovery_ready");
                         state->core->restoreQueueSession();
                         if (!state->core->publishExternalControls() && state->core->isHeadlessRuntime()) {
@@ -1488,39 +1453,36 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                             const StartupStorage::Report report{{{QStringLiteral("ipc"),
                                 IpcSocket::serverPath(AppPaths::stateDir(state->core->stores().profile(), false)),
                                 err, true}}, QStringLiteral("initialize")};
-                            if (receiver) {
-                                QMetaObject::invokeMethod(receiver, [receiver, report] {
-                                    if (!receiver || receiver->m_stopping) return;
-                                    emit receiver->startupFailed(report);
-                                }, Qt::QueuedConnection);
-                            }
+                            postHost([receiver, report] {
+                                if (receiver->m_stopping) return;
+                                receiver->startupFailed(report);
+                            });
                             return;
                         }
-                        const QPointer<AppCore> coreGuard(state->core.data());
-                        const auto scheduleStartupJob = [state, coreGuard](int delayMs, auto &&job) {
-                            QTimer::singleShot(delayMs, state->core.data(),
-                                [state, coreGuard, job = std::forward<decltype(job)>(job)]() mutable {
-                                    if (!state || state->stopping || !coreGuard) return;
-                                    job(*coreGuard);
+                        const auto scheduleStartupJob = [runtimeLoop, state, corePtr, coreAlive](int delayMs, auto &&job) {
+                            runtimeLoop->scheduleAfter(std::chrono::milliseconds(delayMs),
+                                [state, corePtr, coreAlive, job = std::forward<decltype(job)>(job)]() mutable {
+                                    if (!state || state->stopping || !coreAlive.alive()) return;
+                                    job(*corePtr);
                                 });
                         };
                         scheduleStartupJob(250, [](AppCore &c) { c.ratingSyncService()->startCoreRatingWorker(); });
-                        scheduleStartupJob(750, [state, coreGuard](AppCore &c) {
-                            auto afterBindings = [state, coreGuard] {
-                                if (!state || state->stopping || !coreGuard) return;
-                                QTimer::singleShot(500, coreGuard.data(), [state, coreGuard] {
-                                    if (!state || state->stopping || !coreGuard) return;
-                                    coreGuard->scanService()->pumpMetadataFill();
+                        scheduleStartupJob(750, [runtimeLoop, state, corePtr, coreAlive](AppCore &c) {
+                            auto afterBindings = [runtimeLoop, state, corePtr, coreAlive] {
+                                if (!state || state->stopping || !coreAlive.alive()) return;
+                                runtimeLoop->scheduleAfter(std::chrono::milliseconds(500), [state, corePtr, coreAlive] {
+                                    if (!state || state->stopping || !coreAlive.alive()) return;
+                                    corePtr->scanService()->pumpMetadataFill();
                                 });
-                                QTimer::singleShot(1500, coreGuard.data(), [state, coreGuard] {
-                                    if (!state || state->stopping || !coreGuard) return;
-                                    coreGuard->scheduleLegacyIdentityReconciliation();
+                                runtimeLoop->scheduleAfter(std::chrono::milliseconds(1500), [state, corePtr, coreAlive] {
+                                    if (!state || state->stopping || !coreAlive.alive()) return;
+                                    corePtr->scheduleLegacyIdentityReconciliation();
                                 });
-                                QTimer::singleShot(2500, coreGuard.data(), [state, coreGuard] {
-                                    if (!state || state->stopping || !coreGuard) return;
-                                    coreGuard->scheduleFeaturesProjectionMaintenance();
+                                runtimeLoop->scheduleAfter(std::chrono::milliseconds(2500), [state, corePtr, coreAlive] {
+                                    if (!state || state->stopping || !coreAlive.alive()) return;
+                                    corePtr->scheduleFeaturesProjectionMaintenance();
                                 });
-                                coreGuard->scheduleFileSummaryBackfill();
+                                corePtr->scheduleFileSummaryBackfill();
                             };
                             if (c.m_coreScanStore) {
                                 c.m_coreScanStore->settleBindings(0, true, std::move(afterBindings));
@@ -1533,169 +1495,160 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         state->core->markStartupComplete();
                     }
                 }
-                if (!receiver) return;
-                QMetaObject::invokeMethod(receiver, [receiver, pair, opened = std::move(opened)] {
-                    if (!receiver || receiver->m_stopping) return;
+                postHost([receiver, pair, opened = std::move(opened)] {
+                    if (receiver->m_stopping) return;
                     if (!opened) {
                         const StartupStorage::Report report{{catalogueIssue(opened.error(), pair.get())},
                             QStringLiteral("initialize")};
-                        emit receiver->startupFailed(report);
+                        receiver->startupFailed(report);
                         return;
                     }
                     receiver->m_ready = true;
                     StartupTiming::mark("runtime_ready");
-                    emit receiver->ready();
-                }, Qt::QueuedConnection);
+                    receiver->ready();
+                });
             };
             if (pair) {
-                auto owner = std::make_unique<DomainCoordinator>(*pair, DomainOpen::ExistingPair, ready);
-                owner->observeCatalogueChanges(core.aliveToken(), [&core, receiver] {
+                auto owner = std::make_unique<DomainCoordinator>(*pair, DomainOpen::ExistingPair, onOpened);
+                owner->observeCatalogueChanges(core.aliveToken(), [&core, receiver, postHost] {
                     core.notifyCoreCatalogueChanged();
-                    if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
-                        if (receiver) emit receiver->localCatalogueChanged();
-                    }, Qt::QueuedConnection);
+                    postHost([receiver] { receiver->localCatalogueChanged(); });
                 });
-                owner->observeRatingChanges(core.aliveToken(), [&core, receiver] {
+                owner->observeRatingChanges(core.aliveToken(), [&core, receiver, postHost] {
                     core.notifyCoreRatingsChanged();
-                    if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
-                        if (receiver) emit receiver->coreRatingsChanged();
-                    }, Qt::QueuedConnection);
+                    postHost([receiver] { receiver->coreRatingsChanged(); });
                 });
-                owner->observePlaylistChanges(core.aliveToken(), [&core, receiver, session = core.queueSession()] {
+                owner->observePlaylistChanges(core.aliveToken(), [&core, receiver, postHost, session = core.queueSession()] {
                     if (session) session->bumpPlaylistRevision();
                     else core.notifyCorePlaylistsChanged();
-                    if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
-                        if (receiver) emit receiver->playlistsChanged();
-                    }, Qt::QueuedConnection);
+                    postHost([receiver] { receiver->playlistsChanged(); });
                 });
                 auto *ownerPtr = owner.get();
                 core.m_catalogueOwner = std::move(owner);
                 core.onCoreCatalogueBound();
                 core.queueSession()->bindCore(*ownerPtr);
-                QObject::connect(core.queueSession(), &QueueSession::snapshotsChanged, host, [receiver, state, session = core.queueSession()] {
-                    if (state->stopping) return;
-                    const auto snapshots = session->loadQueueSnapshotsRoot();
-                    QMetaObject::invokeMethod(receiver, [receiver, snapshots] {
-                        if (receiver) emit receiver->queueSnapshotsChanged(snapshots);
-                    }, Qt::QueuedConnection);
-                }, Qt::DirectConnection);
+                state->nativeConns.push_back(core.queueSession()->snapshotsChanged.connectScoped(
+                    runtimeAlive, [receiver, state, postHost, session = core.queueSession()] {
+                        if (state->stopping) return;
+                        const auto snapshots = session->loadQueueSnapshotsRoot();
+                        postHost([receiver, snapshots] { receiver->queueSnapshotsChanged(snapshots); });
+                    }));
                 core.importService()->bindCore(*ownerPtr);
                 core.ratingSyncService()->bindCoreOwner(*ownerPtr);
                 core.extensionHost()->bindCatalogueOwner(*ownerPtr);
                 core.m_coreScanStore->bind(*ownerPtr);
             } else {
-                ready({});
+                onOpened({});
             }
         } catch (const StartupStorage::Failure &failure) {
-            QMetaObject::invokeMethod(receiver, [receiver, report = failure.report] {
-                if (receiver) emit receiver->startupFailed(report);
-            }, Qt::QueuedConnection);
+            postHost([receiver, report = failure.report] { receiver->startupFailed(report); });
         } catch (const std::exception &) {
             const StartupStorage::Report report{{{QStringLiteral("runtime"), {},
                 QStringLiteral("Runtime initialization failed"), true}}, QStringLiteral("initialize")};
-            QMetaObject::invokeMethod(receiver, [receiver, report] {
-                if (receiver) emit receiver->startupFailed(report);
-            }, Qt::QueuedConnection);
+            postHost([receiver, report] { receiver->startupFailed(report); });
         } catch (...) {
             const StartupStorage::Report report{{{QStringLiteral("runtime"), {},
                 QStringLiteral("Runtime initialization failed"), true}}, QStringLiteral("initialize")};
-            QMetaObject::invokeMethod(receiver, [receiver, report] {
-                if (receiver) emit receiver->startupFailed(report);
-            }, Qt::QueuedConnection);
+            postHost([receiver, report] { receiver->startupFailed(report); });
         }
     };
-    QMetaObject::invokeMethod(dispatcher, [state, dispatcher, awaitGStreamer, construct] {
+    muzaiten::native::postGuarded(*runtimeLoop, runtimeAlive, [state, runtimeAlive, construct] {
         StartupTiming::mark("runtime_start");
-        if (state->stopping || !dispatcher) return;
-        if (!awaitGStreamer || GStreamerInit::isReady()) return construct();
-        // The services need an initialized GStreamer. Waiting for it on the
-        // event loop instead of inside their construction lets a quit that
-        // arrives during a slow registry scan stop the runtime at once.
-        StartupTiming::mark("runtime_gst_wait");
-        GStreamerInit::whenReady(dispatcher, [construct] {
-            StartupTiming::mark("runtime_gst_ready");
-            construct();
+        if (state->stopping || !runtimeAlive.alive()) return;
+        construct();
+    });
+    if (m_runner != nullptr) {
+        auto runner = m_runner;
+        runner->thread = std::thread([runner, state, hostLoop, hostAlive, receiver]() {
+            ::pthread_setname_np(::pthread_self(), "muzaiten-runtime");
+            runner->loop.run();
+            if (hostAlive.alive()) {
+                muzaiten::native::postGuarded(*hostLoop, hostAlive, [receiver, state, runner]() {
+                    if (runner->thread.joinable() && runner->thread.get_id() != std::this_thread::get_id()) {
+                        runner->thread.join();
+                    }
+                    receiver->m_drained = true;
+                    if (!state->reported.exchange(true)) {
+                        receiver->stopped(state->clean && !receiver->m_shutdownDeadlineExceeded);
+                    }
+                });
+            }
         });
-    }, Qt::QueuedConnection);
-    if (m_thread != nullptr) m_thread->start();
+    }
 }
 
 void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
 {
-    const QPointer<RuntimeHost> receiver(this);
+    auto *hostLoop = m_hostLoop;
+    const auto hostAlive = m_alive.token();
     const auto state = m_state;
-    if (m_stopping) {
-        deliverCommand(receiver, {request, 0, Async::Status::Canceled,
+    if (m_stopping || m_runtimeLoop == nullptr) {
+        deliverCommand(hostLoop, this, hostAlive, {request, 0, Async::Status::Canceled,
             {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
         return;
     }
-    if (!m_dispatcher) {
-        QMetaObject::invokeMethod(this, [receiver, request] {
-            deliverCommand(receiver, {request, 0, Async::Status::Canceled,
-                {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
-        }, Qt::QueuedConnection);
-        return;
-    }
-    QMetaObject::invokeMethod(m_dispatcher, [state, receiver, request, command = std::move(command)] {
-        if (state->stopping || state->waitingForCatalogue || !state->core || !state->publisher) {
-            deliverCommand(receiver, {request, 0, Async::Status::Canceled,
-                {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
-            return;
-        }
-        try {
-            const quint64 effectiveCommandId = command.envelope.commandId != 0
-                ? command.envelope.commandId
-                : request;
-            auto outcome = RuntimeHost::executeCommandWithMilestones(*state->core, *state->publisher, *state, request, command);
-            deliverCommand(receiver, outcome.reply);
-            if (outcome.reply.status == Async::Status::Ok && !outcome.reply.deduplicated) {
-                deliverMilestone(receiver, CommandMilestone{
-                    request,
-                    effectiveCommandId,
-                    outcome.reply.actorId,
-                    CommandMilestone::Stage::Executed,
-                    outcome.effectWatermark,
-                    outcome.reply.revision,
-                    outcome.mintedPlayInstanceId,
-                    {},
-                    0,
-                    {},
-                    {},
-                });
-                for (auto &milestone : outcome.deferredMilestones) {
-                    deliverMilestone(receiver, std::move(milestone));
-                }
-            } else if (outcome.reply.status == Async::Status::Failed && !outcome.reply.deduplicated) {
-                deliverMilestone(receiver, CommandMilestone{
-                    request,
-                    effectiveCommandId,
-                    outcome.reply.actorId,
-                    CommandMilestone::Stage::Failed,
-                    outcome.effectWatermark,
-                    outcome.reply.revision,
-                    {},
-                    {},
-                    0,
-                    {},
-                    outcome.reply.error,
-                });
+    auto *receiver = this;
+    muzaiten::native::postGuarded(*m_runtimeLoop, state->runtimeAlive.token(),
+        [state, hostLoop, hostAlive, receiver, request, command = std::move(command)] {
+            if (state->stopping || state->waitingForCatalogue || !state->core || !state->publisher) {
+                deliverCommand(hostLoop, receiver, hostAlive, {request, 0, Async::Status::Canceled,
+                    {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+                return;
             }
-        } catch (...) {
-            deliverCommand(receiver, {request, state->publisher->queueRevision(), Async::Status::Failed,
-                {QStringLiteral("command_failed"), QStringLiteral("The runtime command failed")}});
-        }
-    }, Qt::QueuedConnection);
+            try {
+                const quint64 effectiveCommandId = command.envelope.commandId != 0
+                    ? command.envelope.commandId
+                    : request;
+                auto outcome = RuntimeHost::executeCommandWithMilestones(*state->core, *state->publisher, *state, request, command);
+                deliverCommand(hostLoop, receiver, hostAlive, outcome.reply);
+                if (outcome.reply.status == Async::Status::Ok && !outcome.reply.deduplicated) {
+                    deliverMilestone(hostLoop, receiver, hostAlive, CommandMilestone{
+                        request,
+                        effectiveCommandId,
+                        outcome.reply.actorId,
+                        CommandMilestone::Stage::Executed,
+                        outcome.effectWatermark,
+                        outcome.reply.revision,
+                        outcome.mintedPlayInstanceId,
+                        {},
+                        0,
+                        {},
+                        {},
+                    });
+                    for (auto &milestone : outcome.deferredMilestones) {
+                        deliverMilestone(hostLoop, receiver, hostAlive, std::move(milestone));
+                    }
+                } else if (outcome.reply.status == Async::Status::Failed && !outcome.reply.deduplicated) {
+                    deliverMilestone(hostLoop, receiver, hostAlive, CommandMilestone{
+                        request,
+                        effectiveCommandId,
+                        outcome.reply.actorId,
+                        CommandMilestone::Stage::Failed,
+                        outcome.effectWatermark,
+                        outcome.reply.revision,
+                        {},
+                        {},
+                        0,
+                        {},
+                        outcome.reply.error,
+                    });
+                }
+            } catch (...) {
+                deliverCommand(hostLoop, receiver, hostAlive, {request, state->publisher->queueRevision(), Async::Status::Failed,
+                    {QStringLiteral("command_failed"), QStringLiteral("The runtime command failed")}});
+            }
+        });
 }
 
-void RuntimeHost::enqueuePlaylist(QObject *context, std::string id, muzaiten::domain::PlaylistCommand command,
+void RuntimeHost::enqueuePlaylist(muzaiten::native::AliveToken context, std::string id, muzaiten::domain::PlaylistCommand command,
     std::function<void(QString, QStringList, QString)> done)
 {
     using namespace muzaiten::domain;
-    const QPointer<QObject> receiver(context);
-    const auto finish = [receiver, done = std::move(done)](CoreResult<CoreCommandOutcome> result) {
-        if (!receiver || !done) return;
-        QMetaObject::invokeMethod(receiver, [receiver, done, result = std::move(result)] {
-            if (!receiver) return;
+    auto *callerLoop = &muzaiten::native::EventLoop::requireCurrent();
+    const auto receiver = !context.isEmpty() ? std::move(context) : m_alive.token();
+    const auto finish = [callerLoop, receiver, done = std::move(done)](CoreResult<CoreCommandOutcome> result) {
+        if (!receiver.alive() || !done) return;
+        muzaiten::native::postGuarded(*callerLoop, receiver, [done, result = std::move(result)] {
             if (!result) {
                 done({}, {}, QString::fromStdString(result.error().detail));
                 return;
@@ -1703,125 +1656,125 @@ void RuntimeHost::enqueuePlaylist(QObject *context, std::string id, muzaiten::do
             QStringList occurrences;
             for (const auto &occurrence : result->occurrenceIds) occurrences.push_back(QString::fromStdString(occurrence));
             done(QString::fromStdString(result->playlistId.value_or("")), std::move(occurrences), {});
-        }, Qt::QueuedConnection);
+        });
     };
     const auto unavailable = std::unexpected(CoreError{CoreErrorCode::Unopened, "Core playlist store is unavailable"});
-    if (m_stopping || !m_dispatcher) {
+    if (m_stopping || m_runtimeLoop == nullptr) {
         finish(unavailable);
         return;
     }
     const auto state = m_state;
-    QMetaObject::invokeMethod(m_dispatcher, [state, id = std::move(id), command = std::move(command), finish, unavailable]() mutable {
-        if (state->stopping || state->waitingForCatalogue || !state->core || !state->core->m_catalogueOwner) {
-            finish(unavailable);
-            return;
-        }
-        auto *owner = state->core->m_catalogueOwner.get();
-        const auto admitted = owner->submit(owner->aliveToken(), muzaiten::domain::CoreCommand{std::move(id), std::move(command), {}}, finish);
-        if (!admitted) finish(std::unexpected(admitted.error()));
-    }, Qt::QueuedConnection);
+    muzaiten::native::postGuarded(*m_runtimeLoop, state->runtimeAlive.token(),
+        [state, id = std::move(id), command = std::move(command), finish, unavailable]() mutable {
+            if (state->stopping || state->waitingForCatalogue || !state->core || !state->core->m_catalogueOwner) {
+                finish(unavailable);
+                return;
+            }
+            auto *owner = state->core->m_catalogueOwner.get();
+            const auto admitted = owner->submit(owner->aliveToken(), muzaiten::domain::CoreCommand{std::move(id), std::move(command), {}}, finish);
+            if (!admitted) finish(std::unexpected(admitted.error()));
+        });
 }
 
-void RuntimeHost::enqueueWork(Async::RequestId request, QObject *context,
+void RuntimeHost::enqueueWork(Async::RequestId request, muzaiten::native::AliveToken context,
     std::function<QJsonObject(AppCore &)> work, std::function<void(Async::Result<QJsonObject>)> done)
 {
-    const QPointer<QObject> receiver(context);
+    auto *callerLoop = &muzaiten::native::EventLoop::requireCurrent();
+    const auto receiver = !context.isEmpty() ? std::move(context) : m_alive.token();
     const auto state = m_state;
-    const auto finish = [receiver, done = std::move(done)](Async::Result<QJsonObject> result) {
-        if (!receiver) return;
-        QMetaObject::invokeMethod(receiver, [receiver, done, result = std::move(result)]() mutable {
-            if (receiver && done) done(std::move(result));
-        }, Qt::QueuedConnection);
+    const auto finish = [callerLoop, receiver, done = std::move(done)](Async::Result<QJsonObject> result) {
+        if (!receiver.alive() || !done) return;
+        muzaiten::native::postGuarded(*callerLoop, receiver, [done, result = std::move(result)]() mutable {
+            done(std::move(result));
+        });
     };
-    if (m_stopping) {
+    if (m_stopping || m_runtimeLoop == nullptr) {
         finish({request, 0, Async::Status::Canceled, {},
             {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
         return;
     }
-    if (!m_dispatcher) {
-        finish({request, 0, Async::Status::Canceled, {},
-            {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
-        return;
-    }
-    QMetaObject::invokeMethod(m_dispatcher, [state, receiver, request, work = std::move(work), finish] {
-        if (state->stopping || state->waitingForCatalogue || !state->core || !state->publisher) {
-            finish({request, 0, Async::Status::Canceled, {},
-                {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
-            return;
-        }
-        Async::Result<QJsonObject> result;
-        result.request = request;
-        result.revision = state->publisher->queueRevision();
-        try {
-            result.value = work(*state->core);
-            result.status = Async::Status::Ok;
-            state->publisher->publish();
-        } catch (...) {
-            result.error = {QStringLiteral("request_failed"), QStringLiteral("The runtime request failed")};
-        }
-        finish(std::move(result));
-    }, Qt::QueuedConnection);
+    muzaiten::native::postGuarded(*m_runtimeLoop, state->runtimeAlive.token(),
+        [state, request, work = std::move(work), finish] {
+            if (state->stopping || state->waitingForCatalogue || !state->core || !state->publisher) {
+                finish({request, 0, Async::Status::Canceled, {},
+                    {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+                return;
+            }
+            Async::Result<QJsonObject> result;
+            result.request = request;
+            result.revision = state->publisher->queueRevision();
+            try {
+                result.value = work(*state->core);
+                result.status = Async::Status::Ok;
+                state->publisher->publish();
+            } catch (...) {
+                result.error = {QStringLiteral("request_failed"), QStringLiteral("The runtime request failed")};
+            }
+            finish(std::move(result));
+        });
 }
 
 void RuntimeHost::enqueueReadPair(
-    QObject *context,
+    muzaiten::native::AliveToken context,
     std::function<muzaiten::domain::CoreResult<void>(const muzaiten::domain::PairedRead &,
                                                      const std::function<bool()> &)> scan,
     std::function<void(Async::Result<muzaiten::domain::PairedCut>)> done)
 {
     using namespace muzaiten::domain;
-    const QPointer<QObject> receiver(context ? context : this);
-    const auto finish = [receiver, done = std::move(done)](Async::Result<PairedCut> result) {
-        if (!receiver || !done) return;
-        QMetaObject::invokeMethod(receiver, [receiver, done, result = std::move(result)]() mutable {
-            if (receiver && done) done(std::move(result));
-        }, Qt::QueuedConnection);
+    auto *callerLoop = &muzaiten::native::EventLoop::requireCurrent();
+    const auto receiver = !context.isEmpty() ? std::move(context) : m_alive.token();
+    const auto finish = [callerLoop, receiver, done = std::move(done)](Async::Result<PairedCut> result) {
+        if (!receiver.alive() || !done) return;
+        muzaiten::native::postGuarded(*callerLoop, receiver, [done, result = std::move(result)]() mutable {
+            done(std::move(result));
+        });
     };
-    if (m_stopping || !m_dispatcher) {
+    if (m_stopping || m_runtimeLoop == nullptr) {
         finish({0, 0, Async::Status::Canceled, std::nullopt,
                 {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable"),
                  Async::ErrorKind::Cancelled}});
         return;
     }
     const auto state = m_state;
-    QMetaObject::invokeMethod(m_dispatcher, [state, scan = std::move(scan), finish]() mutable {
-        if (state->stopping || state->waitingForCatalogue || !state->core || !state->core->m_catalogueOwner) {
-            finish({0, 0, Async::Status::Failed, std::nullopt,
-                    {QStringLiteral("catalogue_unavailable"), QStringLiteral("Domain coordinator is unavailable"),
-                     Async::ErrorKind::None}});
-            return;
-        }
-        auto *owner = state->core->m_catalogueOwner.get();
-        const auto admitted = owner->readPair(
-            owner->aliveToken(),
-            std::move(scan),
-            [finish](CoreResult<PairedCut> cut) mutable {
-                if (cut) {
-                    finish({0, 0, Async::Status::Ok, std::move(*cut), {}});
-                } else {
-                    const auto kind = cut.error().code == CoreErrorCode::Busy
-                        ? Async::ErrorKind::Busy
-                        : (cut.error().code == CoreErrorCode::Cancelled ? Async::ErrorKind::Cancelled
-                                                                        : Async::ErrorKind::None);
-                    finish({0, 0,
-                            cut.error().code == CoreErrorCode::Cancelled ? Async::Status::Canceled
-                                                                         : Async::Status::Failed,
-                            std::nullopt,
-                            {cut.error().code == CoreErrorCode::Busy ? QStringLiteral("busy")
-                                                                     : QStringLiteral("read_pair_failed"),
-                             QString::fromStdString(cut.error().detail), kind}});
-                }
-            });
-        if (!admitted) {
-            const auto kind = admitted.error().code == CoreErrorCode::Busy
-                ? Async::ErrorKind::Busy
-                : Async::ErrorKind::None;
-            finish({0, 0, Async::Status::Failed, std::nullopt,
-                    {admitted.error().code == CoreErrorCode::Busy ? QStringLiteral("busy")
-                                                                  : QStringLiteral("read_pair_refused"),
-                     QString::fromStdString(admitted.error().detail), kind}});
-        }
-    }, Qt::QueuedConnection);
+    muzaiten::native::postGuarded(*m_runtimeLoop, state->runtimeAlive.token(),
+        [state, scan = std::move(scan), finish]() mutable {
+            if (state->stopping || state->waitingForCatalogue || !state->core || !state->core->m_catalogueOwner) {
+                finish({0, 0, Async::Status::Failed, std::nullopt,
+                        {QStringLiteral("catalogue_unavailable"), QStringLiteral("Domain coordinator is unavailable"),
+                         Async::ErrorKind::None}});
+                return;
+            }
+            auto *owner = state->core->m_catalogueOwner.get();
+            const auto admitted = owner->readPair(
+                owner->aliveToken(),
+                std::move(scan),
+                [finish](CoreResult<PairedCut> cut) mutable {
+                    if (cut) {
+                        finish({0, 0, Async::Status::Ok, std::move(*cut), {}});
+                    } else {
+                        const auto kind = cut.error().code == CoreErrorCode::Busy
+                            ? Async::ErrorKind::Busy
+                            : (cut.error().code == CoreErrorCode::Cancelled ? Async::ErrorKind::Cancelled
+                                                                            : Async::ErrorKind::None);
+                        finish({0, 0,
+                                cut.error().code == CoreErrorCode::Cancelled ? Async::Status::Canceled
+                                                                             : Async::Status::Failed,
+                                std::nullopt,
+                                {cut.error().code == CoreErrorCode::Busy ? QStringLiteral("busy")
+                                                                         : QStringLiteral("read_pair_failed"),
+                                 QString::fromStdString(cut.error().detail), kind}});
+                    }
+                });
+            if (!admitted) {
+                const auto kind = admitted.error().code == CoreErrorCode::Busy
+                    ? Async::ErrorKind::Busy
+                    : Async::ErrorKind::None;
+                finish({0, 0, Async::Status::Failed, std::nullopt,
+                        {admitted.error().code == CoreErrorCode::Busy ? QStringLiteral("busy")
+                                                                      : QStringLiteral("read_pair_refused"),
+                         QString::fromStdString(admitted.error().detail), kind}});
+            }
+        });
 }
 
 void RuntimeHost::shutdown(std::chrono::milliseconds budget)
@@ -1830,48 +1783,41 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
     m_stopping = true;
     m_ready = false;
     const auto state = m_state;
-    const QPointer<RuntimeHost> receiver(this);
-    const QPointer<QObject> dispatcher = m_dispatcher;
-    const QPointer<QThread> thread(m_thread);
-    if (!dispatcher) {
+    auto *hostLoop = m_hostLoop;
+    const auto hostAlive = m_alive.token();
+    auto *receiver = this;
+    auto runner = m_runner;
+    if (m_runtimeLoop == nullptr) {
         m_drained = true;
-        if (!state->reported.exchange(true)) QMetaObject::invokeMethod(this, [receiver] {
-            if (receiver) emit receiver->stopped(true);
-        }, Qt::QueuedConnection);
+        if (!state->reported.exchange(true)) {
+            muzaiten::native::postGuarded(*hostLoop, hostAlive, [receiver] { receiver->stopped(true); });
+        }
         return;
     }
-    if (thread) {
-        connect(thread, &QObject::destroyed, this, [receiver, state] {
-            if (!receiver) return;
-            receiver->m_drained = true;
-            if (!state->reported.exchange(true))
-                emit receiver->stopped(state->clean && !receiver->m_shutdownDeadlineExceeded);
-        });
-    }
-    QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, thread, budget] {
-        // Items already in the dispatcher queue run before this one and must
+    m_runtimeLoop->post([receiver, hostLoop, hostAlive, state, runner, budget] {
+        // Items already in the runtime queue run before this one and must
         // not be mistaken for commands arriving after the shutdown request.
         state->stopping = true;
-        delete state->publisher.data();
+        state->publisher.reset();
         if (state->waitingForCatalogue && state->core && state->core->m_catalogueOwner)
             state->core->m_catalogueOwner->close({});
-        const auto finish = [receiver, state, dispatcher, thread](bool clean) {
+        const auto finish = [receiver, hostLoop, hostAlive, state, runner](bool clean) {
             state->nativeConns.clear();
+            state->runtimeAlive.invalidate();
             if (state->core) {
                 state->core->completeShutdownReplies(clean);
-                delete state->core.data();
-                state->core = nullptr;
+                state->core.reset();
             }
             state->clean = clean;
-            if (thread) thread->quit();
-            else {
-                if (dispatcher) dispatcher->deleteLater();
-                if (receiver) QMetaObject::invokeMethod(receiver, [receiver, state] {
-                    if (!receiver) return;
+            if (runner != nullptr) {
+                runner->loop.quit();
+            } else {
+                muzaiten::native::postGuarded(*hostLoop, hostAlive, [receiver, state] {
                     receiver->m_drained = true;
-                    if (!state->reported.exchange(true))
-                        emit receiver->stopped(state->clean && !receiver->m_shutdownDeadlineExceeded);
-                }, Qt::QueuedConnection);
+                    if (!state->reported.exchange(true)) {
+                        receiver->stopped(state->clean && !receiver->m_shutdownDeadlineExceeded);
+                    }
+                });
             }
         };
         const auto stopOwner = [state, finish](bool clean) {
@@ -1881,10 +1827,10 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
         };
         if (state->core) state->core->beginShutdown(stopOwner, budget);
         else stopOwner(true);
-    }, Qt::QueuedConnection);
+    });
     const qint64 timeout = std::max<qint64>(0, budget.count());
-    QTimer::singleShot(std::chrono::milliseconds(timeout), this, [receiver] {
-        if (!receiver || receiver->m_drained) return;
+    hostLoop->scheduleAfter(std::chrono::milliseconds(timeout), [receiver, hostAlive] {
+        if (!hostAlive.alive() || receiver->m_drained) return;
         receiver->m_shutdownDeadlineExceeded = true;
         StartupTiming::mark("runtime_shutdown_deadline", false);
     });

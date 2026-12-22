@@ -1,6 +1,6 @@
 #include "domain/PortableReadBarrier.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 
 #include <QSet>
 #include <condition_variable>
@@ -122,7 +122,7 @@ PortableReadLane::PortableReadLane(QString path, std::function<void()> close,
     : file(std::move(path))
     , closeIdle(std::move(close))
     , ownerThread(std::this_thread::get_id())
-    , ownerLoop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    , ownerLoop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
 {
     if (file.isEmpty()) return;
     std::unique_lock lock(registry);

@@ -128,7 +128,7 @@ int runRepeatedSignalChild(int argc, char **argv, int sig, bool waitForCallback)
     ::pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
 
     int calls = 0;
-    ShutdownSignalGuard guard(&app, [&] { ++calls; });
+    ShutdownSignalGuard guard([&] { ++calls; });
     ::raise(sig);
     if (waitForCallback) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -153,7 +153,7 @@ int runOverlappingThenRepeatChild(int argc, char **argv, int pausedSig, int raci
     ::pthread_sigmask(SIG_BLOCK, &both, nullptr);
 
     int calls = 0;
-    ShutdownSignalGuard guard(&app, [&] { ++calls; });
+    ShutdownSignalGuard guard([&] { ++calls; });
 
     g_beforeClaimEntered.store(false, std::memory_order_release);
     g_beforeClaimRelease.store(false, std::memory_order_release);
@@ -340,7 +340,7 @@ void ShutdownSignalGuardTest::runDelayedWriteScenario(DelayedWriteOrder order)
     });
 
     int guard1Calls = 0;
-    auto guard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard1Calls; });
+    auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++guard1Calls; });
     int guard2Calls = 0;
     std::unique_ptr<ShutdownSignalGuard> secondGuard;
 
@@ -376,11 +376,11 @@ void ShutdownSignalGuardTest::runDelayedWriteScenario(DelayedWriteOrder order)
         QCOMPARE(g_hookErrno.load(std::memory_order_acquire), 0);
         QCOMPARE(guard1Calls, 0);
 
-        secondGuard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard2Calls; });
+        secondGuard = std::make_unique<ShutdownSignalGuard>([&] { ++guard2Calls; });
         QTest::qWait(50);
         QCOMPARE(guard2Calls, 0);
     } else if (order == DelayedWriteOrder::ReleaseAfterSecondGuard) {
-        secondGuard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard2Calls; });
+        secondGuard = std::make_unique<ShutdownSignalGuard>([&] { ++guard2Calls; });
 
         g_hookRelease.store(true, std::memory_order_release);
         worker.join();
@@ -391,7 +391,7 @@ void ShutdownSignalGuardTest::runDelayedWriteScenario(DelayedWriteOrder order)
         QTest::qWait(50);
         QCOMPARE(guard2Calls, 0);
     } else {
-        secondGuard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard2Calls; });
+        secondGuard = std::make_unique<ShutdownSignalGuard>([&] { ++guard2Calls; });
 
         QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &blockTerm, nullptr), 0);
         QCOMPARE(::raise(SIGTERM), 0);
@@ -472,7 +472,7 @@ void ShutdownSignalGuardTest::runDelayedClaimScenario(int retiredSig, int succes
     });
 
     int guard1Calls = 0;
-    auto guard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard1Calls; });
+    auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++guard1Calls; });
 
     struct sigaction guard1Action{};
     QCOMPARE(::sigaction(retiredSig, nullptr, &guard1Action), 0);
@@ -503,7 +503,7 @@ void ShutdownSignalGuardTest::runDelayedClaimScenario(int retiredSig, int succes
     ShutdownSignalGuard::setBeforeClaimFnForTesting(previousBeforeClaim);
 
     int guard2Calls = 0;
-    auto secondGuard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard2Calls; });
+    auto secondGuard = std::make_unique<ShutdownSignalGuard>([&] { ++guard2Calls; });
 
     struct sigaction secondGuardTarget{};
     struct sigaction secondGuardOther{};
@@ -612,7 +612,7 @@ void ShutdownSignalGuardTest::runDelayedBeforeLoadScenario(
     });
 
     int guard1Calls = 0;
-    auto guard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard1Calls; });
+    auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++guard1Calls; });
 
     struct sigaction guard1Action{};
     QCOMPARE(::sigaction(secondSig, nullptr, &guard1Action), 0);
@@ -654,7 +654,7 @@ void ShutdownSignalGuardTest::runDelayedBeforeLoadScenario(
     ShutdownSignalGuard::setBeforeLoadFnForTesting(previousBeforeLoad);
 
     for (int i = 0; i < intermediateGuards; ++i) {
-        ShutdownSignalGuard transient(this, [] {});
+        ShutdownSignalGuard transient([] {});
         struct sigaction transientAction{};
         QCOMPARE(::sigaction(secondSig, nullptr, &transientAction), 0);
         QVERIFY(transientAction.sa_handler != SIG_DFL);
@@ -662,7 +662,7 @@ void ShutdownSignalGuardTest::runDelayedBeforeLoadScenario(
     }
 
     int guard2Calls = 0;
-    auto secondGuard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard2Calls; });
+    auto secondGuard = std::make_unique<ShutdownSignalGuard>([&] { ++guard2Calls; });
 
     struct sigaction secondGuardFirst{};
     struct sigaction secondGuardSecond{};
@@ -825,7 +825,7 @@ void ShutdownSignalGuardTest::runFullQuarantineScenario(int firstSig, int second
     void (*oldestHandler)(int) = nullptr;
     for (std::size_t i = 0; i < kQuarantineSlotCount; ++i) {
         int guardCalls = 0;
-        auto guard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guardCalls; });
+        auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++guardCalls; });
 
         struct sigaction activeFirst{};
         struct sigaction activeSecond{};
@@ -873,7 +873,7 @@ void ShutdownSignalGuardTest::runFullQuarantineScenario(int firstSig, int second
     // With all signal slots quarantined, a new guard must refuse to steal a
     // quarantined slot and leave the prior signal dispositions untouched.
     int guard129Calls = 0;
-    auto guard129 = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard129Calls; });
+    auto guard129 = std::make_unique<ShutdownSignalGuard>([&] { ++guard129Calls; });
     verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
     verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
 
@@ -892,7 +892,7 @@ void ShutdownSignalGuardTest::runFullQuarantineScenario(int firstSig, int second
     // A subsequent guard must immediately acquire the newly completed slot and
     // handle a real SIGTERM cleanly once while other slots remain quarantined.
     int guard130Calls = 0;
-    auto guard130 = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard130Calls; });
+    auto guard130 = std::make_unique<ShutdownSignalGuard>([&] { ++guard130Calls; });
 
     struct sigaction guard130Term{};
     struct sigaction guard130Int{};
@@ -962,7 +962,7 @@ void ShutdownSignalGuardTest::runSingleSignalScenario(int sig)
     });
 
     int calls = 0;
-    auto guard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++calls; });
+    auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++calls; });
 
     struct sigaction guardOther{};
     QCOMPARE(::sigaction(otherSig, nullptr, &guardOther), 0);
@@ -1024,7 +1024,7 @@ void ShutdownSignalGuardTest::runSequentialCrossSignalScenario(int firstSig, int
     });
 
     int calls = 0;
-    auto guard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++calls; });
+    auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++calls; });
 
     QCOMPARE(::raise(firstSig), 0);
     QTRY_COMPARE(calls, 1);
@@ -1175,7 +1175,7 @@ void ShutdownSignalGuardTest::simultaneousTermAndIntInvokeCallbackOnceAndResetBo
 
     for (int i = 0; i < 16; ++i) {
         int calls = 0;
-        auto guard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++calls; });
+        auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++calls; });
 
         std::atomic<int> ready{0};
         std::atomic<bool> go{false};
@@ -1258,7 +1258,7 @@ void ShutdownSignalGuardTest::callbackMayDestroyGuard()
 
     int calls = 0;
     std::unique_ptr<ShutdownSignalGuard> guard;
-    guard = std::make_unique<ShutdownSignalGuard>(this, [&] {
+    guard = std::make_unique<ShutdownSignalGuard>([&] {
         ++calls;
         guard.reset();
     });

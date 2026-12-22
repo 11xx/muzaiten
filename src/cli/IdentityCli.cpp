@@ -12,12 +12,12 @@
 #include "features/AudioFingerprint.h"
 #include "ipc/IpcSocket.h"
 #include "musicdata/TypeId.h"
+#include "native/EventLoop.h"
+#include "native/Sockets.h"
 
-#include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include "native/Sockets.h"
 
 #include <chrono>
 #include <cstdio>
@@ -223,7 +223,8 @@ int runFingerprint(QStringList arguments, bool json)
 
     QString coordinatorError;
     if (!work.empty()) {
-        QEventLoop loop;
+        muzaiten::native::EventLoop loop;
+        muzaiten::native::EventLoopScope loopScope(&loop);
         std::size_t nextIndex = 0;
         DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
             if (!opened) {
@@ -287,7 +288,7 @@ int runFingerprint(QStringList arguments, bool json)
             };
             (*submitNext)();
         });
-        loop.exec();
+        loop.run();
     }
 
     if (!coordinatorError.isEmpty()) {
@@ -419,7 +420,8 @@ int runMatch(QStringList arguments, bool json)
     QString coordinatorError;
 
     if (!proposals.empty()) {
-        QEventLoop loop;
+        muzaiten::native::EventLoop loop;
+        muzaiten::native::EventLoopScope loopScope(&loop);
         std::size_t nextIndex = 0;
         DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
             if (!opened) {
@@ -486,7 +488,7 @@ int runMatch(QStringList arguments, bool json)
             };
             (*submitNext)();
         });
-        loop.exec();
+        loop.run();
     }
 
     if (!coordinatorError.isEmpty()) {
@@ -592,7 +594,8 @@ int runResolve(ResolveAudioMatch::Decision decision, QStringList arguments, bool
     cmd.decision = decision;
     cmd.at = std::max<std::int64_t>(0, nowEpochMs());
 
-    QEventLoop loop;
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     QString error;
     std::string linkId;
     DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
@@ -615,7 +618,7 @@ int runResolve(ResolveAudioMatch::Decision decision, QStringList arguments, bool
             owner.close([&] { loop.quit(); });
         }
     });
-    loop.exec();
+    loop.run();
 
     if (!error.isEmpty()) {
         return printError(error, json);
@@ -854,7 +857,8 @@ int runConvertExtensionObservations(QStringList arguments, bool json)
     cmd.at = std::max<std::int64_t>(0, nowEpochMs());
     const std::string commandId = std::string(identityConversionSentinelPrefix) + *confirmDigest;
 
-    QEventLoop loop;
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     std::optional<CoreError> error;
     std::optional<CoreCommandOutcome> outcome;
     DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
@@ -877,7 +881,7 @@ int runConvertExtensionObservations(QStringList arguments, bool json)
             owner.close([&] { loop.quit(); });
         }
     });
-    loop.exec();
+    loop.run();
 
     if (error) {
         return printCoreError(*error, json);

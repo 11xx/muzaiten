@@ -1,19 +1,18 @@
 #pragma once
 
-#include "core/ThreadJoin.h"
 #include "core/AsyncResult.h"
+#include "native/EventLoop.h"
 
 #include <QHash>
-#include <QMetaObject>
-#include <QObject>
-#include <QPointer>
-#include <QThread>
 #include <QVector>
 #include <atomic>
 #include <exception>
 #include <functional>
 #include <memory>
+#include <pthread.h>
 #include <stdexcept>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 
 // A batch rejected its input or hit a configured resource limit; the lane's
@@ -69,65 +68,85 @@ public:
     using Factory = std::function<std::unique_ptr<Stores>()>;
     enum class Policy { FencedRead, AcceptedWrite };
 
-    AsyncStoreWorker(QObject *owner, int threads, Factory factory, Policy policy = Policy::FencedRead)
+    AsyncStoreWorker(muzaiten::native::EventLoop &ownerLoop,
+                     muzaiten::native::AliveToken ownerAlive,
+                     int threads, Factory factory, Policy policy = Policy::FencedRead)
         : m_state(std::make_shared<State>())
     {
-        m_state->owner = owner;
+        m_state->ownerLoop = &ownerLoop;
+        m_state->ownerAlive = std::move(ownerAlive);
+        m_state->ownerTid = std::this_thread::get_id();
         m_state->acceptedWrites = policy == Policy::AcceptedWrite;
         m_state->remainingLanes = threads;
         Q_ASSERT(threads > 0);
         for (int i = 0; i < threads; ++i) {
             auto lane = std::make_shared<Lane>();
             lane->factory = factory;
-            lane->thread = new QThread;
-            lane->thread->setObjectName(QStringLiteral("muzaiten-store-worker"));
-            lane->target = new QObject;
-            lane->target->moveToThread(lane->thread);
-            QObject::connect(lane->thread, &QThread::finished, lane->target, &QObject::deleteLater);
-            QObject::connect(lane->thread, &QThread::finished, lane->thread, [thread = lane->thread] {
-                ThreadJoin::deleteWhenJoined(thread);
+            const auto state = m_state;
+            lane->thread = std::jthread([lane, state]() {
+                ::pthread_setname_np(::pthread_self(), "mzt-store-wk");
+                lane->loop.run();
+                lane->stores.reset();
+                if (state->ownerLoop != nullptr && state->ownerAlive.alive()) {
+                    muzaiten::native::postGuarded(*state->ownerLoop, state->ownerAlive, [state]() {
+                        if (--state->remainingLanes != 0) return;
+                        state->stopped = true;
+                        auto callbacks = std::move(state->stopCallbacks);
+                        for (auto &callback : callbacks) {
+                            if (state->ownerAlive.alive() && callback) callback();
+                        }
+                    });
+                }
             });
-            lane->thread->start();
             m_lanes.push_back(std::move(lane));
         }
     }
 
-    ~AsyncStoreWorker() { stop(); }
+    ~AsyncStoreWorker()
+    {
+        stop();
+        for (auto &lane : m_lanes) {
+            if (lane->thread.joinable() && lane->thread.get_id() != std::this_thread::get_id()) {
+                lane->thread.join();
+            }
+        }
+    }
 
-    Async::RequestId submit(QObject *context, Async::Revision revision,
+    Async::RequestId submit(muzaiten::native::AliveToken context, Async::Revision revision,
                             std::function<void(Stores &)> work, Completion done)
     {
-        return submitCancellable(context, revision,
+        return submitCancellable(std::move(context), revision,
             [work = std::move(work)](Stores &stores, const auto &) { work(stores); }, std::move(done), false);
     }
 
     using Cancelled = std::function<bool()>;
-    Async::RequestId submitCancellable(QObject *context, Async::Revision revision,
+    Async::RequestId submitCancellable(muzaiten::native::AliveToken context, Async::Revision revision,
         std::function<void(Stores &, const Cancelled &)> work, Completion done, bool cancelOnStop = true)
     {
         assertOwner();
-        if (!context) context = m_state->owner;
-        Q_ASSERT(context && context->thread() == QThread::currentThread());
+        if (context.isEmpty()) context = m_state->ownerAlive;
         if (!m_state->acceptedWrites)
             supersede(context, revision);
         auto request = std::make_shared<Request>();
         request->id = ++m_state->lastRequest;
         request->revision = revision;
-        request->context = context;
+        request->context = std::move(context);
+        request->contextKey = request->context.identity();
         request->cancelOnStop = cancelOnStop;
         m_state->requests.insert(request->id, request);
         const auto state = m_state;
         auto deliver = [state, request, done = std::move(done)](Async::Status status,
-                                                                     Async::Error error) mutable {
-            if (!state->owner) return;
-            QMetaObject::invokeMethod(state->owner, [state, request, status, error = std::move(error), done = std::move(done)]() mutable {
-                state->requests.remove(request->id);
-                if (!request->context && !state->acceptedWrites) return;
-                const auto fence = request->status.load();
-                if (!state->acceptedWrites && fence != Async::Status::Ok
-                    && (status == Async::Status::Ok || request->cancelOnStop)) status = fence;
-                if (done) done(request->id, request->revision, status, std::move(error));
-            }, Qt::QueuedConnection);
+                                                                Async::Error error) mutable {
+            if (!state->ownerAlive.alive() || state->ownerLoop == nullptr) return;
+            muzaiten::native::postGuarded(*state->ownerLoop, state->ownerAlive,
+                [state, request, status, error = std::move(error), done = std::move(done)]() mutable {
+                    state->requests.remove(request->id);
+                    if (!request->context.alive() && !state->acceptedWrites) return;
+                    const auto fence = request->status.load(std::memory_order_acquire);
+                    if (!state->acceptedWrites && fence != Async::Status::Ok
+                        && (status == Async::Status::Ok || request->cancelOnStop)) status = fence;
+                    if (done) done(request->id, request->revision, status, std::move(error));
+                });
         };
         if (m_stopping) {
             deliver(Async::Status::Failed, {QStringLiteral("store_stopped"), QStringLiteral("Storage worker is stopped"),
@@ -135,9 +154,14 @@ public:
             return request->id;
         }
         const auto lane = m_lanes.at(m_nextLane++ % m_lanes.size());
-        QMetaObject::invokeMethod(lane->target, [lane, request, work = std::move(work), deliver]() mutable {
-            if (request->status.load() != Async::Status::Ok) {
-                deliver(request->status.load(), {});
+        const bool acceptedWrites = m_state->acceptedWrites;
+        lane->loop.post([lane, request, acceptedWrites, work = std::move(work), deliver = std::move(deliver)]() mutable {
+            if (!acceptedWrites && !request->context.alive()) {
+                deliver(Async::Status::Canceled, {});
+                return;
+            }
+            if (request->status.load(std::memory_order_acquire) != Async::Status::Ok) {
+                deliver(request->status.load(std::memory_order_acquire), {});
                 return;
             }
             try {
@@ -147,7 +171,10 @@ public:
                     throw AsyncStoreFault(Async::classifyStorageMessage(
                         error.isEmpty() ? QStringLiteral("Storage could not be opened") : error,
                         QStringLiteral("open_store")));
-                work(*lane->stores, [request] { return request->status.load() != Async::Status::Ok; });
+                work(*lane->stores, [request, acceptedWrites] {
+                    return request->status.load(std::memory_order_acquire) != Async::Status::Ok
+                        || (!acceptedWrites && !request->context.alive());
+                });
                 lane->failed = false;
                 deliver(Async::Status::Ok, {});
             } catch (const AsyncStoreRejection &rejection) {
@@ -172,28 +199,30 @@ public:
                 deliver(Async::Status::Failed, {QStringLiteral("io_fault"), QStringLiteral("Storage operation failed"),
                     Async::ErrorKind::IoFault});
             }
-        }, Qt::QueuedConnection);
+        });
         return request->id;
     }
 
-    void supersede(QObject *context, Async::Revision revision)
+    void supersede(muzaiten::native::AliveToken context, Async::Revision revision)
     {
         assertOwner();
-        if (!context) context = m_state->owner;
+        if (context.isEmpty()) context = m_state->ownerAlive;
         if (m_state->acceptedWrites) return;
-        if (!m_state->revisions.contains(context)) {
-            const auto state = m_state;
-            QObject::connect(context, &QObject::destroyed, m_state->owner, [state, context]() {
-                state->revisions.remove(context);
-                for (const auto &request : std::as_const(state->requests)) {
-                    if (!request->context) request->status.store(Async::Status::Canceled);
-                }
-            });
+        for (auto it = m_state->revisions.begin(); it != m_state->revisions.end();) {
+            if (!it->second.first.alive()) {
+                it = m_state->revisions.erase(it);
+            } else {
+                ++it;
+            }
         }
-        m_state->revisions.insert(context, revision);
+        const void *key = context.identity();
+        m_state->revisions[key] = {context, revision};
         for (const auto &request : std::as_const(m_state->requests)) {
-            if (request->context == context && request->revision != revision)
-                request->status.store(Async::Status::Superseded);
+            if (!request->context.alive()) {
+                request->status.store(Async::Status::Canceled, std::memory_order_release);
+            } else if (request->contextKey == key && request->revision != revision) {
+                request->status.store(Async::Status::Superseded, std::memory_order_release);
+            }
         }
     }
 
@@ -201,7 +230,7 @@ public:
     {
         assertOwner();
         const auto request = m_state->requests.value(id);
-        if (request) request->status.store(Async::Status::Canceled);
+        if (request) request->status.store(Async::Status::Canceled, std::memory_order_release);
     }
 
     void forEachLane(std::function<void(Stores &)> work)
@@ -209,33 +238,36 @@ public:
         assertOwner();
         if (m_stopping || !work) return;
         for (const auto &lane : m_lanes) {
-            QMetaObject::invokeMethod(lane->target, [lane, work] {
+            lane->loop.post([lane, work]() {
                 if (lane->stores) work(*lane->stores);
-            }, Qt::QueuedConnection);
+            });
         }
     }
 
-    void flush(QObject *context, std::function<void(bool)> done)
+    void flush(muzaiten::native::AliveToken context, std::function<void(bool)> done)
     {
         assertOwner();
-        if (!context) context = m_state->owner;
+        if (context.isEmpty()) context = m_state->ownerAlive;
         if (m_stopping) {
-            QMetaObject::invokeMethod(context, [done = std::move(done)] { if (done) done(false); }, Qt::QueuedConnection);
+            if (done && m_state->ownerLoop != nullptr) {
+                muzaiten::native::postGuarded(*m_state->ownerLoop, std::move(context),
+                    [done = std::move(done)]() mutable { done(false); });
+            }
             return;
         }
         auto pending = std::make_shared<int>(m_lanes.size());
         auto ok = std::make_shared<bool>(true);
-        QPointer<QObject> guard(context);
         const auto state = m_state;
         for (const auto &lane : m_lanes) {
-            QMetaObject::invokeMethod(lane->target, [lane, guard, state, pending, ok, done] {
+            lane->loop.post([lane, guard = context, state, pending, ok, done]() mutable {
                 const bool success = !lane->failed;
-                if (!state->owner) return;
-                QMetaObject::invokeMethod(state->owner, [guard, pending, ok, done, success] {
-                    *ok = *ok && success;
-                    if (--*pending == 0 && guard && done) done(*ok);
-                }, Qt::QueuedConnection);
-            }, Qt::QueuedConnection);
+                if (!state->ownerAlive.alive() || state->ownerLoop == nullptr) return;
+                muzaiten::native::postGuarded(*state->ownerLoop, state->ownerAlive,
+                    [guard = std::move(guard), pending, ok, done, success]() {
+                        *ok = *ok && success;
+                        if (--*pending == 0 && guard.alive() && done) done(*ok);
+                    });
+            });
         }
     }
 
@@ -244,7 +276,9 @@ public:
         assertOwner();
         const auto state = m_state;
         if (state->stopped) {
-            if (done) QMetaObject::invokeMethod(state->owner, std::move(done), Qt::QueuedConnection);
+            if (done && state->ownerLoop != nullptr) {
+                muzaiten::native::postGuarded(*state->ownerLoop, state->ownerAlive, std::move(done));
+            }
             return;
         }
         if (done) state->stopCallbacks.push_back(std::move(done));
@@ -252,21 +286,14 @@ public:
         m_stopping = true;
         if (!state->acceptedWrites) {
             for (const auto &request : std::as_const(state->requests)) {
-                if (request->cancelOnStop) request->status.store(Async::Status::Canceled);
+                if (request->cancelOnStop) request->status.store(Async::Status::Canceled, std::memory_order_release);
             }
         }
         for (const auto &lane : m_lanes) {
-            QObject::connect(lane->thread, &QObject::destroyed, m_state->owner, [state] {
-                if (--state->remainingLanes != 0) return;
-                state->stopped = true;
-                auto callbacks = std::move(state->stopCallbacks);
-                for (auto &callback : callbacks)
-                    if (state->owner && callback) callback();
-            });
-            QMetaObject::invokeMethod(lane->target, [lane] {
+            lane->loop.post([lane]() {
                 lane->stores.reset();
-                lane->thread->quit();
-            }, Qt::QueuedConnection);
+                lane->loop.quit();
+            });
         }
     }
 
@@ -274,28 +301,31 @@ private:
     struct Request {
         Async::RequestId id = 0;
         Async::Revision revision = 0;
-        QPointer<QObject> context;
+        muzaiten::native::AliveToken context;
+        const void *contextKey = nullptr;
         bool cancelOnStop = false;
         std::atomic<Async::Status> status{Async::Status::Ok};
     };
     struct State {
-        QPointer<QObject> owner;
+        muzaiten::native::EventLoop *ownerLoop = nullptr;
+        muzaiten::native::AliveToken ownerAlive;
+        std::thread::id ownerTid{};
         bool acceptedWrites = false;
         bool stopped = false;
         int remainingLanes = 0;
         QVector<std::function<void()>> stopCallbacks;
         Async::RequestId lastRequest = 0;
         QHash<Async::RequestId, std::shared_ptr<Request>> requests;
-        QHash<QObject *, Async::Revision> revisions;
+        std::unordered_map<const void *, std::pair<muzaiten::native::AliveToken, Async::Revision>> revisions;
     };
     struct Lane {
-        QThread *thread = nullptr;
-        QObject *target = nullptr;
+        muzaiten::native::EventLoop loop;
+        std::jthread thread;
         Factory factory;
         std::unique_ptr<Stores> stores;
         bool failed = false;
     };
-    void assertOwner() const { Q_ASSERT(m_state->owner && m_state->owner->thread() == QThread::currentThread()); }
+    void assertOwner() const { Q_ASSERT(m_state->ownerTid == std::this_thread::get_id()); }
     std::shared_ptr<State> m_state;
     QVector<std::shared_ptr<Lane>> m_lanes;
     qsizetype m_nextLane = 0;

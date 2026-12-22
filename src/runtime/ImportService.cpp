@@ -1,11 +1,9 @@
 #include "runtime/ImportService.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "domain/DomainCoordinator.h"
 #include "mpd/MpdImportWorker.h"
 #include "playlist/PlaylistDropImportWorker.h"
 
-#include <QPointer>
-#include <QThread>
 #include <chrono>
 #include <condition_variable>
 #include <utility>
@@ -46,8 +44,8 @@ struct ImportService::DropRunner {
     std::jthread thread;
 };
 
-ImportService::ImportService(StoreFile databasePath, StoreFile playlistDatabasePath, bool selectedMpd, QObject *parent)
-    : QObject(parent), m_databasePath(std::move(databasePath)), m_legacyPlaylistDatabasePath(std::move(playlistDatabasePath)),
+ImportService::ImportService(StoreFile databasePath, StoreFile playlistDatabasePath, bool selectedMpd)
+    : m_databasePath(std::move(databasePath)), m_legacyPlaylistDatabasePath(std::move(playlistDatabasePath)),
       m_selectedMpd(selectedMpd) {}
 ImportService::~ImportService()
 {
@@ -74,18 +72,20 @@ bool ImportService::dropRunning() const { return m_dropRunner != nullptr; }
 bool ImportService::idle() const { return !mpdRunning() && !dropRunning(); }
 void ImportService::importMpd(MpdImportRequest request)
 {
-    if (m_stopping || mpdRunning()) { emit notice(QStringLiteral("MPD import is already running"),5000); return; }
-    if (request.musicDirectory.isEmpty()) { emit notice(QStringLiteral("Configure an MPD source first."),5000); return; }
+    if (m_stopping || mpdRunning()) { notice(QStringLiteral("MPD import is already running"),5000); return; }
+    if (request.musicDirectory.isEmpty()) { notice(QStringLiteral("Configure an MPD source first."),5000); return; }
     if (m_selectedMpd && !m_mpdOwner) {
-        emit mpdFinished(0, QStringLiteral("The selected MPD store is unavailable"), false);
+        mpdFinished(0, QStringLiteral("The selected MPD store is unavailable"), false);
         return;
     }
-    emit notice(QStringLiteral("Starting MPD import from %1:%2").arg(request.host).arg(request.port), 0);
+    notice(QStringLiteral("Starting MPD import from %1:%2").arg(request.host).arg(request.port), 0);
+    auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
+    const auto alive = m_alive.token();
     MpdImportWorker::Writer writer;
     if (m_mpdOwner) {
         // The transport thread waits for exactly one writer step. The
         // runtime event loop and the Core lane remain free between steps.
-        writer = [this, self = QPointer<ImportService>(this)](MpdCatalogue::Step step, const auto &cancelled, bool &more, QString &error) {
+        writer = [this, ownerLoop, alive](MpdCatalogue::Step step, const auto &cancelled, bool &more, QString &error) {
             using namespace muzaiten::domain;
             if (m_mpdStopping.load(std::memory_order_acquire) || (cancelled && cancelled->load(std::memory_order_acquire))) {
                 error = QStringLiteral("MPD import canceled");
@@ -114,8 +114,13 @@ void ImportService::importMpd(MpdImportRequest request)
                 }
             };
             auto guard = std::make_shared<CompletionGuard>(CompletionGuard{reply});
-            const bool queued = QMetaObject::invokeMethod(this, [this, self, reply, guard = std::move(guard), step = std::move(step), cancelled]() mutable {
-                if (!self || m_stopping || !m_mpdOwner) {
+            if (!alive.alive()) {
+                clearActive();
+                error = QStringLiteral("Could not reach the selected MPD writer");
+                return false;
+            }
+            ownerLoop->post([this, alive, reply, guard = std::move(guard), step = std::move(step), cancelled]() mutable {
+                if (!alive.alive() || m_stopping || !m_mpdOwner) {
                     reply->abort();
                     return;
                 }
@@ -128,12 +133,7 @@ void ImportService::importMpd(MpdImportRequest request)
                     reply->complete(std::unexpected(admitted.error()));
                     guard.reset();
                 }
-            }, Qt::QueuedConnection);
-            if (!queued) {
-                clearActive();
-                error = QStringLiteral("Could not reach the selected MPD writer");
-                return false;
-            }
+            });
             {
                 std::unique_lock lock(reply->mutex);
                 while (!reply->done) {
@@ -159,11 +159,9 @@ void ImportService::importMpd(MpdImportRequest request)
     auto worker = std::make_shared<MpdImportWorker>(m_databasePath, request.configPath, request.musicDirectory,
         request.host, request.port, request.timeoutMs, std::move(writer), std::move(request.password));
     m_mpdWorker = worker;
-    auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
-    const auto alive = m_alive.token();
     worker->progress.connect(alive, [this, ownerLoop, alive](int imported, int total) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, imported, total]() {
-            emit mpdProgress(imported, total);
+            mpdProgress(imported, total);
         });
     });
     auto finishedResult = std::make_shared<std::pair<int, QString>>();
@@ -184,7 +182,7 @@ void ImportService::importMpd(MpdImportRequest request)
                 m_mpdThread.join();
             }
             m_mpdWorker.reset();
-            emit mpdFinished(imported, error, cancelled);
+            mpdFinished(imported, error, cancelled);
             maybeStopped();
         });
     });
@@ -196,23 +194,23 @@ void ImportService::startDropWorker()
     runner->worker = std::make_unique<PlaylistDropImportWorker>(m_databasePath, m_legacyPlaylistDatabasePath);
     m_dropRunner = runner;
     m_dropWorker = runner->worker.get();
-    auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
     const auto alive = m_alive.token();
     m_dropWorker->playlistsCreated.connect(alive, [this, ownerLoop, alive](QVector<Playlist> playlists) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, playlists = std::move(playlists)]() mutable {
             for (const auto &playlist : playlists) m_importing.insert(playlist.id);
-            emit playlistsCreated(std::move(playlists));
+            playlistsCreated(std::move(playlists));
         });
     });
     m_dropWorker->itemsCommitted.connect(alive, [this, ownerLoop, alive](qint64 id, QVector<PlaylistItem> items) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, id, items = std::move(items)]() mutable {
-            if (m_importing.contains(id)) emit playlistItemsAppended(id, std::move(items));
+            if (m_importing.contains(id)) playlistItemsAppended(id, std::move(items));
         });
     });
     m_dropWorker->playlistFinished.connect(alive, [this, ownerLoop, alive](qint64 id) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, id]() {
             m_importing.remove(id);
-            emit playlistFinished(id);
+            playlistFinished(id);
         });
     });
     m_dropWorker->error.connect(alive, [this, ownerLoop, alive](const QString &message) {
@@ -260,10 +258,10 @@ void ImportService::finishDrops(bool interrupted)
     if (!interrupted && !m_stopping) {
         if (!m_pendingFiles.isEmpty()) { importDroppedFiles(std::exchange(m_pendingFiles,{})); return; }
     }
-    for (qint64 id : std::as_const(m_importing)) emit playlistFinished(id);
+    for (qint64 id : std::as_const(m_importing)) playlistFinished(id);
     m_importing.clear();
     m_pendingFiles.clear();
-    emit dropFinished(interrupted, std::exchange(m_dropError, {}));
+    dropFinished(interrupted, std::exchange(m_dropError, {}));
     m_dropRetiring = m_dropRunner != nullptr;
     m_dropWorker = nullptr;
     if (m_dropRunner != nullptr) {
@@ -278,7 +276,7 @@ void ImportService::stopPlaylistImport(qint64 id)
 {
     if (m_dropWorker) m_dropWorker->skipPlaylist(id);
     m_importing.remove(id);
-    emit playlistFinished(id);
+    playlistFinished(id);
 }
 void ImportService::cancelMpd()
 {
@@ -305,4 +303,4 @@ void ImportService::shutdown()
     }
     maybeStopped();
 }
-void ImportService::maybeStopped() { if (m_stopping && idle()) emit stopped(); }
+void ImportService::maybeStopped() { if (m_stopping && idle()) stopped(); }

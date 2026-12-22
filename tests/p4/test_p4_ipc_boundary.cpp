@@ -243,7 +243,7 @@ private:
     {
         bool done = false;
         QEventLoop loop;
-        client.barrier(&client, [&done, &loop] {
+        client.barrier(client.aliveToken(), [&done, &loop] {
             done = true;
             loop.quit();
         });
@@ -270,12 +270,12 @@ private slots:
 
         QString startupErr;
         QEventLoop startLoop;
-        connect(m_host.get(), &RuntimeHost::startupFailed, this,
+        auto failConn = m_host->startupFailed.connectScoped(
                 [&startupErr, &startLoop](const StartupStorage::Report &r) {
                     startupErr = r.summary();
                     startLoop.quit();
                 });
-        connect(m_client.get(), &CoreClient::ready, this, [&startLoop] { startLoop.quit(); });
+        auto readyConn = m_client->ready.connectScoped([&startLoop] { startLoop.quit(); });
 
         m_host->setClock(m_clock.monotonicProvider());
         m_host->setStoreGeneration(QStringLiteral("gen-ipc-1"));
@@ -300,7 +300,7 @@ private slots:
         if (m_host) {
             bool stopped = false;
             QEventLoop stopLoop;
-            connect(m_host.get(), &RuntimeHost::stopped, this, [&stopped, &stopLoop](bool) {
+            auto stopConn = m_host->stopped.connectScoped([&stopped, &stopLoop](bool) {
                 stopped = true;
                 stopLoop.quit();
             });
@@ -1598,7 +1598,7 @@ private slots:
             ++navigateCalls;
             return false;
         };
-        connect(&desktopCtl, &DesktopControl::shutdownRequested, this, [&] { ++shutdownCalls; });
+        auto shutdownConn = desktopCtl.shutdownRequested.connectScoped([&] { ++shutdownCalls; });
         QVERIFY(desktopCtl.listen());
 
         JsonLineClient ctlClient;

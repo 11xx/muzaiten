@@ -1,3 +1,4 @@
+#include "NativeSignalSpy.h"
 #include "RuntimeFixture.h"
 #include "app/LegacyConversion.h"
 #include "db/Database.h"
@@ -307,10 +308,10 @@ private slots:
                         qPrintable(liveRuntime.startupError()));
                     liveRuntime.client().post([](AppCore &core) { core.scheduleLegacyIdentityReconciliation(); });
                     QVERIFY(liveRuntime.drain());
-                    {
-                        std::unique_lock<std::mutex> lock(gateMutex);
-                        QVERIFY(gateCv.wait_for(lock, std::chrono::seconds(15), [&] { return hookEntered; }));
-                    }
+                    QTRY_VERIFY_WITH_TIMEOUT(([&] {
+                        std::lock_guard<std::mutex> lock(gateMutex);
+                        return hookEntered;
+                    }()), 15000);
 
                     // A concurrent saveScanRoot must block on the shared LibraryRootsLock while
                     // Core sits between final verification and tx.commit().
@@ -334,8 +335,8 @@ private slots:
                     // Trigger the AppCore root-update fence: it cancels the in-flight DomainRequest
                     // and waits for Core flush before allowing the root update to proceed.
                     std::atomic_bool fenceReady{false};
-                    QObject fenceContext;
-                    liveRuntime.client().beginLibraryRootsUpdate(&fenceContext, [&](bool ok) {
+                    muzaiten::native::AliveGuard fenceContext;
+                    liveRuntime.client().beginLibraryRootsUpdate(fenceContext.token(), [&](bool ok) {
                         if (ok) fenceReady.store(true, std::memory_order_release);
                     });
                     QTest::qWait(50);
@@ -416,10 +417,10 @@ private slots:
                         qPrintable(windowCloseRuntime.startupError()));
                     windowCloseRuntime.client().post([](AppCore &core) { core.scheduleLegacyIdentityReconciliation(); });
                     QVERIFY(windowCloseRuntime.drain());
-                    {
-                        std::unique_lock<std::mutex> lock(coreGateMutex);
-                        QVERIFY(coreGateCv.wait_for(lock, std::chrono::seconds(15), [&] { return coreHookEntered; }));
-                    }
+                    QTRY_VERIFY_WITH_TIMEOUT(([&] {
+                        std::lock_guard<std::mutex> lock(coreGateMutex);
+                        return coreHookEntered;
+                    }()), 15000);
 
                     const auto env = windowCloseRuntime.client().environment();
                     LibraryWriter writer({env.libraryPath, env.playlistPath, env.historyPath, env.featuresPath,
@@ -435,12 +436,12 @@ private slots:
                             releaseWriter = true;
                         }
                         writerGateCv.notify_all();
-                        QSignalSpy writerStopped(&writer, &LibraryWriter::stopped);
+                        muzaiten::test::NativeSignalSpy writerStopped(writer.stopped);
                         writer.stop();
                         QTRY_COMPARE_WITH_TIMEOUT(writerStopped.size(), 1, 10000);
                     });
 
-                    writer.write(nullptr, 1, LibraryWriter::Store::Library,
+                    writer.write({}, 1, LibraryWriter::Store::Library,
                         [&](LibraryWriter::Stores &, QString &) {
                             std::unique_lock<std::mutex> lock(writerGateMutex);
                             writerBlocked = true;
@@ -453,10 +454,10 @@ private slots:
                         QVERIFY(writerGateCv.wait_for(lock, std::chrono::seconds(10), [&] { return writerBlocked; }));
                     }
 
-                    auto simulatedWindow = std::make_unique<QObject>();
+                    auto simulatedWindow = std::make_unique<muzaiten::native::AliveGuard>();
                     std::atomic_bool uiCallbackRan{false};
                     windowCloseRuntime.client().updateLibraryRoots(writer, existingRoots, disabledRoots,
-                        /*fenceCore=*/true, simulatedWindow.get(),
+                        /*fenceCore=*/true, simulatedWindow->token(),
                         [&](Async::Result<bool>) { uiCallbackRan.store(true, std::memory_order_release); });
                     QTRY_VERIFY_WITH_TIMEOUT(windowCloseRuntime.core().libraryRootsUpdateActive(), 5000);
 
@@ -655,7 +656,7 @@ private slots:
         QVERIFY(runtime.drain());
         QTRY_VERIFY_WITH_TIMEOUT(runtime.core().legacyIdentityReconciliationIdle(), 15000);
         if (phase == u"scan"_s) {
-            QSignalSpy finished(&runtime.client(), &CoreClient::scanFinished);
+            muzaiten::test::NativeSignalSpy finished(runtime.client().scanFinished);
             runtime.client().post([root](AppCore &core) { core.scanService()->startScan(root); });
             QTRY_VERIFY_WITH_TIMEOUT(!finished.isEmpty() && runtime.core().scanService()->idle(), 15000);
             const auto outcome = finished.last().first().value<ScanOutcome>();
@@ -828,11 +829,11 @@ private slots:
                     QVERIFY(row.target.file != bound);
                 }
 
-                LibraryReader reader({env.libraryPath, env.playlistPath, env.historyPath, env.featuresPath}, selected, nullptr);
+                LibraryReader reader({env.libraryPath, env.playlistPath, env.historyPath, env.featuresPath}, selected);
                 std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> plSnap;
-                reader.corePlaylists(&reader, 1, std::nullopt, true, [&](auto reply) { plSnap = std::move(reply); });
+                reader.corePlaylists(reader.aliveToken(), 1, std::nullopt, true, [&](auto reply) { plSnap = std::move(reply); });
                 QTRY_VERIFY(plSnap.has_value());
-                QSignalSpy readerStopped(&reader, &LibraryReader::stopped);
+                muzaiten::test::NativeSignalSpy readerStopped(reader.stopped);
                 reader.stop();
                 QTRY_COMPARE_WITH_TIMEOUT(readerStopped.size(), 1, 10000);
                 QVERIFY(plSnap->ok());
@@ -878,11 +879,11 @@ private slots:
         QCOMPARE(keys[u"file_id"_s].toString(), available ? QString::fromStdString((**file).handle.file) : QString{});
 
         const auto &env = runtime.client().environment();
-        LibraryReader reader({env.libraryPath, env.playlistPath, env.historyPath, env.featuresPath}, selected, nullptr);
+        LibraryReader reader({env.libraryPath, env.playlistPath, env.historyPath, env.featuresPath}, selected);
         std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> snapshot;
-        reader.corePlaylists(&reader, 1, std::nullopt, true, [&](auto reply) { snapshot = std::move(reply); });
+        reader.corePlaylists(reader.aliveToken(), 1, std::nullopt, true, [&](auto reply) { snapshot = std::move(reply); });
         QTRY_VERIFY(snapshot.has_value());
-        QSignalSpy readerStopped(&reader, &LibraryReader::stopped);
+        muzaiten::test::NativeSignalSpy readerStopped(reader.stopped);
         reader.stop();
         QTRY_COMPARE_WITH_TIMEOUT(readerStopped.size(), 1, 10000);
         QVERIFY(snapshot->ok());

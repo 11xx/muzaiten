@@ -4,14 +4,16 @@
 // AudioDeviceControl's tooling seam: no pw-dump or wpctl runs, and a profile
 // switch is only recorded, so no real card is ever touched.
 
+#include "native/EventLoop.h"
 #include "playback/AudioDeviceControl.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QThread>
-#include <QTimer>
 #include <QVector>
+
+#include <chrono>
 
 struct FakeCard {
     int pwId = 0;
@@ -39,17 +41,20 @@ public:
                 profileSwitches.append({pwId, profileIndex});
                 return true;
             },
-            [this](QObject *context, std::function<void(std::optional<QByteArray>)> done) {
+            [this](muzaiten::native::AliveToken context, std::function<void(std::optional<QByteArray>)> done) {
                 if (readDelayMs < 0) {
                     ++dumps;
                     done(QJsonDocument(snapshot()).toJson(QJsonDocument::Compact));
                     return;
                 }
                 // The graph as it is when the delayed answer arrives.
-                QTimer::singleShot(readDelayMs, context, [this, done = std::move(done)]() {
-                    ++dumps;
-                    done(QJsonDocument(snapshot()).toJson(QJsonDocument::Compact));
-                });
+                auto &loop = muzaiten::native::EventLoop::requireCurrent();
+                loop.scheduleAfter(std::chrono::milliseconds(readDelayMs),
+                    [this, context = std::move(context), done = std::move(done)]() {
+                        if (context.valid() && !context.alive()) return;
+                        ++dumps;
+                        done(QJsonDocument(snapshot()).toJson(QJsonDocument::Compact));
+                    });
             },
         });
     }

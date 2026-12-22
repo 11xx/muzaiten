@@ -85,5 +85,3 @@ struct PlaybackImage {
     QString connectionId;
 };
 }
-Q_DECLARE_METATYPE(ExtensionArtwork::RouteImage)
-Q_DECLARE_METATYPE(ExtensionArtwork::PlaybackImage)

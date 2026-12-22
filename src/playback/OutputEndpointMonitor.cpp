@@ -1,6 +1,6 @@
 #include "playback/OutputEndpointMonitor.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "core/ThreadGuard.h"
 #include "playback/AudioDeviceControl.h"
 #include "playback/GStreamerInit.h"
@@ -61,7 +61,7 @@ GstDeviceProvider *makeProvider(const QString &sinkFactory)
 } // namespace
 
 OutputEndpointMonitor::OutputEndpointMonitor(muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
 {
 }
 

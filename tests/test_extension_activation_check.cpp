@@ -203,7 +203,7 @@ public:
             QTimer flushTimeout;
             flushTimeout.setSingleShot(true);
             QObject::connect(&flushTimeout, &QTimer::timeout, &flushLoop, &QEventLoop::quit);
-            mirror->flush(QCoreApplication::instance(), [&](bool result) {
+            mirror->flush({}, [&](bool result) {
                 flushed = result;
                 flushLoop.quit();
             });

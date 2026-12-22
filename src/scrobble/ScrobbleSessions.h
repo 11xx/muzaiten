@@ -94,4 +94,3 @@ struct ScrobbleRemovalStatus {
     ScrobbleSessions::Result credential = ScrobbleSessions::Result::Ok;
 };
 
-Q_DECLARE_METATYPE(ScrobbleRemovalStatus)

@@ -527,7 +527,8 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
 
-        const QPointer<RuntimeIpcV2> guard(this);
+        auto *ownerLoop = m_loop;
+        const auto alive = m_alive.token();
         const quint64 generation = m_artworkGeneration;
         auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
         const std::string dirStd = directory.toUtf8().toStdString();
@@ -537,48 +538,47 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
         ensureArtworkStore()->resolveLocalAsync(
             dirStd, pathStd,
             tier, allowNowPlaying1024, priority, forceCheck, readBytes,
-            [guard, sharedReply, negKey, delivery, isCurrentTrack, currentIdentity, generation, legacyDedupKey,
+            [this, ownerLoop, alive, sharedReply, negKey, delivery, isCurrentTrack, currentIdentity, generation, legacyDedupKey,
              path, pathStd, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024, priority,
              forceCheck, readBytes, isCoreFallbackLocal, corePaletteHex, corePlaceholderHex](
                 muzaiten::artwork::ResolveResult res) mutable {
-                if (!guard) return;
-                QMetaObject::invokeMethod(
-                    guard.data(),
-                    [guard, sharedReply, negKey, delivery, isCurrentTrack, currentIdentity, generation, legacyDedupKey,
+                if (!alive.alive()) return;
+                muzaiten::native::postGuarded(
+                    *ownerLoop, alive,
+                    [this, ownerLoop, alive, sharedReply, negKey, delivery, isCurrentTrack, currentIdentity, generation, legacyDedupKey,
                      path, pathStd, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024, priority,
                      forceCheck, readBytes, isCoreFallbackLocal, corePaletteHex, corePlaceholderHex,
                      res = std::move(res)]() mutable {
-                        if (!guard) return;
-                        guard->releaseLegacyArtworkDedupKey(legacyDedupKey);
-                        if (guard->m_shuttingDown || !*sharedReply) return;
+                        releaseLegacyArtworkDedupKey(legacyDedupKey);
+                        if (m_shuttingDown || !*sharedReply) return;
                         if (res.status == muzaiten::artwork::ResolveStatus::Ready) {
-                            guard->m_localArtworkMisses.remove(negKey);
+                            m_localArtworkMisses.remove(negKey);
                             QString cacheKey;
                             QString materializedPath;
-                            QJsonObject payload = guard->buildArtworkStoreReply(
+                            QJsonObject payload = buildArtworkStoreReply(
                                 res, delivery, isCurrentTrack, currentIdentity, &cacheKey, &materializedPath);
                             if (!corePaletteHex.isEmpty()) payload.insert(QStringLiteral("palette"), corePaletteHex);
                             if (!corePlaceholderHex.isEmpty()) payload.insert(QStringLiteral("placeholder"), corePlaceholderHex);
                             (*sharedReply)(payload);
                             if (!payload.contains(QStringLiteral("error")) && res.newlyMaterialized) {
-                                guard->publishArtworkUpdatedEvent(
+                                publishArtworkUpdatedEvent(
                                     cacheKey, materializedPath, /*invalidated=*/false,
                                     QString::fromStdString(res.contentId), res.tier);
                             }
-                            if (generation == guard->m_artworkGeneration && !isCoreFallbackLocal)
-                                guard->reconcileLocalArtwork({}, path, res.contentId, tier, &res);
+                            if (generation == m_artworkGeneration && !isCoreFallbackLocal)
+                                reconcileLocalArtwork({}, path, res.contentId, tier, &res);
                             return;
                         }
                         const bool definitive = (res.status == muzaiten::artwork::ResolveStatus::DefinitiveMissing);
-                        if (definitive && generation == guard->m_artworkGeneration) {
-                            guard->rememberLocalArtworkMiss(negKey);
+                        if (definitive && generation == m_artworkGeneration) {
+                            rememberLocalArtworkMiss(negKey);
                         }
                         QString pal = corePaletteHex;
                         QString ph = corePlaceholderHex;
                         QString fallbackContentId;
                         if (definitive && !isCoreFallbackLocal
                             && (!recordingId.isEmpty() || !releaseId.isEmpty())) {
-                            const CoreArtworkLookup coreLookup = guard->resolveArtworkViaCore(
+                            const CoreArtworkLookup coreLookup = resolveArtworkViaCore(
                                 nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024,
                                 /*hintsOnly=*/false, /*allowLowerTierFallback=*/true);
                             if (!coreLookup.paletteHex.isEmpty()) pal = coreLookup.paletteHex;
@@ -587,7 +587,7 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
                             if (coreLookup.warmHit.hit) {
                                 const std::pair<std::string, int> touchPair{
                                     coreLookup.warmHit.contentId, coreLookup.warmHit.tier};
-                                guard->ensureArtworkStore()->touchRenditions(
+                                ensureArtworkStore()->touchRenditions(
                                     std::span<const std::pair<std::string, int>>(&touchPair, 1),
                                     coreLookup.warmHitIsExtension);
                                 muzaiten::artwork::ResolveResult r;
@@ -606,7 +606,7 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
                                                        reinterpret_cast<const std::uint8_t *>(raw->data()) + raw->size());
                                     }
                                 }
-                                QJsonObject payload = guard->buildArtworkStoreReply(
+                                QJsonObject payload = buildArtworkStoreReply(
                                     r, delivery, isCurrentTrack, currentIdentity);
                                 if (!pal.isEmpty()) payload.insert(QStringLiteral("palette"), pal);
                                 if (!ph.isEmpty()) payload.insert(QStringLiteral("placeholder"), ph);
@@ -617,29 +617,28 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
                                 const QString fbDir = absoluteParentDirQ(coreLookup.fallbackLocalPath);
                                 const QString fbNegKey = localArtworkNegativeKey(
                                     fbDir, coreLookup.fallbackLocalPath, tier);
-                                if (!guard->localArtworkMissCurrent(fbNegKey, fbDir, coreLookup.fallbackLocalPath)) {
+                                if (!localArtworkMissCurrent(fbNegKey, fbDir, coreLookup.fallbackLocalPath)) {
                                     const std::string fbDirStd = fbDir.toUtf8().toStdString();
                                     const std::string fbPathStd = coreLookup.fallbackLocalPath.toUtf8().toStdString();
                                     const std::string fbDedupKey = muzaiten::artwork::ArtworkStore::localJobKey(
                                         fbDirStd, fbPathStd, tier);
-                                    guard->trackLegacyArtworkDedupKey(fbDedupKey);
-                                    guard->ensureArtworkStore()->resolveLocalAsync(
+                                    trackLegacyArtworkDedupKey(fbDedupKey);
+                                    ensureArtworkStore()->resolveLocalAsync(
                                         fbDirStd, fbPathStd,
                                         tier, allowNowPlaying1024, priority, /*forceCheck=*/false, readBytes,
-                                        [guard, sharedReply, fbNegKey, delivery, isCurrentTrack, currentIdentity,
+                                        [this, ownerLoop, alive, sharedReply, fbNegKey, delivery, isCurrentTrack, currentIdentity,
                                          generation, fbDedupKey, pal, ph](muzaiten::artwork::ResolveResult fbRes) mutable {
-                                            if (!guard) return;
-                                            QMetaObject::invokeMethod(
-                                                guard.data(),
-                                                [guard, sharedReply, fbNegKey, delivery, isCurrentTrack, currentIdentity,
+                                            if (!alive.alive()) return;
+                                            muzaiten::native::postGuarded(
+                                                *ownerLoop, alive,
+                                                [this, sharedReply, fbNegKey, delivery, isCurrentTrack, currentIdentity,
                                                  generation, fbDedupKey, pal, ph,
                                                  fbRes = std::move(fbRes)]() mutable {
-                                                    if (!guard) return;
-                                                    guard->releaseLegacyArtworkDedupKey(fbDedupKey);
-                                                    if (guard->m_shuttingDown || !*sharedReply) return;
+                                                    releaseLegacyArtworkDedupKey(fbDedupKey);
+                                                    if (m_shuttingDown || !*sharedReply) return;
                                                     if (fbRes.status == muzaiten::artwork::ResolveStatus::Ready) {
-                                                        guard->m_localArtworkMisses.remove(fbNegKey);
-                                                        QJsonObject payload = guard->buildArtworkStoreReply(
+                                                        m_localArtworkMisses.remove(fbNegKey);
+                                                        QJsonObject payload = buildArtworkStoreReply(
                                                             fbRes, delivery, isCurrentTrack, currentIdentity);
                                                         if (!pal.isEmpty()) payload.insert(QStringLiteral("palette"), pal);
                                                         if (!ph.isEmpty()) payload.insert(QStringLiteral("placeholder"), ph);
@@ -647,18 +646,17 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
                                                         return;
                                                     }
                                                     if (fbRes.status == muzaiten::artwork::ResolveStatus::DefinitiveMissing
-                                                        && generation == guard->m_artworkGeneration) {
-                                                        guard->rememberLocalArtworkMiss(fbNegKey);
+                                                        && generation == m_artworkGeneration) {
+                                                        rememberLocalArtworkMiss(fbNegKey);
                                                     }
-                                                    QJsonObject missPayload = guard->buildArtworkMissReply(
+                                                    QJsonObject missPayload = buildArtworkMissReply(
                                                         QStringLiteral("definitive_missing"),
-                                                        isCurrentTrack && generation == guard->m_artworkGeneration,
+                                                        isCurrentTrack && generation == m_artworkGeneration,
                                                         currentIdentity);
                                                     if (!pal.isEmpty()) missPayload.insert(QStringLiteral("palette"), pal);
                                                     if (!ph.isEmpty()) missPayload.insert(QStringLiteral("placeholder"), ph);
                                                     (*sharedReply)(missPayload);
-                                                },
-                                                Qt::QueuedConnection);
+                                                });
                                         });
                                     return;
                                 }
@@ -667,14 +665,13 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
                         const QString missStatus = definitive
                             ? QStringLiteral("definitive_missing")
                             : QStringLiteral("transient_missing");
-                        QJsonObject missPayload = guard->buildArtworkMissReply(
-                            missStatus, isCurrentTrack && generation == guard->m_artworkGeneration, currentIdentity);
+                        QJsonObject missPayload = buildArtworkMissReply(
+                            missStatus, isCurrentTrack && generation == m_artworkGeneration, currentIdentity);
                         if (!pal.isEmpty()) missPayload.insert(QStringLiteral("palette"), pal);
                         if (!ph.isEmpty()) missPayload.insert(QStringLiteral("placeholder"), ph);
                         if (!fallbackContentId.isEmpty()) missPayload.insert(QStringLiteral("content_id"), fallbackContentId);
                         (*sharedReply)(missPayload);
-                    },
-                    Qt::QueuedConnection);
+                    });
             });
         return {};
     }
@@ -1120,7 +1117,7 @@ void RuntimeIpcV2::failCatalogueArtworkForRoute(const QString &routeId)
         }
     }
     if (!m_queuedCatalogueArtwork.isEmpty()) {
-        QTimer::singleShot(0, this, &RuntimeIpcV2::pumpQueuedCatalogueArtwork);
+        muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this]() { pumpQueuedCatalogueArtwork(); });
     }
 }
 
@@ -1134,7 +1131,8 @@ void RuntimeIpcV2::ingestExtensionArtworkBytes(PendingExtensionArtworkRequest re
         return;
     }
 
-    const QPointer<RuntimeIpcV2> guard(this);
+    auto *ownerLoop = m_loop;
+    const auto alive = m_alive.token();
     const bool readBytes = (req.delivery == QLatin1String("base64"));
     auto sharedReq = std::make_shared<PendingExtensionArtworkRequest>(std::move(req));
     const std::string shaStd = verifiedSha256Hex.toUtf8().toStdString();
@@ -1152,33 +1150,32 @@ void RuntimeIpcV2::ingestExtensionArtworkBytes(PendingExtensionArtworkRequest re
         {}, {}, {}, std::move(encodedBytes),
         shaStd,
         sharedReq->tier, sharedReq->allowNowPlaying1024, sharedReq->priority, readBytes,
-        [guard, sharedReq, trackLegacy, ingestDedupKey, rawForSigning, encodedSize](muzaiten::artwork::ResolveResult res) mutable {
-            if (!guard) return;
-            QMetaObject::invokeMethod(
-                guard.data(),
-                [guard, sharedReq, trackLegacy, ingestDedupKey, rawForSigning, encodedSize, res = std::move(res)]() mutable {
-                    if (!guard) return;
-                    if (trackLegacy) guard->releaseLegacyArtworkDedupKey(ingestDedupKey);
-                    if (guard->m_shuttingDown || !sharedReq->reply || !guard->checkArtworkRequest(*sharedReq)) return;
+        [this, ownerLoop, alive, sharedReq, trackLegacy, ingestDedupKey, rawForSigning, encodedSize](muzaiten::artwork::ResolveResult res) mutable {
+            if (!alive.alive()) return;
+            muzaiten::native::postGuarded(
+                *ownerLoop, alive,
+                [this, sharedReq, trackLegacy, ingestDedupKey, rawForSigning, encodedSize, res = std::move(res)]() mutable {
+                    if (trackLegacy) releaseLegacyArtworkDedupKey(ingestDedupKey);
+                    if (m_shuttingDown || !sharedReq->reply || !checkArtworkRequest(*sharedReq)) return;
                     if (res.status == muzaiten::artwork::ResolveStatus::Ready) {
                         auto &accepted = *sharedReq;
                         if (accepted.version && accepted.version->publishedTier > accepted.tier) {
-                            accepted.reply(guard->buildArtworkMissReply(QStringLiteral("superseded"), false, {}));
+                            accepted.reply(buildArtworkMissReply(QStringLiteral("superseded"), false, {}));
                             return;
                         }
                         if (accepted.version) accepted.version->publishedTier = accepted.tier;
-                        guard->m_extensionArtworkMisses.remove(accepted.negativeCacheKey);
-                        guard->ensureArtworkStore()->publishExtension(
+                        m_extensionArtworkMisses.remove(accepted.negativeCacheKey);
+                        ensureArtworkStore()->publishExtension(
                             {accepted.extensionId.toStdString(), accepted.subjectConnectionId.toStdString(),
                              accepted.subjectUri.toStdString(), accepted.artworkRef.toStdString(), {}, accepted.subjectProvisional},
                             res.contentId, std::clamp(accepted.tier, 256, 1200), accepted.forceCheck);
                         if (!accepted.subjectUri.isEmpty() && !accepted.artworkRef.isEmpty()
                             && (accepted.artworkRef != accepted.requestedRef || accepted.subjectProvisional != accepted.requestedProvisional)) {
-                            guard->m_core.healExtensionTrackArtworkRef(
+                            m_core.healExtensionTrackArtworkRef(
                                 accepted.subjectUri, accepted.extensionId, accepted.subjectConnectionId, accepted.artworkRef,
                                 {}, accepted.subjectProvisional, accepted.requestedRef, accepted.subjectConnectionId.isEmpty());
                         }
-                        if (guard->m_telemetry.enabled()) {
+                        if (m_telemetry.enabled()) {
                             muzaiten::runtime::ArtworkTelemetryEvent ev;
                             ev.event = QStringLiteral("ingest");
                             ev.subjectKey = !sharedReq->syncKey.isEmpty()
@@ -1188,17 +1185,17 @@ void RuntimeIpcV2::ingestExtensionArtworkBytes(PendingExtensionArtworkRequest re
                             ev.reasonCode = QStringLiteral("ready_direct_ext_alias");
                             ev.source = QStringLiteral("extension");
                             ev.extensionId = sharedReq->extensionId;
-                            ev.accountHash = guard->m_telemetry.hashAccountId(sharedReq->connectionId);
+                            ev.accountHash = m_telemetry.hashAccountId(sharedReq->connectionId);
                             ev.tier = sharedReq->tier;
                             ev.deliveredTier = res.tier;
                             ev.forceCheck = sharedReq->forceCheck;
                             ev.bytes = encodedSize;
                             ev.clientId = static_cast<qint64>(sharedReq->syncClientId);
-                            guard->m_telemetry.emitEvent(std::move(ev));
+                            m_telemetry.emitEvent(std::move(ev));
                         }
                         QString cacheKey;
                         QString materializedPath;
-                        QJsonObject payload = guard->buildArtworkStoreReply(
+                        QJsonObject payload = buildArtworkStoreReply(
                             res, sharedReq->delivery, sharedReq->isCurrentTrack,
                             sharedReq->currentTrackIdentity, &cacheKey, &materializedPath);
                         if (!sharedReq->corePaletteHex.isEmpty()) {
@@ -1209,17 +1206,17 @@ void RuntimeIpcV2::ingestExtensionArtworkBytes(PendingExtensionArtworkRequest re
                         }
                         sharedReq->reply(payload);
                         if (sharedReq->syncClientId == 0 && !payload.contains(QStringLiteral("error")) && res.newlyMaterialized) {
-                            guard->publishArtworkUpdatedEvent(
+                            publishArtworkUpdatedEvent(
                                 cacheKey, materializedPath, /*invalidated=*/false,
                                 QString::fromStdString(res.contentId), res.tier);
                         }
-                        guard->acceptExtensionArtwork(*sharedReq, res.contentId, rawForSigning);
+                        acceptExtensionArtwork(*sharedReq, res.contentId, rawForSigning);
                         return;
                     }
                     const QString missStatus = (res.status == muzaiten::artwork::ResolveStatus::Superseded)
                         ? QStringLiteral("superseded")
                         : QStringLiteral("transient_missing");
-                    if (guard->m_telemetry.enabled()) {
+                    if (m_telemetry.enabled()) {
                         muzaiten::runtime::ArtworkTelemetryEvent ev;
                         ev.event = QStringLiteral("ingest");
                         ev.subjectKey = !sharedReq->syncKey.isEmpty()
@@ -1231,14 +1228,14 @@ void RuntimeIpcV2::ingestExtensionArtworkBytes(PendingExtensionArtworkRequest re
                         ev.reasonCode = QStringLiteral("miss_not_in_store_fetchable");
                         ev.source = QStringLiteral("extension");
                         ev.extensionId = sharedReq->extensionId;
-                        ev.accountHash = guard->m_telemetry.hashAccountId(sharedReq->connectionId);
+                        ev.accountHash = m_telemetry.hashAccountId(sharedReq->connectionId);
                         ev.tier = sharedReq->tier;
                         ev.forceCheck = sharedReq->forceCheck;
                         ev.bytes = encodedSize;
                         ev.clientId = static_cast<qint64>(sharedReq->syncClientId);
-                        guard->m_telemetry.emitEvent(std::move(ev));
+                        m_telemetry.emitEvent(std::move(ev));
                     }
-                    QJsonObject missPayload = guard->buildArtworkMissReply(missStatus, false, {});
+                    QJsonObject missPayload = buildArtworkMissReply(missStatus, false, {});
                     if (!sharedReq->corePaletteHex.isEmpty()) {
                         missPayload.insert(QStringLiteral("palette"), sharedReq->corePaletteHex);
                     }
@@ -1246,8 +1243,7 @@ void RuntimeIpcV2::ingestExtensionArtworkBytes(PendingExtensionArtworkRequest re
                         missPayload.insert(QStringLiteral("placeholder"), sharedReq->corePlaceholderHex);
                     }
                     sharedReq->reply(missPayload);
-                },
-                Qt::QueuedConnection);
+                });
         });
     if (sharedReq->flight) sharedReq->flight->storeJobId = ingestJobId;
 }
@@ -1264,7 +1260,7 @@ void RuntimeIpcV2::onCatalogueArtworkUpdated(ExtensionArtwork::RouteImage update
     auto req = std::move(it.value());
     m_activeCatalogueArtwork.erase(it);
     if (!m_queuedCatalogueArtwork.isEmpty()) {
-        QTimer::singleShot(0, this, &RuntimeIpcV2::pumpQueuedCatalogueArtwork);
+        muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this]() { pumpQueuedCatalogueArtwork(); });
     }
     if (m_shuttingDown || !req.reply || !checkArtworkRequest(req)) return;
 
@@ -1309,7 +1305,7 @@ Async::RequestId RuntimeIpcV2::resolveExtensionArtworkViaHelper(PendingExtension
         }
         return 0;
     }
-    const QPointer<RuntimeIpcV2> guard(this);
+    const auto alive = m_alive.token();
     const quint64 generation = m_artworkGeneration;
     const QString extId = req.extensionId;
     const QString connId = req.connectionId;
@@ -1320,12 +1316,12 @@ Async::RequestId RuntimeIpcV2::resolveExtensionArtworkViaHelper(PendingExtension
     const bool highPriority = (req.priority == muzaiten::artwork::Priority::Critical || req.isCurrentTrack);
     const bool isAccountAvatar = req.isAccountAvatar;
     markArtworkDispatch(req.flight);
-    auto onVerified = [guard, generation, req = std::move(req)](ExtensionArtwork::VerifiedBytes verified, QString errorCode) mutable {
-            if (!guard || guard->m_shuttingDown || !req.reply) return;
-            if (!guard->checkArtworkRequest(req)) return;
+    auto onVerified = [this, alive, generation, req = std::move(req)](ExtensionArtwork::VerifiedBytes verified, QString errorCode) mutable {
+            if (!alive.alive() || m_shuttingDown || !req.reply) return;
+            if (!checkArtworkRequest(req)) return;
             if (verified.encoded.isEmpty()) {
                 if (errorCode == QLatin1String("superseded")) {
-                    req.reply(guard->buildArtworkMissReply(QStringLiteral("superseded"), false, {}));
+                    req.reply(buildArtworkMissReply(QStringLiteral("superseded"), false, {}));
                     return;
                 }
                 const bool deadRefError = (errorCode == QLatin1String("unknown_item")
@@ -1333,20 +1329,20 @@ Async::RequestId RuntimeIpcV2::resolveExtensionArtworkViaHelper(PendingExtension
                                            || errorCode == QLatin1String("not-found")
                                            || errorCode == QLatin1String("no_artwork"));
                 if (deadRefError && !req.isAccountAvatar && !req.subjectUri.isEmpty() && !req.artworkRef.isEmpty()
-                    && generation == guard->m_artworkGeneration) {
-                    guard->m_core.markExtensionTrackArtworkRefDead(
+                    && generation == m_artworkGeneration) {
+                    m_core.markExtensionTrackArtworkRefDead(
                         req.subjectUri, req.extensionId, req.subjectConnectionId, req.artworkRef);
                 }
                 const bool definitive = (errorCode == QLatin1String("not_found")
                                          || errorCode == QLatin1String("not-found")
                                          || errorCode == QLatin1String("no_artwork")
                                          || errorCode == QLatin1String("invalid_ref"));
-                if (definitive && generation == guard->m_artworkGeneration) {
-                    guard->rememberExtensionArtworkMiss(req.negativeCacheKey);
+                if (definitive && generation == m_artworkGeneration) {
+                    rememberExtensionArtworkMiss(req.negativeCacheKey);
                 }
-                req.reply(guard->buildArtworkMissReply(
+                req.reply(buildArtworkMissReply(
                     definitive ? QStringLiteral("definitive_missing") : QStringLiteral("transient_missing"),
-                    req.isCurrentTrack && generation == guard->m_artworkGeneration,
+                    req.isCurrentTrack && generation == m_artworkGeneration,
                     req.currentTrackIdentity));
                 return;
             }
@@ -1360,7 +1356,7 @@ Async::RequestId RuntimeIpcV2::resolveExtensionArtworkViaHelper(PendingExtension
                 || (req.subjectProvisional && effectiveRef == req.artworkRef);
             req.artworkRef = effectiveRef;
             req.subjectProvisional = effectiveProvisional;
-            guard->ingestExtensionArtworkBytes(std::move(req), std::move(raw), shaHex);
+            ingestExtensionArtworkBytes(std::move(req), std::move(raw), shaHex);
         };
     if (isAccountAvatar) {
         return m_core.m_extensions->requestAccountAvatarBytes(
@@ -1419,15 +1415,10 @@ bool RuntimeIpcV2::hasPendingOrActiveHighPriorityArtworkSync() const
 void RuntimeIpcV2::syncArtworkSyncDwellTimer(qint64 delayMs)
 {
     if (m_shuttingDown || delayMs <= 0) {
-        if (m_artworkSyncDwellTimer) m_artworkSyncDwellTimer->stop();
+        m_artworkSyncDwellTimer.stop();
         return;
     }
-    if (!m_artworkSyncDwellTimer) {
-        m_artworkSyncDwellTimer = new QTimer(this);
-        m_artworkSyncDwellTimer->setSingleShot(true);
-        connect(m_artworkSyncDwellTimer, &QTimer::timeout, this, &RuntimeIpcV2::pumpArtworkSyncAdmissions);
-    }
-    m_artworkSyncDwellTimer->start(static_cast<int>(delayMs));
+    m_artworkSyncDwellTimer.start(static_cast<int>(delayMs));
 }
 
 void RuntimeIpcV2::markArtworkDispatch(const Flight &flight)
@@ -1476,14 +1467,8 @@ void RuntimeIpcV2::enqueueArtworkReadyItem(quint64 clientId, QJsonObject item)
         clientIt->readyQueue.push_back(std::move(item));
     }
 
-    if (m_artworkReadyCoalesceTimer == nullptr) {
-        m_artworkReadyCoalesceTimer = new QTimer(this);
-        m_artworkReadyCoalesceTimer->setSingleShot(true);
-        m_artworkReadyCoalesceTimer->setInterval(kArtworkReadyCoalesceMs);
-        connect(m_artworkReadyCoalesceTimer, &QTimer::timeout, this, &RuntimeIpcV2::flushArtworkReadyQueues);
-    }
-    if (!m_artworkReadyCoalesceTimer->isActive()) {
-        m_artworkReadyCoalesceTimer->start(kArtworkReadyCoalesceMs);
+    if (!m_artworkReadyCoalesceTimer.isActive()) {
+        m_artworkReadyCoalesceTimer.start(kArtworkReadyCoalesceMs);
     }
 }
 
@@ -1584,13 +1569,8 @@ void RuntimeIpcV2::flushArtworkReadyQueues()
         }
     }
     if (anyPending) {
-        if (m_artworkReadyCoalesceTimer == nullptr) {
-            m_artworkReadyCoalesceTimer = new QTimer(this);
-            m_artworkReadyCoalesceTimer->setSingleShot(true);
-            connect(m_artworkReadyCoalesceTimer, &QTimer::timeout, this, &RuntimeIpcV2::flushArtworkReadyQueues);
-        }
-        if (!m_artworkReadyCoalesceTimer->isActive()) {
-            m_artworkReadyCoalesceTimer->start(50);
+        if (!m_artworkReadyCoalesceTimer.isActive()) {
+            m_artworkReadyCoalesceTimer.start(50);
         }
     }
 }
@@ -1611,7 +1591,7 @@ void RuntimeIpcV2::onArtworkSyncJobCompleted(const Flight &flight, const QJsonOb
         }
     }
     // A route can fail synchronously inside the catalogue pump.
-    QTimer::singleShot(0, this, &RuntimeIpcV2::pumpArtworkSyncAdmissions);
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this]() { pumpArtworkSyncAdmissions(); });
 }
 
 void RuntimeIpcV2::invalidateArtworkSync()
@@ -1749,7 +1729,8 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
         ev.clientId = static_cast<qint64>(clientId);
         m_telemetry.emitEvent(std::move(ev));
     }
-    const QPointer<RuntimeIpcV2> guard(this);
+    auto *ownerLoop = m_loop;
+    const auto alive = m_alive.token();
     const quint64 generation = m_artworkGeneration;
 
     if (item.source == QLatin1String("local")) {
@@ -1774,48 +1755,48 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
             item.directory.toUtf8().toStdString(),
             audioPathStd,
             tier, allowNowPlaying1024, priority, forceCheck, /*readBytes=*/false,
-            [guard, flight, key, negKey, isCurrentTrack, currentIdentity, generation,
+            [this, ownerLoop, alive, flight, key, negKey, isCurrentTrack, currentIdentity, generation,
              originalFilePath, audioPathStd, recordingId, releaseId, preferRelease, tier,
              allowNowPlaying1024, priority, forceCheck, isCoreFallbackLocal,
              corePaletteHex, corePlaceholderHex](
                 muzaiten::artwork::ResolveResult res) mutable {
-                if (!guard) return;
-                QMetaObject::invokeMethod(
-                    guard.data(),
-                    [guard, flight, key, negKey, isCurrentTrack, currentIdentity, generation,
+                if (!alive.alive()) return;
+                muzaiten::native::postGuarded(
+                    *ownerLoop, alive,
+                    [this, ownerLoop, alive, flight, key, negKey, isCurrentTrack, currentIdentity, generation,
                      originalFilePath, audioPathStd, recordingId, releaseId, preferRelease, tier,
                      allowNowPlaying1024, priority, forceCheck, isCoreFallbackLocal,
                      corePaletteHex, corePlaceholderHex,
                      res = std::move(res)]() mutable {
-                        if (!guard || guard->m_shuttingDown || !flight->wanted) return;
+                        if (m_shuttingDown || !flight->wanted) return;
                         if (res.status == muzaiten::artwork::ResolveStatus::Ready) {
-                            guard->m_localArtworkMisses.remove(negKey);
+                            m_localArtworkMisses.remove(negKey);
                             const QString path = QString::fromUtf8(res.path.data(), static_cast<qsizetype>(res.path.size()));
                             const QString contentId = QString::fromStdString(res.contentId);
-                            if (isCurrentTrack && generation == guard->m_artworkGeneration && guard->m_core.m_player
-                                && currentIdentity == artworkKeyForTrack(guard->m_core.m_player->currentTrack())) {
-                                guard->m_currentArtworkTrackIdentity = currentIdentity;
-                                guard->m_currentArtworkKey = contentId + QLatin1Char('-') + QString::number(res.tier);
-                                guard->m_currentArtworkPath = path;
+                            if (isCurrentTrack && generation == m_artworkGeneration && m_core.m_player
+                                && currentIdentity == artworkKeyForTrack(m_core.m_player->currentTrack())) {
+                                m_currentArtworkTrackIdentity = currentIdentity;
+                                m_currentArtworkKey = contentId + QLatin1Char('-') + QString::number(res.tier);
+                                m_currentArtworkPath = path;
                             }
-                            guard->onArtworkSyncJobCompleted(
+                            onArtworkSyncJobCompleted(
                                 flight,
                                 buildArtworkSyncResultObject(key, QStringLiteral("ready"), path, contentId,
                                                              res.tier, res.opaque, res.avgRgb,
                                                              corePaletteHex, corePlaceholderHex));
-                            if (generation == guard->m_artworkGeneration && !isCoreFallbackLocal)
-                                guard->reconcileLocalArtwork({}, originalFilePath, res.contentId, tier, &res);
+                            if (generation == m_artworkGeneration && !isCoreFallbackLocal)
+                                reconcileLocalArtwork({}, originalFilePath, res.contentId, tier, &res);
                             return;
                         }
                         if (res.status == muzaiten::artwork::ResolveStatus::Superseded) {
-                            guard->onArtworkSyncJobCompleted(
+                            onArtworkSyncJobCompleted(
                                 flight,
                                 buildArtworkSyncResultObject(key, QStringLiteral("superseded"), {}, {}, 0, true, std::nullopt));
                             return;
                         }
                         const bool definitive = (res.status == muzaiten::artwork::ResolveStatus::DefinitiveMissing);
-                        if (definitive && generation == guard->m_artworkGeneration) {
-                            guard->rememberLocalArtworkMiss(negKey);
+                        if (definitive && generation == m_artworkGeneration) {
+                            rememberLocalArtworkMiss(negKey);
                         }
                         QString pal = corePaletteHex;
                         QString ph = corePlaceholderHex;
@@ -1823,7 +1804,7 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
                         // Only after local decode completes definitive-missing may we fall back to Core.
                         if (definitive && !isCoreFallbackLocal
                             && (!recordingId.isEmpty() || !releaseId.isEmpty())) {
-                            const CoreArtworkLookup coreLookup = guard->resolveArtworkViaCore(
+                            const CoreArtworkLookup coreLookup = resolveArtworkViaCore(
                                 nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024,
                                 /*hintsOnly=*/false, /*allowLowerTierFallback=*/true);
                             if (!coreLookup.paletteHex.isEmpty()) pal = coreLookup.paletteHex;
@@ -1832,19 +1813,19 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
                             if (coreLookup.warmHit.hit) {
                                 const std::pair<std::string, int> touchPair{
                                     coreLookup.warmHit.contentId, coreLookup.warmHit.tier};
-                                guard->ensureArtworkStore()->touchRenditions(
+                                ensureArtworkStore()->touchRenditions(
                                     std::span<const std::pair<std::string, int>>(&touchPair, 1),
                                     coreLookup.warmHitIsExtension);
                                 const QString path = QString::fromUtf8(coreLookup.warmHit.path.data(), static_cast<qsizetype>(coreLookup.warmHit.path.size()));
                                 const QString contentId = QString::fromStdString(coreLookup.warmHit.contentId);
-                                if (isCurrentTrack && generation == guard->m_artworkGeneration && guard->m_core.m_player
-                                    && currentIdentity == artworkKeyForTrack(guard->m_core.m_player->currentTrack())) {
-                                    guard->m_currentArtworkTrackIdentity = currentIdentity;
-                                    guard->m_currentArtworkKey = contentId + QLatin1Char('-')
+                                if (isCurrentTrack && generation == m_artworkGeneration && m_core.m_player
+                                    && currentIdentity == artworkKeyForTrack(m_core.m_player->currentTrack())) {
+                                    m_currentArtworkTrackIdentity = currentIdentity;
+                                    m_currentArtworkKey = contentId + QLatin1Char('-')
                                         + QString::number(coreLookup.warmHit.tier);
-                                    guard->m_currentArtworkPath = path;
+                                    m_currentArtworkPath = path;
                                 }
-                                guard->onArtworkSyncJobCompleted(
+                                onArtworkSyncJobCompleted(
                                     flight,
                                     buildArtworkSyncResultObject(key, QStringLiteral("ready"), path, contentId,
                                                                  coreLookup.warmHit.tier, coreLookup.warmHit.opaque,
@@ -1856,35 +1837,35 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
                                 const QString fbDir = absoluteParentDirQ(coreLookup.fallbackLocalPath);
                                 const QString fbNegKey = localArtworkNegativeKey(
                                     fbDir, coreLookup.fallbackLocalPath, tier);
-                                if (!guard->localArtworkMissCurrent(fbNegKey, fbDir, coreLookup.fallbackLocalPath)) {
+                                if (!localArtworkMissCurrent(fbNegKey, fbDir, coreLookup.fallbackLocalPath)) {
                                     flight->ingestDedupKey = muzaiten::artwork::ArtworkStore::localJobKey(
                                         fbDir.toUtf8().toStdString(),
                                         coreLookup.fallbackLocalPath.toUtf8().toStdString(), tier);
-                                    const auto jobId = guard->ensureArtworkStore()->resolveLocalAsync(
+                                    const auto jobId = ensureArtworkStore()->resolveLocalAsync(
                                         fbDir.toUtf8().toStdString(),
                                         coreLookup.fallbackLocalPath.toUtf8().toStdString(),
                                         tier, allowNowPlaying1024, priority, /*forceCheck=*/false, /*readBytes=*/false,
-                                        [guard, flight, key, fbNegKey, isCurrentTrack, currentIdentity,
+                                        [this, ownerLoop, alive, flight, key, fbNegKey, isCurrentTrack, currentIdentity,
                                          generation, pal, ph](muzaiten::artwork::ResolveResult fbRes) mutable {
-                                            if (!guard) return;
-                                            QMetaObject::invokeMethod(
-                                                guard.data(),
-                                                [guard, flight, key, fbNegKey, isCurrentTrack, currentIdentity,
+                                            if (!alive.alive()) return;
+                                            muzaiten::native::postGuarded(
+                                                *ownerLoop, alive,
+                                                [this, flight, key, fbNegKey, isCurrentTrack, currentIdentity,
                                                  generation, pal, ph, fbRes = std::move(fbRes)]() mutable {
-                                                    if (!guard || guard->m_shuttingDown || !flight->wanted) return;
+                                                    if (m_shuttingDown || !flight->wanted) return;
                                                     if (fbRes.status == muzaiten::artwork::ResolveStatus::Ready) {
-                                                        guard->m_localArtworkMisses.remove(fbNegKey);
+                                                        m_localArtworkMisses.remove(fbNegKey);
                                                         const QString path = QString::fromUtf8(fbRes.path.data(), static_cast<qsizetype>(fbRes.path.size()));
                                                         const QString contentId = QString::fromStdString(fbRes.contentId);
-                                                        if (isCurrentTrack && generation == guard->m_artworkGeneration
-                                                            && guard->m_core.m_player
-                                                            && currentIdentity == artworkKeyForTrack(guard->m_core.m_player->currentTrack())) {
-                                                            guard->m_currentArtworkTrackIdentity = currentIdentity;
-                                                            guard->m_currentArtworkKey = contentId + QLatin1Char('-')
+                                                        if (isCurrentTrack && generation == m_artworkGeneration
+                                                            && m_core.m_player
+                                                            && currentIdentity == artworkKeyForTrack(m_core.m_player->currentTrack())) {
+                                                            m_currentArtworkTrackIdentity = currentIdentity;
+                                                            m_currentArtworkKey = contentId + QLatin1Char('-')
                                                                 + QString::number(fbRes.tier);
-                                                            guard->m_currentArtworkPath = path;
+                                                            m_currentArtworkPath = path;
                                                         }
-                                                        guard->onArtworkSyncJobCompleted(
+                                                        onArtworkSyncJobCompleted(
                                                             flight,
                                                             buildArtworkSyncResultObject(
                                                                 key, QStringLiteral("ready"), path, contentId,
@@ -1892,23 +1873,22 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
                                                         return;
                                                     }
                                                     if (fbRes.status == muzaiten::artwork::ResolveStatus::Superseded) {
-                                                        guard->onArtworkSyncJobCompleted(
+                                                        onArtworkSyncJobCompleted(
                                                             flight,
                                                             buildArtworkSyncResultObject(
                                                                 key, QStringLiteral("superseded"), {}, {}, 0, true, std::nullopt));
                                                         return;
                                                     }
                                                     if (fbRes.status == muzaiten::artwork::ResolveStatus::DefinitiveMissing
-                                                        && generation == guard->m_artworkGeneration) {
-                                                        guard->rememberLocalArtworkMiss(fbNegKey);
+                                                        && generation == m_artworkGeneration) {
+                                                        rememberLocalArtworkMiss(fbNegKey);
                                                     }
-                                                    guard->onArtworkSyncJobCompleted(
+                                                    onArtworkSyncJobCompleted(
                                                         flight,
                                                         buildArtworkSyncResultObject(
                                                             key, QStringLiteral("definitive_missing"), {}, {}, 0, true, std::nullopt,
                                                             pal, ph));
-                                                },
-                                                Qt::QueuedConnection);
+                                                });
                                         });
                                     flight->storeJobId = jobId;
                                     return;
@@ -1918,11 +1898,10 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
                         const QString status = definitive
                             ? QStringLiteral("definitive_missing")
                             : QStringLiteral("transient_missing");
-                        guard->onArtworkSyncJobCompleted(
+                        onArtworkSyncJobCompleted(
                             flight,
                             buildArtworkSyncResultObject(key, status, {}, fallbackContentId, 0, true, std::nullopt, pal, ph));
-                    },
-                    Qt::QueuedConnection);
+                    });
             });
         return;
     }
@@ -1931,8 +1910,8 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
         const QString key = item.key;
         const QString corePaletteHex = item.corePaletteHex;
         const QString corePlaceholderHex = item.corePlaceholderHex;
-        IpcServer::Reply syncReply = [guard, flight, key, corePaletteHex, corePlaceholderHex](const QJsonObject &payload) {
-            if (!guard || guard->m_shuttingDown || !flight->wanted) return;
+        IpcServer::Reply syncReply = [this, alive, flight, key, corePaletteHex, corePlaceholderHex](const QJsonObject &payload) {
+            if (!alive.alive() || m_shuttingDown || !flight->wanted) return;
             const QString status = payload.value(QStringLiteral("status")).toString(QStringLiteral("transient_missing"));
             const QString path = payload.value(QStringLiteral("path")).toString();
             const QString contentId = payload.value(QStringLiteral("content_id")).toString();
@@ -1947,7 +1926,7 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
             }
             const QString pal = payload.value(QStringLiteral("palette")).toString(corePaletteHex);
             const QString ph = payload.value(QStringLiteral("placeholder")).toString(corePlaceholderHex);
-            guard->onArtworkSyncJobCompleted(
+            onArtworkSyncJobCompleted(
                 flight,
                 buildArtworkSyncResultObject(key, status, path, contentId, tier, opaque, avgRgb, pal, ph));
         };
@@ -2087,7 +2066,7 @@ void RuntimeIpcV2::cleanupClientArtworkSync(quint64 clientId)
     reconcileAllArtworkSyncQueues(droppedJobs);
     pumpArtworkSyncAdmissions();
 
-    if (m_artworkReadyCoalesceTimer != nullptr && m_artworkReadyCoalesceTimer->isActive()) {
+    if (m_artworkReadyCoalesceTimer.isActive()) {
         bool anyQueued = false;
         for (auto cit = m_artworkSyncClients.cbegin(); cit != m_artworkSyncClients.cend(); ++cit) {
             if (!cit->readyQueue.isEmpty()) {
@@ -2096,7 +2075,7 @@ void RuntimeIpcV2::cleanupClientArtworkSync(quint64 clientId)
             }
         }
         if (!anyQueued) {
-            m_artworkReadyCoalesceTimer->stop();
+            m_artworkReadyCoalesceTimer.stop();
         }
     }
 }
@@ -4067,22 +4046,23 @@ void RuntimeIpcV2::reconcileLocalArtwork(const QString &directory, const QString
     // A warm alias can outlive its source receipt. Recover only through the ordinary local worker.
     if (m_localArtworkEvidenceLookups.size() >= 64 || m_localArtworkEvidenceLookups.contains(path)) return;
     m_localArtworkEvidenceLookups.insert(path);
-    const QPointer<RuntimeIpcV2> guard(this);
+    auto *ownerLoop = m_loop;
+    const auto alive = m_alive.token();
     const auto epoch = m_artworkEvidenceEpoch;
     const auto generation = m_artworkGeneration;
     ensureArtworkStore()->resolveLocalAsync(
         directory.toUtf8().toStdString(), path.toUtf8().toStdString(), tier, tier == 1024,
         muzaiten::artwork::Priority::Prefetch, false, false,
-        [guard, directory, path, digest, tier, epoch, generation](muzaiten::artwork::ResolveResult result) {
-            if (!guard) return;
-            QMetaObject::invokeMethod(guard.data(), [guard, directory, path, digest, tier, epoch, generation,
-                                                      result = std::move(result)] {
-                if (!guard || guard->m_artworkEvidenceEpoch != epoch) return;
-                guard->m_localArtworkEvidenceLookups.remove(path);
-                if (generation == guard->m_artworkGeneration && result.contentId == digest
+        [this, ownerLoop, alive, directory, path, digest, tier, epoch, generation](muzaiten::artwork::ResolveResult result) {
+            if (!alive.alive()) return;
+            muzaiten::native::postGuarded(*ownerLoop, alive, [this, directory, path, digest, tier, epoch, generation,
+                                                              result = std::move(result)] {
+                if (m_artworkEvidenceEpoch != epoch) return;
+                m_localArtworkEvidenceLookups.remove(path);
+                if (generation == m_artworkGeneration && result.contentId == digest
                     && result.status == muzaiten::artwork::ResolveStatus::Ready)
-                    guard->reconcileLocalArtwork(directory, path, digest, tier, &result);
-            }, Qt::QueuedConnection);
+                    reconcileLocalArtwork(directory, path, digest, tier, &result);
+            });
         });
 }
 
@@ -4171,7 +4151,8 @@ void RuntimeIpcV2::enqueuePostDeliveryArtworkSigning(ArtworkSignJob job)
         if (!source || !(original = m_artworkOriginals.object(source->original))) return;
     }
     const auto bytes = original ? original->size() : job.rawBytes.size();
-    const QPointer<RuntimeIpcV2> guard(this);
+    auto *ownerLoop = m_loop;
+    const auto guard = m_alive.token();
     {
         std::scoped_lock lock(m_artworkSignMutex);
         if (m_artworkSignStopping || m_artworkSignQueue.size() >= kMaxArtworkSignQueue
@@ -4181,8 +4162,8 @@ void RuntimeIpcV2::enqueuePostDeliveryArtworkSigning(ArtworkSignJob job)
         m_artworkSignQueuedBytes += bytes;
         m_inFlightArtworkSignKeys.insert(dedupKey);
         if (!m_artworkSignWorker.joinable()) {
-            m_artworkSignWorker = std::thread([this, guard] {
-                artworkSignWorkerLoop(guard);
+            m_artworkSignWorker = std::thread([this, ownerLoop, guard] {
+                artworkSignWorkerLoop(ownerLoop, guard);
             });
         }
         m_artworkSignQueue.push_back(std::move(job));
@@ -4190,7 +4171,7 @@ void RuntimeIpcV2::enqueuePostDeliveryArtworkSigning(ArtworkSignJob job)
     m_artworkSignCv.notify_one();
 }
 
-void RuntimeIpcV2::artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard)
+void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop, muzaiten::native::AliveToken guard)
 {
     // Best-effort low-priority scheduling so signing never competes with playback or UI.
 #ifdef SCHED_BATCH
@@ -4205,16 +4186,15 @@ void RuntimeIpcV2::artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard)
     QString openCoreFilePath;
     std::string openCoreGeneration;
 
-    const auto postReleaseKey = [&guard](const std::string &dedupKey, bool markAccepted) {
-        if (!guard || dedupKey.empty()) return;
+    const auto postReleaseKey = [this, ownerLoop, &guard](const std::string &dedupKey, bool markAccepted) {
+        if (!guard.alive() || dedupKey.empty()) return;
         const QString qKey = QString::fromStdString(dedupKey);
-        QMetaObject::invokeMethod(
-            guard.data(),
-            [guard, qKey, markAccepted]() {
-                if (!guard || guard->m_shuttingDown) return;
-                guard->releaseArtworkSignKey(qKey, markAccepted);
-            },
-            Qt::QueuedConnection);
+        muzaiten::native::postGuarded(
+            *ownerLoop, guard,
+            [this, qKey, markAccepted]() {
+                if (m_shuttingDown) return;
+                releaseArtworkSignKey(qKey, markAccepted);
+            });
     };
 
     bool coreReaderDirty = false;
@@ -4462,15 +4442,14 @@ void RuntimeIpcV2::artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard)
             continue;
         }
 
-        if (!guard) break;
+        if (!guard.alive()) break;
         const QString qDedupKey = QString::fromStdString(job.dedupKey);
-        QMetaObject::invokeMethod(
-            guard.data(),
-            [guard, obs = std::move(obs), qDedupKey, proof = std::make_shared<ArtworkSignJob>(std::move(job))]() mutable {
-                if (!guard || guard->m_shuttingDown) return;
-                guard->onSignedArtworkObservationReady(std::move(obs), qDedupKey, std::move(proof));
-            },
-            Qt::QueuedConnection);
+        muzaiten::native::postGuarded(
+            *ownerLoop, guard,
+            [this, obs = std::move(obs), qDedupKey, proof = std::make_shared<ArtworkSignJob>(std::move(job))]() mutable {
+                if (m_shuttingDown) return;
+                onSignedArtworkObservationReady(std::move(obs), qDedupKey, std::move(proof));
+            });
     }
 
     if (signer) {
@@ -4498,9 +4477,7 @@ void RuntimeIpcV2::maybeFlushSignedArtworkObservations()
     }
     // Hold back Core crystallization while an active library scan is running.
     if (isLibraryScanActive()) {
-        if (m_artworkObservationFlushTimer != nullptr && m_artworkObservationFlushTimer->isActive()) {
-            m_artworkObservationFlushTimer->stop();
-        }
+        m_artworkObservationFlushTimer.stop();
         return;
     }
     if (m_artworkObservationSubmitInFlight) {
@@ -4508,20 +4485,12 @@ void RuntimeIpcV2::maybeFlushSignedArtworkObservations()
     }
     if (m_pendingArtworkObservations.front().singleRetry
         || m_pendingArtworkObservations.size() >= kArtworkObservationImmediateThreshold) {
-        if (m_artworkObservationFlushTimer != nullptr && m_artworkObservationFlushTimer->isActive()) {
-            m_artworkObservationFlushTimer->stop();
-        }
+        m_artworkObservationFlushTimer.stop();
         flushSignedArtworkObservationsNow();
         return;
     }
-    if (m_artworkObservationFlushTimer == nullptr) {
-        m_artworkObservationFlushTimer = new QTimer(this);
-        m_artworkObservationFlushTimer->setSingleShot(true);
-        m_artworkObservationFlushTimer->setInterval(kArtworkObservationFlushDelayMs);
-        connect(m_artworkObservationFlushTimer, &QTimer::timeout, this, &RuntimeIpcV2::flushSignedArtworkObservationsNow);
-    }
-    if (!m_artworkObservationFlushTimer->isActive()) {
-        m_artworkObservationFlushTimer->start();
+    if (!m_artworkObservationFlushTimer.isActive()) {
+        m_artworkObservationFlushTimer.start(kArtworkObservationFlushDelayMs);
     }
 }
 
@@ -4555,47 +4524,45 @@ void RuntimeIpcV2::flushSignedArtworkObservationsNow()
     }
 
     m_artworkObservationSubmitInFlight = true;
-    const QPointer<RuntimeIpcV2> guard(this);
+    const auto alive = m_alive.token();
     (void)m_core.m_catalogueOwner->submit(
-        m_alive.token(),
+        alive,
         muzaiten::domain::CoreCommand{
             mintUuidString().toStdString(),
             std::move(batch),
             {},
         },
-        [guard, submitted = std::move(submitted)](
+        [this, alive, submitted = std::move(submitted)](
             muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome> res) mutable {
-            if (!guard) return;
-            guard->m_artworkObservationSubmitInFlight = false;
+            if (!alive.alive()) return;
+            m_artworkObservationSubmitInFlight = false;
             if (res.has_value()) {
                 for (const auto &item : submitted) {
-                    guard->releaseArtworkSignKey(item.dedupKey, /*markAccepted=*/true);
+                    releaseArtworkSignKey(item.dedupKey, /*markAccepted=*/true);
                 }
-            } else if (submitted.size() > 1 && !guard->m_shuttingDown) {
+            } else if (submitted.size() > 1 && !m_shuttingDown) {
                 // One bad or stale observation must not drop the rest of the batch:
                 // split and retry each observation individually.
                 for (auto it = submitted.rbegin(); it != submitted.rend(); ++it) {
                     it->singleRetry = true;
-                    guard->m_pendingArtworkObservations.push_front(std::move(*it));
+                    m_pendingArtworkObservations.push_front(std::move(*it));
                 }
             } else {
                 for (const auto &item : submitted) {
-                    guard->releaseArtworkSignKey(item.dedupKey, /*markAccepted=*/false);
+                    releaseArtworkSignKey(item.dedupKey, /*markAccepted=*/false);
                 }
             }
-            if (!guard->m_shuttingDown && !guard->m_pendingArtworkObservations.empty()) {
-                guard->maybeFlushSignedArtworkObservations();
-            } else if (!guard->m_shuttingDown) {
-                guard->scheduleIdleMemoryTrim();
+            if (!m_shuttingDown && !m_pendingArtworkObservations.empty()) {
+                maybeFlushSignedArtworkObservations();
+            } else if (!m_shuttingDown) {
+                scheduleIdleMemoryTrim();
             }
         });
 }
 
 void RuntimeIpcV2::shutdownArtworkSigning()
 {
-    if (m_artworkObservationFlushTimer != nullptr) {
-        m_artworkObservationFlushTimer->stop();
-    }
+    m_artworkObservationFlushTimer.stop();
     if (!m_core.m_shutdownStarted && !m_artworkObservationSubmitInFlight
         && !m_pendingArtworkObservations.empty() && m_core.m_catalogueOwner && !isLibraryScanActive()) {
         // Best-effort final flush if Core is still open and idle.

@@ -2,12 +2,10 @@
 
 #include "scrobble/ListenTracker.h"
 
-#include <QObject>
 #include "native/EventLoop.h"
 #include "native/Signal.h"
-#include <QTimer>
-#include <vector>
 #include <optional>
+#include <vector>
 
 class Database;
 class SettingsStore;
@@ -16,11 +14,17 @@ class PlaybackBackend;
 class QueueSession;
 struct Track;
 
-class PlaybackStateKeeper final : public QObject {
-    Q_OBJECT
+class PlaybackStateKeeper final {
 public:
     PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &backend, Database &library,
-                        SettingsStore &state, QueueSession &queue, QObject *parent = nullptr);
+                        SettingsStore &state, QueueSession &queue);
+    ~PlaybackStateKeeper();
+
+    PlaybackStateKeeper(const PlaybackStateKeeper &) = delete;
+    PlaybackStateKeeper &operator=(const PlaybackStateKeeper &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
     void setListenTracker(const ListenTracker *tracker) { m_listenTracker = tracker; }
     std::optional<ListenTracker::ResumeState> takeRestoredListenState(const Track &track);
     void schedule(bool immediate = false, int delayMs = 250);
@@ -32,19 +36,21 @@ public:
     void setResumeSettings(bool savePosition, bool restoreState);
     bool savePositionEnabled() const { return m_savePosition; }
     bool restoreStateEnabled() const { return m_restoreState; }
-signals:
-    void resumeScrobblers(const Track &track, qint64 elapsedMs, bool playing);
-    void resumeSettled(bool restoredIntent, QString trackPath);
-    void positionRestored(qint64 positionMs);
-    void failed(QString error);
+
+    muzaiten::native::Signal<const Track &, qint64, bool> resumeScrobblers;
+    muzaiten::native::Signal<bool, QString> resumeSettled;
+    muzaiten::native::Signal<qint64> positionRestored;
+    muzaiten::native::Signal<QString> failed;
+
 private:
+    muzaiten::native::EventLoop *m_loop = nullptr;
     PlayerCore &m_player;
     PlaybackBackend &m_backend;
     Database &m_library;
     SettingsStore &m_state;
     QueueSession &m_queue;
     const ListenTracker *m_listenTracker = nullptr;
-    QTimer m_saveTimer;
+    muzaiten::native::NativeTimer m_saveTimer;
     enum class ResumePhase { PendingStart, Settling };
     struct ResumeIntent {
         int index = -1;

@@ -5,7 +5,6 @@
 #include "native/Signal.h"
 #include "playback/PlaybackTypes.h"
 
-#include <QMetaType>
 #include <QVector>
 
 #include <array>
@@ -289,6 +288,3 @@ private:
     ServiceClock m_serviceClock;
 };
 
-Q_DECLARE_METATYPE(OutputEndpoint)
-Q_DECLARE_METATYPE(QVector<OutputEndpoint>)
-Q_DECLARE_METATYPE(OutputStatus)

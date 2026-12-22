@@ -65,3 +65,11 @@ foreach(archive IN LISTS test_archives)
 endforeach()
 
 muzaiten_require_headless(muzaiten_test_core "")
+
+# Register the Qt event-loop bridge fallback only inside test binaries so
+# QTEST_GUILESS_MAIN / QCoreApplication tests pump EventLoop::requireCurrent()
+# while production binaries have zero QCoreApplication / QtEventLoopBridge code.
+target_sources(muzaiten_test_domain PRIVATE "${PROJECT_SOURCE_DIR}/tests/QtEventLoopBridge.cpp")
+target_include_directories(muzaiten_test_domain PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(muzaiten_test_domain PRIVATE Qt6::Core)
+target_compile_features(muzaiten_test_domain PRIVATE cxx_std_26)

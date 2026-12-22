@@ -79,7 +79,6 @@ struct CommandReply {
     quint64 incarnation = 0;
     QString actorId{};
 };
-Q_DECLARE_METATYPE(CommandReply)
 
 struct CommandAdmission {
     enum class Status { Admitted, Refused };
@@ -95,7 +94,6 @@ struct CommandAdmission {
 
     bool admitted() const { return status == Status::Admitted; }
 };
-Q_DECLARE_METATYPE(CommandAdmission)
 
 struct CommandMilestone {
     enum class Stage {
@@ -117,4 +115,3 @@ struct CommandMilestone {
     QString reportingSessionId{};
     Async::Error error{};
 };
-Q_DECLARE_METATYPE(CommandMilestone)

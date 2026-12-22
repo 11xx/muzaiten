@@ -258,7 +258,7 @@ using namespace Qt::StringLiterals;
 
 ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, Timing limits,
                           muzaiten::native::EventLoop *eventLoop)
-    : q(owner), loop(eventLoop != nullptr ? eventLoop : &muzaiten::core::currentOrQtBridgedEventLoop()),
+    : q(owner), loop(eventLoop != nullptr ? eventLoop : &muzaiten::native::EventLoop::requireCurrent()),
       ownerThread(std::this_thread::get_id()),
       paths(std::move(p)), releases(paths.managedRoot), releaseTimer(*loop), autoDispatch(*loop),
       timing(limits), settings(store), outbox(paths.outboxPath, loop),

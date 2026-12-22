@@ -1,6 +1,5 @@
 #include "playlist/import/YouTubeImport.h"
 
-#include "core/QtEventLoopBridge.h"
 #include "native/EventLoop.h"
 #include "native/Json.h"
 #include "native/Process.h"
@@ -164,7 +163,7 @@ struct YouTubePlaylistFetcher::ActiveFetch {
 };
 
 YouTubePlaylistFetcher::YouTubePlaylistFetcher()
-    : m_ownerLoop(&muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_ownerLoop(&muzaiten::native::EventLoop::requireCurrent())
 {
 }
 

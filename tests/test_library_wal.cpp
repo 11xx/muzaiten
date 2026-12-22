@@ -402,7 +402,7 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
     }
     if (walCheckpointer) {
         bool stopped = false;
-        walCheckpointer->shutdown(this, [&stopped] { stopped = true; });
+        walCheckpointer->shutdown({}, [&stopped] { stopped = true; });
         if (!QTest::qWaitFor([&stopped] { return stopped; }, 10000))
             result.failures.append(QStringLiteral("the checkpointer never stopped"));
     }

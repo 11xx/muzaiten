@@ -6,7 +6,6 @@
 #include "fs/LinkRoot.h"
 #include "native/Signal.h"
 
-#include <QMetaType>
 #include <QString>
 #include <QVector>
 
@@ -40,7 +39,6 @@ struct RatingTagSyncSummary {
     QVector<RatingTagSyncUpdate> updates;
 };
 
-Q_DECLARE_METATYPE(RatingTagSyncSummary)
 
 class RatingTagSyncWorker final {
 public:

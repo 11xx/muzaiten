@@ -7,8 +7,8 @@
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
 #include "musicdata/TypeId.h"
+#include "native/EventLoop.h"
 
-#include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -216,7 +216,8 @@ int runResolve(QStringList arguments, bool json)
     QString coordinatorError;
 
     if (!resolvedItems.empty()) {
-        QEventLoop loop;
+        muzaiten::native::EventLoop loop;
+        muzaiten::native::EventLoopScope loopScope(&loop);
         std::size_t nextIndex = 0;
         bool shouldApplyBindings = false;
         int bindingPasses = 0;
@@ -344,7 +345,7 @@ int runResolve(QStringList arguments, bool json)
             };
             (*submitNext)();
         });
-        loop.exec();
+        loop.run();
     }
 
     if (!coordinatorError.isEmpty()) {
@@ -499,7 +500,8 @@ int runLookupAcoustId(QStringList arguments, bool json)
 
     QString coordinatorError;
     if (!work.empty()) {
-        QEventLoop loop;
+        muzaiten::native::EventLoop loop;
+        muzaiten::native::EventLoopScope loopScope(&loop);
         std::size_t nextIndex = 0;
         DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
             if (!opened) {
@@ -554,7 +556,7 @@ int runLookupAcoustId(QStringList arguments, bool json)
             };
             (*submitNext)();
         });
-        loop.exec();
+        loop.run();
     }
 
     if (!coordinatorError.isEmpty()) {

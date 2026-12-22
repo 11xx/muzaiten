@@ -31,6 +31,16 @@ public:
         return state_ == nullptr;
     }
 
+    [[nodiscard]] bool valid() const noexcept
+    {
+        return state_ != nullptr;
+    }
+
+    [[nodiscard]] const void *identity() const noexcept
+    {
+        return state_.get();
+    }
+
     explicit operator bool() const noexcept { return alive(); }
 
 private:
@@ -100,6 +110,7 @@ public:
     using TimerId = uint64_t;
     using Task = std::move_only_function<void()>;
     using FdCallback = std::move_only_function<void(uint32_t events)>;
+    using FallbackProvider = EventLoop *(*)();
 
     EventLoop();
     ~EventLoop();
@@ -138,6 +149,15 @@ public:
     // Returns the EventLoop active on the current thread (inside run()/runOnce()
     // or an active EventLoopScope), or nullptr if none is bound.
     [[nodiscard]] static EventLoop *current() noexcept;
+
+    // Registers an optional process-wide fallback provider consulted by
+    // requireCurrent() when no EventLoop is directly bound on the calling
+    // thread (used by test harnesses to lazily bridge an external event loop).
+    static void setFallbackProvider(FallbackProvider fn) noexcept;
+
+    // Returns the current thread's EventLoop, consulting the registered
+    // fallback provider if needed. Throws std::logic_error if none is available.
+    [[nodiscard]] static EventLoop &requireCurrent();
 
     // Posts a callback onto the loop thread. Safe to call from any thread.
     void post(Task task);

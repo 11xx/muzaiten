@@ -5,6 +5,7 @@
 #include "app/RadioPreparation.h"
 #include "core/ScanRoot.h"
 #include "core/Track.h"
+#include "native/EventLoop.h"
 #include "native/Signal.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/PortableCommands.h"
@@ -23,8 +24,6 @@
 
 #include <QHash>
 #include <QJsonObject>
-#include <QObject>
-#include <QPointer>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -37,6 +36,8 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <thread>
+#include <unordered_map>
 
 namespace muzaiten::domain { class HistoryPath; class DomainCoordinator; struct NativeListenAssociation; struct PortableMatch; }
 namespace ExtensionArtwork { struct PlaybackImage; }
@@ -72,19 +73,17 @@ class ExtensionHost;
 struct ExtensionRadioPage;
 class HistoryWriter;
 class ServiceRoutingTable;
-class QThread;
 class SettingsStore;
 class WalCheckpointer;
 class RecoveryFolder;
 class RuntimeIpcV2;
 
 // AppCore and its returned services are confined to the owning runtime thread.
-class AppCore final : public QObject {
+class AppCore final {
     friend class LocalFileExplorerTest;
     friend class TestScrobbleBackfill;
     friend class RuntimeIpcV2;
     friend class RuntimeIpcV2Test;
-    Q_OBJECT
 
 public:
     // Runtime-thread lookup of one window against a single published snapshot.
@@ -111,9 +110,9 @@ public:
     };
 
     // An injected backend is owned by the player and supplies its device policy.
-    AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *parent,
+    AppCore(StoreGeneration generation, PlaybackBackend *backend,
         const muzaiten::domain::HistoryPath *selected = nullptr, bool demo = false);
-    ~AppCore() override;
+    ~AppCore();
 
     PlayerCore          *player() const;
     OutputController *outputController() const { return m_output; }
@@ -142,7 +141,7 @@ public:
         return m_legacyIdentityIdle.load(std::memory_order_acquire);
     }
     void setFrontendAvailable(bool available);
-    RecoveryFolder *recoveryFolder() const { return m_recoveryFolder; }
+    RecoveryFolder *recoveryFolder() const { return m_recoveryFolder.get(); }
     // Persists the queue and radio session a closing window owns.
     void saveWindowState();
     // Drops retained store pages once the frontend that asked for them is
@@ -305,9 +304,9 @@ public:
         QString error;
     };
     using LocalFileAdmissionReply = std::function<void(LocalFileAdmissionResult)>;
-    void admitLocalFiles(QObject *requester, QStringList paths, LocalFileAdmissionReply reply,
+    void admitLocalFiles(muzaiten::native::AliveToken requester, QStringList paths, LocalFileAdmissionReply reply,
         std::function<bool()> cancelled = {});
-    void admitExtensionTracks(QObject *requester, QVector<Track> tracks, LocalFileAdmissionReply reply,
+    void admitExtensionTracks(muzaiten::native::AliveToken requester, QVector<Track> tracks, LocalFileAdmissionReply reply,
         std::function<bool()> cancelled = {});
     struct TrackFlagEdit {
         QString path;
@@ -456,7 +455,7 @@ public:
     bool featureIndexMaintenanceRunning() const;
     bool scrobbleOffline() const;
     ListenTracker::Policy scrobbleThreshold() const;
-    void persistScrobbleThreshold(ListenTracker::Policy policy, QObject *context,
+    void persistScrobbleThreshold(ListenTracker::Policy policy, muzaiten::native::AliveToken context,
                                   std::function<void(bool, QString)> done);
     bool isQuitting() const;
 
@@ -495,29 +494,27 @@ public:
     bool resetActiveRadioProfile();
     bool importRadioProfile(const RadioProfile &profile, bool replace, QString *error);
 
-signals:
-    void notice(QString message, int timeoutMs);
-    void showWindowRequested();
-    void releaseWindowRequested(quint64 showGeneration);
-    void quitRequested();
-    void radioWorkersIdle();
+    muzaiten::native::Signal<QString, int> notice;
+    muzaiten::native::Signal<> showWindowRequested;
+    muzaiten::native::Signal<quint64> releaseWindowRequested;
+    muzaiten::native::Signal<> quitRequested;
+    muzaiten::native::Signal<> radioWorkersIdle;
     // Emitted on every backfill progress/finished/failed update, so the
     // Scrobblers menu (which stays open while browsing) can refresh live.
-    void scrobbleCredentialsChanged(QString id);
-    void scrobbleRemovalChanged(QString id, ScrobbleRemovalStatus status);
-    void lastFmAuthenticationSucceeded(QString username);
-    void lastFmAuthenticationFailed(QString message);
-    void lastFmAuthenticationUrlReady(QString url);
-    void backfillStatusChanged();
+    muzaiten::native::Signal<QString> scrobbleCredentialsChanged;
+    muzaiten::native::Signal<QString, ScrobbleRemovalStatus> scrobbleRemovalChanged;
+    muzaiten::native::Signal<QString> lastFmAuthenticationSucceeded;
+    muzaiten::native::Signal<QString> lastFmAuthenticationFailed;
+    muzaiten::native::Signal<QString> lastFmAuthenticationUrlReady;
+    muzaiten::native::Signal<> backfillStatusChanged;
     // A destination switched itself off after repeated delivery failures.
-    void scrobbleDestinationDisabled(QString destinationId, QString message);
-    void radioLoadingChanged(bool loading);
-    void dynamicQueueStateChanged();
-    void queueAutoplayChanged(bool enabled);
-    void featureIndexMaintenanceStarted();
-    void featureIndexMaintenanceFinished();
+    muzaiten::native::Signal<QString, QString> scrobbleDestinationDisabled;
+    muzaiten::native::Signal<bool> radioLoadingChanged;
+    muzaiten::native::Signal<> dynamicQueueStateChanged;
+    muzaiten::native::Signal<bool> queueAutoplayChanged;
+    muzaiten::native::Signal<> featureIndexMaintenanceStarted;
+    muzaiten::native::Signal<> featureIndexMaintenanceFinished;
 
-public slots:
     void showWindow();
     void releaseWindow();
     void quit();
@@ -532,8 +529,10 @@ public slots:
 private:
     friend class RuntimeHost;
     struct NativeWorkerThread;
+    std::thread::id m_ownerTid = std::this_thread::get_id();
+    muzaiten::native::EventLoop *m_loop = nullptr;
     std::unique_ptr<muzaiten::domain::DomainCoordinator> m_catalogueOwner;
-    RecoveryFolder *m_recoveryFolder = nullptr;
+    std::unique_ptr<RecoveryFolder> m_recoveryFolder;
 
     QStringList m_storageWarnings;
     // Counts the frontend shows the runtime has accepted; a release reports the
@@ -752,7 +751,7 @@ private:
     std::atomic<bool> m_libraryRootsUpdating{false};
     std::shared_ptr<std::atomic_bool> m_legacyIdentityCancel;
     std::optional<muzaiten::domain::DomainRequest> m_legacyIdentityRequest;
-    QThread *m_legacyIdentityWorker = nullptr;
+    std::jthread m_legacyIdentityWorker;
     std::function<void()> m_legacyIdentityDrained;
     void startLegacyIdentityReconciliation(int retriesLeft = 3);
     void submitLegacyIdentityReconciliationChunk(std::shared_ptr<LegacyIdentityReconcileRun> run);
@@ -1139,6 +1138,7 @@ private:
     bool              m_radioStartPreparing = false;
     quint64           m_radioRequestId = 0;
     quint64           m_radioStartPreparationId = 0;
+    std::unordered_map<quint64, int> m_activeDeferredRadioDeadlines;
     // Optional test seam for deterministic RadioSession construction.
     RadioSessionFactory m_radioSessionFactory;
     // Test seams: workerHook runs on the worker thread during preparation;
@@ -1148,8 +1148,10 @@ private:
     std::function<void()> m_radioPreparationWorkerHook;
     std::function<void()> m_radioPreparationFinishedHook;
     std::function<void()> m_radioPreparationBeforeCommitHook;
-    QSet<QThread *> m_radioWorkers;
-    QThread *m_featuresMaintenanceWorker = nullptr;
+    std::unordered_map<std::uint64_t, std::jthread> m_radioWorkers;
+    std::uint64_t m_nextRadioWorkerId = 0;
+    std::jthread m_featuresMaintenanceWorker;
+    bool m_featuresMaintenanceRunning = false;
     std::shared_ptr<std::atomic_bool> m_featuresMaintenanceCancel;
     std::function<void()> m_featuresMaintenanceDrained;
     std::shared_ptr<std::atomic_bool> m_adHocAdmissionCancel = std::make_shared<std::atomic_bool>(false);

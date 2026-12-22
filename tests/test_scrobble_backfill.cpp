@@ -959,24 +959,26 @@ void TestScrobbleBackfill::analysisServiceWaitingAndModelCancel()
     AppCore &core = runtime.core();
     AnalysisService *service = core.analysisService();
     QVERIFY(service != nullptr);
-    QSignalSpy statusSpy(service, &AnalysisService::statusChanged);
-    QSignalSpy modelFinishedSpy(service, &AnalysisService::semanticModelFinished);
+    QVector<AnalysisStatus> statusEvents;
+    auto statusConn = service->statusChanged.connectScoped([&](const AnalysisStatus &st) { statusEvents.push_back(st); });
+    QStringList modelFinishedMessages;
+    auto modelFinishedConn = service->semanticModelFinished.connectScoped([&](const QString &msg) { modelFinishedMessages.push_back(msg); });
 
     // 1. Waiting behind index maintenance emits statusChanged on start() and cancel().
     service->setIndexMaintenanceRunning(true);
     service->start(helperPath, 1);
     QVERIFY(service->running());
-    QCOMPARE(statusSpy.size(), 1);
-    QVERIFY(statusSpy.last().first().value<AnalysisStatus>().running);
+    QCOMPARE(statusEvents.size(), 1);
+    QVERIFY(statusEvents.last().running);
     service->cancel();
     QVERIFY(!service->running());
-    QCOMPARE(statusSpy.size(), 2);
-    QVERIFY(!statusSpy.last().first().value<AnalysisStatus>().running);
+    QCOMPARE(statusEvents.size(), 2);
+    QVERIFY(!statusEvents.last().running);
     service->setIndexMaintenanceRunning(false);
 
     // 2. Semantic model download is reflected in running(), status(), and ipcActiveJobsJson(),
     //    and cancel() terminates it cleanly with "Canceling analysis..." feedback.
-    statusSpy.clear();
+    statusEvents.clear();
     service->downloadSemanticModel(helperPath, QStringLiteral("audio"));
     QVERIFY(service->running());
     QVERIFY(service->modelRunning());
@@ -990,8 +992,8 @@ void TestScrobbleBackfill::analysisServiceWaitingAndModelCancel()
     QVERIFY(service->status().cancelRequested);
     QCOMPARE(core.ipcActiveJobsJson().value(QStringLiteral("analysis_text")).toString(),
              QStringLiteral("Canceling analysis..."));
-    QTRY_VERIFY_WITH_TIMEOUT(!service->running() && !service->modelRunning() && modelFinishedSpy.size() == 1, 5000);
-    QCOMPARE(modelFinishedSpy.first().first().toString(), QStringLiteral("Semantic model download canceled"));
+    QTRY_VERIFY_WITH_TIMEOUT(!service->running() && !service->modelRunning() && modelFinishedMessages.size() == 1, 5000);
+    QCOMPARE(modelFinishedMessages.first(), QStringLiteral("Semantic model download canceled"));
     QTRY_VERIFY_WITH_TIMEOUT(service->idle(), 5000);
     QVERIFY(runtime.shutdown());
 }

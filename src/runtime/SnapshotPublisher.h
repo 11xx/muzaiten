@@ -3,15 +3,20 @@
 #include "native/EventLoop.h"
 #include "native/Signal.h"
 #include "runtime/PlayerSnapshot.h"
-#include <QObject>
 #include <vector>
 
 class AppCore;
 
-class SnapshotPublisher final : public QObject {
-    Q_OBJECT
+class SnapshotPublisher final {
 public:
-    explicit SnapshotPublisher(AppCore &core, QObject *parent = nullptr);
+    explicit SnapshotPublisher(AppCore &core);
+    ~SnapshotPublisher() { m_alive.invalidate(); }
+
+    SnapshotPublisher(const SnapshotPublisher &) = delete;
+    SnapshotPublisher &operator=(const SnapshotPublisher &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
     PlayerSnapshot snapshot() const;
     Async::Revision revision() const { return m_revision; }
     Async::Revision queueRevision() const;
@@ -21,8 +26,9 @@ public:
     bool accepts(const RowRef &row) const;
     bool accepts(const QVector<RowRef> &rows, Async::Revision revision) const;
     void publish();
-signals:
-    void snapshotChanged(PlayerSnapshot snapshot);
+
+    muzaiten::native::Signal<PlayerSnapshot> snapshotChanged;
+
 private:
     struct PlaylistDiffCounts {
         int added = 0;

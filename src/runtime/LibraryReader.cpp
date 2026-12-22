@@ -280,13 +280,13 @@ struct PublishBrowsePayload {
 
 class LibraryReader::Impl final {
 public:
-    Impl(LibraryReader *owner, Paths paths, const QString &coreFile)
-        : workers(owner, 2, [paths, coreFile] { return std::make_unique<ReadStores>(paths, coreFile); })
+    Impl(muzaiten::native::EventLoop &loop, muzaiten::native::AliveToken ownerAlive, Paths paths, const QString &coreFile)
+        : workers(loop, ownerAlive, 2, [paths, coreFile] { return std::make_unique<ReadStores>(paths, coreFile); })
         , budgets(std::make_shared<BudgetState>())
         , routing(std::make_shared<RoutingState>())
         , scanActivity(std::make_shared<ScanActivityState>())
     {
-        if (!coreFile.isEmpty()) catalogue = std::make_unique<AsyncStoreWorker<ReadStores>>(owner, 1,
+        if (!coreFile.isEmpty()) catalogue = std::make_unique<AsyncStoreWorker<ReadStores>>(loop, std::move(ownerAlive), 1,
             [paths = std::move(paths), coreFile] { return std::make_unique<ReadStores>(paths, coreFile); });
     }
     AsyncStoreWorker<ReadStores> workers;
@@ -294,7 +294,7 @@ public:
     std::shared_ptr<BudgetState> budgets;
     std::shared_ptr<RoutingState> routing;
     std::shared_ptr<ScanActivityState> scanActivity;
-    QObject projectionContext;
+    muzaiten::native::AliveGuard projectionContext;
     Async::Revision buildRevision = 0;
 
     void publishBrowse(const std::shared_ptr<const muzaiten::domain::CorePath> &path, PublishBrowsePayload payload)
@@ -306,7 +306,7 @@ public:
         const auto publishedRoots = payload.browse.roots;
         const auto publishedExcludedKey = payload.excludedKey;
         auto publishedMapped = std::make_shared<bool>(false);
-        workers.submitCancellable(&projectionContext, ++buildRevision,
+        workers.submitCancellable(projectionContext.token(), ++buildRevision,
             [path, payload = std::move(payload), activity = scanActivity, publishedMapped](ReadStores &owned, const auto &cancelled) mutable {
                 const auto cleanupWorker = muzaiten::native::makeScopeGuard([&] {
                     payload = {};
@@ -361,13 +361,15 @@ public:
     }
 };
 
-LibraryReader::LibraryReader(Paths paths, QObject *parent)
-    : LibraryReader(std::move(paths), {}, parent)
+LibraryReader::LibraryReader(Paths paths)
+    : LibraryReader(std::move(paths), {})
 {
 }
 
-LibraryReader::LibraryReader(Paths paths, std::shared_ptr<const muzaiten::domain::CorePath> catalogue, QObject *parent)
-    : QObject(parent), m_catalogue(std::move(catalogue)), m_impl(std::make_unique<Impl>(this, std::move(paths), m_catalogue ? m_catalogue->filePath() : QString()))
+LibraryReader::LibraryReader(Paths paths, std::shared_ptr<const muzaiten::domain::CorePath> catalogue)
+    : m_catalogue(std::move(catalogue))
+    , m_impl(std::make_unique<Impl>(muzaiten::native::EventLoop::requireCurrent(), m_alive.token(), std::move(paths),
+                                    m_catalogue ? m_catalogue->filePath() : QString()))
 {
 }
 
@@ -528,12 +530,16 @@ int LibraryReader::Stores::deliveryCount(const QString &destination, bool sent) 
     return sent ? history.sentCount(destination) : history.pendingCount(destination);
 }
 
-LibraryReader::~LibraryReader() = default;
-
-Async::RequestId LibraryReader::enqueue(QObject *context, Async::Revision revision,
-                                       std::function<void(Stores &)> work, Completion done)
+LibraryReader::~LibraryReader()
 {
-    return m_impl->workers.submit(context, revision,
+    m_alive.invalidate();
+    m_impl.reset();
+}
+
+Async::RequestId LibraryReader::enqueue(muzaiten::native::AliveToken context, Async::Revision revision,
+                                        std::function<void(Stores &)> work, Completion done)
+{
+    return m_impl->workers.submit(std::move(context), revision,
         [work = std::move(work), catalogue = m_catalogue](ReadStores &owned) {
             owned.openLegacy();
             muzaiten::native::SqliteErrorCapture nativeFailures;
@@ -545,7 +551,7 @@ Async::RequestId LibraryReader::enqueue(QObject *context, Async::Revision revisi
                 throw AsyncStoreFault(Async::classifyStorageMessage(QString::fromStdString(nativeFailures.error()), QStringLiteral("library_read")));
         }, [this, done = std::move(done)](Async::RequestId id, Async::Revision rev,
                                           Async::Status status, Async::Error error) mutable {
-            if (status == Async::Status::Failed) emit readFailed(id, error.message);
+            if (status == Async::Status::Failed) readFailed(id, error.message);
             done(id, rev, status, std::move(error));
         });
 }
@@ -2288,7 +2294,7 @@ Async::Result<T> localResult(Async::RequestId id, Async::Revision revision, Asyn
 
 } // namespace
 
-void LibraryReader::localDirectory(QObject *context, Async::Revision revision, QString directory,
+void LibraryReader::localDirectory(muzaiten::native::AliveToken context, Async::Revision revision, QString directory,
     std::function<void(Async::Result<DirectoryRows>)> done)
 {
     if (!m_catalogue) {
@@ -2313,7 +2319,7 @@ void LibraryReader::localDirectory(QObject *context, Async::Revision revision, Q
         });
 }
 
-void LibraryReader::localFileDetails(QObject *context, Track track,
+void LibraryReader::localFileDetails(muzaiten::native::AliveToken context, Track track,
     std::function<void(Async::Result<LocalFileDetails>)> done)
 {
     Q_ASSERT(m_catalogue && track.localFile);
@@ -2327,7 +2333,7 @@ void LibraryReader::localFileDetails(QObject *context, Track track,
         });
 }
 
-void LibraryReader::localFileForPlayback(QObject *context, Async::Revision revision, Track track,
+void LibraryReader::localFileForPlayback(muzaiten::native::AliveToken context, Async::Revision revision, Track track,
     std::function<void(Async::Result<std::optional<PlaybackFile>>)> done)
 {
     Q_ASSERT(m_catalogue && track.localFile);
@@ -2388,7 +2394,7 @@ QVector<Track> LibraryReader::Stores::mpdTracksForArtist(const QString &artist, 
     });
 }
 
-void LibraryReader::localCatalogue(QObject *context, Async::Revision revision, CatalogueQuery query,
+void LibraryReader::localCatalogue(muzaiten::native::AliveToken context, Async::Revision revision, CatalogueQuery query,
     std::function<void(Async::Result<CatalogueRows>)> done)
 {
     Q_ASSERT(m_catalogue);
@@ -2406,7 +2412,7 @@ void LibraryReader::localCatalogue(QObject *context, Async::Revision revision, C
         });
 }
 
-void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, std::optional<QString> playlist,
+void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::Revision revision, std::optional<QString> playlist,
     bool includeItems, std::function<void(Async::Result<PlaylistSnapshot>)> done)
 {
     Q_ASSERT(m_catalogue);
@@ -2934,7 +2940,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
         });
 }
 
-Async::RequestId LibraryReader::tracksForPaths(QObject *context, Async::Revision revision,
+Async::RequestId LibraryReader::tracksForPaths(muzaiten::native::AliveToken context, Async::Revision revision,
     QStringList paths, std::function<void(Async::Result<QVector<Track>>)> done)
 {
     return read(context, revision, [paths = std::move(paths)](Stores &stores) {
@@ -2942,14 +2948,14 @@ Async::RequestId LibraryReader::tracksForPaths(QObject *context, Async::Revision
     }, std::move(done));
 }
 
-void LibraryReader::localPlaylistCandidates(QObject *context, Async::Revision revision, QStringList paths,
+void LibraryReader::localPlaylistCandidates(muzaiten::native::AliveToken context, Async::Revision revision, QStringList paths,
     std::function<void(Async::Result<QVector<Track>>)> done)
 {
     localPlaylistFiles(context, revision, std::move(paths), PlaylistLookup::Candidates,
         [done = std::move(done)](auto result, auto) { done(std::move(result)); });
 }
 
-void LibraryReader::localPlaylistFiles(QObject *context, Async::Revision revision, QStringList paths,
+void LibraryReader::localPlaylistFiles(muzaiten::native::AliveToken context, Async::Revision revision, QStringList paths,
     PlaylistLookup lookup, std::function<void(Async::Result<QVector<Track>>, std::uint64_t)> done)
 {
     Q_ASSERT(m_catalogue);
@@ -3014,7 +3020,7 @@ void LibraryReader::localPlaylistFiles(QObject *context, Async::Revision revisio
         });
 }
 
-void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVector<Track> tracks,
+void LibraryReader::trackFlags(muzaiten::native::AliveToken context, Async::Revision revision, QVector<Track> tracks,
     std::function<void(Async::Result<TrackFlagBatch>)> done)
 {
     auto value = std::make_shared<TrackFlagBatch>();
@@ -3092,7 +3098,7 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
         });
 }
 
-Async::RequestId LibraryReader::playlistItems(QObject *context, Async::Revision revision,
+Async::RequestId LibraryReader::playlistItems(muzaiten::native::AliveToken context, Async::Revision revision,
     qint64 playlistId, std::function<void(Async::Result<QVector<PlaylistItem>>)> done)
 {
     return read(context, revision, [playlistId](Stores &stores) {
@@ -3111,7 +3117,7 @@ Async::RequestId LibraryReader::playlistItems(QObject *context, Async::Revision 
     }, std::move(done));
 }
 
-void LibraryReader::personalAnnotations(QObject *context, Async::Revision revision, QString subject, Track file,
+void LibraryReader::personalAnnotations(muzaiten::native::AliveToken context, Async::Revision revision, QString subject, Track file,
     std::function<void(Async::Result<PersonalAnnotations>)> done)
 {
     Q_ASSERT(m_catalogue);
@@ -3167,7 +3173,7 @@ void LibraryReader::personalAnnotations(QObject *context, Async::Revision revisi
         });
 }
 
-void LibraryReader::supersede(QObject *context, Async::Revision revision)
+void LibraryReader::supersede(muzaiten::native::AliveToken context, Async::Revision revision)
 {
     m_impl->workers.supersede(context, revision);
     if (m_impl->catalogue) m_impl->catalogue->supersede(context, revision);
@@ -3184,7 +3190,7 @@ void LibraryReader::releaseIdleMemory(bool dropBrowseIndex)
 void LibraryReader::stop()
 {
     auto remaining = std::make_shared<int>(m_impl->catalogue ? 2 : 1);
-    const auto drained = [this, remaining] { if (--*remaining == 0) emit stopped(); };
+    const auto drained = [this, remaining] { if (--*remaining == 0) stopped(); };
     m_impl->workers.stop(drained);
     if (m_impl->catalogue) m_impl->catalogue->stop(drained);
 }

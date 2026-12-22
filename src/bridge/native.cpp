@@ -11,19 +11,16 @@
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
 #include "native/Crypto.h"
+#include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "reco/RadioHistory.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "scrobble/ScrobbleSessions.h"
 
-#include <QCoreApplication>
-#include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QPointer>
-#include <QTimer>
 
 #include <taglib/fileref.h>
 #include <taglib/tfilestream.h>
@@ -57,15 +54,25 @@ T take(CoreResult<T> result)
 template<class T>
 T await(auto start)
 {
-    QEventLoop loop;
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
     auto value = std::make_shared<std::optional<T>>();
-    start([value, pending = QPointer(&loop)](T reply) {
-        if (!pending) return;
+    auto active = std::make_shared<bool>(true);
+    bool enteredLoop = false;
+    start([value, active, &loop, &enteredLoop](T reply) {
+        if (!*active) return;
         value->emplace(std::move(reply));
-        pending->quit();
+        if (enteredLoop) loop.quit();
     });
-    QTimer::singleShot(8000, &loop, &QEventLoop::quit);
-    if (!*value) loop.exec();
+    if (!*value) {
+        muzaiten::native::NativeTimer timer(loop);
+        timer.setSingleShot(true);
+        timer.onTimeout([&loop] { loop.quit(); });
+        timer.start(8000);
+        enteredLoop = true;
+        loop.run();
+        timer.stop();
+    }
+    *active = false;
     require(value->has_value(), "Fixture operation timed out");
     return std::move(**value);
 }
@@ -466,7 +473,8 @@ void legacyRatings(const char *snapshot, char **paths, char **end)
 
 int main(int argc, char **argv)
 {
-    QCoreApplication app(argc, argv);
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     try {
         const std::string_view command = argc > 1 ? argv[1] : "";
         if (command == "seal" && argc == 2) seal();

@@ -3,7 +3,7 @@
 #include "scanner/DirectoryWalker.h"
 #include "scanner/LibraryScanner.h"
 #include "scanner/ScanDelivery.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "scanner/ScanPipeline.h"
 
 #include <QByteArray>
@@ -109,7 +109,7 @@ struct ThreadedRun {
     QStringList received;
     int finished = 0;
     bool canceled = false;
-    muzaiten::native::EventLoop *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    muzaiten::native::EventLoop *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
     muzaiten::native::AliveGuard alive;
 
     void start(ScanPipeline *created)

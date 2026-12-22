@@ -1,5 +1,5 @@
 #include "extensions/ExtensionAuth.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "native/Url.h"
 #include "extensions/ExtensionSecrets.h"
 #include "native/Crypto.h"
@@ -455,7 +455,7 @@ struct ExtensionAuth::Ticket {
 ExtensionAuth::ExtensionAuth(ExtensionProcess &process, ExtensionConnectionRef connection, QString name,
                              QString owner, Async::RequestId beginRequest, std::function<void()> changed,
                              muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop()),
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent()),
       m_process(&process), m_processAlive(process.aliveToken()), m_connection(std::move(connection)),
       m_extensionName(std::move(name)), m_owner(std::move(owner)), m_flow(token()), m_changed(std::move(changed)),
       m_timer(*m_loop), m_deadline(maxFlowMs), m_beginRequest(beginRequest)

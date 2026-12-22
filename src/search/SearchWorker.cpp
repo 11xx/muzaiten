@@ -1,7 +1,6 @@
 #include "search/SearchWorker.h"
 
 #include "core/AllocatorTuning.h"
-#include "core/QtEventLoopBridge.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "domain/CoreStore.h"
@@ -88,7 +87,7 @@ bool mappedMatchesScope(const muzaiten::projections::CatalogueSnapshot &snap, co
 SearchWorker::SearchWorker(const StoreFile &dbPath, CacheWriter writer,
     std::shared_ptr<const muzaiten::domain::CorePath> core,
     muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_refreshTimer(*m_loop)
     , m_dbPath(dbPath)
     , m_core(std::move(core))
@@ -946,10 +945,10 @@ void SearchWorker::submitQuery(quint64 queryId, const QString &queryString, bool
 }
 
 void SearchWorker::submitDetailedQuery(quint64 queryId, const QString &queryString, bool fuzzyMode,
-                                       QObject *receiver, DetailedQueryCallback callback)
+                                       muzaiten::native::AliveToken receiver, DetailedQueryCallback callback)
 {
-    auto *callerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
-    post([this, queryId, queryString, fuzzyMode, receiver, callerLoop,
+    auto *callerLoop = &muzaiten::native::EventLoop::requireCurrent();
+    post([this, queryId, queryString, fuzzyMode, receiver = std::move(receiver), callerLoop,
           callback = std::move(callback)]() mutable {
         DetailedQueryResult out;
         out.queryId = queryId;
@@ -967,10 +966,14 @@ void SearchWorker::submitDetailedQuery(quint64 queryId, const QString &queryStri
         const auto t2 = std::chrono::steady_clock::now();
         out.matchUs = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
         if (!callback) return;
-        muzaiten::core::postToQtContext(receiver, *callerLoop,
-                                        [callback = std::move(callback), out = std::move(out)]() mutable {
+        auto deliver = [callback = std::move(callback), out = std::move(out)]() mutable {
             callback(std::move(out));
-        });
+        };
+        if (!receiver.isEmpty()) {
+            muzaiten::native::postGuarded(*callerLoop, receiver, std::move(deliver));
+        } else {
+            callerLoop->post(std::move(deliver));
+        }
     });
 }
 

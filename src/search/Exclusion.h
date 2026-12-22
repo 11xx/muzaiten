@@ -10,7 +10,6 @@
 // test, `word*` a prefix, `*word` a suffix, and anything with interior `*`/`?`
 // runs an iterative wildcard matcher over the folded tokens.
 
-#include <QMetaType>
 #include <QString>
 #include <QStringView>
 #include <QVector>
@@ -70,5 +69,3 @@ ExclusionSet compileExcludes(const QVector<ExcludeRule> &rules);
 
 } // namespace Search
 
-Q_DECLARE_METATYPE(Search::ExcludeRule)
-Q_DECLARE_METATYPE(QVector<Search::ExcludeRule>)

@@ -16,6 +16,7 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TypeId.h"
 #include "native/Crypto.h"
+#include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/ScopeGuard.h"
 #include "runtime/LocalCatalogue.h"
@@ -23,7 +24,6 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 
-#include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
@@ -2422,13 +2422,14 @@ CoreResult<LegacyIdentityReconciliationCounts> reconcileLegacyIdentities(
             fail(CoreErrorCode::Unopened, "Choose an adopted Core generation to reconcile legacy identities");
 
         constexpr int maxAttempts = 3;
-        QEventLoop loop;
+        muzaiten::native::EventLoop loop;
+        muzaiten::native::EventLoopScope loopScope(&loop);
         CoreResult<LegacyIdentityReconciliationCounts> outcome = std::unexpected(
             CoreError{CoreErrorCode::Unopened, "Core writer is unavailable"});
 
         struct ReconcileDriver : std::enable_shared_from_this<ReconcileDriver> {
             DomainCoordinator *owner = nullptr;
-            QEventLoop *loop = nullptr;
+            muzaiten::native::EventLoop *loop = nullptr;
             CoreResult<LegacyIdentityReconciliationCounts> *outcome = nullptr;
             const StoreGeneration *generation = nullptr;
             CorePath corePath;
@@ -2443,7 +2444,7 @@ CoreResult<LegacyIdentityReconciliationCounts> reconcileLegacyIdentities(
             std::size_t offset = 0;
             bool finished = false;
 
-            ReconcileDriver(DomainCoordinator *ownerIn, QEventLoop *loopIn,
+            ReconcileDriver(DomainCoordinator *ownerIn, muzaiten::native::EventLoop *loopIn,
                 CoreResult<LegacyIdentityReconciliationCounts> *outcomeIn,
                 const StoreGeneration *generationIn, CorePath corePathIn,
                 const std::function<bool()> *stoppedIn)
@@ -2455,7 +2456,7 @@ CoreResult<LegacyIdentityReconciliationCounts> reconcileLegacyIdentities(
                 if (finished) return;
                 finished = true;
                 *outcome = std::move(result);
-                QEventLoop *targetLoop = loop;
+                muzaiten::native::EventLoop *targetLoop = loop;
                 owner->close([targetLoop] { targetLoop->quit(); });
             }
 
@@ -2550,7 +2551,7 @@ CoreResult<LegacyIdentityReconciliationCounts> reconcileLegacyIdentities(
                 }
                 driver->startAttempt();
             });
-        loop.exec();
+        loop.run();
         return checkedResult(std::move(outcome));
     });
 }

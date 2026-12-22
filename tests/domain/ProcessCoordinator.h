@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain/DomainCoordinator.h"
+#include "native/EventLoop.h"
 
 #include <QEventLoop>
 #include <memory>
@@ -8,14 +9,28 @@
 
 namespace muzaiten::test {
 
-// Standalone callers must keep Qt running until all three lanes have closed,
+// Standalone callers must keep the event loop running until all three lanes have closed,
 // including when a refused operation unwinds the caller.
 struct CloseProcessCoordinator {
     void operator()(domain::DomainCoordinator *owner) const
     {
-        QEventLoop loop;
-        owner->close([&loop] { loop.quit(); });
-        loop.exec(QEventLoop::ExcludeUserInputEvents);
+        if (auto *nativeLoop = muzaiten::native::EventLoop::current()) {
+            bool closed = false;
+            owner->close([&closed] { closed = true; });
+            while (!closed) {
+                nativeLoop->runOnce(50);
+            }
+        } else {
+            QEventLoop loop;
+            bool closed = false;
+            owner->close([&closed, &loop] {
+                closed = true;
+                loop.quit();
+            });
+            if (!closed) {
+                loop.exec(QEventLoop::ExcludeUserInputEvents);
+            }
+        }
         delete owner;
     }
 };

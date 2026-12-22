@@ -413,10 +413,39 @@ bool legacyLabelsMatchGroup(const QStringList &labels, const QString &target)
 
 } // namespace
 
-RuntimeIpcV2::RuntimeIpcV2(AppCore &core, QObject *parent)
-    : QObject(parent)
-    , m_core(core)
+RuntimeIpcV2::RuntimeIpcV2(AppCore &core)
+    : m_core(core)
+    , m_loop(&muzaiten::native::EventLoop::requireCurrent())
+    , m_libraryChangedTimer(*m_loop)
+    , m_idleMemoryTrimTimer(*m_loop)
+    , m_artworkSyncDwellTimer(*m_loop)
+    , m_artworkReadyCoalesceTimer(*m_loop)
+    , m_artworkObservationFlushTimer(*m_loop)
 {
+    const auto alive = m_alive.token();
+    m_libraryChangedTimer.setSingleShot(true);
+    m_libraryChangedTimer.setInterval(10000);
+    m_libraryChangedTimer.onTimeout([this, alive]() {
+        if (alive.alive()) flushLibraryChanged();
+    });
+    m_idleMemoryTrimTimer.setSingleShot(true);
+    m_idleMemoryTrimTimer.onTimeout([this, alive]() {
+        if (alive.alive()) performIdleMemoryTrim();
+    });
+    m_artworkSyncDwellTimer.setSingleShot(true);
+    m_artworkSyncDwellTimer.onTimeout([this, alive]() {
+        if (alive.alive()) pumpArtworkSyncAdmissions();
+    });
+    m_artworkReadyCoalesceTimer.setSingleShot(true);
+    m_artworkReadyCoalesceTimer.setInterval(16);
+    m_artworkReadyCoalesceTimer.onTimeout([this, alive]() {
+        if (alive.alive()) flushArtworkReadyQueues();
+    });
+    m_artworkObservationFlushTimer.setSingleShot(true);
+    m_artworkObservationFlushTimer.setInterval(kArtworkObservationFlushDelayMs);
+    m_artworkObservationFlushTimer.onTimeout([this, alive]() {
+        if (alive.alive()) flushSignedArtworkObservationsNow();
+    });
     m_telemetry.configureFromEnvironment(AppPaths::stateDir(m_core.m_stores.profile(), false));
 }
 
@@ -425,16 +454,18 @@ RuntimeIpcV2::~RuntimeIpcV2()
     m_shuttingDown = true;
     m_telemetry.shutdown();
     m_clientTelemetryStates.clear();
-    if (m_libraryChangedTimer != nullptr) m_libraryChangedTimer->stop();
-    if (m_idleMemoryTrimTimer != nullptr) m_idleMemoryTrimTimer->stop();
+    m_libraryChangedTimer.stop();
+    m_idleMemoryTrimTimer.stop();
     m_libraryChangedPending = false;
     m_deferredSearchRebuildAfterScan = false;
-    if (m_artworkSyncDwellTimer != nullptr) m_artworkSyncDwellTimer->stop();
-    if (m_artworkReadyCoalesceTimer != nullptr) m_artworkReadyCoalesceTimer->stop();
+    m_artworkSyncDwellTimer.stop();
+    m_artworkReadyCoalesceTimer.stop();
+    m_artworkObservationFlushTimer.stop();
     shutdownArtworkSigning();
     resetArtworkSyncCoreReader();
     m_artworkSyncClients.clear();
     m_legacyArtworkDedupCounts.clear();
+    removeLocalArtworkWatch();
     cancelAllSignIns();
     closeAllCatalogueRoutes();
     m_alive.invalidate();
@@ -454,7 +485,10 @@ RuntimeIpcV2::~RuntimeIpcV2()
         }
     }
     if (m_artworkStore) {
-        m_localArtworkNotifier.reset();
+        if (m_localArtworkFd >= 0 && m_loop != nullptr) {
+            m_loop->removeFd(m_localArtworkFd);
+            m_localArtworkFd = -1;
+        }
         m_artworkStore->shutdown();
         m_artworkStore.reset();
     }
@@ -847,14 +881,15 @@ void RuntimeIpcV2::wireSignals()
     if (m_signalsWired) return;
     m_signalsWired = true;
 
+    const auto alive = m_alive.token();
     if (m_core.m_ipc != nullptr) {
         m_ipcDisconnectedConn = m_core.m_ipc->clientDisconnected.connectScoped(
-            m_alive.token(), [this](quint64 clientId) { onClientDisconnected(clientId); });
+            alive, [this](quint64 clientId) { onClientDisconnected(clientId); });
         m_ipcOutboundDrainedConn = m_core.m_ipc->clientOutboundDrained.connectScoped(
-            m_alive.token(), [this](quint64 clientId) { onClientOutboundDrained(clientId); });
+            alive, [this](quint64 clientId) { onClientOutboundDrained(clientId); });
     }
     if (m_core.m_scanService != nullptr) {
-        connect(m_core.m_scanService, &ScanService::busyChanged, this, [this](bool busy) {
+        m_nativeConns.push_back(m_core.m_scanService->busyChanged.connectScoped(alive, [this](bool busy) {
             if (m_libraryReader != nullptr) {
                 m_libraryReader->setScanRunning(busy);
             }
@@ -880,8 +915,8 @@ void RuntimeIpcV2::wireSignals()
                 {QStringLiteral("scan_settling"), jobs.value(QStringLiteral("scan_settling"))},
                 {QStringLiteral("active_jobs"), jobs},
             });
-        });
-        connect(m_core.m_scanService, &ScanService::fillStateChanged, this, [this] {
+        }));
+        m_nativeConns.push_back(m_core.m_scanService->fillStateChanged.connectScoped(alive, [this] {
             const QJsonObject jobs = m_core.ipcActiveJobsJson();
             publishDomainEvent(QStringLiteral("library"),
                                {QStringLiteral("scan_busy"), QStringLiteral("active_jobs")}, {
@@ -891,8 +926,8 @@ void RuntimeIpcV2::wireSignals()
                 {QStringLiteral("scan_settling"), jobs.value(QStringLiteral("scan_settling"))},
                 {QStringLiteral("active_jobs"), jobs},
             });
-        });
-        connect(m_core.m_scanService, &ScanService::progress, this, [this](ScanProgress value) {
+        }));
+        m_nativeConns.push_back(m_core.m_scanService->progress.connectScoped(alive, [this](ScanProgress value) {
             m_lastScanProgress = value;
             const QJsonObject jobs = m_core.ipcActiveJobsJson();
             publishDomainEvent(QStringLiteral("library"),
@@ -910,8 +945,8 @@ void RuntimeIpcV2::wireSignals()
                 {QStringLiteral("scan_settling"), jobs.value(QStringLiteral("scan_settling"))},
                 {QStringLiteral("active_jobs"), jobs},
             });
-        });
-        connect(m_core.m_scanService, &ScanService::finished, this, [this](ScanOutcome value) {
+        }));
+        m_nativeConns.push_back(m_core.m_scanService->finished.connectScoped(alive, [this](ScanOutcome value) {
             m_lastScanOutcome = value;
             m_lastScanProgress.reset();
             const bool stillRunning = m_core.m_scanService != nullptr && m_core.m_scanService->running();
@@ -946,58 +981,59 @@ void RuntimeIpcV2::wireSignals()
                 {QStringLiteral("scan_settling"), jobs.value(QStringLiteral("scan_settling"))},
                 {QStringLiteral("active_jobs"), jobs},
             });
-        });
-        connect(m_core.m_scanService, &ScanService::libraryChanged, this, &RuntimeIpcV2::notifyLibraryChanged);
-        connect(m_core.m_scanService, &ScanService::playlistsChanged, this, &RuntimeIpcV2::notifyPlaylistsChanged);
+        }));
+        m_nativeConns.push_back(m_core.m_scanService->libraryChanged.connectScoped(alive, [this] { notifyLibraryChanged(); }));
+        m_nativeConns.push_back(m_core.m_scanService->playlistsChanged.connectScoped(alive, [this] { notifyPlaylistsChanged(); }));
     }
     if (m_core.m_analysisService != nullptr) {
-        connect(m_core.m_analysisService, &AnalysisService::statusChanged, this, [this](const AnalysisStatus &) {
+        m_nativeConns.push_back(m_core.m_analysisService->statusChanged.connectScoped(alive, [this](const AnalysisStatus &) {
             publishDomainEvent(QStringLiteral("library"),
                                {QStringLiteral("analysis"), QStringLiteral("active_jobs")}, {
                 {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
             });
-        });
+        }));
     }
     if (m_core.m_importService) {
-        connect(m_core.m_importService, &ImportService::mpdFinished, this,
+        m_nativeConns.push_back(m_core.m_importService->mpdFinished.connectScoped(
+            alive,
             [this](int imported, const QString &error, bool canceled) {
                 m_mpdNotice = canceled ? QStringLiteral("MPD import canceled") : error.isEmpty()
                     ? QStringLiteral("Imported %1 tracks from MPD").arg(imported) : error;
                 publishDomainEvent(QStringLiteral("library"), {QStringLiteral("mpd_import")},
                     {{QStringLiteral("message"), m_mpdNotice}, {QStringLiteral("imported"), imported}});
-            });
+            }));
     }
     if (m_core.m_analysisService) {
-        connect(m_core.m_analysisService, &AnalysisService::semanticModelFinished, this, [this](const QString &error) {
+        m_nativeConns.push_back(m_core.m_analysisService->semanticModelFinished.connectScoped(alive, [this](const QString &error) {
             m_semanticModelNotice = error.isEmpty() ? QStringLiteral("Semantic model download complete") : error;
             publishDomainEvent(QStringLiteral("library"), {QStringLiteral("semantic_model")},
                 {{QStringLiteral("message"), m_semanticModelNotice}});
-        });
+        }));
     }
     if (m_core.m_ratingSyncService != nullptr) {
-        connect(m_core.m_ratingSyncService, &RatingSyncService::ratingChanged, this,
-                [this](const QString &path, int effectiveRating, bool) {
-                    notifyRatingChanged(path, effectiveRating);
-                });
-        connect(m_core.m_ratingSyncService, &RatingSyncService::albumRatingChanged, this, [this] {
+        m_nativeConns.push_back(m_core.m_ratingSyncService->ratingChanged.connectScoped(
+            alive,
+            [this](const QString &path, int effectiveRating, bool) {
+                notifyRatingChanged(path, effectiveRating);
+            }));
+        m_nativeConns.push_back(m_core.m_ratingSyncService->albumRatingChanged.connectScoped(alive, [this] {
             ++m_libraryRevision;
             publishDomainEvent(QStringLiteral("library"), {QStringLiteral("album_rating")});
-        });
+        }));
     }
     if (m_core.m_queueSession != nullptr) {
-        connect(m_core.m_queueSession, &QueueSession::snapshotsChanged, this, [this] {
+        m_nativeConns.push_back(m_core.m_queueSession->snapshotsChanged.connectScoped(alive, [this] {
             ++m_playlistsRevision;
             publishDomainEvent(QStringLiteral("playlists"), {QStringLiteral("queue_snapshots")});
-        });
-        connect(m_core.m_queueSession, &QueueSession::playlistItemsChanged, this, &RuntimeIpcV2::notifyPlaylistsChanged);
-        connect(m_core.m_queueSession, &QueueSession::sourceChanged, this, [this] {
+        }));
+        m_nativeConns.push_back(m_core.m_queueSession->playlistItemsChanged.connectScoped(alive, [this] { notifyPlaylistsChanged(); }));
+        m_nativeConns.push_back(m_core.m_queueSession->sourceChanged.connectScoped(alive, [this] {
             if (!m_core.m_inIpcCommand) {
                 ++m_core.m_ipcEffectWatermark;
                 m_core.publishIpcCoveringDelta(QStringLiteral("queue"), {QStringLiteral("queue_source")});
             }
-        });
+        }));
     }
-    const auto alive = m_alive.token();
     if (m_core.m_extensions != nullptr) {
         m_nativeConns.push_back(m_core.m_extensions->catalogueUpdated.connectScoped(
             alive, [this](const ExtensionCatalogue::Update &update) { onCatalogueUpdated(update); }));
@@ -1176,7 +1212,7 @@ void RuntimeIpcV2::wireSignals()
             }
         }));
     }
-    connect(&m_core, &AppCore::notice, this, [this](QString message, int timeoutMs) {
+    m_nativeConns.push_back(m_core.notice.connectScoped(alive, [this](QString message, int timeoutMs) {
         const QString redacted = muzaiten::SecretRedactor::global().redactString(std::move(message)).trimmed();
         if (redacted.isEmpty()) return;
         const QString severity = inferNoticeSeverity(redacted);
@@ -1195,12 +1231,12 @@ void RuntimeIpcV2::wireSignals()
         if (isPlaybackNoticeMessage(redacted)) {
             publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("notice")}, payload);
         }
-    });
-    connect(&m_core, &AppCore::radioLoadingChanged, this, [this](bool loading) {
+    }));
+    m_nativeConns.push_back(m_core.radioLoadingChanged.connectScoped(alive, [this](bool loading) {
         publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("radio_loading")},
                            {{QStringLiteral("loading"), loading}});
-    });
-    connect(&m_core, &AppCore::dynamicQueueStateChanged, this, [this] {
+    }));
+    m_nativeConns.push_back(m_core.dynamicQueueStateChanged.connectScoped(alive, [this]() {
         publishDomainEvent(QStringLiteral("queue"), {QStringLiteral("dynamic_queue")}, {
             {QStringLiteral("dynamic_queue_has_more"), m_core.dynamicQueueHasMore()},
             {QStringLiteral("dynamic_queue_loading"), m_core.dynamicQueueLoading()},
@@ -1217,32 +1253,32 @@ void RuntimeIpcV2::wireSignals()
             {QStringLiteral("queue_generated_start_index"), m_core.queueGeneratedStartIndex()},
             {QStringLiteral("status"), m_core.ipcStatus()},
         });
-    });
-    connect(&m_core, &AppCore::featureIndexMaintenanceStarted, this, [this] {
+    }));
+    m_nativeConns.push_back(m_core.featureIndexMaintenanceStarted.connectScoped(alive, [this] {
         publishDomainEvent(QStringLiteral("library"),
                            {QStringLiteral("analysis"), QStringLiteral("active_jobs")}, {
             {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
         });
-    });
-    connect(&m_core, &AppCore::featureIndexMaintenanceFinished, this, [this] {
+    }));
+    m_nativeConns.push_back(m_core.featureIndexMaintenanceFinished.connectScoped(alive, [this] {
         publishDomainEvent(QStringLiteral("library"),
                            {QStringLiteral("analysis"), QStringLiteral("active_jobs")}, {
             {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
         });
-    });
-    connect(&m_core, &AppCore::queueAutoplayChanged, this, [this](bool) {
+    }));
+    m_nativeConns.push_back(m_core.queueAutoplayChanged.connectScoped(alive, [this](bool) {
         if (!m_core.m_inIpcCommand) {
             ++m_core.m_ipcEffectWatermark;
             m_core.publishIpcCoveringDelta(QStringLiteral("queue"), {QStringLiteral("autoplay")});
         }
-    });
-    connect(&m_core, &AppCore::backfillStatusChanged, this, [this] {
+    }));
+    m_nativeConns.push_back(m_core.backfillStatusChanged.connectScoped(alive, [this] {
         publishDomainEvent(QStringLiteral("scrobble"),
                            {QStringLiteral("backfill"), QStringLiteral("active_jobs")}, {
             {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
         });
-    });
-    connect(&m_core, &AppCore::scrobbleCredentialsChanged, this, [this](const QString &id) {
+    }));
+    m_nativeConns.push_back(m_core.scrobbleCredentialsChanged.connectScoped(alive, [this](const QString &id) {
         if (!id.isEmpty()) {
             m_scrobbleLastErrors.remove(id);
             m_scrobbleLastTestStatus.remove(id);
@@ -1250,14 +1286,14 @@ void RuntimeIpcV2::wireSignals()
         }
         publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")},
                            {{QStringLiteral("destination_id"), id}});
-    });
-    connect(&m_core, &AppCore::scrobbleDestinationDisabled, this, [this](const QString &id, const QString &message) {
+    }));
+    m_nativeConns.push_back(m_core.scrobbleDestinationDisabled.connectScoped(alive, [this](const QString &id, const QString &message) {
         if (!id.isEmpty() && !message.isEmpty()) {
             m_scrobbleLastErrors.insert(id, message);
         }
         publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("destination_disabled")},
                            {{QStringLiteral("destination_id"), id}});
-    });
+    }));
     if (m_core.m_listenBrainzHub != nullptr) {
         m_nativeConns.push_back(m_core.m_listenBrainzHub->backlogProcessed.connectScoped(
             alive, [this](const QString &id, int, int, int) {
@@ -1274,7 +1310,7 @@ void RuntimeIpcV2::wireSignals()
             }));
     }
     if (m_core.m_lastFmScrobbler != nullptr) {
-        auto *mainLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+        auto *mainLoop = &muzaiten::native::EventLoop::requireCurrent();
         m_nativeConns.push_back(m_core.m_lastFmScrobbler->backlogProcessed.connectScoped(
             [this, mainLoop, alive](int, int, int) {
                 muzaiten::native::postGuarded(*mainLoop, alive, [this] {
@@ -1296,9 +1332,9 @@ void RuntimeIpcV2::wireSignals()
             }));
     }
     if (m_core.m_recoveryFolder != nullptr) {
-        connect(m_core.m_recoveryFolder, &RecoveryFolder::changed, this, [this] {
+        m_nativeConns.push_back(m_core.m_recoveryFolder->changed.connectScoped(alive, [this] {
             publishDomainEvent(QStringLiteral("library"), {QStringLiteral("recovery_folder")});
-        });
+        }));
     }
 
     onCoreCatalogueBound();
@@ -1334,8 +1370,8 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
     m_shuttingDown = true;
     m_telemetry.shutdown();
     m_clientTelemetryStates.clear();
-    if (m_libraryChangedTimer != nullptr) m_libraryChangedTimer->stop();
-    if (m_idleMemoryTrimTimer != nullptr) m_idleMemoryTrimTimer->stop();
+    m_libraryChangedTimer.stop();
+    m_idleMemoryTrimTimer.stop();
     m_libraryChangedPending = false;
     m_deferredSearchRebuildAfterScan = false;
     cancelAllSignIns();
@@ -1358,17 +1394,21 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
 
     if (m_libraryReader != nullptr) {
         ++drain->pending;
-        connect(m_libraryReader, &LibraryReader::stopped, this, arrived, Qt::SingleShotConnection);
+        auto conn = std::make_shared<muzaiten::native::ScopedConnection>();
+        *conn = m_libraryReader->stopped.connectScoped(m_alive.token(), [conn, arrived] {
+            conn->disconnect();
+            arrived();
+        });
         m_libraryReader->stop();
     }
-    if (m_artworkSyncDwellTimer != nullptr) m_artworkSyncDwellTimer->stop();
-    if (m_artworkReadyCoalesceTimer != nullptr) m_artworkReadyCoalesceTimer->stop();
+    m_artworkSyncDwellTimer.stop();
+    m_artworkReadyCoalesceTimer.stop();
     shutdownArtworkSigning();
     resetArtworkSyncCoreReader();
     m_artworkSyncClients.clear();
     m_legacyArtworkDedupCounts.clear();
     if (m_artworkStore) {
-        m_localArtworkNotifier.reset();
+        removeLocalArtworkWatch();
         m_artworkStore->shutdown();
         m_artworkStore.reset();
     }
@@ -1380,7 +1420,7 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
             runner->worker->supersedeBuild();
             runner->worker->requestInterruption();
         }
-        auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+        auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
         const auto alive = m_alive.token();
         runner->onExit = [runner, ownerLoop, alive, arrived]() mutable {
             ownerLoop->post([runner = std::move(runner), alive, arrived]() mutable {
@@ -1402,24 +1442,19 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
 
 bool RuntimeIpcV2::isIdleMemoryTrimTimerActiveForTest() const
 {
-    return m_idleMemoryTrimTimer != nullptr && m_idleMemoryTrimTimer->isActive();
+    return m_idleMemoryTrimTimer.isActive();
 }
 
 void RuntimeIpcV2::scheduleIdleMemoryTrim()
 {
     if (m_shuttingDown) return;
-    if (m_idleMemoryTrimTimer == nullptr) {
-        m_idleMemoryTrimTimer = new QTimer(this);
-        m_idleMemoryTrimTimer->setSingleShot(true);
-        connect(m_idleMemoryTrimTimer, &QTimer::timeout, this, &RuntimeIpcV2::performIdleMemoryTrim);
-    }
     int delayMs = 30000;
     if (const QByteArray override = qgetenv("MZT_RUNTIME_IDLE_TRIM_MS"); !override.isEmpty()) {
         bool ok = false;
         const int parsed = override.toInt(&ok);
         if (ok) delayMs = std::clamp(parsed, 20, 600000);
     }
-    m_idleMemoryTrimTimer->start(delayMs);
+    m_idleMemoryTrimTimer.start(delayMs);
 }
 
 void RuntimeIpcV2::performIdleMemoryTrim()
@@ -1445,7 +1480,7 @@ void RuntimeIpcV2::performIdleMemoryTrim()
 LibraryReader *RuntimeIpcV2::ensureLibraryReader()
 {
     scheduleIdleMemoryTrim();
-    if (m_libraryReader != nullptr) return m_libraryReader;
+    if (m_libraryReader != nullptr) return m_libraryReader.get();
     LibraryReader::Paths paths;
     paths.library = m_core.m_stores.library(false);
     paths.playlists = m_core.m_selectedHistory ? StoreFile{} : m_core.m_stores.playlists(false);
@@ -1456,12 +1491,12 @@ LibraryReader *RuntimeIpcV2::ensureLibraryReader()
     auto catalogue = m_core.m_selectedHistory
         ? std::make_shared<muzaiten::domain::CorePath>(m_core.m_selectedHistory->corePath())
         : std::shared_ptr<const muzaiten::domain::CorePath>{};
-    m_libraryReader = new LibraryReader(std::move(paths), std::move(catalogue), this);
+    m_libraryReader = std::make_unique<LibraryReader>(std::move(paths), std::move(catalogue));
     m_libraryReader->setServiceRouting(m_core.serviceRouting());
     if (m_core.m_scanService != nullptr && m_core.m_scanService->running()) {
         m_libraryReader->setScanRunning(true);
     }
-    return m_libraryReader;
+    return m_libraryReader.get();
 }
 
 Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
@@ -1477,7 +1512,7 @@ Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
     m_searchRunner = runner;
     m_searchWorker = runner->worker.get();
 
-    auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
     const auto alive = m_alive.token();
 
     m_searchWorker->indexGrew.connect(alive, [this, ownerLoop, alive](int count) {
@@ -1558,6 +1593,14 @@ void RuntimeIpcV2::refreshSearchRanking()
     });
 }
 
+void RuntimeIpcV2::removeLocalArtworkWatch()
+{
+    if (m_localArtworkFd >= 0 && m_loop != nullptr) {
+        m_loop->removeFd(m_localArtworkFd);
+    }
+    m_localArtworkFd = -1;
+}
+
 muzaiten::artwork::ArtworkStore *RuntimeIpcV2::ensureArtworkStore()
 {
     if (m_artworkStore) return m_artworkStore.get();
@@ -1568,22 +1611,25 @@ muzaiten::artwork::ArtworkStore *RuntimeIpcV2::ensureArtworkStore()
         cfg.fixedBudgetBytes = std::max<qint64>(
             0, m_core.m_state->setting(QStringLiteral("artwork.cacheBudgetBytes")).toLongLong());
     }
-    QPointer<RuntimeIpcV2> self(this);
-    cfg.onLocalChange = [self] {
-        if (!self) return;
-        QMetaObject::invokeMethod(self.data(), [self] {
-            if (self && self->m_localArtworkNotifier) {
-                QTimer::singleShot(100, self->m_localArtworkNotifier.get(), [self] {
-                    if (self) self->deliverLocalArtworkChanges();
-                });
+    auto *ownerLoop = m_loop;
+    const auto alive = m_alive.token();
+    cfg.onLocalChange = [this, ownerLoop, alive] {
+        if (!alive.alive()) return;
+        ownerLoop->scheduleAfter(std::chrono::milliseconds(100), [this, alive] {
+            if (alive.alive() && m_localArtworkFd >= 0) {
+                deliverLocalArtworkChanges();
             }
-        }, Qt::QueuedConnection);
+        });
     };
     m_artworkStore = std::make_unique<muzaiten::artwork::ArtworkStore>(std::move(cfg));
     if (const int fd = m_artworkStore->localChangeDescriptor(); fd >= 0) {
-        m_localArtworkNotifier = std::make_unique<QSocketNotifier>(fd, QSocketNotifier::Read);
-        connect(m_localArtworkNotifier.get(), &QSocketNotifier::activated, this,
-                [this] { m_artworkStore->drainLocalChanges(); });
+        if (m_loop->addFd(fd, EPOLLIN, [this, alive](uint32_t) {
+                if (alive.alive() && m_artworkStore) {
+                    m_artworkStore->drainLocalChanges();
+                }
+            })) {
+            m_localArtworkFd = fd;
+        }
     }
     return m_artworkStore.get();
 }
@@ -1621,8 +1667,8 @@ QString RuntimeIpcV2::searchIndexStateName() const
 
 void RuntimeIpcV2::flushLibraryChanged()
 {
-    if (m_libraryChangedTimer != nullptr) m_libraryChangedTimer->stop();
-    if (m_idleMemoryTrimTimer != nullptr) m_idleMemoryTrimTimer->stop();
+    m_libraryChangedTimer.stop();
+    m_idleMemoryTrimTimer.stop();
     m_libraryChangedPending = false;
     if (m_shuttingDown) return;
     ++m_libraryRevision;
@@ -1650,30 +1696,24 @@ void RuntimeIpcV2::notifyLibraryChanged()
     if (m_shuttingDown) return;
     if (m_core.m_scanService != nullptr && m_core.m_scanService->running()) {
         m_libraryChangedPending = true;
-        if (m_libraryChangedTimer == nullptr) {
-            m_libraryChangedTimer = new QTimer(this);
-            m_libraryChangedTimer->setSingleShot(true);
-            m_libraryChangedTimer->setInterval(10000);
-            connect(m_libraryChangedTimer, &QTimer::timeout, this, &RuntimeIpcV2::flushLibraryChanged);
-        }
-        if (!m_libraryChangedTimer->isActive()) {
-            m_libraryChangedTimer->start();
+        if (!m_libraryChangedTimer.isActive()) {
+            m_libraryChangedTimer.start(10000);
         }
         return;
     }
     flushLibraryChanged();
 }
 
-std::pair<QObject *, Async::Revision> RuntimeIpcV2::acquireLibraryReadSlot(LibraryReadKind kind)
+std::pair<muzaiten::native::AliveToken, Async::Revision> RuntimeIpcV2::acquireLibraryReadSlot(LibraryReadKind kind)
 {
     const quint64 clientId = m_core.m_ipc != nullptr ? m_core.m_ipc->currentIpcClientId() : 0;
     const auto key = qMakePair(clientId, static_cast<int>(kind));
     auto &slot = m_libraryReadSlots[key];
-    if (!slot.context) {
-        slot.context = new QObject(this);
+    if (!slot.guard) {
+        slot.guard = std::make_shared<muzaiten::native::AliveGuard>();
     }
     const Async::Revision rev = ++slot.revision;
-    return {slot.context.data(), rev};
+    return {slot.guard->token(), rev};
 }
 
 void RuntimeIpcV2::notifyCurrentTrackChanged(const Track &track)
@@ -2914,12 +2954,12 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
                 return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
             }
             auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-            auto *ctx = new QObject(this);
+            auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
             struct AdhocOutcome {
                 DetailBundle bundle;
                 QString scanError;
             };
-            ensureLibraryReader()->read(ctx, 1,
+            ensureLibraryReader()->read(ctx->token(), 1,
                 [probePath, probedSize, queued](LibraryReader::Stores &stores) -> AdhocOutcome {
                     AdhocOutcome outcome;
                     TagReader tagReader;
@@ -2959,7 +2999,6 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
                     return outcome;
                 },
                 [ctx, sharedReply, buildBundleJson, publicProbe](Async::Result<AdhocOutcome> res) mutable {
-                    ctx->deleteLater();
                     if (!*sharedReply) return;
                     if (!res.ok() || !res.value) {
                         (*sharedReply)(makeError(
@@ -2998,11 +3037,10 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
     };
 
     auto *reader = ensureLibraryReader();
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     if (reader->readsLocalCatalogue() && resolved.localFile) {
-        reader->localFileDetails(ctx, resolved,
+        reader->localFileDetails(ctx->token(), resolved,
             [this, ctx, resolved, sendBundle = std::move(sendBundle)](Async::Result<LibraryReader::LocalFileDetails> res) mutable {
-                ctx->deleteLater();
                 DetailBundle bundle;
                 bundle.origin = QStringLiteral("library");
                 bundle.track = resolved;
@@ -3023,7 +3061,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
         return {};
     }
 
-    reader->read(ctx, 1,
+    reader->read(ctx->token(), 1,
         [resolved](LibraryReader::Stores &stores) -> DetailBundle {
             DetailBundle bundle;
             bundle.origin = QStringLiteral("library");
@@ -3043,7 +3081,6 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
             return bundle;
         },
         [ctx, sendBundle = std::move(sendBundle), sharedReply](Async::Result<DetailBundle> res) mutable {
-            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Track details failed") : res.error.message));
                 return;
@@ -3055,9 +3092,9 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
 
 void RuntimeIpcV2::replyWithLibraryRoots(IpcServer::Reply reply)
 {
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
-        ctx, 1,
+        ctx->token(), 1,
         [](LibraryReader::Stores &stores) -> QJsonArray {
             QJsonArray roots;
             for (const ScanRoot &r : stores.library.scanRoots()) {
@@ -3082,7 +3119,6 @@ void RuntimeIpcV2::replyWithLibraryRoots(IpcServer::Reply reply)
             return roots;
         },
         [ctx, reply = std::move(reply)](Async::Result<QJsonArray> res) mutable {
-            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty()
                     ? QStringLiteral("Failed to list source directories") : res.error.message));
@@ -3150,11 +3186,11 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
     const bool libraryEnabled = args.value(QStringLiteral("library_enabled")).toBool(true);
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    QPointer<RuntimeIpcV2> self(this);
-    m_core.beginLibraryRootsUpdate([self, targetId, cleaned, explicitName, hasScanEnabled, hasLibraryEnabled,
+    const auto alive = m_alive.token();
+    m_core.beginLibraryRootsUpdate([this, alive, targetId, cleaned, explicitName, hasScanEnabled, hasLibraryEnabled,
                                     scanEnabled, libraryEnabled, sharedReply]() mutable {
-        if (!self) return;
-        const QVector<ScanRoot> existing = self->m_core.m_database->scanRoots();
+        if (!alive.alive()) return;
+        const QVector<ScanRoot> existing = m_core.m_database->scanRoots();
         ScanRoot target;
         bool found = false;
         for (const ScanRoot &r : existing) {
@@ -3172,7 +3208,7 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
         }
         if (!found) {
             if (targetId > 0) {
-                self->m_core.endLibraryRootsUpdate(std::nullopt);
+                m_core.endLibraryRootsUpdate(std::nullopt);
                 if (*sharedReply) {
                     (*sharedReply)(makeError(QStringLiteral("Source directory not found"),
                                              QStringLiteral("not-found")));
@@ -3190,17 +3226,17 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
             if (hasScanEnabled) target.scanEnabled = scanEnabled;
             if (hasLibraryEnabled) target.libraryEnabled = libraryEnabled;
         }
-        if (!self->m_core.m_database->saveScanRoot(target)) {
-            const QString err = self->m_core.m_database->lastError();
-            self->m_core.endLibraryRootsUpdate(std::nullopt);
+        if (!m_core.m_database->saveScanRoot(target)) {
+            const QString err = m_core.m_database->lastError();
+            m_core.endLibraryRootsUpdate(std::nullopt);
             if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Failed to save source directory") : err));
             return;
         }
-        const QVector<ScanRoot> updated = self->m_core.m_database->scanRoots();
-        self->m_core.endLibraryRootsUpdate(updated);
-        self->notifyLibraryChanged();
+        const QVector<ScanRoot> updated = m_core.m_database->scanRoots();
+        m_core.endLibraryRootsUpdate(updated);
+        notifyLibraryChanged();
         if (*sharedReply) {
-            self->replyWithLibraryRoots(std::move(*sharedReply));
+            replyWithLibraryRoots(std::move(*sharedReply));
         }
     });
     return {};
@@ -3237,20 +3273,20 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsRemove(const QJsonObject &args)
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    QPointer<RuntimeIpcV2> self(this);
-    m_core.beginLibraryRootsUpdate([self, foundId, sharedReply]() mutable {
-        if (!self) return;
-        if (!self->m_core.m_database->removeScanRoot(foundId)) {
-            const QString err = self->m_core.m_database->lastError();
-            self->m_core.endLibraryRootsUpdate(std::nullopt);
+    const auto alive = m_alive.token();
+    m_core.beginLibraryRootsUpdate([this, alive, foundId, sharedReply]() mutable {
+        if (!alive.alive()) return;
+        if (!m_core.m_database->removeScanRoot(foundId)) {
+            const QString err = m_core.m_database->lastError();
+            m_core.endLibraryRootsUpdate(std::nullopt);
             if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Failed to remove source directory") : err));
             return;
         }
-        const QVector<ScanRoot> updated = self->m_core.m_database->scanRoots();
-        self->m_core.endLibraryRootsUpdate(updated);
-        self->notifyLibraryChanged();
+        const QVector<ScanRoot> updated = m_core.m_database->scanRoots();
+        m_core.endLibraryRootsUpdate(updated);
+        notifyLibraryChanged();
         if (*sharedReply) {
-            self->replyWithLibraryRoots(std::move(*sharedReply));
+            replyWithLibraryRoots(std::move(*sharedReply));
         }
     });
     return {};
@@ -3264,9 +3300,9 @@ QJsonObject RuntimeIpcV2::handleLibraryLinkRootsList()
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
 
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
-        ctx, 1,
+        ctx->token(), 1,
         [](LibraryReader::Stores &stores) -> QJsonObject {
             QJsonArray rootsArr;
             const QVector<LinkRoot> roots = stores.library.linkRoots();
@@ -3320,7 +3356,6 @@ QJsonObject RuntimeIpcV2::handleLibraryLinkRootsList()
             };
         },
         [ctx, reply = std::move(reply)](Async::Result<QJsonObject> res) mutable {
-            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty()
                     ? QStringLiteral("Failed to list link roots") : res.error.message));
@@ -3699,25 +3734,25 @@ QJsonObject RuntimeIpcV2::handleLibraryScanDiscard()
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
         // Direct non-IPC call fallback (e.g. unit test calling dispatch directly).
         auto syncResult = std::make_shared<std::optional<QJsonObject>>();
-        QPointer<RuntimeIpcV2> self(this);
-        m_core.m_scanService->discardPendingFill([self, syncResult](bool ok, const QString &error) {
-            if (!self) return;
+        const auto alive = m_alive.token();
+        m_core.m_scanService->discardPendingFill([this, alive, syncResult](bool ok, const QString &error) {
+            if (!alive.alive()) return;
             *syncResult = ok
-                ? QJsonObject{{QStringLiteral("active_jobs"), self->m_core.ipcActiveJobsJson()}}
+                ? QJsonObject{{QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()}}
                 : makeError(error.isEmpty() ? QStringLiteral("Could not discard pending metadata fill") : error);
         });
         return syncResult->value_or(QJsonObject{{QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()}});
     }
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    QPointer<RuntimeIpcV2> self(this);
-    m_core.m_scanService->discardPendingFill([self, sharedReply](bool ok, const QString &error) {
-        if (!self || !*sharedReply) return;
+    const auto alive = m_alive.token();
+    m_core.m_scanService->discardPendingFill([this, alive, sharedReply](bool ok, const QString &error) {
+        if (!alive.alive() || !*sharedReply) return;
         if (!ok) {
             (*sharedReply)(makeError(error.isEmpty() ? QStringLiteral("Could not discard pending metadata fill") : error));
             return;
         }
         (*sharedReply)({
-            {QStringLiteral("active_jobs"), self->m_core.ipcActiveJobsJson()},
+            {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
         });
     });
     return {};
@@ -3789,7 +3824,7 @@ void RuntimeIpcV2::executeSearchRequest(PendingSearchRequest req)
     const QString query = req.query;
     const bool fuzzy = req.fuzzy;
     m_searchWorker->submitDetailedQuery(
-        queryId, query, fuzzy, this,
+        queryId, query, fuzzy, m_alive.token(),
         [this, req = std::move(req), submitStart](Search::DetailedQueryResult res) mutable {
             if (!req.reply) return;
             const int totalResults = static_cast<int>(res.results.size());
@@ -4146,11 +4181,10 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
     };
 
     auto *reader = ensureLibraryReader();
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     if (reader->readsLocalCatalogue()) {
-        reader->localDirectory(ctx, 1, directory,
+        reader->localDirectory(ctx->token(), 1, directory,
             [ctx, finishLibrary = std::move(finishLibrary), sharedReply](Async::Result<LibraryReader::DirectoryRows> res) mutable {
-                ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Directory listing failed") : res.error.message));
                     return;
@@ -4160,7 +4194,7 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
         return {};
     }
 
-    reader->read(ctx, 1,
+    reader->read(ctx->token(), 1,
         [directory](LibraryReader::Stores &stores) -> LibraryReader::DirectoryRows {
             LibraryReader::DirectoryRows rows;
             rows.directories = stores.library.localLibraryDirectories(directory);
@@ -4173,7 +4207,6 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
             return rows;
         },
         [ctx, finishLibrary = std::move(finishLibrary), sharedReply](Async::Result<LibraryReader::DirectoryRows> res) mutable {
-            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Directory listing failed") : res.error.message));
                 return;
@@ -4218,7 +4251,7 @@ void RuntimeIpcV2::onClientDisconnected(quint64 clientId)
     for (int kind = 0; kind <= static_cast<int>(LibraryReadKind::TrackSource); ++kind) {
         auto it = m_libraryReadSlots.find(qMakePair(clientId, kind));
         if (it != m_libraryReadSlots.end()) {
-            if (it->context) delete it->context;
+            it->guard.reset();
             m_libraryReadSlots.erase(it);
         }
     }
@@ -4261,33 +4294,32 @@ QJsonObject RuntimeIpcV2::handleSemanticProvider(const QJsonObject &args, bool d
     }
     const quint64 expected = std::max(m_semanticStatusSerial + 1, service->nextSemanticStatusGeneration());
     m_semanticStatusSerial = expected;
-    auto *ctx = new QObject(this);
-    QPointer<QObject> ctxPtr(ctx);
-    QPointer<AnalysisService> servicePtr(service);
-    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([ctxPtr, servicePtr, expected]() {
-        if (ctxPtr) ctxPtr->deleteLater();
-        if (servicePtr) servicePtr->cancelSemanticStatus(expected);
+    auto conn = std::make_shared<muzaiten::native::ScopedConnection>();
+    const auto serviceAlive = service->aliveToken();
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([conn, service, serviceAlive, expected]() {
+        conn->disconnect();
+        if (serviceAlive.alive()) service->cancelSemanticStatus(expected);
     }) : IpcServer::Reply{};
     if (!reply) {
-        ctx->deleteLater();
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
     auto send = std::make_shared<IpcServer::Reply>(std::move(reply));
-    QPointer<RuntimeIpcV2> self(this);
-    connect(service, &AnalysisService::semanticStatusFinished, ctx,
-        [self, ctxPtr, send, expected](quint64 serial, QJsonObject result, const QString &error) {
+    const auto alive = m_alive.token();
+    *conn = service->semanticStatusFinished.connectScoped(
+        alive,
+        [this, alive, conn, send, expected](quint64 serial, QJsonObject result, const QString &error) {
             if (serial != expected) return;
-            if (ctxPtr) ctxPtr->deleteLater();
-            if (!self || !*send) return;
+            conn->disconnect();
+            if (!alive.alive() || !*send) return;
             if (!error.isEmpty()) return (*send)(makeError(error, QStringLiteral("semantic-provider-error")));
             result.insert(QStringLiteral("model_running"),
-                          self->m_core.m_analysisService != nullptr && self->m_core.m_analysisService->modelRunning());
-            result.insert(QStringLiteral("model_notice"), self->m_semanticModelNotice);
+                          m_core.m_analysisService != nullptr && m_core.m_analysisService->modelRunning());
+            result.insert(QStringLiteral("model_notice"), m_semanticModelNotice);
             (*send)(result);
         });
     if (!service->requestSemanticStatus(binary, expected)) {
-        if (ctxPtr) ctxPtr->deleteLater();
+        conn->disconnect();
         if (*send) {
             (*send)(makeError(QStringLiteral("The audio analysis helper is shutting down"),
                               QStringLiteral("unavailable")));
@@ -4341,9 +4373,9 @@ QJsonObject RuntimeIpcV2::handleAnalysisStatus()
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
-        ctx, 1,
+        ctx->token(), 1,
         [](LibraryReader::Stores &stores) -> AnalysisSnapshot {
             AnalysisSnapshot snap;
             snap.storeOpen = stores.features.isOpen();
@@ -4363,7 +4395,6 @@ QJsonObject RuntimeIpcV2::handleAnalysisStatus()
             return snap;
         },
         [this, ctx, sharedReply](Async::Result<AnalysisSnapshot> res) mutable {
-            ctx->deleteLater();
             if (!*sharedReply) return;
             if (!res.ok() || !res.value) {
                 (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Analysis status read failed")
@@ -4504,9 +4535,9 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchStatus()
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
-        ctx, 1,
+        ctx->token(), 1,
         [](LibraryReader::Stores &stores) -> SemanticSnap {
             SemanticSnap snap;
             snap.storeOpen = stores.features.isOpen();
@@ -4527,7 +4558,6 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchStatus()
             return snap;
         },
         [this, ctx, sharedReply](Async::Result<SemanticSnap> res) mutable {
-            ctx->deleteLater();
             if (!*sharedReply) return;
             if (!res.ok() || !res.value) {
                 (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Semantic search status read failed")
@@ -4588,9 +4618,9 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchQuery(const QJsonObject &args)
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
-        ctx, 1,
+        ctx->token(), 1,
         [](LibraryReader::Stores &stores) -> SemanticQueryPrecheck {
             SemanticQueryPrecheck pre;
             if (!stores.features.isOpen()) {
@@ -4608,7 +4638,6 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchQuery(const QJsonObject &args)
             return pre;
         },
         [this, ctx, query, limit, sharedReply](Async::Result<SemanticQueryPrecheck> preRes) mutable {
-            ctx->deleteLater();
             if (!*sharedReply) return;
             if (!preRes.ok() || !preRes.value) {
                 const QString msg = preRes.error.message.isEmpty()
@@ -4634,11 +4663,11 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchQuery(const QJsonObject &args)
             const FeatureStore::SemanticGeneration gen = preRes.value->gen;
             const StoreFile settingsFile = m_core.m_stores.settings(false);
             const QString featuresPath = m_core.featuresPath();
-            QPointer<RuntimeIpcV2> self(this);
-            auto targetGuard = muzaiten::native_qt::makeTargetGuard(this);
+            auto *ownerLoop = m_loop;
+            const auto alive = m_alive.token();
 
             muzaiten::native::ThreadPool::global().submitDetached(
-                [self, targetGuard = std::move(targetGuard), query, limit, gen, settingsFile, featuresPath, sharedReply]() mutable {
+                [this, ownerLoop, alive, query, limit, gen, settingsFile, featuresPath, sharedReply]() mutable {
                 QVector<float> queryVec;
                 QueryVectorCache::Identity cacheId;
                 cacheId.capability = gen.capability;
@@ -4667,10 +4696,10 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchQuery(const QJsonObject &args)
                     }
                 }
 
-                muzaiten::native_qt::postToTarget(
-                    targetGuard,
-                    [self, query, limit, queryVec = std::move(queryVec), embedErr, sharedReply]() mutable {
-                        if (self.isNull() || !*sharedReply) return;
+                muzaiten::native::postGuarded(
+                    *ownerLoop, alive,
+                    [this, alive, query, limit, queryVec = std::move(queryVec), embedErr, sharedReply]() mutable {
+                        if (!alive.alive() || !*sharedReply) return;
                         if (!embedErr.isEmpty() || queryVec.isEmpty()) {
                             const QString msg = embedErr.isEmpty()
                                 ? QStringLiteral("Semantic query embedding provider is unavailable.")
@@ -4688,10 +4717,10 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchQuery(const QJsonObject &args)
                             qint64 groupId = -1;
                             Track track;
                         };
-                        auto *rankCtx = new QObject(self.data());
+                        auto rankCtx = std::make_shared<muzaiten::native::AliveGuard>();
                         const int rankLimit = limit > 0 ? limit : kMaxCollectionLimit;
-                        self->ensureLibraryReader()->read(
-                            rankCtx, 1,
+                        ensureLibraryReader()->read(
+                            rankCtx->token(), 1,
                             [queryVec = std::move(queryVec), rankLimit](LibraryReader::Stores &stores) -> QVector<RankedTrack> {
                                 QVector<FeatureStore::SemanticRankMatch> matches =
                                     stores.features.rankSemantic(queryVec, rankLimit);
@@ -4752,9 +4781,8 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchQuery(const QJsonObject &args)
                                 }
                                 return results;
                             },
-                            [self, rankCtx, query, limit, sharedReply](Async::Result<QVector<RankedTrack>> rankRes) mutable {
-                                rankCtx->deleteLater();
-                                if (self.isNull() || !*sharedReply) return;
+                            [this, alive, rankCtx, query, limit, sharedReply](Async::Result<QVector<RankedTrack>> rankRes) mutable {
+                                if (!alive.alive() || !*sharedReply) return;
                                 if (!rankRes.ok() || !rankRes.value) {
                                     (*sharedReply)(makeError(rankRes.error.message.isEmpty()
                                                                  ? QStringLiteral("Semantic search ranking failed")
@@ -4766,7 +4794,7 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchQuery(const QJsonObject &args)
                                     arr.append(QJsonObject{
                                         {QStringLiteral("score"), std::round(item.score * 10000.0) / 10000.0},
                                         {QStringLiteral("group_id"), item.groupId},
-                                        {QStringLiteral("track"), self->serializeTrack(item.track)},
+                                        {QStringLiteral("track"), serializeTrack(item.track)},
                                     });
                                 }
                                 (*sharedReply)({
@@ -4814,9 +4842,10 @@ void RuntimeIpcV2::replyWithCheckpointsList(const QString &folderOverride, IpcSe
     }
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto targetGuard = muzaiten::native_qt::makeTargetGuard(this);
+    auto *ownerLoop = m_loop;
+    const auto alive = m_alive.token();
     muzaiten::native::ThreadPool::global().submitDetached(
-        [targetGuard = std::move(targetGuard), folder, recoveryStatus, sharedReply]() mutable {
+        [ownerLoop, alive, folder, recoveryStatus, sharedReply]() mutable {
         QJsonArray checkpointsArr;
         QString discoveryError;
         const std::filesystem::path fsFolder = toFsPath(folder);
@@ -4870,8 +4899,8 @@ void RuntimeIpcV2::replyWithCheckpointsList(const QString &folderOverride, IpcSe
             }
         }
 
-        muzaiten::native_qt::postToTarget(
-            targetGuard,
+        muzaiten::native::postGuarded(
+            *ownerLoop, alive,
             [folder, recoveryStatus, checkpointsArr = std::move(checkpointsArr), discoveryError, sharedReply]() mutable {
                 if (!*sharedReply) return;
                 QJsonObject out{
@@ -4934,9 +4963,10 @@ QJsonObject RuntimeIpcV2::handleCheckpointRestore(const QJsonObject &args)
     }
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto targetGuard = muzaiten::native_qt::makeTargetGuard(this);
+    auto *ownerLoop = m_loop;
+    const auto alive = m_alive.token();
     muzaiten::native::ThreadPool::global().submitDetached(
-        [targetGuard = std::move(targetGuard), id, folder, destination, acceptPrefix, sharedReply]() mutable {
+        [ownerLoop, alive, id, folder, destination, acceptPrefix, sharedReply]() mutable {
         const std::filesystem::path sourceFs = toFsPath(folder);
         const auto scan = muzaiten::domain::discoverCheckpoints(
             sourceFs, {}, {}, muzaiten::domain::CheckpointDiscovery::IncludeEarlier);
@@ -5008,8 +5038,8 @@ QJsonObject RuntimeIpcV2::handleCheckpointRestore(const QJsonObject &args)
             }
         }
 
-        muzaiten::native_qt::postToTarget(
-            targetGuard,
+        muzaiten::native::postGuarded(
+            *ownerLoop, alive,
             [out = std::move(out), sharedReply]() mutable {
                 if (*sharedReply) (*sharedReply)(out);
             });
@@ -5097,9 +5127,9 @@ QJsonObject RuntimeIpcV2::handleLegacyAdoptionStatus()
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
-        ctx, 1,
+        ctx->token(), 1,
         [](LibraryReader::Stores &stores) -> AdoptionCounts {
             AdoptionCounts c;
             c.trackCount = static_cast<int>(stores.library.allTracks().size());
@@ -5108,7 +5138,6 @@ QJsonObject RuntimeIpcV2::handleLegacyAdoptionStatus()
         },
         [ctx, legacyDetected, legacyLibPath, adopted, legacyBridge, interrupted, reconcileIdle, sharedReply](
             Async::Result<AdoptionCounts> res) mutable {
-            ctx->deleteLater();
             if (!*sharedReply) return;
             const int tracks = (res.ok() && res.value) ? res.value->trackCount : 0;
             const int playlists = (res.ok() && res.value) ? res.value->playlistCount : 0;

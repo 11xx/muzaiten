@@ -9,7 +9,7 @@
 #include "db/Database.h"
 #include "scanner/TagReader.h"
 #include "scanner/RatingFilePublication.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "scanner/CoreScanStore.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
@@ -632,7 +632,7 @@ Timings lookup(CoreClient &client, const rt::SourceWindow &window, const rt::Sou
     const rt::SourcePreferences &preferences, unsigned repeats = 1, bool manifestRoutes = false)
 {
     const auto result = await<Async::Result<Timings>>([&](auto reply) {
-        client.queryValue(&client, [=, caller = QThread::currentThread()](AppCore &core) {
+        client.queryValue(client.aliveToken(), [=, caller = QThread::currentThread()](AppCore &core) {
             Timings sample{};
             sample.offFrontend = QThread::currentThread() != caller;
             std::vector<double> elapsed;
@@ -666,7 +666,7 @@ void runtimeChoices(const StoreGeneration &profile, const d::GenerationId &gener
     RuntimeHost runtime(RuntimeHost::Mode::Threaded, [] { return new RuntimeTest::InertPlayback; });
     CoreClient caller(runtime);
     std::optional<bool> stopped;
-    QObject::connect(&runtime, &RuntimeHost::stopped, &caller, [&](bool clean) { stopped = clean; });
+    auto stopConn = runtime.stopped.connectScoped(caller.aliveToken(), [&](bool clean) { stopped = clean; });
     const auto close = qScopeGuard([&] {
         if (!stopped) {
             runtime.shutdown();
@@ -1079,25 +1079,27 @@ void stamp(const QString &path, long nanoseconds)
 }
 
 struct ScanRuntime {
+    muzaiten::native::EventLoop *loop = &muzaiten::native::EventLoop::requireCurrent();
     RuntimeHost host{RuntimeHost::Mode::Threaded, [] { return new RuntimeTest::InertPlayback; }};
     CoreClient caller{host};
     std::optional<bool> stopped;
     QVector<ScanOutcome> outcomes;
     QStringList committedPaths, notices;
     QString failure, notice;
+    std::vector<muzaiten::native::ScopedConnection> conns;
 
     ScanRuntime(const StoreGeneration &profile, const d::GenerationId &generation)
     {
-        QObject::connect(&host, &RuntimeHost::stopped, &caller, [&](bool clean) { stopped = clean; });
-        QObject::connect(&host, &RuntimeHost::scanFinished, &caller, [&](ScanOutcome outcome) { outcomes.push_back(outcome); });
-        QObject::connect(&host, &RuntimeHost::notice, &caller, [&](const QString &message, int) {
+        conns.push_back(host.stopped.connectScoped(caller.aliveToken(), [&](bool clean) { stopped = clean; }));
+        conns.push_back(host.scanFinished.connectScoped(caller.aliveToken(), [&](ScanOutcome outcome) { outcomes.push_back(outcome); }));
+        conns.push_back(host.notice.connectScoped(caller.aliveToken(), [&](const QString &message, int) {
             notice = message;
             notices.push_back(message);
-        });
-        QObject::connect(&host, &RuntimeHost::tracksCommitted, &caller, [&](const QVector<Track> &tracks) {
+        }));
+        conns.push_back(host.tracksCommitted.connectScoped(caller.aliveToken(), [&](const QVector<Track> &tracks) {
             for (const auto &track : tracks) committedPaths.push_back(track.path);
-        });
-        QObject::connect(&host, &RuntimeHost::startupFailed, &caller, [&](const auto &) { failure = u"Runtime startup failed"_s; });
+        }));
+        conns.push_back(host.startupFailed.connectScoped(caller.aliveToken(), [&](const auto &) { failure = u"Runtime startup failed"_s; }));
         host.start(profile, generation);
         require(QTest::qWaitFor([&] { return caller.isReady() || !failure.isEmpty(); }, 20000)
             && caller.isReady(), "Threaded scan runtime did not become ready");
@@ -1114,7 +1116,7 @@ struct ScanRuntime {
     {
         for (int i = 0; i < 600; ++i) {
             const auto idle = await<Async::Result<bool>>([&](auto reply) {
-                caller.queryValue(&caller, [](AppCore &core) { return core.scanService()->idle(); }, std::move(reply));
+                caller.queryValue(caller.aliveToken(), [](AppCore &core) { return core.scanService()->idle(); }, std::move(reply));
             });
             require(idle.ok(), "Runtime scan state request failed");
             if (*idle.value) return;
@@ -1561,7 +1563,7 @@ void waitRatingIdle(ScanRuntime &runtime)
 {
     require(QTest::qWaitFor([&] {
         const auto idle = await<Async::Result<bool>>([&](auto reply) {
-            runtime.caller.queryValue(&runtime.caller, [](AppCore &core) {
+            runtime.caller.queryValue(runtime.caller.aliveToken(), [](AppCore &core) {
                 return !core.ratingSyncService()->running();
             }, std::move(reply));
         });
@@ -1576,9 +1578,9 @@ std::pair<std::string, d::RatingIntentState> rateThroughRuntime(ScanRuntime &run
     runtime.caller.post([&runtime, &ack, file, score](AppCore &app) {
         auto *ratings = app.ratingSyncService();
         const auto done = [&runtime, &ack](RatingEditAck reply) {
-            QMetaObject::invokeMethod(&runtime.caller, [&ack, reply = std::move(reply)]() mutable {
+            muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&ack, reply = std::move(reply)]() mutable {
                 ack = std::move(reply);
-            }, Qt::QueuedConnection);
+            });
         };
         ratings->selectTrackForRating(file, [ratings, score, done](Track selected, QString error) {
             if (!error.isEmpty()) return done({std::move(error), {}, {}, {}, -1});
@@ -2891,10 +2893,10 @@ int qualifyRatingIntents()
         std::optional<Track> splitTrack;
         runtime.caller.post([&runtime, &splitTrack, fourth](AppCore &app) {
             app.ratingSyncService()->selectTrackForRating(fourth, [&runtime, &splitTrack](Track selectedTrack, QString error) {
-                QMetaObject::invokeMethod(&runtime.caller, [&splitTrack, selectedTrack = std::move(selectedTrack), error = std::move(error)]() mutable {
+                muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&splitTrack, selectedTrack = std::move(selectedTrack), error = std::move(error)]() mutable {
                     require(error.isEmpty(), "Split-alias selection failed: " + error.toStdString());
                     splitTrack = std::move(selectedTrack);
-                }, Qt::QueuedConnection);
+                });
             });
         });
         require(QTest::qWaitFor([&] { return splitTrack.has_value() && splitTrack->localFile.has_value(); }, 8000),
@@ -2906,16 +2908,16 @@ int qualifyRatingIntents()
         runtime.caller.post([&runtime, &splitAck, &splitError, &runtimeSplitRevision, track = *splitTrack, runtimeAliasLink](AppCore &app) {
             auto *ratings = app.ratingSyncService();
             ratings->applyIsolatedRating(track, 77, [&runtime, &splitAck](RatingEditAck reply) {
-                QMetaObject::invokeMethod(&runtime.caller, [&splitAck, reply = std::move(reply)]() mutable {
+                muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&splitAck, reply = std::move(reply)]() mutable {
                     splitAck = std::move(reply);
-                }, Qt::QueuedConnection);
+                });
             }, u"test"_s, {}, std::vector<std::string>{});
             ratings->splitRecording(runtimeAliasLink, [&runtime, &splitError, &runtimeSplitRevision](std::string revision, QString error) {
-                QMetaObject::invokeMethod(&runtime.caller, [&splitError, &runtimeSplitRevision,
+                muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&splitError, &runtimeSplitRevision,
                     revision = std::move(revision), error = std::move(error)]() mutable {
                     runtimeSplitRevision = std::move(revision);
                     splitError = std::move(error);
-                }, Qt::QueuedConnection);
+                });
             });
         });
         require(QTest::qWaitFor([&] { return splitAck.has_value() && splitError.has_value(); }, 10000),
@@ -2928,7 +2930,7 @@ int qualifyRatingIntents()
             "Interleaved alias split leaked a rating to one of the unrated recordings");
 
         std::optional<int> acknowledged;
-        QObject::connect(&runtime.host, &RuntimeHost::ratingChanged, &runtime.caller,
+        auto ackConn = runtime.host.ratingChanged.connectScoped(runtime.caller.aliveToken(),
             [&](const QString &changed, int value, bool user) {
                 if (changed == first && user) acknowledged = value;
             });
@@ -2943,7 +2945,7 @@ int qualifyRatingIntents()
             "Normal isolated RuntimeHost rating did not acknowledge the committed exact value");
         require(activeScore(selection.recording) == 99, "Runtime acknowledged without the Core head");
         const auto legacyClean = await<Async::Result<bool>>([&](auto reply) {
-            runtime.caller.queryValue(&runtime.caller, [first](AppCore &app) {
+            runtime.caller.queryValue(runtime.caller.aliveToken(), [first](AppCore &app) {
                 app.ratingSyncService()->retryPending();
                 app.ratingSyncService()->syncAll();
                 app.ratingSyncService()->schedulePending();
@@ -3118,7 +3120,7 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
                 app.ratingSyncService()->reviewRecording(currentTrack, recordingId, splitId,
                     [&](std::string id, std::vector<d::RatingReviewRow> result,
                         std::vector<d::RatingSplitChoice> options, QString error) mutable {
-                        QMetaObject::invokeMethod(&runtime.caller, [&, id = std::move(id), result = std::move(result),
+                        muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&, id = std::move(id), result = std::move(result),
                             options = std::move(options), error = std::move(error)]() mutable {
                             if (error.isEmpty()) {
                                 recordingId = std::move(id);
@@ -3130,18 +3132,18 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
                             }
                             errorOut = error;
                             done = true;
-                        }, Qt::QueuedConnection);
+                        });
                     });
             });
         } else {
             runtime.caller.post([&](AppCore &app) {
                 app.ratingSyncService()->review(std::nullopt,
                     [&](std::vector<d::RatingReviewRow> result, QString error) mutable {
-                        QMetaObject::invokeMethod(&runtime.caller, [&, result = std::move(result), error = std::move(error)]() mutable {
+                        muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&, result = std::move(result), error = std::move(error)]() mutable {
                             rows = error.isEmpty() ? std::move(result) : std::vector<d::RatingReviewRow>{};
                             errorOut = error;
                             done = true;
-                        }, Qt::QueuedConnection);
+                        });
                     });
             });
         }
@@ -3169,11 +3171,11 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
             bool splitDone = false;
             runtime.caller.post([&, link = *chosenLink](AppCore &app) {
                 app.ratingSyncService()->splitRecording(link, [&](std::string id, QString error) mutable {
-                    QMetaObject::invokeMethod(&runtime.caller, [&, id = std::move(id), error = std::move(error)]() mutable {
+                    muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&, id = std::move(id), error = std::move(error)]() mutable {
                         if (error.isEmpty()) splitId = std::move(id);
                         splitError = error;
                         splitDone = true;
-                    }, Qt::QueuedConnection);
+                    });
                 });
             });
             require(QTest::qWaitFor([&] { return splitDone; }, 5000), "Rating split timed out");
@@ -3223,8 +3225,7 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
             std::optional<Track> current;
             runtime.caller.post([anchor, &runtime, &current](AppCore &app) {
                 app.ratingSyncService()->selectTrackForRating(anchor, [&runtime, &current](Track track, QString) {
-                    QMetaObject::invokeMethod(&runtime.caller, [&current, track = std::move(track)] { current = track; },
-                        Qt::QueuedConnection);
+                    muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&current, track = std::move(track)] { current = track; });
                 });
             });
             (void)QTest::qWaitFor([&] { return current.has_value(); }, 5000);
@@ -3242,10 +3243,10 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
         bool resolveDone = false;
         runtime.caller.post([&, row = *matched, write](AppCore &app) {
             app.ratingSyncService()->resolve(row, write, [&](QString error) {
-                QMetaObject::invokeMethod(&runtime.caller, [&, error = std::move(error)] {
+                muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&, error = std::move(error)] {
                     resolveError = error;
                     resolveDone = true;
-                }, Qt::QueuedConnection);
+                });
             });
         });
         require(QTest::qWaitFor([&] { return resolveDone; }, 10000), "Rating resolve timed out");
@@ -3398,7 +3399,7 @@ int publicationRuntime(int argc, char **argv)
     guiClock.start();
     qint64 tickCount = 0, maximumGap = 0, previousTick = 0;
     QTimer guiPulse;
-    QObject::connect(&guiPulse, &QTimer::timeout, &runtime.caller, [&] {
+    QObject::connect(&guiPulse, &QTimer::timeout, QCoreApplication::instance(), [&] {
         const auto now = guiClock.elapsed();
         maximumGap = std::max(maximumGap, now - previousTick);
         previousTick = now;
@@ -3428,7 +3429,7 @@ int publicationRuntime(int argc, char **argv)
                 + ". Last notice: " + runtime.notice.toStdString());
             require(QTest::qWaitFor([&] {
                 const auto idle = await<Async::Result<bool>>([&](auto reply) {
-                    runtime.caller.queryValue(&runtime.caller, [](AppCore &core) {
+                    runtime.caller.queryValue(runtime.caller.aliveToken(), [](AppCore &core) {
                         return !core.ratingSyncService()->running();
                     }, std::move(reply));
                 });
@@ -3444,10 +3445,10 @@ int publicationRuntime(int argc, char **argv)
         std::optional<Track> held;
         runtime.caller.post([&runtime, &held, file](AppCore &app) {
             app.ratingSyncService()->selectTrackForRating(file, [&runtime, &held](Track track, QString error) {
-                QMetaObject::invokeMethod(&runtime.caller, [&held, track = std::move(track), error = std::move(error)] {
+                muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&held, track = std::move(track), error = std::move(error)] {
                     require(error.isEmpty(), error.toStdString());
                     held = track;
-                }, Qt::QueuedConnection);
+                });
             });
         });
         require(QTest::qWaitFor([&] { return held.has_value() && held->localFile.has_value(); }, 5000),
@@ -3457,7 +3458,7 @@ int publicationRuntime(int argc, char **argv)
         std::optional<RatingEditAck> result;
         runtime.caller.post([&runtime, &result, held](AppCore &app) {
             app.ratingSyncService()->applyIsolatedRating(*held, 99, [&runtime, &result](RatingEditAck reply) {
-                QMetaObject::invokeMethod(&runtime.caller, [&result, reply = std::move(reply)] { result = reply; }, Qt::QueuedConnection);
+                muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&result, reply = std::move(reply)] { result = reply; });
             });
         });
         require(QTest::qWaitFor([&] { return result.has_value(); }, 5000)
@@ -3482,8 +3483,7 @@ int publicationRuntime(int argc, char **argv)
         runtime.caller.post([&runtime, &result, file, score](AppCore &app) {
             auto *ratings = app.ratingSyncService();
             const auto acknowledge = [&runtime, &result](RatingEditAck reply) {
-                QMetaObject::invokeMethod(&runtime.caller, [&result, reply = std::move(reply)]() mutable { result = std::move(reply); },
-                    Qt::QueuedConnection);
+                muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&result, reply = std::move(reply)]() mutable { result = std::move(reply); });
             };
             ratings->selectTrackForRating(file, [ratings, score, acknowledge](Track selected, QString error) {
                 if (!error.isEmpty()) return acknowledge({std::move(error), {}, {}, {}, -1});
@@ -3510,7 +3510,7 @@ int publicationRuntime(int argc, char **argv)
         // own, which begins with the publication journal, has completed.
         require(QTest::qWaitFor([&] {
             const auto passes = await<Async::Result<std::uint64_t>>([&](auto reply) {
-                runtime.caller.queryValue(&runtime.caller, [](AppCore &core) {
+                runtime.caller.queryValue(runtime.caller.aliveToken(), [](AppCore &core) {
                     return core.ratingSyncService()->publicationPasses();
                 }, std::move(reply));
             });
@@ -3520,7 +3520,7 @@ int publicationRuntime(int argc, char **argv)
     }
     require(QTest::qWaitFor([&] {
         const auto idle = await<Async::Result<bool>>([&](auto reply) {
-            runtime.caller.queryValue(&runtime.caller, [](AppCore &core) {
+            runtime.caller.queryValue(runtime.caller.aliveToken(), [](AppCore &core) {
                 return !core.ratingSyncService()->running();
             }, std::move(reply));
         });
@@ -4096,7 +4096,7 @@ void creditAndSlotCorrections(const StoreGeneration &profile, const d::HistoryPa
 void setting(ScanRuntime &runtime, QString key, QString value)
 {
     const auto outcome = await<Async::Result<bool>>([&](auto reply) {
-        runtime.caller.queryValue(&runtime.caller, [key, value](AppCore &core) {
+        runtime.caller.queryValue(runtime.caller.aliveToken(), [key, value](AppCore &core) {
             return core.database()->setSetting(key, value);
         }, std::move(reply));
     });
@@ -4318,7 +4318,7 @@ void qualifyRestoration(const StoreGeneration &profile, const QDir &scratch, con
         restored.caller.post([bare, &restored, &flushed](AppCore &app) {
             app.player()->resetQueue({bare}, 0);
             app.queueSession()->flushCoreQueue([&restored, &flushed](bool ok) {
-                QMetaObject::invokeMethod(&restored.caller, [&flushed, ok] { flushed = ok; }, Qt::QueuedConnection);
+                muzaiten::native::postGuarded(*restored.loop, restored.caller.aliveToken(), [&flushed, ok] { flushed = ok; });
             });
         });
         require(QTest::qWaitFor([&] { return flushed.has_value(); }, 8000) && *flushed,
@@ -7507,7 +7507,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 bool rootUnavailable = false;
                 bool done = false;
                 QEventLoop loop;
-                auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+                auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
                 muzaiten::native::AliveGuard ctxAlive;
                 const auto ctxTok = ctxAlive.token();
                 const auto invokeSyncOnOwner = [&](std::function<void()> fn) {
@@ -11268,7 +11268,7 @@ int qualifyScan()
     expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
     struct LegacyProbe { qsizetype tracks, configured, rootStamps; };
     const auto legacy = await<Async::Result<LegacyProbe>>([&](auto reply) {
-        run.caller.queryValue(&run.caller, [root = album.path()](AppCore &core) {
+        run.caller.queryValue(run.caller.aliveToken(), [root = album.path()](AppCore &core) {
             const auto fingerprints = core.database()->trackFingerprints();
             LegacyProbe probe{fingerprints ? fingerprints->size() : -1, 0, 0};
             for (const auto &listed : core.database()->scanRoots()) {

@@ -1,7 +1,7 @@
 #include "player/PlayerCore.h"
 #include "core/MediaRef.h"
 #include "core/PlaybackTiming.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "extensions/PublicListingRoute.h"
 #include "musicdata/TypeId.h"
 #include "native/Crypto.h"
@@ -308,7 +308,7 @@ PlaybackBackend::ServiceStreamInfo makeServiceStreamInfo(const Track &track, con
 } // namespace
 
 PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_backend(backend)
     , m_sessionTracker(std::make_unique<PlaybackSessionTracker>())
     , m_preparedRefreshTimer(*m_loop)

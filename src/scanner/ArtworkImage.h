@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QByteArray>
-#include <QMetaType>
 #include <QtTypes>
 
 #include <cstdint>
@@ -110,4 +109,3 @@ struct ArtworkImage {
     bool operator==(const ArtworkImage &) const = default;
 };
 
-Q_DECLARE_METATYPE(ArtworkImage)

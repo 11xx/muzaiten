@@ -334,7 +334,6 @@ configure_file(
 )
 
 set(MUZAITEN_CORE_SOURCES
-    src/core/QtEventLoopBridge.cpp
     src/core/TimingHistory.cpp
     src/app/ShutdownSignalGuard.cpp
     src/app/StoreGeneration.cpp
@@ -641,13 +640,10 @@ target_precompile_headers(muzaiten_qt_pch PRIVATE
     <QJsonValue>
     <QList>
     <QMap>
-    <QObject>
-    <QPointer>
     <QRegularExpression>
     <QSet>
     <QString>
     <QStringList>
-    <QTimer>
     <QUrl>
     <QUuid>
     <QVector>
@@ -1096,7 +1092,6 @@ add_library(muzaiten_runtime STATIC
     ${MUZAITEN_RUNTIME_SOURCES}
     "${MUZAITEN_RELEASE_WORKER_EMBED}"
 )
-set_target_properties(muzaiten_runtime PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_runtime)
 muzaiten_use_qt_pch(muzaiten_runtime)
 target_link_libraries(muzaiten_runtime PUBLIC

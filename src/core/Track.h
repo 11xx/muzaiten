@@ -11,7 +11,6 @@
 #include <QString>
 #include <QStringList>
 #include <QtTypes>
-#include <QMetaType>
 #include <QVector>
 #include <optional>
 
@@ -402,5 +401,3 @@ inline bool mergeExtensionArtwork(Track &dst, const QString &ref, const QString 
     return true;
 }
 
-Q_DECLARE_METATYPE(Track)
-Q_DECLARE_METATYPE(QVector<Track>)

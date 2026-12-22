@@ -27,7 +27,6 @@
 #include "native/ScopeGuard.h"
 
 #include <QByteArray>
-#include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
@@ -4432,9 +4431,11 @@ StatusOptions parseStatus(QStringList arguments, bool semanticOnlyAllowed)
 int runFeatures(int argc, char **argv)
 {
     muzaiten::AllocatorTuning::configureProcess();
-    QCoreApplication app(argc, argv);
-    QStringList arguments = app.arguments();
-    arguments.removeFirst();
+    QStringList arguments;
+    arguments.reserve(std::max(0, argc - 1));
+    for (int i = 1; i < argc; ++i) {
+        arguments.push_back(QString::fromLocal8Bit(argv[i]));
+    }
     // Answered from the compiled-in build identity before any store, state or
     // provider path is resolved.
     if (arguments.size() == 1 && arguments.first() == QLatin1String("--version")) {

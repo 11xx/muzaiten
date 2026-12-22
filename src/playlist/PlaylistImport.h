@@ -14,7 +14,6 @@
 //  - JSONL: the canonical interchange format (docs/playlist-import-jsonl.md) — one
 //    JSON object per line, with an optional leading {"playlist":{…}} header.
 
-#include <QMetaType>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -78,5 +77,3 @@ QString stripTitleNoise(const QString &title);
 
 } // namespace PlaylistImport
 
-Q_DECLARE_METATYPE(PlaylistImport::ImportEntry)
-Q_DECLARE_METATYPE(QVector<PlaylistImport::ImportEntry>)

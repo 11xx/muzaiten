@@ -1,6 +1,6 @@
 #include "scrobble/ListenBrainzScrobbler.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "native/Crypto.h"
 #include "native/Log.h"
 #include "scrobble/ListenBrainzUrl.h"
@@ -59,7 +59,7 @@ qint64 currentWallSecs() noexcept
 } // namespace
 
 ListenBrainzScrobbler::ListenBrainzScrobbler(muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_retryTimer(*m_loop)
     , m_pendingAckRetryTimer(*m_loop)
     , m_trackStartPlayingNowTimer(*m_loop)

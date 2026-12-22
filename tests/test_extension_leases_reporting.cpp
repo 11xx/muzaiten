@@ -401,7 +401,7 @@ struct HostFixture {
         if (settings && settings->mirror()) {
             auto mirror = settings->mirror();
             auto flushed = std::make_shared<std::optional<bool>>();
-            mirror->flush(QCoreApplication::instance(), [flushed](bool r) { *flushed = r; });
+            mirror->flush({}, [flushed](bool r) { *flushed = r; });
             ok = QTest::qWaitFor([flushed] { return flushed->has_value(); }, 5000) && flushed->value();
             auto stopped = std::make_shared<bool>(false);
             auto stopConn = mirror->stopped.connectScoped([stopped] { *stopped = true; });
@@ -1939,7 +1939,7 @@ void ExtensionLeasesReportingTest::nativeShutdownCorrelatesAcceptedHistory()
     std::optional<bool> clean;
     app.beginShutdown([&](bool ok) { clean = ok; }, std::chrono::milliseconds(3000));
     QVERIFY(!clean.has_value());
-    QTimer::singleShot(75, &app, [release] { release->release(); });
+    QTimer::singleShot(75, QCoreApplication::instance(), [release] { release->release(); });
     QTRY_VERIFY(clean.has_value());
     QVERIFY(*clean);
     QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT session FROM session_listens"_s).toString(), session);
@@ -1983,8 +1983,8 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
     const auto backend = [] { return new FakeBackend; };
     {
         RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
-        QSignalSpy environment(&runtime, &RuntimeHost::environmentReady);
-        QSignalSpy stopped(&runtime, &RuntimeHost::stopped);
+        muzaiten::test::NativeSignalSpy environment(runtime.environmentReady);
+        muzaiten::test::NativeSignalSpy stopped(runtime.stopped);
         runtime.start(stores, generation);
         QTRY_VERIFY(runtime.isReady());
         deliveryPath = environment.first().first().value<RuntimeEnvironment>().scrobbleDelivery;
@@ -2014,7 +2014,7 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
         priorWitness = readRawFile(acceptedHistory + u".saved"_s);
         QVERIFY(!priorWitness.isEmpty());
         QCOMPARE(outboxQuery(historyFile, u"SELECT count(*) FROM ops_command WHERE kind='native-listen'"_s).toInt(), 0);
-        QSignalSpy notices(app, &AppCore::notice);
+        muzaiten::test::NativeSignalSpy notices(app->notice);
         emit app->listenTracker()->listenReached(app->player()->currentTrack(), 1700000100);
         QTRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
             return args.first().toString().startsWith(u"Listening history write failed"_s);
@@ -2053,8 +2053,8 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
     for (int restart = 0; restart < 3; ++restart) {
         const bool outboxFault = restart == 0;
         RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
-        QSignalSpy stopped(&runtime, &RuntimeHost::stopped);
-        QSignalSpy notices(&runtime, &RuntimeHost::notice);
+        muzaiten::test::NativeSignalSpy stopped(runtime.stopped);
+        muzaiten::test::NativeSignalSpy notices(runtime.notice);
         runtime.start(stores, generation);
         QTRY_VERIFY(runtime.isReady());
         QVERIFY(readRawFile(acceptedHistory) != priorWitness);
@@ -2136,8 +2136,8 @@ void ExtensionLeasesReportingTest::selectedHistoryOwnsTheListen()
     QString delivery, listen, session, connection;
     {
         RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
-        QSignalSpy environment(&runtime, &RuntimeHost::environmentReady);
-        QSignalSpy stopped(&runtime, &RuntimeHost::stopped);
+        muzaiten::test::NativeSignalSpy environment(runtime.environmentReady);
+        muzaiten::test::NativeSignalSpy stopped(runtime.stopped);
         runtime.start(stores, generation);
         QTRY_VERIFY(runtime.isReady());
         delivery = environment.first().first().value<RuntimeEnvironment>().scrobbleDelivery.file.path();
@@ -2171,7 +2171,7 @@ void ExtensionLeasesReportingTest::selectedHistoryOwnsTheListen()
             QCOMPARE(sqlite3_open_v2(QFile::encodeName(historyFile).constData(), &writer, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
             QCOMPARE(sqlite3_exec(writer, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
         }
-        QSignalSpy notices(app, &AppCore::notice);
+        muzaiten::test::NativeSignalSpy notices(app->notice);
         emit app->listenTracker()->listenReached(app->player()->currentTrack(), 1700000100);
         if (refuseHistory) {
             QTRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
@@ -2189,7 +2189,7 @@ void ExtensionLeasesReportingTest::selectedHistoryOwnsTheListen()
     }
 
     RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
-    QSignalSpy stopped(&runtime, &RuntimeHost::stopped);
+    muzaiten::test::NativeSignalSpy stopped(runtime.stopped);
     runtime.start(stores, generation);
     QTRY_VERIFY(runtime.isReady());
     QCOMPARE(outboxQuery(delivery, writeFault).toInt(), 1);
@@ -2270,7 +2270,7 @@ void ExtensionLeasesReportingTest::connectionlessBarePlaybackCreatesFlaggableCor
     }
 
     RuntimeHost runtime(RuntimeHost::Mode::Inline, [] { return new FakeBackend; });
-    QSignalSpy stopped(&runtime, &RuntimeHost::stopped);
+    muzaiten::test::NativeSignalSpy stopped(runtime.stopped);
     runtime.start(stores, generation);
     QTRY_VERIFY(runtime.isReady());
     auto *app = runtime.inlineRuntime();
@@ -2439,7 +2439,7 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
     PlayerCore player(backend);
     Database library(u"ownership-library"_s);
     PlaylistDatabase playlists(u"ownership-playlists"_s);
-    QueueSession session(player, library, playlists, *fx.settings, nullptr, false);
+    QueueSession session(player, library, playlists, *fx.settings, false);
     session.bindCore(coordinator);
     session.loadQueueState();
     fx.host->setQueueBridge({
@@ -2926,7 +2926,7 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     PlayerCore player(backend);
     Database library(u"fixture-library"_s);
     PlaylistDatabase playlists(u"fixture-playlists"_s);
-    QueueSession session(player, library, playlists, *fx.settings, nullptr, false);
+    QueueSession session(player, library, playlists, *fx.settings, false);
     session.bindCore(coordinator);
     session.loadQueueState();
     Track localRow; localRow.path = u"/fixture/private-local.flac"_s; localRow.title = u"Private Local"_s;

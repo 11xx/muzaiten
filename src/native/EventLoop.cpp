@@ -19,6 +19,7 @@ constexpr int kMaxEpollEvents = 64;
 constexpr uint64_t kWakeupToken = 0;
 
 thread_local EventLoop *tCurrentEventLoop = nullptr;
+std::atomic<EventLoop::FallbackProvider> gFallbackProvider{nullptr};
 
 int currentTid() noexcept
 {
@@ -30,6 +31,24 @@ int currentTid() noexcept
 EventLoop *EventLoop::current() noexcept
 {
     return tCurrentEventLoop;
+}
+
+void EventLoop::setFallbackProvider(FallbackProvider fn) noexcept
+{
+    gFallbackProvider.store(fn, std::memory_order_release);
+}
+
+EventLoop &EventLoop::requireCurrent()
+{
+    if (auto *cur = tCurrentEventLoop) {
+        return *cur;
+    }
+    if (auto fn = gFallbackProvider.load(std::memory_order_acquire)) {
+        if (auto *fb = fn()) {
+            return *fb;
+        }
+    }
+    throw std::logic_error("muzaiten::native::EventLoop::requireCurrent(): no EventLoop bound on this thread");
 }
 
 EventLoopScope::EventLoopScope(EventLoop *loop) noexcept
@@ -593,6 +612,11 @@ void NativeTimer::start()
     stop();
 
     EventLoop *loop = state_->explicitLoop != nullptr ? state_->explicitLoop : EventLoop::current();
+    if (loop == nullptr) {
+        if (auto fn = gFallbackProvider.load(std::memory_order_acquire)) {
+            loop = fn();
+        }
+    }
     if (loop == nullptr) {
         return;
     }

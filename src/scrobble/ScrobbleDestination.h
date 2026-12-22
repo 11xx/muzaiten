@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QList>
-#include <QMetaType>
 #include <QString>
 #include <QStringList>
 
@@ -30,7 +29,6 @@ struct ScrobbleTestResult {
     QString error;      // what stopped the test, when unanswered
 };
 
-Q_DECLARE_METATYPE(ScrobbleTestResult)
 
 // Shared authorization gate for cross-thread scrobble and token-validation
 // dispatch. Revocation and request dispatch serialize on `mutex`, so no

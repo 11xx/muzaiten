@@ -100,7 +100,7 @@ private:
     {
         bool done = false;
         QEventLoop loop;
-        client.barrier(&client, [&done, &loop] {
+        client.barrier(client.aliveToken(), [&done, &loop] {
             done = true;
             loop.quit();
         });
@@ -116,7 +116,7 @@ private:
         std::optional<CommandReply> received;
         QEventLoop loop;
         const Async::RequestId reqId = client.post(std::move(cmd));
-        const auto conn = connect(&client, &CoreClient::commandFinished, this,
+        auto conn = client.commandFinished.connectScoped(
             [reqId, &received, &loop](const CommandReply &reply) {
                 if (reply.request == reqId) {
                     received = reply;
@@ -127,7 +127,7 @@ private:
             QTimer::singleShot(5000, &loop, &QEventLoop::quit);
             loop.exec();
         }
-        disconnect(conn);
+        conn.disconnect();
         Q_ASSERT(received.has_value());
         drain(client);
         return *received;
@@ -148,11 +148,11 @@ private slots:
 
         QString startupErr;
         QEventLoop startLoop;
-        connect(m_host.get(), &RuntimeHost::startupFailed, this, [&startupErr, &startLoop](const StartupStorage::Report &r) {
+        auto failConn = m_host->startupFailed.connectScoped([&startupErr, &startLoop](const StartupStorage::Report &r) {
             startupErr = r.summary();
             startLoop.quit();
         });
-        connect(m_client.get(), &CoreClient::ready, this, [&startLoop] {
+        auto readyConn = m_client->ready.connectScoped([&startLoop] {
             startLoop.quit();
         });
 
@@ -174,7 +174,7 @@ private slots:
         if (m_host) {
             bool stopped = false;
             QEventLoop stopLoop;
-            connect(m_host.get(), &RuntimeHost::stopped, this, [&stopped, &stopLoop](bool) {
+            auto stopConn = m_host->stopped.connectScoped([&stopped, &stopLoop](bool) {
                 stopped = true;
                 stopLoop.quit();
             });

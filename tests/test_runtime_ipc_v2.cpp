@@ -204,7 +204,7 @@ public:
     {
         QJsonObject req{{QStringLiteral("command"), command}};
         if (!args.isEmpty()) req.insert(QStringLiteral("args"), args);
-        m_socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+        m_pendingWrite.append(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
     }
 
     void sendAsyncWithId(const QString &command, const QJsonValue &requestId, const QJsonObject &args = {})
@@ -214,7 +214,7 @@ public:
             {QStringLiteral("request_id"), requestId},
         };
         if (!args.isEmpty()) req.insert(QStringLiteral("args"), args);
-        m_socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+        m_pendingWrite.append(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
     }
 
     QJsonObject requestWithId(const QString &command, const QJsonValue &requestId,
@@ -230,7 +230,14 @@ public:
     const QVector<QJsonObject> &events() const { return m_events; }
     qsizetype lastReplyBytes() const { return m_lastReplyBytes; }
 
-    void flush() { m_socket.flush(); }
+    void flush()
+    {
+        if (!m_pendingWrite.isEmpty()) {
+            const QByteArray payload = std::exchange(m_pendingWrite, {});
+            m_socket.write(payload);
+        }
+        m_socket.flush();
+    }
 
     QVector<QJsonObject> readReplies(int expectedCount, int timeoutMs = 10000)
     {
@@ -293,6 +300,7 @@ public:
 
 private:
     muzaiten::test::NativeTestSocket m_socket;
+    QByteArray m_pendingWrite;
     QByteArray m_buf;
     QVector<QJsonObject> m_events;
     qsizetype m_lastReplyBytes = 0;
@@ -16710,7 +16718,7 @@ void RuntimeIpcV2Test::auditHardeningPolicyTierRoutesArtworkBackpressureAndDefer
             {u"path"_s, QString(1400, QLatin1Char('a'))},
         };
         ipc->enqueueArtworkReadyItem(adminConnId, oversizedItem);
-        if (ipc->m_artworkReadyCoalesceTimer) ipc->m_artworkReadyCoalesceTimer->stop();
+        ipc->m_artworkReadyCoalesceTimer.stop();
 
         const auto savedLimits = coreApp->m_ipc->limits();
         auto tightLimits = savedLimits;
@@ -16776,7 +16784,7 @@ void RuntimeIpcV2Test::auditHardeningPolicyTierRoutesArtworkBackpressureAndDefer
     diag.close();
     semantic.close();
     bool stopped = false;
-    QObject::connect(&runtime, &RuntimeHost::stopped, [&stopped](bool) { stopped = true; });
+    auto stopConn = runtime.stopped.connectScoped([&stopped](bool) { stopped = true; });
     runtime.shutdown();
     QTRY_VERIFY_WITH_TIMEOUT(stopped, 10000);
 }

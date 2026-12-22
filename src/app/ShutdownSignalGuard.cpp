@@ -1,8 +1,5 @@
 #include "app/ShutdownSignalGuard.h"
 
-#include <QObject>
-#include <QSocketNotifier>
-
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -10,6 +7,7 @@
 #include <cstdint>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/epoll.h>
 #include <unistd.h>
 #include <utility>
 
@@ -234,7 +232,7 @@ struct SlotReleaseGuard {
 
 } // namespace
 
-ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> onShutdown)
+ShutdownSignalGuard::ShutdownSignalGuard(std::function<void()> onShutdown)
     : m_onShutdown(std::move(onShutdown))
 {
     const auto &channel = signalChannel();
@@ -254,23 +252,29 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
     drainChannel(channel.readFd);
     g_shutdownSignalWriteFd.store(channel.writeFd, std::memory_order_release);
 
-    m_notifier = new QSocketNotifier(channel.readFd, QSocketNotifier::Read, parent);
-    QObject::connect(m_notifier, &QSocketNotifier::activated, m_notifier, [this, readFd = channel.readFd] {
-        drainChannel(readFd);
-        if (m_notified || m_slot >= kSignalSlotCount) {
-            return;
-        }
-        const std::uint64_t state = g_slotStates[m_slot].load(std::memory_order_acquire);
-        if (decodeGeneration(state) != m_generation
-            || (state & kSignalReceivedBit) == 0
-            || (state & kTeardownBit) != 0) {
-            return;
-        }
-        m_notified = true;
-        if (auto callback = std::move(m_onShutdown)) {
-            callback();
-        }
-    });
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
+    if (!loop.addFd(channel.readFd, EPOLLIN, [this, readFd = channel.readFd](uint32_t) {
+            drainChannel(readFd);
+            if (m_notified || m_slot >= kSignalSlotCount) {
+                return;
+            }
+            const std::uint64_t state = g_slotStates[m_slot].load(std::memory_order_acquire);
+            if (decodeGeneration(state) != m_generation
+                || (state & kSignalReceivedBit) == 0
+                || (state & kTeardownBit) != 0) {
+                return;
+            }
+            m_notified = true;
+            if (auto callback = std::move(m_onShutdown)) {
+                callback();
+            }
+        })) {
+        m_slot = kInvalidSlot;
+        m_generation = 0;
+        return;
+    }
+    m_loop = &loop;
+    m_watchedFd = channel.readFd;
 
     slotRelease.active = false;
 
@@ -338,10 +342,10 @@ ShutdownSignalGuard::~ShutdownSignalGuard()
         }
     }
 
-    if (m_notifier != nullptr) {
-        m_notifier->setEnabled(false);
-        delete m_notifier;
-        m_notifier.clear();
+    if (m_loop != nullptr && m_watchedFd >= 0) {
+        m_loop->removeFd(m_watchedFd);
+        m_watchedFd = -1;
+        m_loop = nullptr;
     }
     drainChannel(signalChannel().readFd);
 }

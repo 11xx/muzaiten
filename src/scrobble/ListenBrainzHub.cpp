@@ -1,6 +1,6 @@
 #include "scrobble/ListenBrainzHub.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "scrobble/ListenBrainzScrobbler.h"
 
 #include <QSet>
@@ -9,7 +9,7 @@
 #include <utility>
 
 ListenBrainzHub::ListenBrainzHub(muzaiten::native::EventLoop *ownerLoop)
-    : m_ownerLoop(ownerLoop != nullptr ? ownerLoop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_ownerLoop(ownerLoop != nullptr ? ownerLoop : &muzaiten::native::EventLoop::requireCurrent())
 {
     m_workerThread = std::jthread([this]() {
         ::pthread_setname_np(::pthread_self(), "listenbrainz");

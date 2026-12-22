@@ -67,6 +67,10 @@ public:
     // and activates capture if MUZAITEN_DEBUG_TELEMETRY=1 or --debug-telemetry is set.
     void configureFromEnvironment(const QString &stateDir);
 
+    // Records the process-wide --debug-telemetry CLI flag parsed at startup.
+    static void setProcessDebugTelemetryEnabled(bool enabled) noexcept;
+    [[nodiscard]] static bool processDebugTelemetryEnabled() noexcept;
+
     // Fast-path check: call before constructing an ArtworkTelemetryEvent.
     [[nodiscard]] bool enabled() const noexcept
     {

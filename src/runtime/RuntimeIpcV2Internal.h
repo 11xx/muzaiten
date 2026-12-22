@@ -18,7 +18,7 @@
 #include "core/MetadataBlob.h"
 #include "core/MusicSort.h"
 #include "core/Playlist.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "core/QueuePlaylistDiff.h"
 #include "core/Rating.h"
 #include "core/ScanRoot.h"
@@ -78,7 +78,6 @@
 #include "scanner/TagReader.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
-#include "core/NativePoolQt.h"
 #include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
@@ -95,18 +94,16 @@
 
 #include "native/Log.h"
 #include "native/ScopeGuard.h"
+#include "native/ThreadPool.h"
 #include "native/Url.h"
 #include "native/Utf8.h"
 #include "native/Xml.h"
 
 #include <QJsonDocument>
-#include <QPointer>
-#include <QThread>
-#include <QTimer>
-#include <QSocketNotifier>
 
 #include <pthread.h>
 #include <set>
+#include <sys/epoll.h>
 #include <sys/resource.h>
 
 #include <algorithm>

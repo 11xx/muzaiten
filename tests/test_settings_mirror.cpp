@@ -1,4 +1,4 @@
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
 #include "db/SqlUtil.h"
@@ -32,7 +32,7 @@ bool flushMirror(const std::shared_ptr<SettingsMirror> &mirror)
 {
     QEventLoop loop;
     bool ok = false;
-    mirror->flush(&loop, [&](bool result) {
+    mirror->flush({}, [&](bool result) {
         ok = result;
         loop.quit();
     });
@@ -61,7 +61,7 @@ private slots:
 
 void SettingsMirrorTest::qtEventLoopBridgeDrivesPostTimerAndFd()
 {
-    auto &loop = muzaiten::core::currentOrQtBridgedEventLoop();
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
     QCOMPARE(muzaiten::native::EventLoop::current(), &loop);
 
     bool postedRan = false;
@@ -123,7 +123,7 @@ void SettingsMirrorTest::persistSettingDoesNotRevertWhenUnrelatedDebouncedWriteF
     bool persistDone = false;
     bool persistOk = false;
     QEventLoop persistLoop;
-    mirror->persistSetting(QStringLiteral("threshold"), QStringLiteral("v2"), &persistLoop,
+    mirror->persistSetting(QStringLiteral("threshold"), QStringLiteral("v2"), {},
                            [&](bool ok, const QString &) {
                                persistDone = true;
                                persistOk = ok;
@@ -162,7 +162,7 @@ void SettingsMirrorTest::newerSetSettingWinsOverInFlightPersistSetting()
     bool persistDone = false;
     bool persistOk = false;
     QEventLoop persistLoop;
-    mirror->persistSetting(QStringLiteral("threshold"), QStringLiteral("v2"), &persistLoop,
+    mirror->persistSetting(QStringLiteral("threshold"), QStringLiteral("v2"), {},
                            [&](bool ok, const QString &) {
                                persistDone = true;
                                persistOk = ok;

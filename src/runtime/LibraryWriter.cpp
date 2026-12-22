@@ -142,27 +142,33 @@ public:
 
 class LibraryWriter::Impl final {
 public:
-    Impl(LibraryWriter *owner, Paths paths)
-        : workers(owner, 1, [paths = std::move(paths)] { return std::make_unique<WriteStores>(paths); }, AsyncStoreWorker<WriteStores>::Policy::AcceptedWrite) {}
+    Impl(muzaiten::native::EventLoop &loop, muzaiten::native::AliveToken ownerAlive, Paths paths)
+        : workers(loop, std::move(ownerAlive), 1, [paths = std::move(paths)] { return std::make_unique<WriteStores>(paths); },
+                  AsyncStoreWorker<WriteStores>::Policy::AcceptedWrite) {}
     AsyncStoreWorker<WriteStores> workers;
 };
 
-LibraryWriter::LibraryWriter(Paths paths, QObject *parent)
-    : QObject(parent), m_selectedHistory(bool(paths.selectedHistory)), m_impl(std::make_unique<Impl>(this, std::move(paths))) {}
-LibraryWriter::~LibraryWriter() = default;
+LibraryWriter::LibraryWriter(Paths paths)
+    : m_selectedHistory(bool(paths.selectedHistory))
+    , m_impl(std::make_unique<Impl>(muzaiten::native::EventLoop::requireCurrent(), m_alive.token(), std::move(paths))) {}
+LibraryWriter::~LibraryWriter()
+{
+    m_alive.invalidate();
+    m_impl.reset();
+}
 
-Async::RequestId LibraryWriter::write(QObject *context, Async::Revision revision, StoreMask stores,
+Async::RequestId LibraryWriter::write(muzaiten::native::AliveToken context, Async::Revision revision, StoreMask stores,
     std::function<bool(Stores &, QString &)> batch, std::function<void(Async::Result<bool>)> done)
 {
-    const QPointer<QObject> recipient(context != nullptr ? context : this);
-    return m_impl->workers.submit(context, revision, [stores, batch = std::move(batch)](WriteStores &writes) {
+    const auto recipient = !context.isEmpty() ? context : m_alive.token();
+    return m_impl->workers.submit(std::move(context), revision, [stores, batch = std::move(batch)](WriteStores &writes) {
         QString error;
         if (!writes.run(stores, batch, error))
             throw AsyncStoreFault(Async::classifyStorageMessage(error, QStringLiteral("library_write")));
     }, [this, recipient, done = std::move(done)](Async::RequestId id, Async::Revision rev, Async::Status status, Async::Error error) mutable {
-        if (status == Async::Status::Failed) emit writeFailed(id, error.message);
-        if (status == Async::Status::Ok) emit committed(id, rev);
-        if (!recipient || !done) return;
+        if (status == Async::Status::Failed) writeFailed(id, error.message);
+        if (status == Async::Status::Ok) committed(id, rev);
+        if (!recipient.alive() || !done) return;
         Async::Result<bool> result;
         result.request = id;
         result.revision = rev;
@@ -173,12 +179,12 @@ Async::RequestId LibraryWriter::write(QObject *context, Async::Revision revision
     });
 }
 
-Async::RequestId LibraryWriter::appendPlaylistItems(QObject *context, Async::Revision revision,
+Async::RequestId LibraryWriter::appendPlaylistItems(muzaiten::native::AliveToken context, Async::Revision revision,
     qint64 playlistId, QVector<PlaylistItem> items,
     std::function<void(Async::Result<QVector<qint64>>)> done)
 {
     auto ids = std::make_shared<QVector<qint64>>();
-    return write(context, revision, Store::Playlists,
+    return write(std::move(context), revision, Store::Playlists,
         [playlistId, items = std::move(items), ids](Stores &stores, QString &error) {
             *ids = stores.playlists.appendItems(playlistId, items);
             if (ids->size() == items.size()) return true;
@@ -196,9 +202,9 @@ Async::RequestId LibraryWriter::appendPlaylistItems(QObject *context, Async::Rev
         });
 }
 
-void LibraryWriter::supersede(QObject *context, Async::Revision revision) { m_impl->workers.supersede(context, revision); }
+void LibraryWriter::supersede(muzaiten::native::AliveToken context, Async::Revision revision) { m_impl->workers.supersede(std::move(context), revision); }
 void LibraryWriter::cancel(Async::RequestId request) { m_impl->workers.cancel(request); }
-void LibraryWriter::flush(QObject *context, std::function<void(bool)> done) { m_impl->workers.flush(context, std::move(done)); }
+void LibraryWriter::flush(muzaiten::native::AliveToken context, std::function<void(bool)> done) { m_impl->workers.flush(std::move(context), std::move(done)); }
 void LibraryWriter::releaseIdleMemory()
 {
     m_impl->workers.forEachLane([](WriteStores &writes) {
@@ -209,4 +215,4 @@ void LibraryWriter::releaseIdleMemory()
         muzaiten::AllocatorTuning::reclaimUnusedMemory();
     });
 }
-void LibraryWriter::stop() { m_impl->workers.stop([this] { emit stopped(); }); }
+void LibraryWriter::stop() { m_impl->workers.stop([this] { stopped(); }); }

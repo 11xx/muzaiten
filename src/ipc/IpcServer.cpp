@@ -1,5 +1,5 @@
 #include "ipc/IpcServer.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "ipc/IpcSocket.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
@@ -383,7 +383,7 @@ void IpcServer::ProfileLock::release()
 }
 
 IpcServer::IpcServer(muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_redactor(&muzaiten::SecretRedactor::global())
 {
 }

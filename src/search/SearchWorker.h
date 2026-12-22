@@ -25,7 +25,6 @@
 #include <thread>
 
 class Database;
-class QObject;
 class TrackSearchCursor;
 
 namespace muzaiten::domain { class CorePath; class CoreStore; }
@@ -72,9 +71,9 @@ public:
     SelectedSearchSource::Budgets readBudgets() const;
     void submitQuery(quint64 queryId, const QString &queryString, bool fuzzyMode);
     // Runs one query to completion on the worker thread and posts the timed result
-    // back to receiver without being dropped by newer query submissions.
+    // back to the caller's EventLoop while receiver (if non-empty) is alive.
     void submitDetailedQuery(quint64 queryId, const QString &queryString, bool fuzzyMode,
-                             QObject *receiver, DetailedQueryCallback callback);
+                             muzaiten::native::AliveToken receiver, DetailedQueryCallback callback);
 
     // Rebuild the index from the database. Opens a streaming cursor and pumps
     // it in chunks (see readChunk), so the index fills incrementally and queries

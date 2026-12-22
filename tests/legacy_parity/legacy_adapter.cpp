@@ -37,8 +37,8 @@ template <typename T, typename Submit>
 T await(const QString &operation, Submit submit)
 {
     const auto result = std::make_shared<std::optional<Async::Result<T>>>();
-    QObject context;
-    submit(&context, [result](Async::Result<T> ready) { result->emplace(std::move(ready)); });
+    muzaiten::native::AliveGuard context;
+    submit(context.token(), [result](Async::Result<T> ready) { result->emplace(std::move(ready)); });
     require(QTest::qWaitFor([&] { return result->has_value(); }, 5000), operation + ": timed out");
     auto &ready = result->value();
     require(ready.ok(), operation + ": " + ready.error.message);
@@ -49,8 +49,8 @@ template <typename Work>
 auto read(LibraryReader &reader, const QString &operation, Work work)
 {
     using T = std::invoke_result_t<Work, LibraryReader::Stores &>;
-    return await<T>(operation, [&](QObject *context, auto done) {
-        reader.read(context, 1, std::move(work), std::move(done));
+    return await<T>(operation, [&](muzaiten::native::AliveToken context, auto done) {
+        reader.read(std::move(context), 1, std::move(work), std::move(done));
     });
 }
 
@@ -62,13 +62,15 @@ LibraryReader::Paths readerPaths(CoreClient &client)
 
 void scan(RuntimeFixture &runtime, const QDir &music)
 {
-    QSignalSpy finished(&runtime.client(), &CoreClient::scanFinished);
+    QVector<ScanOutcome> finished;
+    auto scanConn = runtime.client().scanFinished.connectScoped([&](const ScanOutcome &outcome) {
+        finished.push_back(outcome);
+    });
     runtime.client().post([path = music.path()](AppCore &core) { core.scanService()->startScan(path); });
     require(QTest::qWaitFor([&] {
         return !finished.isEmpty() && runtime.core().scanService()->idle();
     }, 10000), "scan: timed out waiting for committed metadata");
-    for (const auto &signal : finished) {
-        const auto outcome = signal.first().value<ScanOutcome>();
+    for (const auto &outcome : finished) {
         require(outcome.error.isEmpty() && !outcome.canceled && !outcome.enumerationIncomplete,
                 "scan: incomplete scan " + outcome.error);
     }
@@ -124,14 +126,14 @@ HistorySeed writeHistory(HistoryWriter &writer, const Track &track)
     HistorySeed ids;
     for (const qint64 start : {firstPlay, secondPlay}) {
         // Fixed, synthetic history through the same writer used by the runtime's trackers.
-        ids.listens.append(await<qint64>("history: record listen", [&](QObject *, auto done) {
+        ids.listens.append(await<qint64>("history: record listen", [&](muzaiten::native::AliveToken, auto done) {
             writer.recordListen(track, start, {}, std::move(done));
         }));
         const ListenHistoryStore::PlayEvent event{
             .startedAtSecs = start, .endedAtSecs = start + 2, .playedMs = 2000, .durationMs = 2000,
             .completion = 1.0, .outcome = "completed", .userInitiated = true, .source = "queue",
             .shuffleMode = "off", .track = track, .sessionId = "fixture-session"};
-        ids.plays.append(await<qint64>("history: record play", [&](QObject *, auto done) {
+        ids.plays.append(await<qint64>("history: record play", [&](muzaiten::native::AliveToken, auto done) {
             writer.recordPlayEvent(event, std::move(done));
         }));
     }
@@ -254,8 +256,8 @@ QJsonObject observeQueues(CoreClient &client, const QDir &music)
 
 QJsonObject readFlags(CoreClient &client, const QDir &music)
 {
-    return await<QJsonObject>("flags: read", [&](QObject *context, auto done) {
-        client.queryValue(context, [music](AppCore &core) {
+    return await<QJsonObject>("flags: read", [&](muzaiten::native::AliveToken context, auto done) {
+        client.queryValue(std::move(context), [music](AppCore &core) {
             QJsonObject files;
             const auto radio = core.database()->flaggedPaths(Database::TrackFlag::NeverRadio);
             const auto learning = core.database()->flaggedPaths(Database::TrackFlag::NoLearn);
@@ -303,8 +305,8 @@ QJsonObject observe(const QDir &music)
     });
     result.insert("queue", observeQueues(client, music));
     const auto perFile = readFlags(client, music);
-    const bool updated = await<bool>("flags: apply track menu command", [&](QObject *context, auto done) {
-        client.queryValue(context, [path = music.filePath(copy)](AppCore &core) {
+    const bool updated = await<bool>("flags: apply track menu command", [&](muzaiten::native::AliveToken context, auto done) {
+        client.queryValue(std::move(context), [path = music.filePath(copy)](AppCore &core) {
             return core.setTrackFlagForSong(path, neverRadio, false);
         }, std::move(done));
     });

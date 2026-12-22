@@ -24,7 +24,7 @@ StoreFile AppCore::legacyHistoryFile() const
 void AppCore::historyFailed(const QString &error)
 {
     m_historyStorageFailed = true;
-    emit notice(QStringLiteral("Listening history write failed: %1").arg(error), 15000);
+    notice(QStringLiteral("Listening history write failed: %1").arg(error), 15000);
 }
 
 void AppCore::recoverScrobbleDelivery()

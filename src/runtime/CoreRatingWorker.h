@@ -3,6 +3,8 @@
 #include "domain/DomainCoordinator.h"
 #include "scanner/RatingFilePublication.h"
 
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "native/ThreadPool.h"
 
 #include <cstdint>
@@ -10,20 +12,25 @@
 #include <utility>
 #include <vector>
 
-class CoreRatingWorker final : public QObject {
-    Q_OBJECT
+class CoreRatingWorker final {
 public:
-    explicit CoreRatingWorker(muzaiten::domain::DomainCoordinator &owner, QObject *parent);
+    explicit CoreRatingWorker(muzaiten::domain::DomainCoordinator &owner);
+    ~CoreRatingWorker();
+
+    CoreRatingWorker(const CoreRatingWorker &) = delete;
+    CoreRatingWorker &operator=(const CoreRatingWorker &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
     bool running() const { return active; }
     // Passes that have run to completion, whatever woke them.
     std::uint64_t passes() const { return finishedPasses; }
     void wake();
     void shutdown();
 
-signals:
-    void changed();
-    void notice(QString message, int timeoutMs);
-    void stopped();
+    muzaiten::native::Signal<> changed;
+    muzaiten::native::Signal<QString, int> notice;
+    muzaiten::native::Signal<> stopped;
 
 private:
     using Claim = muzaiten::domain::RatingMirrorClaim;
@@ -50,6 +57,7 @@ private:
     void failed(const muzaiten::domain::CoreError &error);
     void idle();
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::domain::DomainCoordinator &owner;
     muzaiten::native::ThreadPool files{1, "mzt-rating-file"};
     std::int64_t cursor = 0, retriedIntent = 0;

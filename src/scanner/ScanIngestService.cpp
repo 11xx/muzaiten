@@ -1,6 +1,6 @@
 #include "scanner/ScanIngestService.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "native/Crypto.h"
@@ -377,7 +377,7 @@ ScanIngestService::ScanIngestService(StoreFile databasePath)
 }
 
 ScanIngestService::ScanIngestService(StoreFile databasePath, Options options)
-    : m_ownerLoop(&muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_ownerLoop(&muzaiten::native::EventLoop::requireCurrent())
     , m_worker(std::make_unique<Worker>(*this, std::move(databasePath), options))
 {
     m_thread = std::jthread([this]() {

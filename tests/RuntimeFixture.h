@@ -3,6 +3,7 @@
 #include "app/AppCore.h"
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
+#include "native/Signal.h"
 #include "runtime/CoreClient.h"
 #include "runtime/RuntimeHost.h"
 #include "scrobble/HistoryWriter.h"
@@ -46,11 +47,11 @@ public:
                      : RuntimeHost::BackendFactory([] { return new RuntimeTest::InertPlayback; })),
           m_client(m_host)
     {
-        QObject::connect(&m_host, &RuntimeHost::startupFailed, &m_host,
-            [this](const StartupStorage::Report &report) { m_startupError = report.summary(); });
-        QObject::connect(&m_host, &RuntimeHost::stopped, &m_host, [this](bool clean) {
+        m_conns.push_back(m_host.startupFailed.connectScoped(m_alive.token(),
+            [this](const StartupStorage::Report &report) { m_startupError = report.summary(); }));
+        m_conns.push_back(m_host.stopped.connectScoped(m_alive.token(), [this](bool clean) {
             m_stopped = true; m_clean = clean;
-        });
+        }));
     }
     ~RuntimeFixture()
     {
@@ -85,7 +86,7 @@ public:
     bool drain(int timeoutMs = 10000)
     {
         auto done = std::make_shared<bool>(false);
-        m_client.barrier(&m_client, [done] { *done = true; });
+        m_client.barrier(m_client.aliveToken(), [done] { *done = true; });
         return QTest::qWaitFor([done] { return *done; }, timeoutMs);
     }
     // Flush the legacy History writer when available.
@@ -111,10 +112,10 @@ public:
     }
     static bool flushSettings(SettingsStore &store, int timeoutMs = 10000)
     {
-        QObject context;
+        muzaiten::native::AliveGuard context;
         struct Completion { bool done = false; bool ok = false; };
         auto result = std::make_shared<Completion>();
-        store.mirror()->flush(&context, [result](bool ok) { result->ok = ok; result->done = true; });
+        store.mirror()->flush(context.token(), [result](bool ok) { result->ok = ok; result->done = true; });
         return QTest::qWaitFor([result] { return result->done; }, timeoutMs) && result->ok;
     }
     // Wait for worker computation without delivering its queued completion;
@@ -131,6 +132,14 @@ public:
         }
         return false;
     }
+    static bool waitForThreads(std::unordered_map<std::uint64_t, std::jthread> &threads)
+    {
+        for (auto &[id, thread] : threads) {
+            Q_UNUSED(id);
+            if (thread.joinable()) thread.join();
+        }
+        return true;
+    }
 
 private:
     mutable RuntimeHost m_host;
@@ -139,4 +148,6 @@ private:
     bool m_started = false;
     bool m_stopped = false;
     bool m_clean = false;
+    muzaiten::native::AliveGuard m_alive;
+    std::vector<muzaiten::native::ScopedConnection> m_conns;
 };

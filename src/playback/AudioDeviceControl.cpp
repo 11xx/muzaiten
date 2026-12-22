@@ -8,9 +8,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
-#include <QMetaObject>
-#include <QPointer>
-#include <QTimer>
 
 #include <atomic>
 #include <chrono>
@@ -224,26 +221,18 @@ std::optional<DeviceState> parseDevice(const QJsonObject &obj)
 }
 
 // pw-dump without waiting for it: the answer arrives through |done| once the
-// process exits, fails or times out, unless |context| is destroyed first.
-void dumpWithoutBlocking(QObject *context, std::function<void(std::optional<QByteArray>)> done)
+// process exits, fails or times out, unless |guard| (when non-empty) expires first.
+void dumpWithoutBlocking(muzaiten::native::AliveToken guard, std::function<void(std::optional<QByteArray>)> done)
 {
     if (!hasExecutableInPath("pw-dump")) {
         done(std::nullopt);
         return;
     }
-    const bool hasContext = (context != nullptr);
-    const QPointer<QObject> caller(context);
-    QObject *dispatcher = hasContext ? context : new QObject();
-    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    const bool hasGuard = !guard.isEmpty();
+    auto *callerLoop = &muzaiten::native::EventLoop::requireCurrent();
     auto answer = std::make_shared<std::function<void(std::optional<QByteArray>)>>(std::move(done));
-    if (hasContext) {
-        QObject::connect(context, &QObject::destroyed, [cancelled, answer]() {
-            cancelled->store(true, std::memory_order_release);
-            *answer = {};
-        });
-    }
 
-    muzaiten::native::ThreadPool::global().submitDetached([dispatcher, caller, hasContext, cancelled, answer]() {
+    muzaiten::native::ThreadPool::global().submitDetached([callerLoop, guard, hasGuard, answer]() {
         muzaiten::native::ProcessSpec spec;
         spec.executable = "pw-dump";
         const auto res = muzaiten::native::runSync(
@@ -251,37 +240,31 @@ void dumpWithoutBlocking(QObject *context, std::function<void(std::optional<QByt
             std::chrono::milliseconds(kProcessTimeoutMs),
             {},
             16 * 1024 * 1024,
-            [cancelled]() { return cancelled->load(std::memory_order_acquire); });
+            [guard, hasGuard]() { return hasGuard && !guard.alive(); });
 
         std::optional<QByteArray> payload;
-        if (res.ok() && !cancelled->load(std::memory_order_acquire)) {
+        if (res.ok() && (!hasGuard || guard.alive())) {
             payload = QByteArray(res.stdoutData.data(), static_cast<qsizetype>(res.stdoutData.size()));
         }
 
-        if (hasContext) {
-            if (!caller) {
+        if (hasGuard) {
+            if (!guard.alive()) {
                 return;
             }
-            QMetaObject::invokeMethod(
-                dispatcher,
-                [answer, caller, payload = std::move(payload)]() mutable {
-                    const auto callback = std::exchange(*answer, {});
-                    if (callback && caller) {
-                        callback(std::move(payload));
-                    }
-                },
-                Qt::QueuedConnection);
-        } else {
-            QMetaObject::invokeMethod(
-                dispatcher,
-                [dispatcher, answer, payload = std::move(payload)]() mutable {
-                    delete dispatcher;
+            muzaiten::native::postGuarded(*callerLoop, guard,
+                [answer, payload = std::move(payload)]() mutable {
                     const auto callback = std::exchange(*answer, {});
                     if (callback) {
                         callback(std::move(payload));
                     }
-                },
-                Qt::QueuedConnection);
+                });
+        } else {
+            callerLoop->post([answer, payload = std::move(payload)]() mutable {
+                const auto callback = std::exchange(*answer, {});
+                if (callback) {
+                    callback(std::move(payload));
+                }
+            });
         }
     });
 }
@@ -437,14 +420,15 @@ Snapshot snapshot()
     return graph;
 }
 
-void readSnapshot(QObject *context, std::function<void(const Snapshot &)> done)
+void readSnapshot(muzaiten::native::AliveToken guard, std::function<void(const Snapshot &)> done)
 {
     const quint64 revision = snapshotRevision();
     if (const auto graph = cachedSnapshot()) {
-        if (context != nullptr) {
-            QTimer::singleShot(0, context, [graph = *graph, done = std::move(done)]() { done(graph); });
+        auto &loop = muzaiten::native::EventLoop::requireCurrent();
+        if (!guard.isEmpty()) {
+            muzaiten::native::postGuarded(loop, guard, [graph = *graph, done = std::move(done)]() { done(graph); });
         } else {
-            QTimer::singleShot(0, [graph = *graph, done = std::move(done)]() { done(graph); });
+            loop.post([graph = *graph, done = std::move(done)]() { done(graph); });
         }
         return;
     }
@@ -453,12 +437,11 @@ void readSnapshot(QObject *context, std::function<void(const Snapshot &)> done)
         done(snapshot());
         return;
     }
-    const bool hasContext = (context != nullptr);
-    const QPointer<QObject> guard(context);
-    current.dumpAsync(context, [guard, hasContext, revision, done = std::move(done)](std::optional<QByteArray> out) {
+    const bool hasGuard = !guard.isEmpty();
+    current.dumpAsync(guard, [guard, hasGuard, revision, done = std::move(done)](std::optional<QByteArray> out) {
         const Snapshot graph = parseSnapshot(out);
         cacheSnapshot(graph, revision);
-        if (!hasContext || guard)
+        if (!hasGuard || guard.alive())
             done(graph);
     });
 }

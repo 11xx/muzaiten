@@ -5,7 +5,6 @@
 #include "extensions/ExtensionSettings.h"
 #include <QJsonArray>
 #include <QJsonObject>
-#include <QMetaType>
 #include <QPair>
 #include <QStringList>
 #include <optional>
@@ -266,13 +265,6 @@ QString extensionStateName(ExtensionStatus::State state);
 // entries cannot run actions.
 bool extensionCanInvokeActions(ExtensionStatus::State state);
 QJsonObject extensionStatusJson(const ExtensionStatus &status);
-Q_DECLARE_METATYPE(ExtensionAction)
-Q_DECLARE_METATYPE(ExtensionServiceItem)
-Q_DECLARE_METATYPE(ExtensionAccountEntry)
-Q_DECLARE_METATYPE(QVector<ExtensionAccountEntry>)
-Q_DECLARE_METATYPE(ExtensionStatus)
-Q_DECLARE_METATYPE(QVector<ExtensionStatus>)
-Q_DECLARE_METATYPE(ActionResult)
 
 // Return the validated process-scoped token from a media resolution reply.
 QString extensionLeaseToken(const QJsonObject &reply);

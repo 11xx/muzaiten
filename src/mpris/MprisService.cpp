@@ -1,6 +1,5 @@
 #include "mpris/MprisService.h"
 
-#include "core/QtEventLoopBridge.h"
 #include "core/SdBusLoopDriver.h"
 #include "core/TrackJson.h"
 #include "core/Version.h"
@@ -8,12 +7,12 @@
 #include "native/Crypto.h"
 #include "native/Fs.h"
 
-#include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 
 #include <systemd/sd-bus.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -658,7 +657,7 @@ struct MprisService::BusState {
 };
 
 MprisService::MprisService(bool registerImmediately, PlayerCore *player, muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_player(player)
     , m_playerAlive(player != nullptr ? player->aliveToken() : muzaiten::native::AliveToken{})
 {
@@ -714,7 +713,7 @@ void MprisService::registerService()
         m_serviceName = baseName;
         m_serviceRegistered = sd_bus_request_name(state->bus, m_serviceName.toUtf8().constData(), 0) >= 0;
         if (!m_serviceRegistered) {
-            m_serviceName = QStringLiteral("%1.instance%2").arg(baseName).arg(QCoreApplication::applicationPid());
+            m_serviceName = QStringLiteral("%1.instance%2").arg(baseName).arg(static_cast<qint64>(::getpid()));
             m_serviceRegistered = sd_bus_request_name(state->bus, m_serviceName.toUtf8().constData(), 0) >= 0;
         }
     }

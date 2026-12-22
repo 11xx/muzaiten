@@ -3,7 +3,6 @@
 #include "native/Signal.h"
 #include "playlist/PlaylistImport.h"
 
-#include <QMetaType>
 
 #include <atomic>
 #include <memory>
@@ -45,4 +44,3 @@ private:
     muzaiten::native::AliveGuard m_alive;
 };
 
-Q_DECLARE_METATYPE(PlaylistImportParseResult)

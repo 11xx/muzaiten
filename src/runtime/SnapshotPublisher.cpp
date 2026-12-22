@@ -9,8 +9,8 @@
 #include "runtime/ImportService.h"
 #include "runtime/RatingSyncService.h"
 
-SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
-    : QObject(parent), m_core(core)
+SnapshotPublisher::SnapshotPublisher(AppCore &core)
+    : m_core(core)
 {
     auto *player = core.player();
     auto *backend = core.backend();
@@ -54,27 +54,27 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
         m_technicalInfo = std::move(text); publish();
     }));
     m_nativeConns.push_back(core.extensionHost()->playbackArtworkChanged.connectScoped(alive, pub));
-    connect(core.scanService(), &ScanService::busyChanged, this, &SnapshotPublisher::publish);
-    connect(core.analysisService(), &AnalysisService::statusChanged, this, &SnapshotPublisher::publish);
-    connect(core.analysisService(), &AnalysisService::semanticModelProgress, this, &SnapshotPublisher::publish);
-    connect(core.analysisService(), &AnalysisService::semanticModelFinished, this, &SnapshotPublisher::publish);
-    connect(core.importService(), &ImportService::mpdProgress, this, &SnapshotPublisher::publish);
-    connect(core.importService(), &ImportService::mpdFinished, this, &SnapshotPublisher::publish);
-    connect(core.ratingSyncService(), &RatingSyncService::progress, this, &SnapshotPublisher::publish);
-    connect(core.ratingSyncService(), &RatingSyncService::finished, this, &SnapshotPublisher::publish);
-    connect(&core, &AppCore::backfillStatusChanged, this, &SnapshotPublisher::publish);
-    connect(&core, &AppCore::featureIndexMaintenanceFinished, this, &SnapshotPublisher::publish);
-    connect(&core, &AppCore::radioLoadingChanged, this, &SnapshotPublisher::publish);
-    connect(&core, &AppCore::dynamicQueueStateChanged, this, &SnapshotPublisher::publish);
-    connect(&core, &AppCore::queueAutoplayChanged, this, &SnapshotPublisher::publish);
-    connect(core.queueSession(), &QueueSession::sourceChanged, this, [this] { invalidatePlaylistDiff(); publish(); });
-    connect(core.queueSession(), &QueueSession::playlistItemsChanged, this, [this] { invalidatePlaylistDiff(); publish(); });
-    connect(core.queueSession(), &QueueSession::snapshotsChanged, this, &SnapshotPublisher::publish);
+    m_nativeConns.push_back(core.scanService()->busyChanged.connectScoped(alive, [pub](bool) { pub(); }));
+    m_nativeConns.push_back(core.analysisService()->statusChanged.connectScoped(alive, [pub](const AnalysisStatus &) { pub(); }));
+    m_nativeConns.push_back(core.analysisService()->semanticModelProgress.connectScoped(alive, [pub](const QJsonObject &) { pub(); }));
+    m_nativeConns.push_back(core.analysisService()->semanticModelFinished.connectScoped(alive, [pub](const QString &) { pub(); }));
+    m_nativeConns.push_back(core.importService()->mpdProgress.connectScoped(alive, [pub](int, int) { pub(); }));
+    m_nativeConns.push_back(core.importService()->mpdFinished.connectScoped(alive, [pub](int, const QString &, bool) { pub(); }));
+    m_nativeConns.push_back(core.ratingSyncService()->progress.connectScoped(alive, [pub](int, int) { pub(); }));
+    m_nativeConns.push_back(core.ratingSyncService()->finished.connectScoped(alive, [pub](const RatingTagSyncSummary &, const QString &) { pub(); }));
+    m_nativeConns.push_back(core.backfillStatusChanged.connectScoped(alive, pub));
+    m_nativeConns.push_back(core.featureIndexMaintenanceFinished.connectScoped(alive, pub));
+    m_nativeConns.push_back(core.radioLoadingChanged.connectScoped(alive, [pub](bool) { pub(); }));
+    m_nativeConns.push_back(core.dynamicQueueStateChanged.connectScoped(alive, pub));
+    m_nativeConns.push_back(core.queueAutoplayChanged.connectScoped(alive, [pub](bool) { pub(); }));
+    m_nativeConns.push_back(core.queueSession()->sourceChanged.connectScoped(alive, [this] { invalidatePlaylistDiff(); publish(); }));
+    m_nativeConns.push_back(core.queueSession()->playlistItemsChanged.connectScoped(alive, [this] { invalidatePlaylistDiff(); publish(); }));
+    m_nativeConns.push_back(core.queueSession()->snapshotsChanged.connectScoped(alive, pub));
     if (auto *output = core.outputController()) {
-        connect(output, &OutputController::profileChanged, this, &SnapshotPublisher::publish);
-        connect(output, &OutputController::takeoverPromptChanged, this, &SnapshotPublisher::publish);
-        connect(output, &OutputController::takeoverPromptClosed, this, &SnapshotPublisher::publish);
-        connect(output, &OutputController::deviceActionsChanged, this, &SnapshotPublisher::publish);
+        m_nativeConns.push_back(output->profileChanged.connectScoped(alive, [pub](const PlaybackProfile &) { pub(); }));
+        m_nativeConns.push_back(output->takeoverPromptChanged.connectScoped(alive, [pub](quint64, const QString &, int) { pub(); }));
+        m_nativeConns.push_back(output->takeoverPromptClosed.connectScoped(alive, [pub](quint64) { pub(); }));
+        m_nativeConns.push_back(output->deviceActionsChanged.connectScoped(alive, [pub](bool, bool) { pub(); }));
     }
 }
 
@@ -249,5 +249,5 @@ bool SnapshotPublisher::accepts(const QVector<RowRef> &rows, Async::Revision /*r
 void SnapshotPublisher::publish()
 {
     ++m_revision;
-    emit snapshotChanged(snapshot());
+    snapshotChanged(snapshot());
 }

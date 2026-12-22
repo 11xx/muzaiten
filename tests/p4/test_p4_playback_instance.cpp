@@ -103,7 +103,7 @@ private:
     {
         bool done = false;
         QEventLoop loop;
-        client.barrier(&client, [&done, &loop] {
+        client.barrier(client.aliveToken(), [&done, &loop] {
             done = true;
             loop.quit();
         });
@@ -119,7 +119,7 @@ private:
         std::optional<CommandReply> received;
         QEventLoop loop;
         const Async::RequestId reqId = client.post(std::move(cmd));
-        const auto conn = connect(&client, &CoreClient::commandFinished, this,
+        auto conn = client.commandFinished.connectScoped(
             [reqId, &received, &loop](const CommandReply &reply) {
                 if (reply.request == reqId) {
                     received = reply;
@@ -130,7 +130,7 @@ private:
             QTimer::singleShot(5000, &loop, &QEventLoop::quit);
             loop.exec();
         }
-        disconnect(conn);
+        conn.disconnect();
         Q_ASSERT(received.has_value());
         drain(client);
         return *received;
@@ -151,12 +151,12 @@ private slots:
 
         QString startupErr;
         QEventLoop startLoop;
-        connect(m_host.get(), &RuntimeHost::startupFailed, this,
+        auto failConn = m_host->startupFailed.connectScoped(
                 [&startupErr, &startLoop](const StartupStorage::Report &r) {
                     startupErr = r.summary();
                     startLoop.quit();
                 });
-        connect(m_client.get(), &CoreClient::ready, this, [&startLoop] {
+        auto readyConn = m_client->ready.connectScoped([&startLoop] {
             startLoop.quit();
         });
 
@@ -181,7 +181,7 @@ private slots:
         if (m_host) {
             bool stopped = false;
             QEventLoop stopLoop;
-            connect(m_host.get(), &RuntimeHost::stopped, this, [&stopped, &stopLoop](bool) {
+            auto stopConn = m_host->stopped.connectScoped([&stopped, &stopLoop](bool) {
                 stopped = true;
                 stopLoop.quit();
             });
@@ -909,13 +909,12 @@ private slots:
         };
         QVector<OrderedDelivery> subscribedLog;
         Async::Revision lastSubscribedRev = 0;
-        QObject signalScope;
-        connect(m_client.get(), &CoreClient::snapshotChanged, &signalScope,
+        auto snapConn = m_client->snapshotChanged.connectScoped(
             [&subscribedLog, &lastSubscribedRev](const PlayerSnapshot &snap) {
                 lastSubscribedRev = snap.revision;
                 subscribedLog.push_back({true, snap.revision, {}});
             });
-        connect(m_client.get(), &CoreClient::commandMilestone, &signalScope,
+        auto msConn = m_client->commandMilestone.connectScoped(
             [&subscribedLog, &lastSubscribedRev](const CommandMilestone &ms) {
                 // Covering state publication MUST already be observed on subscribed channel!
                 QVERIFY2(lastSubscribedRev >= ms.effectWatermark,
@@ -936,8 +935,8 @@ private slots:
 
         int pagedSnapshotCount = 0;
         QVector<CommandMilestone> pagedMilestones;
-        connect(&pagedClient, &CoreClient::snapshotChanged, &signalScope, [&pagedSnapshotCount] { ++pagedSnapshotCount; });
-        connect(&pagedClient, &CoreClient::commandMilestone, &signalScope,
+        auto pagedSnapConn = pagedClient.snapshotChanged.connectScoped([&pagedSnapshotCount](const PlayerSnapshot &) { ++pagedSnapshotCount; });
+        auto pagedMsConn = pagedClient.commandMilestone.connectScoped(
                 [&pagedMilestones](const CommandMilestone &ms) { pagedMilestones.push_back(ms); });
 
         // Submit cold extension playOccurrence(B) synchronously!
@@ -1074,7 +1073,7 @@ private slots:
         QCOMPARE(m_client->snapshot().takeoverDeadlineMonotonicMs, openedAtMs + 10000);
 
         // Zero per-second SnapshotPublisher churn across 9 seconds of ManualClock advance!
-        QSignalSpy pubSpy(&publisher(), &SnapshotPublisher::snapshotChanged);
+        muzaiten::test::NativeSignalSpy pubSpy(publisher().snapshotChanged);
         for (int sec = 1; sec <= 9; ++sec) {
             m_clock.advanceMs(1000);
             QVERIFY(!m_host->pollPromptDeadlines());

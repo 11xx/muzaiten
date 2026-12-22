@@ -182,7 +182,7 @@ private slots:
         QVERIFY(core.stores().legacyBridge());
         QCOMPARE(&core.scrobbleSecrets(), &core.extensionHost()->nativeSecrets());
 
-        QSignalSpy scrobbleChanged(&core, &AppCore::scrobbleCredentialsChanged);
+        muzaiten::test::NativeSignalSpy scrobbleChanged(core.scrobbleCredentialsChanged);
         muzaiten::test::NativeSignalSpy hostVaultChanged(core.extensionHost()->secretVaultChanged);
 
         core.extensionHost()->openSecretVault(true, ExtensionSecrets::passphrase(passphrase));
@@ -318,7 +318,7 @@ private slots:
             env.historyPath, env.featuresPath, env.selectedHistory, env.scrobbleDelivery};
         LibraryWriter writer(paths);
         bool writerStopped = false;
-        QObject::connect(&writer, &LibraryWriter::stopped, this, [&] { writerStopped = true; });
+        auto writerStopConn = writer.stopped.connectScoped([&] { writerStopped = true; });
         const auto stopWriter = qScopeGuard([&] {
             writer.stop();
             (void)QTest::qWaitFor([&] { return writerStopped; }, 8000);
@@ -327,11 +327,14 @@ private slots:
         QVERIFY(core.scrobbleDestinations().find(removeId) != nullptr);
         QVERIFY(client->scrobbleDestinations().find(removeId) != nullptr);
 
-        QSignalSpy removals(client, &CoreClient::scrobbleRemovalChanged);
+        QVector<QPair<QString, ScrobbleRemovalStatus>> removals;
+        auto removalsConn = client->scrobbleRemovalChanged.connectScoped([&](const QString &id, ScrobbleRemovalStatus st) {
+            removals.push_back({id, st});
+        });
         client->removeScrobbleDestination(removeId, writer);
-        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(removals, [&](const QList<QVariant> &entry) {
-            return entry.value(0).toString() == removeId
-                && entry.value(1).value<ScrobbleRemovalStatus>().stage == ScrobbleRemovalStatus::Stage::Removed;
+        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(removals, [&](const auto &entry) {
+            return entry.first == removeId
+                && entry.second.stage == ScrobbleRemovalStatus::Stage::Removed;
         }), 10000);
         QVERIFY(core.scrobbleDestinations().find(removeId) == nullptr);
         QVERIFY2(client->scrobbleDestinations().find(removeId) == nullptr,
@@ -341,9 +344,9 @@ private slots:
         // Repeated removal of an already-absent ID must resolve cleanly instead of stalling at Removing.
         removals.clear();
         client->removeScrobbleDestination(removeId, writer);
-        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(removals, [&](const QList<QVariant> &entry) {
-            return entry.value(0).toString() == removeId
-                && entry.value(1).value<ScrobbleRemovalStatus>().stage == ScrobbleRemovalStatus::Stage::Removed;
+        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(removals, [&](const auto &entry) {
+            return entry.first == removeId
+                && entry.second.stage == ScrobbleRemovalStatus::Stage::Removed;
         }), 10000);
         QVERIFY(!client->scrobbleRemovals().contains(removeId));
         QVERIFY(runtime.shutdown());
@@ -393,12 +396,15 @@ private slots:
         QCOMPARE(runtime.client().lastFmApplicationFallback(u"lastfm.sharedSecret"_s),
                  CoreClient::LastFmApplicationFallback::RetainedProfile);
 
-        QSignalSpy authUrlReady(&runtime.client(), &CoreClient::lastFmAuthenticationUrlReady);
+        QStringList authUrls;
+        auto authUrlConn = runtime.client().lastFmAuthenticationUrlReady.connectScoped([&](const QString &url) {
+            authUrls.push_back(url);
+        });
         runtime.client().post([](AppCore &app) {
             app.startLastFmAuthentication(Backend::SessionMemory);
         });
-        QTRY_VERIFY_WITH_TIMEOUT(!authUrlReady.isEmpty(), 6000);
-        QVERIFY(authUrlReady.first().first().toUrl().toString().contains(u"api_key=source-explicit-lastfm-key"_s));
+        QTRY_VERIFY_WITH_TIMEOUT(!authUrls.isEmpty(), 6000);
+        QVERIFY(authUrls.first().contains(u"api_key=source-explicit-lastfm-key"_s));
 
         QVERIFY(runtime.shutdown());
     }

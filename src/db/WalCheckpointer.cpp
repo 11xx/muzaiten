@@ -1,5 +1,4 @@
 #include "db/WalCheckpointer.h"
-#include "core/QtEventLoopBridge.h"
 #include "core/ThreadGuard.h"
 #include "db/SqlUtil.h"
 #include "native/EventLoop.h"
@@ -673,7 +672,7 @@ WalCheckpointer::WalCheckpointer(std::chrono::milliseconds pollInterval)
 
 WalCheckpointer::~WalCheckpointer()
 {
-    shutdown(nullptr);
+    shutdown({});
     if (m_state && m_state->thread.joinable() && std::this_thread::get_id() != m_state->thread.get_id()) {
         m_state->thread.join();
     }
@@ -689,14 +688,18 @@ bool WalCheckpointer::isIdleTimerActiveForTest() const
     return m_state->idleTimerActive->load(std::memory_order_acquire);
 }
 
-void WalCheckpointer::shutdown(QObject *context, std::function<void()> done)
+void WalCheckpointer::shutdown(muzaiten::native::AliveToken guard, std::function<void()> done)
 {
-    auto *callerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    auto *callerLoop = &muzaiten::native::EventLoop::requireCurrent();
     if (done) {
         auto delivered = std::make_shared<std::atomic<bool>>(false);
-        auto notify = [context, callerLoop, delivered, done = std::move(done)]() mutable {
+        auto notify = [guard = std::move(guard), callerLoop, delivered, done = std::move(done)]() mutable {
             if (delivered->exchange(true, std::memory_order_acq_rel)) return;
-            muzaiten::core::postToQtContext(context, *callerLoop, std::move(done));
+            if (!guard.isEmpty()) {
+                muzaiten::native::postGuarded(*callerLoop, guard, std::move(done));
+            } else {
+                callerLoop->post(std::move(done));
+            }
         };
         if (isStopped()) {
             notify();

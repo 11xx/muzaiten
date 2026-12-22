@@ -1,14 +1,13 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "native/EventLoop.h"
 
 #include <QString>
 
 #include <chrono>
 #include <functional>
 #include <memory>
-
-class QObject;
 
 // Checkpoints WAL-mode SQLite databases from its own thread, for stores whose
 // writes run on a runtime connection with automatic checkpointing turned off. A
@@ -80,7 +79,7 @@ public:
     // attempt/progress epochs, used by tests to exercise exact interleavings.
     static void setAfterCheckpointHookForTest(std::function<void(const QString &databasePath, bool fromPoll)> hook);
     // Returns without joining. Completion follows worker cleanup and thread exit.
-    void shutdown(QObject *context, std::function<void()> done = {});
+    void shutdown(muzaiten::native::AliveToken guard = {}, std::function<void()> done = {});
     bool isStopped() const;
     bool isIdleTimerActiveForTest() const;
 

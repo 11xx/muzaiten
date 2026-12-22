@@ -38,10 +38,12 @@ bool parseDeferredRadioTimeoutMs(const QJsonObject &args, int *outMs, QString *o
 // the start is accepted.
 class DeferredRadioReply {
 public:
-    DeferredRadioReply(QObject *owner, IpcServer *ipc, QString key, QString unavailable,
+    DeferredRadioReply(muzaiten::native::EventLoop *loop, muzaiten::native::AliveToken ownerAlive,
+                       IpcServer *ipc, QString key, QString unavailable,
                        std::function<void(quint64)> cancelPreparation,
                        int deadlineMs = kDefaultDeferredRadioTimeoutMs,
-                       std::function<QJsonObject(QJsonObject)> finalizeReply = {})
+                       std::function<QJsonObject(QJsonObject)> finalizeReply = {},
+                       std::unordered_map<quint64, int> *activeDeadlines = nullptr)
         : m_key(std::move(key))
         , m_deadlineMs(deadlineMs > 0 ? std::min(deadlineMs, kMaxDeferredRadioTimeoutMs)
                                       : kDefaultDeferredRadioTimeoutMs)
@@ -50,7 +52,8 @@ public:
             return;
         }
         auto state = std::make_shared<State>();
-        state->owner = owner;
+        state->loop = loop;
+        state->ownerAlive = std::move(ownerAlive);
         state->ipc = ipc;
         state->ipcAlive = ipc->aliveToken();
         state->requester = ipc->requester();
@@ -58,6 +61,7 @@ public:
         state->unavailable = std::move(unavailable);
         state->cancelPreparation = std::move(cancelPreparation);
         state->finalizeReply = std::move(finalizeReply);
+        state->activeDeadlines = activeDeadlines;
         state->deadline = muzaiten::native::Deadline(m_deadlineMs);
         state->reply = ipc->deferReply([state]() {
             state->disconnected = true;
@@ -115,13 +119,11 @@ public:
     {
         if (m_state) {
             m_state->preparationId = preparationId;
-            if (!m_state->expireIfOverdue() && m_state->owner != nullptr) {
-                auto *timer = new QTimer(m_state->owner);
-                timer->setSingleShot(true);
-                timer->setTimerType(Qt::PreciseTimer);
-                m_state->timer = timer;
-                QObject::connect(timer, &QTimer::timeout, m_state->owner, [state = m_state]() {
-                    if (state->replied || state->disconnected || state->timedOut || state->committed) {
+            if (!m_state->expireIfOverdue() && m_state->ownerAlive && m_state->loop != nullptr) {
+                m_state->timer = std::make_unique<muzaiten::native::NativeTimer>(*m_state->loop);
+                m_state->timer->setSingleShot(true);
+                m_state->timer->onTimeout([state = m_state]() {
+                    if (!state->ownerAlive || state->replied || state->disconnected || state->timedOut || state->committed) {
                         state->stopTimer();
                         return;
                     }
@@ -131,7 +133,11 @@ public:
                     }
                 });
                 const qint64 remaining = m_state->deadline.remainingTimeMs();
-                timer->start(static_cast<int>(std::clamp<qint64>(remaining, 0, kMaxDeferredRadioTimeoutMs)));
+                const int intervalMs = static_cast<int>(std::clamp<qint64>(remaining, 0, kMaxDeferredRadioTimeoutMs));
+                m_state->timer->start(intervalMs);
+                if (m_state->activeDeadlines != nullptr) {
+                    (*m_state->activeDeadlines)[preparationId] = m_deadlineMs;
+                }
             }
             return {};
         }
@@ -154,15 +160,17 @@ public:
 
 private:
     struct State {
-        QPointer<QObject> owner;
+        muzaiten::native::EventLoop *loop = nullptr;
+        muzaiten::native::AliveToken ownerAlive;
         IpcServer *ipc = nullptr;
         muzaiten::native::AliveToken ipcAlive;
         quint64 requester = 0;
         IpcServer::Reply reply;
-        QPointer<QTimer> timer;
+        std::unique_ptr<muzaiten::native::NativeTimer> timer;
         muzaiten::native::Deadline deadline;
         std::function<void(quint64)> cancelPreparation;
         std::function<QJsonObject(QJsonObject)> finalizeReply;
+        std::unordered_map<quint64, int> *activeDeadlines = nullptr;
         QString key;
         QString unavailable;
         quint64 preparationId = 0;
@@ -223,10 +231,12 @@ private:
 
         void stopTimer()
         {
+            if (ownerAlive && activeDeadlines != nullptr && preparationId != 0) {
+                activeDeadlines->erase(preparationId);
+            }
             if (timer != nullptr) {
                 timer->stop();
-                timer->deleteLater();
-                timer = nullptr;
+                timer.reset();
             }
         }
     };
@@ -435,12 +445,7 @@ QJsonObject AppCore::ipcPromptJson() const
 
 bool AppCore::isHeadlessRuntime() const
 {
-    const auto *app = QCoreApplication::instance();
-    if (!app) return true;
-    if (app->property("muzaiten.headlessRuntime").isValid()) {
-        return app->property("muzaiten.headlessRuntime").toBool();
-    }
-    return !app->inherits("QGuiApplication");
+    return true;
 }
 
 void AppCore::completeShutdownReplies(bool clean)
@@ -452,7 +457,7 @@ void AppCore::completeShutdownReplies(bool clean)
         {QStringLiteral("drained"), true},
         {QStringLiteral("clean"), clean},
         {QStringLiteral("exit_code"), clean ? 0 : 1},
-        {QStringLiteral("pid"), QCoreApplication::applicationPid()},
+        {QStringLiteral("pid"), static_cast<qint64>(::getpid())},
     };
     for (const auto &reply : replies) {
         if (reply) reply(payload);
@@ -475,15 +480,12 @@ QJsonObject AppCore::ipcRuntimeInfo() const
     const QString stateDir = !m_ipcStateDir.isEmpty()
         ? m_ipcStateDir
         : AppPaths::stateDir(m_stores.profile(), false);
-    QString version = QCoreApplication::applicationVersion();
-    if (version.isEmpty()) {
-        version = QString::fromLatin1(muzaiten::buildVersion);
-    }
+    const QString version = QString::fromLatin1(muzaiten::buildVersion);
     return {
         {QStringLiteral("protocol_version"), RuntimeIpcV2::kProtocolVersion},
         {QStringLiteral("multiplexed_requests"), true},
         {QStringLiteral("v2_capabilities"), RuntimeIpcV2::v2Capabilities()},
-        {QStringLiteral("pid"), QCoreApplication::applicationPid()},
+        {QStringLiteral("pid"), static_cast<qint64>(::getpid())},
         {QStringLiteral("headless"), isHeadlessRuntime()},
         {QStringLiteral("version"), version},
         {QStringLiteral("profile"), IpcSocket::profileId(stateDir)},
@@ -846,7 +848,7 @@ bool AppCore::setupIpcHandler()
         m_nativeConns.push_back(m_player->volumeChanged.connectScoped(
             alive, [notifyQueueDelta](double) { notifyQueueDelta(QStringLiteral("volume")); }));
         if (m_output != nullptr) {
-            connect(m_output, &OutputController::runtimePromptOpened, this, [this](const muzaiten::RuntimePrompt &) {
+            m_nativeConns.push_back(m_output->runtimePromptOpened.connectScoped(alive, [this](const muzaiten::RuntimePrompt &) {
                 ++m_ipcEffectWatermark;
                 if (m_ipc) {
                     m_ipc->publishEvent(QStringLiteral("prompts"), m_ipcEffectWatermark, {
@@ -854,8 +856,8 @@ bool AppCore::setupIpcHandler()
                         {QStringLiteral("prompt"), ipcPromptJson()},
                     });
                 }
-            });
-            connect(m_output, &OutputController::takeoverPromptClosed, this, [this](quint64 requestId) {
+            }));
+            m_nativeConns.push_back(m_output->takeoverPromptClosed.connectScoped(alive, [this](quint64 requestId) {
                 ++m_ipcEffectWatermark;
                 if (m_ipc) {
                     m_ipc->publishEvent(QStringLiteral("prompts"), m_ipcEffectWatermark, {
@@ -863,7 +865,7 @@ bool AppCore::setupIpcHandler()
                         {QStringLiteral("request_id"), static_cast<qint64>(requestId)},
                     });
                 }
-            });
+            }));
         }
     }
     m_ipcStateDir = AppPaths::stateDir(m_stores.profile(), true);
@@ -1660,10 +1662,10 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         || category == muzaiten::ipc::CommandCategory::PrivilegedPrompt
         || category == muzaiten::ipc::CommandCategory::Administrative);
 
-    auto finalizeReply = [self = QPointer<AppCore>(this), command, effectiveActor, effectiveCommandId,
+    auto finalizeReply = [self = this, alive = m_alive.token(), command, effectiveActor, effectiveCommandId,
                           hasCommandId, isMutating, useDedup, dedupKey, payloadHash, atEpoch,
                           queueRevBefore](QJsonObject reply, bool synchronous) -> QJsonObject {
-        if (!self) return reply;
+        if (!alive) return reply;
         const QString mintedPlayInstance = synchronous
             ? std::exchange(self->m_ipcMintedPlayInstanceId, {})
             : QString{};
@@ -1935,16 +1937,16 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             }
             m_pendingShutdownReplies.push_back(reply);
             if (!m_shutdownStarted) {
-                QMetaObject::invokeMethod(this, [this] { quit(); }, Qt::QueuedConnection);
+                muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] { quit(); });
             }
             return {};
         }
         if (!m_shutdownStarted) {
-            QMetaObject::invokeMethod(this, [this] { quit(); }, Qt::QueuedConnection);
+            muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] { quit(); });
         }
         return {
             {QStringLiteral("requested"), true},
-            {QStringLiteral("pid"), QCoreApplication::applicationPid()},
+            {QStringLiteral("pid"), static_cast<qint64>(::getpid())},
         };
     }
     if (command == QLatin1String("playback-timing")) {
@@ -2263,7 +2265,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
                 return error(QStringLiteral("Deferred IPC reply is unavailable"));
             }
             const QStringList requestedUnmanaged = unmanagedPaths;
-            admitLocalFiles(this, std::move(unmanagedPaths),
+            admitLocalFiles(m_alive.token(), std::move(unmanagedPaths),
                 [this, ipcCancel, deferred = std::move(deferred), error, commitQueueAdd,
                  applyTrackOverrides, resolved = std::move(resolved),
                  overridesBySlot = std::move(overridesBySlot),
@@ -2563,7 +2565,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             return error(QStringLiteral("Headless runtime has no desktop window to raise"),
                          QStringLiteral("headless-runtime"));
         }
-        QMetaObject::invokeMethod(this, [this]() { showWindow(); }, Qt::QueuedConnection);
+        muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this]() { showWindow(); });
         return status();
     }
     if (command == QLatin1String("play")) {
@@ -2833,7 +2835,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
                     const bool hasExpectedRevision = args.contains(QStringLiteral("revision"));
                     const qint64 expectedRevision = args.value(QStringLiteral("revision")).toInteger(-1);
                     const qsizetype requestedCount = requestedPaths.size();
-                    admitLocalFiles(this, std::move(unmanagedPaths),
+                    admitLocalFiles(m_alive.token(), std::move(unmanagedPaths),
                         [this, ipcCancel, deferred = std::move(deferred), error, enqueue, next, play, playIntent,
                          effectiveActor, hasExpectedRevision, expectedRevision, requestedCount,
                          resolved = std::move(resolved),
@@ -3148,8 +3150,8 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             return error(timeoutError);
         }
         const QString unavailable = QStringLiteral("unavailable-taste-seed");
-        DeferredRadioReply reply(this, m_ipc, QStringLiteral("radio"), unavailable,
-                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer);
+        DeferredRadioReply reply(m_loop, m_alive.token(), m_ipc, QStringLiteral("radio"), unavailable,
+                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer, &m_activeDeferredRadioDeadlines);
         if (reply.refusedDeferral()) {
             return error(QStringLiteral("Too many pending deferred replies on this connection"),
                          QStringLiteral("client-backpressure"));
@@ -3191,8 +3193,8 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         if (!parseDeferredRadioTimeoutMs(args, &timeoutMs, &timeoutError)) {
             return error(timeoutError);
         }
-        DeferredRadioReply reply(this, m_ipc, QStringLiteral("radio"), QStringLiteral("unknown-artist"),
-                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer);
+        DeferredRadioReply reply(m_loop, m_alive.token(), m_ipc, QStringLiteral("radio"), QStringLiteral("unknown-artist"),
+                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer, &m_activeDeferredRadioDeadlines);
         if (reply.refusedDeferral()) {
             return error(QStringLiteral("Too many pending deferred replies on this connection"),
                          QStringLiteral("client-backpressure"));
@@ -3211,8 +3213,8 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         if (!parseDeferredRadioTimeoutMs(args, &timeoutMs, &timeoutError)) {
             return error(timeoutError);
         }
-        DeferredRadioReply reply(this, m_ipc, QStringLiteral("mix"), QStringLiteral("empty-pool"),
-                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer);
+        DeferredRadioReply reply(m_loop, m_alive.token(), m_ipc, QStringLiteral("mix"), QStringLiteral("empty-pool"),
+                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer, &m_activeDeferredRadioDeadlines);
         if (reply.refusedDeferral()) {
             return error(QStringLiteral("Too many pending deferred replies on this connection"),
                          QStringLiteral("client-backpressure"));

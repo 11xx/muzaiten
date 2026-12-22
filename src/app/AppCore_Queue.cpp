@@ -805,20 +805,21 @@ bool AppCore::startRadio(const QStringList &requestedSeedPaths, bool preserveQue
 void AppCore::startRadioWork(std::function<void()> work, std::function<void()> finished)
 {
     if (m_shutdownStarted) return;
-    auto *worker = QThread::create([work = std::move(work)] {
+    const std::uint64_t workerId = ++m_nextRadioWorkerId;
+    auto *loop = m_loop;
+    const auto alive = m_alive.token();
+    m_radioWorkers.emplace(workerId, std::jthread([this, loop, alive, workerId, work = std::move(work), finished = std::move(finished)]() mutable {
         try { work(); }
         catch (...) { /* The preparation result remains unavailable. */ }
-    });
-    worker->setObjectName(QStringLiteral("muzaiten-radio"));
-    m_radioWorkers.insert(worker);
-    connect(worker, &QThread::finished, this, [this, worker, finished = std::move(finished)] {
-        worker->wait();
-        m_radioWorkers.remove(worker);
-        if (!m_shutdownStarted && finished) finished();
-        if (m_radioWorkers.isEmpty()) emit radioWorkersIdle();
-    });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
-    worker->start();
+        muzaiten::native::postGuarded(*loop, alive, [this, workerId, finished = std::move(finished)]() mutable {
+            if (auto it = m_radioWorkers.find(workerId); it != m_radioWorkers.end()) {
+                if (it->second.joinable()) it->second.join();
+                m_radioWorkers.erase(it);
+            }
+            if (!m_shutdownStarted && finished) finished();
+            if (m_radioWorkers.empty()) radioWorkersIdle();
+        });
+    }));
 }
 
 template <typename Result, typename Prepare, typename Finish>
@@ -1279,8 +1280,8 @@ void AppCore::setRadioStartPreparing(bool preparing)
         return;
     }
     m_radioLoading = loading;
-    emit radioLoadingChanged(loading);
-    if (m_player && m_player->radioActive()) emit dynamicQueueStateChanged();
+    radioLoadingChanged(loading);
+    if (m_player && m_player->radioActive()) dynamicQueueStateChanged();
 }
 
 QString AppCore::radioPickReason(const QString &path) const
@@ -1575,16 +1576,17 @@ bool AppCore::setTrackFlagForSong(const Track &track, const QString &flag, bool 
     EditRadioAnnotations edit{key, nowEpochMs(), {}};
     edit.values.emplace_back(std::move(recordingId), on);
 
-    QEventLoop loop;
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
     bool committed = false;
     bool finished = false;
     const auto command = CoreCommand{muzaiten::native::randomUuidV4(), std::move(edit), {}};
     const auto sent = m_catalogueOwner->submit(m_alive.token(), command, [&](CoreResult<CoreCommandOutcome> outcome) {
         committed = outcome.has_value();
         finished = true;
-        loop.quit();
     });
-    if (sent && !finished) loop.exec();
+    if (sent) {
+        while (!finished) loop.runOnce(50);
+    }
     if (committed && changedPaths) *changedPaths = QStringList{track.path};
     return committed;
 }
@@ -1631,16 +1633,17 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
                 }
             }
         }
-        QEventLoop loop;
+        auto &loop = muzaiten::native::EventLoop::requireCurrent();
         bool committed = false;
         bool finished = false;
         const auto command = CoreCommand{muzaiten::native::randomUuidV4(), std::move(edit), {}};
         const auto sent = m_catalogueOwner->submit(m_alive.token(), command, [&](CoreResult<CoreCommandOutcome> outcome) {
             committed = outcome.has_value();
             finished = true;
-            loop.quit();
         });
-        if (sent && !finished) loop.exec();
+        if (sent) {
+            while (!finished) loop.runOnce(50);
+        }
         if (committed && changedPaths) *changedPaths = paths.isEmpty() ? QStringList{trackPath} : paths;
         return committed;
     }
@@ -1879,7 +1882,8 @@ void AppCore::submitFlagBatchChunk(std::shared_ptr<FlagBatchRun> run)
     if (!sent) {
         if (sent.error().code == CoreErrorCode::Busy && run->busyRetries < 40) {
             ++run->busyRetries;
-            QTimer::singleShot(10, this, [this, run = std::move(run)]() mutable {
+            m_loop->scheduleAfter(std::chrono::milliseconds(10), [this, alive = m_alive.token(), run = std::move(run)]() mutable {
+                if (!alive) return;
                 submitFlagBatchChunk(std::move(run));
             });
             return;
@@ -2999,7 +3003,7 @@ bool AppCore::setQueueAutoplaySource(const QString &source, QString *error)
             if (m_extensions) m_extensions->closeCatalogue(m_dynamicQueueOwner);
         }
     }
-    emit dynamicQueueStateChanged();
+    dynamicQueueStateChanged();
     if (queueAutoplay() && m_player && !m_player->radioActive()) {
         maybeTopUpDynamicQueue(m_player->queueIndex());
     }
@@ -3015,7 +3019,7 @@ void AppCore::startRadioAutoplay()
 {
     ++m_playbackIntent;
     m_radioAutoplay = true;
-    emit queueAutoplayChanged(true);
+    queueAutoplayChanged(true);
 }
 
 void AppCore::endRadioAutoplay()
@@ -3023,7 +3027,7 @@ void AppCore::endRadioAutoplay()
     if (!m_radioAutoplay) return;
     ++m_playbackIntent;
     m_radioAutoplay.reset();
-    emit queueAutoplayChanged(queueAutoplay());
+    queueAutoplayChanged(queueAutoplay());
 }
 
 void AppCore::setQueueAutoplay(bool enabled)
@@ -3037,7 +3041,7 @@ void AppCore::setQueueAutoplay(bool enabled)
         if (m_state)
             m_state->setSetting(QStringLiteral("queue.autoplay"), enabled ? QStringLiteral("1") : QStringLiteral("0"));
     }
-    emit queueAutoplayChanged(enabled);
+    queueAutoplayChanged(enabled);
     if (m_player && m_player->radioActive() && m_radioSession) installRadioProvider(true);
     if (enabled && m_player) {
         maybeTopUpRadioQueue();
@@ -3065,8 +3069,8 @@ void AppCore::installDynamicQueueContinuation(DynamicQueueContinuation continuat
         }
     }
     m_dynamicQueueContinuation = std::move(continuation);
-    emit dynamicQueueStateChanged();
-    QTimer::singleShot(0, this, [this] { maybeTopUpDynamicQueue(m_player->queueIndex()); });
+    dynamicQueueStateChanged();
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] { maybeTopUpDynamicQueue(m_player->queueIndex()); });
 }
 
 int AppCore::lastFiniteOccurrenceIndex(const DynamicQueueContinuation &continuation) const
@@ -3118,7 +3122,7 @@ void AppCore::clearDynamicQueueContinuation()
         m_dynamicQueueContinuation.reset();
         if (m_extensions && !m_settingDynamicQueue) m_extensions->closeCatalogue(m_dynamicQueueOwner);
     }
-    if (changed) emit dynamicQueueStateChanged();
+    if (changed) dynamicQueueStateChanged();
 }
 
 bool AppCore::automaticAdvanceAllowed() const
@@ -3188,7 +3192,7 @@ void AppCore::requestQueueContinuation(bool automatic)
                                       tailTrack.queueOccurrenceId, tailTrack.path, automatic,
                                       m_playbackIntent, m_queueAutoplaySourcePref, resolved.origin, true,
                                       m_dynamicQueueContinuation->continuationId, m_transportIntent};
-        emit dynamicQueueStateChanged();
+        dynamicQueueStateChanged();
         if (!acceptQueueRequest(request)) return finishQueueRequest(request);
         requestCataloguePage(request);
         return;
@@ -3199,7 +3203,7 @@ void AppCore::requestQueueContinuation(bool automatic)
     m_queueRequest = QueueRequest{request, m_player->queueRevision(), tailTrack.queueOccurrenceId,
                                   seed.queueOccurrenceId, seed.path, automatic,
                                   m_playbackIntent, m_queueAutoplaySourcePref, resolved.origin, false, 0, m_transportIntent};
-    emit dynamicQueueStateChanged();
+    dynamicQueueStateChanged();
     if (!acceptQueueRequest(request)) return finishQueueRequest(request);
     if (resolved.continueServiceRadio || !resolved.extensionId.isEmpty()) {
         requestServiceRecommendations(seed, request);
@@ -3264,9 +3268,9 @@ void AppCore::finishQueueRequest(quint64 request)
     const bool superseded = m_queueRequest->automatic
         && (m_queueRequest->intent != m_playbackIntent || m_queueRequest->transportIntent != m_transportIntent);
     m_queueRequest.reset();
-    emit dynamicQueueStateChanged();
+    dynamicQueueStateChanged();
     if (superseded && !m_shutdownStarted)
-        QTimer::singleShot(0, this, [this] { maybeTopUpDynamicQueue(m_player->queueIndex()); });
+        muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] { maybeTopUpDynamicQueue(m_player->queueIndex()); });
 }
 
 QStringList AppCore::appendContinuation(QVector<Track> tracks, bool generated, int insertAt)
@@ -3374,10 +3378,10 @@ QJsonObject AppCore::installServiceRadio(QVector<Track> tracks, QString seedPath
         m_dynamicQueueContinuation = std::move(cursor);
     }
     startRadioAutoplay();
-    emit dynamicQueueStateChanged();
+    dynamicQueueStateChanged();
     receipt.insert(QStringLiteral("status"), ipcStatus());
     receipt.insert(QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision()));
-    QTimer::singleShot(0, this, [this] { maybeTopUpDynamicQueue(m_player->queueIndex()); });
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] { maybeTopUpDynamicQueue(m_player->queueIndex()); });
     return receipt;
 }
 
@@ -3396,7 +3400,7 @@ QJsonObject AppCore::startServiceRadioQueue(const ExtensionCatalogue::Session &s
             m_exhaustedSeed = tail;
             m_exhaustedOrigin = QStringLiteral("extension:") + session.extension;
         }
-        emit dynamicQueueStateChanged();
+        dynamicQueueStateChanged();
         receipt.insert(QStringLiteral("status"), ipcStatus());
     }
     return receipt;
@@ -3429,9 +3433,9 @@ void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
             ? routing->artworkConnection(route)
             : QString{};
     }
-    const QPointer<AppCore> guard(this);
-    auto done = [guard, request, initialSession, targetExtension, targetConnectionId](Async::Result<ExtensionRadioPage> result) {
-        if (!guard) return;
+    const auto alive = m_alive.token();
+    auto done = [guard = this, alive, request, initialSession, targetExtension, targetConnectionId](Async::Result<ExtensionRadioPage> result) {
+        if (!alive) return;
         const auto finish = muzaiten::native::makeScopeGuard([&] { guard->finishQueueRequest(request); });
         if (!guard->acceptQueueRequest(request) || !result.ok() || !result.value) return;
         const auto &queue = guard->m_player->queue();
@@ -3509,9 +3513,9 @@ void AppCore::requestCataloguePage(quint64 request)
     else if (!cont.search.isNull()) query = ExtensionCatalogue::Search{cont.search, cont.nextCursor};
     else if (!cont.destination.isEmpty()) query = Browse{cont.destination, cont.nextCursor};
     else return finishQueueRequest(request);
-    const QPointer<AppCore> guard(this);
-    auto deliver = [guard, request, cont](Async::Result<Result> reply) {
-        if (!guard) return;
+    const auto alive = m_alive.token();
+    auto deliver = [guard = this, alive, request, cont](Async::Result<Result> reply) {
+        if (!alive) return;
         const auto finish = muzaiten::native::makeScopeGuard([&] { guard->finishQueueRequest(request); });
         if (!guard->m_queueRequest || guard->m_queueRequest->id != request || guard->m_shutdownStarted
             || !guard->m_dynamicQueueContinuation
@@ -3634,9 +3638,9 @@ void AppCore::requestCataloguePage(quint64 request)
             guard->m_extensions->closeCatalogue(guard->m_dynamicQueueOwner);
         }
         if (follow || (automatic && finite && next.isNull())) {
-            QTimer::singleShot(0, guard, [guard, follow, contId = cont.continuationId, next, automatic,
+            muzaiten::native::postGuarded(*guard->m_loop, alive, [guard, follow, contId = cont.continuationId, next, automatic,
                                           revision = guard->m_player->queueRevision()] {
-                if (!guard || guard->m_shutdownStarted) return;
+                if (guard->m_shutdownStarted) return;
                 if (follow) {
                     if (guard->m_dynamicQueueContinuation
                         && guard->m_dynamicQueueContinuation->continuationId == contId

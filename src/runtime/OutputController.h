@@ -5,28 +5,32 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 
-#include <QHash>
-#include <QObject>
 #include "native/EventLoop.h"
 #include "native/Signal.h"
-#include <QTimer>
-#include <vector>
 
+#include <QHash>
 #include <functional>
 #include <optional>
+#include <thread>
+#include <vector>
 
 class DirectDeviceResolver;
 
 // Owns output routing and exclusive-device policy on the player's runtime thread.
-class OutputController final : public QObject {
-    Q_OBJECT
-
+class OutputController final {
 public:
     using ProfileSaver = std::function<bool(const PlaybackProfile &, QString *error)>;
     using Clock = std::function<qint64()>;
 
     OutputController(PlayerCore *player, PlaybackBackend *backend,
-                     DirectDeviceResolver *directDevices, QObject *parent = nullptr);
+                     DirectDeviceResolver *directDevices);
+    ~OutputController();
+
+    OutputController(const OutputController &) = delete;
+    OutputController &operator=(const OutputController &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
     void setProfileSaver(ProfileSaver saver);
     void setClock(Clock clock);
     void setPromptTimeoutMs(qint64 timeoutMs);
@@ -46,7 +50,6 @@ public:
     bool pollPromptDeadline();
     PlayerCore::PlaybackStartPlan playbackStartPlan(const Track &track) const;
 
-public slots:
     void applyProfile(const PlaybackProfile &profile, const QString &manuallyReleasedHw = {},
                       int previousSinkNodeId = -1);
     void attemptDeviceTakeover();
@@ -60,18 +63,16 @@ public slots:
     void invalidatePendingTransport();
     void shutdown();
 
-signals:
-    void profileChanged(PlaybackProfile profile);
-    void notice(QString message, int durationMs);
-    void takeoverPromptChanged(quint64 requestId, QString deviceLabel, int secondsRemaining);
-    void runtimePromptOpened(muzaiten::RuntimePrompt prompt);
-    void takeoverPromptClosed(quint64 requestId);
-    void deviceActionsChanged(bool canRelease, bool canTakeOver);
-    void outputStatusChanged(OutputStatus status);
-    void sharedEndpointsReady(quint64 requestId, QVector<OutputEndpoint> endpoints,
-                              bool supported, OutputStatus status);
+    muzaiten::native::Signal<PlaybackProfile> profileChanged;
+    muzaiten::native::Signal<QString, int> notice;
+    muzaiten::native::Signal<quint64, QString, int> takeoverPromptChanged;
+    muzaiten::native::Signal<muzaiten::RuntimePrompt> runtimePromptOpened;
+    muzaiten::native::Signal<quint64> takeoverPromptClosed;
+    muzaiten::native::Signal<bool, bool> deviceActionsChanged;
+    muzaiten::native::Signal<OutputStatus> outputStatusChanged;
+    muzaiten::native::Signal<quint64, QVector<OutputEndpoint>, bool, OutputStatus> sharedEndpointsReady;
     // Restored output starts do not create a second listen/scrobble session.
-    void playbackResumed(Track track, qint64 positionMs, bool playing);
+    muzaiten::native::Signal<Track, qint64, bool> playbackResumed;
 
 private:
     enum class ResumePhase { PendingStart, Settling };
@@ -89,6 +90,7 @@ private:
         ResumePhase phase = ResumePhase::PendingStart;
     };
 
+    void assertOwner() const;
     qint64 monotonicNowMs() const;
     QString promptNoticeText() const;
     void saveProfile();
@@ -113,6 +115,8 @@ private:
     bool releaseTakenOverDsdDevice();
     void releaseDsdDeviceForPcmTrack(const Track &track);
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    std::thread::id m_ownerTid{};
     PlayerCore *m_player;
     PlaybackBackend *m_backend;
     DirectDeviceResolver *m_directDevices;
@@ -120,8 +124,8 @@ private:
     Clock m_clock;
     PlaybackProfile m_profile;
     QString m_profileSaveError;
-    QTimer m_promptTimer;
-    QTimer m_releaseTimer;
+    muzaiten::native::NativeTimer m_promptTimer;
+    muzaiten::native::NativeTimer m_releaseTimer;
     bool m_frontendAvailable = false;
     bool m_frontendSeen = false;
     bool m_shuttingDown = false;

@@ -1,6 +1,5 @@
 #include "playback/GStreamerPlaybackBackend.h"
 #include "core/PlaybackTiming.h"
-#include "core/QtEventLoopBridge.h"
 #include "core/StartupTiming.h"
 #include "core/ThreadGuard.h"
 #include "native/Fs.h"
@@ -15,7 +14,6 @@
 #include "playback/PlaybackRedaction.h"
 #include "playback/SilentOutput.h"
 
-#include <QCoreApplication>
 #include <QtGlobal>
 
 #include <gst/audio/audio.h>
@@ -369,7 +367,7 @@ void GStreamerPlaybackBackend::GraphCallbacks::observeBuffer(const Ref &graph, G
 }
 
 GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_ownerThreadId(std::this_thread::get_id())
     , m_openingTimer(*m_loop)
     , m_pollTimer(*m_loop)
@@ -3101,7 +3099,7 @@ bool GStreamerPlaybackBackend::configureSink()
         if (m_nativeNodeName.isEmpty()) {
             static int instances = 0;
             m_nativeNodeName = QStringLiteral("muzaiten-output-%1-%2")
-                                   .arg(QCoreApplication::applicationPid())
+                                   .arg(static_cast<qint64>(::getpid()))
                                    .arg(++instances);
         }
         GstStructure *props = gst_structure_new("props", "node.name", G_TYPE_STRING,

@@ -6,9 +6,9 @@
 #include "ipc/IpcSocket.h"
 #include "ipc/PortableReply.h"
 #include "musicdata/PortableInput.h"
+#include "native/EventLoop.h"
 #include "native/Sockets.h"
 
-#include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
 
@@ -68,7 +68,8 @@ QJsonObject request(muzaiten::native::UnixClientSocket &socket, const char *verb
 
 QJsonObject offline(const HistoryPath &selected, ImportPortable input)
 {
-    QEventLoop loop;
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     QJsonObject reply;
     const auto finish = [&](const CoreResult<PortableImportOutcome> &result) {
         reply = result ? IpcSocket::portableReceipt(*result) : IpcSocket::portableError(result.error());
@@ -88,7 +89,7 @@ QJsonObject offline(const HistoryPath &selected, ImportPortable input)
             owner.close([&] { loop.quit(); });
         }
     });
-    loop.exec();
+    loop.run();
     return reply;
 }
 
@@ -211,7 +212,8 @@ int runPortableExport(QStringList arguments, bool json)
         && socket.lastError() != muzaiten::native::SocketError::Refused)
         return printResult(IpcSocket::portableError({CoreErrorCode::Storage, socket.lastErrorString()}), json);
 
-    QEventLoop loop;
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     QJsonObject reply;
     DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
         const auto finish = [&](const CoreResult<PairedCut> &result) {
@@ -222,7 +224,7 @@ int runPortableExport(QStringList arguments, bool json)
         const auto submitted = owner.submit({}, std::move(output), finish);
         if (!submitted) finish(std::unexpected(submitted.error()));
     });
-    loop.exec();
+    loop.run();
     return printResult(reply, json);
 }
 
@@ -263,7 +265,8 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
         && socket.lastError() != muzaiten::native::SocketError::Refused)
         return printResult(IpcSocket::portableError({CoreErrorCode::Storage, socket.lastErrorString()}), json);
 
-    QEventLoop loop;
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     QJsonObject reply;
     DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
         const auto close = [&](QJsonObject result) {
@@ -280,7 +283,7 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
         });
         if (!sent) close(IpcSocket::portableError(sent.error()));
     });
-    loop.exec();
+    loop.run();
     return printResult(reply, json);
 }
 

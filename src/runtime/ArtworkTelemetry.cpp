@@ -3,7 +3,6 @@
 #include "native/Crypto.h"
 #include "native/Fs.h"
 
-#include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
 
@@ -33,7 +32,19 @@ QString fallbackStateDir()
     return QString::fromStdString((std::filesystem::temp_directory_path(ec) / "muzaiten-state").string());
 }
 
+std::atomic<bool> gProcessDebugTelemetryEnabled{false};
+
 } // namespace
+
+void ArtworkTelemetry::setProcessDebugTelemetryEnabled(bool enabled) noexcept
+{
+    gProcessDebugTelemetryEnabled.store(enabled, std::memory_order_release);
+}
+
+bool ArtworkTelemetry::processDebugTelemetryEnabled() noexcept
+{
+    return gProcessDebugTelemetryEnabled.load(std::memory_order_acquire);
+}
 
 ArtworkTelemetry::ArtworkTelemetry()
     : m_sessionId(QString::fromStdString(muzaiten::native::randomHex(8)))
@@ -69,15 +80,8 @@ void ArtworkTelemetry::configureFromEnvironment(const QString &stateDir)
     if (envVal == QLatin1String("1") || envVal == QLatin1String("true") || envVal == QLatin1String("yes")) {
         envEnabled = true;
     }
-    if (!envEnabled && QCoreApplication::instance() != nullptr) {
-        if (QCoreApplication::instance()->property("muzaiten.debugTelemetry").toBool()) {
-            envEnabled = true;
-        } else {
-            const QStringList args = QCoreApplication::arguments();
-            if (args.contains(QStringLiteral("--debug-telemetry"))) {
-                envEnabled = true;
-            }
-        }
+    if (!envEnabled && processDebugTelemetryEnabled()) {
+        envEnabled = true;
     }
     if (envEnabled) {
         setEnabled(true);

@@ -45,15 +45,15 @@ bool openSignInUrl(const QString &url)
 }
 
 // Headless equivalent of a frontend sign-in driver over CoreClient/ExtensionHost.
-class SignInDriver final : public QObject {
+class SignInDriver final {
 public:
     explicit SignInDriver(CoreClient &client, ExtensionHost *host) : m_client(client)
     {
-        connect(&m_client, &CoreClient::extensionsChanged, this, [this] {
+        m_extConn = m_client.extensionsChanged.connectScoped(m_alive.token(), [this] {
             if (!m_owner.isEmpty()) refresh();
         });
         if (host) {
-            m_signInConn = host->signInChanged.connectScoped([this](const QString &id) {
+            m_signInConn = host->signInChanged.connectScoped(m_alive.token(), [this](const QString &id) {
                 if (!m_owner.isEmpty() && id == m_extension) refresh();
             });
         }
@@ -73,7 +73,7 @@ public:
         m_owner = QUuid::createUuid().toString(QUuid::Id128);
         m_view = {};
         std::optional<bool> started;
-        m_client.queryValue(this, [id, ref, owner = m_owner](AppCore &core) {
+        m_client.queryValue(m_alive.token(), [id, ref, owner = m_owner](AppCore &core) {
             return core.extensionHost() && core.extensionHost()->beginSignIn(id, ref, owner);
         }, [this, owner = m_owner, &started](Async::Result<bool> result) {
             started = result.ok() && *result.value;
@@ -118,7 +118,7 @@ public:
         const QString ticket = m_view.prompt->ticket;
         const QString id = m_extension;
         const QString owner = m_owner;
-        m_client.queryValue(this, [id, owner, ticket](AppCore &core) {
+        m_client.queryValue(m_alive.token(), [id, owner, ticket](AppCore &core) {
             auto *host = core.extensionHost();
             return host ? host->prepareSignInLaunch(id, owner, ticket) : std::shared_ptr<ExtensionSignIn::Launch>{};
         }, [this, id, owner, ticket](Async::Result<std::shared_ptr<ExtensionSignIn::Launch>> result) {
@@ -138,7 +138,7 @@ public:
         if (m_owner.isEmpty()) return;
         if (m_querying) { m_dirty = true; return; }
         m_querying = true;
-        m_client.queryValue(this, [id = m_extension, owner = m_owner](AppCore &core) {
+        m_client.queryValue(m_alive.token(), [id = m_extension, owner = m_owner](AppCore &core) {
             return core.extensionHost() ? core.extensionHost()->signInView(id, owner) : ExtensionSignIn::View{};
         }, [this, owner = m_owner](Async::Result<ExtensionSignIn::View> result) {
             m_querying = false;
@@ -160,6 +160,8 @@ private:
     ExtensionSignIn::View m_view;
     bool m_querying = false;
     bool m_dirty = false;
+    muzaiten::native::AliveGuard m_alive;
+    muzaiten::native::ScopedConnection m_extConn;
     muzaiten::native::ScopedConnection m_signInConn;
 };
 
@@ -275,7 +277,8 @@ private slots:
         const auto id = u"fixture.auth"_s;
         QVERIFY(fixture.add(id, u"confirm"_s));
         QVERIFY(fixture.start());
-        QSignalSpy notices(&fixture.runtime.host(), &RuntimeHost::notice);
+        QStringList notices;
+        auto noticeConn = fixture.runtime.host().notice.connectScoped([&](const QString &msg, int) { notices.push_back(msg); });
         Track queued;
         queued.path = fixture.root.filePath(u"synthetic-track.flac"_s);
         queued.title = u"Queued before sign-in"_s;
@@ -307,7 +310,7 @@ private slots:
         QCOMPARE(fixture.runtime.client().player()->queue().front().path, queued.path);
         QVERIFY(!fixture.checks().contains(u"unexpected-answer"_s));
         QVERIFY(fixture.launches().isEmpty());
-        for (const auto &notice : notices) QVERIFY(!protectedValue(notice.front().toString()));
+        for (const auto &notice : notices) QVERIFY(!protectedValue(notice));
         QVERIFY(fixture.cleanDiagnostics());
     }
 

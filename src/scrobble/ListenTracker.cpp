@@ -1,6 +1,6 @@
 #include "scrobble/ListenTracker.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "native/Json.h"
 
 #include <algorithm>
@@ -39,7 +39,7 @@ bool parseStrictIntegralRange(const muzaiten::native::Json &obj, std::string_vie
 } // namespace
 
 ListenTracker::ListenTracker(muzaiten::native::EventLoop *loop)
-    : m_progressTimer(loop != nullptr ? *loop : muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_progressTimer(loop != nullptr ? *loop : muzaiten::native::EventLoop::requireCurrent())
 {
     m_progressTimer.setInterval(1000);
     m_progressTimer.onTimeout([this]() { checkListenProgress(); });

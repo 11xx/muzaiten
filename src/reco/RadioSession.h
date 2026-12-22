@@ -21,7 +21,7 @@
 // Sequencing is the hard part — a deterministic top-1 queue feels dead — so
 // picks are a weighted-random draw among the top-scoring candidates, subject to
 // hard constraints (artist/album throttling, no repeats) that are enforced
-// before scoring rather than as score terms. Not a QObject: PlayerCore's
+// before scoring rather than as score terms. Plain C++ value object: PlayerCore's
 // provider closure calls it on the main thread. Not thread-safe.
 class RadioSession final {
 public:

@@ -132,8 +132,7 @@ bool awaitScan(RuntimeFixture &fixture, const QString &root)
 {
     bool finished = false;
     bool succeeded = false;
-    QObject scope;
-    QObject::connect(&fixture.client(), &CoreClient::scanFinished, &scope, [&](const ScanOutcome &outcome) {
+    auto conn = fixture.client().scanFinished.connectScoped([&](const ScanOutcome &outcome) {
         if (outcome.background) return;
         finished = true;
         succeeded = outcome.error.isEmpty() && !outcome.canceled;

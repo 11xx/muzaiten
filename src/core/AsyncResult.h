@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QMetaType>
 #include <QString>
 #include <QVector>
 #include <QtTypes>
@@ -96,4 +95,3 @@ private:
 };
 }
 
-Q_DECLARE_METATYPE(Async::Error)

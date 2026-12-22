@@ -1,9 +1,6 @@
 #include "playback/GStreamerInit.h"
 
-#include "core/NativePoolQt.h"
 #include "core/StartupTiming.h"
-
-#include <QObject>
 
 #include <gst/gst.h>
 
@@ -22,7 +19,8 @@ namespace GStreamerInit {
 namespace {
 
 struct Waiter {
-    std::shared_ptr<muzaiten::native_qt::TargetGuard> guard;
+    muzaiten::native::EventLoop *loop = nullptr;
+    muzaiten::native::AliveToken guard;
     std::function<void()> callback;
 };
 
@@ -55,7 +53,9 @@ void initialize(State &s)
     }
     s.cv.notify_all();
     for (auto &waiter : pending) {
-        muzaiten::native_qt::postToTarget(waiter.guard, std::move(waiter.callback));
+        if (waiter.loop != nullptr && waiter.guard.alive() && waiter.callback) {
+            muzaiten::native::postGuarded(*waiter.loop, std::move(waiter.guard), std::move(waiter.callback));
+        }
     }
 }
 
@@ -95,26 +95,25 @@ bool isReady()
     return state().ready.load(std::memory_order_acquire);
 }
 
-void whenReady(QObject *context, std::function<void()> ready)
+void whenReady(muzaiten::native::EventLoop &loop, muzaiten::native::AliveToken guard, std::function<void()> ready)
 {
     begin();
     auto &s = state();
     if (s.ready.load(std::memory_order_acquire)) {
-        ready();
+        if (guard.alive() && ready) ready();
         return;
     }
-    if (!context) {
+    if (!guard.alive()) {
         return;
     }
-    auto guard = muzaiten::native_qt::makeTargetGuard(context);
     {
         std::scoped_lock lock(s.mutex);
         if (!s.ready.load(std::memory_order_acquire)) {
-            s.waiters.push_back(Waiter{std::move(guard), std::move(ready)});
+            s.waiters.push_back(Waiter{&loop, std::move(guard), std::move(ready)});
             return;
         }
     }
-    ready();
+    if (guard.alive() && ready) ready();
 }
 
 } // namespace GStreamerInit

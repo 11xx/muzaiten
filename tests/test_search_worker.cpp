@@ -3,7 +3,7 @@
 #include "db/Database.h"
 #include "db/SqlUtil.h"
 #include "search/IndexCache.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "search/SearchWorker.h"
 
 #include <QCoreApplication>
@@ -49,7 +49,7 @@ class WorkerObserver : public QObject {
 public:
     explicit WorkerObserver(SearchWorker *worker)
     {
-        auto *loop = &muzaiten::core::currentOrQtBridgedEventLoop();
+        auto *loop = &muzaiten::native::EventLoop::requireCurrent();
         const auto token = m_alive.token();
         m_conns.push_back(worker->cacheDecision.connectScoped(token, [this, loop, token](QString reason, qint64 rev) {
             muzaiten::native::postGuarded(*loop, token, [this, reason = std::move(reason), rev]() {

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QMetaType>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -68,6 +67,3 @@ struct Playlist {
     QString coreId, ordering;
 };
 
-Q_DECLARE_METATYPE(PlaylistItem)
-Q_DECLARE_METATYPE(Playlist)
-Q_DECLARE_METATYPE(QVector<PlaylistItem>)

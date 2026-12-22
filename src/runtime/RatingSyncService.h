@@ -6,8 +6,8 @@
 #include "extensions/ServiceRouting.h"
 
 #include "scanner/RatingTagSyncWorker.h"
-#include <QObject>
 #include "native/EventLoop.h"
+#include "native/Signal.h"
 #include "native/ThreadPool.h"
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +17,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <QPointer>
 #include <set>
 #include <string>
 #include <vector>
@@ -25,7 +24,6 @@
 class Database;
 class CoreRatingWorker;
 class PlayerCore;
-class QThread;
 namespace muzaiten::domain { class DomainCoordinator; }
 
 struct RatingChange {
@@ -37,7 +35,6 @@ struct RatingChange {
     QString sourceSurface;
     QString annotation = {};
 };
-Q_DECLARE_METATYPE(RatingChange)
 
 struct RatingEditAck {
     QString error, edit, file, recording;
@@ -45,12 +42,16 @@ struct RatingEditAck {
     std::vector<std::string> revisions = {};
 };
 
-class RatingSyncService final : public QObject {
-    Q_OBJECT
+class RatingSyncService final {
 public:
     RatingSyncService(StoreFile databasePath, Database &database, PlayerCore &player,
-                      QObject *parent = nullptr, bool isolated = false);
-    ~RatingSyncService() override;
+                      bool isolated = false);
+    ~RatingSyncService();
+
+    RatingSyncService(const RatingSyncService &) = delete;
+    RatingSyncService &operator=(const RatingSyncService &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
     bool running() const;
     // Completed passes of the Core rating publication worker.
     std::uint64_t publicationPasses() const;
@@ -128,15 +129,15 @@ public:
     void schedulePending();
     void setLocalSource(bool local);
     void shutdown();
-signals:
-    void ratingChanged(QString path, int effectiveRating, bool hasUserRating);
-    void ratingEvent(RatingChange value);
-    void albumRatingChanged();
-    void progress(int checked, int total);
-    void finished(RatingTagSyncSummary summary, QString error);
-    void queueChanged();
-    void notice(QString message, int timeoutMs);
-    void stopped(bool clean);
+    muzaiten::native::Signal<QString, int, bool> ratingChanged;
+    muzaiten::native::Signal<RatingChange> ratingEvent;
+    muzaiten::native::Signal<> albumRatingChanged;
+    muzaiten::native::Signal<int, int> progress;
+    muzaiten::native::Signal<RatingTagSyncSummary, QString> finished;
+    muzaiten::native::Signal<> queueChanged;
+    muzaiten::native::Signal<QString, int> notice;
+    muzaiten::native::Signal<bool> stopped;
+
 private:
     struct PreparedRating;
     struct LocalRatingAttempt;
@@ -164,13 +165,15 @@ private:
     void pumpFlushQueue();
     void maybeEmitStopped();
     bool hasCoreOwner() const noexcept { return m_coreOwner != nullptr && m_coreOwnerAlive.alive(); }
+    muzaiten::native::EventLoop *m_loop = nullptr;
     const bool m_isolated;
     muzaiten::domain::DomainCoordinator *m_coreOwner = nullptr;
     muzaiten::native::AliveToken m_coreOwnerAlive;
     StoreFile m_databasePath;
     Database &m_database;
     PlayerCore &m_player;
-    CoreRatingWorker *m_publication = nullptr;
+    std::unique_ptr<CoreRatingWorker> m_publication;
+    std::vector<muzaiten::native::ScopedConnection> m_publicationConns;
     muzaiten::native::ThreadPool m_coreReadPool{1, "mzt-rating-sync"};
     int m_activeCoreReads = 0;
     std::size_t m_activeCoreCommits = 0;

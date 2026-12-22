@@ -661,12 +661,12 @@ void AppCore::patchAdmittedExtensionTrack(const ExtensionAdmission &admission)
         m_player->patchExtensionIdentity(*admission.owner, *admission.track.localCatalogue, admission.track.extensionListingId);
 }
 
-void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, LocalFileAdmissionReply reply,
+void AppCore::admitExtensionTracks(muzaiten::native::AliveToken requester, QVector<Track> tracks, LocalFileAdmissionReply reply,
     std::function<bool()> cancelled)
 {
     using namespace muzaiten::domain;
     using namespace muzaiten::musicdata;
-    const QPointer<QObject> interest(requester ? requester : this);
+    const muzaiten::native::AliveToken interest = requester.valid() ? std::move(requester) : m_alive.token();
     auto failImmediate = [interest, &reply](const QString &message) {
         if (interest && reply) reply({{}, message});
     };
@@ -689,7 +689,7 @@ void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, Lo
         qsizetype next = 0;
         std::function<bool()> cancelled;
         LocalFileAdmissionReply reply;
-        QPointer<QObject> interest;
+        muzaiten::native::AliveToken interest;
         std::optional<DomainRequest> activeRequest;
         muzaiten::native::ScopedConnection cancelWatcher;
         ~State() {
@@ -796,11 +796,11 @@ void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, Lo
     (*step)();
 }
 
-void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAdmissionReply reply,
+void AppCore::admitLocalFiles(muzaiten::native::AliveToken requester, QStringList paths, LocalFileAdmissionReply reply,
     std::function<bool()> cancelled)
 {
     using namespace muzaiten::domain;
-    const QPointer<QObject> interest(requester ? requester : this);
+    const muzaiten::native::AliveToken interest = requester.valid() ? std::move(requester) : m_alive.token();
     auto failImmediate = [interest, &reply](const QString &message) {
         if (interest && reply) reply({{}, message});
     };
@@ -888,9 +888,10 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
         LocalCatalogue::applyActivePreference(track, ActivePreference{pref.state, pref.value});
     };
 
-    auto targetGuard = muzaiten::native_qt::makeTargetGuard(this);
+    auto *loop = m_loop;
+    const auto life = m_alive.token();
     muzaiten::native::ThreadPool::global().submitDetached(
-        [this, targetGuard = std::move(targetGuard), life = QPointer(this), corePath, enabledRoots, prepared,
+        [this, loop, life, corePath, enabledRoots, prepared,
          isCancelled, readWitness, applyPersonalRating,
          finishRequest = std::move(finishRequest)]() mutable {
         std::optional<CoreStore> core;
@@ -989,9 +990,9 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
         }
 
         core.reset();
-        muzaiten::native_qt::postToTarget(targetGuard, [this, life, corePath, prepared, isCancelled,
-                                                        applyPersonalRating,
-                                                        finishRequest = std::move(finishRequest)]() mutable {
+        muzaiten::native::postGuarded(*loop, life, [this, life, corePath, prepared, isCancelled,
+                                                    applyPersonalRating,
+                                                    finishRequest = std::move(finishRequest)]() mutable {
             if (!life) return;
             if (m_shutdownStarted || !m_catalogueOwner || isCancelled()) {
                 finishRequest({{}, QStringLiteral("Ad-hoc file admission cancelled")});
@@ -1074,7 +1075,7 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
                     });
                 if (!sent) {
                     if (sent.error().code == CoreErrorCode::Busy && busyRetries < 40) {
-                        QTimer::singleShot(15, this, [life, index, busyRetries, pump] {
+                        m_loop->scheduleAfter(std::chrono::milliseconds(15), [life, index, busyRetries, pump] {
                             if (!life) {
                                 *pump = {};
                                 return;
@@ -2004,7 +2005,8 @@ void AppCore::scheduleExtensionQueueBackfill(int delayMs)
 {
     if (m_shutdownStarted || !m_extensions || !m_player || m_extensionBackfillScheduled) return;
     m_extensionBackfillScheduled = true;
-    QTimer::singleShot(std::max(0, delayMs), this, [this]() {
+    m_loop->scheduleAfter(std::chrono::milliseconds(std::max(0, delayMs)), [this, alive = m_alive.token()]() {
+        if (!alive) return;
         m_extensionBackfillScheduled = false;
         pumpExtensionQueueBackfill();
     });
@@ -2112,12 +2114,13 @@ void AppCore::pumpExtensionQueueBackfill()
     }
     const QString extId = chosen->extensionId;
     const QString connId = connIt.value().id;
-    const QPointer<AppCore> guard(this);
+    const auto alive = m_alive.token();
 
     m_extensions->requestCatalogue(m_extensionBackfillOwner, extId, connIt.value(),
         Detail{queryRef, queryKind, {}, isRelease ? 200 : 1},
-        [guard, extId, connId, attemptKeys, queryRef, isRelease](Async::Result<ExtensionCatalogue::Result> reply) {
-            if (!guard || guard->m_shutdownStarted) return;
+        [this, alive, extId, connId, attemptKeys, queryRef, isRelease](Async::Result<ExtensionCatalogue::Result> reply) {
+            if (!alive || m_shutdownStarted) return;
+            AppCore *guard = this;
             guard->m_extensionBackfillInFlight = false;
             for (const QString &key : attemptKeys) {
                 guard->m_extensionBackfillInFlightKeys.remove(key);
@@ -2277,11 +2280,12 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
         if (desiredFeedback == QLatin1String("clear") && knownRemote.isEmpty()) return;
     }
 
-    const QPointer<AppCore> guard(this);
+    const auto alive = m_alive.token();
     m_extensions->sendTrackFeedback(extId, itemKey, desiredFeedback,
-        [guard, extId, itemKey, targetConnectionId, usesConnections, cacheKey, desiredFeedback, desiredState]
+        [this, alive, extId, itemKey, targetConnectionId, usesConnections, cacheKey, desiredFeedback, desiredState]
         (Async::Result<ExtensionTrackFeedbackResult> res) {
-            if (!guard || guard->m_shutdownStarted) return;
+            if (!alive || m_shutdownStarted) return;
+            AppCore *guard = this;
             if (res.ok()) {
                 if (guard->m_syncedServiceFeedback.size() >= 4000) {
                     guard->m_syncedServiceFeedback.clear();
@@ -2305,8 +2309,8 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
                         return;
                     }
                     guard->m_extensions->sendTrackFeedback(extId, itemKey, QStringLiteral("clear"),
-                        [guard, cacheKey](Async::Result<ExtensionTrackFeedbackResult> clearRes) {
-                            if (guard && !guard->m_shutdownStarted && clearRes.ok()) {
+                        [guard, alive, cacheKey](Async::Result<ExtensionTrackFeedbackResult> clearRes) {
+                            if (alive && !guard->m_shutdownStarted && clearRes.ok()) {
                                 if (guard->m_syncedServiceFeedback.size() >= 4000) {
                                     guard->m_syncedServiceFeedback.clear();
                                 }
@@ -2377,7 +2381,7 @@ muzaiten::runtime::SourceDecisions AppCore::playbackSources(const muzaiten::runt
     const muzaiten::runtime::SourceAvailability &availability,
     const muzaiten::runtime::SourcePreferences &preferences) const
 {
-    Q_ASSERT(thread() == QThread::currentThread());
+    Q_ASSERT(m_ownerTid == std::this_thread::get_id());
     const auto index = m_catalogueOwner ? m_catalogueOwner->sourceIndex() : nullptr;
     return muzaiten::runtime::decideSources(index, window, availability, preferences);
 }
@@ -2385,7 +2389,7 @@ muzaiten::runtime::SourceDecisions AppCore::playbackSources(const muzaiten::runt
 muzaiten::runtime::SourceAvailability AppCore::serviceAvailability(const muzaiten::runtime::SourceWindow &window,
     muzaiten::runtime::SourceAvailability base) const
 {
-    Q_ASSERT(thread() == QThread::currentThread());
+    Q_ASSERT(m_ownerTid == std::this_thread::get_id());
     const auto index = m_catalogueOwner ? m_catalogueOwner->sourceIndex() : nullptr;
     const auto routing = serviceRouting();
     return muzaiten::runtime::populateServiceAvailability(index, window, *routing, std::move(base));
@@ -2394,7 +2398,7 @@ muzaiten::runtime::SourceAvailability AppCore::serviceAvailability(const muzaite
 muzaiten::runtime::SourceDecisions AppCore::playbackSources(const muzaiten::runtime::SourceWindow &window,
     const muzaiten::runtime::SourcePreferences &preferences) const
 {
-    Q_ASSERT(thread() == QThread::currentThread());
+    Q_ASSERT(m_ownerTid == std::this_thread::get_id());
     const auto index = m_catalogueOwner ? m_catalogueOwner->sourceIndex() : nullptr;
     const auto availability = muzaiten::runtime::populateServiceAvailability(index, window, *serviceRouting());
     return muzaiten::runtime::decideSources(index, window, availability, preferences);

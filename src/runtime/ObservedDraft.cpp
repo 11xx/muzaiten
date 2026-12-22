@@ -283,7 +283,7 @@ void QueueSession::beginGeneratedBatch(const QString &via, bool newRun)
     }
     if (newRun && !m_autoplayRun.isEmpty()) {
         m_autoplayRun.clear();
-        emit autoplayRunChanged();
+        autoplayRunChanged();
     }
 }
 
@@ -292,7 +292,7 @@ void QueueSession::resetAutoplayRun()
     m_autoplayVia.clear();
     if (!m_autoplayRun.isEmpty()) {
         m_autoplayRun.clear();
-        emit autoplayRunChanged();
+        autoplayRunChanged();
     }
 }
 
@@ -351,7 +351,7 @@ void QueueSession::markGenerated(const QStringList &ids)
         for (const auto &id : ids) {
             if (!id.isEmpty()) m_generatedProvenance.insert(id, {via, m_autoplayRun});
         }
-        if (runChanged) emit autoplayRunChanged();
+        if (runChanged) autoplayRunChanged();
     }
 }
 
@@ -410,7 +410,7 @@ void QueueSession::linkObserved(const QJsonObject &record, const QStringList &oc
     draft.insert("order"_L1, idsOf(queue));
     m_observed = draft;
     saveObservedQueue();
-    emit sourceChanged();
+    sourceChanged();
 }
 
 QString QueueSession::appendObservedPage(const ObservedPlaylists &store, const QString &id, const QString &revision,
@@ -486,7 +486,7 @@ QString QueueSession::appendObservedPage(const ObservedPlaylists &store, const Q
             scheduleQueueStateSave();
         } else markDetours(addedIds);
     } else if (hasObservedLink()) markDetours(addedIds);
-    emit playlistItemsChanged();
+    playlistItemsChanged();
     return accepted;
 }
 
@@ -567,7 +567,7 @@ void QueueSession::saveObservedQueue()
     syncObservedQueue();
     if (m_observed == m_savedObserved) return;
     if (save(m_state, u"queue.observed"_s, m_observed)) m_savedObserved = m_observed;
-    else emit failed(u"Could not save the linked queue draft"_s);
+    else failed(u"Could not save the linked queue draft"_s);
 }
 
 void QueueSession::restoreObservedQueue()
@@ -606,11 +606,11 @@ bool QueueSession::detachObservedQueue()
     const auto key = draftKey(observedId());
     if (version(draft) == version(draft.value("base"_L1).toObject()) && !draft.contains("undo"_L1)) draft = {};
     if (!save(m_state, key, draft) || !m_state.removeSetting(u"queue.observed"_s)) {
-        emit failed(u"Could not save the playlist draft"_s);
+        failed(u"Could not save the playlist draft"_s);
         return false;
     }
     m_observed = m_savedObserved = {};
-    emit sourceChanged();
+    sourceChanged();
     return true;
 }
 
@@ -719,7 +719,7 @@ QJsonObject QueueSession::observedDiff(const ObservedPlaylists &store, const Obj
         if (!canFollow || args["observation"_L1] != latest) return stale();
         const auto saved = store.follow(target, current["revision"_L1].toString(), latest, &reason);
         if (saved.isEmpty()) return error(reason, u"playlist-error"_s);
-        emit playlistItemsChanged();
+        playlistItemsChanged();
         if (!save(m_state, draftKey(target), {})) return error(u"Playlist updated. Reload the draft."_s);
         return observedDiff(store, {{"id"_L1, target}}, actor);
     }
@@ -764,7 +764,7 @@ QJsonObject QueueSession::observedDiff(const ObservedPlaylists &store, const Obj
         const auto saved = action == "fork"_L1 ? store.fork(name, result, &reason)
             : store.commit(target, base["revision"_L1].toString(), result, &reason, resultTitle);
         if (saved.isEmpty()) return error(reason, u"playlist-error"_s);
-        emit playlistItemsChanged();
+        playlistItemsChanged();
         if (action == "fork"_L1) return saved;
         rebind(draft, result, saved["items"_L1].toArray());
         draft.insert("base"_L1, saved);

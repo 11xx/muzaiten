@@ -63,9 +63,9 @@ private slots:
         FakeAudioGraph graph;
         graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
         graph.readDelayMs = 100;
-        QObject context;
+        muzaiten::native::AliveGuard context;
         std::optional<AudioDeviceControl::Snapshot> answer;
-        AudioDeviceControl::readSnapshot(&context, [&answer](const AudioDeviceControl::Snapshot &graph) {
+        AudioDeviceControl::readSnapshot(context.token(), [&answer](const AudioDeviceControl::Snapshot &graph) {
             answer = graph;
         });
         QVERIFY(!answer);
@@ -79,10 +79,10 @@ private slots:
         QCOMPARE(graph.dumps, 1);
 
         // No answer reaches a caller that is gone.
-        auto *gone = new QObject;
+        auto gone = std::make_unique<muzaiten::native::AliveGuard>();
         bool answered = false;
-        AudioDeviceControl::readSnapshot(gone, [&answered](const AudioDeviceControl::Snapshot &) { answered = true; });
-        delete gone;
+        AudioDeviceControl::readSnapshot(gone->token(), [&answered](const AudioDeviceControl::Snapshot &) { answered = true; });
+        gone.reset();
         QTest::qWait(250);
         QVERIFY(!answered);
     }
@@ -111,11 +111,11 @@ private slots:
         QVERIFY(fixture.replaced().dumpAsync);
 
         writeTool("#!/bin/sh\nsleep 0.3\ncat <<'JSON'\n" + graphJson + "\nJSON\n");
-        QObject context;
+        muzaiten::native::AliveGuard context;
         std::optional<AudioDeviceControl::Snapshot> answer;
         QElapsedTimer clock;
         clock.start();
-        fixture.replaced().dumpAsync(&context, [&answer](std::optional<QByteArray> out) {
+        fixture.replaced().dumpAsync(context.token(), [&answer](std::optional<QByteArray> out) {
             answer = AudioDeviceControl::Snapshot{out ? QJsonDocument::fromJson(*out).array() : QJsonArray()};
         });
         QVERIFY(clock.elapsed() < 200);
@@ -126,7 +126,7 @@ private slots:
         writeTool("#!/bin/sh\nexec sleep 30\n");
         answer.reset();
         clock.restart();
-        fixture.replaced().dumpAsync(&context, [&answer](std::optional<QByteArray> out) {
+        fixture.replaced().dumpAsync(context.token(), [&answer](std::optional<QByteArray> out) {
             answer = AudioDeviceControl::Snapshot{out ? QJsonDocument::fromJson(*out).array() : QJsonArray()};
         });
         QVERIFY(clock.elapsed() < 200);
@@ -137,10 +137,10 @@ private slots:
         // gets no answer; the process is killed and released after it exits.
         writeTool("#!/bin/sh\nsleep 1\necho '[]'\n");
         bool answered = false;
-        auto *leaving = new QObject;
-        fixture.replaced().dumpAsync(leaving, [&answered](std::optional<QByteArray>) { answered = true; });
+        auto leaving = std::make_unique<muzaiten::native::AliveGuard>();
+        fixture.replaced().dumpAsync(leaving->token(), [&answered](std::optional<QByteArray>) { answered = true; });
         clock.restart();
-        delete leaving;
+        leaving.reset();
         QVERIFY(clock.elapsed() < 200);
         QTest::qWait(1500);
         QVERIFY(!answered);
@@ -148,13 +148,12 @@ private slots:
         // A timed-out read whose answer ends its caller: the caller's
         // destruction does not wait for the killed process either.
         writeTool("#!/bin/sh\nexec sleep 30\n");
-        auto *ending = new QObject;
+        auto ending = std::make_unique<muzaiten::native::AliveGuard>();
         qint64 deleteMs = -1;
-        fixture.replaced().dumpAsync(ending, [&ending, &deleteMs](std::optional<QByteArray>) {
+        fixture.replaced().dumpAsync(ending->token(), [&ending, &deleteMs](std::optional<QByteArray>) {
             QElapsedTimer deleting;
             deleting.start();
-            delete ending;
-            ending = nullptr;
+            ending.reset();
             deleteMs = deleting.elapsed();
         });
         QTRY_VERIFY_WITH_TIMEOUT(ending == nullptr, 6000);
@@ -220,7 +219,7 @@ private slots:
         graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
         graph.readDelayMs = 20;
         std::optional<AudioDeviceControl::Snapshot> answer;
-        AudioDeviceControl::readSnapshot(nullptr, [&answer](const AudioDeviceControl::Snapshot &snap) {
+        AudioDeviceControl::readSnapshot({}, [&answer](const AudioDeviceControl::Snapshot &snap) {
             answer = snap;
         });
         QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 2000);
@@ -228,7 +227,7 @@ private slots:
 
         // Cached snapshot path with null context must also deliver.
         std::optional<AudioDeviceControl::Snapshot> cachedAnswer;
-        AudioDeviceControl::readSnapshot(nullptr, [&cachedAnswer](const AudioDeviceControl::Snapshot &snap) {
+        AudioDeviceControl::readSnapshot({}, [&cachedAnswer](const AudioDeviceControl::Snapshot &snap) {
             cachedAnswer = snap;
         });
         QTRY_VERIFY_WITH_TIMEOUT(cachedAnswer.has_value(), 2000);

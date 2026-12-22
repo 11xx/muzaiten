@@ -1,6 +1,6 @@
 #include "ipc/RuntimeIpcClient.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "ipc/IpcSocket.h"
 #include "native/Crypto.h"
 #include "native/Sockets.h"
@@ -24,7 +24,7 @@ RuntimeIpcClient::RuntimeIpcClient(muzaiten::native::EventLoop *loop)
 }
 
 RuntimeIpcClient::RuntimeIpcClient(Options options, muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_options(std::move(options))
 {
     ensurePersistentIdentity();

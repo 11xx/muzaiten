@@ -14,14 +14,14 @@
 #include "app/LegacyConversion.h"
 #include "app/LegacySource.h"
 #include "core/ConsoleWriter.h"
-#include "core/NativePoolQt.h"
 #include "native/Crypto.h"
 #include "native/Deadline.h"
+#include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Log.h"
 #include "native/Process.h"
 #include "native/ScopeGuard.h"
-#include <QPointer>
+#include "native/ThreadPool.h"
 #include <cstring>
 
 #include "app/AppPaths.h"
@@ -97,13 +97,9 @@
 #include "scrobble/HistoryWriter.h"
 #include "db/SettingsMirror.h"
 
-#include <QCoreApplication>
-#include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
-#include <QThread>
-#include <QTimer>
 
 #include <algorithm>
 #include <ranges>

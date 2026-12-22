@@ -3,7 +3,7 @@
 #include "scrobble/BackfillParse.h"
 
 #include "core/FoldKey.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Log.h"
 
@@ -61,7 +61,7 @@ bool ScrobbleBackfill::clearCompletedMarker(ListenHistoryStore &history, const Q
 }
 
 ScrobbleBackfill::ScrobbleBackfill(muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_timer(*m_loop)
 {
     m_timer.setSingleShot(true);

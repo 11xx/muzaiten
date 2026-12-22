@@ -8,7 +8,6 @@
 #include "player/PlayerCore.h"
 
 #include <QJsonObject>
-#include <QMetaType>
 
 struct RowRef {
     Async::Revision queueRevision = 0;
@@ -113,6 +112,3 @@ struct PlayerSnapshot {
     std::optional<muzaiten::RuntimePrompt> activePrompt;
 };
 
-Q_DECLARE_METATYPE(RowRef)
-Q_DECLARE_METATYPE(QueueSnapshot)
-Q_DECLARE_METATYPE(PlayerSnapshot)

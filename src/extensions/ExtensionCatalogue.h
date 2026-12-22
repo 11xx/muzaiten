@@ -265,4 +265,3 @@ struct Update {
     std::optional<Result> accumulated = {};
 };
 }
-Q_DECLARE_METATYPE(ExtensionCatalogue::Update)

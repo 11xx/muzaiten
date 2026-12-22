@@ -1,7 +1,6 @@
 #include "extensions/ExtensionProcess.h"
 #include "extensions/ExtensionSecrets.h"
 #include "core/PlaybackTiming.h"
-#include "core/QtEventLoopBridge.h"
 #include "core/Version.h"
 #include "native/Crypto.h"
 #include "native/EventLoop.h"
@@ -315,7 +314,7 @@ struct ExtensionProcess::RunState {
 ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QString state,
                                    QString cache, std::shared_ptr<ExtensionDiagnostics> diagnostics,
                                    QJsonObject effectiveSettings, muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop()),
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent()),
       m_manifest(std::move(manifest)), m_data(std::move(data)),
       m_state(std::move(state)), m_cache(std::move(cache)), m_timer(*m_loop),
       m_diagnostics(std::move(diagnostics))

@@ -2680,7 +2680,7 @@ bool Database::setSetting(const QString &key, const QString &value)
 }
 
 void Database::persistSetting(const QString &key, const QString &value,
-                              QObject *context, std::function<void(bool, QString)> done)
+                              muzaiten::native::AliveToken guard, std::function<void(bool, QString)> done)
 {
     if (!m_settingsMirror) {
         if (done) {
@@ -2688,7 +2688,7 @@ void Database::persistSetting(const QString &key, const QString &value,
         }
         return;
     }
-    m_settingsMirror->persistSetting(key, value, context, std::move(done));
+    m_settingsMirror->persistSetting(key, value, std::move(guard), std::move(done));
 }
 
 bool Database::removeSetting(const QString &key)

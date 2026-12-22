@@ -1055,7 +1055,7 @@ private slots:
         QObject flushed;
         bool finished = false;
         bool persisted = false;
-        db.settingsMirror()->flush(&flushed, [&](bool ok) { persisted = ok; finished = true; });
+        db.settingsMirror()->flush({}, [&](bool ok) { persisted = ok; finished = true; });
         QTRY_VERIFY(finished);
         QVERIFY(persisted);
 

@@ -1,6 +1,6 @@
 #include "scrobble/HistoryWriter.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "native/SqliteDb.h"
 
 #include <exception>
@@ -74,7 +74,7 @@ public:
          StoreFile path, StoreFile bridgedDeliveries, muzaiten::native::EventLoop *loop)
         : owner(ownerPtr)
         , ownerAlive(std::move(aliveToken))
-        , ownerLoop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+        , ownerLoop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
         , filePath(std::move(path))
         , bridgedPath(std::move(bridgedDeliveries))
     {

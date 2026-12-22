@@ -264,7 +264,7 @@ private slots:
         QVERIFY(core.startArtistRadio(artistName(2), start.hooks()));
         // The preparation has read its snapshot and finished; its completion
         // waits for the event loop.
-        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
         QVERIFY(!start.outcome);
         removeArtist(core, tracks, artistName(2));
         QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
@@ -294,7 +294,7 @@ private slots:
         const Track seed = tracks.at(9);
 
         QVERIFY(core.startRadio(seed.path));
-        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
         QVERIFY(core.m_radioSession == nullptr);
         QCOMPARE(core.database()->markTracksMissing({seed.path}), 1);
         QCOMPARE(core.database()->removeMissingTracks(), 1);
@@ -345,12 +345,12 @@ private slots:
         RuntimeFixture runtime([] { return new FakePlayback; });
         bool preparationPending = false;
         QVERIFY2(runtime.start([&preparationPending](AppCore &value) {
-            preparationPending = value.m_radioSession == nullptr && !value.m_radioWorkers.isEmpty();
+            preparationPending = value.m_radioSession == nullptr && !value.m_radioWorkers.empty();
             value.stopRadio();
         }), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
         QVERIFY(preparationPending);
-        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
         QTest::qWait(50);
 
         QVERIFY(!core.player()->radioActive());
@@ -693,7 +693,7 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(!core.radioLoading(), 5000);
 
             gate.release();
-            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
             QTest::qWait(50);
 
             QVERIFY(!core.player()->radioActive());
@@ -721,7 +721,7 @@ private slots:
 
             socket.abort();
             gate.release();
-            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
             QTest::qWait(50);
 
             QVERIFY(!core.player()->radioActive());
@@ -762,7 +762,7 @@ private slots:
             QVERIFY(!core.radioLoading());
 
             gate.release();
-            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
             QTest::qWait(50);
 
             QVERIFY(!core.player()->radioActive());
@@ -803,7 +803,7 @@ private slots:
             const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
             QVERIFY(!reply.value(QStringLiteral("ok")).toBool());
             QCOMPARE(reply.value(QStringLiteral("error")).toString(), QStringLiteral("radio start timed out"));
-            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
             QTest::qWait(50);
 
             QVERIFY(!core.radioLoading());
@@ -874,9 +874,9 @@ private slots:
             QVERIFY(gate.waitArrived());
 
             bool foundBoundedTimer = false;
-            for (const QTimer *timer : core.findChildren<QTimer *>(Qt::FindDirectChildrenOnly)) {
-                if (timer->isActive() && timer->isSingleShot()
-                    && timer->interval() > 0 && timer->interval() <= 30000) {
+            for (const auto &[prepId, intervalMs] : core.m_activeDeferredRadioDeadlines) {
+                Q_UNUSED(prepId);
+                if (intervalMs > 0 && intervalMs <= 30000) {
                     foundBoundedTimer = true;
                     break;
                 }
@@ -926,7 +926,7 @@ private slots:
             const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
             QVERIFY(!reply.value(QStringLiteral("ok")).toBool());
             QCOMPARE(reply.value(QStringLiteral("error")).toString(), QStringLiteral("radio start timed out"));
-            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
             QTest::qWait(50);
 
             QVERIFY(!core.radioLoading());

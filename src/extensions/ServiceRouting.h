@@ -6,7 +6,6 @@
 #include "extensions/ExtensionTypes.h"
 
 #include <QHash>
-#include <QMetaType>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -287,4 +286,3 @@ Track::PersistedDisplayFields extensionFacingDisplayFields(
     const PublicMetadataCacheLookup &publicCacheLookup = {},
     const muzaiten::domain::CoreViewOptions *viewOptions = nullptr);
 
-Q_DECLARE_METATYPE(std::shared_ptr<const ServiceRoutingTable>)

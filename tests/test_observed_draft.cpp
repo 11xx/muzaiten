@@ -108,7 +108,7 @@ int main(int argc, char **argv)
         SettingsStore state(dir.filePath("state.sqlite"));
         CHECK(state.isOpen());
         PlayerCore player(new SilentBackend());
-        QueueSession session(player, db, playlists, state, nullptr);
+        QueueSession session(player, db, playlists, state);
         CHECK(session.loadQueueState());
         player.resetQueue({track("same"), track("same")}, 0);
         session.linkObserved(source, {"first", "second"});
@@ -146,7 +146,7 @@ int main(int argc, char **argv)
     SettingsStore state(dir.filePath("state.sqlite"));
     CHECK(state.isOpen());
     PlayerCore player(new SilentBackend());
-    QueueSession session(player, db, playlists, state, nullptr);
+    QueueSession session(player, db, playlists, state);
     CHECK(session.loadQueueState() && session.queueId() == queueId && session.observedId() == id);
     auto changes = session.observedDiff(store, {});
     CHECK(hunks(changes, "add", true).size() == 2 && hunks(changes, "add").size() == 1);
@@ -432,7 +432,7 @@ int main(int argc, char **argv)
         // Save and restore into a fresh PlayerCore + QueueSession.
         session.saveQueueState();
         PlayerCore restoredPlayer(new SilentBackend());
-        QueueSession restoredSession(restoredPlayer, db, playlists, state, nullptr);
+        QueueSession restoredSession(restoredPlayer, db, playlists, state);
         restoredSession.setServiceRoutingProvider([&] { return routing("c-fin", "stable-finite"); });
         CHECK(restoredSession.loadQueueState());
         CHECK(restoredSession.queueId() == finQueueId && restoredSession.observedId() == finId);
@@ -446,7 +446,7 @@ int main(int argc, char **argv)
 
         // Direct supplied-track add to an unlinked observed playlist draft (no queue row required).
         PlayerCore unlinkedPlayer(new SilentBackend());
-        QueueSession unlinkedSession(unlinkedPlayer, db, playlists, state, nullptr);
+        QueueSession unlinkedSession(unlinkedPlayer, db, playlists, state);
         unlinkedSession.setServiceRoutingProvider([&] { return routing("c-fin", "stable-finite"); });
         CHECK(unlinkedPlayer.queue().isEmpty());
         Object directPage = detail({row("base1", "ok1")}, false);

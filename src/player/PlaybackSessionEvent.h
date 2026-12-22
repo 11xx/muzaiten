@@ -3,7 +3,6 @@
 #include "player/MediaResolver.h"
 
 #include <QJsonObject>
-#include <QMetaType>
 #include <QString>
 
 struct PlaybackReportScope {
@@ -41,4 +40,3 @@ struct PlaybackSessionEvent {
     QString listenId;
     QJsonObject toJson() const;
 };
-Q_DECLARE_METATYPE(PlaybackSessionEvent)

@@ -8,7 +8,7 @@
 
 #include "core/AllocatorTuning.h"
 #include "core/AsyncResult.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "domain/CoreSql.h"
 #include "domain/GenerationLease.h"
 #include "domain/HistoryRecords.h"
@@ -737,7 +737,7 @@ struct DomainCoordinator::Lanes {
 
 DomainCoordinator::DomainCoordinator(HistoryPath path, DomainOpen mode, Ready ready,
                                      muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_frontendThread(std::this_thread::get_id())
     , lanes(std::make_unique<Lanes>(*m_loop))
     , selected(path)

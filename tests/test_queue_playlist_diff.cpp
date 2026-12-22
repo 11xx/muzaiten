@@ -164,7 +164,7 @@ private slots:
         }
 
         PlayerCore player(new StubPlaybackBackend());
-        QueueSession session(player, db, playlists, state, nullptr, /*legacyPlaylists=*/true);
+        QueueSession session(player, db, playlists, state, /*legacyPlaylists=*/true);
         QCOMPARE(session.playlistSyncMode(), PlaylistSyncMode::Staged);
 
         player.resetQueue(base, 0);

@@ -8,15 +8,14 @@
 // requested. Profile resolution only reads the path configuration.
 //
 // Per-category precedence (highest first):
-//   1. CLI flag:  --data-dir / --state-dir / --cache-dir / --config-dir
-//                 (stored as qApp properties muzaiten.{data,state,cache,config}Dir)
-//   2. env var:   MUZAITEN_DATA_DIR / MUZAITEN_STATE_DIR / MUZAITEN_CACHE_DIR / MUZAITEN_CONFIG_DIR
-//   3. combined root: --state-root flag (qApp property muzaiten.stateRoot) or
+//   1. CLI flag / env var: --data-dir / --state-dir / --cache-dir / --config-dir
+//                 (applied by ProfileArguments into MUZAITEN_{DATA,STATE,CACHE,CONFIG}_DIR)
+//   2. combined root: --state-root flag or
 //                 MUZAITEN_STATE_ROOT env -> <root>/{data,state,cache,config}
-//   4. dev shortcut: --dev-state flag (qApp property muzaiten.devState) or
+//   3. dev shortcut: --dev-state flag or
 //                 MUZAITEN_DEV_STATE env -> combined root = <cwd>/dev-state
-//   5. config:   [paths] values in muzaiten.conf (data, state, cache)
-//   6. default:  $XDG_<KIND>_HOME (or the spec fallback ~/.local/share, ~/.local/state,
+//   4. config:   [paths] values in muzaiten.conf (data, state, cache)
+//   5. default:  $XDG_<KIND>_HOME (or the spec fallback ~/.local/share, ~/.local/state,
 //                 ~/.cache, ~/.config) + /muzaiten
 namespace AppPaths {
 

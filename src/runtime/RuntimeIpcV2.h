@@ -20,9 +20,7 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
-#include <QObject>
 #include <QPair>
-#include <QPointer>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -33,7 +31,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <optional>
 #include <thread>
 
@@ -43,15 +40,11 @@ namespace muzaiten::domain { class CorePath; class CoreStore; }
 class ServiceRoutingTable;
 class AppCore;
 class LibraryReader;
-class QSocketNotifier;
-class QThread;
-class QTimer;
 
 // Hosts the runtime IPC v2 command surface, resident headless subsystems
 // (LibraryReader, SearchWorker, ArtworkCache), and per-client extension
 // catalogue routes on the AppCore runtime thread.
-class RuntimeIpcV2 final : public QObject {
-    Q_OBJECT
+class RuntimeIpcV2 final {
     friend class RuntimeIpcV2Test;
 
 public:
@@ -64,8 +57,13 @@ public:
         const AppCore *core = nullptr;
     };
 
-    explicit RuntimeIpcV2(AppCore &core, QObject *parent = nullptr);
-    ~RuntimeIpcV2() override;
+    explicit RuntimeIpcV2(AppCore &core);
+    ~RuntimeIpcV2();
+
+    RuntimeIpcV2(const RuntimeIpcV2 &) = delete;
+    RuntimeIpcV2 &operator=(const RuntimeIpcV2 &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     static constexpr int kProtocolVersion = 2;
     static QJsonArray v2Capabilities();
@@ -454,7 +452,7 @@ private:
     void resetArtworkEvidence();
     bool artworkProofCurrent(const PendingArtworkObservation &pending);
     void enqueuePostDeliveryArtworkSigning(ArtworkSignJob job);
-    void artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard);
+    void artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop, muzaiten::native::AliveToken guard);
     void releaseArtworkSignKey(const QString &dedupKey, bool markAccepted = false);
     void onSignedArtworkObservationReady(muzaiten::domain::AdmitArtworkObservation obs,
                                          QString dedupKey = {},
@@ -730,25 +728,26 @@ private:
     bool parseTracksOrPathsArg(const QJsonObject &args, QVector<Track> &out, QString &errOut) const;
 
     AppCore &m_core;
+    muzaiten::native::EventLoop *m_loop = nullptr;
     bool m_signalsWired = false;
     bool m_shuttingDown = false;
 
     enum class LibraryReadKind : int { Artists = 0, Albums = 1, Tracks = 2, TrackSource = 3 };
     struct LibraryReadSlot {
-        QPointer<QObject> context;
+        std::shared_ptr<muzaiten::native::AliveGuard> guard;
         Async::Revision revision = 0;
     };
-    std::pair<QObject *, Async::Revision> acquireLibraryReadSlot(LibraryReadKind kind);
+    std::pair<muzaiten::native::AliveToken, Async::Revision> acquireLibraryReadSlot(LibraryReadKind kind);
     void flushLibraryChanged();
     void scheduleIdleMemoryTrim();
     void performIdleMemoryTrim();
 
     // Headless LibraryReader (lazy).
-    LibraryReader *m_libraryReader = nullptr;
+    std::unique_ptr<LibraryReader> m_libraryReader;
     quint64 m_libraryRevision = 1;
     quint64 m_playlistsRevision = 1;
-    QTimer *m_libraryChangedTimer = nullptr;
-    QTimer *m_idleMemoryTrimTimer = nullptr;
+    muzaiten::native::NativeTimer m_libraryChangedTimer;
+    muzaiten::native::NativeTimer m_idleMemoryTrimTimer;
     bool m_libraryChangedPending = false;
     bool m_deferredSearchRebuildAfterScan = false;
     QHash<QPair<quint64, int>, LibraryReadSlot> m_libraryReadSlots;
@@ -770,8 +769,9 @@ private:
 
     // Pure Qt-free C++20 ArtworkStore (lazy).
     void deliverLocalArtworkChanges();
+    void removeLocalArtworkWatch();
     std::unique_ptr<muzaiten::artwork::ArtworkStore> m_artworkStore;
-    std::unique_ptr<QSocketNotifier> m_localArtworkNotifier;
+    int m_localArtworkFd = -1;
     quint64 m_artworkGeneration = 1;
     quint64 m_nextArtworkToken = 1;
     quint64 m_artworkTurn = 0;
@@ -788,8 +788,8 @@ private:
     QHash<quint64, ClientArtworkSyncState> m_artworkSyncClients;
     muzaiten::runtime::ArtworkTelemetry m_telemetry;
     QHash<quint64, ClientTelemetryState> m_clientTelemetryStates;
-    QTimer *m_artworkSyncDwellTimer = nullptr;
-    QTimer *m_artworkReadyCoalesceTimer = nullptr;
+    muzaiten::native::NativeTimer m_artworkSyncDwellTimer;
+    muzaiten::native::NativeTimer m_artworkReadyCoalesceTimer;
     bool m_flushingArtworkReadyQueues = false;
     std::optional<muzaiten::domain::CoreStore> m_artworkSyncCoreReader;
     QString m_artworkSyncCoreFilePath;
@@ -818,7 +818,7 @@ private:
     QSet<QString> m_inFlightArtworkSignKeys;
     QSet<QString> m_submittedArtworkSignKeys;
     std::deque<PendingArtworkObservation> m_pendingArtworkObservations;
-    QTimer *m_artworkObservationFlushTimer = nullptr;
+    muzaiten::native::NativeTimer m_artworkObservationFlushTimer;
     bool m_artworkObservationSubmitInFlight = false;
     bool m_artworkScanHoldbackOverride = false;
     std::string m_artworkSignerBinOverride;

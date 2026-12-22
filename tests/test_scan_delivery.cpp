@@ -7,10 +7,11 @@
 #include <vector>
 #define private public
 #include "runtime/ScanService.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "scanner/ScanPipeline.h"
 #include "app/AppCore.h"
 #undef private
+#include "NativeSignalSpy.h"
 #include "RuntimeFixture.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
@@ -18,7 +19,7 @@
 #include "db/SqlUtil.h"
 #include "FingerprintCursorFixture.h"
 #include "player/PlayerCore.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "scanner/ScanPipeline.h"
 #include "scanner/ScanDelivery.h"
 
@@ -77,8 +78,8 @@ private:
     ScanService *m_service = nullptr;
     QVector<ScanOutcome> m_outcomes;
     QStringList m_notices;
-    QMetaObject::Connection m_finishedConn;
-    QMetaObject::Connection m_noticeConn;
+    muzaiten::native::ScopedConnection m_finishedConn;
+    muzaiten::native::ScopedConnection m_noticeConn;
     QHash<QByteArray, std::optional<QByteArray>> m_previous;
 };
 
@@ -107,8 +108,8 @@ void ScanDeliveryTest::init()
 
 void ScanDeliveryTest::cleanup()
 {
-    QObject::disconnect(m_finishedConn);
-    QObject::disconnect(m_noticeConn);
+    m_finishedConn.disconnect();
+    m_noticeConn.disconnect();
     m_runtime.reset();
     m_core = nullptr;
     m_service = nullptr;
@@ -167,12 +168,12 @@ void ScanDeliveryTest::startObserver(bool holdFill)
 {
     m_outcomes.clear();
     m_notices.clear();
-    QObject::disconnect(m_finishedConn);
-    QObject::disconnect(m_noticeConn);
-    m_finishedConn = connect(&m_runtime->client(), &CoreClient::scanFinished, this, [this](const ScanOutcome &outcome) {
+    m_finishedConn.disconnect();
+    m_noticeConn.disconnect();
+    m_finishedConn = m_runtime->client().scanFinished.connectScoped([this](const ScanOutcome &outcome) {
         m_outcomes.append(outcome);
     });
-    m_noticeConn = connect(&m_runtime->host(), &RuntimeHost::notice, this, [this](const QString &message, int) {
+    m_noticeConn = m_runtime->host().notice.connectScoped([this](const QString &message, int) {
         if (!message.isEmpty()) m_notices.append(message);
     });
     m_runtime->client().post([holdFill](AppCore &core) {
@@ -217,7 +218,7 @@ void ScanDeliveryTest::scanKeepsTheRuntimeSelection()
     const QString music = m_state->filePath(QStringLiteral("Music"));
     const auto paths = writeAlbum(music, 1);
     QCOMPARE(paths.size(), 1);
-    QSignalSpy finished(m_service, &ScanService::finished);
+    muzaiten::test::NativeSignalSpy finished(m_service->finished);
     m_runtime->client().post([music](AppCore &core) { core.scanService()->startScan(music); });
     QTRY_VERIFY_WITH_TIMEOUT(!finished.isEmpty() && !m_service->running(), 10000);
     const auto outcome = finished.first().first().value<ScanOutcome>();
@@ -317,8 +318,7 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
         "CREATE TRIGGER fail_fill BEFORE UPDATE ON tracks "
         "BEGIN SELECT RAISE(ABORT, 'injected fill failure'); END").has_value());
     int fills = 0;
-    QObject observations;
-    connect(m_service, &ScanService::finished, &observations, [&](const ScanOutcome &outcome) {
+    auto fillConn = m_service->finished.connectScoped([&](const ScanOutcome &outcome) {
         if (outcome.background) ++fills;
     });
     ScanRoot queued;
@@ -381,8 +381,7 @@ void ScanDeliveryTest::cancelDuringFingerprintReadStartsNothing()
     auto gate = std::make_shared<QSemaphore>();
     auto entered = std::make_shared<std::atomic_bool>(false);
     const auto release = qScopeGuard([gate] { gate->release(); });
-    QObject observations;
-    const auto admission = connect(m_service, &ScanService::busyChanged, &observations, [&](bool active) {
+    auto admission = m_service->busyChanged.connectScoped([&](bool active) {
         if (!active || !m_service->m_scan) return;
         auto load = m_service->m_scan->m_options.loadFingerprints;
         m_service->m_scan->m_options.loadFingerprints = [load = std::move(load), gate, entered]() {
@@ -391,7 +390,7 @@ void ScanDeliveryTest::cancelDuringFingerprintReadStartsNothing()
                 return std::expected<QHash<QString, TrackFingerprint>, QString>(std::unexpected(QStringLiteral("Fingerprint fixture gate timed out")));
             return load();
         };
-    }, Qt::DirectConnection);
+    });
     m_runtime->client().post([root](AppCore &core) {
         core.scanService()->startScan(root);
         core.scanService()->cancel();
@@ -399,7 +398,7 @@ void ScanDeliveryTest::cancelDuringFingerprintReadStartsNothing()
     });
     QVERIFY(m_runtime->drain());
     QTRY_VERIFY(entered->load());
-    disconnect(admission);
+    admission.disconnect();
     QTRY_VERIFY(m_notices.contains(QStringLiteral("A scan is already running")));
     gate->release();
     QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 20000);
@@ -494,7 +493,7 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
         tagGate->release();
         if (transactionOpen) database->rollbackTransaction();
     });
-    connect(m_service, &ScanService::busyChanged, &observations, [&](bool active) {
+    auto busyConn = m_service->busyChanged.connectScoped([&](bool active) {
         if (!active || !m_service->m_scan) return;
         m_service->m_scan->enumeratedReady.connect(
                 [placeholdersSubmitted](const QVector<Track> &) { placeholdersSubmitted->store(true); });
@@ -502,11 +501,11 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
                 [tagGate, reading](qint64, qint64, qint64, const QString &phase) {
             if (phase == QStringLiteral("reading") && !reading->exchange(true)) tagGate->tryAcquire(1, 10000);
         });
-    }, Qt::DirectConnection);
+    });
     bool heldForTags = false;
     bool committedForTags = false;
     QStringList lockErrors;
-    connect(&m_runtime->client(), &CoreClient::scanProgress, &observations, [&](const ScanProgress &progress) {
+    auto progressConn = m_runtime->client().scanProgress.connectScoped([&](const ScanProgress &progress) {
         if (heldForTags || progress.phase != QStringLiteral("reading")) return;
         heldForTags = true;
         transactionOpen = database->beginTransaction();
@@ -582,17 +581,17 @@ void ScanDeliveryTest::cancelMarksNothingMissing()
     auto gate = std::make_shared<QSemaphore>();
     auto first = std::make_shared<std::atomic_bool>(true);
     const auto release = qScopeGuard([gate] { gate->release(); });
-    QObject observations;
-    connect(m_service, &ScanService::busyChanged, &observations, [&](bool active) {
+    muzaiten::native::AliveGuard observations;
+    auto busyConn = m_service->busyChanged.connectScoped([&](bool active) {
         if (!active || !m_service->m_scan) return;
         m_service->m_scan->enumeratedReady.connect(
                 [gate, first](const QVector<Track> &) {
             if (first->exchange(false)) gate->tryAcquire(1, 10000);
         });
-    }, Qt::DirectConnection);
-    auto placeConn = m_service->m_store->placeholdersCommitted.connectScoped([this, gate, &observations](quint64, qsizetype) {
+    });
+    auto placeConn = m_service->m_store->placeholdersCommitted.connectScoped([this, gate, tok = observations.token()](quint64, qsizetype) {
         m_runtime->client().post([](AppCore &core) { core.scanService()->cancel(); });
-        m_runtime->client().barrier(&observations, [gate] { gate->release(); });
+        m_runtime->client().barrier(tok, [gate] { gate->release(); });
     });
     submitRoots(database->enabledScanRoots());
     QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 20000);
@@ -634,10 +633,9 @@ void ScanDeliveryTest::viewsReceiveCommittedRows()
     ScanStore *store = m_service->m_store.get();
     qsizetype committed = 0;
     QStringList seen;
-    QObject observations;
     int libraryNotifications = 0;
-    connect(&m_runtime->client(), &CoreClient::libraryChanged, &observations, [&] { ++libraryNotifications; });
-    auto *obsLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    auto libConn = m_runtime->client().libraryChanged.connectScoped([&] { ++libraryNotifications; });
+    auto *obsLoop = &muzaiten::native::EventLoop::requireCurrent();
     muzaiten::native::AliveGuard obsAlive;
     auto pConn = store->placeholdersCommitted.connectScoped(obsAlive.token(), [&, obsLoop, tok = obsAlive.token()](quint64, qsizetype rows) {
         muzaiten::native::postGuarded(*obsLoop, tok, [&, rows]() {
@@ -688,7 +686,7 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     QVERIFY(db.saveScanRoot(ScanRoot{.path = root}));
     const int rootId = db.scanRoots().first().id;
 
-    QSignalSpy finished(m_service, &ScanService::finished);
+    muzaiten::test::NativeSignalSpy finished(m_service->finished);
     const auto scan = [&] {
         const auto previous = finished.size();
         m_runtime->client().post([](AppCore &core) { core.scanService()->scanEnabledSourceDirectories(); });
@@ -751,23 +749,22 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
         return rows;
     };
     QStringList receipts;
-    QSignalSpy libraryChanges(m_service, &ScanService::libraryChanged);
-    QSignalSpy playlistChanges(m_service, &ScanService::playlistsChanged);
-    QObject observations;
-    connect(m_service, &ScanService::tracksCommitted, &observations, [&] { receipts.append(QStringLiteral("tags")); });
-    connect(m_service, &ScanService::tracksMarkedMissing, &observations, [&](const QStringList &paths) {
+    muzaiten::test::NativeSignalSpy libraryChanges(m_service->libraryChanged);
+    muzaiten::test::NativeSignalSpy playlistChanges(m_service->playlistsChanged);
+    auto tagsConn = m_service->tracksCommitted.connectScoped([&](const QVector<Track> &) { receipts.append(QStringLiteral("tags")); });
+    auto missingConn = m_service->tracksMarkedMissing.connectScoped([&](const QStringList &paths) {
         QCOMPARE(paths, QStringList{target});
         QVERIFY(db.trackForPath(target).missing);
         QCOMPARE(playlists.items(playlist).first().status, PlaylistItemStatus::Missing);
         receipts.append(QStringLiteral("missing"));
     });
-    connect(m_service, &ScanService::tracksMarkedPresent, &observations, [&](const QStringList &paths) {
+    auto presentConn = m_service->tracksMarkedPresent.connectScoped([&](const QStringList &paths) {
         QCOMPARE(paths, QStringList{target});
         QVERIFY(!db.trackForPath(target).missing);
         QCOMPARE(playlists.items(playlist).first().status, PlaylistItemStatus::Matched);
         receipts.append(QStringLiteral("present"));
     });
-    connect(m_service, &ScanService::finished, &observations, [&](const ScanOutcome &outcome) {
+    auto finConn = m_service->finished.connectScoped([&](const ScanOutcome &outcome) {
         if (outcome.enumerationIncomplete) {
             QVERIFY(!db.scanRoots().first().lastError.isEmpty());
         }
@@ -1014,7 +1011,7 @@ private:
         });
     }
 
-    muzaiten::native::EventLoop *m_loop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    muzaiten::native::EventLoop *m_loop = &muzaiten::native::EventLoop::requireCurrent();
     bool stoppedState = false;
 };
 
@@ -1047,7 +1044,7 @@ void ScanDeliveryTest::nestedRootsShareOneScanRegardlessOfOrder()
     for (int index : std::as_const(selection))
         store.roots.append(configured[index]);
     ScanService service(std::move(selected), *m_core->settings());
-    QSignalSpy finished(&service, &ScanService::finished);
+    muzaiten::test::NativeSignalSpy finished(service.finished);
     const auto stop = qScopeGuard([&] {
         service.shutdown();
         if (!QTest::qWaitFor([&] { return service.idle(); }, 10000))
@@ -1075,10 +1072,10 @@ void ScanDeliveryTest::scanAndFillUseTheSelectedStore()
             QTest::qFail("The selected scan service did not stop", __FILE__, __LINE__);
         }
     });
-    connect(&service, &ScanService::finished, &service, [&](const ScanOutcome &) {
+    auto finConn = service.finished.connectScoped([&](const ScanOutcome &) {
         store.events.append(QStringLiteral("finished"));
     });
-    QSignalSpy finished(&service, &ScanService::finished);
+    muzaiten::test::NativeSignalSpy finished(service.finished);
     const auto scan = [&] {
         const auto previous = finished.size();
         service.scanEnabledSourceDirectories();
@@ -1176,9 +1173,9 @@ void ScanDeliveryTest::availabilityAndStampRefusalsAreReported()
     QVERIFY(db.saveScanRoot(ScanRoot{.path = root}));
     const QString target = paths.first();
     const QString aside = m_state->filePath(QStringLiteral("away.wav"));
-    QSignalSpy finished(m_service, &ScanService::finished);
-    QSignalSpy missing(m_service, &ScanService::tracksMarkedMissing);
-    QSignalSpy present(m_service, &ScanService::tracksMarkedPresent);
+    muzaiten::test::NativeSignalSpy finished(m_service->finished);
+    muzaiten::test::NativeSignalSpy missing(m_service->tracksMarkedMissing);
+    muzaiten::test::NativeSignalSpy present(m_service->tracksMarkedPresent);
     const auto scan = [&] {
         const auto previous = finished.size();
         m_runtime->client().post([](AppCore &core) { core.scanService()->scanEnabledSourceDirectories(); });
@@ -1228,14 +1225,13 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     auto &db = *m_core->database();
     auto &playlists = *m_core->playlistDatabase();
 
-    QSignalSpy finished(m_service, &ScanService::finished);
-    QSignalSpy missing(m_service, &ScanService::tracksMarkedMissing);
-    QSignalSpy present(m_service, &ScanService::tracksMarkedPresent);
-    QSignalSpy tags(m_service, &ScanService::tracksCommitted);
+    muzaiten::test::NativeSignalSpy finished(m_service->finished);
+    muzaiten::test::NativeSignalSpy missing(m_service->tracksMarkedMissing);
+    muzaiten::test::NativeSignalSpy present(m_service->tracksMarkedPresent);
+    muzaiten::test::NativeSignalSpy tags(m_service->tracksCommitted);
     QStringList receipts;
-    QObject observations;
-    connect(m_service, &ScanService::playlistsChanged, &observations, [&] { receipts.append(QStringLiteral("playlist")); });
-    connect(m_service, &ScanService::finished, &observations, [&] { receipts.append(QStringLiteral("finished")); });
+    auto plConn = m_service->playlistsChanged.connectScoped([&] { receipts.append(QStringLiteral("playlist")); });
+    auto finConn = m_service->finished.connectScoped([&](const ScanOutcome &) { receipts.append(QStringLiteral("finished")); });
     const auto scan = [&] {
         finished.clear();
         receipts.clear();

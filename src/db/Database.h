@@ -34,7 +34,7 @@
 #include "search/SearchRecord.h"
 
 class Database;
-class QObject;
+#include "native/EventLoop.h"
 class SettingsMirror;
 
 // One library track offered to the radio recommender (Stage 1). Deliberately
@@ -247,7 +247,7 @@ public:
     QStringList settingKeys(const QString &prefix) const;
     bool setSetting(const QString &key, const QString &value);
     void persistSetting(const QString &key, const QString &value,
-                        QObject *context = nullptr,
+                        muzaiten::native::AliveToken guard = {},
                         std::function<void(bool, QString)> done = {});
     bool removeSetting(const QString &key);
     std::vector<std::string> effectiveExcludedDirectories() const;

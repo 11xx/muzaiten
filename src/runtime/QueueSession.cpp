@@ -23,11 +23,9 @@
 
 #include "native/Crypto.h"
 
-#include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
-#include <QTimer>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -1551,15 +1549,15 @@ void QueueSession::hydrateListingIdentity(const CoreStore &core, const ServiceRo
 }
 
 QueueSession::QueueSession(PlayerCore &player, Database &database, PlaylistDatabase &playlists,
-                                       SettingsStore &state, QObject *parent, bool legacyPlaylists)
-    : QObject(parent), m_player(player), m_database(database), m_playlists(playlists),
+                           SettingsStore &state, bool legacyPlaylists)
+    : m_loop(&muzaiten::native::EventLoop::requireCurrent()), m_player(player), m_database(database), m_playlists(playlists),
       m_legacyPlaylists(legacyPlaylists), m_state(state),
-      m_saveTimer(new QTimer(this))
+      m_saveTimer(*m_loop)
 {
-    m_saveTimer->setSingleShot(true);
-    m_saveTimer->setInterval(500);
-    connect(m_saveTimer, &QTimer::timeout, this, &QueueSession::saveQueueState);
     const auto alive = m_alive.token();
+    m_saveTimer.setSingleShot(true);
+    m_saveTimer.setInterval(500);
+    m_saveTimer.onTimeout([this, alive] { if (alive.alive()) saveQueueState(); });
     m_nativeConns.push_back(m_player.queueChanged.connectScoped(alive, [this] { syncQueueIdentity(); }));
     m_nativeConns.push_back(m_player.queueReset.connectScoped(alive, [this] { syncQueueIdentity(); }));
     m_playlistSyncMode = m_state.setting(QStringLiteral("queue.playlistSyncMode")).trimmed() == QStringLiteral("live-mirror")
@@ -1741,20 +1739,27 @@ void QueueSession::serviceRoutingChanged()
     scheduleCoreSnapshotRefresh();
 }
 
+QueueSession::~QueueSession()
+{
+    m_alive.invalidate();
+    m_saveTimer.stop();
+}
+
 void QueueSession::stopRefreshing()
 {
     m_refreshStopped = true;
     m_coreSnapshotRefreshPending = false;
-    m_saveTimer->stop();
+    m_saveTimer.stop();
 }
 
 bool QueueSession::scheduleCoreSnapshotRefresh()
 {
     if (m_refreshStopped || !m_core || !m_restored) return false;
     if (!m_coreSnapshotRefreshPending) {
-        m_coreSnapshotRefreshPending = QMetaObject::invokeMethod(this, [this] {
+        m_coreSnapshotRefreshPending = true;
+        muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] {
             if (m_coreSnapshotRefreshPending) refreshCoreSnapshots();
-        }, Qt::QueuedConnection);
+        });
     }
     return m_coreSnapshotRefreshPending;
 }
@@ -1765,12 +1770,12 @@ void QueueSession::refreshCoreSnapshots()
     if (m_refreshStopped || !m_core) return;
     auto core = CoreStore::open(m_core->ratingCorePath());
     if (!core) {
-        emit failed(QString::fromStdString(core.error().detail));
+        failed(QString::fromStdString(core.error().detail));
         return;
     }
     const auto docs = core->savedQueues();
     if (!docs) {
-        emit failed(QString::fromStdString(docs.error().detail));
+        failed(QString::fromStdString(docs.error().detail));
         return;
     }
     const auto index = m_core->sourceIndex();
@@ -1839,7 +1844,7 @@ void QueueSession::refreshCoreSnapshots()
     ++m_coreSnapshotRefreshCount;
     auto root = QJsonObject{{QStringLiteral("saved"), saved}, {QStringLiteral("backlog"), autoRing},
         {QStringLiteral("radioBacklog"), radio}};
-    if (std::exchange(m_coreSnapshots, root) != root) emit snapshotsChanged();
+    if (std::exchange(m_coreSnapshots, root) != root) snapshotsChanged();
 }
 
 bool QueueSession::submitCore(muzaiten::domain::CoreCommand command, bool current)
@@ -1857,7 +1862,7 @@ bool QueueSession::submitCore(muzaiten::domain::CoreCommand command, bool curren
                 m_coreSaveFailed = true;
             }
         }
-        emit failed(QString::fromStdString(error.detail));
+        failed(QString::fromStdString(error.detail));
         if (current && error.code == CoreErrorCode::Busy && seq == m_coreSaveSeq) scheduleQueueStateSave();
     };
     const auto admitted = m_core->submit(m_alive.token(), std::move(command), [this, report, current, replacesCurrent, seq](auto result) {
@@ -2064,7 +2069,7 @@ void QueueSession::restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &
 
     m_autoplayRun = restoredRun;
     m_autoplayVia = restoredVia;
-    if (m_autoplayRun != previousRun) emit autoplayRunChanged();
+    if (m_autoplayRun != previousRun) autoplayRunChanged();
 }
 
 void QueueSession::writeGeneratedProvenance(QJsonObject &target, const QJsonArray &generated) const
@@ -2158,7 +2163,7 @@ void QueueSession::flushCoreQueue(std::function<void(bool)> done)
         done(true);
         return;
     }
-    m_saveTimer->stop();
+    m_saveTimer.stop();
     m_core->flush(m_alive.token(), [this, done = std::move(done)](bool drained) mutable {
         if (!drained) {
             done(false);
@@ -2316,13 +2321,13 @@ bool QueueSession::loadQueueState()
     if (m_core) {
         auto core = CoreStore::open(m_core->ratingCorePath());
         if (!core) {
-            emit failed(QString::fromStdString(core.error().detail));
+            failed(QString::fromStdString(core.error().detail));
             return false;
         }
         const auto current = core->currentQueue();
         StartupTiming::mark("queue_snapshot_read", bool(current));
         if (!current) {
-            emit failed(QString::fromStdString(current.error().detail));
+            failed(QString::fromStdString(current.error().detail));
             return false;
         }
         if (*current) {
@@ -2363,7 +2368,7 @@ bool QueueSession::loadQueueState()
             StartupTiming::mark("queue_model_inserted");
             if (m_extensionQueueRestored) m_extensionQueueRestored();
             for (const auto &track : m_player.queue()) m_knownCoreOccurrences.insert(track.queueOccurrenceId);
-            m_saveTimer->stop();
+            m_saveTimer.stop();
             m_savedStructureFingerprint = currentQueueStructureFingerprint();
             m_coreCursor = std::pair{m_player.queueIndex(), m_player.playNextInsertIndex()};
         }
@@ -2433,7 +2438,7 @@ bool QueueSession::loadQueueState()
 
 void QueueSession::saveQueueState()
 {
-    m_saveTimer->stop();
+    m_saveTimer.stop();
     if (!m_restored) return;
     saveObservedQueue();
     if (m_core) {
@@ -2498,8 +2503,8 @@ void QueueSession::scheduleQueueStateSave(bool immediate, int delayMs)
     }
     if (m_refreshStopped) return;
     const int targetMs = std::max(0, delayMs);
-    if (!m_saveTimer->isActive() || m_saveTimer->remainingTime() > targetMs) {
-        m_saveTimer->start(targetMs);
+    if (!m_saveTimer.isActive() || m_saveTimer.remainingTime() > targetMs) {
+        m_saveTimer.start(targetMs);
     }
 }
 
@@ -2543,7 +2548,7 @@ void QueueSession::saveQueueSnapshotsRoot(const QJsonObject &root)
     if (!m_legacyPlaylists) return;
     m_state.setSetting(QStringLiteral("queue.snapshots"),
                         QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
-    emit snapshotsChanged();
+    snapshotsChanged();
 }
 
 QJsonObject QueueSession::queueSnapshotByKey(const QString &keyOrId) const
@@ -2941,7 +2946,7 @@ void QueueSession::setQueueIdentity(const QString &id, const QString &kind,
             : QVector<Track>{};
         ++m_playlistRevision;
     }
-    emit sourceChanged();
+    sourceChanged();
     scheduleQueueStateSave();
 }
 
@@ -2956,13 +2961,13 @@ void QueueSession::setBasePlaylistTracks(const QVector<Track> &tracks)
 {
     m_basePlaylistTracks = tracks;
     ++m_playlistRevision;
-    emit sourceChanged();
+    sourceChanged();
 }
 
 void QueueSession::bumpPlaylistRevision()
 {
     ++m_playlistRevision;
-    emit playlistItemsChanged();
+    playlistItemsChanged();
 }
 
 void QueueSession::setPlaylistSyncMode(PlaylistSyncMode mode)
@@ -2974,7 +2979,7 @@ void QueueSession::setPlaylistSyncMode(PlaylistSyncMode mode)
     m_state.setSetting(QStringLiteral("queue.playlistSyncMode"),
                        mode == PlaylistSyncMode::LiveMirror ? QStringLiteral("live-mirror")
                                                             : QStringLiteral("staged"));
-    emit sourceChanged();
+    sourceChanged();
 }
 
 QueuePlaylistDiffResult QueueSession::currentPlaylistDiff(bool includeEphemeral) const
@@ -3269,8 +3274,8 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
             }
             m_basePlaylistTracks = targetTracks;
             ++m_playlistRevision;
-            emit sourceChanged();
-            emit playlistItemsChanged();
+            sourceChanged();
+            playlistItemsChanged();
         };
 
         if (!toRemove.empty()) {
@@ -3434,8 +3439,8 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
     if (!m_playlistLinks.isEmpty()) setPlaylistLinks(std::move(links));
     m_basePlaylistTracks = targetTracks;
     ++m_playlistRevision;
-    emit sourceChanged();
-    emit playlistItemsChanged();
+    sourceChanged();
+    playlistItemsChanged();
     return true;
 }
 
@@ -3495,7 +3500,7 @@ bool QueueSession::forkQueueAsNewPlaylist(const QString &name, const QVector<Tra
         item.effectiveRating0To100 = track.effectiveRating0To100;
         m_playlists.addItem(playlistId, item);
     }
-    emit playlistItemsChanged();
+    playlistItemsChanged();
     return true;
 }
 
@@ -3522,7 +3527,7 @@ void QueueSession::resetQueueToBasePlaylist()
     m_player.resetQueue(m_basePlaylistTracks, restoredIndex, -1,
                         PlayerCore::QueueResetIntent::DerivedEdit, {}, /*recordUndo=*/true);
     m_player.prepareNext();
-    emit sourceChanged();
+    sourceChanged();
     scheduleQueueStateSave();
 }
 
@@ -3558,7 +3563,7 @@ QueueSession::PreconditionStatus QueueSession::resetQueueToBasePlaylistFenced(
     m_player.resetQueue(m_basePlaylistTracks, restoredIndex, -1,
                         PlayerCore::QueueResetIntent::DerivedEdit, actorId, /*recordUndo=*/true);
     m_player.prepareNext();
-    emit sourceChanged();
+    sourceChanged();
     scheduleQueueStateSave();
     return PreconditionStatus::Ok;
 }
@@ -3601,16 +3606,16 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
                 const auto admitted = m_core->submit(m_alive.token(),
                     {newQueueIdentity().toStdString(), PlaylistCommand{std::move(append)}, {}},
                     [this, added, queue = m_queueId](CoreResult<CoreCommandOutcome> result) {
-                        if (!result) { emit failed(QString::fromStdString(result.error().detail)); return; }
+                        if (!result) { failed(QString::fromStdString(result.error().detail)); return; }
                         if (queue != m_queueId || result->occurrenceIds.size() != static_cast<std::size_t>(added->size())) return;
                         for (qsizetype i = 0; i < added->size(); ++i)
                             m_playlistLinks.insert(added->at(i), QString::fromStdString(result->occurrenceIds[i]));
                         bumpPlaylistRevision();
                         scheduleQueueStateSave();
                     });
-                if (!admitted) emit failed(QString::fromStdString(admitted.error().detail));
+                if (!admitted) failed(QString::fromStdString(admitted.error().detail));
                 m_basePlaylistTracks += tracks;
-                emit sourceChanged();
+                sourceChanged();
             }
             return;
         }
@@ -3643,8 +3648,8 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
             m_playlistRevisions.push_back({QStringLiteral("Live mirror %1").arg(formatLocalHms()), m_basePlaylistTracks});
             if (m_playlistRevisions.size() > 32) m_playlistRevisions.removeFirst();
             m_basePlaylistTracks += mirrored;
-            emit sourceChanged();
-            emit playlistItemsChanged();
+            sourceChanged();
+            playlistItemsChanged();
         }
     } else if (m_queueSourceKind == QStringLiteral("album")) {
         markQueueAsSpontaneous();

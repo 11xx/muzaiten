@@ -1,17 +1,16 @@
 #include "app/DesktopControl.h"
 #include "app/TimingControl.h"
-#include "core/QtEventLoopBridge.h"
 #include "core/RuntimeIdentity.h"
 #include "core/TimingHistory.h"
+#include "core/Version.h"
 #include "ipc/IpcPolicy.h"
 #include "ipc/IpcSocket.h"
 #include "native/EventLoop.h"
 #include "playback/SilentOutput.h"
-#include <QCoreApplication>
 #include <QJsonArray>
-#include <QPointer>
 #include <memory>
 #include <optional>
+#include <unistd.h>
 
 using namespace Qt::StringLiterals;
 
@@ -72,7 +71,7 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
         return {{u"client_id"_s, updated ? updated->clientId : QString{}},
                 {u"tier"_s, muzaiten::accessTierName(effective.tier)},
                 {u"capabilities"_s, effective.toJson()},
-                {u"pid"_s, QCoreApplication::applicationPid()},
+                {u"pid"_s, static_cast<qint64>(::getpid())},
                 {u"profile"_s, IpcSocket::profileId(m_stateDir)},
                 {u"generation"_s, m_generation}};
     }
@@ -86,16 +85,16 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
         return {{u"code"_s, u"wrong-generation"_s},
                 {u"error"_s, u"The running instance has a different store generation"_s}};
     if (command == u"raise") {
-        emit raiseRequested();
+        raiseRequested();
         return {{u"status"_s, QJsonObject{{u"generation"_s, m_generation}}}};
     }
     auto &history = TimingHistory::instance();
     if (command == u"instance") {
-        QJsonObject out{{u"pid"_s, QCoreApplication::applicationPid()}, {u"profile"_s, IpcSocket::profileId(m_stateDir)},
-            {u"version"_s, QCoreApplication::applicationVersion()},
+        QJsonObject out{{u"pid"_s, static_cast<qint64>(::getpid())}, {u"profile"_s, IpcSocket::profileId(m_stateDir)},
+            {u"version"_s, QString::fromLatin1(muzaiten::buildVersion)},
             {u"startup_complete"_s, TimingControl::reached(history.timeline(), u"phase"_s, u"runtime_ready"_s).value_or(false)},
             {u"null_sink"_s, clockedNullOutput()},
-            {u"tray_icon"_s, QCoreApplication::instance()->property("muzaiten.trayEnabled").toBool()},
+            {u"tray_icon"_s, false},
             {u"remote_runtime"_s, m_remoteRuntime}};
         if (m_remoteRuntime && !m_runtimeSocket.isEmpty()) {
             out.insert(u"runtime_socket"_s, m_runtimeSocket);
@@ -130,7 +129,7 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
             if (!navigate || !navigate(target)) return error(u"Navigation target is unavailable"_s);
             return {{u"target"_s, target}, {u"ready"_s, viewState().value_or(false)}};
         }
-        auto &loop = muzaiten::core::currentOrQtBridgedEventLoop();
+        auto &loop = muzaiten::native::EventLoop::requireCurrent();
         struct NavWaitState {
             explicit NavWaitState(muzaiten::native::EventLoop &l)
                 : pollTimer(l), deadlineTimer(l) {}
@@ -154,9 +153,9 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
             return error(u"Deferred IPC reply is unavailable"_s);
         }
         state->reply = reply;
-        QPointer<DesktopControl> self(this);
-        const auto attempt = [this, self, target, viewState, state] {
-            if (!self || state->finished) {
+        const auto selfAlive = m_alive.token();
+        const auto attempt = [this, selfAlive, target, viewState, state] {
+            if (!selfAlive || state->finished) {
                 state->stop();
                 return;
             }
@@ -189,16 +188,16 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
 
     if (command == u"quit") {
         if (args.value(u"wait"_s).toBool()) {
-            auto conn = std::make_shared<QMetaObject::Connection>();
-            const auto reply = m_server.deferReply([conn] { QObject::disconnect(*conn); });
+            auto conn = std::make_shared<muzaiten::native::ScopedConnection>();
+            const auto reply = m_server.deferReply([conn] { conn->disconnect(); });
             if (!reply) return error(u"Deferred IPC reply is unavailable"_s);
-            *conn = connect(this, &DesktopControl::finished, this, [conn, reply](int code) {
-                QObject::disconnect(*conn);
-                reply({{u"exit_code"_s, code}, {u"pid"_s, QCoreApplication::applicationPid()}});
+            *conn = finished.connectScoped(m_alive.token(), [conn, reply](int code) {
+                conn->disconnect();
+                reply({{u"exit_code"_s, code}, {u"pid"_s, static_cast<qint64>(::getpid())}});
             });
         }
-        emit shutdownRequested();
-        return {{u"requested"_s, true}, {u"pid"_s, QCoreApplication::applicationPid()}};
+        shutdownRequested();
+        return {{u"requested"_s, true}, {u"pid"_s, static_cast<qint64>(::getpid())}};
     }
     if (command != u"startup" && command != u"playback-timing") return error(u"Unknown desktop control command"_s);
 

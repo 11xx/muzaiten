@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QMetaType>
 #include <QString>
 #include <QStringView>
 #include <QVector>
@@ -124,9 +123,3 @@ struct PromptReplyResult {
 
 } // namespace muzaiten
 
-Q_DECLARE_METATYPE(muzaiten::PlayInstanceState)
-Q_DECLARE_METATYPE(muzaiten::TimebaseSnapshot)
-Q_DECLARE_METATYPE(muzaiten::ClientAccessTier)
-Q_DECLARE_METATYPE(muzaiten::RuntimePrompt)
-Q_DECLARE_METATYPE(muzaiten::PromptReplyStatus)
-Q_DECLARE_METATYPE(muzaiten::PromptReplyResult)

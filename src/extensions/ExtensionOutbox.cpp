@@ -1,6 +1,6 @@
 #include "extensions/ExtensionOutbox.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/SqliteDb.h"
@@ -782,7 +782,7 @@ public:
 };
 
 ExtensionOutbox::ExtensionOutbox(QString path, muzaiten::native::EventLoop *ownerLoop)
-    : m_ownerLoop(ownerLoop != nullptr ? ownerLoop : &muzaiten::core::currentOrQtBridgedEventLoop()),
+    : m_ownerLoop(ownerLoop != nullptr ? ownerLoop : &muzaiten::native::EventLoop::requireCurrent()),
       m_worker(std::make_unique<Worker>(std::move(path)))
 {
     m_workerThread = std::jthread([this]() {

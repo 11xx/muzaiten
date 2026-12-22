@@ -335,7 +335,7 @@ private slots:
         QVERIFY(db.setSetting(key, u"ordinary-legacy-secret-token"_s));
         {
             const auto flushed = std::make_shared<std::optional<bool>>();
-            db.settingsMirror()->flush(this, [flushed](bool ok) { *flushed = ok; });
+            db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
             QTRY_VERIFY(flushed->has_value() && **flushed);
         }
 
@@ -412,7 +412,7 @@ private slots:
         QVERIFY(db.setSetting(key, u"retained-source-token"_s));
         {
             const auto flushed = std::make_shared<std::optional<bool>>();
-            db.settingsMirror()->flush(this, [flushed](bool ok) { *flushed = ok; });
+            db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
             QTRY_VERIFY(flushed->has_value() && **flushed);
         }
 
@@ -480,7 +480,7 @@ private slots:
             QVERIFY(db.setSetting(key, initialToken));
             {
                 const auto flushed = std::make_shared<std::optional<bool>>();
-                db.settingsMirror()->flush(this, [flushed](bool ok) { *flushed = ok; });
+                db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
                 QTRY_VERIFY(flushed->has_value() && **flushed);
             }
 
@@ -612,7 +612,7 @@ private slots:
                 QVERIFY(db.setSetting(key, u"ordinary-legacy-token"_s));
                 {
                     const auto flushed = std::make_shared<std::optional<bool>>();
-                    db.settingsMirror()->flush(this, [flushed](bool ok) { *flushed = ok; });
+                    db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
                     QTRY_VERIFY(flushed->has_value() && **flushed);
                 }
 
@@ -696,7 +696,7 @@ private slots:
             QVERIFY(db.setSetting(key, initialToken));
             {
                 const auto flushed = std::make_shared<std::optional<bool>>();
-                db.settingsMirror()->flush(this, [flushed](bool ok) { *flushed = ok; });
+                db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
                 QTRY_VERIFY(flushed->has_value() && **flushed);
             }
 
@@ -816,7 +816,7 @@ private slots:
             QVERIFY(db.setSetting(key, initialToken));
             {
                 const auto flushed = std::make_shared<std::optional<bool>>();
-                db.settingsMirror()->flush(this, [flushed](bool ok) { *flushed = ok; });
+                db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
                 QTRY_VERIFY(flushed->has_value() && **flushed);
             }
 

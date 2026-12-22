@@ -8,22 +8,21 @@
 #include "core/ConsoleWriter.h"
 #include "core/PlaybackTiming.h"
 #include "core/StartupTiming.h"
-#include "core/ThreadJoin.h"
 #include "core/TimingHistory.h"
 #include "core/Track.h"
 #include "core/Version.h"
 #include "ipc/IpcServer.h"
+#include "native/EventLoop.h"
+#include "native/Fs.h"
+#include "native/Log.h"
+#include "native/Signal.h"
+#include "native/ThreadPool.h"
+#include "runtime/ArtworkTelemetry.h"
 #include "runtime/RuntimeHost.h"
 #include "scanner/TagReader.h"
 
-#include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QThread>
-#include "native/Fs.h"
-#include "native/Log.h"
-#include "native/ThreadPool.h"
-#include <QTimer>
 
 #include <taglib/tdebuglistener.h>
 
@@ -34,7 +33,9 @@
 #include <ctime>
 #include <fcntl.h>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -166,15 +167,8 @@ int runMuzaitenRuntime(int argc, char *argv[])
     argv[kept] = nullptr;
     argc = kept;
 
-    QCoreApplication app(argc, argv);
-    QCoreApplication::setApplicationName(QStringLiteral("muzaiten-runtime"));
-    QCoreApplication::setApplicationVersion(QString::fromLatin1(muzaiten::buildVersion));
-    QCoreApplication::setOrganizationName(QStringLiteral("11xx"));
-    QCoreApplication::setOrganizationDomain(QStringLiteral("11xx.org"));
-    app.setProperty("muzaiten.headlessRuntime", true);
-
-    qRegisterMetaType<Track>("Track");
-    qRegisterMetaType<QVector<Track>>("QVector<Track>");
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
 
     bool optVerbose = false;
     bool optDebugTelemetry = false;
@@ -208,10 +202,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
 
     const bool verbose = optVerbose || qEnvironmentVariableIsSet("MUZAITEN_VERBOSE");
     configureLogging(verbose);
-    app.setProperty("muzaiten.verbose", verbose);
-    if (optDebugTelemetry) {
-        app.setProperty("muzaiten.debugTelemetry", true);
-    }
+    muzaiten::runtime::ArtworkTelemetry::setProcessDebugTelemetryEnabled(optDebugTelemetry);
 
     const bool checkStorage = optCheckStorage;
     const bool startupProbe = optStartupProbe;
@@ -249,21 +240,25 @@ int runMuzaitenRuntime(int argc, char *argv[])
         }
 
         int result = 0;
+        int loopExitCode = 0;
         bool quitting = false;
         bool poolStopping = false;
+        std::jthread poolDrainThread;
         QJsonObject probeResult;
+        muzaiten::native::AliveGuard alive;
+        std::vector<muzaiten::native::ScopedConnection> conns;
 
-        RuntimeHost host(&app);
-        QTimer shutdownTimer(&app);
+        RuntimeHost host;
+        muzaiten::native::NativeTimer shutdownTimer(loop);
         shutdownTimer.setSingleShot(true);
         shutdownTimer.setInterval(8000);
-        QObject::connect(&shutdownTimer, &QTimer::timeout, &app, [&result] {
+        shutdownTimer.onTimeout([&result] {
             const int failure = result == 0 ? 1 : result;
             StartupTiming::mark("runtime_exit", false);
             std::_Exit(failure);
         });
 
-        QTimer probeTimeout(&app);
+        muzaiten::native::NativeTimer probeTimeout(loop);
         probeTimeout.setSingleShot(true);
         probeTimeout.setInterval(30000);
 
@@ -276,16 +271,16 @@ int runMuzaitenRuntime(int argc, char *argv[])
             host.shutdown();
         };
 
-        ShutdownSignalGuard shutdownSignals(&app, requestShutdown);
+        ShutdownSignalGuard shutdownSignals(requestShutdown);
 
-        QObject::connect(&host, &RuntimeHost::quitRequested, &app, requestShutdown);
-        QObject::connect(&host, &RuntimeHost::environmentReady, &app, [](const RuntimeEnvironment &env) {
+        conns.push_back(host.quitRequested.connectScoped(alive.token(), requestShutdown));
+        conns.push_back(host.environmentReady.connectScoped(alive.token(), [](const RuntimeEnvironment &env) {
             muzaiten::core::ConsoleWriter errors(stderr);
             for (const auto &warning : env.storageWarnings) {
                 errors << warning << '\n';
             }
-        });
-        QObject::connect(&host, &RuntimeHost::startupFailed, &app,
+        }));
+        conns.push_back(host.startupFailed.connectScoped(alive.token(),
             [&result, &probeResult, startupProbe, &requestShutdown](const StartupStorage::Report &report) {
                 muzaiten::core::ConsoleWriter(stderr) << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
                 StartupTiming::mark("runtime_ready", false);
@@ -298,8 +293,8 @@ int runMuzaitenRuntime(int argc, char *argv[])
                     };
                 }
                 requestShutdown();
-            });
-        QObject::connect(&host, &RuntimeHost::ready, &app,
+            }));
+        conns.push_back(host.ready.connectScoped(alive.token(),
             [startupProbe, &probeResult, &probeTimeout, &requestShutdown] {
                 if (!startupProbe) return;
                 probeTimeout.stop();
@@ -308,9 +303,9 @@ int runMuzaitenRuntime(int argc, char *argv[])
                     {QStringLiteral("phases"), TimingHistory::instance().timeline()},
                 };
                 requestShutdown();
-            });
-        QObject::connect(&host, &RuntimeHost::stopped, &app,
-            [&app, &host, &shutdownTimer, &result, &poolStopping](bool clean) {
+            }));
+        conns.push_back(host.stopped.connectScoped(alive.token(),
+            [&loop, &host, &shutdownTimer, &result, &loopExitCode, &poolStopping, &poolDrainThread, tok = alive.token()](bool clean) {
                 if (!host.isDrained()) {
                     const int failure = result == 0 ? 1 : result;
                     StartupTiming::mark("runtime_exit", false);
@@ -318,20 +313,20 @@ int runMuzaitenRuntime(int argc, char *argv[])
                 }
                 if (poolStopping) return;
                 poolStopping = true;
-                auto *join = QThread::create([] {
+                poolDrainThread = std::jthread([&loop, &shutdownTimer, &result, &loopExitCode, clean, tok] {
                     muzaiten::native::ThreadPool::global().waitForIdle();
                     muzaiten::native::ThreadPool::global().waitForIdle();
+                    loop.post([&loop, &shutdownTimer, &result, &loopExitCode, clean, tok] {
+                        if (!tok) return;
+                        shutdownTimer.stop();
+                        loopExitCode = clean ? result : (result == 0 ? 1 : result);
+                        loop.quit();
+                    });
                 });
-                QObject::connect(join, &QThread::finished, join, [join] { ThreadJoin::deleteWhenJoined(join); });
-                QObject::connect(join, &QObject::destroyed, &app, [&app, &shutdownTimer, &result, clean] {
-                    shutdownTimer.stop();
-                    app.exit(clean ? result : (result == 0 ? 1 : result));
-                });
-                join->start();
-            });
+            }));
 
         if (startupProbe) {
-            QObject::connect(&probeTimeout, &QTimer::timeout, &app, [&probeResult, &result, &requestShutdown] {
+            probeTimeout.onTimeout([&probeResult, &result, &requestShutdown] {
                 if (probeResult.isEmpty()) {
                     probeResult = {
                         {QStringLiteral("ok"), false},
@@ -347,7 +342,11 @@ int runMuzaitenRuntime(int argc, char *argv[])
 
         host.start(generation);
         StartupTiming::mark("event_loop_start");
-        exitCode = app.exec();
+        loop.run();
+        if (poolDrainThread.joinable()) {
+            poolDrainThread.join();
+        }
+        exitCode = loopExitCode;
         if (startupProbe) {
             if (probeResult.isEmpty()) {
                 probeResult = {

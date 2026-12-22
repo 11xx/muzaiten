@@ -23,7 +23,6 @@
 #include "domain/CheckpointRestore.h"
 #include "projections/CatalogueSnapshot.h"
 #include "reco/SelectedRadioLibrary.h"
-#include <QEventLoop>
 #include <QSet>
 #include "core/GenreTags.h"
 #include "core/MetadataBlob.h"
@@ -52,18 +51,17 @@
 #include "core/ConsoleWriter.h"
 #include "native/Crypto.h"
 #include "native/Deadline.h"
+#include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Process.h"
 #include "native/ScopeGuard.h"
 #include "native/Sockets.h"
 
-#include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
 #include <QStringList>
-#include <QThread>
 
 #include <algorithm>
 #include <cerrno>
@@ -80,6 +78,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -1712,7 +1711,12 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
         escaped.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
         return QLatin1Char('\'') + escaped + QLatin1Char('\'');
     };
-    const QString quotedSelf = shellQuote(QCoreApplication::applicationFilePath());
+    std::error_code selfEc;
+    const auto selfExe = std::filesystem::read_symlink("/proc/self/exe", selfEc);
+    const QString selfPath = (!selfEc && !selfExe.empty())
+        ? QString::fromStdString(selfExe.string())
+        : QStringLiteral("muzaiten");
+    const QString quotedSelf = shellQuote(selfPath);
     // From the selected NUL records ({+f}), emit each path (line 1) NUL-separated
     // and pipe to `enqueue --stdin0`, so even thousands of marks fit (no ARG_MAX).
     const QString extract = QStringLiteral(
@@ -1851,7 +1855,7 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
                 while (::waitpid(fzfPid, &st, 0) < 0 && errno == EINTR) {}
                 break;
             }
-            QThread::msleep(20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         return fail(load.error);
     }
@@ -2377,7 +2381,8 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
 {
     Database config(QStringLiteral("muzaiten-core-pin-") + QString::fromStdString(muzaiten::native::randomUuidV4()));
     if (!config.openReadOnly(generation.library(false).path())) return config.lastError();
-    QEventLoop loop;
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     QString error;
     DomainCoordinator owner(*generation.selectedHistory(), DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
         const auto finish = [&](QString message) {
@@ -2410,7 +2415,7 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
             });
         if (!sent) finish(QString::fromStdString(sent.error().detail));
     });
-    loop.exec();
+    loop.run();
     return error;
 }
 
@@ -2892,7 +2897,8 @@ int runCheckpoint(const QStringList &args)
         const auto path = StoreGeneration::process().selectedHistory();
         if (!path) return fail(QStringLiteral("Checkpoint publication requires a selected isolated generation"));
         const auto mode = verb == QLatin1String("compact") ? CheckpointMode::Compact : CheckpointMode::Advance;
-        QEventLoop loop;
+        muzaiten::native::EventLoop loop;
+        muzaiten::native::EventLoopScope loopScope(&loop);
         CoreResult<CheckpointOutcome> written = std::unexpected(CoreError{CoreErrorCode::Unopened, "Checkpoint producer is unopened"});
         DomainCoordinator owner(*path, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
             const auto complete = [&](CoreResult<CheckpointOutcome> result) {
@@ -2903,7 +2909,7 @@ int runCheckpoint(const QStringList &args)
             const auto started = checkpoint(owner, {}, directory, mode, complete);
             if (!started) complete(std::unexpected(started.error()));
         });
-        loop.exec();
+        loop.run();
         if (!written) return checkpointError(written.error());
         output = checkpointSummary(written->manifest);
         const auto &metrics = written->metrics;
@@ -3082,7 +3088,8 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
         && socket.lastError() != muzaiten::native::SocketError::Refused)
         return std::unexpected(QString::fromStdString(socket.lastErrorString()));
 
-    QEventLoop loop;
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     CoreResult<QString> result;
     DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
         const auto finish = [&](CoreResult<QString> saved) {
@@ -3093,7 +3100,7 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
         const auto sent = owner.submit({}, std::move(edit), finish);
         if (!sent) finish(std::unexpected(sent.error()));
     });
-    loop.exec();
+    loop.run();
     if (!result) return std::unexpected(QString::fromStdString(result.error().detail));
     return std::move(*result);
 }
@@ -3522,9 +3529,6 @@ int checkGuiStorage(int argc, char **argv, int guiCommand, int checkOption, cons
         return 2;
     }
     if (!profile.apply()) return 1;
-    int appArgc = 1;
-    char *appArgv[] = {argv[0], nullptr};
-    QCoreApplication app(appArgc, appArgv);
     return runStorageCheck();
 }
 
@@ -3814,10 +3818,14 @@ int main(int argc, char **argv) try
     std::vector<char *> clientArguments;
     if (const auto front = dispatchFront(argc, argv, clientArguments)) return *front;
     muzaiten::AllocatorTuning::configureProcess();
-    int clientArgc = static_cast<int>(clientArguments.size() - 1);
-    QCoreApplication app(clientArgc, clientArguments.data());
-    QStringList arguments = QCoreApplication::arguments();
-    arguments.removeFirst();
+    muzaiten::native::EventLoop cliLoop;
+    muzaiten::native::EventLoopScope cliLoopScope(&cliLoop);
+    const int clientArgc = static_cast<int>(clientArguments.size() - 1);
+    QStringList arguments;
+    arguments.reserve(std::max(0, clientArgc - 1));
+    for (int i = 1; i < clientArgc; ++i) {
+        arguments.push_back(QString::fromLocal8Bit(clientArguments[static_cast<size_t>(i)]));
+    }
     // Answered locally from the compiled-in build identity, before any path,
     // store or socket is resolved: it describes this binary, not a running app.
     if (arguments.size() == 1 && arguments.first() == QLatin1String("--version")) {
@@ -4126,7 +4134,7 @@ int main(int argc, char **argv) try
                 if (::kill(static_cast<pid_t>(spawnedPid), 0) != 0 && errno == ESRCH) {
                     return reportStartError(QStringLiteral("muzaiten-runtime exited before becoming ready"));
                 }
-                QThread::msleep(25);
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
             if (!becameReady) {
                 return reportStartError(QStringLiteral("Timed out waiting for muzaiten-runtime to become ready"));

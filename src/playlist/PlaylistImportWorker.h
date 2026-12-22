@@ -12,7 +12,6 @@
 #include "playlist/PlaylistParseWorker.h"
 #include "search/SearchIndex.h"
 
-#include <QMetaType>
 #include <QString>
 #include <QVector>
 
@@ -57,5 +56,3 @@ private:
     muzaiten::native::AliveGuard m_alive;
 };
 
-Q_DECLARE_METATYPE(PlaylistImportMatch)
-Q_DECLARE_METATYPE(QVector<PlaylistImportMatch>)

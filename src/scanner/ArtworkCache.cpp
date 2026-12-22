@@ -1,6 +1,6 @@
 #include "scanner/ArtworkCache.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "db/SqlUtil.h"
 #include "extensions/ExtensionArtwork.h"
 #include "native/Crypto.h"
@@ -1661,13 +1661,13 @@ void ArtworkCacheWorker::maintainStorage()
 }
 
 ArtworkCache::ArtworkCache(QString dbPath)
-    : m_ownerLoop(&muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_ownerLoop(&muzaiten::native::EventLoop::requireCurrent())
 {
     attach(std::make_unique<ArtworkCacheWorker>(std::move(dbPath)));
 }
 
 ArtworkCache::ArtworkCache(QString dbPath, ArtworkRetentionLimits limits)
-    : m_ownerLoop(&muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_ownerLoop(&muzaiten::native::EventLoop::requireCurrent())
 {
     attach(std::make_unique<ArtworkCacheWorker>(std::move(dbPath), limits));
 }

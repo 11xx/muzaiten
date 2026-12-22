@@ -2,7 +2,6 @@
 #define SECRET_API_SUBJECT_TO_CHANGE
 #include <libsecret/secret.h>
 
-#include "core/QtEventLoopBridge.h"
 #include "core/SecretRedactor.h"
 #include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionSecretVault.h"
@@ -441,7 +440,7 @@ ExtensionSecrets::SlotTransfer copySlot(const Stores &stores, Backend source, Ba
 class ExtensionSecrets::Impl {
 public:
     Impl(ExtensionSecrets *owner, const QStringList &paths, const QString &stateRoot, Backend backend)
-        : q(owner), ownerLoop(&muzaiten::core::currentOrQtBridgedEventLoop()),
+        : q(owner), ownerLoop(&muzaiten::native::EventLoop::requireCurrent()),
           stores{scopeFor(paths), scopeFor(paths + QStringList{stateRoot}), canonicalPath(stateRoot), {},
                  std::make_shared<KeyringOrder>(), {}},
           status{backend, initialHealth(backend)} {}

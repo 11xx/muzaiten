@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QJsonObject>
-#include <QMetaType>
 #include <QString>
 #include <QVector>
 #include <memory>
@@ -39,4 +38,3 @@ Report inspect(const StoreGeneration &generation, bool legacyStores = true,
 
 } // namespace StartupStorage
 
-Q_DECLARE_METATYPE(StartupStorage::Report)

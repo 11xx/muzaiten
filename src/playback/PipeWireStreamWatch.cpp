@@ -1,6 +1,6 @@
 #include "playback/PipeWireStreamWatch.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "playback/AudioDeviceControl.h"
 
 #ifdef MUZAITEN_HAVE_PIPEWIRE
@@ -323,7 +323,7 @@ bool PipeWireStreamWatch::moveTo(const QString &sinkName)
 #endif
 
 PipeWireStreamWatch::PipeWireStreamWatch(muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
 {
 }
 

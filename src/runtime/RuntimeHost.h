@@ -11,17 +11,17 @@
 #include "runtime/AnalysisService.h"
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ServiceRouting.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 
-
-#include <QPointer>
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <thread>
 
 class AppCore;
 class CoreClient;
 class PlaybackBackend;
-class QThread;
 class SnapshotPublisher;
 class SettingsMirror;
 namespace muzaiten::domain { class GenerationId; class CorePath; class HistoryPath; struct PlaylistCommand; class PairedRead; struct PairedCut; }
@@ -46,16 +46,20 @@ struct RuntimeEnvironment {
     std::shared_ptr<const ServiceRoutingTable> serviceRouting = ServiceRoutingTable::empty();
     QString storeGeneration;
 };
-Q_DECLARE_METATYPE(RuntimeEnvironment)
 
-class RuntimeHost final : public QObject {
-    Q_OBJECT
+class RuntimeHost final {
 public:
     enum class Mode { Threaded, Inline };
     using BackendFactory = std::function<PlaybackBackend *()>;
-    explicit RuntimeHost(QObject *parent = nullptr);
-    RuntimeHost(Mode mode, BackendFactory backendFactory = {}, QObject *parent = nullptr);
-    ~RuntimeHost() override;
+    RuntimeHost();
+    explicit RuntimeHost(Mode mode, BackendFactory backendFactory = {});
+    ~RuntimeHost();
+
+    RuntimeHost(const RuntimeHost &) = delete;
+    RuntimeHost &operator=(const RuntimeHost &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
     void start(const StoreGeneration &generation);
     // Compose an explicitly initialized catalogue owner for an isolated profile.
     void start(const StoreGeneration &generation, const muzaiten::domain::GenerationId &catalogue);
@@ -75,75 +79,75 @@ public:
     bool isStopping() const { return m_stopping; }
     bool isDrained() const { return m_drained; }
 
-signals:
-    void scrobbleCredentialsChanged(QString id);
-    void scrobbleRemovalChanged(QString id, ScrobbleRemovalStatus status);
-    void lastFmAuthenticationUrlReady(QString url);
-    void lastFmAuthenticationSucceeded(QString username);
-    void lastFmAuthenticationFailed(QString message);
-    void scrobbleTokenValidated(QString destinationId, quint64 requestId, ScrobbleTestResult result);
-    void scrobbleBacklogProcessed(QString destinationId, int sentCount, int skippedCount, int remainingCount);
-    void scrobbleSubmissionFailed(QString destinationId, QString message);
-    void scrobbleDestinationDisabled(QString destinationId, QString message);
-    void scanProgress(ScanProgress value);
-    void scanFinished(ScanOutcome value);
-    void localCatalogueChanged();
-    void recoveryFolderChanged();
-    void scanBusyChanged(bool busy);
-    void libraryChanged();
-    void playlistsChanged();
-    void queueSnapshotsChanged(QJsonObject snapshots);
-    void tracksCommitted(QVector<Track> tracks);
-    void tracksMarkedMissing(QStringList paths);
-    void importMpdProgress(int imported, int total);
-    void importMpdFinished(int imported, QString error, bool canceled);
-    void importPlaylistsCreated(QVector<Playlist> playlists);
-    void importPlaylistItemsAppended(qint64 playlistId, QVector<PlaylistItem> items);
-    void importPlaylistFinished(qint64 playlistId);
-    void importDropFinished(bool interrupted, const QString &error);
-    void ratingChanged(QString path, int effectiveRating, bool hasUserRating);
-    void ratingQueueChanged();
-    void ratingProgress(int checked, int total);
-    void ratingFinished(RatingTagSyncSummary summary, QString error);
-    void albumRatingChanged();
-    void coreRatingsChanged();
-    void analysisStatusChanged(AnalysisStatus status);
-    void analysisFinished(QJsonObject result, QString error, bool canceled);
-    void semanticStatusFinished(quint64 generation, QJsonObject semantic, QString error);
-    void semanticModelProgress(QJsonObject progress);
-    void semanticModelFinished(QString error);
-    void backfillStatusChanged();
-    void featureIndexMaintenanceFinished();
-    void ready();
-    void environmentReady(RuntimeEnvironment environment);
-    void playerEvent(QString event, Track track, QString detail, QString code = {});
-    void extensionsChanged();
-    void serviceRoutingChanged(std::shared_ptr<const ServiceRoutingTable> routing);
-    void catalogueUpdated(ExtensionCatalogue::Update update);
-    void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
-    void playbackArtworkReady(ExtensionArtwork::PlaybackImage image);
-    void servicesChanged();
-    void startupFailed(StartupStorage::Report report);
-    void stopped(bool clean);
-    void snapshotChanged(PlayerSnapshot snapshot);
-    void commandFinished(CommandReply reply);
-    void commandMilestone(CommandMilestone milestone);
-    void notice(QString message, int timeoutMs);
-    void showWindowRequested();
-    void releaseWindowRequested(quint64 showGeneration);
-    void quitRequested();
+    muzaiten::native::Signal<QString> scrobbleCredentialsChanged;
+    muzaiten::native::Signal<QString, ScrobbleRemovalStatus> scrobbleRemovalChanged;
+    muzaiten::native::Signal<QString> lastFmAuthenticationUrlReady;
+    muzaiten::native::Signal<QString> lastFmAuthenticationSucceeded;
+    muzaiten::native::Signal<QString> lastFmAuthenticationFailed;
+    muzaiten::native::Signal<QString, quint64, ScrobbleTestResult> scrobbleTokenValidated;
+    muzaiten::native::Signal<QString, int, int, int> scrobbleBacklogProcessed;
+    muzaiten::native::Signal<QString, QString> scrobbleSubmissionFailed;
+    muzaiten::native::Signal<QString, QString> scrobbleDestinationDisabled;
+    muzaiten::native::Signal<ScanProgress> scanProgress;
+    muzaiten::native::Signal<ScanOutcome> scanFinished;
+    muzaiten::native::Signal<> localCatalogueChanged;
+    muzaiten::native::Signal<> recoveryFolderChanged;
+    muzaiten::native::Signal<bool> scanBusyChanged;
+    muzaiten::native::Signal<> libraryChanged;
+    muzaiten::native::Signal<> playlistsChanged;
+    muzaiten::native::Signal<QJsonObject> queueSnapshotsChanged;
+    muzaiten::native::Signal<QVector<Track>> tracksCommitted;
+    muzaiten::native::Signal<QStringList> tracksMarkedMissing;
+    muzaiten::native::Signal<int, int> importMpdProgress;
+    muzaiten::native::Signal<int, QString, bool> importMpdFinished;
+    muzaiten::native::Signal<QVector<Playlist>> importPlaylistsCreated;
+    muzaiten::native::Signal<qint64, QVector<PlaylistItem>> importPlaylistItemsAppended;
+    muzaiten::native::Signal<qint64> importPlaylistFinished;
+    muzaiten::native::Signal<bool, const QString &> importDropFinished;
+    muzaiten::native::Signal<QString, int, bool> ratingChanged;
+    muzaiten::native::Signal<> ratingQueueChanged;
+    muzaiten::native::Signal<int, int> ratingProgress;
+    muzaiten::native::Signal<RatingTagSyncSummary, QString> ratingFinished;
+    muzaiten::native::Signal<> albumRatingChanged;
+    muzaiten::native::Signal<> coreRatingsChanged;
+    muzaiten::native::Signal<AnalysisStatus> analysisStatusChanged;
+    muzaiten::native::Signal<QJsonObject, QString, bool> analysisFinished;
+    muzaiten::native::Signal<quint64, QJsonObject, QString> semanticStatusFinished;
+    muzaiten::native::Signal<QJsonObject> semanticModelProgress;
+    muzaiten::native::Signal<QString> semanticModelFinished;
+    muzaiten::native::Signal<> backfillStatusChanged;
+    muzaiten::native::Signal<> featureIndexMaintenanceFinished;
+    muzaiten::native::Signal<> ready;
+    muzaiten::native::Signal<RuntimeEnvironment> environmentReady;
+    muzaiten::native::Signal<QString, Track, QString, QString> playerEvent;
+    muzaiten::native::Signal<> extensionsChanged;
+    muzaiten::native::Signal<std::shared_ptr<const ServiceRoutingTable>> serviceRoutingChanged;
+    muzaiten::native::Signal<ExtensionCatalogue::Update> catalogueUpdated;
+    muzaiten::native::Signal<ExtensionArtwork::RouteImage> catalogueArtworkUpdated;
+    muzaiten::native::Signal<ExtensionArtwork::PlaybackImage> playbackArtworkReady;
+    muzaiten::native::Signal<> servicesChanged;
+    muzaiten::native::Signal<StartupStorage::Report> startupFailed;
+    muzaiten::native::Signal<bool> stopped;
+    muzaiten::native::Signal<PlayerSnapshot> snapshotChanged;
+    muzaiten::native::Signal<CommandReply> commandFinished;
+    muzaiten::native::Signal<CommandMilestone> commandMilestone;
+    muzaiten::native::Signal<QString, int> notice;
+    muzaiten::native::Signal<> showWindowRequested;
+    muzaiten::native::Signal<quint64> releaseWindowRequested;
+    muzaiten::native::Signal<> quitRequested;
 
 private:
     friend class CoreClient;
+    struct ThreadRunner;
     void startWithCatalogue(const StoreGeneration &generation, const muzaiten::domain::GenerationId *catalogue);
     void enqueue(Async::RequestId request, CoreCommand command);
-    void enqueuePlaylist(QObject *context, std::string id, muzaiten::domain::PlaylistCommand command,
+    void enqueuePlaylist(muzaiten::native::AliveToken context, std::string id, muzaiten::domain::PlaylistCommand command,
         std::function<void(QString, QStringList, QString)> done);
-    void enqueueWork(Async::RequestId request, QObject *context,
+    void enqueueWork(Async::RequestId request, muzaiten::native::AliveToken context,
                      std::function<QJsonObject(AppCore &)> work,
                      std::function<void(Async::Result<QJsonObject>)> done);
     void enqueueReadPair(
-        QObject *context,
+        muzaiten::native::AliveToken context,
         std::function<muzaiten::domain::CoreResult<void>(const muzaiten::domain::PairedRead &,
                                                          const std::function<bool()> &)> scan,
         std::function<void(Async::Result<muzaiten::domain::PairedCut>)> done);
@@ -160,15 +164,19 @@ private:
     static ExecutionOutcome executeCommandWithMilestones(AppCore &core, SnapshotPublisher &publisher,
                                                          State &hostState, Async::RequestId request,
                                                          const CoreCommand &command);
+
+    muzaiten::native::EventLoop *m_hostLoop = nullptr;
     std::shared_ptr<State> m_state;
     Mode m_mode;
     BackendFactory m_backendFactory;
-    QPointer<QThread> m_thread;
-    QPointer<QObject> m_dispatcher;
+    std::shared_ptr<ThreadRunner> m_runner;
+    muzaiten::native::EventLoop *m_runtimeLoop = nullptr;
+    std::thread::id m_runtimeTid{};
     bool m_started = false;
     bool m_ready = false;
     bool m_stopping = false;
     bool m_drained = false;
     bool m_shutdownDeadlineExceeded = false;
     quint64 m_shutdownGeneration = 0;
+    muzaiten::native::AliveGuard m_alive;
 };

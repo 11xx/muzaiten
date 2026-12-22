@@ -1,6 +1,6 @@
 #include "playback/DirectDeviceResolver.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 
 #include <cerrno>
 #include <sys/epoll.h>
@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 DirectDeviceResolver::DirectDeviceResolver(muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_settle(*m_loop)
 {
     m_inotifyFd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);

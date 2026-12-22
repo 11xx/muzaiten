@@ -1,11 +1,12 @@
 #pragma once
 
 #include "runtime/LibraryReader.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 
 #include <QFlags>
 
-class LibraryWriter final : public QObject {
-    Q_OBJECT
+class LibraryWriter final {
 public:
     using Paths = LibraryReader::Paths;
     // The stores a batch writes. Declare every store the batch touches: only a
@@ -24,32 +25,37 @@ public:
         ListenHistoryStore &history;
         ScrobbleDeliveryStore *delivery = nullptr;
     };
-    explicit LibraryWriter(Paths paths, QObject *parent = nullptr);
-    ~LibraryWriter() override;
+    explicit LibraryWriter(Paths paths);
+    ~LibraryWriter();
+
+    LibraryWriter(const LibraryWriter &) = delete;
+    LibraryWriter &operator=(const LibraryWriter &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     // Accepted edits are serialized and survive the frontend context closing.
     // The callback is lifetime-guarded; committed/writeFailed remain observable.
     // A false batch rolls back all open savepoints. Commits are per file.
-    Async::RequestId write(QObject *context, Async::Revision revision, StoreMask stores,
+    Async::RequestId write(muzaiten::native::AliveToken context, Async::Revision revision, StoreMask stores,
         std::function<bool(Stores &, QString &)> batch,
         std::function<void(Async::Result<bool>)> done = {});
-    Async::RequestId appendPlaylistItems(QObject *context, Async::Revision revision,
+    Async::RequestId appendPlaylistItems(muzaiten::native::AliveToken context, Async::Revision revision,
         qint64 playlistId, QVector<PlaylistItem> items,
         std::function<void(Async::Result<QVector<qint64>>)> done = {});
     bool usesSelectedHistory() const { return m_selectedHistory; }
-    void supersede(QObject *context, Async::Revision revision);
+    void supersede(muzaiten::native::AliveToken context, Async::Revision revision);
     void cancel(Async::RequestId request);
-    void flush(QObject *context, std::function<void(bool)> done);
+    void flush(muzaiten::native::AliveToken context, std::function<void(bool)> done);
     void releaseIdleMemory();
     void stop();
 
-signals:
-    void writeFailed(quint64 request, QString error);
-    void committed(quint64 request, quint64 revision);
-    void stopped();
+    muzaiten::native::Signal<quint64, QString> writeFailed;
+    muzaiten::native::Signal<quint64, quint64> committed;
+    muzaiten::native::Signal<> stopped;
 
 private:
     bool m_selectedHistory;
+    muzaiten::native::AliveGuard m_alive;
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };

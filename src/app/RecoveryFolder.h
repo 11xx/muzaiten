@@ -3,22 +3,20 @@
 #include "app/AppPaths.h"
 #include "domain/Checkpoint.h"
 #include "native/Deadline.h"
+#include "native/EventLoop.h"
+#include "native/Signal.h"
 
 #include <QJsonObject>
-#include <QTimer>
 
 #include <map>
 #include <memory>
 #include <string>
 
-class QSocketNotifier;
-
 // Runtime-thread owner for the explicitly selected installation's recovery job.
-class RecoveryFolder final : public QObject {
-    Q_OBJECT
+class RecoveryFolder final {
 public:
-    RecoveryFolder(muzaiten::domain::DomainCoordinator &owner, AppPaths::Profile profile, QObject *parent);
-    ~RecoveryFolder() override;
+    RecoveryFolder(muzaiten::domain::DomainCoordinator &owner, AppPaths::Profile profile);
+    ~RecoveryFolder();
 
     QJsonObject status() const;
     QString choose(const QString &parent);
@@ -36,13 +34,11 @@ public:
     static bool restoreUiConfigSnapshot(const QString &recoveryFolder, const AppPaths::Profile &targetProfile,
                                         QString *error = nullptr);
 
-signals:
-    void changed();
-
-private slots:
-    void prepareForSleep(bool sleeping);
+    muzaiten::native::Signal<> changed;
 
 private:
+    void prepareForSleep(bool sleeping);
+
     struct SleepMonitor;
     using Cut = muzaiten::domain::PairedCut;
     void observe(const Cut &cut);
@@ -50,6 +46,7 @@ private:
     void closeInotify();
     void handleInotifyReadable();
     void watchDestination();
+    void setMountWatchEnabled(bool enabled);
     bool refreshFileVersions();
     void destinationChanged();
     void markDirty(bool immediate = false);
@@ -82,14 +79,15 @@ private:
     std::optional<qint64> m_firstDirty;
     qint64 m_latestDirty = 0;
     qint64 m_retryAfter = 0;
-    QTimer m_timer;
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    muzaiten::native::NativeTimer m_timer;
     int m_inotifyFd = -1;
-    QSocketNotifier *m_inotifyNotifier = nullptr;
+    bool m_inotifyWatched = false;
     std::map<std::string, int> m_watchedFiles;
     std::map<std::string, int> m_watchedDirs;
     std::map<std::filesystem::path, std::optional<ScanReadWitness>> m_fileVersions;
     int m_mounts = -1;
-    QSocketNotifier *m_mountWatch = nullptr;
+    bool m_mountWatched = false;
     std::unique_ptr<SleepMonitor> m_sleepMonitor;
     muzaiten::native::AliveGuard m_alive;
 };

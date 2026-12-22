@@ -413,7 +413,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlayNext(const QJsonObject &args, const QSt
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         const QStringList requestedUnmanaged = unmanagedPaths;
-        m_core.admitLocalFiles(this, std::move(unmanagedPaths),
+        m_core.admitLocalFiles(m_alive.token(), std::move(unmanagedPaths),
             [this, ipcCancel, deferred = std::move(deferred), commitPlayNext, applyTrackOverrides,
              resolved = std::move(resolved), overridesBySlot = std::move(overridesBySlot),
              requestedUnmanaged, unmanagedSlots = std::move(unmanagedSlots)](AppCore::LocalFileAdmissionResult admitted) mutable {
@@ -967,9 +967,8 @@ QJsonObject RuntimeIpcV2::handleAudioProfileStatus()
         return audioProfileJson({});
     }
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto *ctx = new QObject(this);
-    AudioDeviceControl::readSnapshot(ctx, [this, ctx, sharedReply](const AudioDeviceControl::Snapshot &snap) mutable {
-        ctx->deleteLater();
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+    AudioDeviceControl::readSnapshot(ctx->token(), [this, ctx, sharedReply](const AudioDeviceControl::Snapshot &snap) mutable {
         if (*sharedReply) {
             (*sharedReply)(audioProfileJson(AudioDeviceControl::enumerate(snap)));
         }
@@ -1212,11 +1211,10 @@ QJsonObject RuntimeIpcV2::handleAudioProfileSet(const QJsonObject &args)
         return applyAndRespond({});
     }
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     AudioDeviceControl::readSnapshot(
-        ctx, [ctx, sharedReply, applyAndRespond = std::move(applyAndRespond)](
+        ctx->token(), [ctx, sharedReply, applyAndRespond = std::move(applyAndRespond)](
                  const AudioDeviceControl::Snapshot &snap) mutable {
-            ctx->deleteLater();
             const QJsonObject out = applyAndRespond(AudioDeviceControl::enumerate(snap));
             if (*sharedReply) (*sharedReply)(out);
         });
@@ -1241,9 +1239,8 @@ QJsonObject RuntimeIpcV2::handleAudioDeviceTakeover(const QJsonObject &args)
                          QStringLiteral("busy"));
     }
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto *ctx = new QObject(this);
-    AudioDeviceControl::readSnapshot(ctx, [this, ctx, sharedReply, target](const AudioDeviceControl::Snapshot &snap) mutable {
-        ctx->deleteLater();
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+    AudioDeviceControl::readSnapshot(ctx->token(), [this, ctx, sharedReply, target](const AudioDeviceControl::Snapshot &snap) mutable {
         const auto dev = AudioDeviceControl::findSelected(snap, target, target);
         if (!dev) {
             if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("The selected audio device is unavailable."), QStringLiteral("not-found")));
@@ -1256,9 +1253,8 @@ QJsonObject RuntimeIpcV2::handleAudioDeviceTakeover(const QJsonObject &args)
         }
         publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")},
                            {{QStringLiteral("status"), m_core.ipcStatus()}});
-        auto *ctx2 = new QObject(this);
-        AudioDeviceControl::readSnapshot(ctx2, [this, ctx2, sharedReply](const AudioDeviceControl::Snapshot &snap2) mutable {
-            ctx2->deleteLater();
+        auto ctx2 = std::make_shared<muzaiten::native::AliveGuard>();
+        AudioDeviceControl::readSnapshot(ctx2->token(), [this, ctx2, sharedReply](const AudioDeviceControl::Snapshot &snap2) mutable {
             if (*sharedReply) (*sharedReply)(audioProfileJson(AudioDeviceControl::enumerate(snap2)));
         });
     });
@@ -1287,9 +1283,8 @@ QJsonObject RuntimeIpcV2::handleAudioDeviceRelease(const QJsonObject &args)
                          QStringLiteral("busy"));
     }
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto *ctx = new QObject(this);
-    AudioDeviceControl::readSnapshot(ctx, [this, ctx, sharedReply, target](const AudioDeviceControl::Snapshot &snap) mutable {
-        ctx->deleteLater();
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+    AudioDeviceControl::readSnapshot(ctx->token(), [this, ctx, sharedReply, target](const AudioDeviceControl::Snapshot &snap) mutable {
         const auto dev = AudioDeviceControl::findSelected(snap, target, target);
         if (!dev) {
             if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("The selected audio device is unavailable."), QStringLiteral("not-found")));
@@ -1302,9 +1297,8 @@ QJsonObject RuntimeIpcV2::handleAudioDeviceRelease(const QJsonObject &args)
         }
         publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")},
                            {{QStringLiteral("status"), m_core.ipcStatus()}});
-        auto *ctx2 = new QObject(this);
-        AudioDeviceControl::readSnapshot(ctx2, [this, ctx2, sharedReply](const AudioDeviceControl::Snapshot &snap2) mutable {
-            ctx2->deleteLater();
+        auto ctx2 = std::make_shared<muzaiten::native::AliveGuard>();
+        AudioDeviceControl::readSnapshot(ctx2->token(), [this, ctx2, sharedReply](const AudioDeviceControl::Snapshot &snap2) mutable {
             if (*sharedReply) (*sharedReply)(audioProfileJson(AudioDeviceControl::enumerate(snap2)));
         });
     });
@@ -1835,11 +1829,10 @@ QJsonObject RuntimeIpcV2::handleRateAlbum(const QJsonObject &args)
         q.page = LibraryReader::CatalogueQuery::Page::Albums;
         q.artist = albumArtist;
         q.showPlaceholders = false;
-        auto *ctx = new QObject(this);
+        auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
         ensureLibraryReader()->localCatalogue(
-            ctx, 1, std::move(q),
+            ctx->token(), 1, std::move(q),
             [ctx, albumTitle, submitRelease = std::move(submitRelease)](Async::Result<LibraryReader::CatalogueRows> res) mutable {
-                ctx->deleteLater();
                 QString matchedRelease;
                 if (res.ok() && res.value) {
                     for (const Album &a : res.value->albums) {
@@ -1901,12 +1894,11 @@ QJsonObject RuntimeIpcV2::handleTrackFlagsGet(const QJsonObject &args)
         tracks.push_back(std::move(t));
     }
 
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->trackFlags(
-        ctx, 1, std::move(tracks),
+        ctx->token(), 1, std::move(tracks),
         [ctx, requestedPaths = std::move(requestedPaths), reply = std::move(reply)](
             Async::Result<LibraryReader::TrackFlagBatch> res) mutable {
-            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Track flags lookup failed") : res.error.message));
                 return;
@@ -2442,8 +2434,8 @@ QJsonObject RuntimeIpcV2::handleDuplicateCopies(const QJsonObject &args, bool ed
         (*send)(ok ? QJsonObject{{QStringLiteral("updated"), true}} : makeError(m_core.m_database->lastError()));
         return {};
     }
-    auto *ctx = new QObject(this);
-    ensureLibraryReader()->read(ctx, 1, [](LibraryReader::Stores &stores) {
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+    ensureLibraryReader()->read(ctx->token(), 1, [](LibraryReader::Stores &stores) {
         if (!stores.selectedCatalogue) return AudioAnalysisData::loadDuplicateGroups(stores.library, stores.features);
         const auto core = CoreStore::open(*stores.selectedCatalogue);
         if (!core) throw std::runtime_error(core.error().detail);
@@ -2451,7 +2443,6 @@ QJsonObject RuntimeIpcV2::handleDuplicateCopies(const QJsonObject &args, bool ed
         if (!groups) throw std::runtime_error(groups.error().detail);
         return std::move(*groups);
     }, [ctx, send](Async::Result<QVector<AudioAnalysisData::DuplicateGroup>> result) {
-        ctx->deleteLater();
         if (!*send) return;
         if (!result.ok() || !result.value) return (*send)(makeError(result.error.message, QStringLiteral("duplicate-list-error")));
         QJsonArray list;
@@ -2749,9 +2740,9 @@ QJsonObject RuntimeIpcV2::handleTasteProfileStatus()
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
-        ctx, 1,
+        ctx->token(), 1,
         [](LibraryReader::Stores &stores) -> TasteSnapshot {
             TasteSnapshot snap;
             snap.totalListens = stores.totalListens();
@@ -2895,7 +2886,6 @@ QJsonObject RuntimeIpcV2::handleTasteProfileStatus()
             return snap;
         },
         [this, ctx, sharedReply](Async::Result<TasteSnapshot> res) mutable {
-            ctx->deleteLater();
             if (!*sharedReply) return;
             if (!res.ok() || !res.value) {
                 (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Taste profile read failed")
@@ -2995,21 +2985,21 @@ QJsonObject RuntimeIpcV2::handleTasteProfileExclude(const QJsonObject &args)
                 return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
             }
             auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-            QPointer<RuntimeIpcV2> self(this);
+            const auto alive = m_alive.token();
             m_core.setTrackFlagForSongAsync(
                 value, QStringLiteral("never_radio"), !remove,
-                [self, kind, value, remove, sharedReply](bool ok, const QStringList &) mutable {
-                    if (!self || !*sharedReply) return;
+                [this, alive, kind, value, remove, sharedReply](bool ok, const QStringList &) mutable {
+                    if (!alive.alive() || !*sharedReply) return;
                     if (!ok) {
                         (*sharedReply)(makeError(QStringLiteral("Failed to update track exclusion")));
                         return;
                     }
-                    self->publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("exclusions")});
+                    publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("exclusions")});
                     (*sharedReply)({
                         {QStringLiteral("kind"), kind},
                         {QStringLiteral("value"), value},
                         {QStringLiteral("removed"), remove},
-                        {QStringLiteral("exclusions"), self->collectExclusionsJson()},
+                        {QStringLiteral("exclusions"), collectExclusionsJson()},
                     });
                 });
             return {};
@@ -3277,9 +3267,9 @@ void RuntimeIpcV2::replyWithGenreCurationStatus(IpcServer::Reply reply)
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->read(
-        ctx, 1,
+        ctx->token(), 1,
         [](LibraryReader::Stores &stores) -> GenreSnapshot {
             GenreSnapshot snap;
             muzaiten::domain::GenreSettings settings;
@@ -3301,7 +3291,6 @@ void RuntimeIpcV2::replyWithGenreCurationStatus(IpcServer::Reply reply)
             return snap;
         },
         [ctx, sharedReply](Async::Result<GenreSnapshot> res) mutable {
-            ctx->deleteLater();
             if (!*sharedReply) return;
             if (!res.ok() || !res.value) {
                 (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Genre curation read failed")
@@ -3438,9 +3427,9 @@ QJsonObject RuntimeIpcV2::handleGenreCurationSet(const QJsonObject &args)
     if (m_core.m_selectedHistory) {
         if (action == QLatin1String("reset") && edits.isEmpty()) {
             auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-            auto *ctx = new QObject(this);
+            auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
             ensureLibraryReader()->read(
-                ctx, 1,
+                ctx->token(), 1,
                 [](LibraryReader::Stores &stores) -> muzaiten::domain::GenreSettings {
                     if (stores.selectedCatalogue != nullptr) {
                         const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
@@ -3453,7 +3442,6 @@ QJsonObject RuntimeIpcV2::handleGenreCurationSet(const QJsonObject &args)
                 },
                 [ctx, sharedReply, runCoreEdits = std::move(runCoreEdits)](
                     Async::Result<muzaiten::domain::GenreSettings> res) mutable {
-                    ctx->deleteLater();
                     if (!*sharedReply) return;
                     if (!res.ok() || !res.value) {
                         (*sharedReply)(makeError(res.error.message.isEmpty()

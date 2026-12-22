@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QString>
-#include <QMetaType>
 
 struct PlaybackProfile {
     QString id = QStringLiteral("shared-default");
@@ -97,4 +96,3 @@ struct PlaybackProfile {
     }
 };
 
-Q_DECLARE_METATYPE(PlaybackProfile)

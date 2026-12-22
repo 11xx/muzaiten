@@ -2,7 +2,7 @@
 #include "core/ScanReadWitness.h"
 
 #include "app/StorePathChecks.h"
-#include "core/SdBusQtDriver.h"
+#include "core/SdBusLoopDriver.h"
 #include "domain/CoreStore.h"
 #include "fs/FilePublish.h"
 #include "native/Crypto.h"
@@ -12,7 +12,6 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
-#include <QSocketNotifier>
 
 #include <algorithm>
 #include <array>
@@ -23,6 +22,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -822,7 +822,7 @@ bool ensureTargetDirChain(const fs::path &dir, ScopedFd &outFd, QString *error)
 struct RecoveryFolder::SleepMonitor {
     sd_bus *bus = nullptr;
     sd_bus_slot *slot = nullptr;
-    muzaiten::native_qt::SdBusQtDriver driver;
+    muzaiten::core::SdBusLoopDriver driver;
 
     ~SleepMonitor() { stop(); }
 
@@ -847,15 +847,16 @@ struct RecoveryFolder::SleepMonitor {
     }
 };
 
-RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profile, QObject *parent)
-    : QObject(parent), m_owner(owner), m_profile(std::move(profile)),
+RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profile)
+    : m_owner(owner), m_profile(std::move(profile)),
       m_choiceFile(nativeName(fs::path(m_profile.state.toStdString()) / ("recovery-" + owner.identity()->installation + ".json"))),
-      m_live(owner.currentCut())
+      m_live(owner.currentCut()),
+      m_loop(&muzaiten::native::EventLoop::requireCurrent()),
+      m_timer(*m_loop)
 {
     m_clock.start();
     m_timer.setSingleShot(true);
-    m_timer.setTimerType(Qt::PreciseTimer);
-    connect(&m_timer, &QTimer::timeout, this, &RecoveryFolder::start);
+    m_timer.onTimeout([this] { start(); });
     {
         auto monitor = std::make_unique<SleepMonitor>();
         if (sd_bus_open_system(&monitor->bus) >= 0 && monitor->bus) {
@@ -868,7 +869,7 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
                 &SleepMonitor::onPrepareForSleep,
                 nullptr,
                 this);
-            if (matched >= 0 && monitor->driver.attach(this, monitor->bus)) {
+            if (matched >= 0 && monitor->driver.attach(*m_loop, monitor->bus)) {
                 m_sleepMonitor = std::move(monitor);
                 m_sleepMonitor->driver.process();
             }
@@ -963,7 +964,7 @@ QString RecoveryFolder::choose(const QString &parent)
         resetFailureBackoff();
         watchDestination();
         markDirty(true);
-        emit changed();
+        changed();
         return {};
     } catch (const StorePaths::Refusal &failure) {
         return QString::fromUtf8(failure.what());
@@ -986,7 +987,7 @@ QString RecoveryFolder::decline()
     resetFailureBackoff();
     m_timer.stop();
     watchDestination();
-    emit changed();
+    changed();
     return {};
 }
 
@@ -995,20 +996,42 @@ void RecoveryFolder::ensureInotify()
     if (m_inotifyFd >= 0) return;
     m_inotifyFd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (m_inotifyFd < 0) return;
-    m_inotifyNotifier = new QSocketNotifier(m_inotifyFd, QSocketNotifier::Read, this);
-    connect(m_inotifyNotifier, &QSocketNotifier::activated, this, &RecoveryFolder::handleInotifyReadable);
+    if (m_loop != nullptr && m_loop->addFd(m_inotifyFd, EPOLLIN, [this, alive = m_alive.token()](uint32_t) {
+            if (alive) handleInotifyReadable();
+        })) {
+        m_inotifyWatched = true;
+    }
 }
 
 void RecoveryFolder::closeInotify()
 {
-    delete m_inotifyNotifier;
-    m_inotifyNotifier = nullptr;
+    if (m_inotifyWatched && m_loop != nullptr && m_inotifyFd >= 0) {
+        m_loop->removeFd(m_inotifyFd);
+    }
+    m_inotifyWatched = false;
     if (m_inotifyFd >= 0) {
         ::close(m_inotifyFd);
         m_inotifyFd = -1;
     }
     m_watchedFiles.clear();
     m_watchedDirs.clear();
+}
+
+void RecoveryFolder::setMountWatchEnabled(bool enabled)
+{
+    if (m_mounts < 0 || m_loop == nullptr) return;
+    if (enabled && !m_mountWatched) {
+        if (m_loop->addFd(m_mounts, EPOLLPRI | EPOLLERR, [this, alive = m_alive.token()](uint32_t) {
+                if (!alive || m_mounts < 0) return;
+                drainMountTable(m_mounts);
+                destinationChanged();
+            })) {
+            m_mountWatched = true;
+        }
+    } else if (!enabled && m_mountWatched) {
+        m_loop->removeFd(m_mounts);
+        m_mountWatched = false;
+    }
 }
 
 void RecoveryFolder::handleInotifyReadable()
@@ -1050,20 +1073,15 @@ void RecoveryFolder::watchDestination()
     const auto path = pathOf(m_choice);
     std::set<std::string> wantedDirs;
     if (path.isEmpty()) {
-        if (m_mountWatch) m_mountWatch->setEnabled(false);
+        setMountWatchEnabled(false);
     } else {
         if (m_mounts < 0) {
             m_mounts = ::open("/proc/self/mounts", O_RDONLY | O_CLOEXEC);
             if (m_mounts >= 0) {
-                m_mountWatch = new QSocketNotifier(m_mounts, QSocketNotifier::Exception, this);
-                connect(m_mountWatch, &QSocketNotifier::activated, this, [this] {
-                    drainMountTable(m_mounts);
-                    destinationChanged();
-                });
                 drainMountTable(m_mounts);
             }
         }
-        if (m_mountWatch) m_mountWatch->setEnabled(true);
+        setMountWatchEnabled(true);
         auto directory = parentDirPath(path);
         while (!pathIsDir(directory) && directory != u"/"_s)
             directory = parentDirPath(directory);
@@ -1120,15 +1138,15 @@ CoreResult<CheckpointDirectoryIdentity> RecoveryFolder::destination() const
 
 bool RecoveryFolder::refreshFileVersions()
 {
-    bool changed = false;
+    bool anyChanged = false;
     for (auto &[file, version] : m_fileVersions) {
         const auto observed = scanPathWitness(file.native());
         if (observed != version) {
             version = observed;
-            changed = true;
+            anyChanged = true;
         }
     }
-    return changed;
+    return anyChanged;
 }
 
 void RecoveryFolder::destinationChanged()
@@ -1146,7 +1164,7 @@ void RecoveryFolder::destinationChanged()
         m_error.clear();
         resetFailureBackoff();
         markDirty(true);
-        emit changed();
+        changed();
     } else {
         m_timer.stop();
         const auto error = QString::fromStdString(selected.error().detail);
@@ -1155,7 +1173,7 @@ void RecoveryFolder::destinationChanged()
         m_error = error;
         watchDestination();
         if (m_job && !m_exporting) m_job->cancel();
-        if (changedStatus) emit changed();
+        if (changedStatus) changed();
     }
 }
 
@@ -1178,7 +1196,7 @@ void RecoveryFolder::observe(const Cut &cut)
     m_live = cut;
     if (pathOf(m_choice).isEmpty() || m_stopped) return;
     if (!current() && !m_pausedOnFailure) markDirty();
-    if (wasCurrent != current() || hadNewer != !meetsCut(m_lastPoint, cut)) emit changed();
+    if (wasCurrent != current() || hadNewer != !meetsCut(m_lastPoint, cut)) changed();
 }
 
 void RecoveryFolder::resetFailureBackoff()
@@ -1216,7 +1234,7 @@ void RecoveryFolder::start()
     if (!selected) {
         m_unavailable = true;
         m_error = QString::fromStdString(selected.error().detail);
-        emit changed();
+        changed();
         return;
     }
     m_cancelled = false;
@@ -1229,7 +1247,7 @@ void RecoveryFolder::start()
         finish(std::unexpected(std::move(sent.error())));
         return;
     }
-    emit changed();
+    changed();
 }
 
 void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
@@ -1296,7 +1314,7 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
             m_timer.stop();
         }
     }
-    emit changed();
+    changed();
     schedule();
 }
 
@@ -1308,7 +1326,7 @@ void RecoveryFolder::retry()
     m_verified.reset();
     destinationChanged();
     if (!m_unavailable) markDirty(true);
-    emit changed();
+    changed();
 }
 
 QString RecoveryFolder::exportFile(const QString &path)
@@ -1332,7 +1350,7 @@ QString RecoveryFolder::exportFile(const QString &path)
         if (result) m_exportMessage = u"Verified recovery file saved at %1."_s.arg(nativeName(result->file));
         else if (result.error().code == CoreErrorCode::Cancelled) m_exportMessage = u"Export cancelled."_s;
         else m_exportMessage = QString::fromStdString(result.error().detail);
-        emit changed();
+        changed();
         schedule();
     });
     if (!sent) return QString::fromStdString(sent.error().detail);
@@ -1340,7 +1358,7 @@ QString RecoveryFolder::exportFile(const QString &path)
     m_job = std::move(*sent);
     m_exporting = true;
     m_exportMessage.clear();
-    emit changed();
+    changed();
     return {};
 }
 
@@ -1364,11 +1382,11 @@ void RecoveryFolder::stop()
 {
     if (m_stopped) return;
     m_stopped = true;
+    m_alive.invalidate();
     m_timer.stop();
     cancel();
     closeInotify();
-    delete m_mountWatch;
-    m_mountWatch = nullptr;
+    setMountWatchEnabled(false);
     if (m_mounts >= 0) ::close(m_mounts);
     m_mounts = -1;
     m_sleepMonitor.reset();

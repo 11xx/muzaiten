@@ -152,7 +152,7 @@ int main(int argc, char **argv)
     PlaylistDatabase playlists("savedplay-pl");
     SettingsStore state(dir.filePath("state.sqlite"));
     PlayerCore player(new SilentBackend());
-    QueueSession session(player, db, playlists, state, nullptr);
+    QueueSession session(player, db, playlists, state);
     CHECK(session.loadQueueState());
     player.resetQueue(selected->tracks, selected->start);
     session.linkObserved(copy, selected->occurrences, {2, 0}, true);

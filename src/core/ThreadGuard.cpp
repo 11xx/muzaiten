@@ -1,21 +1,22 @@
 #include "core/ThreadGuard.h"
 
-#include <QThread>
 #include <QtGlobal>
 #include <atomic>
+#include <thread>
 
 namespace {
-std::atomic<QThread *> guiThread{nullptr};
+std::atomic<std::thread::id> guiThread{};
 }
 
 void ThreadGuard::markGuiThread()
 {
-    guiThread.store(QThread::currentThread(), std::memory_order_release);
+    guiThread.store(std::this_thread::get_id(), std::memory_order_release);
 }
 
 bool ThreadGuard::onGuiThread()
 {
-    return guiThread.load(std::memory_order_acquire) == QThread::currentThread();
+    const auto marked = guiThread.load(std::memory_order_acquire);
+    return marked != std::thread::id{} && marked == std::this_thread::get_id();
 }
 
 void ThreadGuard::assertNotGui(const char *operation)

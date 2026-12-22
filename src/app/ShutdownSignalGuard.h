@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QPointer>
+#include "native/EventLoop.h"
 
 #include <csignal>
 #include <cstddef>
@@ -8,11 +8,8 @@
 #include <functional>
 #include <sys/types.h>
 
-class QObject;
-class QSocketNotifier;
-
-// Bridges SIGTERM and SIGINT onto a Qt event loop callback using an
-// async-signal-safe process-lifetime self-pipe and SA_RESTART | SA_RESETHAND.
+// Bridges SIGTERM and SIGINT onto the current native EventLoop callback using
+// an async-signal-safe process-lifetime self-pipe and SA_RESTART | SA_RESETHAND.
 // The first handled SIGTERM or SIGINT triggers the shutdown callback once, and
 // SA_RESETHAND resets each signal's disposition to SIG_DFL atomically in the
 // kernel upon first delivery so repeating that signal terminates a stalled
@@ -26,7 +23,7 @@ public:
     using BeforeLoadFn = void (*)(int sig);
     using BeforeClaimFn = void (*)();
 
-    ShutdownSignalGuard(QObject *parent, std::function<void()> onShutdown);
+    explicit ShutdownSignalGuard(std::function<void()> onShutdown);
     ~ShutdownSignalGuard();
 
     ShutdownSignalGuard(const ShutdownSignalGuard &) = delete;
@@ -45,5 +42,6 @@ private:
     bool m_installedTerm = false;
     bool m_installedInt = false;
     bool m_notified = false;
-    QPointer<QSocketNotifier> m_notifier;
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    int m_watchedFd = -1;
 };

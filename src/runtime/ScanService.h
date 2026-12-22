@@ -5,8 +5,8 @@
 #include "core/ScanRoot.h"
 #include "core/Track.h"
 #include "native/EventLoop.h"
+#include "native/Signal.h"
 #include <QJsonArray>
-#include <QObject>
 #include <QStringList>
 #include <memory>
 #include <string>
@@ -15,7 +15,6 @@
 
 class Database;
 class SettingsStore;
-class QThread;
 class ScanPipeline;
 
 struct ScanProgress {
@@ -38,14 +37,17 @@ struct ScanOutcome {
     qint64 deferred = 0;
     QString priorityRequest = {};
 };
-Q_DECLARE_METATYPE(ScanProgress)
-Q_DECLARE_METATYPE(ScanOutcome)
 
-class ScanService final : public QObject {
-    Q_OBJECT
+class ScanService final {
 public:
-    ScanService(std::unique_ptr<ScanStore> store, SettingsStore &settings, QObject *parent = nullptr);
-    ~ScanService() override;
+    ScanService(std::unique_ptr<ScanStore> store, SettingsStore &settings);
+    ~ScanService();
+
+    ScanService(const ScanService &) = delete;
+    ScanService &operator=(const ScanService &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
+
     bool running() const;
     bool scanning() const;
     bool idle() const;
@@ -70,18 +72,19 @@ public:
     static void saveExcludedDirectories(SettingsStore &settings, const std::vector<std::string> &patterns,
                                         Database *library = nullptr);
     static void resetExcludedDirectories(SettingsStore &settings, Database *library = nullptr);
-signals:
-    void progress(ScanProgress value);
-    void finished(ScanOutcome value);
-    void tracksCommitted(QVector<Track> tracks);
-    void tracksMarkedMissing(QStringList paths);
-    void tracksMarkedPresent(QStringList paths);
-    void libraryChanged();
-    void playlistsChanged();
-    void busyChanged(bool busy);
-    void fillStateChanged();
-    void stopped();
-    void notice(QString message, int timeoutMs);
+
+    muzaiten::native::Signal<ScanProgress> progress;
+    muzaiten::native::Signal<ScanOutcome> finished;
+    muzaiten::native::Signal<QVector<Track>> tracksCommitted;
+    muzaiten::native::Signal<QStringList> tracksMarkedMissing;
+    muzaiten::native::Signal<QStringList> tracksMarkedPresent;
+    muzaiten::native::Signal<> libraryChanged;
+    muzaiten::native::Signal<> playlistsChanged;
+    muzaiten::native::Signal<bool> busyChanged;
+    muzaiten::native::Signal<> fillStateChanged;
+    muzaiten::native::Signal<> stopped;
+    muzaiten::native::Signal<QString, int> notice;
+
 private:
     void cancelInternal(bool userInitiated);
     void setFillPausedPersisted(bool paused);

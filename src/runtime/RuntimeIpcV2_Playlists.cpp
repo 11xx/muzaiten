@@ -772,11 +772,10 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
-        auto *ctx = new QObject(this);
+        auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
         ensureLibraryReader()->corePlaylists(
-            ctx, 1, targetCore, /*includeItems=*/true,
+            ctx->token(), 1, targetCore, /*includeItems=*/true,
             [ctx, playlistId, coreId, complete, reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
-                ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist read failed") : res.error.message));
                     return;
@@ -979,12 +978,11 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                 }
                 const std::optional<QString> targetCore = corePlaylistId.isEmpty()
                     ? std::nullopt : std::optional<QString>(corePlaylistId);
-                auto *ctx = new QObject(this);
+                auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
                 ensureLibraryReader()->corePlaylists(
-                    ctx, 1, targetCore, /*includeItems=*/false,
+                    ctx->token(), 1, targetCore, /*includeItems=*/false,
                     [ctx, corePlaylistId, legacyPlaylistId, destinations, revision, reply = std::move(reply)]
                     (Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
-                        ctx->deleteLater();
                         if (!res.ok() || !res.value)
                             return reply(makeError(res.error.message.isEmpty() ? u"Playlist read failed"_s : res.error.message));
                         const Playlist *found = nullptr;
@@ -1089,7 +1087,14 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
         }
     }
 
-    const QPointer<RuntimeIpcV2> self(this);
+    struct SelfGuard {
+        RuntimeIpcV2 *ptr = nullptr;
+        muzaiten::native::AliveToken alive;
+        explicit operator bool() const noexcept { return ptr != nullptr && alive.alive(); }
+        RuntimeIpcV2 *operator->() const noexcept { return ptr; }
+    };
+    const SelfGuard self{this, m_alive.token()};
+    const auto alive = m_alive.token();
     const auto bound = [self, host, review] {
         return self && self->m_core.m_extensions == host && playlistAccount(host, review->account.extension) == review->account;
     };
@@ -1105,8 +1110,8 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
         return sha256HexQ(QJsonDocument(basis).toJson(QJsonDocument::Compact));
     };
 
-    const auto resolveSource = [bound, self, host, session, player, review, store](bool capture, std::function<void(bool)> done) {
-        if (!bound() || self->m_core.m_queueSession != session || self->m_core.m_player != player) {
+    const auto resolveSource = [this, alive, self, bound, host, session, player, review, store](bool capture, std::function<void(bool)> done) {
+        if (!bound() || m_core.m_queueSession != session || m_core.m_player != player) {
             done(false);
             return;
         }
@@ -1262,7 +1267,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
             };
 
             if (!review->preview.isEmpty()) {
-                auto projection = self->handleObservedDiff(review->preview);
+                auto projection = handleObservedDiff(review->preview);
                 if (projection.contains(u"error"_s) || projection.value(u"stale"_s).toBool()) {
                     done(false);
                     return;
@@ -1305,12 +1310,12 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
         }
 
         // SourceKind::CorePlaylist
-        auto finishTracks = [self, host, review, capture, done](const Playlist &pl, QVector<Track> tracks) mutable {
-            if (!self || self->m_core.m_extensions != host || playlistAccount(host, review->account.extension) != review->account) {
+        auto finishTracks = [this, alive, host, review, capture, done](const Playlist &pl, QVector<Track> tracks) mutable {
+            if (!alive.alive() || m_core.m_extensions != host || playlistAccount(host, review->account.extension) != review->account) {
                 done(false);
                 return;
             }
-            self->m_core.hydrateExtensionTracks(tracks);
+            m_core.hydrateExtensionTracks(tracks);
             const auto routing = host->serviceRouting();
             const auto &acct = review->account;
             QVector<RemotePlaylist::Row> rows;
@@ -1347,14 +1352,13 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
             }
         };
 
-        if (self->m_core.m_selectedHistory) {
+        if (m_core.m_selectedHistory) {
             const std::optional<QString> targetCore = review->corePlaylistId.isEmpty()
                 ? std::nullopt : std::optional<QString>(review->corePlaylistId);
-            auto *ctx = new QObject(self.data());
-            self->ensureLibraryReader()->corePlaylists(
-                ctx, 1, targetCore, /*includeItems=*/true,
+            auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+            ensureLibraryReader()->corePlaylists(
+                ctx->token(), 1, targetCore, /*includeItems=*/true,
                 [ctx, review, finishTracks = std::move(finishTracks), done](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
-                    ctx->deleteLater();
                     if (!res.ok() || !res.value) return done(false);
                     const Playlist *found = nullptr;
                     for (const Playlist &pl : res.value->playlists) {
@@ -1772,12 +1776,11 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
         }
         auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
         const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
-        auto *ctx = new QObject(this);
+        auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
         ensureLibraryReader()->corePlaylists(
-            ctx, 1, targetCore, /*includeItems=*/true,
+            ctx->token(), 1, targetCore, /*includeItems=*/true,
             [this, ctx, playlistId, coreId, direction, stale, applyPlaylistToQueue = std::move(applyPlaylistToQueue),
              sharedReply](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
-                ctx->deleteLater();
                 if (!*sharedReply) return;
                 if (!res.ok() || !res.value) {
                     (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist read failed") : res.error.message));
@@ -2021,12 +2024,11 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                 if (missingLocalPaths.isEmpty()) {
                     runCoreSync(std::move(liveQueue));
                 } else {
-                    auto *candCtx = new QObject(this);
+                    auto candCtx = std::make_shared<muzaiten::native::AliveGuard>();
                     ensureLibraryReader()->localPlaylistCandidates(
-                        candCtx, 1, missingLocalPaths,
+                        candCtx->token(), 1, missingLocalPaths,
                         [candCtx, liveQueue = std::move(liveQueue), missingLocalIndices = std::move(missingLocalIndices),
                          runCoreSync = std::move(runCoreSync)](Async::Result<QVector<Track>> candRes) mutable {
-                            candCtx->deleteLater();
                             if (candRes.ok() && candRes.value) {
                                 QHash<QString, Track> byPath;
                                 for (const Track &t : *candRes.value) {
@@ -2460,12 +2462,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistsList(const QJsonObject &args)
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
-        auto *ctx = new QObject(this);
+        auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
         ensureLibraryReader()->corePlaylists(
-            ctx, 1, std::nullopt, /*includeItems=*/false,
+            ctx->token(), 1, std::nullopt, /*includeItems=*/false,
             [revision = m_playlistsRevision, offset, limit, pageEnv, ctx,
              reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
-                ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlists read failed") : res.error.message));
                     return;
@@ -2547,12 +2548,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
-        auto *ctx = new QObject(this);
+        auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
         ensureLibraryReader()->corePlaylists(
-            ctx, 1, targetCore, /*includeItems=*/true,
+            ctx->token(), 1, targetCore, /*includeItems=*/true,
             [this, ctx, id, coreId, offset, limit, pageEnv, revision = m_playlistsRevision,
              reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
-                ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist read failed") : res.error.message));
                     return;
@@ -2694,9 +2694,8 @@ void RuntimeIpcV2::readPlaylistAlbums(const QJsonObject &args, bool create,
         reject(makeError(u"Library or playlist changed. Select again."_s, u"stale-selection"_s));
         return;
     }
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     auto finish = [ctx, current, apply, reject](Async::Result<LibraryReader::CatalogueRows> result) {
-        ctx->deleteLater();
         if (!result.ok() || !result.value || result.value->tracks.isEmpty() || !current()) {
             reject(makeError(u"Album selection is incomplete or changed. Select again."_s, u"stale-selection"_s));
             return;
@@ -2710,10 +2709,10 @@ void RuntimeIpcV2::readPlaylistAlbums(const QJsonObject &args, bool create,
         query.albums = albums;
         query.oneFilePerSlot = true;
         query.showPlaceholders = m_core.m_state->setting(u"scan.guessedPlaceholders"_s, u"0"_s) == u"1"_s;
-        reader->localCatalogue(ctx, 1, std::move(query), std::move(finish));
+        reader->localCatalogue(ctx->token(), 1, std::move(query), std::move(finish));
         return;
     }
-    reader->read(ctx, 1, [albums, artists](LibraryReader::Stores &stores) {
+    reader->read(ctx->token(), 1, [albums, artists](LibraryReader::Stores &stores) {
         LibraryReader::CatalogueRows rows;
         QHash<QPair<QString, QString>, QVector<Track>> groups;
         for (const auto &track : stores.library.allTracks(albums)) {
@@ -3095,7 +3094,7 @@ void RuntimeIpcV2::resolveCorePlaylistInputs(
 
             state->admittedAnyExtension = true;
             m_core.admitExtensionTracks(
-                this, std::move(fallbackTracks),
+                m_alive.token(), std::move(fallbackTracks),
                 [this, state, extEntries, fallbackIndices = std::move(fallbackIndices),
                  finalizeAll = std::move(finalizeAll)](AppCore::LocalFileAdmissionResult admitted) mutable {
                     if (!admitted.error.isEmpty()) {
@@ -3191,12 +3190,11 @@ void RuntimeIpcV2::resolveCorePlaylistInputs(
         return;
     }
 
-    auto *ctx = new QObject(this);
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     ensureLibraryReader()->localPlaylistFiles(
-        ctx, 1, state->localPaths, LibraryReader::PlaylistLookup::Occurrences,
+        ctx->token(), 1, state->localPaths, LibraryReader::PlaylistLookup::Occurrences,
         [ctx, state, resolveExtensions = std::move(resolveExtensions)](
             Async::Result<QVector<Track>> res, std::uint64_t frontier) mutable {
-            ctx->deleteLater();
             if (!res.ok() || !res.value || res.value->size() != state->localIndices.size()) {
                 state->reject(makeError(res.error.message.isEmpty()
                     ? QStringLiteral("Invalid playlist paths") : res.error.message));
@@ -3724,8 +3722,8 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 return;
             }
             const auto encoding = format == QLatin1String("csv") ? PlaylistExport::Format::Csv : PlaylistExport::Format::M3u8;
-            muzaiten::native_qt::runOnGlobalPool(
-                this,
+            muzaiten::native::ThreadPool::global().submitTo(
+                *m_loop, m_alive.token(),
                 [path, items = std::move(before.items), encoding] {
                     return PlaylistExport::write(path, items, encoding);
                 },
@@ -4085,12 +4083,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 },
                 finish);
         } else if (core && !paths.isEmpty()) {
-            auto *ctx = new QObject(this);
+            auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
             const auto lookup = action == Action::Add ? LibraryReader::PlaylistLookup::Occurrences
                                                       : LibraryReader::PlaylistLookup::Candidates;
-            ensureLibraryReader()->localPlaylistFiles(ctx, 1, paths, lookup,
+            ensureLibraryReader()->localPlaylistFiles(ctx->token(), 1, paths, lookup,
                 [ctx, finish, frontier, apply = std::move(apply)](auto result, auto) mutable {
-                    ctx->deleteLater();
                     if (!result.ok() || !result.value) finish(makeError(result.error.message));
                     else apply(*result.value, frontier);
                 });
@@ -4101,10 +4098,9 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
     };
 
     if (core) {
-        auto *ctx = new QObject(this);
-        ensureLibraryReader()->corePlaylists(ctx, 1, coreId.isEmpty() ? std::nullopt : std::optional(coreId), true,
+        auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+        ensureLibraryReader()->corePlaylists(ctx->token(), 1, coreId.isEmpty() ? std::nullopt : std::optional(coreId), true,
             [ctx, coreId, id, reply, edit = std::move(edit)](Async::Result<LibraryReader::PlaylistSnapshot> result) mutable {
-                ctx->deleteLater();
                 if (!result.ok() || !result.value) {
                     reply(makeError(result.error.message));
                     return;
@@ -4216,12 +4212,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
-        auto *ctx = new QObject(this);
+        auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
         ensureLibraryReader()->corePlaylists(
-            ctx, 1, targetCore, /*includeItems=*/true,
+            ctx->token(), 1, targetCore, /*includeItems=*/true,
             [ctx, id, coreId, appendPlayable, applyTracks = std::move(applyTracks), reply = std::move(reply)](
                 Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
-                ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist read failed") : res.error.message));
                     return;
@@ -4335,12 +4330,12 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
     auto start = [this, requester, disconnected, cancelHook, reply, filePath, text, name, exactOnly, dryRun, overrides](
                      QVector<PlaylistImport::ImportEntry> fetched, QString fetchedName) {
         if (*disconnected) return;
-        auto *ctx = new QObject(this);
-        *cancelHook = [ctxPtr = QPointer<QObject>(ctx)]() {
-            if (ctxPtr) ctxPtr->deleteLater();
+        auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+        *cancelHook = [ctx]() {
+            ctx->invalidate();
         };
         ensureLibraryReader()->read(
-            ctx, 1,
+            ctx->token(), 1,
             [filePath, text, name, exactOnly, fetched = std::move(fetched), fetchedName](
                 LibraryReader::Stores &stores) mutable -> WorkResult {
                 WorkResult result;
@@ -4464,7 +4459,6 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                 return result;
             },
             [this, ctx, requester, disconnected, reply, dryRun, overrides](Async::Result<WorkResult> result) mutable {
-                ctx->deleteLater();
                 if (*disconnected) return;
                 if (!result.ok() || !result.value || !result.value->error.isEmpty()) {
                     const auto error = result.value ? result.value->error : result.error.message;
@@ -4502,7 +4496,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
     } else {
         auto fetcher = std::make_shared<YouTubePlaylistFetcher>();
         auto holder = std::make_shared<std::shared_ptr<YouTubePlaylistFetcher>>(fetcher);
-        auto *loop = &muzaiten::core::currentOrQtBridgedEventLoop();
+        auto *loop = &muzaiten::native::EventLoop::requireCurrent();
         const auto alive = m_alive.token();
         *cancelHook = [holder]() {
             if (auto f = std::exchange(*holder, nullptr)) f->cancel();
@@ -4637,10 +4631,9 @@ void RuntimeIpcV2::commitPlaylistImport(PlaylistImportPreview preview, const QJs
         reply(response);
     };
     if (selected && !paths.isEmpty()) {
-        auto *ctx = new QObject(this);
-        ensureLibraryReader()->localPlaylistCandidates(ctx, 1, paths,
+        auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+        ensureLibraryReader()->localPlaylistCandidates(ctx->token(), 1, paths,
             [ctx, finish = std::move(finish), reply](Async::Result<QVector<Track>> result) mutable {
-                ctx->deleteLater();
                 if (!result.ok() || !result.value) {
                     reply(makeError(result.error.message));
                     return;

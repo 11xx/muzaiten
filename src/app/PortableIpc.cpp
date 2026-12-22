@@ -1,18 +1,19 @@
 #include "app/AppCore.h"
 
-#include "core/NativePoolQt.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
 #include "domain/PortableMatch.h"
 #include "ipc/IpcServer.h"
 #include "ipc/PortableReply.h"
 #include "musicdata/PortableInput.h"
+#include "native/EventLoop.h"
 #include "native/Fs.h"
+#include "native/ThreadPool.h"
 
 #include <QJsonArray>
-#include <QTimer>
 
 #include <cerrno>
+#include <chrono>
 #include <dirent.h>
 #include <filesystem>
 #include <string>
@@ -83,8 +84,10 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         auto reply = m_ipc->deferReply();
         if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
         using Matches = CoreResult<std::vector<PortableMatch>>;
-        muzaiten::native_qt::runOnGlobalPool(
-            this,
+        auto &loop = muzaiten::native::EventLoop::requireCurrent();
+        muzaiten::native::ThreadPool::global().submitTo(
+            loop,
+            m_alive.token(),
             [selected = m_selectedHistory, recording = recording.toStdString()]() -> Matches {
                 return portableMatches(selected->corePath(), recording);
             },
@@ -235,7 +238,10 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
             m_alive.token(), [requester, release](quint64 disconnectedId) {
                 if (disconnectedId == requester) release();
             });
-        QTimer::singleShot(std::chrono::minutes(5), this, release);
+        auto &loop = muzaiten::native::EventLoop::requireCurrent();
+        loop.scheduleAfter(std::chrono::minutes(5), [alive = m_alive.token(), release] {
+            if (alive) release();
+        });
         return {{QStringLiteral("stage"), QString::fromStdString(transfer->path().string())},
             {QStringLiteral("operation"), QString::fromStdString(transfer->path().filename().string())}};
     }

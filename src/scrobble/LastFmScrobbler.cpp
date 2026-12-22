@@ -1,6 +1,6 @@
 #include "scrobble/LastFmScrobbler.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/Log.h"
@@ -125,7 +125,7 @@ qint64 currentWallSecs() noexcept
 } // namespace
 
 LastFmScrobbler::LastFmScrobbler(muzaiten::native::EventLoop *loop)
-    : m_loop(loop != nullptr ? loop : &muzaiten::core::currentOrQtBridgedEventLoop())
+    : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_retryTimer(*m_loop)
     , m_pendingAckRetryTimer(*m_loop)
     , m_authPollTimer(*m_loop)

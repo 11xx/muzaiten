@@ -2696,19 +2696,18 @@ private slots:
             QVERIFY(initDb.open(libFile.path()));
         }
         LibraryReader::Paths readerPaths{libFile, {}, {}, {}};
-        LibraryReader reader(readerPaths, std::make_shared<const domain::CorePath>(*pair.corePath), nullptr);
+        LibraryReader reader(readerPaths, std::make_shared<const domain::CorePath>(*pair.corePath));
         const auto closeReader = qScopeGuard([&] {
             bool stopped = false;
-            QObject ctx;
-            QObject::connect(&reader, &LibraryReader::stopped, &ctx, [&] { stopped = true; });
+            auto stopConn = reader.stopped.connectScoped([&] { stopped = true; });
             reader.stop();
             (void)QTest::qWaitFor([&] { return stopped; }, 5000);
         });
         reader.setServiceRouting(routing);
 
-        QObject reqCtx;
+        muzaiten::native::AliveGuard reqCtx;
         std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> snapRes;
-        reader.corePlaylists(&reqCtx, 1, QString::fromStdString(playlistId), true,
+        reader.corePlaylists(reqCtx.token(), 1, QString::fromStdString(playlistId), true,
             [&](Async::Result<LibraryReader::PlaylistSnapshot> res) { snapRes = std::move(res); });
         QVERIFY(QTest::qWaitFor([&] { return snapRes.has_value(); }, 5000));
         QVERIFY(snapRes->ok() && snapRes->value.has_value());
@@ -2731,7 +2730,7 @@ private slots:
         routeEntry.activeConnectionId = u"conn-1"_s;
         reader.setServiceRouting(ServiceRoutingTable::build({routeEntry}));
         snapRes.reset();
-        reader.corePlaylists(&reqCtx, 2, QString::fromStdString(playlistId), true,
+        reader.corePlaylists(reqCtx.token(), 2, QString::fromStdString(playlistId), true,
             [&](Async::Result<LibraryReader::PlaylistSnapshot> res) { snapRes = std::move(res); });
         QVERIFY(QTest::qWaitFor([&] { return snapRes.has_value(); }, 5000));
         QVERIFY(snapRes->ok() && snapRes->value.has_value());

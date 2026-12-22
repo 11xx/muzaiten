@@ -5,7 +5,6 @@
 #include "musicdata/TypeId.h"
 #include "scanner/TagReader.h"
 
-#include <QTimer>
 #include <cerrno>
 #include <sys/stat.h>
 
@@ -192,19 +191,26 @@ CoreResult<NextWork> readNext(const CorePath &path, std::int64_t cursor, bool re
 }
 }
 
-CoreRatingWorker::CoreRatingWorker(DomainCoordinator &coordinator, QObject *parent)
-    : QObject(parent), owner(coordinator)
+CoreRatingWorker::CoreRatingWorker(DomainCoordinator &coordinator)
+    : m_loop(&muzaiten::native::EventLoop::requireCurrent()), owner(coordinator)
 {
+}
+
+CoreRatingWorker::~CoreRatingWorker()
+{
+    m_alive.invalidate();
 }
 
 template<class Work, class Reply>
 void CoreRatingWorker::onFileLane(Work work, Reply reply)
 {
-    files.submitDetached([this, work = std::move(work), reply = std::move(reply)]() mutable {
+    const auto alive = m_alive.token();
+    auto *loop = m_loop;
+    files.submitDetached([loop, alive, work = std::move(work), reply = std::move(reply)]() mutable {
         auto value = work();
-        QMetaObject::invokeMethod(this, [reply = std::move(reply), value = std::move(value)]() mutable {
+        muzaiten::native::postGuarded(*loop, alive, [reply = std::move(reply), value = std::move(value)]() mutable {
             reply(std::move(value));
-        }, Qt::QueuedConnection);
+        });
     });
 }
 
@@ -226,7 +232,7 @@ void CoreRatingWorker::wake()
 void CoreRatingWorker::shutdown()
 {
     closing = true;
-    if (!active) emit stopped();
+    if (!active) stopped();
 }
 
 void CoreRatingWorker::next()
@@ -243,7 +249,7 @@ void CoreRatingWorker::next()
             if (deferredJournals.contains(journal.intent)) return next();
             auto proof = Publication::restore(journal.manifest);
             if (!proof) {
-                emit notice(proof.error(), 10000);
+                notice(proof.error(), 10000);
                 return next();
             }
             auto publication = std::make_shared<Publication>(std::move(*proof));
@@ -298,7 +304,7 @@ void CoreRatingWorker::prepare(std::int64_t intent, std::string attempt)
     },
         [this, intent, attempt](Prepared work) {
             if (!work) {
-                if (!work.error().second.isEmpty()) emit notice(work.error().second, 5000);
+                if (!work.error().second.isEmpty()) notice(work.error().second, 5000);
                 return complete(intent, attempt, work.error().first);
             }
             auto &[claim, proof] = *work;
@@ -311,7 +317,7 @@ void CoreRatingWorker::prepare(std::int64_t intent, std::string attempt)
                         return true;
                     }, [this, error = result.error()](bool) {
                         if (error.code == CoreErrorCode::StaleRevision) {
-                            emit notice(QString::fromStdString(error.detail), 10000);
+                            notice(QString::fromStdString(error.detail), 10000);
                             return next();
                         }
                         failed(error);
@@ -332,7 +338,7 @@ void CoreRatingWorker::publish(Claim claim, std::shared_ptr<Publication> proof)
     auto sent = owner.fenceRatingPublication(m_alive.token(), claim, [proof, state] {
         *state = proof->publish();
     }, [this, claim, proof, state](CoreResult<void> result) {
-        if (!result) emit notice(QString::fromStdString(result.error().detail), 5000);
+        if (!result) notice(QString::fromStdString(result.error().detail), 5000);
         verify(claim.intent, claim.attempt, proof, *state);
     });
     if (!sent) failed(sent.error());
@@ -396,7 +402,7 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
                     return verify(intent, attempt, proof, retryOp);
                 }
                 if (!preserved.empty()) {
-                    emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
+                    notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
                         .arg(QString::fromStdString(preserved)), 10000);
                 }
                 if (saved.error().code == CoreErrorCode::StaleRevision)
@@ -404,9 +410,9 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
                 return failed(saved.error());
             }
             if (retriedIntent == intent) retriedIntent = 0;
-            emit changed();
+            changed();
             if (!saved->preservedOriginal.empty()) {
-                emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
+                notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
                     .arg(QString::fromStdString(saved->preservedOriginal)), 10000);
             }
             if (proof && saved->disposition == State::Published)
@@ -423,7 +429,7 @@ void CoreRatingWorker::retire(std::int64_t intent, std::string attempt, std::sha
     onFileLane([proof] { return proof->retireOriginal(); }, [this, intent, attempt = std::move(attempt)](bool removed) {
         if (!removed) {
             recoveryNeeded = true;
-            emit notice(QStringLiteral("The rating was written, but its recovery original needs attention"), 10000);
+            notice(QStringLiteral("The rating was written, but its recovery original needs attention"), 10000);
             return next();
         }
         const auto done = owner.finishRatingRetirement(m_alive.token(), intent, attempt, [this, intent](CoreResult<void> result) {
@@ -432,7 +438,7 @@ void CoreRatingWorker::retire(std::int64_t intent, std::string attempt, std::sha
                     return deferJournal(intent, result.error());
                 return failed(result.error());
             }
-            emit changed();
+            changed();
             next();
         });
         if (!done) failed(done.error());
@@ -445,7 +451,7 @@ void CoreRatingWorker::cleanup(std::int64_t intent, std::string attempt, std::sh
         [this, intent, attempt = std::move(attempt)](bool removed) {
             if (!removed) {
                 recoveryNeeded = true;
-                emit notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
+                notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
                 return next();
             }
             const auto done = owner.finishRatingCleanup(m_alive.token(), intent, attempt, [this, intent](CoreResult<void> result) {
@@ -454,7 +460,7 @@ void CoreRatingWorker::cleanup(std::int64_t intent, std::string attempt, std::sh
                         return deferJournal(intent, result.error());
                     return failed(result.error());
                 }
-                emit changed();
+                changed();
                 next();
             });
             if (!done) failed(done.error());
@@ -470,13 +476,13 @@ void CoreRatingWorker::recoverConflict(std::int64_t intent, std::string attempt,
     }, [this, intent, attempt = std::move(attempt)](std::pair<std::string, bool> result) {
         if (!result.first.empty()) {
             recoveryNeeded = true;
-            emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
+            notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
                 .arg(QString::fromStdString(result.first)), 10000);
             return next();
         }
         if (!result.second) {
             recoveryNeeded = true;
-            emit notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
+            notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
             return next();
         }
         const auto done = owner.finishRatingCleanup(m_alive.token(), intent, attempt, [this, intent](CoreResult<void> finished) {
@@ -485,7 +491,7 @@ void CoreRatingWorker::recoverConflict(std::int64_t intent, std::string attempt,
                     return deferJournal(intent, finished.error());
                 return failed(finished.error());
             }
-            emit changed();
+            changed();
             next();
         });
         if (!done) failed(done.error());
@@ -497,14 +503,14 @@ void CoreRatingWorker::deferJournal(std::int64_t intent, const CoreError &error)
     retriedIntent = 0;
     deferredJournals.insert(intent);
     recoveryNeeded = true;
-    emit notice(QString::fromStdString(error.detail), 10000);
+    notice(QString::fromStdString(error.detail), 10000);
     next();
 }
 
 void CoreRatingWorker::failed(const CoreError &error)
 {
     recoveryNeeded = true;
-    emit notice(QString::fromStdString(error.detail), 10000);
+    notice(QString::fromStdString(error.detail), 10000);
     idle();
 }
 
@@ -512,6 +518,8 @@ void CoreRatingWorker::idle()
 {
     active = false;
     ++finishedPasses;
-    if (closing) emit stopped();
-    else if (std::exchange(requested, false)) QTimer::singleShot(0, this, &CoreRatingWorker::wake);
+    if (closing) stopped();
+    else if (std::exchange(requested, false)) {
+        muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this]() { wake(); });
+    }
 }

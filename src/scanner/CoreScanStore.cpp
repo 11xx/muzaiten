@@ -1,6 +1,6 @@
 #include "scanner/CoreScanStore.h"
 
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "core/ScanReadWitness.h"
 #include "db/Database.h"
 #include "scanner/ScanDelivery.h"
@@ -145,7 +145,7 @@ std::string absolute(const std::string &root, std::string_view relative)
 CoreScanStore::CoreScanStore(CorePath path, Database &configuration)
     : m_path(std::move(path))
     , m_configuration(configuration)
-    , m_loop(&muzaiten::core::currentOrQtBridgedEventLoop())
+    , m_loop(&muzaiten::native::EventLoop::requireCurrent())
     , m_tracksFlushTimer(*m_loop)
 {
     m_tracksFlushTimer.setSingleShot(true);

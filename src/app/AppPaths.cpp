@@ -3,7 +3,6 @@
 #include "native/Fs.h"
 
 #include <QByteArray>
-#include <QCoreApplication>
 #include <QHash>
 #include <QList>
 
@@ -757,23 +756,15 @@ QString expandUser(const QString &path)
     return path;
 }
 
-// --state-root flag / MUZAITEN_STATE_ROOT env / --dev-state shortcut -> a single
+// MUZAITEN_STATE_ROOT env / MUZAITEN_DEV_STATE shortcut -> a single
 // root under which every category lives as <root>/<category>. Empty if unset.
 QString combinedRoot()
 {
-    if (qApp != nullptr) {
-        const QString cliRoot = qApp->property("muzaiten.stateRoot").toString().trimmed();
-        if (!cliRoot.isEmpty()) {
-            return cleanAbsolutePath(expandUser(cliRoot));
-        }
-    }
     const QString envRoot = qEnvironmentVariable("MUZAITEN_STATE_ROOT").trimmed();
     if (!envRoot.isEmpty()) {
         return cleanAbsolutePath(expandUser(envRoot));
     }
-    const bool dev = (qApp != nullptr && qApp->property("muzaiten.devState").toBool())
-        || qEnvironmentVariableIsSet("MUZAITEN_DEV_STATE");
-    if (dev) {
+    if (qEnvironmentVariableIsSet("MUZAITEN_DEV_STATE")) {
         // CWD-relative on purpose: the dev store is the same ./dev-state regardless
         // of which build directory the binary lives in.
         return cleanAbsolutePath(QStringLiteral("dev-state"));
@@ -786,14 +777,8 @@ struct ResolvedOverride {
     bool isExplicit = false;
 };
 
-ResolvedOverride overrideDir(const char *flagProperty, const char *envVar, const QString &root, const char *subdir)
+ResolvedOverride overrideDir(const char *envVar, const QString &root, const char *subdir)
 {
-    if (qApp != nullptr) {
-        const QString flag = qApp->property(flagProperty).toString().trimmed();
-        if (!flag.isEmpty()) {
-            return {cleanAbsolutePath(expandUser(flag)), true};
-        }
-    }
     const QString fromEnv = qEnvironmentVariable(envVar).trimmed();
     if (!fromEnv.isEmpty()) {
         return {cleanAbsolutePath(expandUser(fromEnv)), true};
@@ -810,12 +795,12 @@ QString xdgDir(const char *xdgVar, const char *xdgFallback)
 
 ResolvedOverride configuredDataOverride(const QString &root)
 {
-    return overrideDir("muzaiten.dataDir", "MUZAITEN_DATA_DIR", root, "data");
+    return overrideDir("MUZAITEN_DATA_DIR", root, "data");
 }
 
 ResolvedOverride configDirectory(const QString &root, const QString &fallback)
 {
-    auto resolved = overrideDir("muzaiten.configDir", "MUZAITEN_CONFIG_DIR", root, "config");
+    auto resolved = overrideDir("MUZAITEN_CONFIG_DIR", root, "config");
     if (resolved.path.isEmpty()) {
         resolved.path = fallback;
     }
@@ -881,8 +866,8 @@ Profile resolveProfile()
     const auto defaults = xdgProfile();
     const QString root = combinedRoot();
     const auto data = configuredDataOverride(root);
-    const auto state = overrideDir("muzaiten.stateDir", "MUZAITEN_STATE_DIR", root, "state");
-    const auto cache = overrideDir("muzaiten.cacheDir", "MUZAITEN_CACHE_DIR", root, "cache");
+    const auto state = overrideDir("MUZAITEN_STATE_DIR", root, "state");
+    const auto cache = overrideDir("MUZAITEN_CACHE_DIR", root, "cache");
     const auto config = configDirectory(root, defaults.config);
     return withConfigDefaults(Profile{
         .root = root,

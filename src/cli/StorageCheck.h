@@ -1,4 +1,4 @@
 #pragma once
 
-// Run after applying the profile and constructing QCoreApplication.
+// Run after applying the profile.
 int runStorageCheck();

@@ -20,7 +20,6 @@
 #include "extensions/ExtensionSettings.h"
 #include "app/AppPaths.h"
 #include "core/MediaRef.h"
-#include "core/QtEventLoopBridge.h"
 #include "core/SecretRedactor.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"

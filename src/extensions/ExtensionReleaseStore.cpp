@@ -1,7 +1,7 @@
 #include "extensions/ExtensionReleaseStore.h"
 #include "extensions/ExtensionReleaseWorkerEmbed.h"
 #include "core/Version.h"
-#include "core/QtEventLoopBridge.h"
+#include "native/EventLoop.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/Process.h"
@@ -513,7 +513,7 @@ void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, QString 
     m_workerCancels.append(cancelFlag);
 
     const bool hasOwner = !owner.isEmpty();
-    auto *ownerLoop = &muzaiten::core::currentOrQtBridgedEventLoop();
+    auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
 
     const QByteArray stdinJson = QJsonDocument(req).toJson();
     std::string stdinStr(stdinJson.constData(), static_cast<size_t>(stdinJson.size()));

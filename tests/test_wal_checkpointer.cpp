@@ -72,7 +72,7 @@ static bool flushSettings(SettingsStore &store)
     QObject::connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
     bool finished = false;
     bool persisted = false;
-    store.mirror()->flush(&loop, [&](bool ok) {
+    store.mirror()->flush({}, [&](bool ok) {
         finished = true;
         persisted = ok;
         loop.quit();
@@ -89,7 +89,7 @@ static bool stopSettings(SettingsStore &store, WalCheckpointer *checkpointer = n
     bool checkpointerStopped = checkpointer == nullptr;
     auto stopConn = store.mirror()->stopped.connectScoped([&] { mirrorStopped = true; });
     store.mirror()->stop();
-    if (checkpointer) checkpointer->shutdown(&context, [&] { checkpointerStopped = true; });
+    if (checkpointer) checkpointer->shutdown({}, [&] { checkpointerStopped = true; });
     return QTest::qWaitFor([&] { return mirrorStopped && checkpointerStopped; }, 10000);
 }
 
@@ -518,7 +518,7 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
     }
 
     auto stopped = std::make_shared<bool>(false);
-    checkpointer.shutdown(this, [stopped] { *stopped = true; });
+    checkpointer.shutdown({}, [stopped] { *stopped = true; });
     QVERIFY(QTest::qWaitFor([stopped] { return *stopped; }, 5000));
 
     // 3. Deterministic stale-PASSIVE and superseded-blocked-epoch interleavings:
@@ -596,7 +596,7 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
             hookState->pollResume.release(4);
             if (!fastPollCheckpointer.isStopped()) {
                 auto stopped = std::make_shared<bool>(false);
-                fastPollCheckpointer.shutdown(this, [stopped] { *stopped = true; });
+                fastPollCheckpointer.shutdown({}, [stopped] { *stopped = true; });
                 (void)QTest::qWaitFor([stopped] { return *stopped; }, 5000);
             }
         });
@@ -681,7 +681,7 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
 
         WalCheckpointer::setAfterCheckpointHookForTest({});
         auto pollStopped = std::make_shared<bool>(false);
-        fastPollCheckpointer.shutdown(this, [pollStopped] { *pollStopped = true; });
+        fastPollCheckpointer.shutdown({}, [pollStopped] { *pollStopped = true; });
         QVERIFY(QTest::qWaitFor([pollStopped] { return *pollStopped; }, 5000));
     }
 
@@ -719,7 +719,7 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
             hookState->secondResume.release(4);
             if (!slowCheckpointer.isStopped()) {
                 auto stopped = std::make_shared<bool>(false);
-                slowCheckpointer.shutdown(this, [stopped] { *stopped = true; });
+                slowCheckpointer.shutdown({}, [stopped] { *stopped = true; });
                 (void)QTest::qWaitFor([stopped] { return *stopped; }, 5000);
             }
         });
@@ -847,7 +847,7 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
         }(), 5000);
 
         auto slowStopped = std::make_shared<bool>(false);
-        slowCheckpointer.shutdown(this, [slowStopped] { *slowStopped = true; });
+        slowCheckpointer.shutdown({}, [slowStopped] { *slowStopped = true; });
         QVERIFY(QTest::qWaitFor([slowStopped] { return *slowStopped; }, 5000));
     }
 }
@@ -926,7 +926,7 @@ void TestWalCheckpointer::guiThreadNeverBlocksOnWalCommitHook()
                                  && walHeader(path)->frames == 1, 5000);
 
     auto stopped = std::make_shared<bool>(false);
-    checkpointer.shutdown(this, [stopped] { *stopped = true; });
+    checkpointer.shutdown({}, [stopped] { *stopped = true; });
     QVERIFY(QTest::qWaitFor([stopped] { return *stopped; }, 5000));
 }
 

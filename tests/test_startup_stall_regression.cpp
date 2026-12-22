@@ -164,7 +164,7 @@ private slots:
             });
             CoreClient seedClient(seedHost, QStringLiteral("seed-client"));
             QEventLoop startLoop;
-            connect(&seedClient, &CoreClient::ready, &startLoop, &QEventLoop::quit);
+            auto readyConn = seedClient.ready.connectScoped([&startLoop] { startLoop.quit(); });
             seedHost.start(StoreGeneration::select(), gen);
             if (!seedClient.isReady()) {
                 QTimer::singleShot(10000, &startLoop, &QEventLoop::quit);
@@ -193,7 +193,7 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(flushed, 5000);
 
             bool stopped = false;
-            connect(&seedHost, &RuntimeHost::stopped, this, [&](bool) { stopped = true; });
+            auto stopConn = seedHost.stopped.connectScoped([&](bool) { stopped = true; });
             seedHost.shutdown(std::chrono::milliseconds(5000));
             QTRY_VERIFY_WITH_TIMEOUT(stopped, 6000);
         }
@@ -207,11 +207,11 @@ private slots:
 
         QString startupErr;
         QEventLoop startLoop;
-        connect(&host, &RuntimeHost::startupFailed, this, [&](const StartupStorage::Report &r) {
+        auto failConn = host.startupFailed.connectScoped([&](const StartupStorage::Report &r) {
             startupErr = r.summary();
             startLoop.quit();
         });
-        connect(&client, &CoreClient::ready, this, [&] { startLoop.quit(); });
+        auto readyConn = client.ready.connectScoped([&] { startLoop.quit(); });
         host.start(StoreGeneration::select(), gen);
         if (!client.isReady() && startupErr.isEmpty()) {
             QTimer::singleShot(10000, &startLoop, &QEventLoop::quit);
@@ -228,7 +228,7 @@ private slots:
             .kind = ::CoreCommand::Kind::SetVolume,
             .number = 68,
         });
-        const auto cmd1Conn = connect(&client, &CoreClient::commandFinished, this, [&](const CommandReply &r) {
+        auto cmd1Conn = client.commandFinished.connectScoped([&](const CommandReply &r) {
             if (r.request == reqId) {
                 cmd1Reply = r;
                 cmd1Loop.quit();
@@ -238,7 +238,7 @@ private slots:
             QTimer::singleShot(2000, &cmd1Loop, &QEventLoop::quit);
             cmd1Loop.exec();
         }
-        disconnect(cmd1Conn);
+        cmd1Conn.disconnect();
         const qint64 cmd1Ms = cmd1Clock.elapsed();
         QVERIFY(cmd1Reply.has_value());
         QCOMPARE(cmd1Reply->status, Async::Status::Ok);
@@ -269,7 +269,7 @@ private slots:
         // Re-running beginApprovalChecks() when routing has not changed MUST NOT emit
         // redundant serviceRoutingChanged or trigger a second refreshCoreSnapshots().
         muzaiten::test::NativeSignalSpy hostRoutingSpy(extensions->serviceRoutingChanged);
-        QSignalSpy clientRoutingSpy(&client, &CoreClient::serviceRoutingChanged);
+        muzaiten::test::NativeSignalSpy clientRoutingSpy(client.serviceRoutingChanged);
 
         extensions->beginApprovalChecks();
         QCoreApplication::processEvents();
@@ -303,7 +303,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(clientRoutingSpy.count(), 2, 2000);
 
         bool stopped = false;
-        connect(&host, &RuntimeHost::stopped, this, [&](bool) { stopped = true; });
+        auto stopConn = host.stopped.connectScoped([&](bool) { stopped = true; });
         host.shutdown(std::chrono::milliseconds(5000));
         QTRY_VERIFY_WITH_TIMEOUT(stopped, 6000);
     }

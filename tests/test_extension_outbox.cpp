@@ -174,7 +174,7 @@ public:
         if (settings && settings->mirror()) {
             auto mirror = settings->mirror();
             auto flushed = std::make_shared<std::optional<bool>>();
-            mirror->flush(QCoreApplication::instance(), [flushed](bool ok) { *flushed = ok; });
+            mirror->flush({}, [flushed](bool ok) { *flushed = ok; });
             const bool flushedOk = QTest::qWaitFor([flushed] { return flushed->has_value(); }, 5000);
             Q_UNUSED(flushedOk);
             auto stopped = std::make_shared<bool>(false);

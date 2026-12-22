@@ -53,7 +53,7 @@ public:
         if (settings && settings->mirror()) {
             auto mirror = settings->mirror();
             bool flushed = false;
-            mirror->flush(QCoreApplication::instance(), [&](bool) { flushed = true; });
+            mirror->flush({}, [&](bool) { flushed = true; });
             [[maybe_unused]] const bool okFlush = QTest::qWaitFor([&] { return flushed; }, 5000);
             bool stopped = false;
             auto stopConn = mirror->stopped.connectScoped([&] { stopped = true; });

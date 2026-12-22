@@ -530,7 +530,7 @@ void ScrobbleSessions::completeLegacyDisconnectCleanup(const QString &id, bool c
             done(clearPendingDisconnect(id) ? Result::Ok : Result::Unavailable);
         };
         if (auto mirror = m_settings.settingsMirror()) {
-            mirror->flush(nullptr, [alive = m_alive.token(), verifyAndFinish = std::move(verifyAndFinish)](bool flushOk) mutable {
+            mirror->flush({}, [alive = m_alive.token(), verifyAndFinish = std::move(verifyAndFinish)](bool flushOk) mutable {
                 if (!alive.alive()) return;
                 verifyAndFinish(flushOk);
             });

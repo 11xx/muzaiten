@@ -1007,7 +1007,7 @@ target_compile_options(semantic_status_fixture PRIVATE
 )
 add_executable(test_semantic_status_process test_semantic_status_process.cpp)
 target_include_directories(test_semantic_status_process PRIVATE ../src)
-target_link_libraries(test_semantic_status_process PRIVATE Qt6::Core Qt6::Test)
+target_link_libraries(test_semantic_status_process PRIVATE testlib::native Qt6::Core Qt6::Test)
 target_compile_features(test_semantic_status_process PRIVATE cxx_std_26)
 target_compile_options(test_semantic_status_process PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>

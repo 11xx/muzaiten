@@ -1,12 +1,10 @@
 #pragma once
 
+#include "native/EventLoop.h"
+
 #include <QByteArray>
-#include <QObject>
-#include <QPointer>
-#include <QSocketNotifier>
 #include <QString>
 #include <QStringList>
-#include <QTimer>
 
 #include <cerrno>
 #include <csignal>
@@ -17,16 +15,17 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <sys/epoll.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
-// Native POSIX subprocess wrapper driven by the Qt event loop (pipe2 + pidfd +
-// QSocketNotifier). Creates a dedicated session by default so cancel() reaps
-// the entire descendant process group without leaking helpers.
-class SemanticStatusProcess final : public QObject {
+// Native POSIX subprocess wrapper driven by muzaiten::native::EventLoop
+// (pipe2 + pidfd + epoll). Creates a dedicated session by default so cancel()
+// reaps the entire descendant process group without leaking helpers.
+class SemanticStatusProcess final {
 public:
     enum ProcessState {
         NotRunning = 0,
@@ -44,13 +43,11 @@ public:
     std::function<void(int exitCode, ExitStatus status)> onFinished;
     std::function<void(const QString &error)> onFailedToStart;
 
-    explicit SemanticStatusProcess(QObject *parent = nullptr)
-        : QObject(parent)
-    {
-    }
+    SemanticStatusProcess() = default;
 
-    ~SemanticStatusProcess() override
+    ~SemanticStatusProcess()
     {
+        m_alive.invalidate();
         if (m_pid > 0) {
             killOwnedGroup();
             int st = 0;
@@ -59,6 +56,11 @@ public:
         }
         cleanupFds();
     }
+
+    SemanticStatusProcess(const SemanticStatusProcess &) = delete;
+    SemanticStatusProcess &operator=(const SemanticStatusProcess &) = delete;
+
+    [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     void setCreateNewSession(bool enable) { m_createNewSession = enable; }
     void setProgram(const QString &program) { m_program = program; }
@@ -72,7 +74,7 @@ public:
 
     QByteArray readAllStandardOutput()
     {
-        drainPipe(m_stdoutFd, m_stdoutBuf, false);
+        drainPipe(m_stdoutFd, m_stdoutRegistered, m_stdoutBuf, false);
         QByteArray out;
         out.swap(m_stdoutBuf);
         return out;
@@ -80,7 +82,7 @@ public:
 
     QByteArray readAllStandardError()
     {
-        drainPipe(m_stderrFd, m_stderrBuf, false);
+        drainPipe(m_stderrFd, m_stderrRegistered, m_stderrBuf, false);
         QByteArray out;
         out.swap(m_stderrBuf);
         return out;
@@ -96,6 +98,7 @@ public:
     void start()
     {
         if (m_state != NotRunning) return;
+        m_loop = &muzaiten::native::EventLoop::requireCurrent();
         m_stdoutBuf.clear();
         m_stderrBuf.clear();
         m_errorString.clear();
@@ -208,13 +211,16 @@ public:
         m_stderrFd = stderrPipe[0];
         m_state = Running;
 
-        m_stdoutNotifier = new QSocketNotifier(m_stdoutFd, QSocketNotifier::Read, this);
-        connect(m_stdoutNotifier, &QSocketNotifier::activated, this, [this] {
-            drainPipe(m_stdoutFd, m_stdoutBuf, true);
+        const auto token = m_alive.token();
+        m_stdoutRegistered = m_loop->addFd(m_stdoutFd, EPOLLIN | EPOLLHUP | EPOLLERR, [this, token](uint32_t) {
+            if (token.alive()) {
+                drainPipe(m_stdoutFd, m_stdoutRegistered, m_stdoutBuf, true);
+            }
         });
-        m_stderrNotifier = new QSocketNotifier(m_stderrFd, QSocketNotifier::Read, this);
-        connect(m_stderrNotifier, &QSocketNotifier::activated, this, [this] {
-            drainPipe(m_stderrFd, m_stderrBuf, false);
+        m_stderrRegistered = m_loop->addFd(m_stderrFd, EPOLLIN | EPOLLHUP | EPOLLERR, [this, token](uint32_t) {
+            if (token.alive()) {
+                drainPipe(m_stderrFd, m_stderrRegistered, m_stderrBuf, false);
+            }
         });
 
 #ifdef SYS_pidfd_open
@@ -222,17 +228,21 @@ public:
 #endif
         if (m_pidFd >= 0) {
             (void)::fcntl(m_pidFd, F_SETFD, FD_CLOEXEC);
-            m_pidNotifier = new QSocketNotifier(m_pidFd, QSocketNotifier::Read, this);
-            connect(m_pidNotifier, &QSocketNotifier::activated, this, [this] {
-                handleExit();
+            m_pidRegistered = m_loop->addFd(m_pidFd, EPOLLIN | EPOLLHUP | EPOLLERR, [this, token](uint32_t) {
+                if (token.alive()) {
+                    handleExit();
+                }
             });
         } else {
-            m_pollTimer = new QTimer(this);
-            m_pollTimer->setInterval(20);
-            connect(m_pollTimer, &QTimer::timeout, this, [this] {
-                pollChildExit();
+            m_pollTimer.setLoop(m_loop);
+            m_pollTimer.setSingleShot(false);
+            m_pollTimer.setInterval(20);
+            m_pollTimer.onTimeout([this, token]() {
+                if (token.alive()) {
+                    pollChildExit();
+                }
             });
-            m_pollTimer->start();
+            m_pollTimer.start();
         }
 
         if (m_cancelRequested) {
@@ -300,10 +310,11 @@ private:
     {
         m_errorString = msg;
         m_state = NotRunning;
-        QPointer<SemanticStatusProcess> guard(this);
-        QTimer::singleShot(0, this, [guard, msg] {
-            if (guard && guard->onFailedToStart) {
-                guard->onFailedToStart(msg);
+        auto *loop = m_loop != nullptr ? m_loop : &muzaiten::native::EventLoop::requireCurrent();
+        const auto token = m_alive.token();
+        muzaiten::native::postGuarded(*loop, token, [this, msg] {
+            if (onFailedToStart) {
+                onFailedToStart(msg);
             }
         });
     }
@@ -317,7 +328,19 @@ private:
         (void)::kill(m_pid, SIGKILL);
     }
 
-    void drainPipe(int &fd, QByteArray &buf, bool isStdout)
+    void closeWatchedFd(int &fd, bool &registered)
+    {
+        if (registered && m_loop != nullptr && fd >= 0) {
+            m_loop->removeFd(fd);
+        }
+        registered = false;
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+
+    void drainPipe(int &fd, bool &registered, QByteArray &buf, bool isStdout)
     {
         if (fd < 0) return;
         bool gotData = false;
@@ -330,18 +353,12 @@ private:
                 continue;
             }
             if (n == 0) {
-                if (isStdout && m_stdoutNotifier) m_stdoutNotifier->setEnabled(false);
-                if (!isStdout && m_stderrNotifier) m_stderrNotifier->setEnabled(false);
-                ::close(fd);
-                fd = -1;
+                closeWatchedFd(fd, registered);
                 break;
             }
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            if (isStdout && m_stdoutNotifier) m_stdoutNotifier->setEnabled(false);
-            if (!isStdout && m_stderrNotifier) m_stderrNotifier->setEnabled(false);
-            ::close(fd);
-            fd = -1;
+            closeWatchedFd(fd, registered);
             break;
         }
         if (gotData) {
@@ -385,12 +402,12 @@ private:
     {
         if (m_pid <= 0) return;
         m_pid = -1;
-        if (m_pidNotifier) m_pidNotifier->setEnabled(false);
-        if (m_pollTimer) m_pollTimer->stop();
+        closeWatchedFd(m_pidFd, m_pidRegistered);
+        m_pollTimer.stop();
 
         // Drain any remaining buffered pipe output before delivering onFinished.
-        drainPipe(m_stdoutFd, m_stdoutBuf, true);
-        drainPipe(m_stderrFd, m_stderrBuf, false);
+        drainPipe(m_stdoutFd, m_stdoutRegistered, m_stdoutBuf, true);
+        drainPipe(m_stderrFd, m_stderrRegistered, m_stderrBuf, false);
         cleanupFds();
 
         if (WIFEXITED(wstatus)) {
@@ -411,28 +428,13 @@ private:
 
     void cleanupFds()
     {
-        delete m_stdoutNotifier;
-        m_stdoutNotifier = nullptr;
-        delete m_stderrNotifier;
-        m_stderrNotifier = nullptr;
-        delete m_pidNotifier;
-        m_pidNotifier = nullptr;
-        delete m_pollTimer;
-        m_pollTimer = nullptr;
-        if (m_stdoutFd >= 0) {
-            ::close(m_stdoutFd);
-            m_stdoutFd = -1;
-        }
-        if (m_stderrFd >= 0) {
-            ::close(m_stderrFd);
-            m_stderrFd = -1;
-        }
-        if (m_pidFd >= 0) {
-            ::close(m_pidFd);
-            m_pidFd = -1;
-        }
+        m_pollTimer.stop();
+        closeWatchedFd(m_stdoutFd, m_stdoutRegistered);
+        closeWatchedFd(m_stderrFd, m_stderrRegistered);
+        closeWatchedFd(m_pidFd, m_pidRegistered);
     }
 
+    muzaiten::native::EventLoop *m_loop = nullptr;
     QString m_program;
     QStringList m_arguments;
     bool m_createNewSession = true;
@@ -445,10 +447,11 @@ private:
     int m_stdoutFd = -1;
     int m_stderrFd = -1;
     int m_pidFd = -1;
-    QSocketNotifier *m_stdoutNotifier = nullptr;
-    QSocketNotifier *m_stderrNotifier = nullptr;
-    QSocketNotifier *m_pidNotifier = nullptr;
-    QTimer *m_pollTimer = nullptr;
+    bool m_stdoutRegistered = false;
+    bool m_stderrRegistered = false;
+    bool m_pidRegistered = false;
+    muzaiten::native::NativeTimer m_pollTimer;
     QByteArray m_stdoutBuf;
     QByteArray m_stderrBuf;
+    muzaiten::native::AliveGuard m_alive;
 };

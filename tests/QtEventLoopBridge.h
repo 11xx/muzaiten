@@ -8,12 +8,12 @@
 
 #include <memory>
 
-namespace muzaiten::core {
+namespace muzaiten::test_support {
 
-// Temporary transition bridge that owns a muzaiten::native::EventLoop and pumps
-// it on the current Qt QCoreApplication thread via QSocketNotifier and a single
-// wake QTimer. Allows migrating components onto EventLoop while QCoreApplication
-// still owns the outer loop.
+// Test-only bridge that owns a muzaiten::native::EventLoop and pumps it on the
+// active Qt QCoreApplication thread via QSocketNotifier and a wake QTimer.
+// Compiled only into test binaries so QTEST_GUILESS_MAIN / QTRY_VERIFY tests
+// drive EventLoop::requireCurrent() without production QtEventLoopBridge code.
 class QtEventLoopBridge {
 public:
     QtEventLoopBridge()
@@ -92,14 +92,4 @@ private:
     int pumpDepth_ = 0;
 };
 
-// Returns EventLoop::current() if already bound on this thread; otherwise
-// lazily creates and binds a per-thread QtEventLoopBridge when a Qt event
-// dispatcher is active on this thread (or a thread-local EventLoop fallback).
-muzaiten::native::EventLoop &currentOrQtBridgedEventLoop();
-
-// Transition helper: invokes fn on context's Qt thread if context is still alive,
-// or posts fn onto fallbackLoop when context is nullptr.
-void postToQtContext(QObject *context, muzaiten::native::EventLoop &fallbackLoop,
-                     muzaiten::native::EventLoop::Task fn);
-
-} // namespace muzaiten::core
+} // namespace muzaiten::test_support

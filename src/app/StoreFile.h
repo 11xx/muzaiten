@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QString>
-#include <QMetaType>
 #include <utility>
 
 // A legacy adapter's file, selected before dispatch to the thread that opens it.
@@ -19,4 +18,3 @@ private:
     QString m_path;
 };
 
-Q_DECLARE_METATYPE(StoreFile)

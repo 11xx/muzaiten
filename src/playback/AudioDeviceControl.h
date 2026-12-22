@@ -1,5 +1,7 @@
 #pragma once
 
+#include "native/EventLoop.h"
+
 #include <QByteArray>
 #include <QJsonArray>
 #include <QString>
@@ -7,8 +9,6 @@
 
 #include <functional>
 #include <optional>
-
-class QObject;
 
 // Manual "takeover" of a sound card from the system audio server so a
 // bit-perfect / direct ALSA stream can open it exclusively.
@@ -54,7 +54,7 @@ struct Tooling {
     std::function<bool()> available;
     std::function<std::optional<QByteArray>()> dump;
     std::function<bool(int pwId, int profileIndex, QString *error)> setProfile;
-    std::function<void(QObject *context, std::function<void(std::optional<QByteArray>)> done)> dumpAsync = {};
+    std::function<void(muzaiten::native::AliveToken guard, std::function<void(std::optional<QByteArray>)> done)> dumpAsync = {};
 };
 // Install |tooling|; returns what it replaces.
 Tooling setTooling(Tooling tooling);
@@ -75,8 +75,8 @@ Snapshot snapshot();
 void invalidateSnapshot();
 quint64 snapshotRevision();
 // Reads the graph without blocking the caller's thread and passes it to
-// |done|, unless |context| is destroyed first.
-void readSnapshot(QObject *context, std::function<void(const Snapshot &)> done);
+// |done|, unless |guard| (when non-empty) expires first.
+void readSnapshot(muzaiten::native::AliveToken guard, std::function<void(const Snapshot &)> done);
 
 // Snapshot of every ALSA card PipeWire currently knows about.
 QVector<DeviceState> enumerate();
