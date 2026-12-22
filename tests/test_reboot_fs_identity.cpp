@@ -5,6 +5,7 @@
 #include "core/ScanReadWitness.h"
 #include "core/Track.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
@@ -25,9 +26,6 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QScopeGuard>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -530,48 +528,44 @@ void RebootFsIdentityTest::featureStoreProvenanceSurvivesAnonymousDevShift()
 
     const QString dbPath = temp.filePath(u"features.sqlite"_s);
     {
-        const QString conn = u"reboot-feature-test"_s;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-            db.setDatabaseName(dbPath);
-            QVERIFY(db.open());
-            QSqlQuery q(db);
-            QVERIFY(q.exec(u"CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"_s));
-            QVERIFY(q.exec(QStringLiteral("INSERT INTO meta VALUES('schema_version', '%1')")
-                .arg(FeatureStore::maximumSchemaVersion)));
-            QVERIFY(q.exec(u"CREATE TABLE content_groups(id INTEGER PRIMARY KEY)"_s));
-            QVERIFY(q.exec(u"INSERT INTO content_groups VALUES(10), (11)"_s));
-            QVERIFY(q.exec(u"CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT NOT NULL DEFAULT 'ok')"_s));
-            QVERIFY(q.exec(u"CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT, model TEXT, checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER, active INTEGER)"_s));
-            QVERIFY(q.exec(u"CREATE TABLE embeddings(content_group_id INTEGER, generation_id INTEGER, dim INTEGER, vector BLOB, PRIMARY KEY(content_group_id, generation_id))"_s));
-            QVERIFY(q.exec(u"CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT)"_s));
-            QVERIFY(q.exec(u"CREATE TABLE analysis_embedding_sources(content_group_id INTEGER, generation_id INTEGER, path TEXT NOT NULL, file_version TEXT NOT NULL, content_key TEXT, PRIMARY KEY(content_group_id, generation_id))"_s));
-            QVERIFY(q.exec(u"INSERT INTO semantic_generations VALUES(1, 'clap', 'fixture', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'rev1', 2, 1)"_s));
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+        QVERIFY(db.has_value());
+        QVERIFY(db->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
+        QVERIFY(db->exec(SqlUtil::toUtf8(QStringLiteral("INSERT INTO meta VALUES('schema_version', '%1')")
+            .arg(FeatureStore::maximumSchemaVersion))).has_value());
+        QVERIFY(db->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
+        QVERIFY(db->exec("INSERT INTO content_groups VALUES(10), (11)").has_value());
+        QVERIFY(db->exec("CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT NOT NULL DEFAULT 'ok')").has_value());
+        QVERIFY(db->exec("CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT, model TEXT, checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER, active INTEGER)").has_value());
+        QVERIFY(db->exec("CREATE TABLE embeddings(content_group_id INTEGER, generation_id INTEGER, dim INTEGER, vector BLOB, PRIMARY KEY(content_group_id, generation_id))").has_value());
+        QVERIFY(db->exec("CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT)").has_value());
+        QVERIFY(db->exec("CREATE TABLE analysis_embedding_sources(content_group_id INTEGER, generation_id INTEGER, path TEXT NOT NULL, file_version TEXT NOT NULL, content_key TEXT, PRIMARY KEY(content_group_id, generation_id))").has_value());
+        QVERIFY(db->exec("INSERT INTO semantic_generations VALUES(1, 'clap', 'fixture', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'rev1', 2, 1)").has_value());
 
-            QSqlQuery insFile(db);
-            QVERIFY(insFile.prepare(u"INSERT INTO files(path, content_group_id) VALUES(?, ?)"_s));
-            QSqlQuery insSrc(db);
-            QVERIFY(insSrc.prepare(u"INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) VALUES(?, ?, '', NULL)"_s));
-            QSqlQuery insEmbSrc(db);
-            QVERIFY(insEmbSrc.prepare(u"INSERT INTO analysis_embedding_sources(content_group_id, generation_id, path, file_version, content_key) VALUES(?, 1, ?, ?, '')"_s));
+        auto insFile = db->prepare("INSERT INTO files(path, content_group_id) VALUES(?, ?)");
+        QVERIFY(insFile.has_value());
+        auto insSrc = db->prepare("INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) VALUES(?, ?, '', NULL)");
+        QVERIFY(insSrc.has_value());
+        auto insEmbSrc = db->prepare("INSERT INTO analysis_embedding_sources(content_group_id, generation_id, path, file_version, content_key) VALUES(?, 1, ?, ?, '')");
+        QVERIFY(insEmbSrc.has_value());
 
-            for (const auto &[p, gid, w] : {std::tuple{fileA, 10, preRebootA}, std::tuple{fileB, 11, wrongBlockB}}) {
-                insFile.bindValue(0, p);
-                insFile.bindValue(1, gid);
-                QVERIFY(insFile.exec());
-                insSrc.bindValue(0, p);
-                insSrc.bindValue(1, AnalysisSource::version(w));
-                QVERIFY(insSrc.exec());
-                insEmbSrc.bindValue(0, gid);
-                insEmbSrc.bindValue(1, p);
-                insEmbSrc.bindValue(2, AnalysisSource::version(w));
-                QVERIFY(insEmbSrc.exec());
-            }
-            QVERIFY(q.exec(u"INSERT INTO embeddings VALUES(10, 1, 2, x'0000803f00000000')"_s));
-            QVERIFY(q.exec(u"INSERT INTO embeddings VALUES(11, 1, 2, x'000000000000803f')"_s));
-            db.close();
+        for (const auto &[p, gid, w] : {std::tuple{fileA, 10, preRebootA}, std::tuple{fileB, 11, wrongBlockB}}) {
+            insFile->resetAndClear();
+            SqlUtil::bindText(*insFile, 1, p);
+            insFile->bind(2, gid);
+            QVERIFY(insFile->exec().has_value());
+            insSrc->resetAndClear();
+            SqlUtil::bindText(*insSrc, 1, p);
+            SqlUtil::bindText(*insSrc, 2, AnalysisSource::version(w));
+            QVERIFY(insSrc->exec().has_value());
+            insEmbSrc->resetAndClear();
+            insEmbSrc->bind(1, gid);
+            SqlUtil::bindText(*insEmbSrc, 2, p);
+            SqlUtil::bindText(*insEmbSrc, 3, AnalysisSource::version(w));
+            QVERIFY(insEmbSrc->exec().has_value());
         }
-        QSqlDatabase::removeDatabase(conn);
+        QVERIFY(db->exec("INSERT INTO embeddings VALUES(10, 1, 2, x'0000803f00000000')").has_value());
+        QVERIFY(db->exec("INSERT INTO embeddings VALUES(11, 1, 2, x'000000000000803f')").has_value());
     }
 
     FeatureStore store(dbPath);

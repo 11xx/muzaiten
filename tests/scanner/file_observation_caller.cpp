@@ -1,5 +1,6 @@
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "domain/ProcessCoordinator.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
@@ -11,7 +12,6 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
-#include <QSqlQuery>
 #include <QTimer>
 
 #include <taglib/fileref.h>
@@ -399,10 +399,13 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
     fill.run();
     require(completed.size() == paths && legacy.enumeratedOnlyPaths().empty(), "Lazy fill missed audio files");
 
-    QSqlQuery artistCodes(QSqlDatabase::database(connection));
-    require(artistCodes.exec(u"SELECT count(*) FROM artists WHERE musicbrainz_artist_id IN ("
-        "'00000000-0000-4000-8000-000000000021','00000000-0000-4000-8000-000000000022')"_s)
-        && artistCodes.next() && artistCodes.value(0).toInt() == 0, "H0 legacy artist ID premise changed");
+    auto artistCodes = legacy.sqliteDb().prepare(
+        "SELECT count(*) FROM artists WHERE musicbrainz_artist_id IN ("
+        "'00000000-0000-4000-8000-000000000021','00000000-0000-4000-8000-000000000022')");
+    require(artistCodes.has_value(), "H0 legacy artist ID query prepare failed");
+    auto artistRow = artistCodes->step();
+    require(artistRow.has_value() && *artistRow && artistCodes->columnInt(0) == 0,
+            "H0 legacy artist ID premise changed");
 
     qsizetype remapped = 0;
     ScanPipeline rescan(music.path(), 0, legacy.trackFingerprints().value(), options);

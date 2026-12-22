@@ -1,15 +1,12 @@
 #include "runtime/AnalysisService.h"
 #include "features/FeatureStoreLock.h"
+#include "native/SqliteDb.h"
 #include "runtime/SemanticStatusProcess.h"
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QLockFile>
 #include <QRegularExpression>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QTimer>
-#include <QUrl>
-#include <QUuid>
 #include <QVariant>
 #include <algorithm>
 #include <memory>
@@ -30,24 +27,30 @@ void checkpointFeaturesWalIfPresent(const QString &featuresPath)
     if (lockFile.isEmpty()) return;
     QLockFile lock(lockFile);
     if (!lock.tryLock(0)) return;
-    const QString connectionName = QStringLiteral("muzaiten-feature-checkpoint-%1")
-        .arg(QUuid::createUuid().toString(QUuid::Id128));
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-        db.setDatabaseName(QUrl::fromLocalFile(info.absoluteFilePath()).toString(QUrl::FullyEncoded)
-            + QStringLiteral("?mode=rw"));
-        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=1000"));
-        if (db.open()) {
-            QSqlQuery checkpoint(db);
-            if (!checkpoint.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"))
-                || !checkpoint.next() || checkpoint.value(0).toInt() != 0) {
-                QSqlQuery passive(db);
-                (void)passive.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)"));
+    muzaiten::native::SqliteOpenOptions opts;
+    opts.readOnly = false;
+    opts.createIfMissing = false;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 1000;
+    const QByteArray encoded = info.absoluteFilePath().toUtf8();
+    auto opened = muzaiten::native::SqliteDb::open(
+        std::filesystem::path(std::string(encoded.constData(), static_cast<std::size_t>(encoded.size()))),
+        opts);
+    if (opened) {
+        auto &db = *opened;
+        bool truncated = false;
+        if (auto stmt = db.prepare("PRAGMA wal_checkpoint(TRUNCATE);")) {
+            if (auto row = stmt->step(); row && *row && stmt->columnInt(0) == 0) {
+                truncated = true;
             }
-            db.close();
         }
+        if (!truncated) {
+            (void)db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        db.close();
     }
-    QSqlDatabase::removeDatabase(connectionName);
 }
 }
 AnalysisService::AnalysisService(StoreFile database, StoreFile settings, QString featuresPath, QObject *parent)

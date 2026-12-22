@@ -1,11 +1,13 @@
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
+#include "db/SqlUtil.h"
 #include "features/AnalysisSource.h"
 #include "features/AudioFingerprint.h"
 #include "features/FeatureStoreIndexes.h"
 #include "features/FeatureStoreLock.h"
 #include "features/ProviderClient.h"
+#include "native/SqliteDb.h"
 #include "projections/FeaturesProjection.h"
 #include "fs/MediaProbe.h"
 #include "indexer/DecodeGate.h"
@@ -30,16 +32,13 @@
 #include <QLockFile>
 #include <QProcess>
 #include <QSet>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QTextStream>
 #include <QUrl>
 #include <QUuid>
-#include <QVariant>
 #include <QtEndian>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -264,32 +263,9 @@ struct ScalarExtraction {
     Dsp::ScalarFeatures features;
 };
 
-class SqlConnection final {
-public:
-    SqlConnection()
-        : m_name(QStringLiteral("muzaiten-feature-command-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)))
-        , m_database(QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_name))
-    {
-    }
-
-    ~SqlConnection()
-    {
-        if (m_database.isValid()) {
-            m_database.close();
-        }
-        m_database = QSqlDatabase();
-        QSqlDatabase::removeDatabase(m_name);
-    }
-
-    SqlConnection(const SqlConnection &) = delete;
-    SqlConnection &operator=(const SqlConnection &) = delete;
-
-    QSqlDatabase &database() { return m_database; }
-
-private:
-    QString m_name;
-    QSqlDatabase m_database;
-};
+using muzaiten::native::SqliteDb;
+using muzaiten::native::SqliteOpenOptions;
+using muzaiten::native::SqliteStmt;
 
 QString readStateSetting(const StoreFile &state, const QString &key, const QString &fallback = {})
 {
@@ -297,17 +273,24 @@ QString readStateSetting(const StoreFile &state, const QString &key, const QStri
     if (!QFileInfo::exists(statePath)) {
         return fallback;
     }
-    SqlConnection connection;
-    QSqlDatabase &database = connection.database();
-    database.setDatabaseName(statePath);
-    database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"));
-    if (!database.open()) {
+    SqliteOpenOptions opts;
+    opts.readOnly = true;
+    opts.createIfMissing = false;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 5000;
+    auto opened = SqliteDb::open(SqlUtil::fsPath(statePath), opts);
+    if (!opened) {
         return fallback;
     }
-    QSqlQuery query(database);
-    query.prepare(QStringLiteral("SELECT value FROM settings WHERE key = ?"));
-    query.addBindValue(key);
-    return query.exec() && query.next() ? query.value(0).toString() : fallback;
+    auto stmt = opened->prepare("SELECT value FROM settings WHERE key = ?;");
+    if (!stmt) {
+        return fallback;
+    }
+    SqlUtil::bindText(*stmt, 1, key);
+    auto row = stmt->step();
+    return row && *row ? SqlUtil::columnString(*stmt, 0) : fallback;
 }
 
 bool settingEnabled(const QString &value)
@@ -410,120 +393,176 @@ qint64 elapsedMs(std::chrono::steady_clock::time_point started)
         .count();
 }
 
-void execSql(QSqlDatabase &database, const QString &sql)
+void execSql(SqliteDb &database, const QString &sql)
 {
-    QSqlQuery query(database);
-    if (!query.exec(sql)) {
-        fail(query.lastError().text() + QStringLiteral(": ") + sql);
+    if (auto res = database.exec(SqlUtil::toUtf8(sql)); !res) {
+        fail(SqlUtil::fromUtf8(res.error()) + QStringLiteral(": ") + sql);
     }
 }
 
-void prepareOrFail(QSqlQuery &query, const QString &sql)
+void execSql(SqliteDb &database, std::string_view sql)
 {
-    if (!query.prepare(sql)) {
-        fail(query.lastError().text() + QStringLiteral(": ") + sql);
+    if (auto res = database.exec(sql); !res) {
+        fail(SqlUtil::fromUtf8(res.error()) + QStringLiteral(": ") + SqlUtil::fromUtf8(sql));
     }
 }
 
-void execPrepared(QSqlQuery &query)
+void execSql(SqliteDb &database, const char *sql)
 {
-    if (!query.exec()) {
-        fail(query.lastError().text());
+    execSql(database, std::string_view(sql ? sql : ""));
+}
+
+SqliteStmt prepareOrFail(const SqliteDb &database, std::string_view sql)
+{
+    auto stmt = database.prepare(sql);
+    if (!stmt) {
+        fail(SqlUtil::fromUtf8(stmt.error()) + QStringLiteral(": ") + SqlUtil::fromUtf8(sql));
     }
+    return std::move(*stmt);
+}
+
+SqliteStmt prepareOrFail(const SqliteDb &database, const char *sql)
+{
+    return prepareOrFail(database, std::string_view(sql ? sql : ""));
+}
+
+SqliteStmt prepareOrFail(const SqliteDb &database, const QString &sql)
+{
+    return prepareOrFail(database, SqlUtil::toUtf8(sql));
+}
+
+void execPrepared(SqliteStmt &stmt)
+{
+    if (auto res = stmt.exec(); !res) {
+        fail(SqlUtil::fromUtf8(res.error()));
+    }
+}
+
+bool stepOrFail(SqliteStmt &stmt)
+{
+    auto res = stmt.step();
+    if (!res) {
+        fail(SqlUtil::fromUtf8(res.error()));
+    }
+    return *res;
 }
 
 class SqlTransaction final {
 public:
-    explicit SqlTransaction(QSqlDatabase &database, const QString &context)
+    explicit SqlTransaction(SqliteDb &database, const QString &context)
         : m_database(database)
         , m_context(context)
     {
-        if (!m_database.transaction()) {
-            fail(QStringLiteral("starting %1: %2").arg(m_context, m_database.lastError().text()));
+        if (auto res = m_database.exec("BEGIN;"); !res) {
+            fail(QStringLiteral("starting %1: %2").arg(m_context, SqlUtil::fromUtf8(res.error())));
         }
     }
 
     ~SqlTransaction()
     {
-        if (!m_committed) {
-            m_database.rollback();
+        if (!m_committed && m_database.isOpen()) {
+            (void)m_database.exec("ROLLBACK;");
         }
     }
 
     void commit()
     {
-        if (!m_database.commit()) {
-            fail(QStringLiteral("committing %1: %2").arg(m_context, m_database.lastError().text()));
+        if (auto res = m_database.exec("COMMIT;"); !res) {
+            fail(QStringLiteral("committing %1: %2").arg(m_context, SqlUtil::fromUtf8(res.error())));
         }
         m_committed = true;
     }
 
 private:
-    QSqlDatabase &m_database;
+    SqliteDb &m_database;
     QString m_context;
     bool m_committed = false;
 };
 
-QVariant optionalVariant(const std::optional<double> &value)
+void bindOptionalDouble(SqliteStmt &stmt, int index, const std::optional<double> &value)
 {
-    return value ? QVariant(*value) : QVariant();
+    if (value) {
+        stmt.bind(index, *value);
+    } else {
+        stmt.bindNull(index);
+    }
 }
 
-QVariant scalarVariant(const std::optional<Dsp::ScalarFeatures> &features, double Dsp::ScalarFeatures::*member)
+void bindScalarField(SqliteStmt &stmt, int index,
+                     const std::optional<Dsp::ScalarFeatures> &features,
+                     double Dsp::ScalarFeatures::*member)
 {
-    return features ? QVariant((*features).*member) : QVariant();
+    if (features) {
+        stmt.bind(index, (*features).*member);
+    } else {
+        stmt.bindNull(index);
+    }
 }
 
-// Shared by the group-features and file_features upserts — both tables carry
+// Shared by the group-features and file_features upserts: both tables carry
 // the same ten scalar columns after their key.
-void bindScalarRow(QSqlQuery &query, const QVariant &key, const std::optional<Dsp::ScalarFeatures> &features)
+void bindScalarFieldsAfterKey(SqliteStmt &stmt, const std::optional<Dsp::ScalarFeatures> &features)
 {
-    int bindIndex = 0;
-    query.bindValue(bindIndex++, key);
-    query.bindValue(bindIndex++, features ? optionalVariant(features->tempoBpm) : QVariant());
-    query.bindValue(bindIndex++, features ? optionalVariant(features->loudnessLufs) : QVariant());
-    query.bindValue(bindIndex++, features ? optionalVariant(features->loudnessStdDb) : QVariant());
-    query.bindValue(bindIndex++, scalarVariant(features, &Dsp::ScalarFeatures::spectralCentroidMeanHz));
-    query.bindValue(bindIndex++, scalarVariant(features, &Dsp::ScalarFeatures::spectralCentroidStdHz));
-    query.bindValue(bindIndex++, scalarVariant(features, &Dsp::ScalarFeatures::spectralFlatnessMean));
-    query.bindValue(bindIndex++, scalarVariant(features, &Dsp::ScalarFeatures::zeroCrossingRate));
-    query.bindValue(bindIndex++, scalarVariant(features, &Dsp::ScalarFeatures::onsetRateHz));
-    query.bindValue(bindIndex++, features ? optionalVariant(features->energy) : QVariant());
-    query.bindValue(bindIndex++, QString::fromLatin1(kExtractor));
-    query.bindValue(bindIndex, QString::fromLatin1(Dsp::kDspVersion));
+    int bindIndex = 2;
+    bindOptionalDouble(stmt, bindIndex++, features ? features->tempoBpm : std::nullopt);
+    bindOptionalDouble(stmt, bindIndex++, features ? features->loudnessLufs : std::nullopt);
+    bindOptionalDouble(stmt, bindIndex++, features ? features->loudnessStdDb : std::nullopt);
+    bindScalarField(stmt, bindIndex++, features, &Dsp::ScalarFeatures::spectralCentroidMeanHz);
+    bindScalarField(stmt, bindIndex++, features, &Dsp::ScalarFeatures::spectralCentroidStdHz);
+    bindScalarField(stmt, bindIndex++, features, &Dsp::ScalarFeatures::spectralFlatnessMean);
+    bindScalarField(stmt, bindIndex++, features, &Dsp::ScalarFeatures::zeroCrossingRate);
+    bindScalarField(stmt, bindIndex++, features, &Dsp::ScalarFeatures::onsetRateHz);
+    bindOptionalDouble(stmt, bindIndex++, features ? features->energy : std::nullopt);
+    stmt.bind(bindIndex++, std::string_view(kExtractor));
+    stmt.bind(bindIndex, std::string_view(Dsp::kDspVersion));
 }
 
-QSqlDatabase openFeaturesDatabase(const QString &path, SqlConnection &connection)
+void bindScalarRow(SqliteStmt &stmt, qint64 groupId, const std::optional<Dsp::ScalarFeatures> &features)
+{
+    stmt.resetAndClear();
+    stmt.bind(1, groupId);
+    bindScalarFieldsAfterKey(stmt, features);
+}
+
+void bindScalarRow(SqliteStmt &stmt, const QString &path, const std::optional<Dsp::ScalarFeatures> &features)
+{
+    stmt.resetAndClear();
+    SqlUtil::bindText(stmt, 1, path);
+    bindScalarFieldsAfterKey(stmt, features);
+}
+
+SqliteDb openFeaturesDatabase(const QString &path)
 {
     QFileInfo info(path);
     if (!info.dir().exists() && !QDir().mkpath(info.dir().absolutePath())) {
         fail(QStringLiteral("could not create %1").arg(info.dir().absolutePath()));
     }
 
-    QSqlDatabase &database = connection.database();
-    database.setDatabaseName(path);
-    if (!database.open()) {
-        fail(QStringLiteral("opening %1: %2").arg(path, database.lastError().text()));
+    SqliteOpenOptions opts;
+    opts.readOnly = false;
+    opts.createIfMissing = true;
+    opts.walMode = true;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = true;
+    opts.busyTimeoutMs = 5000;
+    auto opened = SqliteDb::open(SqlUtil::fsPath(path), opts);
+    if (!opened) {
+        fail(QStringLiteral("opening %1: %2").arg(path, SqlUtil::fromUtf8(opened.error())));
     }
-    execSql(database, QStringLiteral("PRAGMA journal_mode=WAL"));
-    execSql(database, QStringLiteral("PRAGMA synchronous=NORMAL"));
-    execSql(database, QStringLiteral("PRAGMA busy_timeout=5000"));
-    return database;
+    return std::move(*opened);
 }
 
-QStringList tableColumns(QSqlDatabase &database, const QString &table)
+QStringList tableColumns(const SqliteDb &database, const QString &table)
 {
-    QSqlQuery query(database);
-    query.prepare(QStringLiteral("PRAGMA table_info(%1)").arg(table));
-    execPrepared(query);
+    auto query = prepareOrFail(database, QStringLiteral("PRAGMA table_info(%1)").arg(table));
     QStringList columns;
-    while (query.next()) {
-        columns.push_back(query.value(1).toString());
+    while (stepOrFail(query)) {
+        columns.push_back(SqlUtil::columnString(query, 1));
     }
     return columns;
 }
 
-bool featuresTableHasCurrentShape(QSqlDatabase &database)
+bool featuresTableHasCurrentShape(const SqliteDb &database)
 {
     const QStringList columns = tableColumns(database, QStringLiteral("features"));
     const QStringList expected{
@@ -543,59 +582,59 @@ bool featuresTableHasCurrentShape(QSqlDatabase &database)
     return columns == expected;
 }
 
-void initSemanticSchema(QSqlDatabase &database)
+void initSemanticSchema(SqliteDb &database)
 {
     SqlTransaction transaction(database, QStringLiteral("semantic schema migration"));
-    execSql(database, QStringLiteral(
-                          "CREATE TABLE IF NOT EXISTS semantic_generations("
-                          " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                          " capability TEXT NOT NULL,"
-                          " model TEXT NOT NULL,"
-                          " checkpoint_sha256 TEXT NOT NULL,"
-                          " feature_revision TEXT NOT NULL,"
-                          " vector_dim INTEGER NOT NULL,"
-                          " provider_path TEXT,"
-                          " provider_version TEXT,"
-                          " created_at INTEGER NOT NULL,"
-                          " completed_at INTEGER,"
-                          " active INTEGER NOT NULL DEFAULT 0,"
-                          " UNIQUE(capability, model, checkpoint_sha256, feature_revision, vector_dim))"));
+    execSql(database,
+            "CREATE TABLE IF NOT EXISTS semantic_generations("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " capability TEXT NOT NULL,"
+            " model TEXT NOT NULL,"
+            " checkpoint_sha256 TEXT NOT NULL,"
+            " feature_revision TEXT NOT NULL,"
+            " vector_dim INTEGER NOT NULL,"
+            " provider_path TEXT,"
+            " provider_version TEXT,"
+            " created_at INTEGER NOT NULL,"
+            " completed_at INTEGER,"
+            " active INTEGER NOT NULL DEFAULT 0,"
+            " UNIQUE(capability, model, checkpoint_sha256, feature_revision, vector_dim));");
 
-    const bool legacyEmbeddings = database.tables().contains(QStringLiteral("embeddings"))
+    const bool legacyEmbeddings = database.hasTable("embeddings")
         && !tableColumns(database, QStringLiteral("embeddings")).contains(QStringLiteral("generation_id"));
-    const bool legacyNeighbors = database.tables().contains(QStringLiteral("track_neighbors"))
+    const bool legacyNeighbors = database.hasTable("track_neighbors")
         && !tableColumns(database, QStringLiteral("track_neighbors")).contains(QStringLiteral("generation_id"));
     if (legacyEmbeddings) {
-        execSql(database, QStringLiteral("ALTER TABLE embeddings RENAME TO embeddings_v4"));
+        execSql(database, "ALTER TABLE embeddings RENAME TO embeddings_v4;");
     }
     if (legacyNeighbors) {
-        execSql(database, QStringLiteral("ALTER TABLE track_neighbors RENAME TO track_neighbors_v4"));
+        execSql(database, "ALTER TABLE track_neighbors RENAME TO track_neighbors_v4;");
     }
-    execSql(database, QStringLiteral(
-                          "CREATE TABLE IF NOT EXISTS embeddings("
-                          " content_group_id INTEGER NOT NULL,"
-                          " generation_id INTEGER NOT NULL,"
-                          " dim INTEGER NOT NULL,"
-                          " vector BLOB NOT NULL,"
-                          " PRIMARY KEY(content_group_id, generation_id),"
-                          " FOREIGN KEY(generation_id) REFERENCES semantic_generations(id))"));
-    execSql(database, QStringLiteral(
-                          "CREATE TABLE IF NOT EXISTS track_neighbors("
-                          " content_group_id INTEGER NOT NULL,"
-                          " neighbor_group_id INTEGER NOT NULL,"
-                          " rank INTEGER NOT NULL,"
-                          " cosine REAL NOT NULL,"
-                          " generation_id INTEGER NOT NULL,"
-                          " algorithm_revision TEXT NOT NULL,"
-                          " top_k INTEGER NOT NULL,"
-                          " PRIMARY KEY(content_group_id, generation_id, rank),"
-                          " FOREIGN KEY(generation_id) REFERENCES semantic_generations(id))"));
+    execSql(database,
+            "CREATE TABLE IF NOT EXISTS embeddings("
+            " content_group_id INTEGER NOT NULL,"
+            " generation_id INTEGER NOT NULL,"
+            " dim INTEGER NOT NULL,"
+            " vector BLOB NOT NULL,"
+            " PRIMARY KEY(content_group_id, generation_id),"
+            " FOREIGN KEY(generation_id) REFERENCES semantic_generations(id));");
+    execSql(database,
+            "CREATE TABLE IF NOT EXISTS track_neighbors("
+            " content_group_id INTEGER NOT NULL,"
+            " neighbor_group_id INTEGER NOT NULL,"
+            " rank INTEGER NOT NULL,"
+            " cosine REAL NOT NULL,"
+            " generation_id INTEGER NOT NULL,"
+            " algorithm_revision TEXT NOT NULL,"
+            " top_k INTEGER NOT NULL,"
+            " PRIMARY KEY(content_group_id, generation_id, rank),"
+            " FOREIGN KEY(generation_id) REFERENCES semantic_generations(id));");
 
-    const bool hasLegacyEmbeddings = database.tables().contains(QStringLiteral("embeddings_v4"));
-    const bool hasLegacyNeighbors = database.tables().contains(QStringLiteral("track_neighbors_v4"));
+    const bool hasLegacyEmbeddings = database.hasTable("embeddings_v4");
+    const bool hasLegacyNeighbors = database.hasTable("track_neighbors_v4");
     if (!hasLegacyEmbeddings) {
         if (hasLegacyNeighbors) {
-            execSql(database, QStringLiteral("DROP TABLE track_neighbors_v4"));
+            execSql(database, "DROP TABLE track_neighbors_v4;");
         }
         transaction.commit();
         return;
@@ -605,18 +644,18 @@ void initSemanticSchema(QSqlDatabase &database)
     int dimension = 0;
     int rowCount = 0;
     {
-        QSqlQuery provenance(database);
-        if (!provenance.exec(QStringLiteral(
-                "SELECT COUNT(DISTINCT model || char(0) || version || char(0) || dim),"
-                " MIN(model), MIN(version), MIN(dim), COUNT(*) FROM embeddings_v4"))
-            || !provenance.next()) {
-            fail(provenance.lastError().text());
+        auto provenance = prepareOrFail(
+            database,
+            "SELECT COUNT(DISTINCT model || char(0) || version || char(0) || dim),"
+            " MIN(model), MIN(version), MIN(dim), COUNT(*) FROM embeddings_v4;");
+        if (!stepOrFail(provenance)) {
+            fail(QStringLiteral("embeddings_v4 summary returned no row"));
         }
-        dimension = provenance.value(3).toInt();
-        rowCount = provenance.value(4).toInt();
-        known = provenance.value(0).toInt() == 1
-            && provenance.value(1).toString() == QLatin1String(kSemanticModel)
-            && provenance.value(2).toString() == QLatin1String(kSemanticCheckpoint)
+        dimension = provenance.columnInt(3);
+        rowCount = provenance.columnInt(4);
+        known = provenance.columnInt(0) == 1
+            && SqlUtil::columnString(provenance, 1) == QLatin1String(kSemanticModel)
+            && SqlUtil::columnString(provenance, 2) == QLatin1String(kSemanticCheckpoint)
             && dimension == 512;
     }
     if (rowCount > 0) {
@@ -625,45 +664,49 @@ void initSemanticSchema(QSqlDatabase &database)
         const QString revision = known ? QLatin1String(kSemanticFeatureRevision) : QStringLiteral("unknown");
         qint64 generationId = -1;
         {
-            QSqlQuery existing(database);
-            prepareOrFail(existing, QStringLiteral(
+            auto existing = prepareOrFail(
+                database,
                 "SELECT id FROM semantic_generations WHERE capability = 'clap' AND model = ?"
-                " AND checkpoint_sha256 = ? AND feature_revision = ? AND vector_dim = ?"));
-            existing.addBindValue(model);
-            existing.addBindValue(checkpoint);
-            existing.addBindValue(revision);
-            existing.addBindValue(dimension);
-            execPrepared(existing);
-            if (existing.next()) {
-                generationId = existing.value(0).toLongLong();
+                " AND checkpoint_sha256 = ? AND feature_revision = ? AND vector_dim = ?;");
+            SqlUtil::bindText(existing, 1, model);
+            SqlUtil::bindText(existing, 2, checkpoint);
+            SqlUtil::bindText(existing, 3, revision);
+            existing.bind(4, dimension);
+            if (stepOrFail(existing)) {
+                generationId = existing.columnInt64(0);
             }
         }
         if (generationId < 0) {
-            QSqlQuery generation(database);
-            prepareOrFail(generation, QStringLiteral(
+            auto generation = prepareOrFail(
+                database,
                 "INSERT INTO semantic_generations(capability, model, checkpoint_sha256, feature_revision,"
                 " vector_dim, provider_path, provider_version, created_at, completed_at, active)"
-                " VALUES('clap', ?, ?, ?, ?, 'legacy-v4-migration', NULL, ?, ?, ?)"));
-            generation.addBindValue(model);
-            generation.addBindValue(checkpoint);
-            generation.addBindValue(revision);
-            generation.addBindValue(dimension);
-            generation.addBindValue(QDateTime::currentSecsSinceEpoch());
-            generation.addBindValue(known ? QDateTime::currentSecsSinceEpoch() : QVariant());
-            generation.addBindValue(known ? 1 : 0);
+                " VALUES('clap', ?, ?, ?, ?, 'legacy-v4-migration', NULL, ?, ?, ?);");
+            const qint64 now = QDateTime::currentSecsSinceEpoch();
+            SqlUtil::bindText(generation, 1, model);
+            SqlUtil::bindText(generation, 2, checkpoint);
+            SqlUtil::bindText(generation, 3, revision);
+            generation.bind(4, dimension);
+            generation.bind(5, now);
+            if (known) {
+                generation.bind(6, now);
+            } else {
+                generation.bindNull(6);
+            }
+            generation.bind(7, known ? 1 : 0);
             execPrepared(generation);
-            generationId = generation.lastInsertId().toLongLong();
+            generationId = database.lastInsertRowId();
         }
 
         execSql(database, QStringLiteral("UPDATE semantic_generations SET active = CASE WHEN id = %1 THEN %2 ELSE 0 END")
                               .arg(generationId)
                               .arg(known ? 1 : 0));
         const auto countRows = [&](const QString &sql) {
-            QSqlQuery query(database);
-            if (!query.exec(sql) || !query.next()) {
-                fail(query.lastError().text());
+            auto query = prepareOrFail(database, sql);
+            if (!stepOrFail(query)) {
+                fail(QStringLiteral("count query returned no row"));
             }
-            return query.value(0).toLongLong();
+            return query.columnInt64(0);
         };
         if (countRows(QStringLiteral("SELECT COUNT(*) FROM embeddings WHERE generation_id = %1").arg(generationId))
             != rowCount) {
@@ -691,26 +734,20 @@ void initSemanticSchema(QSqlDatabase &database)
             }
         }
     }
-    execSql(database, QStringLiteral("DROP TABLE embeddings_v4"));
+    execSql(database, "DROP TABLE embeddings_v4;");
     if (hasLegacyNeighbors) {
-        execSql(database, QStringLiteral("DROP TABLE track_neighbors_v4"));
+        execSql(database, "DROP TABLE track_neighbors_v4;");
     }
     transaction.commit();
 }
 
 // The FeatureStoreIndexes entries the store lacks, in list order. Reads only.
-QStringList missingStoreIndexes(QSqlDatabase &database)
+QStringList missingStoreIndexes(const SqliteDb &database)
 {
-    QSqlQuery list(database);
-    if (!list.exec(QStringLiteral("SELECT name FROM sqlite_master WHERE type = 'index'"))) {
-        fail(list.lastError().text());
-    }
+    auto list = prepareOrFail(database, "SELECT name FROM sqlite_master WHERE type = 'index';");
     QSet<QString> present;
-    while (list.next()) {
-        present.insert(list.value(0).toString());
-    }
-    if (list.lastError().isValid()) {
-        fail(list.lastError().text());
+    while (stepOrFail(list)) {
+        present.insert(SqlUtil::columnString(list, 0));
     }
     QStringList missing;
     for (const FeatureStoreIndexes::Index &index : FeatureStoreIndexes::all) {
@@ -723,33 +760,31 @@ QStringList missingStoreIndexes(QSqlDatabase &database)
 
 // Creates every FeatureStoreIndexes entry the store lacks and returns their
 // names; the statements change no rows and leave existing indexes alone.
-QStringList createStoreIndexes(QSqlDatabase &database)
+QStringList createStoreIndexes(SqliteDb &database)
 {
     const QStringList missing = missingStoreIndexes(database);
     for (const FeatureStoreIndexes::Index &index : FeatureStoreIndexes::all) {
-        execSql(database, QString::fromLatin1(index.definition));
+        execSql(database, std::string_view(index.definition));
     }
     return missing;
 }
 
-void initSchema(QSqlDatabase &database)
+void initSchema(SqliteDb &database)
 {
-    execSql(database, QStringLiteral(
-                          "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)"));
+    execSql(database, "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);");
 
-    execSql(database, QStringLiteral(
-                          "CREATE TABLE IF NOT EXISTS files("
-                          " path TEXT PRIMARY KEY,"
-                          " mtime INTEGER NOT NULL,"
-                          " size INTEGER NOT NULL,"
-                          " duration_ms INTEGER,"
-                          " decode_hash TEXT,"
-                          " chromaprint_fp BLOB,"
-                          " content_group_id INTEGER,"
-                          " analyzed_at INTEGER NOT NULL,"
-                          " status TEXT NOT NULL DEFAULT 'ok')"));
-    execSql(database, QStringLiteral(
-                          "CREATE TABLE IF NOT EXISTS content_groups(id INTEGER PRIMARY KEY AUTOINCREMENT)"));
+    execSql(database,
+            "CREATE TABLE IF NOT EXISTS files("
+            " path TEXT PRIMARY KEY,"
+            " mtime INTEGER NOT NULL,"
+            " size INTEGER NOT NULL,"
+            " duration_ms INTEGER,"
+            " decode_hash TEXT,"
+            " chromaprint_fp BLOB,"
+            " content_group_id INTEGER,"
+            " analyzed_at INTEGER NOT NULL,"
+            " status TEXT NOT NULL DEFAULT 'ok');");
+    execSql(database, "CREATE TABLE IF NOT EXISTS content_groups(id INTEGER PRIMARY KEY AUTOINCREMENT);");
 
     // Drop on SHAPE mismatch only, never on the schema_version number: the
     // v3 -> v4 upgrade is purely additive (file_features below), and a
@@ -757,67 +792,67 @@ void initSchema(QSqlDatabase &database)
     // rows on first open after an upgrade. Only the pre-v3 bliss-era table
     // fails the shape check.
     if (!featuresTableHasCurrentShape(database)) {
-        execSql(database, QStringLiteral("DROP TABLE IF EXISTS features"));
+        execSql(database, "DROP TABLE IF EXISTS features;");
     }
-    execSql(database, QStringLiteral(
-                          "CREATE TABLE IF NOT EXISTS features("
-                          " content_group_id INTEGER PRIMARY KEY,"
-                          " tempo_bpm REAL,"
-                          " loudness_lufs REAL,"
-                          " loudness_std_db REAL,"
-                          " spectral_centroid_mean_hz REAL,"
-                          " spectral_centroid_std_hz REAL,"
-                          " spectral_flatness_mean REAL,"
-                          " zero_crossing_rate REAL,"
-                          " onset_rate_hz REAL,"
-                          " energy REAL,"
-                          " extractor TEXT NOT NULL,"
-                          " version TEXT NOT NULL)"));
+    execSql(database,
+            "CREATE TABLE IF NOT EXISTS features("
+            " content_group_id INTEGER PRIMARY KEY,"
+            " tempo_bpm REAL,"
+            " loudness_lufs REAL,"
+            " loudness_std_db REAL,"
+            " spectral_centroid_mean_hz REAL,"
+            " spectral_centroid_std_hz REAL,"
+            " spectral_flatness_mean REAL,"
+            " zero_crossing_rate REAL,"
+            " onset_rate_hz REAL,"
+            " energy REAL,"
+            " extractor TEXT NOT NULL,"
+            " version TEXT NOT NULL);");
 
     // Per-file scalar cache (schema v4): the durable form of the in-memory
     // `extracted` map. Written whenever a file is decoded and analyzed, so
     // the group feature phase can copy a representative's scalars instead
     // of decoding the audio a second time. NULL scalars mean "analyzed,
-    // no features" (short input) — a known result, not missing work.
-    execSql(database, QStringLiteral(
-                          "CREATE TABLE IF NOT EXISTS file_features("
-                          " path TEXT PRIMARY KEY,"
-                          " tempo_bpm REAL,"
-                          " loudness_lufs REAL,"
-                          " loudness_std_db REAL,"
-                          " spectral_centroid_mean_hz REAL,"
-                          " spectral_centroid_std_hz REAL,"
-                          " spectral_flatness_mean REAL,"
-                          " zero_crossing_rate REAL,"
-                          " onset_rate_hz REAL,"
-                          " energy REAL,"
-                          " extractor TEXT NOT NULL,"
-                          " version TEXT NOT NULL)"));
+    // no features" (short input), a known result, not missing work.
+    execSql(database,
+            "CREATE TABLE IF NOT EXISTS file_features("
+            " path TEXT PRIMARY KEY,"
+            " tempo_bpm REAL,"
+            " loudness_lufs REAL,"
+            " loudness_std_db REAL,"
+            " spectral_centroid_mean_hz REAL,"
+            " spectral_centroid_std_hz REAL,"
+            " spectral_flatness_mean REAL,"
+            " zero_crossing_rate REAL,"
+            " onset_rate_hz REAL,"
+            " energy REAL,"
+            " extractor TEXT NOT NULL,"
+            " version TEXT NOT NULL);");
 
-    execSql(database, QStringLiteral(
-        "CREATE TABLE IF NOT EXISTS analysis_file_sources("
-        " path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT)"));
-    execSql(database, QStringLiteral(
-        "CREATE INDEX IF NOT EXISTS idx_analysis_source_key ON analysis_file_sources(content_key)"));
-    execSql(database, QStringLiteral(
-        "CREATE TRIGGER IF NOT EXISTS analysis_source_file_insert AFTER INSERT ON files"
-        " BEGIN DELETE FROM analysis_file_sources WHERE path = NEW.path; END"));
-    execSql(database, QStringLiteral(
-        "CREATE TRIGGER IF NOT EXISTS analysis_source_file_update"
-        " AFTER UPDATE OF path, mtime, size, decode_hash, analyzed_at, status ON files"
-        " BEGIN DELETE FROM analysis_file_sources WHERE path = OLD.path; END"));
-    execSql(database, QStringLiteral(
-        "CREATE TRIGGER IF NOT EXISTS analysis_source_file_delete AFTER DELETE ON files"
-        " BEGIN DELETE FROM analysis_file_sources WHERE path = OLD.path; END"));
+    execSql(database,
+            "CREATE TABLE IF NOT EXISTS analysis_file_sources("
+            " path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT);");
+    execSql(database,
+            "CREATE INDEX IF NOT EXISTS idx_analysis_source_key ON analysis_file_sources(content_key);");
+    execSql(database,
+            "CREATE TRIGGER IF NOT EXISTS analysis_source_file_insert AFTER INSERT ON files"
+            " BEGIN DELETE FROM analysis_file_sources WHERE path = NEW.path; END;");
+    execSql(database,
+            "CREATE TRIGGER IF NOT EXISTS analysis_source_file_update"
+            " AFTER UPDATE OF path, mtime, size, decode_hash, analyzed_at, status ON files"
+            " BEGIN DELETE FROM analysis_file_sources WHERE path = OLD.path; END;");
+    execSql(database,
+            "CREATE TRIGGER IF NOT EXISTS analysis_source_file_delete AFTER DELETE ON files"
+            " BEGIN DELETE FROM analysis_file_sources WHERE path = OLD.path; END;");
     for (const auto &operation : {QStringLiteral("update"), QStringLiteral("delete")}) {
         execSql(database, QStringLiteral(
             "CREATE TRIGGER IF NOT EXISTS analysis_source_scalar_%1 AFTER %1 ON file_features"
             " BEGIN UPDATE analysis_file_sources SET scalar_version = NULL WHERE path = OLD.path; END")
             .arg(operation));
     }
-    execSql(database, QStringLiteral(
-        "CREATE TABLE IF NOT EXISTS analysis_scalar_adoptions("
-        " content_group_id INTEGER PRIMARY KEY, path TEXT NOT NULL, file_version TEXT NOT NULL)"));
+    execSql(database,
+            "CREATE TABLE IF NOT EXISTS analysis_scalar_adoptions("
+            " content_group_id INTEGER PRIMARY KEY, path TEXT NOT NULL, file_version TEXT NOT NULL);");
     for (const auto &operation : {QStringLiteral("update"), QStringLiteral("delete")}) {
         execSql(database, QStringLiteral(
             "CREATE TRIGGER IF NOT EXISTS analysis_scalar_adoption_%1 AFTER %1 ON features"
@@ -827,51 +862,53 @@ void initSchema(QSqlDatabase &database)
     initSemanticSchema(database);
     createStoreIndexes(database);
 
-    QSqlQuery created(database);
-    prepareOrFail(created, QStringLiteral("INSERT OR IGNORE INTO meta(key, value) VALUES('created_at', ?)"));
-    created.addBindValue(QString::number(QDateTime::currentSecsSinceEpoch()));
-    execPrepared(created);
+    {
+        auto created = prepareOrFail(database, "INSERT OR IGNORE INTO meta(key, value) VALUES('created_at', ?);");
+        SqlUtil::bindText(created, 1, QString::number(QDateTime::currentSecsSinceEpoch()));
+        execPrepared(created);
+    }
+    {
+        auto schema = prepareOrFail(
+            database,
+            "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value;");
+        SqlUtil::bindText(schema, 1, QString::number(kSchemaVersion));
+        execPrepared(schema);
+    }
+    execSql(database,
+            "INSERT INTO meta(key, value) VALUES('indexer_version', 'cpp') "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value;");
+    {
+        auto dsp = prepareOrFail(
+            database,
+            "INSERT INTO meta(key, value) VALUES('dsp_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value;");
+        dsp.bind(1, std::string_view(Dsp::kDspVersion));
+        execPrepared(dsp);
+    }
 
-    QSqlQuery schema(database);
-    prepareOrFail(schema, QStringLiteral(
-                              "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
-                              "ON CONFLICT(key) DO UPDATE SET value = excluded.value"));
-    schema.addBindValue(QString::number(kSchemaVersion));
-    execPrepared(schema);
-
-    QSqlQuery indexer(database);
-    prepareOrFail(indexer, QStringLiteral(
-                               "INSERT INTO meta(key, value) VALUES('indexer_version', 'cpp') "
-                               "ON CONFLICT(key) DO UPDATE SET value = excluded.value"));
-    execPrepared(indexer);
-
-    QSqlQuery dsp(database);
-    prepareOrFail(dsp, QStringLiteral(
-                           "INSERT INTO meta(key, value) VALUES('dsp_version', ?) "
-                           "ON CONFLICT(key) DO UPDATE SET value = excluded.value"));
-    dsp.addBindValue(QString::fromLatin1(Dsp::kDspVersion));
-    execPrepared(dsp);
-
-    execSql(database, QStringLiteral("DELETE FROM meta WHERE key = 'bliss_version'"));
+    execSql(database, "DELETE FROM meta WHERE key = 'bliss_version';");
 }
 
 std::vector<Candidate> loadCandidates(const StoreFile &library, int limit)
 {
     const QString &libraryPath = library.path();
-    SqlConnection connection;
-    QSqlDatabase &database = connection.database();
-    database.setDatabaseName(libraryPath);
-    database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"));
-    if (!database.open()) {
-        fail(QStringLiteral("opening library %1: %2").arg(libraryPath, database.lastError().text()));
+    SqliteOpenOptions opts;
+    opts.readOnly = true;
+    opts.createIfMissing = false;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 5000;
+    auto opened = SqliteDb::open(SqlUtil::fsPath(libraryPath), opts);
+    if (!opened) {
+        fail(QStringLiteral("opening library %1: %2").arg(libraryPath, SqlUtil::fromUtf8(opened.error())));
     }
+    SqliteDb &database = *opened;
 
     // The tag duration only sizes each decode buffer ahead of time, so a
     // library without the column still analyzes, one growth step at a time.
-    QSqlQuery columns(database);
-    const bool hasDuration =
-        columns.exec(QStringLiteral("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'duration_ms'"))
-        && columns.next();
+    const bool hasDuration = database.tableHasColumn("tracks", "duration_ms");
     QString sql = QStringLiteral(
         "SELECT path, file_mtime, file_size, %1 FROM tracks "
         "WHERE COALESCE(missing, 0) = 0 AND path IS NOT NULL AND path <> '' "
@@ -885,24 +922,21 @@ std::vector<Candidate> loadCandidates(const StoreFile &library, int limit)
         sql += QStringLiteral(" LIMIT %1").arg(limit);
     }
 
-    QSqlQuery query(database);
-    if (!query.exec(sql)) {
-        fail(query.lastError().text() + QStringLiteral(": ") + sql);
-    }
+    auto query = prepareOrFail(database, sql);
     std::vector<Candidate> candidates;
-    while (query.next()) {
+    while (stepOrFail(query)) {
         Candidate candidate{
-            query.value(0).toString(),
-            query.value(1).toLongLong(),
-            query.value(2).toLongLong(),
+            SqlUtil::columnString(query, 0),
+            query.columnInt64(1),
+            query.columnInt64(2),
         };
-        candidate.durationMs = std::max<qint64>(0, query.value(3).toLongLong());
+        candidate.durationMs = std::max<qint64>(0, query.columnInt64(3));
         candidates.push_back(std::move(candidate));
     }
     return candidates;
 }
 
-std::pair<std::vector<Candidate>, int> splitPending(QSqlDatabase &database,
+std::pair<std::vector<Candidate>, int> splitPending(const SqliteDb &database,
                                                     const std::vector<Candidate> &candidates)
 {
     struct KnownFile {
@@ -913,18 +947,17 @@ std::pair<std::vector<Candidate>, int> splitPending(QSqlDatabase &database,
         bool ok = false;
     };
     QHash<QString, KnownFile> known;
-    QSqlQuery existing(database);
-    if (!existing.exec(QStringLiteral(
-            "SELECT f.path, f.mtime, f.size, f.content_group_id, s.file_version, f.status = 'ok'"
-            " FROM files f LEFT JOIN analysis_file_sources s ON s.path = f.path"))) {
-        fail(existing.lastError().text());
-    }
-    while (existing.next()) {
-        known.insert(existing.value(0).toString(), {
-            existing.value(1).toLongLong(),
-            existing.value(2).toLongLong(),
-            existing.value(3).isNull() ? -1 : existing.value(3).toLongLong(),
-            existing.value(4).toString(), existing.value(5).toBool(),
+    auto existing = prepareOrFail(
+        database,
+        "SELECT f.path, f.mtime, f.size, f.content_group_id, s.file_version, f.status = 'ok'"
+        " FROM files f LEFT JOIN analysis_file_sources s ON s.path = f.path;");
+    while (stepOrFail(existing)) {
+        known.insert(SqlUtil::columnString(existing, 0), {
+            existing.columnInt64(1),
+            existing.columnInt64(2),
+            existing.columnIsNull(3) ? -1 : existing.columnInt64(3),
+            SqlUtil::columnString(existing, 4),
+            existing.columnInt(5) != 0,
         });
     }
 
@@ -1571,82 +1604,99 @@ void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate 
     }
 }
 
-void upsertFile(QSqlDatabase &database, const FileAnalysis &analysis)
+void upsertFile(SqliteDb &database, const FileAnalysis &analysis)
 {
-    QSqlQuery query(database);
-    prepareOrFail(query, QStringLiteral(
-                             "INSERT INTO files(path, mtime, size, duration_ms, decode_hash, chromaprint_fp, "
-                             "content_group_id, analyzed_at, status) "
-                             "VALUES(?, ?, ?, ?, ?, ?, NULL, ?, ?) "
-                             "ON CONFLICT(path) DO UPDATE SET "
-                             "mtime = excluded.mtime,"
-                             "size = excluded.size,"
-                             "duration_ms = excluded.duration_ms,"
-                             "decode_hash = excluded.decode_hash,"
-                             "chromaprint_fp = excluded.chromaprint_fp,"
-                             "content_group_id = NULL,"
-                             "analyzed_at = excluded.analyzed_at,"
-                             "status = excluded.status"));
-    query.addBindValue(analysis.candidate.path);
-    query.addBindValue(analysis.candidate.mtime);
-    query.addBindValue(analysis.candidate.size);
-    query.addBindValue(analysis.durationMs >= 0 ? QVariant(analysis.durationMs) : QVariant());
-    query.addBindValue(analysis.decodeHash.isEmpty() ? QVariant() : QVariant(analysis.decodeHash));
-    query.addBindValue(analysis.chromaprint.isEmpty() ? QVariant() : QVariant(analysis.chromaprint));
-    query.addBindValue(QDateTime::currentSecsSinceEpoch());
-    query.addBindValue(analysis.status);
+    auto query = prepareOrFail(
+        database,
+        "INSERT INTO files(path, mtime, size, duration_ms, decode_hash, chromaprint_fp, "
+        "content_group_id, analyzed_at, status) "
+        "VALUES(?, ?, ?, ?, ?, ?, NULL, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET "
+        "mtime = excluded.mtime,"
+        "size = excluded.size,"
+        "duration_ms = excluded.duration_ms,"
+        "decode_hash = excluded.decode_hash,"
+        "chromaprint_fp = excluded.chromaprint_fp,"
+        "content_group_id = NULL,"
+        "analyzed_at = excluded.analyzed_at,"
+        "status = excluded.status;");
+    SqlUtil::bindText(query, 1, analysis.candidate.path);
+    query.bind(2, analysis.candidate.mtime);
+    query.bind(3, analysis.candidate.size);
+    if (analysis.durationMs >= 0) {
+        query.bind(4, analysis.durationMs);
+    } else {
+        query.bindNull(4);
+    }
+    if (!analysis.decodeHash.isEmpty()) {
+        SqlUtil::bindText(query, 5, analysis.decodeHash);
+    } else {
+        query.bindNull(5);
+    }
+    if (!analysis.chromaprint.isEmpty()) {
+        SqlUtil::bindBlob(query, 6, analysis.chromaprint);
+    } else {
+        query.bindNull(6);
+    }
+    query.bind(7, QDateTime::currentSecsSinceEpoch());
+    SqlUtil::bindText(query, 8, analysis.status);
     execPrepared(query);
 }
 
-void writeAnalysisSource(QSqlDatabase &database, const FileAnalysis &analysis)
+void writeAnalysisSource(SqliteDb &database, const FileAnalysis &analysis)
 {
     if (analysis.sourceVersion.isEmpty()) return;
-    QSqlQuery query(database);
-    prepareOrFail(query, QStringLiteral(
-        "INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) VALUES(?, ?, ?, ?)"
-        " ON CONFLICT(path) DO UPDATE SET file_version = excluded.file_version,"
-        " content_key = excluded.content_key, scalar_version = excluded.scalar_version"));
-    query.addBindValue(analysis.candidate.path);
-    query.addBindValue(analysis.sourceVersion);
-    query.addBindValue(analysis.sourceKey.isEmpty() ? QVariant() : QVariant(analysis.sourceKey));
-    query.addBindValue(QLatin1String(Dsp::kDspVersion));
-    execPrepared(query);
-    QSqlQuery markNative(database);
-    prepareOrFail(markNative, QStringLiteral(
-        "INSERT INTO meta(key, value) VALUES('provenance_native', '1')"
-        " ON CONFLICT(key) DO UPDATE SET value = '1'"));
-    execPrepared(markNative);
+    {
+        auto query = prepareOrFail(
+            database,
+            "INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) VALUES(?, ?, ?, ?)"
+            " ON CONFLICT(path) DO UPDATE SET file_version = excluded.file_version,"
+            " content_key = excluded.content_key, scalar_version = excluded.scalar_version;");
+        SqlUtil::bindText(query, 1, analysis.candidate.path);
+        SqlUtil::bindText(query, 2, analysis.sourceVersion);
+        if (!analysis.sourceKey.isEmpty()) {
+            SqlUtil::bindText(query, 3, analysis.sourceKey);
+        } else {
+            query.bindNull(3);
+        }
+        query.bind(4, std::string_view(Dsp::kDspVersion));
+        execPrepared(query);
+    }
+    execSql(database,
+            "INSERT INTO meta(key, value) VALUES('provenance_native', '1')"
+            " ON CONFLICT(key) DO UPDATE SET value = '1';");
 }
 
-void prepareFileFeaturesUpsert(QSqlQuery &query)
+SqliteStmt prepareFileFeaturesUpsert(const SqliteDb &database)
 {
-    prepareOrFail(query, QStringLiteral(
-                             "INSERT INTO file_features("
-                             " path, tempo_bpm, loudness_lufs, loudness_std_db,"
-                             " spectral_centroid_mean_hz, spectral_centroid_std_hz,"
-                             " spectral_flatness_mean, zero_crossing_rate, onset_rate_hz,"
-                             " energy, extractor, version)"
-                             " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                             " ON CONFLICT(path) DO UPDATE SET"
-                             " tempo_bpm = excluded.tempo_bpm,"
-                             " loudness_lufs = excluded.loudness_lufs,"
-                             " loudness_std_db = excluded.loudness_std_db,"
-                             " spectral_centroid_mean_hz = excluded.spectral_centroid_mean_hz,"
-                             " spectral_centroid_std_hz = excluded.spectral_centroid_std_hz,"
-                             " spectral_flatness_mean = excluded.spectral_flatness_mean,"
-                             " zero_crossing_rate = excluded.zero_crossing_rate,"
-                             " onset_rate_hz = excluded.onset_rate_hz,"
-                             " energy = excluded.energy,"
-                             " extractor = excluded.extractor,"
-                             " version = excluded.version"));
+    return prepareOrFail(
+        database,
+        "INSERT INTO file_features("
+        " path, tempo_bpm, loudness_lufs, loudness_std_db,"
+        " spectral_centroid_mean_hz, spectral_centroid_std_hz,"
+        " spectral_flatness_mean, zero_crossing_rate, onset_rate_hz,"
+        " energy, extractor, version)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(path) DO UPDATE SET"
+        " tempo_bpm = excluded.tempo_bpm,"
+        " loudness_lufs = excluded.loudness_lufs,"
+        " loudness_std_db = excluded.loudness_std_db,"
+        " spectral_centroid_mean_hz = excluded.spectral_centroid_mean_hz,"
+        " spectral_centroid_std_hz = excluded.spectral_centroid_std_hz,"
+        " spectral_flatness_mean = excluded.spectral_flatness_mean,"
+        " zero_crossing_rate = excluded.zero_crossing_rate,"
+        " onset_rate_hz = excluded.onset_rate_hz,"
+        " energy = excluded.energy,"
+        " extractor = excluded.extractor,"
+        " version = excluded.version;");
 }
 
 // Durable twin of recordScalarExtraction: persist the per-file scalars so a
 // later feature phase (this run or any future one) can copy them instead of
-// decoding the file again. The caller owns one prepared query for the whole
+// decoding the file again. The caller owns one prepared statement for the whole
 // phase; preparing this upsert once per file would add avoidable SQLite work
 // to the hot completion path.
-void upsertFileFeatures(QSqlQuery &query, const QString &path,
+void upsertFileFeatures(SqliteStmt &query, const QString &path,
                         const std::optional<Dsp::ScalarFeatures> &features)
 {
     bindScalarRow(query, path, features);
@@ -1669,28 +1719,26 @@ std::vector<qint32> decodeFingerprint(const QByteArray &blob)
     return values;
 }
 
-std::vector<GroupRow> loadGroupRows(QSqlDatabase &database)
+std::vector<GroupRow> loadGroupRows(const SqliteDb &database)
 {
-    QSqlQuery query(database);
-    if (!query.exec(QStringLiteral(
-            "SELECT path, duration_ms, decode_hash, chromaprint_fp, content_group_id "
-            "FROM files "
-            "WHERE status = 'ok' "
-            "  AND duration_ms IS NOT NULL "
-            "  AND decode_hash IS NOT NULL "
-            "  AND chromaprint_fp IS NOT NULL "
-            "ORDER BY path"))) {
-        fail(query.lastError().text());
-    }
+    auto query = prepareOrFail(
+        database,
+        "SELECT path, duration_ms, decode_hash, chromaprint_fp, content_group_id "
+        "FROM files "
+        "WHERE status = 'ok' "
+        "  AND duration_ms IS NOT NULL "
+        "  AND decode_hash IS NOT NULL "
+        "  AND chromaprint_fp IS NOT NULL "
+        "ORDER BY path;");
 
     std::vector<GroupRow> rows;
-    while (query.next()) {
+    while (stepOrFail(query)) {
         rows.push_back({
-            query.value(0).toString(),
-            query.value(1).toLongLong(),
-            query.value(2).toString(),
-            decodeFingerprint(query.value(3).toByteArray()),
-            query.value(4).isNull() ? -1 : query.value(4).toLongLong(),
+            SqlUtil::columnString(query, 0),
+            static_cast<qint64>(query.columnInt64(1)),
+            SqlUtil::columnString(query, 2),
+            decodeFingerprint(SqlUtil::columnBytes(query, 3)),
+            query.columnIsNull(4) ? qint64(-1) : static_cast<qint64>(query.columnInt64(4)),
         });
     }
     return rows;
@@ -1707,29 +1755,28 @@ bool groupRowAffected(const GroupRow &row, const QSet<qint64> &affectedGroupIds)
 // the blobs alone occupy roughly 339 MiB; materializing all of them after five
 // changes would throw away most of the incremental path's memory advantage.
 std::vector<GroupRow> loadIncrementalGroupRows(
-    QSqlDatabase &database, const QSet<qint64> &affectedGroupIds)
+    const SqliteDb &database, const QSet<qint64> &affectedGroupIds)
 {
-    QSqlQuery metadata(database);
-    if (!metadata.exec(QStringLiteral(
+    std::vector<GroupRow> rows;
+    {
+        auto metadata = prepareOrFail(
+            database,
             "SELECT path, duration_ms, decode_hash, content_group_id "
             "FROM files "
             "WHERE status = 'ok' "
             "  AND duration_ms IS NOT NULL "
             "  AND decode_hash IS NOT NULL "
             "  AND chromaprint_fp IS NOT NULL "
-            "ORDER BY path"))) {
-        fail(metadata.lastError().text());
-    }
-
-    std::vector<GroupRow> rows;
-    while (metadata.next()) {
-        rows.push_back({
-            metadata.value(0).toString(),
-            metadata.value(1).toLongLong(),
-            metadata.value(2).toString(),
-            {},
-            metadata.value(3).isNull() ? -1 : metadata.value(3).toLongLong(),
-        });
+            "ORDER BY path;");
+        while (stepOrFail(metadata)) {
+            rows.push_back({
+                SqlUtil::columnString(metadata, 0),
+                static_cast<qint64>(metadata.columnInt64(1)),
+                SqlUtil::columnString(metadata, 2),
+                {},
+                metadata.columnIsNull(3) ? qint64(-1) : static_cast<qint64>(metadata.columnInt64(3)),
+            });
+        }
     }
 
     std::vector<std::size_t> byDuration(rows.size());
@@ -1769,20 +1816,18 @@ std::vector<GroupRow> loadIncrementalGroupRows(
     // quarter of the corpus is needed, one ordered scan is cheaper than many
     // B-tree probes and the memory is inherent in that large affected set.
     if (needed * 4 >= rows.size()) {
-        QSqlQuery fingerprints(database);
-        if (!fingerprints.exec(QStringLiteral(
-                "SELECT chromaprint_fp FROM files "
-                "WHERE status = 'ok' "
-                "  AND duration_ms IS NOT NULL "
-                "  AND decode_hash IS NOT NULL "
-                "  AND chromaprint_fp IS NOT NULL "
-                "ORDER BY path"))) {
-            fail(fingerprints.lastError().text());
-        }
+        auto fingerprints = prepareOrFail(
+            database,
+            "SELECT chromaprint_fp FROM files "
+            "WHERE status = 'ok' "
+            "  AND duration_ms IS NOT NULL "
+            "  AND decode_hash IS NOT NULL "
+            "  AND chromaprint_fp IS NOT NULL "
+            "ORDER BY path;");
         std::size_t index = 0;
-        while (fingerprints.next() && index < rows.size()) {
+        while (stepOrFail(fingerprints) && index < rows.size()) {
             if (fingerprintNeeded[index]) {
-                rows[index].chromaprint = decodeFingerprint(fingerprints.value(0).toByteArray());
+                rows[index].chromaprint = decodeFingerprint(SqlUtil::columnBytes(fingerprints, 0));
             }
             ++index;
         }
@@ -1792,20 +1837,17 @@ std::vector<GroupRow> loadIncrementalGroupRows(
         return rows;
     }
 
-    QSqlQuery fingerprint(database);
-    prepareOrFail(fingerprint, QStringLiteral(
-        "SELECT chromaprint_fp FROM files WHERE path = ?"));
+    auto fingerprint = prepareOrFail(database, "SELECT chromaprint_fp FROM files WHERE path = ?;");
     for (std::size_t index = 0; index < rows.size(); ++index) {
         if (!fingerprintNeeded[index]) {
             continue;
         }
-        fingerprint.bindValue(0, rows[index].path);
-        execPrepared(fingerprint);
-        if (!fingerprint.next()) {
+        fingerprint.resetAndClear();
+        SqlUtil::bindText(fingerprint, 1, rows[index].path);
+        if (!stepOrFail(fingerprint)) {
             fail(QStringLiteral("incremental fingerprint row disappeared during grouping"));
         }
-        rows[index].chromaprint = decodeFingerprint(fingerprint.value(0).toByteArray());
-        fingerprint.finish();
+        rows[index].chromaprint = decodeFingerprint(SqlUtil::columnBytes(fingerprint, 0));
     }
     return rows;
 }
@@ -2076,51 +2118,48 @@ std::vector<qint64> assignStableGroupIds(const std::vector<GroupRow> &rows,
     return assigned;
 }
 
-void deleteOrphanedGroupRows(QSqlDatabase &database)
+void deleteOrphanedGroupRows(SqliteDb &database)
 {
-    const QStringList tables = database.tables();
-    execSql(database, QStringLiteral(
-                          "DELETE FROM features WHERE content_group_id NOT IN "
-                          "(SELECT id FROM content_groups)"));
+    execSql(database,
+            "DELETE FROM features WHERE content_group_id NOT IN "
+            "(SELECT id FROM content_groups);");
     // The embedder owns these tables, so they exist only once it has run.
-    if (tables.contains(QStringLiteral("embeddings"))) {
-        execSql(database, QStringLiteral(
-                              "DELETE FROM embeddings WHERE content_group_id NOT IN "
-                              "(SELECT id FROM content_groups)"));
+    if (database.hasTable("embeddings")) {
+        execSql(database,
+                "DELETE FROM embeddings WHERE content_group_id NOT IN "
+                "(SELECT id FROM content_groups);");
     }
-    if (tables.contains(QStringLiteral("track_neighbors"))) {
-        execSql(database, QStringLiteral(
-                              "DELETE FROM track_neighbors WHERE content_group_id NOT IN "
-                              "(SELECT id FROM content_groups) OR neighbor_group_id NOT IN "
-                              "(SELECT id FROM content_groups)"));
+    if (database.hasTable("track_neighbors")) {
+        execSql(database,
+                "DELETE FROM track_neighbors WHERE content_group_id NOT IN "
+                "(SELECT id FROM content_groups) OR neighbor_group_id NOT IN "
+                "(SELECT id FROM content_groups);");
     }
     // Per-file scalar rows follow their ok files row's lifecycle exactly.
-    execSql(database, QStringLiteral(
-                          "DELETE FROM file_features WHERE path NOT IN "
-                          "(SELECT path FROM files WHERE status = 'ok')"));
+    execSql(database,
+            "DELETE FROM file_features WHERE path NOT IN "
+            "(SELECT path FROM files WHERE status = 'ok');");
 }
 
-qint64 countScalar(QSqlDatabase &database, const QString &sql);
+qint64 countScalar(const SqliteDb &database, std::string_view sql);
 
 // Highest group id referenced anywhere in the store, including rows the
 // regroup input does not see (features/embeddings/neighbors whose files
 // changed or vanished). Fresh ids must start past ALL of them.
-qint64 maxReservedGroupId(QSqlDatabase &database)
+qint64 maxReservedGroupId(const SqliteDb &database)
 {
     qint64 maxId = 0;
-    const auto consider = [&](const QString &sql) {
+    const auto consider = [&](std::string_view sql) {
         maxId = std::max(maxId, countScalar(database, sql));
     };
-    consider(QStringLiteral("SELECT COALESCE(MAX(content_group_id), 0) FROM files"));
-    consider(QStringLiteral("SELECT COALESCE(MAX(id), 0) FROM content_groups"));
-    consider(QStringLiteral("SELECT COALESCE(MAX(content_group_id), 0) FROM features"));
-    const QStringList tables = database.tables();
-    if (tables.contains(QStringLiteral("embeddings"))) {
-        consider(QStringLiteral("SELECT COALESCE(MAX(content_group_id), 0) FROM embeddings"));
+    consider("SELECT COALESCE(MAX(content_group_id), 0) FROM files;");
+    consider("SELECT COALESCE(MAX(id), 0) FROM content_groups;");
+    consider("SELECT COALESCE(MAX(content_group_id), 0) FROM features;");
+    if (database.hasTable("embeddings")) {
+        consider("SELECT COALESCE(MAX(content_group_id), 0) FROM embeddings;");
     }
-    if (tables.contains(QStringLiteral("track_neighbors"))) {
-        consider(QStringLiteral(
-            "SELECT COALESCE(MAX(MAX(content_group_id), MAX(neighbor_group_id)), 0) FROM track_neighbors"));
+    if (database.hasTable("track_neighbors")) {
+        consider("SELECT COALESCE(MAX(MAX(content_group_id), MAX(neighbor_group_id)), 0) FROM track_neighbors;");
     }
     return maxId;
 }
@@ -2130,40 +2169,38 @@ qint64 maxReservedGroupId(QSqlDatabase &database)
 // deleteOrphanedGroupRows() removes the rest. Wiping them would force
 // ensureFeatureRows to re-decode every unchanged representative serially
 // on any incremental scan or cancel+resume.
-int regroupContent(QSqlDatabase &database)
+int regroupContent(SqliteDb &database)
 {
     const std::vector<GroupRow> rows = loadGroupRows(database);
     const std::vector<std::vector<std::size_t>> groups = groupedRows(rows);
     const std::vector<qint64> groupIds = assignStableGroupIds(rows, groups, maxReservedGroupId(database));
 
-    if (!database.transaction()) {
-        fail(database.lastError().text());
-    }
-    execSql(database, QStringLiteral("UPDATE files SET content_group_id = NULL"));
-    execSql(database, QStringLiteral("DELETE FROM content_groups"));
+    SqlTransaction tx(database, QStringLiteral("regroup"));
+    execSql(database, "UPDATE files SET content_group_id = NULL;");
+    execSql(database, "DELETE FROM content_groups;");
 
-    for (std::size_t g = 0; g < groups.size(); ++g) {
-        QSqlQuery insertGroup(database);
-        prepareOrFail(insertGroup, QStringLiteral("INSERT INTO content_groups(id) VALUES(?)"));
-        insertGroup.addBindValue(groupIds[g]);
-        execPrepared(insertGroup);
+    {
+        auto insertGroup = prepareOrFail(database, "INSERT INTO content_groups(id) VALUES(?);");
+        auto updateFile = prepareOrFail(database, "UPDATE files SET content_group_id = ? WHERE path = ?;");
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            insertGroup.resetAndClear();
+            insertGroup.bind(1, groupIds[g]);
+            execPrepared(insertGroup);
 
-        for (std::size_t member : groups[g]) {
-            QSqlQuery updateFile(database);
-            prepareOrFail(updateFile, QStringLiteral("UPDATE files SET content_group_id = ? WHERE path = ?"));
-            updateFile.addBindValue(groupIds[g]);
-            updateFile.addBindValue(rows[member].path);
-            execPrepared(updateFile);
+            for (std::size_t member : groups[g]) {
+                updateFile.resetAndClear();
+                updateFile.bind(1, groupIds[g]);
+                SqlUtil::bindText(updateFile, 2, rows[member].path);
+                execPrepared(updateFile);
+            }
         }
     }
     deleteOrphanedGroupRows(database);
-    if (!database.commit()) {
-        fail(database.lastError().text());
-    }
+    tx.commit();
     return static_cast<int>(groups.size());
 }
 
-int regroupContentIncrementally(QSqlDatabase &database,
+int regroupContentIncrementally(SqliteDb &database,
                                 const QSet<qint64> &affectedGroupIds)
 {
     const std::vector<GroupRow> rows = loadIncrementalGroupRows(database, affectedGroupIds);
@@ -2172,44 +2209,40 @@ int regroupContentIncrementally(QSqlDatabase &database,
     const std::vector<qint64> groupIds =
         assignStableGroupIds(rows, groups, maxReservedGroupId(database));
 
-    if (!database.transaction()) {
-        fail(database.lastError().text());
-    }
-    QSqlQuery insertGroup(database);
-    prepareOrFail(insertGroup, QStringLiteral(
-        "INSERT OR IGNORE INTO content_groups(id) VALUES(?)"));
-    QSqlQuery updateFile(database);
-    prepareOrFail(updateFile, QStringLiteral(
-        "UPDATE files SET content_group_id = ? WHERE path = ?"));
+    SqlTransaction tx(database, QStringLiteral("incremental regroup"));
+    {
+        auto insertGroup = prepareOrFail(database, "INSERT OR IGNORE INTO content_groups(id) VALUES(?);");
+        auto updateFile = prepareOrFail(database, "UPDATE files SET content_group_id = ? WHERE path = ?;");
 
-    for (std::size_t g = 0; g < groups.size(); ++g) {
-        insertGroup.bindValue(0, groupIds[g]);
-        execPrepared(insertGroup);
-        for (std::size_t member : groups[g]) {
-            if (rows[member].oldGroupId == groupIds[g]) {
-                continue;
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            insertGroup.resetAndClear();
+            insertGroup.bind(1, groupIds[g]);
+            execPrepared(insertGroup);
+            for (std::size_t member : groups[g]) {
+                if (rows[member].oldGroupId == groupIds[g]) {
+                    continue;
+                }
+                updateFile.resetAndClear();
+                updateFile.bind(1, groupIds[g]);
+                SqlUtil::bindText(updateFile, 2, rows[member].path);
+                execPrepared(updateFile);
             }
-            updateFile.bindValue(0, groupIds[g]);
-            updateFile.bindValue(1, rows[member].path);
-            execPrepared(updateFile);
         }
     }
 
     // Match the full rebuild's treatment of rows that cannot participate in
     // grouping, then remove only group ids no longer referenced after a
     // split/merge. Stable components and their rows are never rewritten.
-    execSql(database, QStringLiteral(
-        "UPDATE files SET content_group_id = NULL "
-        "WHERE status != 'ok' OR duration_ms IS NULL OR decode_hash IS NULL "
-        "OR chromaprint_fp IS NULL"));
-    execSql(database, QStringLiteral(
-        "DELETE FROM content_groups WHERE id NOT IN ("
-        " SELECT DISTINCT content_group_id FROM files"
-        " WHERE content_group_id IS NOT NULL)"));
+    execSql(database,
+            "UPDATE files SET content_group_id = NULL "
+            "WHERE status != 'ok' OR duration_ms IS NULL OR decode_hash IS NULL "
+            "OR chromaprint_fp IS NULL;");
+    execSql(database,
+            "DELETE FROM content_groups WHERE id NOT IN ("
+            " SELECT DISTINCT content_group_id FROM files"
+            " WHERE content_group_id IS NOT NULL);");
     deleteOrphanedGroupRows(database);
-    if (!database.commit()) {
-        fail(database.lastError().text());
-    }
+    tx.commit();
     return static_cast<int>(groups.size());
 }
 
@@ -2488,12 +2521,12 @@ void emitFeatureProgress(int processed, int total,
 }
 
 // A stale group whose representative already has fresh per-file scalars:
-// the group row is written by copying these values — no decode. The ten
-// variants are the nine scalar columns plus extractor, preserved exactly as
-// the file row stores them.
+// the group row is written by copying these values, with no decode. The nine
+// optional doubles and extractor string are preserved as stored in file_features.
 struct StaleRepCopy {
     qint64 groupId = 0;
-    QVariantList scalarRow;
+    std::array<std::optional<double>, 9> scalars;
+    QString extractor;
 };
 
 struct MaterializedStaleReps {
@@ -2501,47 +2534,50 @@ struct MaterializedStaleReps {
     std::vector<StaleRep> decodes;
 };
 
-MaterializedStaleReps materializeStaleReps(QSqlDatabase &database)
+MaterializedStaleReps materializeStaleReps(const SqliteDb &database)
 {
     // Matches featureRowFresh: missing row, older version, and NULL version
     // are stale; exact current version is fresh. Representative is MIN(path)
-    // over ok file rows — same as the previous serial loop. The outer join
+    // over ok file rows, matching the previous serial loop. The outer join
     // against file_features splits the stale set into copyable groups
     // (representative has fresh per-file scalars) and groups that still
     // need a decode.
-    QSqlQuery reps(database);
-    prepareOrFail(reps, QStringLiteral(
-                            "SELECT s.content_group_id, s.path, ff.version IS NOT NULL,"
-                            " ff.tempo_bpm, ff.loudness_lufs, ff.loudness_std_db,"
-                            " ff.spectral_centroid_mean_hz, ff.spectral_centroid_std_hz,"
-                            " ff.spectral_flatness_mean, ff.zero_crossing_rate,"
-                            " ff.onset_rate_hz, ff.energy, ff.extractor "
-                            "FROM (SELECT f.content_group_id AS content_group_id,"
-                            "             MIN(f.path) AS path "
-                            "      FROM files f "
-                            "      LEFT JOIN features feat"
-                            "        ON feat.content_group_id = f.content_group_id "
-                            "      WHERE f.content_group_id IS NOT NULL AND f.status = 'ok' "
-                            "        AND (feat.version IS NULL OR feat.version != ?) "
-                            "      GROUP BY f.content_group_id) s "
-                            "LEFT JOIN file_features ff ON ff.path = s.path AND ff.version = ? "
-                            "ORDER BY ff.version IS NOT NULL DESC, "
-                            "CASE WHEN ff.version IS NULL THEN s.path END, s.content_group_id"));
-    reps.addBindValue(QString::fromLatin1(Dsp::kDspVersion));
-    reps.addBindValue(QString::fromLatin1(Dsp::kDspVersion));
-    execPrepared(reps);
+    auto reps = prepareOrFail(
+        database,
+        "SELECT s.content_group_id, s.path, ff.version IS NOT NULL,"
+        " ff.tempo_bpm, ff.loudness_lufs, ff.loudness_std_db,"
+        " ff.spectral_centroid_mean_hz, ff.spectral_centroid_std_hz,"
+        " ff.spectral_flatness_mean, ff.zero_crossing_rate,"
+        " ff.onset_rate_hz, ff.energy, ff.extractor "
+        "FROM (SELECT f.content_group_id AS content_group_id,"
+        "             MIN(f.path) AS path "
+        "      FROM files f "
+        "      LEFT JOIN features feat"
+        "        ON feat.content_group_id = f.content_group_id "
+        "      WHERE f.content_group_id IS NOT NULL AND f.status = 'ok' "
+        "        AND (feat.version IS NULL OR feat.version != ?) "
+        "      GROUP BY f.content_group_id) s "
+        "LEFT JOIN file_features ff ON ff.path = s.path AND ff.version = ? "
+        "ORDER BY ff.version IS NOT NULL DESC, "
+        "CASE WHEN ff.version IS NULL THEN s.path END, s.content_group_id;");
+    reps.bind(1, std::string_view(Dsp::kDspVersion));
+    reps.bind(2, std::string_view(Dsp::kDspVersion));
 
     MaterializedStaleReps stale;
-    while (reps.next()) {
-        if (reps.value(2).toBool()) {
-            QVariantList row;
-            row.reserve(10);
-            for (int column = 3; column <= 12; ++column) {
-                row.push_back(reps.value(column));
+    while (stepOrFail(reps)) {
+        if (reps.columnInt(2) != 0) {
+            StaleRepCopy copy;
+            copy.groupId = reps.columnInt64(0);
+            for (std::size_t i = 0; i < copy.scalars.size(); ++i) {
+                const int col = static_cast<int>(i) + 3;
+                if (!reps.columnIsNull(col)) {
+                    copy.scalars[i] = reps.columnDouble(col);
+                }
             }
-            stale.copies.push_back(StaleRepCopy{reps.value(0).toLongLong(), std::move(row)});
+            copy.extractor = SqlUtil::columnString(reps, 12);
+            stale.copies.push_back(std::move(copy));
         } else {
-            stale.decodes.push_back(StaleRep{reps.value(0).toLongLong(), reps.value(1).toString()});
+            stale.decodes.push_back(StaleRep{reps.columnInt64(0), SqlUtil::columnString(reps, 1)});
         }
     }
     return stale;
@@ -2549,19 +2585,17 @@ MaterializedStaleReps materializeStaleReps(QSqlDatabase &database)
 
 // Fills each decode representative's duration from its files row, so its
 // decode reserves its memory up front instead of growing into it.
-void loadRepresentativeDurations(QSqlDatabase &database, std::vector<StaleRep> &representatives)
+void loadRepresentativeDurations(const SqliteDb &database, std::vector<StaleRep> &representatives)
 {
-    QSqlQuery query(database);
-    prepareOrFail(query, QStringLiteral("SELECT duration_ms FROM files WHERE path = ?"));
+    auto query = prepareOrFail(database, "SELECT duration_ms FROM files WHERE path = ?;");
     for (StaleRep &representative : representatives) {
-        query.bindValue(0, representative.path);
-        execPrepared(query);
-        representative.durationMs = query.next() ? std::max<qint64>(0, query.value(0).toLongLong()) : 0;
-        query.finish();
+        query.resetAndClear();
+        SqlUtil::bindText(query, 1, representative.path);
+        representative.durationMs = stepOrFail(query) ? std::max<qint64>(0, query.columnInt64(0)) : 0;
     }
 }
 
-FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
+FeatureFillResult ensureFeatureRows(SqliteDb &database,
                                     const QHash<QString, ScalarExtraction> &extracted,
                                     int jobs, const DecodeLimits &limits, bool progress, bool verbose,
                                     std::chrono::steady_clock::time_point scanStarted)
@@ -2595,26 +2629,26 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
         lastProgressEmit = std::chrono::steady_clock::now();
     }
 
-    QSqlQuery upsert(database);
-    prepareOrFail(upsert, QStringLiteral(
-                              "INSERT INTO features("
-                              " content_group_id, tempo_bpm, loudness_lufs, loudness_std_db,"
-                              " spectral_centroid_mean_hz, spectral_centroid_std_hz,"
-                              " spectral_flatness_mean, zero_crossing_rate, onset_rate_hz,"
-                              " energy, extractor, version)"
-                              " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                              " ON CONFLICT(content_group_id) DO UPDATE SET"
-                              " tempo_bpm = excluded.tempo_bpm,"
-                              " loudness_lufs = excluded.loudness_lufs,"
-                              " loudness_std_db = excluded.loudness_std_db,"
-                              " spectral_centroid_mean_hz = excluded.spectral_centroid_mean_hz,"
-                              " spectral_centroid_std_hz = excluded.spectral_centroid_std_hz,"
-                              " spectral_flatness_mean = excluded.spectral_flatness_mean,"
-                              " zero_crossing_rate = excluded.zero_crossing_rate,"
-                              " onset_rate_hz = excluded.onset_rate_hz,"
-                              " energy = excluded.energy,"
-                              " extractor = excluded.extractor,"
-                              " version = excluded.version"));
+    auto upsert = prepareOrFail(
+        database,
+        "INSERT INTO features("
+        " content_group_id, tempo_bpm, loudness_lufs, loudness_std_db,"
+        " spectral_centroid_mean_hz, spectral_centroid_std_hz,"
+        " spectral_flatness_mean, zero_crossing_rate, onset_rate_hz,"
+        " energy, extractor, version)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(content_group_id) DO UPDATE SET"
+        " tempo_bpm = excluded.tempo_bpm,"
+        " loudness_lufs = excluded.loudness_lufs,"
+        " loudness_std_db = excluded.loudness_std_db,"
+        " spectral_centroid_mean_hz = excluded.spectral_centroid_mean_hz,"
+        " spectral_centroid_std_hz = excluded.spectral_centroid_std_hz,"
+        " spectral_flatness_mean = excluded.spectral_flatness_mean,"
+        " zero_crossing_rate = excluded.zero_crossing_rate,"
+        " onset_rate_hz = excluded.onset_rate_hz,"
+        " energy = excluded.energy,"
+        " extractor = excluded.extractor,"
+        " version = excluded.version;");
     // Copy path first: stale groups whose representative already has fresh
     // per-file scalars become pure SQL upserts (no decode, no workers). Batch
     // writes into transactions to avoid one WAL sync per row.
@@ -2641,12 +2675,13 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
             if (!tx.has_value()) {
                 tx.emplace(database, QStringLiteral("feature copy batch"));
             }
-            int bindIndex = 0;
-            upsert.bindValue(bindIndex++, copy.groupId);
-            for (const QVariant &value : copy.scalarRow) {
-                upsert.bindValue(bindIndex++, value);
+            upsert.resetAndClear();
+            upsert.bind(1, copy.groupId);
+            for (std::size_t i = 0; i < copy.scalars.size(); ++i) {
+                bindOptionalDouble(upsert, static_cast<int>(i) + 2, copy.scalars[i]);
             }
-            upsert.bindValue(bindIndex, QString::fromLatin1(Dsp::kDspVersion));
+            SqlUtil::bindText(upsert, 11, copy.extractor);
+            upsert.bind(12, std::string_view(Dsp::kDspVersion));
             execPrepared(upsert);
             ++result.processed;
             ++result.written;
@@ -2663,10 +2698,10 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
 
     // Decode fallback for representatives without a fresh per-file row, and
     // backfill of file_features so future version bumps copy instead.
-    QSqlQuery fileUpsert(database), sourceUpsert(database);
-    prepareFileFeaturesUpsert(fileUpsert);
-    prepareOrFail(sourceUpsert, QStringLiteral(
-        "UPDATE analysis_file_sources SET scalar_version = ? WHERE path = ? AND file_version = ?"));
+    auto fileUpsert = prepareFileFeaturesUpsert(database);
+    auto sourceUpsert = prepareOrFail(
+        database,
+        "UPDATE analysis_file_sources SET scalar_version = ? WHERE path = ? AND file_version = ?;");
     std::optional<SqlTransaction> decodeTx;
     int decodeUncommitted = 0;
     auto lastDecodeCommit = std::chrono::steady_clock::now();
@@ -2701,9 +2736,10 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
             execPrepared(upsert);
             upsertFileFeatures(fileUpsert, analysis.representative.path, analysis.scalars);
             if (!analysis.sourceVersion.isEmpty()) {
-                sourceUpsert.bindValue(0, QLatin1String(Dsp::kDspVersion));
-                sourceUpsert.bindValue(1, analysis.representative.path);
-                sourceUpsert.bindValue(2, analysis.sourceVersion);
+                sourceUpsert.resetAndClear();
+                sourceUpsert.bind(1, std::string_view(Dsp::kDspVersion));
+                SqlUtil::bindText(sourceUpsert, 2, analysis.representative.path);
+                SqlUtil::bindText(sourceUpsert, 3, analysis.sourceVersion);
                 execPrepared(sourceUpsert);
             }
             ++result.written;
@@ -2712,7 +2748,7 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
         }
         maybeEmit(result.processed == result.total);
     };
-    // Workers only decode and analyze. The main thread owns these QSqlQuery
+    // Workers only decode and analyze. The main thread owns these SqliteStmt
     // objects so the feature database remains a single-writer connection.
     if (!stopRequested()) {
         DecodeGate gate(std::max(1, jobs), 1, std::max(1, jobs), limits.budgetBytes);
@@ -2728,54 +2764,52 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
     return result;
 }
 
-qint64 countScalar(QSqlDatabase &database, const QString &sql)
+qint64 countScalar(const SqliteDb &database, std::string_view sql)
 {
-    QSqlQuery query(database);
-    if (!query.exec(sql) || !query.next()) {
+    auto query = database.prepare(sql);
+    if (!query) {
         return 0;
     }
-    return query.value(0).toLongLong();
+    auto row = query->step();
+    if (!row || !*row) {
+        return 0;
+    }
+    return query->columnInt64(0);
 }
 
 // Feature rows written by a different analyzer version than this binary's;
 // they are recomputed on the next scan and, until then, hidden from the
 // app-side read path (FeatureStore filters by expected version).
-qint64 staleFeatureCount(QSqlDatabase &database)
+qint64 staleFeatureCount(const SqliteDb &database)
 {
-    QSqlQuery query(database);
-    prepareOrFail(query, QStringLiteral("SELECT COUNT(*) FROM features WHERE version != ?"));
-    query.addBindValue(QString::fromLatin1(Dsp::kDspVersion));
-    execPrepared(query);
-    return query.next() ? query.value(0).toLongLong() : 0;
+    auto query = prepareOrFail(database, "SELECT COUNT(*) FROM features WHERE version != ?;");
+    query.bind(1, std::string_view(Dsp::kDspVersion));
+    return stepOrFail(query) ? query.columnInt64(0) : 0;
 }
 
-QJsonObject statusJson(QSqlDatabase &database)
+QJsonObject statusJson(const SqliteDb &database)
 {
     QJsonObject statuses;
     qint64 files = 0;
-    QSqlQuery statusQuery(database);
-    if (!statusQuery.exec(QStringLiteral("SELECT status, COUNT(*) FROM files GROUP BY status ORDER BY status"))) {
-        fail(statusQuery.lastError().text());
-    }
-    while (statusQuery.next()) {
-        const qint64 count = statusQuery.value(1).toLongLong();
-        files += count;
-        statuses.insert(statusQuery.value(0).toString(), static_cast<double>(count));
-    }
-    if (statusQuery.lastError().isValid()) {
-        fail(statusQuery.lastError().text());
+    {
+        auto statusQuery = prepareOrFail(database, "SELECT status, COUNT(*) FROM files GROUP BY status ORDER BY status;");
+        while (stepOrFail(statusQuery)) {
+            const qint64 count = statusQuery.columnInt64(1);
+            files += count;
+            statuses.insert(SqlUtil::columnString(statusQuery, 0), static_cast<double>(count));
+        }
     }
 
     // Unlike countScalar(), a failed count is an error here, not zero rows.
-    const auto strictCount = [&database](const QString &sql) {
-        QSqlQuery query(database);
-        if (!query.exec(sql) || !query.next()) {
-            fail(query.lastError().text());
+    const auto strictCount = [&database](std::string_view sql) {
+        auto query = prepareOrFail(database, sql);
+        if (!stepOrFail(query)) {
+            fail(QStringLiteral("count query returned no row"));
         }
-        return query.value(0).toLongLong();
+        return query.columnInt64(0);
     };
-    const qint64 groups = strictCount(QStringLiteral("SELECT COUNT(*) FROM content_groups"));
-    const qint64 featured = strictCount(QStringLiteral("SELECT COUNT(*) FROM features"));
+    const qint64 groups = strictCount("SELECT COUNT(*) FROM content_groups;");
+    const qint64 featured = strictCount("SELECT COUNT(*) FROM features;");
     const qint64 featuredStale = staleFeatureCount(database);
     return QJsonObject{
         {QStringLiteral("schema_version"), kSchemaVersion},
@@ -2872,48 +2906,43 @@ QJsonObject scanJson(int scanned, int skipped, int failed, int groups, int featu
     return object;
 }
 
-int currentGroupCount(QSqlDatabase &database)
+int currentGroupCount(const SqliteDb &database)
 {
-    return static_cast<int>(countScalar(database, QStringLiteral("SELECT COUNT(*) FROM content_groups")));
+    return static_cast<int>(countScalar(database, "SELECT COUNT(*) FROM content_groups;"));
 }
 
-int currentFeatureCount(QSqlDatabase &database)
+int currentFeatureCount(const SqliteDb &database)
 {
-    return static_cast<int>(countScalar(database, QStringLiteral("SELECT COUNT(*) FROM features")));
+    return static_cast<int>(countScalar(database, "SELECT COUNT(*) FROM features;"));
 }
 
-bool hasUngroupedOkRows(QSqlDatabase &database)
+bool hasUngroupedOkRows(const SqliteDb &database)
 {
-    return countScalar(database, QStringLiteral(
-               "SELECT COUNT(*) FROM files WHERE status = 'ok' AND content_group_id IS NULL")) > 0;
+    return countScalar(database, "SELECT COUNT(*) FROM files WHERE status = 'ok' AND content_group_id IS NULL;") > 0;
 }
 
-void beginTransaction(QSqlDatabase &database)
+void beginTransaction(SqliteDb &database)
 {
-    if (!database.transaction()) {
-        fail(database.lastError().text());
-    }
+    execSql(database, "BEGIN;");
 }
 
-void commitTransaction(QSqlDatabase &database)
+void commitTransaction(SqliteDb &database)
 {
-    if (!database.commit()) {
-        fail(database.lastError().text());
-    }
+    execSql(database, "COMMIT;");
 }
 
-void upsertMeta(QSqlDatabase &database, const QString &key, const QString &value)
+void upsertMeta(SqliteDb &database, const QString &key, const QString &value)
 {
-    QSqlQuery query(database);
-    prepareOrFail(query, QStringLiteral(
-                             "INSERT INTO meta(key, value) VALUES(?, ?) "
-                             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"));
-    query.addBindValue(key);
-    query.addBindValue(value);
+    auto query = prepareOrFail(
+        database,
+        "INSERT INTO meta(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value;");
+    SqlUtil::bindText(query, 1, key);
+    SqlUtil::bindText(query, 2, value);
     execPrepared(query);
 }
 
-void writeLastScanSummary(QSqlDatabase &database, int scanned, int skipped, int failed,
+void writeLastScanSummary(SqliteDb &database, int scanned, int skipped, int failed,
                           double elapsedSecs, const QString &power)
 {
     const double meanMsPerTrack = scanned > 0
@@ -3092,27 +3121,23 @@ qint64 resolveByteOption(const std::optional<qint64> &flag, const StoreFile &sta
     return parseByteSize(readStateSetting(statePath, key)).value_or(fallback);
 }
 
-void checkpointFeaturesWal(QSqlDatabase &database, bool nonBlocking = false)
+void checkpointFeaturesWal(SqliteDb &database, bool nonBlocking = false)
 {
     // Never stall behind a pinned reader during exit or cancellation: try a
     // nonblocking TRUNCATE first so an idle store shrinks its WAL to zero, and
     // immediately fall back to PASSIVE when another connection holds a snapshot.
-    {
-        QSqlQuery timeout(database);
-        (void)timeout.exec(QStringLiteral("PRAGMA busy_timeout = 0"));
-    }
+    (void)database.exec("PRAGMA busy_timeout = 0;");
     const auto restoreTimeout = qScopeGuard([&database] {
-        QSqlQuery restore(database);
-        (void)restore.exec(QStringLiteral("PRAGMA busy_timeout = 5000"));
+        (void)database.exec("PRAGMA busy_timeout = 5000;");
     });
     if (!nonBlocking) {
-        QSqlQuery checkpoint(database);
-        if (checkpoint.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")) && checkpoint.next()) {
-            if (checkpoint.value(0).toInt() == 0) return;
+        if (auto checkpoint = database.prepare("PRAGMA wal_checkpoint(TRUNCATE);")) {
+            if (auto row = checkpoint->step(); row && *row && checkpoint->columnInt(0) == 0) {
+                return;
+            }
         }
     }
-    QSqlQuery fallback(database);
-    (void)fallback.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)"));
+    (void)database.exec("PRAGMA wal_checkpoint(PASSIVE);");
 }
 
 void checkpointFeaturesWalFile(const QString &featuresPath, bool nonBlocking = false)
@@ -3122,12 +3147,16 @@ void checkpointFeaturesWalFile(const QString &featuresPath, bool nonBlocking = f
     const QString canonicalPath = info.canonicalFilePath().isEmpty() ? info.absoluteFilePath() : info.canonicalFilePath();
     const QFileInfo walInfo(canonicalPath + QStringLiteral("-wal"));
     if (!walInfo.exists() || walInfo.size() <= 0) return;
-    SqlConnection connection;
-    QSqlDatabase &database = connection.database();
-    database.setDatabaseName(QUrl::fromLocalFile(canonicalPath).toString(QUrl::FullyEncoded)
-                             + QStringLiteral("?mode=rw"));
-    database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=0"));
-    if (database.open()) checkpointFeaturesWal(database, nonBlocking);
+    SqliteOpenOptions opts;
+    opts.readOnly = false;
+    opts.createIfMissing = false;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 0;
+    if (auto database = SqliteDb::open(SqlUtil::fsPath(canonicalPath), opts)) {
+        checkpointFeaturesWal(*database, nonBlocking);
+    }
 }
 
 QJsonObject runNativeRefresh(const RefreshOptions &options)
@@ -3155,8 +3184,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
     }
 
     const auto scanStarted = std::chrono::steady_clock::now();
-    SqlConnection connection;
-    QSqlDatabase database = openFeaturesDatabase(options.featuresPath, connection);
+    SqliteDb database = openFeaturesDatabase(options.featuresPath);
     initSchema(database);
 
     if (options.stage == Stage::Features) {
@@ -3251,10 +3279,8 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
     int failed = 0;
     int oversized = 0;
 
-    QSqlQuery fileFeaturesUpsert(database);
-    prepareFileFeaturesUpsert(fileFeaturesUpsert);
-    QSqlQuery fileFeaturesDelete(database);
-    prepareOrFail(fileFeaturesDelete, QStringLiteral("DELETE FROM file_features WHERE path = ?"));
+    auto fileFeaturesUpsert = prepareFileFeaturesUpsert(database);
+    auto fileFeaturesDelete = prepareOrFail(database, "DELETE FROM file_features WHERE path = ?;");
     beginTransaction(database);
     int uncommitted = 0;
     auto lastCommit = std::chrono::steady_clock::now();
@@ -3300,7 +3326,8 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
             upsertFileFeatures(fileFeaturesUpsert, analysis.candidate.path, analysis.scalars);
             writeAnalysisSource(database, analysis);
         } else {
-            fileFeaturesDelete.bindValue(0, analysis.candidate.path);
+            fileFeaturesDelete.resetAndClear();
+            SqlUtil::bindText(fileFeaturesDelete, 1, analysis.candidate.path);
             execPrepared(fileFeaturesDelete);
         }
         ++scanned;
@@ -3569,33 +3596,21 @@ int runRefresh(const RefreshOptions &options)
 // Why a store SQLite can read differs from what initSchema() produces for this
 // build, judged through read-only queries; empty when it matches. A failing
 // query throws instead: a read failure is never a schema verdict.
-QString unsupportedSchemaCause(QSqlDatabase &database)
+QString unsupportedSchemaCause(const SqliteDb &database)
 {
-    QSqlQuery list(database);
-    if (!list.exec(QStringLiteral("SELECT name FROM sqlite_master WHERE type = 'table'"))) {
-        fail(list.lastError().text());
-    }
+    auto list = prepareOrFail(database, "SELECT name FROM sqlite_master WHERE type = 'table';");
     QSet<QString> tables;
-    while (list.next()) {
-        tables.insert(list.value(0).toString());
-    }
-    if (list.lastError().isValid()) {
-        fail(list.lastError().text());
+    while (stepOrFail(list)) {
+        tables.insert(SqlUtil::columnString(list, 0));
     }
     if (!tables.contains(QStringLiteral("meta"))) {
         return QStringLiteral("lacks the meta table");
     }
-    QSqlQuery version(database);
-    if (!version.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'schema_version'"))) {
-        fail(version.lastError().text());
-    }
-    if (!version.next()) {
-        if (version.lastError().isValid()) {
-            fail(version.lastError().text());
-        }
+    auto version = prepareOrFail(database, "SELECT value FROM meta WHERE key = 'schema_version';");
+    if (!stepOrFail(version)) {
         return QStringLiteral("records no schema version");
     }
-    const QString recorded = version.value(0).toString();
+    const QString recorded = SqlUtil::columnString(version, 0);
     bool numeric = false;
     const int schemaVersion = recorded.toInt(&numeric);
     if (!numeric) {
@@ -3641,7 +3656,7 @@ QString unsupportedSchemaCause(QSqlDatabase &database)
 // an active writer, and read-only media work. Any other store is a data error
 // (exit 4) naming its state; diagnostics never create, initialize or migrate
 // one, so nothing here falls back to the writer's openFeaturesDatabase().
-void openCurrentStoreReadOnly(const QString &path, SqlConnection &connection)
+SqliteDb openCurrentStoreReadOnly(const QString &path)
 {
     const QFileInfo info(path);
     if (!info.exists()) {
@@ -3660,21 +3675,28 @@ void openCurrentStoreReadOnly(const QString &path, SqlConnection &connection)
     const bool immutable = !QFileInfo(canonicalInfo.absolutePath()).isWritable()
         && !QFileInfo::exists(canonicalPath + QStringLiteral("-wal"))
         && !QFileInfo::exists(canonicalPath + QStringLiteral("-shm"));
-    QSqlDatabase &database = connection.database();
+    SqliteOpenOptions opts;
+    opts.readOnly = true;
+    opts.createIfMissing = false;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    QString targetPath = canonicalPath;
     if (immutable) {
-        database.setDatabaseName(QUrl::fromLocalFile(canonicalPath).toString(QUrl::FullyEncoded)
-                                 + QStringLiteral("?immutable=1"));
-        database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_OPEN_URI"));
+        targetPath = QUrl::fromLocalFile(canonicalPath).toString(QUrl::FullyEncoded)
+            + QStringLiteral("?immutable=1");
+        opts.openUri = true;
+        opts.busyTimeoutMs = -1;
     } else {
-        database.setDatabaseName(canonicalPath);
-        database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"));
+        opts.busyTimeoutMs = 5000;
     }
-    if (!database.open()) {
-        failUnreadableStore(path, database.lastError().text());
+    auto opened = SqliteDb::open(SqlUtil::fsPath(targetPath), opts);
+    if (!opened) {
+        failUnreadableStore(path, SqlUtil::fromUtf8(opened.error()));
     }
-    QSqlQuery queryOnly(database);
-    if (!queryOnly.exec(QStringLiteral("PRAGMA query_only=ON"))) {
-        failUnreadableStore(path, queryOnly.lastError().text());
+    SqliteDb database = std::move(*opened);
+    if (auto res = database.exec("PRAGMA query_only=ON;"); !res) {
+        failUnreadableStore(path, SqlUtil::fromUtf8(res.error()));
     }
     QString unsupported;
     try {
@@ -3685,6 +3707,7 @@ void openCurrentStoreReadOnly(const QString &path, SqlConnection &connection)
     if (!unsupported.isEmpty()) {
         failWithCode(4, QStringLiteral("feature store unsupported: %1 %2").arg(path, unsupported));
     }
+    return database;
 }
 
 // The semantic provider's state. Without a feature-store path the provider
@@ -3734,10 +3757,9 @@ int runStatus(const StatusOptions &options)
 {
     QJsonObject payload;
     if (!options.semanticOnly) {
-        SqlConnection connection;
-        openCurrentStoreReadOnly(options.featuresPath, connection);
+        SqliteDb database = openCurrentStoreReadOnly(options.featuresPath);
         try {
-            payload = statusJson(connection.database());
+            payload = statusJson(database);
         } catch (const std::runtime_error &error) {
             failUnreadableStore(options.featuresPath, QString::fromUtf8(error.what()));
         }
@@ -3773,15 +3795,19 @@ int runIndexes(const IndexesOptions &options)
         failWithCode(4, QStringLiteral("could not take the writer lock %1").arg(lockFile));
     }
 
-    // mode=rw opens the file only if it still exists: never a new, empty store.
-    SqlConnection connection;
-    QSqlDatabase &database = connection.database();
-    database.setDatabaseName(QUrl::fromLocalFile(info.absoluteFilePath()).toString(QUrl::FullyEncoded)
-                             + QStringLiteral("?mode=rw"));
-    database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=5000"));
-    if (!database.open()) {
-        failUnreadableStore(options.featuresPath, database.lastError().text());
+    // createIfMissing = false opens the file only if it still exists: never a new, empty store.
+    SqliteOpenOptions opts;
+    opts.readOnly = false;
+    opts.createIfMissing = false;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 5000;
+    auto opened = SqliteDb::open(SqlUtil::fsPath(info.absoluteFilePath()), opts);
+    if (!opened) {
+        failUnreadableStore(options.featuresPath, SqlUtil::fromUtf8(opened.error()));
     }
+    SqliteDb &database = *opened;
     QString unsupported;
     try {
         unsupported = unsupportedSchemaCause(database);

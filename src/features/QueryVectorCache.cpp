@@ -1,12 +1,11 @@
 #include "features/QueryVectorCache.h"
 
 #include "app/AppPaths.h"
+#include "db/SqlUtil.h"
 
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
-#include <QSqlQuery>
-#include <QVariant>
 #include <QtEndian>
 
 #include <cmath>
@@ -55,32 +54,30 @@ QVector<float> vectorFromBlob(const QByteArray &blob, int dim)
 } // namespace
 
 QueryVectorCache::QueryVectorCache(const QString &databasePath)
-    : m_connectionName(QStringLiteral("muzaiten-query-cache-%1").arg(reinterpret_cast<quintptr>(this)))
 {
     const QFileInfo info(databasePath);
     if (!info.absoluteDir().exists() && !QDir().mkpath(info.absolutePath())) {
         return;
     }
 
-    m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
-    m_connectionAdded = true;
-    m_db.setDatabaseName(databasePath);
-    m_db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
-    if (!m_db.open()) {
+    muzaiten::native::SqliteOpenOptions opts;
+    opts.readOnly = false;
+    opts.createIfMissing = true;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 5000;
+    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(databasePath), opts);
+    if (!opened) {
         return;
     }
+    m_db = std::move(*opened);
     m_open = ensureSchema();
 }
 
 QueryVectorCache::~QueryVectorCache()
 {
-    if (m_db.isOpen()) {
-        m_db.close();
-    }
-    m_db = QSqlDatabase();
-    if (m_connectionAdded) {
-        QSqlDatabase::removeDatabase(m_connectionName);
-    }
+    m_db.close();
 }
 
 bool QueryVectorCache::isOpen() const
@@ -90,8 +87,7 @@ bool QueryVectorCache::isOpen() const
 
 bool QueryVectorCache::ensureSchema()
 {
-    QSqlQuery query(m_db);
-    return query.exec(QStringLiteral(
+    return m_db.exec(
         "CREATE TABLE IF NOT EXISTS query_vectors ("
         " checkpoint_sha256 TEXT NOT NULL,"
         " feature_revision TEXT NOT NULL,"
@@ -102,7 +98,7 @@ bool QueryVectorCache::ensureSchema()
         " vector BLOB NOT NULL,"
         " created_at TEXT NOT NULL,"
         " last_used_at TEXT NOT NULL,"
-        " PRIMARY KEY (checkpoint_sha256, feature_revision, query_text))"));
+        " PRIMARY KEY (checkpoint_sha256, feature_revision, query_text));").has_value();
 }
 
 QString QueryVectorCache::defaultPath()
@@ -125,35 +121,39 @@ QVector<float> QueryVectorCache::lookup(const Identity &identity, const QString 
         return {};
     }
 
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral(
+    auto stmt = m_db.prepare(
         "SELECT vector, vector_dim, capability, model FROM query_vectors"
-        " WHERE checkpoint_sha256 = ? AND feature_revision = ? AND query_text = ?"));
-    query.addBindValue(identity.checkpointSha256);
-    query.addBindValue(identity.featureRevision);
-    query.addBindValue(key);
-    if (!query.exec() || !query.next()) {
+        " WHERE checkpoint_sha256 = ? AND feature_revision = ? AND query_text = ?;");
+    if (!stmt) {
         return {};
     }
-    if (query.value(1).toInt() != identity.vectorDimension
-        || query.value(2).toString() != identity.capability
-        || query.value(3).toString() != identity.model) {
+    SqlUtil::bindText(*stmt, 1, identity.checkpointSha256);
+    SqlUtil::bindText(*stmt, 2, identity.featureRevision);
+    SqlUtil::bindText(*stmt, 3, key);
+    auto row = stmt->step();
+    if (!row || !*row) {
         return {};
     }
-    const QVector<float> vector = vectorFromBlob(query.value(0).toByteArray(), identity.vectorDimension);
+    if (stmt->columnInt(1) != identity.vectorDimension
+        || SqlUtil::columnString(*stmt, 2) != identity.capability
+        || SqlUtil::columnString(*stmt, 3) != identity.model) {
+        return {};
+    }
+    const QVector<float> vector = vectorFromBlob(SqlUtil::columnBytes(*stmt, 0), identity.vectorDimension);
     if (vector.isEmpty()) {
         return {};
     }
+    stmt->reset();
 
-    QSqlQuery touch(m_db);
-    touch.prepare(QStringLiteral(
-        "UPDATE query_vectors SET last_used_at = ?"
-        " WHERE checkpoint_sha256 = ? AND feature_revision = ? AND query_text = ?"));
-    touch.addBindValue(QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
-    touch.addBindValue(identity.checkpointSha256);
-    touch.addBindValue(identity.featureRevision);
-    touch.addBindValue(key);
-    touch.exec();
+    if (auto touch = m_db.prepare(
+            "UPDATE query_vectors SET last_used_at = ?"
+            " WHERE checkpoint_sha256 = ? AND feature_revision = ? AND query_text = ?;")) {
+        SqlUtil::bindText(*touch, 1, QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+        SqlUtil::bindText(*touch, 2, identity.checkpointSha256);
+        SqlUtil::bindText(*touch, 3, identity.featureRevision);
+        SqlUtil::bindText(*touch, 4, key);
+        (void)touch->exec();
+    }
     return vector;
 }
 
@@ -168,39 +168,47 @@ bool QueryVectorCache::store(const Identity &identity, const QString &queryText,
     }
 
     const QString now = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral(
+    auto stmt = m_db.prepare(
         "INSERT OR REPLACE INTO query_vectors"
         " (checkpoint_sha256, feature_revision, query_text, capability, model,"
         "  vector_dim, vector, created_at, last_used_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"));
-    query.addBindValue(identity.checkpointSha256);
-    query.addBindValue(identity.featureRevision);
-    query.addBindValue(key);
-    query.addBindValue(identity.capability);
-    query.addBindValue(identity.model);
-    query.addBindValue(identity.vectorDimension);
-    query.addBindValue(blobFromVector(vector));
-    query.addBindValue(now);
-    query.addBindValue(now);
-    if (!query.exec()) {
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);");
+    if (!stmt) {
         return false;
     }
+    const QByteArray blob = blobFromVector(vector);
+    SqlUtil::bindText(*stmt, 1, identity.checkpointSha256);
+    SqlUtil::bindText(*stmt, 2, identity.featureRevision);
+    SqlUtil::bindText(*stmt, 3, key);
+    SqlUtil::bindText(*stmt, 4, identity.capability);
+    SqlUtil::bindText(*stmt, 5, identity.model);
+    stmt->bind(6, identity.vectorDimension);
+    SqlUtil::bindBlob(*stmt, 7, blob);
+    SqlUtil::bindText(*stmt, 8, now);
+    SqlUtil::bindText(*stmt, 9, now);
+    if (!stmt->exec()) {
+        return false;
+    }
+    stmt->reset();
     pruneIfOversized();
     return true;
 }
 
 void QueryVectorCache::pruneIfOversized()
 {
-    QSqlQuery count(m_db);
-    if (!count.exec(QStringLiteral("SELECT COUNT(*) FROM query_vectors")) || !count.next()
-        || count.value(0).toInt() <= kMaxRows) {
+    auto count = m_db.prepare("SELECT COUNT(*) FROM query_vectors;");
+    if (!count) {
         return;
     }
-    QSqlQuery prune(m_db);
-    prune.prepare(QStringLiteral(
-        "DELETE FROM query_vectors WHERE rowid IN ("
-        " SELECT rowid FROM query_vectors ORDER BY last_used_at ASC LIMIT ?)"));
-    prune.addBindValue(kMaxRows / 5);
-    prune.exec();
+    auto row = count->step();
+    if (!row || !*row || count->columnInt(0) <= kMaxRows) {
+        return;
+    }
+    count->reset();
+    if (auto prune = m_db.prepare(
+            "DELETE FROM query_vectors WHERE rowid IN ("
+            " SELECT rowid FROM query_vectors ORDER BY last_used_at ASC LIMIT ?);")) {
+        prune->bind(1, kMaxRows / 5);
+        (void)prune->exec();
+    }
 }

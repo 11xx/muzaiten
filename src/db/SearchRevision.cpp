@@ -8,8 +8,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QUuid>
 
 #include <limits>
@@ -33,16 +31,6 @@ bool validRevisionToken(const QString &token)
         if (!hex) return false;
     }
     return true;
-}
-
-bool tableHasColumn(QSqlDatabase &db, const QString &table, const QString &column)
-{
-    SqlUtil::Query info(db);
-    if (!info.exec(QStringLiteral("PRAGMA table_info(%1)").arg(table))) return false;
-    while (info.next()) {
-        if (info.value(1).toString() == column) return true;
-    }
-    return false;
 }
 
 QString fileIdentitySuffix(const QString &path)
@@ -89,33 +77,38 @@ QString triggerName(const QString &table, const QString &operation)
 bool Database::ensureSearchRevision()
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::ensureSearchRevision");
-    SqlUtil::Query query(m_db);
     bool identityValid = false;
-    if (query.exec(QStringLiteral("SELECT database_id, revision, revision_token FROM search_content_state WHERE singleton=1"))
-        && query.next()) {
-        bool ok = false;
-        const qint64 revision = query.value(1).toLongLong(&ok);
-        identityValid = !QUuid(query.value(0).toString()).isNull() && ok && revision >= 0
-            && validRevisionToken(query.value(2).toString());
+    if (auto stmt = m_db.prepare("SELECT database_id, revision, revision_token FROM search_content_state WHERE singleton=1;")) {
+        if (auto row = stmt->step(); row && *row) {
+            bool ok = false;
+            const qint64 revision = SqlUtil::columnString(*stmt, 1).toLongLong(&ok);
+            identityValid = !QUuid(SqlUtil::columnString(*stmt, 0)).isNull() && ok && revision >= 0
+                && validRevisionToken(SqlUtil::columnString(*stmt, 2));
+        }
     }
-    query.finish();
     bool mpdStateValid = false;
     qint64 existingMpdRevision = 0;
-    if (query.exec(QStringLiteral("SELECT revision, revision_token FROM search_mpd_state WHERE singleton=1"))
-        && query.next()) {
-        bool ok = false;
-        const qint64 revision = query.value(0).toLongLong(&ok);
-        mpdStateValid = ok && revision >= 0 && validRevisionToken(query.value(1).toString());
-        if (mpdStateValid) existingMpdRevision = revision;
+    if (auto stmt = m_db.prepare("SELECT revision, revision_token FROM search_mpd_state WHERE singleton=1;")) {
+        if (auto row = stmt->step(); row && *row) {
+            bool ok = false;
+            const qint64 revision = SqlUtil::columnString(*stmt, 0).toLongLong(&ok);
+            mpdStateValid = ok && revision >= 0 && validRevisionToken(SqlUtil::columnString(*stmt, 1));
+            if (mpdStateValid) existingMpdRevision = revision;
+        }
     }
-    query.finish();
     QHash<QString, QString> installed;
-    if (!query.exec(QStringLiteral("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'search_revision_%'"))) {
-        m_lastError = query.lastError().text();
-        return false;
+    {
+        auto stmt = SqlUtil::prepare(
+            m_db,
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'search_revision_%';",
+            &m_lastError);
+        if (!stmt) return false;
+        bool hadError = false;
+        while (SqlUtil::stepChecked(*stmt, &hadError, &m_lastError)) {
+            installed.insert(SqlUtil::columnString(*stmt, 0), SqlUtil::columnString(*stmt, 1));
+        }
+        if (hadError) return false;
     }
-    while (query.next()) installed.insert(query.value(0).toString(), query.value(1).toString());
-    query.finish();
     const QString stepSql = revisionStepSql();
     const auto hasCurrentTrigger = [&](const QString &name) {
         const auto it = installed.constFind(name);
@@ -139,21 +132,22 @@ bool Database::ensureSearchRevision()
     SqlUtil::Savepoint migration(m_db, &m_lastError);
     if (!migration.active()) return false;
     const auto exec = [&](const QString &sql) {
-        if (query.exec(sql)) return true;
-        m_lastError = query.lastError().text();
-        return false;
+        return SqlUtil::exec(m_db, sql, &m_lastError);
     };
     if (!complete) {
         if (!exec(QStringLiteral("CREATE TABLE IF NOT EXISTS search_content_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), database_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>=0), revision_token TEXT NOT NULL DEFAULT '')"))) return false;
-        if (!tableHasColumn(m_db, QStringLiteral("search_content_state"), QStringLiteral("revision_token"))) {
+        if (!SqlUtil::tableHasColumn(m_db, QStringLiteral("search_content_state"), QStringLiteral("revision_token"))) {
             if (!exec(QStringLiteral("ALTER TABLE search_content_state ADD COLUMN revision_token TEXT NOT NULL DEFAULT ''"))) return false;
         }
         if (!exec(QStringLiteral("DELETE FROM search_content_state"))) return false;
-        query.prepare(QStringLiteral("INSERT INTO search_content_state (singleton, database_id, revision, revision_token) VALUES(1, ?, 0, lower(hex(randomblob(16))))"));
-        query.addBindValue(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        if (!query.exec()) {
-            m_lastError = query.lastError().text();
-            return false;
+        {
+            auto ins = SqlUtil::prepare(
+                m_db,
+                "INSERT INTO search_content_state (singleton, database_id, revision, revision_token) VALUES(1, ?, 0, lower(hex(randomblob(16))));",
+                &m_lastError);
+            if (!ins) return false;
+            SqlUtil::bindText(*ins, 1, QUuid::createUuid().toString(QUuid::WithoutBraces));
+            if (!SqlUtil::execStmt(*ins, &m_lastError)) return false;
         }
         for (const auto &table : trackedTables()) {
             QStringList changed;
@@ -170,7 +164,7 @@ bool Database::ensureSearchRevision()
     }
     if (!haveMpdRevision) {
         if (!exec(QStringLiteral("CREATE TABLE IF NOT EXISTS search_mpd_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, revision_token TEXT NOT NULL DEFAULT '')"))) return false;
-        if (!tableHasColumn(m_db, QStringLiteral("search_mpd_state"), QStringLiteral("revision_token"))) {
+        if (!SqlUtil::tableHasColumn(m_db, QStringLiteral("search_mpd_state"), QStringLiteral("revision_token"))) {
             if (!exec(QStringLiteral("ALTER TABLE search_mpd_state ADD COLUMN revision_token TEXT NOT NULL DEFAULT ''"))) return false;
         }
         const qint64 repairedMpdRevision =
@@ -178,11 +172,14 @@ bool Database::ensureSearchRevision()
                 ? (existingMpdRevision + 1)
                 : 0;
         if (!exec(QStringLiteral("DELETE FROM search_mpd_state"))) return false;
-        query.prepare(QStringLiteral("INSERT INTO search_mpd_state (singleton, revision, revision_token) VALUES(1, ?, lower(hex(randomblob(16))))"));
-        query.addBindValue(repairedMpdRevision);
-        if (!query.exec()) {
-            m_lastError = query.lastError().text();
-            return false;
+        {
+            auto ins = SqlUtil::prepare(
+                m_db,
+                "INSERT INTO search_mpd_state (singleton, revision, revision_token) VALUES(1, ?, lower(hex(randomblob(16))));",
+                &m_lastError);
+            if (!ins) return false;
+            ins->bind(1, repairedMpdRevision);
+            if (!SqlUtil::execStmt(*ins, &m_lastError)) return false;
         }
         for (const auto &operation : operations) {
             const QString trackCondition = operation == QStringLiteral("UPDATE")
@@ -215,15 +212,15 @@ Database::SearchContentState Database::searchContentState(bool mpdOnly) const
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::searchContentState");
     SearchContentState state;
-    SqlUtil::Query query(m_db);
-    const QString sql = mpdOnly
-        ? QStringLiteral("SELECT c.database_id, m.revision, m.revision_token FROM search_content_state c CROSS JOIN search_mpd_state m "
-                         "WHERE c.singleton=1 AND m.singleton=1")
-        : QStringLiteral("SELECT database_id, revision, revision_token FROM search_content_state WHERE singleton=1");
-    if (!query.exec(sql) || !query.next()) return state;
+    const std::string_view sql = mpdOnly
+        ? "SELECT c.database_id, m.revision, m.revision_token FROM search_content_state c CROSS JOIN search_mpd_state m "
+          "WHERE c.singleton=1 AND m.singleton=1;"
+        : "SELECT database_id, revision, revision_token FROM search_content_state WHERE singleton=1;";
+    auto stmt = SqlUtil::prepare(m_db, sql);
+    if (!stmt || !SqlUtil::step(*stmt)) return state;
     bool ok = false;
-    state.revision = query.value(1).toLongLong(&ok);
-    state.revisionToken = query.value(2).toString();
+    state.revision = SqlUtil::columnString(*stmt, 1).toLongLong(&ok);
+    state.revisionToken = SqlUtil::columnString(*stmt, 2);
     if (!ok || state.revision < 0 || !validRevisionToken(state.revisionToken)) return {};
     if (!mpdOnly) {
         const std::string excludedKey =
@@ -234,9 +231,9 @@ Database::SearchContentState Database::searchContentState(bool mpdOnly) const
         state.revisionToken = QString::fromLatin1(
             QCryptographicHash::hash(tokenInput, QCryptographicHash::Sha256).toHex().left(32));
     }
-    const QFileInfo file(m_db.databaseName());
+    const QFileInfo file(SqlUtil::fromUtf8(m_db.path().string()));
     state.databasePath = file.canonicalFilePath();
     if (state.databasePath.isEmpty()) state.databasePath = file.absoluteFilePath();
-    state.databaseId = query.value(0).toString() + fileIdentitySuffix(state.databasePath);
+    state.databaseId = SqlUtil::columnString(*stmt, 0) + fileIdentitySuffix(state.databasePath);
     return state;
 }

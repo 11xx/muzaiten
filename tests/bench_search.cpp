@@ -9,6 +9,7 @@
 //        bench_search --append-capacity
 
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "search/IndexCache.h"
 #include "search/SearchIndex.h"
 #include "search/SearchMatcher.h"
@@ -27,8 +28,6 @@
 #include <QProcess>
 #include <QMap>
 #include <QSet>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <QThread>
@@ -1115,38 +1114,35 @@ int coldBuild(Database &db, const QString &librarySqlite, const QString &scratch
         out.write(digest + '\n');
     }
 
-    const QString connection = QStringLiteral("bench-raw");
     QVector<Search::SearchRecord> raw;
     {
-        QSqlDatabase rawDb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-        rawDb.setDatabaseName(librarySqlite);
-        if (!rawDb.open()) return 1;
+        auto rawDb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(librarySqlite));
+        if (!rawDb) return 1;
         timer.start();
-        QSqlQuery query(rawDb);
-        query.setForwardOnly(true);
-        if (!query.exec(QStringLiteral(
-                "SELECT path, filename, title, artist_name, album_artist_name, album_title, "
-                "title_sort, artist_sort, album_artist_sort, album_sort FROM tracks "
-                "WHERE missing = 0 AND metadata_scanned = 1"))) {
-            return 1;
-        }
-        while (query.next()) {
+        auto query = rawDb->prepare(
+            "SELECT path, filename, title, artist_name, album_artist_name, album_title, "
+            "title_sort, artist_sort, album_artist_sort, album_sort FROM tracks "
+            "WHERE missing = 0 AND metadata_scanned = 1");
+        if (!query) return 1;
+        while (true) {
+            auto row = query->step();
+            if (!row) return 1;
+            if (!*row) break;
             Search::SearchRecord r;
-            r.path = query.value(0).toString();
-            r.filename = query.value(1).toString();
-            r.title = query.value(2).toString();
-            r.artistName = query.value(3).toString();
-            r.albumArtistName = query.value(4).toString();
-            r.albumTitle = query.value(5).toString();
-            r.titleSort = query.value(6).toString();
-            r.artistSort = query.value(7).toString();
-            r.albumArtistSort = query.value(8).toString();
-            r.albumSort = query.value(9).toString();
+            r.path = SqlUtil::columnString(*query, 0);
+            r.filename = SqlUtil::columnString(*query, 1);
+            r.title = SqlUtil::columnString(*query, 2);
+            r.artistName = SqlUtil::columnString(*query, 3);
+            r.albumArtistName = SqlUtil::columnString(*query, 4);
+            r.albumTitle = SqlUtil::columnString(*query, 5);
+            r.titleSort = SqlUtil::columnString(*query, 6);
+            r.artistSort = SqlUtil::columnString(*query, 7);
+            r.albumArtistSort = SqlUtil::columnString(*query, 8);
+            r.albumSort = SqlUtil::columnString(*query, 9);
             raw.push_back(std::move(r));
         }
         phase("read rows", timer.nsecsElapsed());
     }
-    QSqlDatabase::removeDatabase(connection);
 
     timer.start();
     {
@@ -1242,18 +1238,12 @@ int refreshProbe(const QString &librarySqlite, const QString &cacheDir)
     phase("cache written", written.load());
 
     {
-        const QString connection = QStringLiteral("bench-edit");
-        {
-            QSqlDatabase editDb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            editDb.setDatabaseName(librarySqlite);
-            if (!editDb.open()) return 1;
-            QSqlQuery edit(editDb);
-            if (!edit.exec(QStringLiteral("UPDATE tracks SET title = title || ' (edit)' "
-                                          "WHERE id = (SELECT MIN(id) FROM tracks)"))) {
-                return 1;
-            }
+        auto editDb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(librarySqlite));
+        if (!editDb) return 1;
+        if (!editDb->exec("UPDATE tracks SET title = title || ' (edit)' "
+                          "WHERE id = (SELECT MIN(id) FROM tracks)")) {
+            return 1;
         }
-        QSqlDatabase::removeDatabase(connection);
     }
 
     loaded.store(-1);

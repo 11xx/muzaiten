@@ -1,6 +1,7 @@
 #pragma once
 
-#include <QSqlDatabase>
+#include "native/SqliteDb.h"
+
 #include <QString>
 #include <QVector>
 
@@ -48,8 +49,6 @@ private:
     bool ensureSchema();
     void pruneIfOversized();
 
-    QString m_connectionName;
-    QSqlDatabase m_db;
-    bool m_connectionAdded = false;
+    muzaiten::native::SqliteDb m_db;
     bool m_open = false;
 };

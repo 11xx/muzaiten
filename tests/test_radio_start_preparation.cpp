@@ -8,6 +8,7 @@
 #include "core/GenreTags.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
+#include "db/SqlUtil.h"
 #include "features/FeatureStore.h"
 #include "ipc/IpcServer.h"
 #include "playback/PlaybackBackend.h"
@@ -27,8 +28,6 @@
 #include <QProcessEnvironment>
 #include <QRandomGenerator>
 #include <QScopeGuard>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QtEndian>
 #include <QtTest>
@@ -1009,34 +1008,31 @@ private slots:
         // Build a minimal v3 FeatureStore with 1-hop (100 -> 200) and 2-hop (200 -> 300) edges.
         const QString featuresPath = dir.filePath(QStringLiteral("features.sqlite"));
         {
-            const QString conn = QStringLiteral("two-hop-feat-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-            {
-                QSqlDatabase fdb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-                fdb.setDatabaseName(featuresPath);
-                QVERIFY(fdb.open());
-                QSqlQuery q(fdb);
-                QVERIFY(q.exec(QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")));
-                QVERIFY(q.exec(QStringLiteral("INSERT INTO meta VALUES('schema_version','3')")));
-                QVERIFY(q.exec(QStringLiteral("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)")));
-                QVERIFY(q.exec(QStringLiteral("CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT DEFAULT 'ok')")));
-                QVERIFY(q.exec(QStringLiteral("CREATE TABLE track_neighbors(content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER, cosine REAL, PRIMARY KEY(content_group_id, neighbor_group_id))")));
-                for (int g : {100, 200, 300, 400}) {
-                    QVERIFY(q.exec(QStringLiteral("INSERT INTO content_groups VALUES(%1)").arg(g)));
-                }
-                const QList<QPair<QString, int>> fileGroups{
-                    {anchor.path, 100}, {hop1.path, 200}, {hop2.path, 300}, {unrelated.path, 400},
-                };
-                for (const auto &[p, g] : fileGroups) {
-                    q.prepare(QStringLiteral("INSERT INTO files(path, content_group_id, status) VALUES(?, ?, 'ok')"));
-                    q.addBindValue(p);
-                    q.addBindValue(g);
-                    QVERIFY(q.exec());
-                }
-                QVERIFY(q.exec(QStringLiteral("INSERT INTO track_neighbors VALUES(100, 200, 1, 0.92)")));
-                QVERIFY(q.exec(QStringLiteral("INSERT INTO track_neighbors VALUES(200, 100, 1, 0.92)")));
-                QVERIFY(q.exec(QStringLiteral("INSERT INTO track_neighbors VALUES(200, 300, 2, 0.85)")));
+            auto fdb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(featuresPath));
+            QVERIFY(fdb.has_value());
+            QVERIFY(fdb->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
+            QVERIFY(fdb->exec("INSERT INTO meta VALUES('schema_version','3')").has_value());
+            QVERIFY(fdb->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
+            QVERIFY(fdb->exec("CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT DEFAULT 'ok')").has_value());
+            QVERIFY(fdb->exec("CREATE TABLE track_neighbors(content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER, cosine REAL, PRIMARY KEY(content_group_id, neighbor_group_id))").has_value());
+            for (int g : {100, 200, 300, 400}) {
+                QVERIFY(fdb->exec("INSERT INTO content_groups VALUES(" + std::to_string(g) + ")").has_value());
             }
-            QSqlDatabase::removeDatabase(conn);
+            const QList<QPair<QString, int>> fileGroups{
+                {anchor.path, 100}, {hop1.path, 200}, {hop2.path, 300}, {unrelated.path, 400},
+            };
+            auto q = fdb->prepare("INSERT INTO files(path, content_group_id, status) VALUES(?, ?, 'ok')");
+            QVERIFY(q.has_value());
+            for (const auto &[p, g] : fileGroups) {
+                q->resetAndClear();
+                SqlUtil::bindText(*q, 1, p);
+                q->bind(2, g);
+                QVERIFY(q->exec().has_value());
+            }
+            q->reset();
+            QVERIFY(fdb->exec("INSERT INTO track_neighbors VALUES(100, 200, 1, 0.92)").has_value());
+            QVERIFY(fdb->exec("INSERT INTO track_neighbors VALUES(200, 100, 1, 0.92)").has_value());
+            QVERIFY(fdb->exec("INSERT INTO track_neighbors VALUES(200, 300, 2, 0.85)").has_value());
         }
 
         FeatureStore features(featuresPath);
@@ -1147,76 +1143,79 @@ private slots:
 
         const QString featuresPath = dir.filePath(QStringLiteral("features.sqlite"));
         {
-            const QString conn = QStringLiteral("artist-centroid-feat-%1")
-                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            auto fdb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(featuresPath));
+            QVERIFY(fdb.has_value());
+            QVERIFY(fdb->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
+            QVERIFY(fdb->exec("INSERT INTO meta VALUES('schema_version','5')").has_value());
+            QVERIFY(fdb->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
+            QVERIFY(fdb->exec(
+                "CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL DEFAULT 0,"
+                " size INTEGER NOT NULL DEFAULT 0, content_group_id INTEGER,"
+                " analyzed_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ok')").has_value());
+            QVERIFY(fdb->exec(
+                "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness_lufs REAL,"
+                " spectral_centroid_mean_hz REAL, energy REAL, extractor TEXT NOT NULL, version TEXT NOT NULL)").has_value());
+            QVERIFY(fdb->exec(
+                "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT, model TEXT,"
+                " checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER, active INTEGER)").has_value());
+            QVERIFY(fdb->exec(
+                "CREATE TABLE embeddings(content_group_id INTEGER, generation_id INTEGER, dim INTEGER,"
+                " vector BLOB, PRIMARY KEY(content_group_id, generation_id))").has_value());
+            QVERIFY(fdb->exec(
+                "CREATE TABLE track_neighbors(content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER,"
+                " cosine REAL, generation_id INTEGER, algorithm_revision TEXT, top_k INTEGER,"
+                " PRIMARY KEY(content_group_id, generation_id, rank))").has_value());
+            const QString sha = QString(64, u'a');
             {
-                QSqlDatabase fdb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-                fdb.setDatabaseName(featuresPath);
-                QVERIFY(fdb.open());
-                QSqlQuery q(fdb);
-                QVERIFY(q.exec(QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")));
-                QVERIFY(q.exec(QStringLiteral("INSERT INTO meta VALUES('schema_version','5')")));
-                QVERIFY(q.exec(QStringLiteral("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)")));
-                QVERIFY(q.exec(QStringLiteral(
-                    "CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL DEFAULT 0,"
-                    " size INTEGER NOT NULL DEFAULT 0, content_group_id INTEGER,"
-                    " analyzed_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ok')")));
-                QVERIFY(q.exec(QStringLiteral(
-                    "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness_lufs REAL,"
-                    " spectral_centroid_mean_hz REAL, energy REAL, extractor TEXT NOT NULL, version TEXT NOT NULL)")));
-                QVERIFY(q.exec(QStringLiteral(
-                    "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT, model TEXT,"
-                    " checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER, active INTEGER)")));
-                QVERIFY(q.exec(QStringLiteral(
-                    "CREATE TABLE embeddings(content_group_id INTEGER, generation_id INTEGER, dim INTEGER,"
-                    " vector BLOB, PRIMARY KEY(content_group_id, generation_id))")));
-                QVERIFY(q.exec(QStringLiteral(
-                    "CREATE TABLE track_neighbors(content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER,"
-                    " cosine REAL, generation_id INTEGER, algorithm_revision TEXT, top_k INTEGER,"
-                    " PRIMARY KEY(content_group_id, generation_id, rank))")));
-                const QString sha = QString(64, u'a');
-                q.prepare(QStringLiteral(
-                    "INSERT INTO semantic_generations VALUES(1, 'clap', 'fixture-clap', ?, 'rev1', 2, 1)"));
-                q.addBindValue(sha);
-                QVERIFY(q.exec());
-
-                for (int g : {10, 11, 12, 13, 14, 100, 200}) {
-                    QVERIFY(q.exec(QStringLiteral("INSERT INTO content_groups VALUES(%1)").arg(g)));
-                }
-                const QList<QPair<QString, int>> fileGroups{
-                    {rep.path, 10},
-                    {repDup.path, 10},
-                    {neverTrack.path, 11},
-                    {core1.path, 12},
-                    {core2.path, 13},
-                    {core3.path, 14},
-                    {outlierCandidate.path, 100},
-                    {coreCandidate.path, 200},
-                };
-                for (const auto &[p, g] : fileGroups) {
-                    q.prepare(QStringLiteral("INSERT INTO files(path, content_group_id, status) VALUES(?, ?, 'ok')"));
-                    q.addBindValue(p);
-                    q.addBindValue(g);
-                    QVERIFY(q.exec());
-                }
-                const QList<QPair<int, QByteArray>> embRows{
-                    {10, encodeFloats({2.0F, 0.0F})},  // non-unit outlier rep
-                    {11, encodeFloats({1.0F, 0.0F})},  // NeverRadio excluded
-                    {12, encodeFloats({0.0F, 3.0F})},  // non-unit core 1
-                    {13, encodeFloats({0.0F, 1.0F})},  // core 2
-                    {14, encodeFloats({0.0F, 1.0F})},  // core 3
-                    {100, encodeFloats({1.0F, 0.0F})}, // outlier pool match
-                    {200, encodeFloats({0.0F, 1.0F})}, // core pool match
-                };
-                for (const auto &[g, blob] : embRows) {
-                    q.prepare(QStringLiteral("INSERT INTO embeddings VALUES(?, 1, 2, ?)"));
-                    q.addBindValue(g);
-                    q.addBindValue(blob);
-                    QVERIFY(q.exec());
-                }
-                fdb.close();
+                auto q = fdb->prepare(
+                    "INSERT INTO semantic_generations VALUES(1, 'clap', 'fixture-clap', ?, 'rev1', 2, 1)");
+                QVERIFY(q.has_value());
+                SqlUtil::bindText(*q, 1, sha);
+                QVERIFY(q->exec().has_value());
             }
-            QSqlDatabase::removeDatabase(conn);
+
+            for (int g : {10, 11, 12, 13, 14, 100, 200}) {
+                QVERIFY(fdb->exec("INSERT INTO content_groups VALUES(" + std::to_string(g) + ")").has_value());
+            }
+            const QList<QPair<QString, int>> fileGroups{
+                {rep.path, 10},
+                {repDup.path, 10},
+                {neverTrack.path, 11},
+                {core1.path, 12},
+                {core2.path, 13},
+                {core3.path, 14},
+                {outlierCandidate.path, 100},
+                {coreCandidate.path, 200},
+            };
+            {
+                auto q = fdb->prepare("INSERT INTO files(path, content_group_id, status) VALUES(?, ?, 'ok')");
+                QVERIFY(q.has_value());
+                for (const auto &[p, g] : fileGroups) {
+                    q->resetAndClear();
+                    SqlUtil::bindText(*q, 1, p);
+                    q->bind(2, g);
+                    QVERIFY(q->exec().has_value());
+                }
+            }
+            const QList<QPair<int, QByteArray>> embRows{
+                {10, encodeFloats({2.0F, 0.0F})},  // non-unit outlier rep
+                {11, encodeFloats({1.0F, 0.0F})},  // NeverRadio excluded
+                {12, encodeFloats({0.0F, 3.0F})},  // non-unit core 1
+                {13, encodeFloats({0.0F, 1.0F})},  // core 2
+                {14, encodeFloats({0.0F, 1.0F})},  // core 3
+                {100, encodeFloats({1.0F, 0.0F})}, // outlier pool match
+                {200, encodeFloats({0.0F, 1.0F})}, // core pool match
+            };
+            {
+                auto q = fdb->prepare("INSERT INTO embeddings VALUES(?, 1, 2, ?)");
+                QVERIFY(q.has_value());
+                for (const auto &[g, blob] : embRows) {
+                    q->resetAndClear();
+                    q->bind(1, g);
+                    SqlUtil::bindBlob(*q, 2, blob);
+                    QVERIFY(q->exec().has_value());
+                }
+            }
         }
 
         const auto audioComponent = [](const QList<TrackScorer::Component> &components) {
@@ -1285,19 +1284,11 @@ private slots:
 
         // 3. Mixed incompatible active generations in v5 fall back cleanly to genre/era scoring.
         {
-            const QString conn = QStringLiteral("artist-centroid-mixed-%1")
-                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-            {
-                QSqlDatabase fdb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-                fdb.setDatabaseName(featuresPath);
-                QVERIFY(fdb.open());
-                QSqlQuery q(fdb);
-                QVERIFY(q.exec(QStringLiteral(
-                    "INSERT INTO semantic_generations VALUES(2, 'clap', 'other-clap', '%1', 'rev2', 2, 1)")
-                    .arg(QString(64, u'b'))));
-                fdb.close();
-            }
-            QSqlDatabase::removeDatabase(conn);
+            auto fdb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(featuresPath));
+            QVERIFY(fdb.has_value());
+            QVERIFY(fdb->exec(SqlUtil::toUtf8(QStringLiteral(
+                "INSERT INTO semantic_generations VALUES(2, 'clap', 'other-clap', '%1', 'rev2', 2, 1)")
+                .arg(QString(64, u'b')))).has_value());
         }
         {
             FeatureStore mixedFeatures(featuresPath);

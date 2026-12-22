@@ -7,9 +7,6 @@
 #include "search/SearchRecord.h"
 #include "FingerprintCursorFixture.h"
 
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QDir>
 #include <QTemporaryDir>
 #include <QTest>
@@ -86,27 +83,29 @@ void SchemaTest::failedMigrationRollsBackCreatedTables()
 {
     QTemporaryDir temporary;
     const QString path = temporary.filePath(QStringLiteral("library.sqlite"));
-    const QString seedName = QUuid::createUuid().toString();
     {
-        auto seed = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), seedName);
-        seed.setDatabaseName(path);
-        QVERIFY(seed.open());
-        QSqlQuery query(seed);
-        QVERIFY(query.exec(QStringLiteral("CREATE TABLE artists(id INTEGER, marker TEXT)")));
-        QVERIFY(query.exec(QStringLiteral("INSERT INTO artists VALUES(42, 'preserve')")));
+        auto seed = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+        QVERIFY(seed.has_value());
+        QVERIFY(seed->exec("CREATE TABLE artists(id INTEGER, marker TEXT)").has_value());
+        QVERIFY(seed->exec("INSERT INTO artists VALUES(42, 'preserve')").has_value());
     }
-    QSqlDatabase::removeDatabase(seedName);
     const QString connection = QUuid::createUuid().toString();
     Database db(connection);
     QVERIFY(!db.open(path));
-    QSqlQuery query(QSqlDatabase::database(connection));
-    QVERIFY(query.exec(QStringLiteral("SELECT name FROM sqlite_master WHERE type='table'")));
-    QVERIFY(query.next());
-    QCOMPARE(query.value(0).toString(), QStringLiteral("artists"));
-    QVERIFY(!query.next());
-    QVERIFY(query.exec(QStringLiteral("SELECT marker FROM artists WHERE id=42")));
-    QVERIFY(query.next());
-    QCOMPARE(query.value(0).toString(), QStringLiteral("preserve"));
+    auto check = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+    QVERIFY(check.has_value());
+    auto tables = check->prepare("SELECT name FROM sqlite_master WHERE type='table'");
+    QVERIFY(tables.has_value());
+    auto row = tables->step();
+    QVERIFY(row.has_value() && *row);
+    QCOMPARE(SqlUtil::columnString(*tables, 0), QStringLiteral("artists"));
+    row = tables->step();
+    QVERIFY(row.has_value() && !*row);
+    auto marker = check->prepare("SELECT marker FROM artists WHERE id=42");
+    QVERIFY(marker.has_value());
+    row = marker->step();
+    QVERIFY(row.has_value() && *row);
+    QCOMPARE(SqlUtil::columnString(*marker, 0), QStringLiteral("preserve"));
 }
 
 void SchemaTest::migratesFreshDatabase()
@@ -118,13 +117,14 @@ void SchemaTest::migratesFreshDatabase()
     Database database(connectionName);
     QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
 
-    QSqlQuery query(QSqlDatabase::database(connectionName));
-    QVERIFY(query.exec(QStringLiteral("SELECT MAX(version) FROM schema_migrations")));
-    QVERIFY(query.next());
-    QCOMPARE(query.value(0).toInt(), Schema::currentVersion);
-    QVERIFY(query.exec(QStringLiteral("SELECT 1 FROM radio_ignored_genres LIMIT 1")));
-    QVERIFY(query.exec(QStringLiteral("SELECT 1 FROM radio_weight_profiles LIMIT 1")));
-    QVERIFY(query.exec(QStringLiteral("SELECT 1 FROM content_group_pins LIMIT 1")));
+    auto query = database.sqliteDb().prepare("SELECT MAX(version) FROM schema_migrations");
+    QVERIFY(query.has_value());
+    auto row = query->step();
+    QVERIFY(row.has_value() && *row);
+    QCOMPARE(query->columnInt(0), Schema::currentVersion);
+    QVERIFY(database.sqliteDb().prepare("SELECT 1 FROM radio_ignored_genres LIMIT 1").has_value());
+    QVERIFY(database.sqliteDb().prepare("SELECT 1 FROM radio_weight_profiles LIMIT 1").has_value());
+    QVERIFY(database.sqliteDb().prepare("SELECT 1 FROM content_group_pins LIMIT 1").has_value());
 }
 
 void SchemaTest::databaseCacheMemoryCanBeReleasedAndRestored()
@@ -136,20 +136,19 @@ void SchemaTest::databaseCacheMemoryCanBeReleasedAndRestored()
     Database database(connectionName);
     QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
 
-    QSqlQuery query(QSqlDatabase::database(connectionName));
-    QVERIFY(query.exec(QStringLiteral("PRAGMA cache_size")));
-    QVERIFY(query.next());
-    QCOMPARE(query.value(0).toInt(), -16384);
+    auto readCacheSize = [&]() -> int {
+        auto q = database.sqliteDb().prepare("PRAGMA cache_size");
+        if (!q) return 0;
+        auto r = q->step();
+        return (r && *r) ? q->columnInt(0) : 0;
+    };
+    QCOMPARE(readCacheSize(), -16384);
 
     database.releaseCacheMemory();
-    QVERIFY(query.exec(QStringLiteral("PRAGMA cache_size")));
-    QVERIFY(query.next());
-    QCOMPARE(query.value(0).toInt(), -2000);
+    QCOMPARE(readCacheSize(), -2000);
 
     database.restoreCacheMemory();
-    QVERIFY(query.exec(QStringLiteral("PRAGMA cache_size")));
-    QVERIFY(query.next());
-    QCOMPARE(query.value(0).toInt(), -16384);
+    QCOMPARE(readCacheSize(), -16384);
 }
 
 void SchemaTest::upsertsTrackAndQueriesArtist()
@@ -194,13 +193,14 @@ void SchemaTest::repeatedScanSessionsReuseArtistsAndAlbums()
     }
     database.endScanSession();
 
-    QSqlQuery countQuery(QSqlDatabase::database(connectionName));
-    QVERIFY2(countQuery.exec(QStringLiteral("SELECT COUNT(*) FROM artists")), qPrintable(countQuery.lastError().text()));
-    QVERIFY(countQuery.next());
-    const int artistCount = countQuery.value(0).toInt();
-    QVERIFY2(countQuery.exec(QStringLiteral("SELECT COUNT(*) FROM albums")), qPrintable(countQuery.lastError().text()));
-    QVERIFY(countQuery.next());
-    const int albumCount = countQuery.value(0).toInt();
+    auto queryInt = [&](std::string_view sql) -> int {
+        auto q = database.sqliteDb().prepare(sql);
+        if (!q) return -1;
+        auto r = q->step();
+        return (r && *r) ? q->columnInt(0) : -1;
+    };
+    const int artistCount = queryInt("SELECT COUNT(*) FROM artists");
+    const int albumCount = queryInt("SELECT COUNT(*) FROM albums");
 
     database.beginScanSession();
     for (const Track &track : tracks) {
@@ -208,12 +208,8 @@ void SchemaTest::repeatedScanSessionsReuseArtistsAndAlbums()
     }
     database.endScanSession();
 
-    QVERIFY2(countQuery.exec(QStringLiteral("SELECT COUNT(*) FROM artists")), qPrintable(countQuery.lastError().text()));
-    QVERIFY(countQuery.next());
-    QCOMPARE(countQuery.value(0).toInt(), artistCount);
-    QVERIFY2(countQuery.exec(QStringLiteral("SELECT COUNT(*) FROM albums")), qPrintable(countQuery.lastError().text()));
-    QVERIFY(countQuery.next());
-    QCOMPARE(countQuery.value(0).toInt(), albumCount);
+    QCOMPARE(queryInt("SELECT COUNT(*) FROM artists"), artistCount);
+    QCOMPARE(queryInt("SELECT COUNT(*) FROM albums"), albumCount);
     QCOMPARE(artistCount, 1);
     QCOMPARE(albumCount, 1);
 }
@@ -233,80 +229,126 @@ void SchemaTest::dedupMigrationRepointsAndRemovesOnlyTwins()
 
     qint64 keptArtistId = 0;
     qint64 keptAlbumId = 0;
-    const QString rawConnection = QStringLiteral("schema-dedup-migration-raw-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
     {
-        QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawConnection);
-        raw.setDatabaseName(dbPath);
-        QVERIFY(raw.open());
-        QSqlQuery query(raw);
-        QVERIFY(query.exec(QStringLiteral("PRAGMA foreign_keys=ON")));
-        QVERIFY(query.exec(QStringLiteral("SELECT id FROM artists WHERE name = 'Album Artist' ORDER BY id LIMIT 1")));
-        QVERIFY(query.next());
-        keptArtistId = query.value(0).toLongLong();
-        QVERIFY(query.exec(QStringLiteral("SELECT id FROM albums WHERE title = 'Album' ORDER BY id LIMIT 1")));
-        QVERIFY(query.next());
-        keptAlbumId = query.value(0).toLongLong();
+        auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+        QVERIFY(raw.has_value());
+        QVERIFY(raw->exec("PRAGMA foreign_keys=ON").has_value());
+        {
+            auto q = raw->prepare("SELECT id FROM artists WHERE name = 'Album Artist' ORDER BY id LIMIT 1");
+            QVERIFY(q.has_value());
+            auto r = q->step();
+            QVERIFY(r.has_value() && *r);
+            keptArtistId = q->columnInt64(0);
+        }
+        {
+            auto q = raw->prepare("SELECT id FROM albums WHERE title = 'Album' ORDER BY id LIMIT 1");
+            QVERIFY(q.has_value());
+            auto r = q->step();
+            QVERIFY(r.has_value() && *r);
+            keptAlbumId = q->columnInt64(0);
+        }
 
-        query.prepare(QStringLiteral("INSERT INTO artists(name, sort_name, musicbrainz_artist_id) VALUES('Album Artist', NULL, NULL)"));
-        QVERIFY2(query.exec(), qPrintable(query.lastError().text()));
-        const qint64 duplicateArtistId = query.lastInsertId().toLongLong();
-        query.prepare(QStringLiteral("INSERT INTO albums(title, album_artist_id) VALUES('Album', ?)"));
-        query.addBindValue(duplicateArtistId);
-        QVERIFY2(query.exec(), qPrintable(query.lastError().text()));
-        const qint64 duplicateAlbumId = query.lastInsertId().toLongLong();
+        QVERIFY(raw->exec("INSERT INTO artists(name, sort_name, musicbrainz_artist_id) VALUES('Album Artist', NULL, NULL)").has_value());
+        const qint64 duplicateArtistId = raw->lastInsertRowId();
+        {
+            auto q = raw->prepare("INSERT INTO albums(title, album_artist_id) VALUES('Album', ?)");
+            QVERIFY(q.has_value());
+            q->bind(1, duplicateArtistId);
+            QVERIFY(q->exec().has_value());
+        }
+        const qint64 duplicateAlbumId = raw->lastInsertRowId();
 
-        query.prepare(QStringLiteral("UPDATE tracks SET album_id = ?"));
-        query.addBindValue(duplicateAlbumId);
-        QVERIFY2(query.exec(), qPrintable(query.lastError().text()));
-        query.prepare(QStringLiteral(
-            "INSERT INTO artwork(album_id, source_type, updated_at) VALUES(?, 'embedded', datetime('now'))"));
-        query.addBindValue(duplicateAlbumId);
-        QVERIFY2(query.exec(), qPrintable(query.lastError().text()));
-        query.prepare(QStringLiteral("INSERT INTO albums(title, album_artist_id) VALUES('Legitimately Trackless', ?)"));
-        query.addBindValue(keptArtistId);
-        QVERIFY2(query.exec(), qPrintable(query.lastError().text()));
-        QVERIFY(query.exec(QStringLiteral("DELETE FROM schema_migrations WHERE version = 17")));
-        raw.close();
+        {
+            auto q = raw->prepare("UPDATE tracks SET album_id = ?");
+            QVERIFY(q.has_value());
+            q->bind(1, duplicateAlbumId);
+            QVERIFY(q->exec().has_value());
+        }
+        {
+            auto q = raw->prepare(
+                "INSERT INTO artwork(album_id, source_type, updated_at) VALUES(?, 'embedded', datetime('now'))");
+            QVERIFY(q.has_value());
+            q->bind(1, duplicateAlbumId);
+            QVERIFY(q->exec().has_value());
+        }
+        {
+            auto q = raw->prepare("INSERT INTO albums(title, album_artist_id) VALUES('Legitimately Trackless', ?)");
+            QVERIFY(q.has_value());
+            q->bind(1, keptArtistId);
+            QVERIFY(q->exec().has_value());
+        }
+        QVERIFY(raw->exec("DELETE FROM schema_migrations WHERE version = 17").has_value());
     }
-    QSqlDatabase::removeDatabase(rawConnection);
 
     {
         Database database(connectionName);
         QVERIFY2(database.open(dbPath), qPrintable(database.lastError()));
-        QSqlQuery query(QSqlDatabase::database(connectionName));
-        QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*), MIN(id) FROM artists WHERE name = 'Album Artist'")));
-        QVERIFY(query.next());
-        QCOMPARE(query.value(0).toInt(), 1);
-        QCOMPARE(query.value(1).toLongLong(), keptArtistId);
-        QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*), MIN(id) FROM albums WHERE title = 'Album'")));
-        QVERIFY(query.next());
-        QCOMPARE(query.value(0).toInt(), 1);
-        QCOMPARE(query.value(1).toLongLong(), keptAlbumId);
-        QVERIFY(query.exec(QStringLiteral("SELECT album_id FROM tracks LIMIT 1")));
-        QVERIFY(query.next());
-        QCOMPARE(query.value(0).toLongLong(), keptAlbumId);
-        QVERIFY(query.exec(QStringLiteral("SELECT album_id FROM artwork LIMIT 1")));
-        QVERIFY(query.next());
-        QCOMPARE(query.value(0).toLongLong(), keptAlbumId);
-        QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*) FROM albums WHERE title = 'Legitimately Trackless'")));
-        QVERIFY(query.next());
-        QCOMPARE(query.value(0).toInt(), 1);
-        QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*) FROM schema_migrations WHERE version = 17")));
-        QVERIFY(query.next());
-        QCOMPARE(query.value(0).toInt(), 1);
+        auto &db = database.sqliteDb();
+        {
+            auto q = db.prepare("SELECT COUNT(*), MIN(id) FROM artists WHERE name = 'Album Artist'");
+            QVERIFY(q.has_value());
+            auto r = q->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(q->columnInt(0), 1);
+            QCOMPARE(q->columnInt64(1), keptArtistId);
+        }
+        {
+            auto q = db.prepare("SELECT COUNT(*), MIN(id) FROM albums WHERE title = 'Album'");
+            QVERIFY(q.has_value());
+            auto r = q->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(q->columnInt(0), 1);
+            QCOMPARE(q->columnInt64(1), keptAlbumId);
+        }
+        {
+            auto q = db.prepare("SELECT album_id FROM tracks LIMIT 1");
+            QVERIFY(q.has_value());
+            auto r = q->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(q->columnInt64(0), keptAlbumId);
+        }
+        {
+            auto q = db.prepare("SELECT album_id FROM artwork LIMIT 1");
+            QVERIFY(q.has_value());
+            auto r = q->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(q->columnInt64(0), keptAlbumId);
+        }
+        {
+            auto q = db.prepare("SELECT COUNT(*) FROM albums WHERE title = 'Legitimately Trackless'");
+            QVERIFY(q.has_value());
+            auto r = q->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(q->columnInt(0), 1);
+        }
+        {
+            auto q = db.prepare("SELECT COUNT(*) FROM schema_migrations WHERE version = 17");
+            QVERIFY(q.has_value());
+            auto r = q->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(q->columnInt(0), 1);
+        }
     }
 
     // Reopening with the marker present must leave the already-clean rows alone.
     {
         Database database(connectionName);
         QVERIFY2(database.open(dbPath), qPrintable(database.lastError()));
-        QSqlQuery query(QSqlDatabase::database(connectionName));
-        QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*) FROM artists")));
-        QVERIFY(query.next());
-        QCOMPARE(query.value(0).toInt(), 1);
-        QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*) FROM albums")));
-        QVERIFY(query.next());
-        QCOMPARE(query.value(0).toInt(), 2);
+        auto &db = database.sqliteDb();
+        {
+            auto q = db.prepare("SELECT COUNT(*) FROM artists");
+            QVERIFY(q.has_value());
+            auto r = q->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(q->columnInt(0), 1);
+        }
+        {
+            auto q = db.prepare("SELECT COUNT(*) FROM albums");
+            QVERIFY(q.has_value());
+            auto r = q->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(q->columnInt(0), 2);
+        }
     }
 }
 
@@ -330,24 +372,20 @@ void SchemaTest::dateZeroMigrationClearsLegacyDates()
         QVERIFY2(database.upsertTrack(legacyZero), qPrintable(database.lastError()));
     }
 
-    const QString rawConnection = QStringLiteral("schema-date-zero-raw-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
     {
-        QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawConnection);
-        raw.setDatabaseName(dbPath);
-        QVERIFY(raw.open());
-        QSqlQuery query(raw);
-        QVERIFY(query.exec(QStringLiteral("DELETE FROM schema_migrations WHERE version = 18")));
-        raw.close();
+        auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+        QVERIFY(raw.has_value());
+        QVERIFY(raw->exec("DELETE FROM schema_migrations WHERE version = 18").has_value());
     }
-    QSqlDatabase::removeDatabase(rawConnection);
 
     {
         Database database(connectionName);
         QVERIFY2(database.open(dbPath), qPrintable(database.lastError()));
-        QSqlQuery query(QSqlDatabase::database(connectionName));
-        QVERIFY(query.exec(QStringLiteral("SELECT date FROM tracks WHERE filename = '02.flac'")));
-        QVERIFY(query.next());
-        QVERIFY(query.value(0).isNull());
+        auto query = database.sqliteDb().prepare("SELECT date FROM tracks WHERE filename = '02.flac'");
+        QVERIFY(query.has_value());
+        auto row = query->step();
+        QVERIFY(row.has_value() && *row);
+        QVERIFY(query->columnIsNull(0));
 
         const QVector<Album> albums = database.albumsForArtist(QStringLiteral("Album Artist"));
         QCOMPARE(albums.size(), 1);
@@ -911,10 +949,7 @@ void SchemaTest::enumeratedPlaceholdersStayIsolatedUntilScanned()
     QVERIFY(fingerprints->value(full.path).metadataScanned);
 
     // A failed read is reported, not mistaken for an empty root.
-    {
-        QSqlQuery rename(QSqlDatabase::database(connectionName));
-        QVERIFY(rename.exec(QStringLiteral("ALTER TABLE tracks RENAME COLUMN metadata_scanned TO metadata_scanned_fault")));
-    }
+    QVERIFY(database.sqliteDb().exec("ALTER TABLE tracks RENAME COLUMN metadata_scanned TO metadata_scanned_fault").has_value());
     fingerprints = database.trackFingerprints();
     QVERIFY(!fingerprints.has_value());
     QVERIFY2(fingerprints.error().contains(QStringLiteral("metadata_scanned")), qPrintable(fingerprints.error()));
@@ -962,35 +997,37 @@ void SchemaTest::trackFingerprintsRejectsLateFetchError()
         QVERIFY(complete->value(track.path).metadataScanned);
     }
 
-    QSqlDatabase connection = QSqlDatabase::database(connectionName);
+    auto &connection = database.sqliteDb();
     const QString fixtureError = FingerprintCursorFixture::install(connection);
     QVERIFY2(fixtureError.isEmpty(), qPrintable(fixtureError));
-    QSqlQuery count(connection);
-    QVERIFY(count.exec(QStringLiteral("SELECT COUNT(*) FROM tracks")));
-    QVERIFY(count.next());
-    QCOMPARE(count.value(0).toInt(), 2);
-    count.finish();
-
-    QSqlQuery query(connection);
-    QVERIFY(query.prepare(scoped
-        ? QStringLiteral("SELECT path, file_mtime, file_size, metadata_scanned FROM tracks WHERE path = ? OR path LIKE ? ESCAPE '\\'")
-        : QStringLiteral("SELECT path, file_mtime, file_size, metadata_scanned FROM tracks")));
-    if (scoped) {
-        query.addBindValue(root);
-        query.addBindValue(SqlUtil::likeEscaped(root) + QStringLiteral("/%"));
+    {
+        auto count = connection.prepare("SELECT COUNT(*) FROM tracks");
+        QVERIFY(count.has_value());
+        auto row = count->step();
+        QVERIFY(row.has_value() && *row);
+        QCOMPARE(count->columnInt(0), 2);
     }
-    QVERIFY(query.exec());
-    QVERIFY(!query.lastError().isValid());
-    QVERIFY(query.next());
-    QCOMPARE(query.value(0).toString(), first.path);
-    QCOMPARE(query.value(1).toLongLong(), first.fileMtime);
-    QVERIFY(!query.lastError().isValid());
-    QVERIFY(!query.next());
-    const QSqlError terminalError = query.lastError();
-    QVERIFY(terminalError.isValid());
-    QCOMPARE(terminalError.nativeErrorCode(), QStringLiteral("1"));
-    QCOMPARE(terminalError.databaseText(), QStringLiteral("integer overflow"));
-    QCOMPARE(terminalError.driverText(), QStringLiteral("Unable to fetch row"));
+
+    QString terminalErrorText;
+    {
+        auto query = connection.prepare(scoped
+            ? "SELECT path, file_mtime, file_size, metadata_scanned FROM tracks WHERE path = ? OR path LIKE ? ESCAPE '\\'"
+            : "SELECT path, file_mtime, file_size, metadata_scanned FROM tracks");
+        QVERIFY(query.has_value());
+        if (scoped) {
+            SqlUtil::bindText(*query, 1, root);
+            SqlUtil::bindText(*query, 2, SqlUtil::likeEscaped(root) + QStringLiteral("/%"));
+        }
+        auto row1 = query->step();
+        QVERIFY(row1.has_value() && *row1);
+        QCOMPARE(SqlUtil::columnString(*query, 0), first.path);
+        QCOMPARE(query->columnInt64(1), first.fileMtime);
+        auto row2 = query->step();
+        QVERIFY(!row2.has_value());
+        QCOMPARE(query->lastErrorCode(), 1);
+        terminalErrorText = SqlUtil::fromUtf8(row2.error());
+        QVERIFY2(terminalErrorText.contains(QStringLiteral("integer overflow")), qPrintable(terminalErrorText));
+    }
 
     // Scope filters exclude the faulty row before its expression is evaluated.
     const auto emptyRoot = database.trackFingerprints(temp.filePath(QStringLiteral("elsewhere")));
@@ -1003,10 +1040,9 @@ void SchemaTest::trackFingerprintsRejectsLateFetchError()
 
     const auto failed = database.trackFingerprints(prefix);
     QVERIFY2(!failed.has_value(), "A terminal fetch error must not return a partial fingerprint map");
-    QCOMPARE(failed.error(), terminalError.text());
+    QCOMPARE(failed.error(), terminalErrorText);
 
-    QSqlQuery restore(connection);
-    QVERIFY(restore.exec(QStringLiteral("DROP VIEW temp.tracks")));
+    QVERIFY(connection.exec("DROP VIEW temp.tracks").has_value());
     const auto recovered = database.trackFingerprints(prefix);
     QVERIFY(recovered.has_value());
     QCOMPARE(recovered->size(), complete->size());
@@ -1145,9 +1181,7 @@ void SchemaTest::missingSearchTriggerInvalidatesIdentity()
     Database db(connection);
     QVERIFY(db.open(path));
     const auto identity = db.searchContentState().databaseId;
-    QSqlQuery query(QSqlDatabase::database(connection));
-    QVERIFY(query.exec(QStringLiteral("DROP TRIGGER search_revision_tracks_update")));
-    query.finish();
+    QVERIFY(db.sqliteDb().exec("DROP TRIGGER search_revision_tracks_update").has_value());
     Database reopened(QUuid::createUuid().toString());
     QVERIFY(reopened.open(path));
     QVERIFY(reopened.searchContentState().databaseId != identity);
@@ -1279,17 +1313,10 @@ void SchemaTest::trackGenresBackfillOnceFromBlobs()
     // version-10 marker, then reopen. The backfill guard should fire once
     // and repopulate track_genres from the blob already stored in the DB.
     {
-        const QString rawConnection = QStringLiteral("schema-genre-backfill-raw-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawConnection);
-            raw.setDatabaseName(dbPath);
-            QVERIFY(raw.open());
-            QSqlQuery q(raw);
-            QVERIFY(q.exec(QStringLiteral("DELETE FROM track_genres")));
-            QVERIFY(q.exec(QStringLiteral("DELETE FROM schema_migrations WHERE version = 10")));
-            raw.close();
-        }
-        QSqlDatabase::removeDatabase(rawConnection);
+        auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+        QVERIFY(raw.has_value());
+        QVERIFY(raw->exec("DELETE FROM track_genres").has_value());
+        QVERIFY(raw->exec("DELETE FROM schema_migrations WHERE version = 10").has_value());
     }
 
     {
@@ -1301,16 +1328,9 @@ void SchemaTest::trackGenresBackfillOnceFromBlobs()
     // Now delete only the track_genres rows but leave the version-10 marker in
     // place: the guard must hold, so reopening must not repopulate.
     {
-        const QString rawConnection = QStringLiteral("schema-genre-backfill-raw2-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawConnection);
-            raw.setDatabaseName(dbPath);
-            QVERIFY(raw.open());
-            QSqlQuery q(raw);
-            QVERIFY(q.exec(QStringLiteral("DELETE FROM track_genres")));
-            raw.close();
-        }
-        QSqlDatabase::removeDatabase(rawConnection);
+        auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+        QVERIFY(raw.has_value());
+        QVERIFY(raw->exec("DELETE FROM track_genres").has_value());
     }
 
     {
@@ -1339,17 +1359,22 @@ void SchemaTest::trackGenresCascadeOnTrackDelete()
     QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
     QCOMPARE(database.genresForTrack(track.path), QStringList{QStringLiteral("Ambient")});
 
-    QSqlQuery deleteTrack(QSqlDatabase::database(connectionName));
-    deleteTrack.prepare(QStringLiteral("DELETE FROM tracks WHERE path = ?"));
-    deleteTrack.addBindValue(track.path);
-    QVERIFY(deleteTrack.exec());
+    {
+        auto deleteTrack = database.sqliteDb().prepare("DELETE FROM tracks WHERE path = ?");
+        QVERIFY(deleteTrack.has_value());
+        SqlUtil::bindText(*deleteTrack, 1, track.path);
+        QVERIFY(deleteTrack->exec().has_value());
+    }
 
     QVERIFY(database.genresForTrack(track.path).isEmpty());
 
-    QSqlQuery countQuery(QSqlDatabase::database(connectionName));
-    QVERIFY(countQuery.exec(QStringLiteral("SELECT COUNT(*) FROM track_genres")));
-    QVERIFY(countQuery.next());
-    QCOMPARE(countQuery.value(0).toInt(), 0);
+    {
+        auto countQuery = database.sqliteDb().prepare("SELECT COUNT(*) FROM track_genres");
+        QVERIFY(countQuery.has_value());
+        auto row = countQuery->step();
+        QVERIFY(row.has_value() && *row);
+        QCOMPARE(countQuery->columnInt(0), 0);
+    }
 }
 
 void SchemaTest::genreAliasesRoundTripAndMigrationIsIdempotent()

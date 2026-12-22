@@ -5,78 +5,79 @@
 
 #include <QDir>
 #include <QFileInfo>
-#include <QSqlQuery>
-#include <QSqlError>
-#include <QVariant>
+#include <QHash>
 
 SettingsStore::SettingsStore(const QString &path)
-    : m_connectionName(QStringLiteral("muzaiten-state-%1").arg(reinterpret_cast<quintptr>(this)))
 {
     MUZAITEN_ASSERT_NOT_GUI("SettingsStore::open");
     QDir().mkpath(QFileInfo(path).absolutePath());
 
-    m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
-    m_db.setDatabaseName(path);
-    m_db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
-    if (!m_db.open()) {
-        m_lastError = m_db.lastError().text();
+    muzaiten::native::SqliteOpenOptions opts;
+    opts.readOnly = false;
+    opts.createIfMissing = true;
+    opts.walMode = true;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = true;
+    opts.busyTimeoutMs = 5000;
+    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts);
+    if (!opened) {
+        m_lastError = SqlUtil::fromUtf8(opened.error());
         return;
     }
+    m_db = std::move(*opened);
 
-    QSqlQuery pragma(m_db);
-    if (!pragma.exec(QStringLiteral("PRAGMA busy_timeout=5000"))
-        || !pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL"))
-        || !pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"))) {
-        m_lastError = pragma.lastError().text();
+    if (!SqlUtil::validateSchemaVersion(m_db, QStringLiteral("meta"), QStringLiteral("schemaVersion"),
+                                        currentSchemaVersion, &m_lastError)) {
         return;
     }
-
-    if (!SqlUtil::validateSchemaVersion(m_db, QStringLiteral("meta"), QStringLiteral("schemaVersion"), currentSchemaVersion, &m_lastError)) return;
     SqlUtil::Savepoint migration(m_db, &m_lastError);
     if (!migration.active()) return;
 
-    QSqlQuery create(m_db);
-    if (!create.exec(QStringLiteral(
-        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"))
-        || !create.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"))) {
-        m_lastError = create.lastError().text();
+    if (!SqlUtil::exec(m_db,
+            "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);",
+            &m_lastError)
+        || !SqlUtil::exec(m_db,
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            &m_lastError)) {
         return;
     }
 
-    QSqlQuery version(m_db);
-    version.prepare(QStringLiteral(
-        "INSERT INTO meta(key, value) VALUES('schemaVersion', ?) ON CONFLICT(key) DO NOTHING"));
-    version.addBindValue(QString::number(currentSchemaVersion));
-    if (!version.exec()) {
-        m_lastError = version.lastError().text();
+    auto version = SqlUtil::prepare(
+        m_db,
+        "INSERT INTO meta(key, value) VALUES('schemaVersion', ?) ON CONFLICT(key) DO NOTHING;",
+        &m_lastError);
+    if (!version) return;
+    SqlUtil::bindText(*version, 1, QString::number(currentSchemaVersion));
+    if (!SqlUtil::execStmt(*version, &m_lastError)) return;
+
+    if (!SqlUtil::exec(m_db, "SELECT key, value, updated_at FROM settings LIMIT 0;", &m_lastError)) {
         return;
     }
-    if (!create.exec(QStringLiteral("SELECT key, value, updated_at FROM settings LIMIT 0"))) {
-        m_lastError = create.lastError().text();
-        return;
-    }
-    create.finish();
+    version.reset();
     m_ready = migration.commit();
     if (!m_ready) return;
+
     QHash<QString, QString> values;
-    QSqlQuery snapshot(m_db);
-    if (!snapshot.exec(QStringLiteral("SELECT key,value FROM settings"))) {
-        m_lastError = snapshot.lastError().text();
+    auto snapshot = SqlUtil::prepare(m_db, "SELECT key, value FROM settings;", &m_lastError);
+    if (!snapshot) {
         m_ready = false;
         return;
     }
-    while (snapshot.next()) values.insert(snapshot.value(0).toString(), snapshot.value(1).toString());
-    snapshot.finish();
+    bool hadError = false;
+    while (SqlUtil::stepChecked(*snapshot, &hadError, &m_lastError)) {
+        values.insert(SqlUtil::columnString(*snapshot, 0), SqlUtil::columnString(*snapshot, 1));
+    }
+    if (hadError) {
+        m_ready = false;
+        return;
+    }
+    snapshot.reset();
     m_mirror = SettingsMirror::acquire(path, SettingsMirror::Table::State, std::move(values));
 }
 
 SettingsStore::~SettingsStore()
 {
-    if (m_db.isValid()) {
-        m_db.close();
-    }
-    m_db = QSqlDatabase();
-    if (!m_connectionName.isEmpty()) QSqlDatabase::removeDatabase(m_connectionName);
+    m_db.close();
 }
 
 bool SettingsStore::isOpen() const
@@ -87,19 +88,14 @@ bool SettingsStore::isOpen() const
 void SettingsStore::releaseCacheMemory()
 {
     if (m_mirror) m_mirror->releaseCacheMemory();
-    if (!m_db.isValid()) return;
+    if (!m_db.isOpen()) return;
     MUZAITEN_ASSERT_NOT_GUI("SettingsStore::releaseCacheMemory");
-    if (!m_db.isOpen()) {
-        return;
-    }
-
-    QSqlQuery pragma(m_db);
-    pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
+    (void)m_db.exec("PRAGMA shrink_memory;");
 }
 
 bool SettingsStore::disableAutoCheckpoint()
 {
-    if (!m_db.isValid()) return false;
+    if (!m_db.isOpen()) return false;
     MUZAITEN_ASSERT_NOT_GUI("SettingsStore::disableAutoCheckpoint");
     return m_ready && m_mirror && SqlUtil::disableAutoCheckpoint(m_db)
         && m_mirror->disableAutoCheckpoint();

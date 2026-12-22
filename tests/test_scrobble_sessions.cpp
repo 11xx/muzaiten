@@ -1,13 +1,12 @@
 #include "db/Database.h"
 #include "db/SettingsMirror.h"
+#include "db/SqlUtil.h"
 #include "extensions/ExtensionSecrets.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "scrobble/ScrobbleSessions.h"
 
 #include <QDir>
 #include <QFile>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
@@ -30,51 +29,69 @@ using Result = ScrobbleSessions::Result;
 std::jthread holdWriteLock(const QString &path, int holdMs, std::atomic_bool &locked, std::atomic_bool &ok)
 {
     return std::jthread([path, holdMs, &locked, &ok] {
-        const QString conn = u"scrobble-sessions-lock-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
         bool acquired = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-            db.setDatabaseName(path);
-            db.setConnectOptions(u"QSQLITE_BUSY_TIMEOUT=5000"_s);
-            if (db.open()) {
-                QSqlQuery query(db);
-                if (query.exec(u"BEGIN IMMEDIATE"_s)
-                    && query.exec(u"INSERT INTO app_settings(key, value, updated_at) "
-                                  "VALUES('lock.probe', '1', datetime('now')) "
-                                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value"_s)) {
-                    acquired = true;
-                    ok.store(true);
-                    locked.store(true);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(holdMs));
-                    query.exec(u"COMMIT"_s);
-                }
-                db.close();
+        muzaiten::native::SqliteOpenOptions opts;
+        opts.busyTimeoutMs = 5000;
+        if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
+            if (db->exec("BEGIN IMMEDIATE")
+                && db->exec("INSERT INTO app_settings(key, value, updated_at) "
+                            "VALUES('lock.probe', '1', datetime('now')) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value")) {
+                acquired = true;
+                ok.store(true);
+                locked.store(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(holdMs));
+                (void)db->exec("COMMIT");
             }
         }
-        QSqlDatabase::removeDatabase(conn);
         if (!acquired) locked.store(true);
     });
 }
 
 QString persistedBackend(const QString &path, const QString &id)
 {
-    const QString conn = u"scrobble-sessions-check-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
     QString backend;
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-        db.setDatabaseName(path);
-        db.setConnectOptions(u"QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"_s);
-        if (db.open()) {
-            QSqlQuery query(db);
-            if (query.prepare(u"SELECT backend FROM scrobbler_session_routes WHERE id = ?"_s)) {
-                query.addBindValue(id);
-                if (query.exec() && query.next()) backend = query.value(0).toString();
-            }
-            db.close();
+    muzaiten::native::SqliteOpenOptions opts;
+    opts.readOnly = true;
+    opts.createIfMissing = false;
+    opts.walMode = false;
+    opts.busyTimeoutMs = 5000;
+    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
+        if (auto query = db->prepare("SELECT backend FROM scrobbler_session_routes WHERE id = ?")) {
+            SqlUtil::bindText(*query, 1, id);
+            if (auto r = query->step(); r && *r) backend = SqlUtil::columnString(*query, 0);
         }
     }
-    QSqlDatabase::removeDatabase(conn);
     return backend;
+}
+
+bool execSqlOn(const QString &dbPath, const QString &sql)
+{
+    auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+    return db.has_value() && db->exec(SqlUtil::toUtf8(sql)).has_value();
+}
+
+int tableCountOn(const QString &dbPath, const QString &table)
+{
+    int count = -1;
+    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath))) {
+        if (auto q = db->prepare(SqlUtil::toUtf8(u"SELECT COUNT(*) FROM "_s + table))) {
+            if (auto r = q->step(); r && *r) count = q->columnInt(0);
+        }
+    }
+    return count;
+}
+
+std::optional<QString> sqlLegacyValueOn(const QString &dbPath, const QString &key)
+{
+    std::optional<QString> found;
+    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath))) {
+        if (auto q = db->prepare("SELECT value FROM app_settings WHERE key = ?")) {
+            SqlUtil::bindText(*q, 1, key);
+            if (auto r = q->step(); r && *r) found = SqlUtil::columnString(*q, 0);
+        }
+    }
+    return found;
 }
 
 } // namespace
@@ -234,21 +251,7 @@ private slots:
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
 
         auto pendingDisconnectCount = [&] {
-            const QString conn = u"sessions-pending-check-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-            int count = -1;
-            {
-                QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                inspect.setDatabaseName(dbPath);
-                if (inspect.open()) {
-                    QSqlQuery q(inspect);
-                    if (q.exec(u"SELECT COUNT(*) FROM scrobbler_session_disconnects"_s) && q.next()) {
-                        count = q.value(0).toInt();
-                    }
-                    inspect.close();
-                }
-            }
-            QSqlDatabase::removeDatabase(conn);
-            return count;
+            return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s);
         };
 
         // 1. Backend delete succeeds, then final route publication fails.
@@ -260,17 +263,8 @@ private slots:
             QTRY_VERIFY(stored->has_value());
             QCOMPARE(**stored, Result::Ok);
 
-            const QString trigConn = u"sessions-phase3-trigger"_s;
-            {
-                QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, trigConn);
-                tdb.setDatabaseName(dbPath);
-                QVERIFY(tdb.open());
-                QSqlQuery q(tdb);
-                QVERIFY(q.exec(u"CREATE TRIGGER reject_route_update BEFORE UPDATE ON scrobbler_session_routes "
-                               "BEGIN SELECT RAISE(ABORT, 'blocked'); END"_s));
-                tdb.close();
-            }
-            QSqlDatabase::removeDatabase(trigConn);
+            QVERIFY(execSqlOn(dbPath, u"CREATE TRIGGER reject_route_update BEFORE UPDATE ON scrobbler_session_routes "
+                                      "BEGIN SELECT RAISE(ABORT, 'blocked'); END"_s));
 
             const auto disconnected = std::make_shared<std::optional<Result>>();
             sessions.disconnect(id, [disconnected](Result r) { *disconnected = r; });
@@ -278,15 +272,7 @@ private slots:
             QCOMPARE(**disconnected, Result::Unavailable);
             QCOMPARE(pendingDisconnectCount(), 1);
 
-            {
-                QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, trigConn);
-                tdb.setDatabaseName(dbPath);
-                QVERIFY(tdb.open());
-                QSqlQuery q(tdb);
-                QVERIFY(q.exec(u"DROP TRIGGER reject_route_update"_s));
-                tdb.close();
-            }
-            QSqlDatabase::removeDatabase(trigConn);
+            QVERIFY(execSqlOn(dbPath, u"DROP TRIGGER reject_route_update"_s));
         }
 
         // Reopening reconciles the pending disconnect against the missing secret
@@ -311,19 +297,13 @@ private slots:
             QTRY_VERIFY(stored->has_value());
             QCOMPARE(**stored, Result::Ok);
 
-            const QString seedConn = u"sessions-pre-delete-seed"_s;
-            {
-                QSqlDatabase sdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, seedConn);
-                sdb.setDatabaseName(dbPath);
-                QVERIFY(sdb.open());
-                QSqlQuery q(sdb);
-                QVERIFY(q.prepare(u"INSERT INTO scrobbler_session_disconnects(id, backend, slot) "
-                                  "SELECT id, backend, slot FROM scrobbler_session_routes WHERE id = ?"_s));
-                q.addBindValue(id);
-                QVERIFY(q.exec());
-                sdb.close();
-            }
-            QSqlDatabase::removeDatabase(seedConn);
+            auto sdb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+            QVERIFY(sdb.has_value());
+            auto q = sdb->prepare("INSERT INTO scrobbler_session_disconnects(id, backend, slot) "
+                                  "SELECT id, backend, slot FROM scrobbler_session_routes WHERE id = ?");
+            QVERIFY(q.has_value());
+            SqlUtil::bindText(*q, 1, id);
+            QVERIFY(q->exec().has_value());
         }
         {
             ScrobbleSessions reopened(db, secrets, dbPath);
@@ -359,56 +339,9 @@ private slots:
             QTRY_VERIFY(flushed->has_value() && **flushed);
         }
 
-        const auto sqlLegacyValue = [&]() -> std::optional<QString> {
-            const QString conn = u"sessions-legacy-sql-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-            std::optional<QString> found;
-            {
-                QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                inspect.setDatabaseName(dbPath);
-                if (inspect.open()) {
-                    QSqlQuery q(inspect);
-                    if (q.prepare(u"SELECT value FROM app_settings WHERE key = ?"_s)) {
-                        q.addBindValue(key);
-                        if (q.exec() && q.next()) found = q.value(0).toString();
-                    }
-                    inspect.close();
-                }
-            }
-            QSqlDatabase::removeDatabase(conn);
-            return found;
-        };
-        const auto pendingCount = [&]() {
-            const QString conn = u"sessions-pending-ord-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-            int count = -1;
-            {
-                QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                inspect.setDatabaseName(dbPath);
-                if (inspect.open()) {
-                    QSqlQuery q(inspect);
-                    if (q.exec(u"SELECT COUNT(*) FROM scrobbler_session_disconnects"_s) && q.next()) {
-                        count = q.value(0).toInt();
-                    }
-                    inspect.close();
-                }
-            }
-            QSqlDatabase::removeDatabase(conn);
-            return count;
-        };
-        const auto execSql = [&](const QString &sql) {
-            const QString conn = u"sessions-exec-ord-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-            bool ok = false;
-            {
-                QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                tdb.setDatabaseName(dbPath);
-                if (tdb.open()) {
-                    QSqlQuery q(tdb);
-                    ok = q.exec(sql);
-                    tdb.close();
-                }
-            }
-            QSqlDatabase::removeDatabase(conn);
-            return ok;
-        };
+        const auto sqlLegacyValue = [&]() { return sqlLegacyValueOn(dbPath, key); };
+        const auto pendingCount = [&]() { return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s); };
+        const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
 
         ExtensionSecrets secrets({dir.path()}, stateDir, Backend::Passphrase);
         secrets.openVault(true, ExtensionSecrets::passphrase(u"ordinary-test-passphrase"_s));
@@ -486,21 +419,7 @@ private slots:
         const auto retainedReader = [key](const QString &k) {
             return k == key ? u"retained-source-token"_s : QString();
         };
-        const auto execSql = [&](const QString &sql) {
-            const QString conn = u"sessions-exec-br-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-            bool ok = false;
-            {
-                QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                tdb.setDatabaseName(dbPath);
-                if (tdb.open()) {
-                    QSqlQuery q(tdb);
-                    ok = q.exec(sql);
-                    tdb.close();
-                }
-            }
-            QSqlDatabase::removeDatabase(conn);
-            return ok;
-        };
+        const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
 
         ExtensionSecrets secrets({dir.path()}, stateDir, Backend::Passphrase);
         secrets.openVault(true, ExtensionSecrets::passphrase(u"bridged-test-passphrase"_s));
@@ -537,21 +456,9 @@ private slots:
         }
 
         // The bridged source setting in SQLite must remain untouched.
-        const QString checkConn = u"sessions-br-check-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        QString persisted;
-        {
-            QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, checkConn);
-            inspect.setDatabaseName(dbPath);
-            QVERIFY(inspect.open());
-            QSqlQuery q(inspect);
-            QVERIFY(q.prepare(u"SELECT value FROM app_settings WHERE key = ?"_s));
-            q.addBindValue(key);
-            QVERIFY(q.exec() && q.next());
-            persisted = q.value(0).toString();
-            inspect.close();
-        }
-        QSqlDatabase::removeDatabase(checkConn);
-        QCOMPARE(persisted, u"retained-source-token"_s);
+        const auto persisted = sqlLegacyValueOn(dbPath, key);
+        QVERIFY(persisted.has_value());
+        QCOMPARE(*persisted, u"retained-source-token"_s);
     }
 
     void legacyThreeColumnPendingDisconnectUpgradeInfersAuthority()
@@ -577,56 +484,9 @@ private slots:
                 QTRY_VERIFY(flushed->has_value() && **flushed);
             }
 
-            const auto execSql = [&](const QString &sql) {
-                const QString conn = u"sessions-upg-exec-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                bool ok = false;
-                {
-                    QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                    tdb.setDatabaseName(dbPath);
-                    if (tdb.open()) {
-                        QSqlQuery q(tdb);
-                        ok = q.exec(sql);
-                        tdb.close();
-                    }
-                }
-                QSqlDatabase::removeDatabase(conn);
-                return ok;
-            };
-            const auto sqlLegacyValue = [&]() -> std::optional<QString> {
-                const QString conn = u"sessions-upg-val-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                std::optional<QString> found;
-                {
-                    QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                    inspect.setDatabaseName(dbPath);
-                    if (inspect.open()) {
-                        QSqlQuery q(inspect);
-                        if (q.prepare(u"SELECT value FROM app_settings WHERE key = ?"_s)) {
-                            q.addBindValue(key);
-                            if (q.exec() && q.next()) found = q.value(0).toString();
-                        }
-                        inspect.close();
-                    }
-                }
-                QSqlDatabase::removeDatabase(conn);
-                return found;
-            };
-            const auto pendingCount = [&]() {
-                const QString conn = u"sessions-upg-cnt-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                int count = -1;
-                {
-                    QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                    inspect.setDatabaseName(dbPath);
-                    if (inspect.open()) {
-                        QSqlQuery q(inspect);
-                        if (q.exec(u"SELECT COUNT(*) FROM scrobbler_session_disconnects"_s) && q.next()) {
-                            count = q.value(0).toInt();
-                        }
-                        inspect.close();
-                    }
-                }
-                QSqlDatabase::removeDatabase(conn);
-                return count;
-            };
+            const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
+            const auto sqlLegacyValue = [&]() { return sqlLegacyValueOn(dbPath, key); };
+            const auto pendingCount = [&]() { return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s); };
 
             ScrobbleSessions::RetainedSettings retained;
             if (bridged) {
@@ -762,56 +622,9 @@ private slots:
                     QCOMPARE(init.status(id).result, Result::Missing);
                 }
 
-                const auto execSql = [&](const QString &sql) {
-                    const QString conn = u"sessions-pub-exec-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                    bool ok = false;
-                    {
-                        QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                        tdb.setDatabaseName(dbPath);
-                        if (tdb.open()) {
-                            QSqlQuery q(tdb);
-                            ok = q.exec(sql);
-                            tdb.close();
-                        }
-                    }
-                    QSqlDatabase::removeDatabase(conn);
-                    return ok;
-                };
-                const auto sqlLegacyValue = [&]() -> std::optional<QString> {
-                    const QString conn = u"sessions-pub-val-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                    std::optional<QString> found;
-                    {
-                        QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                        inspect.setDatabaseName(dbPath);
-                        if (inspect.open()) {
-                            QSqlQuery q(inspect);
-                            if (q.prepare(u"SELECT value FROM app_settings WHERE key = ?"_s)) {
-                                q.addBindValue(key);
-                                if (q.exec() && q.next()) found = q.value(0).toString();
-                            }
-                            inspect.close();
-                        }
-                    }
-                    QSqlDatabase::removeDatabase(conn);
-                    return found;
-                };
-                const auto pendingCount = [&]() {
-                    const QString conn = u"sessions-pub-cnt-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                    int count = -1;
-                    {
-                        QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                        inspect.setDatabaseName(dbPath);
-                        if (inspect.open()) {
-                            QSqlQuery q(inspect);
-                            if (q.exec(u"SELECT COUNT(*) FROM scrobbler_session_disconnects"_s) && q.next()) {
-                                count = q.value(0).toInt();
-                            }
-                            inspect.close();
-                        }
-                    }
-                    QSqlDatabase::removeDatabase(conn);
-                    return count;
-                };
+                const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
+                const auto sqlLegacyValue = [&]() { return sqlLegacyValueOn(dbPath, key); };
+                const auto pendingCount = [&]() { return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s); };
 
                 QVERIFY(execSql(QStringLiteral(
                     "INSERT INTO scrobbler_session_routes(id, backend, slot, account) "
@@ -887,56 +700,9 @@ private slots:
                 QTRY_VERIFY(flushed->has_value() && **flushed);
             }
 
-            const auto execSql = [&](const QString &sql) {
-                const QString conn = u"sessions-sr-exec-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                bool ok = false;
-                {
-                    QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                    tdb.setDatabaseName(dbPath);
-                    if (tdb.open()) {
-                        QSqlQuery q(tdb);
-                        ok = q.exec(sql);
-                        tdb.close();
-                    }
-                }
-                QSqlDatabase::removeDatabase(conn);
-                return ok;
-            };
-            const auto sqlLegacyValue = [&]() -> std::optional<QString> {
-                const QString conn = u"sessions-sr-val-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                std::optional<QString> found;
-                {
-                    QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                    inspect.setDatabaseName(dbPath);
-                    if (inspect.open()) {
-                        QSqlQuery q(inspect);
-                        if (q.prepare(u"SELECT value FROM app_settings WHERE key = ?"_s)) {
-                            q.addBindValue(key);
-                            if (q.exec() && q.next()) found = q.value(0).toString();
-                        }
-                        inspect.close();
-                    }
-                }
-                QSqlDatabase::removeDatabase(conn);
-                return found;
-            };
-            const auto pendingCount = [&]() {
-                const QString conn = u"sessions-sr-cnt-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                int count = -1;
-                {
-                    QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                    inspect.setDatabaseName(dbPath);
-                    if (inspect.open()) {
-                        QSqlQuery q(inspect);
-                        if (q.exec(u"SELECT COUNT(*) FROM scrobbler_session_disconnects"_s) && q.next()) {
-                            count = q.value(0).toInt();
-                        }
-                        inspect.close();
-                    }
-                }
-                QSqlDatabase::removeDatabase(conn);
-                return count;
-            };
+            const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
+            const auto sqlLegacyValue = [&]() { return sqlLegacyValueOn(dbPath, key); };
+            const auto pendingCount = [&]() { return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s); };
 
             const bool retainedProfile = kind == CaseKind::RetainedExplicitClear0
                 || kind == CaseKind::RetainedUpgradedNull;
@@ -1054,56 +820,9 @@ private slots:
                 QTRY_VERIFY(flushed->has_value() && **flushed);
             }
 
-            const auto execSql = [&](const QString &sql) {
-                const QString conn = u"sessions-ign-exec-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                bool ok = false;
-                {
-                    QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                    tdb.setDatabaseName(dbPath);
-                    if (tdb.open()) {
-                        QSqlQuery q(tdb);
-                        ok = q.exec(sql);
-                        tdb.close();
-                    }
-                }
-                QSqlDatabase::removeDatabase(conn);
-                return ok;
-            };
-            const auto sqlLegacyValue = [&]() -> std::optional<QString> {
-                const QString conn = u"sessions-ign-val-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                std::optional<QString> found;
-                {
-                    QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                    inspect.setDatabaseName(dbPath);
-                    if (inspect.open()) {
-                        QSqlQuery q(inspect);
-                        if (q.prepare(u"SELECT value FROM app_settings WHERE key = ?"_s)) {
-                            q.addBindValue(key);
-                            if (q.exec() && q.next()) found = q.value(0).toString();
-                        }
-                        inspect.close();
-                    }
-                }
-                QSqlDatabase::removeDatabase(conn);
-                return found;
-            };
-            const auto pendingCount = [&]() {
-                const QString conn = u"sessions-ign-cnt-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-                int count = -1;
-                {
-                    QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                    inspect.setDatabaseName(dbPath);
-                    if (inspect.open()) {
-                        QSqlQuery q(inspect);
-                        if (q.exec(u"SELECT COUNT(*) FROM scrobbler_session_disconnects"_s) && q.next()) {
-                            count = q.value(0).toInt();
-                        }
-                        inspect.close();
-                    }
-                }
-                QSqlDatabase::removeDatabase(conn);
-                return count;
-            };
+            const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
+            const auto sqlLegacyValue = [&]() { return sqlLegacyValueOn(dbPath, key); };
+            const auto pendingCount = [&]() { return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s); };
 
             ExtensionSecrets secrets({dir.path()}, stateDir, Backend::Passphrase);
             secrets.openVault(true, ExtensionSecrets::passphrase(u"ignore-del-passphrase"_s));
@@ -1226,38 +945,8 @@ private slots:
         QTRY_VERIFY(secrets.vaultState().unlocked);
 
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
-        const auto execSql = [&](const QString &sql) {
-            const QString conn = u"sessions-ri-exec-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-            bool ok = false;
-            {
-                QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                tdb.setDatabaseName(dbPath);
-                if (tdb.open()) {
-                    QSqlQuery q(tdb);
-                    ok = q.exec(sql);
-                    tdb.close();
-                }
-            }
-            QSqlDatabase::removeDatabase(conn);
-            return ok;
-        };
-        const auto tableCount = [&](const QString &table) {
-            const QString conn = u"sessions-ri-cnt-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-            int count = -1;
-            {
-                QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-                inspect.setDatabaseName(dbPath);
-                if (inspect.open()) {
-                    QSqlQuery q(inspect);
-                    if (q.exec(u"SELECT COUNT(*) FROM "_s + table) && q.next()) {
-                        count = q.value(0).toInt();
-                    }
-                    inspect.close();
-                }
-            }
-            QSqlDatabase::removeDatabase(conn);
-            return count;
-        };
+        const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
+        const auto tableCount = [&](const QString &table) { return tableCountOn(dbPath, table); };
 
         // 1. Ordinary profile using only LISTENBRAINZ_TOKEN: BEFORE INSERT RAISE(IGNORE)
         // on scrobbler_session_routes or scrobbler_session_disconnects must make

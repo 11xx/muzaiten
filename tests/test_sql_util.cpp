@@ -1,7 +1,6 @@
 #include "db/SqlUtil.h"
 
 #include <QTest>
-#include <QSqlQuery>
 
 class SqlUtilTest : public QObject {
     Q_OBJECT
@@ -9,25 +8,20 @@ class SqlUtilTest : public QObject {
 private slots:
     void nestedSavepointCommitStillRollsBackWithOuter()
     {
-        const QString name = QStringLiteral("savepoint-test");
+        auto opened = muzaiten::native::SqliteDb::openMemory();
+        QVERIFY(opened.has_value());
+        auto &db = *opened;
+        QString error;
         {
-            auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-            db.setDatabaseName(QStringLiteral(":memory:"));
-            QVERIFY(db.open());
-            QString error;
-            {
-                SqlUtil::Savepoint outer(db, &error);
-                QVERIFY(outer.active());
-                QSqlQuery query(db);
-                QVERIFY(query.exec(QStringLiteral("CREATE TABLE probe(value INTEGER)")));
-                SqlUtil::Savepoint inner(db, &error);
-                QVERIFY(inner.active());
-                QVERIFY(query.exec(QStringLiteral("INSERT INTO probe VALUES(1)")));
-                QVERIFY(inner.commit());
-            }
-            QVERIFY(!db.tables().contains(QStringLiteral("probe")));
+            SqlUtil::Savepoint outer(db, &error);
+            QVERIFY(outer.active());
+            QVERIFY(SqlUtil::exec(db, "CREATE TABLE probe(value INTEGER)"));
+            SqlUtil::Savepoint inner(db, &error);
+            QVERIFY(inner.active());
+            QVERIFY(SqlUtil::exec(db, "INSERT INTO probe VALUES(1)"));
+            QVERIFY(inner.commit());
         }
-        QSqlDatabase::removeDatabase(name);
+        QVERIFY(!db.hasTable("probe"));
     }
     void likeEscaped_data();
     void likeEscaped();

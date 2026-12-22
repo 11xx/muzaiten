@@ -1,103 +1,128 @@
 #include "db/SqlUtil.h"
 #include "db/WalCheckpointer.h"
 
-#include <QSqlDriver>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QStringList>
-#include <QVariant>
 #include <QUuid>
-#include <sqlite3.h>
-#include <cstring>
+
 #include <utility>
 
 namespace SqlUtil {
 
 namespace {
-thread_local ErrorCapture *activeErrors = nullptr;
 
-int walCommitHook(void *, sqlite3 *db, const char *zDb, int nFrame)
+void recordError(std::string_view message, QString *error)
 {
-    if (nFrame < WalCheckpointer::kForcedCheckpointFrames) return SQLITE_OK;
-    const char *file = sqlite3_db_filename(db, zDb);
-    if (file != nullptr && *file != '\0') {
-        WalCheckpointer::notifyWalCommit(QString::fromUtf8(file), nFrame);
+    muzaiten::native::SqliteErrorCapture::record(message);
+    if (error != nullptr) {
+        *error = fromUtf8(message);
     }
-    return SQLITE_OK;
-}
 }
 
-ErrorCapture::ErrorCapture() : m_previous(std::exchange(activeErrors, this)) {}
-ErrorCapture::~ErrorCapture() { activeErrors = m_previous; }
-void ErrorCapture::record(const QString &message)
+} // namespace
+
+bool exec(muzaiten::native::SqliteDb &db, std::string_view sql, QString *error)
 {
-    if (activeErrors != nullptr && activeErrors->m_error.isEmpty())
-        activeErrors->m_error = message;
+    auto res = db.exec(sql);
+    if (!res) {
+        recordError(res.error(), error);
+        return false;
+    }
+    return true;
 }
 
-bool Query::checked(bool ok)
+bool exec(muzaiten::native::SqliteDb &db, const QString &sql, QString *error)
 {
-    if (!ok && lastError().isValid())
-        ErrorCapture::record(lastError().text());
-    return ok;
+    return exec(db, toUtf8(sql), error);
 }
-bool Query::prepare(const QString &sql) { return checked(QSqlQuery::prepare(sql)); }
-bool Query::exec() { return checked(QSqlQuery::exec()); }
-bool Query::exec(const QString &sql) { return checked(QSqlQuery::exec(sql)); }
-bool Query::next() { return checked(QSqlQuery::next()); }
-bool Query::execBatch(BatchExecutionMode mode) { return checked(QSqlQuery::execBatch(mode)); }
 
+std::optional<muzaiten::native::SqliteStmt> prepare(const muzaiten::native::SqliteDb &db,
+                                                    std::string_view sql,
+                                                    QString *error)
+{
+    auto res = db.prepare(sql);
+    if (!res) {
+        recordError(res.error(), error);
+        return std::nullopt;
+    }
+    return std::move(*res);
+}
 
-Savepoint::Savepoint(QSqlDatabase database, QString *error, Lock lock)
-    : m_database(std::move(database))
-    , m_name(QStringLiteral("sp_") + QUuid::createUuid().toString(QUuid::Id128))
+std::optional<muzaiten::native::SqliteStmt> prepare(const muzaiten::native::SqliteDb &db,
+                                                    const QString &sql,
+                                                    QString *error)
+{
+    return prepare(db, toUtf8(sql), error);
+}
+
+bool step(muzaiten::native::SqliteStmt &stmt, QString *error)
+{
+    auto res = stmt.step();
+    if (!res) {
+        recordError(res.error(), error);
+        return false;
+    }
+    return *res;
+}
+
+bool stepChecked(muzaiten::native::SqliteStmt &stmt, bool *hadError, QString *error)
+{
+    auto res = stmt.step();
+    if (!res) {
+        recordError(res.error(), error);
+        if (hadError != nullptr) *hadError = true;
+        return false;
+    }
+    return *res;
+}
+
+bool execStmt(muzaiten::native::SqliteStmt &stmt, QString *error)
+{
+    auto res = stmt.exec();
+    if (!res) {
+        recordError(res.error(), error);
+        return false;
+    }
+    return true;
+}
+
+Savepoint::Savepoint(muzaiten::native::SqliteDb &database, QString *error, Lock lock)
+    : m_database(database)
+    , m_name("sp_" + QUuid::createUuid().toString(QUuid::Id128).toStdString())
     , m_error(error)
 {
     if (lock == Lock::Immediate) {
-        SqlUtil::Query begin(m_database);
-        if (!begin.exec(QStringLiteral("BEGIN IMMEDIATE"))) {
-            if (m_error != nullptr) *m_error = begin.lastError().text();
+        if (!exec(m_database, "BEGIN IMMEDIATE;", m_error)) {
             return;
         }
         m_outerTransaction = true;
     }
-    SqlUtil::Query query(m_database);
-    m_active = query.exec(QStringLiteral("SAVEPOINT ") + m_name);
-    if (!m_active) {
-        if (m_error != nullptr) *m_error = query.lastError().text();
-        if (m_outerTransaction) {
-            SqlUtil::Query rollback(m_database);
-            rollback.exec(QStringLiteral("ROLLBACK"));
-            m_outerTransaction = false;
-        }
+    m_active = exec(m_database, "SAVEPOINT " + m_name + ";", m_error);
+    if (!m_active && m_outerTransaction) {
+        (void)m_database.exec("ROLLBACK;");
+        m_outerTransaction = false;
     }
 }
 
 Savepoint::~Savepoint()
 {
-    if (m_active) {
-        SqlUtil::Query query(m_database);
-        query.exec(QStringLiteral("ROLLBACK TO ") + m_name);
-        query.exec(QStringLiteral("RELEASE ") + m_name);
+    if (m_active && m_database.isOpen()) {
+        (void)m_database.exec("ROLLBACK TO " + m_name + ";");
+        (void)m_database.exec("RELEASE " + m_name + ";");
     }
-    if (m_outerTransaction) {
-        SqlUtil::Query query(m_database);
-        query.exec(QStringLiteral("ROLLBACK"));
+    if (m_outerTransaction && m_database.isOpen()) {
+        (void)m_database.exec("ROLLBACK;");
     }
 }
 
 bool Savepoint::commit()
 {
     if (!m_active) return false;
-    SqlUtil::Query query(m_database);
-    if (!query.exec(QStringLiteral("RELEASE ") + m_name)) {
-        if (m_error != nullptr) *m_error = query.lastError().text();
+    if (!exec(m_database, "RELEASE " + m_name + ";", m_error)) {
         return false;
     }
     m_active = false;
     if (m_outerTransaction) {
-        if (!query.exec(QStringLiteral("COMMIT"))) {
-            if (m_error != nullptr) *m_error = query.lastError().text();
+        if (!exec(m_database, "COMMIT;", m_error)) {
             return false;
         }
         m_outerTransaction = false;
@@ -108,19 +133,15 @@ bool Savepoint::commit()
 bool Savepoint::rollback()
 {
     if (!m_active) return true;
-    SqlUtil::Query query(m_database);
-    if (!query.exec(QStringLiteral("ROLLBACK TO ") + m_name)) {
-        if (m_error != nullptr) *m_error = query.lastError().text();
+    if (!exec(m_database, "ROLLBACK TO " + m_name + ";", m_error)) {
         return false;
     }
-    if (!query.exec(QStringLiteral("RELEASE ") + m_name)) {
-        if (m_error != nullptr) *m_error = query.lastError().text();
+    if (!exec(m_database, "RELEASE " + m_name + ";", m_error)) {
         return false;
     }
     m_active = false;
     if (m_outerTransaction) {
-        if (!query.exec(QStringLiteral("ROLLBACK"))) {
-            if (m_error != nullptr) *m_error = query.lastError().text();
+        if (!exec(m_database, "ROLLBACK;", m_error)) {
             return false;
         }
         m_outerTransaction = false;
@@ -128,71 +149,39 @@ bool Savepoint::rollback()
     return true;
 }
 
-bool validateSchemaVersion(QSqlDatabase database, const QString &table,
+bool validateSchemaVersion(muzaiten::native::SqliteDb &database, const QString &table,
                            const QString &key, int supported, QString *error)
 {
-    SqlUtil::Query query(database);
-    query.prepare(QStringLiteral("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"));
-    query.addBindValue(table);
-    if (!query.exec()) {
-        if (error != nullptr) *error = query.lastError().text();
-        return false;
-    }
-    if (!query.next()) return true;
-    query.finish();
-    query.prepare(key.isEmpty() ? QStringLiteral("SELECT MAX(version) FROM %1").arg(table)
-                                : QStringLiteral("SELECT value FROM %1 WHERE key = ?").arg(table));
-    if (!key.isEmpty()) query.addBindValue(key);
-    if (!query.exec()) {
-        if (error != nullptr) *error = query.lastError().text();
-        return false;
-    }
-    if (!query.next() || query.value(0).isNull()) return true;
-    bool ok = false;
-    const qint64 version = query.value(0).toLongLong(&ok);
-    if (!ok || version < 0 || version > supported) {
-        if (error != nullptr) *error = !ok || version < 0 ? QStringLiteral("Invalid schema version metadata")
-            : QStringLiteral("Unsupported schema version %1 (maximum supported: %2)").arg(version).arg(supported);
+    auto res = database.validateSchemaVersion(toUtf8(table), toUtf8(key), supported);
+    if (!res) {
+        recordError(res.error(), error);
         return false;
     }
     return true;
 }
 
-bool writeWalFrame(QSqlDatabase database, QString *error)
+bool writeWalFrame(muzaiten::native::SqliteDb &database, QString *error)
 {
-    SqlUtil::Query header(database);
-    if (!header.exec(QStringLiteral("PRAGMA user_version")) || !header.next()) {
-        if (error != nullptr) *error = header.lastError().text();
-        return false;
-    }
-    const int userVersion = header.value(0).toInt();
-    header.finish();
-    if (!header.exec(QStringLiteral("PRAGMA user_version = %1").arg(userVersion))) {
-        if (error != nullptr) *error = header.lastError().text();
+    auto res = database.writeWalFrame();
+    if (!res) {
+        recordError(res.error(), error);
         return false;
     }
     return true;
 }
 
-bool disableAutoCheckpoint(QSqlDatabase database, QString *error)
+bool disableAutoCheckpoint(muzaiten::native::SqliteDb &database, QString *error)
 {
-    SqlUtil::Query query(database);
-    if (!query.exec(QStringLiteral("PRAGMA wal_autocheckpoint=0"))) {
-        if (error != nullptr) *error = query.lastError().text();
+    if (!exec(database, "PRAGMA wal_autocheckpoint=0;", error)) {
         return false;
     }
-    QSqlDriver *driver = database.driver();
-    const QVariant handle = driver ? driver->handle() : QVariant();
-    if (!handle.isValid() || std::strcmp(handle.typeName(), "sqlite3*") != 0) {
-        if (error != nullptr) *error = QStringLiteral("SQLite driver handle is unavailable");
+    if (!database.setWalHook([](std::string_view file, int nFrame) {
+            if (nFrame < WalCheckpointer::kForcedCheckpointFrames) return;
+            WalCheckpointer::notifyWalCommit(fromUtf8(file), nFrame);
+        })) {
+        recordError("SQLite connection handle is null", error);
         return false;
     }
-    sqlite3 *sqlite = *static_cast<sqlite3 *const *>(handle.constData());
-    if (sqlite == nullptr) {
-        if (error != nullptr) *error = QStringLiteral("SQLite connection handle is null");
-        return false;
-    }
-    sqlite3_wal_hook(sqlite, &walCommitHook, nullptr);
     return true;
 }
 
@@ -204,31 +193,17 @@ QString likeEscaped(QString value)
     return value;
 }
 
-bool tableHasColumn(QSqlDatabase database, const QString &table, const QString &column)
+bool tableHasColumn(const muzaiten::native::SqliteDb &database, const QString &table, const QString &column)
 {
-    SqlUtil::Query query(database);
-    if (!query.exec(QStringLiteral("PRAGMA table_info(%1)").arg(table))) {
-        return false;
-    }
-    while (query.next()) {
-        if (query.value(1).toString() == column) {
-            return true;
-        }
-    }
-    return false;
+    return database.tableHasColumn(toUtf8(table), toUtf8(column));
 }
 
-bool ensureColumn(QSqlDatabase database, const QString &table, const QString &column,
+bool ensureColumn(muzaiten::native::SqliteDb &database, const QString &table, const QString &column,
                   const QString &definition, QString *error)
 {
-    if (tableHasColumn(database, table, column)) {
-        return true;
-    }
-    SqlUtil::Query query(database);
-    if (!query.exec(QStringLiteral("ALTER TABLE %1 ADD COLUMN %2").arg(table, definition))) {
-        if (error != nullptr) {
-            *error = query.lastError().text();
-        }
+    auto res = database.ensureColumn(toUtf8(table), toUtf8(column), toUtf8(definition));
+    if (!res) {
+        recordError(res.error(), error);
         return false;
     }
     return true;

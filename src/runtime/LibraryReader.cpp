@@ -9,7 +9,7 @@
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
-#include "db/SqlUtil.h"
+#include "native/SqliteDb.h"
 #include "core/MetadataBlob.h"
 #include "domain/CoreStore.h"
 #include "domain/PortableReadBarrier.h"
@@ -530,14 +530,11 @@ Async::RequestId LibraryReader::enqueue(QObject *context, Async::Revision revisi
     return m_impl->workers.submit(context, revision,
         [work = std::move(work), catalogue = m_catalogue](ReadStores &owned) {
             owned.openLegacy();
-            SqlUtil::ErrorCapture failures;
             muzaiten::native::SqliteErrorCapture nativeFailures;
             Stores stores{owned.library, owned.playlists, *owned.history, owned.featureStore(),
                 owned.paths.selectedHistory.get(), owned.delivery.get(), catalogue.get(), &owned.core,
                 [&owned] { return owned.ensureDelivery(); }};
             work(stores);
-            if (!failures.error().isEmpty())
-                throw AsyncStoreFault(Async::classifyStorageMessage(failures.error(), QStringLiteral("library_read")));
             if (!nativeFailures.error().empty())
                 throw AsyncStoreFault(Async::classifyStorageMessage(QString::fromStdString(nativeFailures.error()), QStringLiteral("library_read")));
         }, [this, done = std::move(done)](Async::RequestId id, Async::Revision rev,
@@ -3054,7 +3051,7 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
                 if (!owned.library.beginTransaction())
                     throw AsyncStoreRejection(Async::classifyStorageMessage(owned.library.lastError(), QStringLiteral("track_flags")));
                 const auto rollback = qScopeGuard([&] { owned.library.rollbackTransaction(); });
-                SqlUtil::ErrorCapture errors;
+                muzaiten::native::SqliteErrorCapture errors;
                 for (const auto &track : tracks) {
                     if (cancelled()) return;
                     if (track.path.isEmpty() || value->contains(track.path)) continue;
@@ -3062,8 +3059,8 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
                     value->insert(track.path, {owned.library.trackFlag(track.path, Database::TrackFlag::NeverRadio),
                         owned.library.trackFlag(track.path, Database::TrackFlag::NoLearn)});
                 }
-                if (!errors.error().isEmpty())
-                    throw AsyncStoreRejection(Async::classifyStorageMessage(errors.error(), QStringLiteral("track_flags")));
+                if (!errors.error().empty())
+                    throw AsyncStoreRejection(Async::classifyStorageMessage(QString::fromStdString(errors.error()), QStringLiteral("track_flags")));
                 return;
             }
 

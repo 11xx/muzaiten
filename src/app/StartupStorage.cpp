@@ -6,16 +6,13 @@
 #include "app/LegacySource.h"
 #include "db/SqlUtil.h"
 #include "features/FeatureStore.h"
+#include "native/SqliteDb.h"
 
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QMap>
 #include <QSet>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
-#include <QUuid>
 
 #include <algorithm>
 #include <optional>
@@ -108,42 +105,55 @@ QString inspectStore(const StorageProbe &store, const QString &scratchParent, bo
         *openedFeatures = FeatureStore::openInspected(store.path, &error);
         return error;
     }
-    const QString connection = QStringLiteral("startup-inspect-") + QUuid::createUuid().toString(QUuid::Id128);
     QString error;
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-        db.setDatabaseName(store.path);
-        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=1000"));
-        if (!db.open()) {
-            error = db.lastError().text();
-        } else {
-            QSqlQuery query(db);
-            if (!query.exec(QStringLiteral("SELECT name FROM sqlite_master WHERE type = 'table'"))) {
-                error = query.lastError().text();
-            } else {
-                QSet<QString> tables;
-                while (query.next()) tables.insert(query.value(0).toString());
-                query.finish();
-                if (!store.versionTable.isEmpty()) SqlUtil::validateSchemaVersion(db, store.versionTable, store.versionKey, store.version, &error);
-                if (store.name == QStringLiteral("artwork") && error.isEmpty()) {
-                    if (!query.exec(QStringLiteral("PRAGMA user_version")) || !query.next()) error = query.lastError().text();
-                    else if (query.value(0).toInt() > 1) error = QStringLiteral("Unsupported artwork cache schema version: %1").arg(query.value(0).toInt());
-                    query.finish();
-                }
-                const QMap<QString, QPair<QString, QString>> probes{
-                    {QStringLiteral("artwork"), {QStringLiteral("artwork_blobs"), QStringLiteral("cache_key, data")}},
-                    {QStringLiteral("features"), {QStringLiteral("files"), QStringLiteral("path, status")}},
-                };
-                const auto probe = probes.value(store.name);
-                if (error.isEmpty() && !tables.isEmpty()) {
-                    if (!tables.contains(probe.first)) error = QStringLiteral("Unrecognized database schema");
-                    else if (!query.exec(QStringLiteral("SELECT %1 FROM %2 LIMIT 0").arg(probe.second, probe.first))) error = query.lastError().text();
+    muzaiten::native::SqliteOpenOptions opts;
+    opts.readOnly = true;
+    opts.createIfMissing = false;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 1000;
+    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(store.path), opts);
+    if (!opened) {
+        error = SqlUtil::fromUtf8(opened.error());
+    } else {
+        auto &db = *opened;
+        QSet<QString> tables;
+        if (auto stmt = SqlUtil::prepare(db, "SELECT name FROM sqlite_master WHERE type = 'table';", &error)) {
+            bool hadError = false;
+            while (SqlUtil::stepChecked(*stmt, &hadError, &error)) {
+                tables.insert(SqlUtil::columnString(*stmt, 0));
+            }
+        }
+        if (error.isEmpty()) {
+            if (!store.versionTable.isEmpty()) {
+                (void)SqlUtil::validateSchemaVersion(db, store.versionTable, store.versionKey, store.version, &error);
+            }
+            if (store.name == QStringLiteral("artwork") && error.isEmpty()) {
+                if (auto uv = SqlUtil::prepare(db, "PRAGMA user_version;", &error)) {
+                    bool hadError = false;
+                    if (!SqlUtil::stepChecked(*uv, &hadError, &error)) {
+                        if (error.isEmpty()) error = QStringLiteral("Could not read artwork cache schema version");
+                    } else if (uv->columnInt(0) > 1) {
+                        error = QStringLiteral("Unsupported artwork cache schema version: %1").arg(uv->columnInt(0));
+                    }
                 }
             }
-            db.close();
+            const QMap<QString, QPair<QString, QString>> probes{
+                {QStringLiteral("artwork"), {QStringLiteral("artwork_blobs"), QStringLiteral("cache_key, data")}},
+                {QStringLiteral("features"), {QStringLiteral("files"), QStringLiteral("path, status")}},
+            };
+            const auto probe = probes.value(store.name);
+            if (error.isEmpty() && !tables.isEmpty()) {
+                if (!tables.contains(probe.first)) {
+                    error = QStringLiteral("Unrecognized database schema");
+                } else {
+                    (void)SqlUtil::exec(db, QStringLiteral("SELECT %1 FROM %2 LIMIT 0").arg(probe.second, probe.first), &error);
+                }
+            }
         }
+        db.close();
     }
-    QSqlDatabase::removeDatabase(connection);
     return error;
 }
 

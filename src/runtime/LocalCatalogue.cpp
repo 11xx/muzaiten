@@ -9,7 +9,7 @@
 
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "native/SqliteDb.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TypeId.h"
@@ -225,10 +225,10 @@ QString representablePath(std::string_view native)
 
 std::optional<std::vector<std::string>> configuredLocalRoots(const Database &library, const QString &directory)
 {
-    SqlUtil::ErrorCapture failures;
+    muzaiten::native::SqliteErrorCapture failures;
     const auto configured = library.localExplorerScope(directory);
-    if (!failures.error().isEmpty())
-        throw AsyncStoreRejection(Async::classifyStorageMessage(failures.error(), QStringLiteral("local_roots")));
+    if (!failures.error().empty())
+        throw AsyncStoreRejection(Async::classifyStorageMessage(QString::fromStdString(failures.error()), QStringLiteral("local_roots")));
     if (!configured) return std::nullopt;
 
     std::vector<std::string> enabled;

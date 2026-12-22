@@ -1,6 +1,7 @@
 #include "core/MediaRef.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
+#include "db/SqlUtil.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionManifest.h"
 #include "extensions/ExtensionProcess.h"
@@ -19,8 +20,6 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QSignalSpy>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
@@ -250,21 +249,18 @@ public:
     {
         const QString path = QDir(extensionState(id)).filePath(QStringLiteral("accepted.sqlite"));
         if (!QFileInfo::exists(path)) return 0;
-        const QString connection = QUuid::createUuid().toString(QUuid::Id128);
         qint64 count = -1;
-        {
-            auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            db.setDatabaseName(path);
-            db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=100"));
-            if (db.open()) {
-                QSqlQuery query(db);
-                const QString sql = receipts ? QStringLiteral("SELECT COUNT(*) FROM receipts")
-                                             : QStringLiteral("SELECT COUNT(*) FROM accepted");
-                if (query.exec(sql) && query.next()) count = query.value(0).toLongLong();
+        muzaiten::native::SqliteOpenOptions opts;
+        opts.readOnly = true;
+        opts.createIfMissing = false;
+        opts.walMode = false;
+        opts.busyTimeoutMs = 100;
+        if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
+            if (auto query = db->prepare(receipts ? "SELECT COUNT(*) FROM receipts"
+                                                  : "SELECT COUNT(*) FROM accepted")) {
+                if (auto row = query->step(); row && *row) count = query->columnInt64(0);
             }
-            db.close();
         }
-        QSqlDatabase::removeDatabase(connection);
         return count;
     }
 
@@ -273,20 +269,20 @@ public:
         QVector<qint64> seqs;
         const QString path = QDir(extensionState(id)).filePath(QStringLiteral("accepted.sqlite"));
         if (!QFileInfo::exists(path)) return seqs;
-        const QString connection = QUuid::createUuid().toString(QUuid::Id128);
-        {
-            auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            db.setDatabaseName(path);
-            db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=100"));
-            if (db.open()) {
-                QSqlQuery query(db);
-                if (query.exec(QStringLiteral("SELECT seq FROM receipts ORDER BY rowid"))) {
-                    while (query.next()) seqs.append(query.value(0).toLongLong());
+        muzaiten::native::SqliteOpenOptions opts;
+        opts.readOnly = true;
+        opts.createIfMissing = false;
+        opts.walMode = false;
+        opts.busyTimeoutMs = 100;
+        if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
+            if (auto query = db->prepare("SELECT seq FROM receipts ORDER BY rowid")) {
+                while (true) {
+                    auto row = query->step();
+                    if (!row || !*row) break;
+                    seqs.append(query->columnInt64(0));
                 }
             }
-            db.close();
         }
-        QSqlDatabase::removeDatabase(connection);
         return seqs;
     }
 

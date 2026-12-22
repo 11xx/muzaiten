@@ -5,7 +5,7 @@
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
-#include "db/SqlUtil.h"
+#include "native/SqliteDb.h"
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QUuid>
@@ -89,15 +89,10 @@ public:
         bool accepted = false;
         bool sqlFault = false;
         try {
-            SqlUtil::ErrorCapture failures;
             muzaiten::native::SqliteErrorCapture nativeFailures;
             LibraryWriter::Stores written{library, playlists, history, delivery.get()};
             accepted = batch(written, error);
-            if (!failures.error().isEmpty()) {
-                error = failures.error();
-                accepted = false;
-                sqlFault = true;
-            } else if (!nativeFailures.error().empty()) {
+            if (!nativeFailures.error().empty()) {
                 error = QString::fromStdString(nativeFailures.error());
                 accepted = false;
                 sqlFault = true;

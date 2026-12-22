@@ -6,6 +6,7 @@
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
+#include "db/SqlUtil.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
@@ -42,8 +43,6 @@
 #include <QScopeGuard>
 #include <QSemaphore>
 #include <QSignalSpy>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include "NativeTestSockets.h"
 #include <QTemporaryDir>
 #include <QThreadPool>
@@ -52,6 +51,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <sqlite3.h>
 #include <csignal>
 #include <memory>
 #include <optional>
@@ -256,21 +256,56 @@ bool touchFile(const QString &path, QByteArrayView data = {})
 
 QVariant outboxQuery(const QString &path, const QString &statement, const QVariantList &arguments = {})
 {
-    const auto connection = QUuid::createUuid().toString(QUuid::Id128);
     QVariant result;
-    {
-        auto db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connection);
-        db.setDatabaseName(path);
-        db.setConnectOptions(u"QSQLITE_BUSY_TIMEOUT=500"_s);
-        if (db.open()) {
-            QSqlQuery query(db);
-            if (query.prepare(statement)) {
-                for (const auto &argument : arguments) query.addBindValue(argument);
-                if (query.exec()) result = query.next() ? query.value(0) : QVariant(true);
+    muzaiten::native::SqliteOpenOptions opts;
+    opts.busyTimeoutMs = 500;
+    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
+        if (auto query = db->prepare(SqlUtil::toUtf8(statement))) {
+            int index = 1;
+            for (const auto &argument : arguments) {
+                if (!argument.isValid() || argument.isNull()) {
+                    query->bindNull(index);
+                } else if (argument.metaType().id() == QMetaType::QByteArray) {
+                    SqlUtil::bindBlob(*query, index, argument.toByteArray());
+                } else if (argument.metaType().id() == QMetaType::Int
+                           || argument.metaType().id() == QMetaType::LongLong
+                           || argument.metaType().id() == QMetaType::UInt
+                           || argument.metaType().id() == QMetaType::ULongLong
+                           || argument.metaType().id() == QMetaType::Bool) {
+                    query->bind(index, argument.toLongLong());
+                } else if (argument.metaType().id() == QMetaType::Double
+                           || argument.metaType().id() == QMetaType::Float) {
+                    query->bind(index, argument.toDouble());
+                } else {
+                    SqlUtil::bindText(*query, index, argument.toString());
+                }
+                ++index;
+            }
+            if (auto row = query->step(); row.has_value()) {
+                if (*row) {
+                    switch (sqlite3_column_type(query->raw(), 0)) {
+                    case SQLITE_INTEGER:
+                        result = QVariant::fromValue<qint64>(query->columnInt64(0));
+                        break;
+                    case SQLITE_FLOAT:
+                        result = query->columnDouble(0);
+                        break;
+                    case SQLITE_BLOB:
+                        result = SqlUtil::columnBytes(*query, 0);
+                        break;
+                    case SQLITE_TEXT:
+                        result = SqlUtil::columnString(*query, 0);
+                        break;
+                    default:
+                        result = QVariant();
+                        break;
+                    }
+                } else {
+                    result = QVariant(true);
+                }
             }
         }
     }
-    QSqlDatabase::removeDatabase(connection);
     return result;
 }
 
@@ -501,24 +536,23 @@ struct HostFixture {
     QVector<QJsonObject> outboxEvents(const QString &id, bool unackedOnly = false) const
     {
         QVector<QJsonObject> rows;
-        const QString connName = QUuid::createUuid().toString(QUuid::Id128);
-        {
-            auto db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connName);
-            db.setDatabaseName(paths.outboxPath);
-            db.setConnectOptions(u"QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=500"_s);
-            if (db.open()) {
-                QSqlQuery q(db);
-                q.prepare(unackedOnly
-                    ? u"SELECT payload FROM events WHERE extension_id=? AND acked_ms IS NULL ORDER BY seq"_s
-                    : u"SELECT payload FROM events WHERE extension_id=? ORDER BY seq"_s);
-                q.addBindValue(id);
-                if (q.exec()) {
-                    while (q.next()) rows.append(QJsonDocument::fromJson(q.value(0).toByteArray()).object());
+        muzaiten::native::SqliteOpenOptions opts;
+        opts.readOnly = true;
+        opts.createIfMissing = false;
+        opts.walMode = false;
+        opts.busyTimeoutMs = 500;
+        if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(paths.outboxPath), opts)) {
+            if (auto q = db->prepare(unackedOnly
+                    ? "SELECT payload FROM events WHERE extension_id=? AND acked_ms IS NULL ORDER BY seq"
+                    : "SELECT payload FROM events WHERE extension_id=? ORDER BY seq")) {
+                SqlUtil::bindText(*q, 1, id);
+                while (true) {
+                    auto row = q->step();
+                    if (!row || !*row) break;
+                    rows.append(QJsonDocument::fromJson(SqlUtil::columnBytes(*q, 0)).object());
                 }
             }
-            db.close();
         }
-        QSqlDatabase::removeDatabase(connName);
         return rows;
     }
 };

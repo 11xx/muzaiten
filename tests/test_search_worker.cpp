@@ -1,6 +1,7 @@
 #include "StoreFixtureFile.h"
 #include "app/AppPaths.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "search/IndexCache.h"
 #include "search/SearchWorker.h"
 
@@ -9,8 +10,6 @@
 #include <QFile>
 #include <QSemaphore>
 #include <QSignalSpy>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QtTest>
@@ -616,17 +615,10 @@ private slots:
         // Corrupt search_mpd_state with a negative revision and a 32-character nonhex token.
         m_db.reset();
         {
-            const QString rawConn = QStringLiteral("mpd-repair-corrupt");
-            {
-                QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawConn);
-                raw.setDatabaseName(dbPath());
-                QVERIFY(raw.open());
-                QSqlQuery q(raw);
-                QVERIFY(q.exec(QStringLiteral(
-                    "UPDATE search_mpd_state SET revision=-5, revision_token='zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' WHERE singleton=1")));
-                raw.close();
-            }
-            QSqlDatabase::removeDatabase(rawConn);
+            auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath()));
+            QVERIFY(raw.has_value());
+            QVERIFY(raw->exec(
+                "UPDATE search_mpd_state SET revision=-5, revision_token='zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' WHERE singleton=1").has_value());
         }
         m_db = std::make_unique<Database>(QStringLiteral("mpd-repair-reopen-1"));
         QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
@@ -640,16 +632,9 @@ private slots:
         const QString beforeDropToken = repaired.revisionToken;
         m_db.reset();
         {
-            const QString rawConn = QStringLiteral("mpd-repair-drop-trigger");
-            {
-                QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawConn);
-                raw.setDatabaseName(dbPath());
-                QVERIFY(raw.open());
-                QSqlQuery q(raw);
-                QVERIFY(q.exec(QStringLiteral("DROP TRIGGER search_revision_mpd_content_update")));
-                raw.close();
-            }
-            QSqlDatabase::removeDatabase(rawConn);
+            auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath()));
+            QVERIFY(raw.has_value());
+            QVERIFY(raw->exec("DROP TRIGGER search_revision_mpd_content_update").has_value());
         }
         m_db = std::make_unique<Database>(QStringLiteral("mpd-repair-reopen-2"));
         QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
@@ -663,18 +648,11 @@ private slots:
         const QString beforeOverflowToken = refreshed.revisionToken;
         m_db.reset();
         {
-            const QString rawConn = QStringLiteral("mpd-repair-overflow");
-            {
-                QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawConn);
-                raw.setDatabaseName(dbPath());
-                QVERIFY(raw.open());
-                QSqlQuery q(raw);
-                QVERIFY(q.exec(QStringLiteral(
-                    "UPDATE search_mpd_state SET revision=9223372036854775807 WHERE singleton=1")));
-                QVERIFY(q.exec(QStringLiteral("DROP TRIGGER search_revision_mpd_content_update")));
-                raw.close();
-            }
-            QSqlDatabase::removeDatabase(rawConn);
+            auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath()));
+            QVERIFY(raw.has_value());
+            QVERIFY(raw->exec(
+                "UPDATE search_mpd_state SET revision=9223372036854775807 WHERE singleton=1").has_value());
+            QVERIFY(raw->exec("DROP TRIGGER search_revision_mpd_content_update").has_value());
         }
         m_db = std::make_unique<Database>(QStringLiteral("mpd-repair-reopen-3"));
         QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));

@@ -1,12 +1,12 @@
 #pragma once
 
+#include "native/SqliteDb.h"
+
 #include <QByteArray>
 #include <QHash>
 #include <QList>
 #include <QObject>
 #include <QPointer>
-#include <QSqlDatabase>
-#include <QSqlError>
 #include <QString>
 #include <QUuid>
 
@@ -135,6 +135,13 @@ private slots:
                           quint64 generation);
 
 private:
+    struct SqlError {
+        int code = 0;
+        QString text;
+        bool isValid() const { return !text.isEmpty() || code != 0; }
+        bool isBusy() const { return muzaiten::native::isBusyErrorCode(code); }
+    };
+
     struct CachedBlob {
         int width = 0;
         int height = 0;
@@ -150,14 +157,14 @@ private:
     // *freedRows and *freedBytes report what was deleted, and *freedBySize
     // the covers and bytes per width.
     bool evict(qint64 rows, qint64 bytes, const QString &protectedKey, qint64 maxVictims, qint64 *freedRows,
-               qint64 *freedBytes, QHash<int, ArtworkSizing::SizeSample> *freedBySize, QSqlError *error);
+               qint64 *freedBytes, QHash<int, ArtworkSizing::SizeSample> *freedBySize, SqlError *error);
     void start();
     // Loads retention totals, size samples, access ordinal and data_version
     // within the caller's active SQLite transaction.
-    bool loadLedgerState(QSqlError *error);
+    bool loadLedgerState(SqlError *error);
     // Reloads ledger state inside the caller's active transaction when another
     // connection committed since the last sync.
-    bool syncLedgerInTransaction(QSqlError *error);
+    bool syncLedgerInTransaction(SqlError *error);
     // Refreshes ledger state outside a write lock when another connection
     // committed since the last sync.
     bool refreshLedgerIfChanged();
@@ -169,18 +176,18 @@ private:
     void emitUsageIfChanged();
     ArtworkCacheUsage usage() const;
     // Writes buffered hit recency inside the caller's transaction.
-    bool writePendingAccess(QSqlError *error);
+    bool writePendingAccess(SqlError *error);
     void flushPendingAccess();
     // Returns true when a reader kept the WAL from being reset.
     bool checkpoint();
     void scheduleMaintenance(int delayMs = 0);
     void maintainStorage();
     // Opens a write transaction that holds the write lock from its start.
-    bool beginWrite(QSqlError *error);
+    bool beginWrite(SqlError *error);
     // A busy database is retried on a later worker turn; any other error
     // disables persistence for the run.
-    void writeFailed(const QSqlError &error);
-    void initializationFailed(const QSqlError &error);
+    void writeFailed(const SqlError &error);
+    void initializationFailed(const SqlError &error);
     void retryPendingAdmissions();
     void disablePersistence(const QString &error);
     bool canWrite() const;
@@ -188,9 +195,8 @@ private:
 
     QString m_dbPath;
     std::optional<std::pair<quint64, quint64>> m_cacheFileIdentity;
-    QString m_connectionName;
     QThread *m_thread = nullptr;
-    QSqlDatabase m_db;
+    muzaiten::native::SqliteDb m_db;
     QString m_error;
     bool m_persistent = false;
     bool m_maintenanceScheduled = false;

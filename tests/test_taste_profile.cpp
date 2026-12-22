@@ -3,6 +3,7 @@
 #include "core/FoldKey.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "features/FeatureStore.h"
 #include "indexer/DspVersion.h"
 #include "reco/RadioFilters.h"
@@ -19,8 +20,6 @@
 #include <QProcessEnvironment>
 #include <QRandomGenerator>
 #include <QRegularExpression>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -239,20 +238,22 @@ bool TasteProfileTest::fixture(const QString &root, bool source)
     if (!library.open(root + QStringLiteral("/data/library.sqlite"))) {
         return false;
     }
-    const QString connection = QStringLiteral("taste-scalars");
     bool ok = true;
     {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-        db.setDatabaseName(root + QStringLiteral("/data/features.sqlite"));
-        ok = db.open();
-        QSqlQuery query(db);
-        for (const QString &sql : {
-            QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"),
-            QStringLiteral("INSERT INTO meta VALUES('schema_version', '1')"),
-            QStringLiteral("CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER)"),
-            QStringLiteral("CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness REAL, energy REAL, brightness REAL, extractor TEXT, version TEXT)")}) {
-            ok = ok && query.exec(sql);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(root + QStringLiteral("/data/features.sqlite")));
+        ok = db.has_value();
+        if (ok) {
+            for (const char *sql : {
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)",
+                "INSERT INTO meta VALUES('schema_version', '1')",
+                "CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER)",
+                "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness REAL, energy REAL, brightness REAL, extractor TEXT, version TEXT)"}) {
+                ok = ok && db->exec(sql).has_value();
+            }
         }
+        auto insFile = ok ? db->prepare("INSERT INTO files VALUES(?, ?)") : std::unexpected(std::string("closed"));
+        auto insFeat = ok ? db->prepare("INSERT INTO features VALUES(?, ?, -12, ?, 0.5, 'fixture', ?)") : std::unexpected(std::string("closed"));
+        ok = ok && insFile.has_value() && insFeat.has_value();
         const int total = source ? 77 : 200;
         for (int i = 0; ok && i < total; ++i) {
             const bool jazz = source ? i < 61 : i % 5 == 0;
@@ -262,27 +263,23 @@ bool TasteProfileTest::fixture(const QString &root, bool source)
                 root + QStringLiteral("/synthetic/%1.flac").arg(i, 4, 10, QLatin1Char('0')), genre,
                 source && i == 76 ? QStringLiteral("1971") : jazz ? QStringLiteral("1987") : QStringLiteral("2005"), i);
             ok = library.upsertTrack(track);
-            query.prepare(QStringLiteral("INSERT INTO files VALUES(?, ?)"));
-            query.addBindValue(track.path);
-            query.addBindValue(i + 1);
-            ok = ok && query.exec();
-            query.prepare(QStringLiteral("INSERT INTO features VALUES(?, ?, -12, ?, 0.5, 'fixture', ?)"));
-            query.addBindValue(i + 1);
-            query.addBindValue(jazz ? 100.0 + i % 9 : 170.0 + i % 9);
-            query.addBindValue(jazz ? 0.35 + i % 9 * 0.01 : 0.8 + i % 9 * 0.01);
-            query.addBindValue(QLatin1String(Dsp::kDspVersion));
-            ok = ok && query.exec();
+            insFile->resetAndClear();
+            SqlUtil::bindText(*insFile, 1, track.path);
+            insFile->bind(2, i + 1);
+            ok = ok && insFile->exec().has_value();
+            insFeat->resetAndClear();
+            insFeat->bind(1, i + 1);
+            insFeat->bind(2, jazz ? 100.0 + i % 9 : 170.0 + i % 9);
+            insFeat->bind(3, jazz ? 0.35 + i % 9 * 0.01 : 0.8 + i % 9 * 0.01);
+            insFeat->bind(4, std::string_view(Dsp::kDspVersion));
+            ok = ok && insFeat->exec().has_value();
         }
-        db.close();
         QDir().mkpath(root + QStringLiteral("/state"));
-        db.setDatabaseName(root + QStringLiteral("/state/state.sqlite"));
-        ok = ok && db.open();
-        QSqlQuery state(db);
-        ok = ok && state.exec(QStringLiteral("CREATE TABLE fixture_state(value TEXT)"));
-        ok = ok && state.exec(QStringLiteral("INSERT INTO fixture_state VALUES('synthetic state sentinel')"));
-        db.close();
+        auto stateDb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(root + QStringLiteral("/state/state.sqlite")));
+        ok = ok && stateDb.has_value()
+            && stateDb->exec("CREATE TABLE fixture_state(value TEXT)").has_value()
+            && stateDb->exec("INSERT INTO fixture_state VALUES('synthetic state sentinel')").has_value();
     }
-    QSqlDatabase::removeDatabase(connection);
     if (source) {
         ok = ok && library.setGenreAlias(QStringLiteral("Bebop"), QStringLiteral("Jazz"));
     }
@@ -503,17 +500,10 @@ void TasteProfileTest::libraryScope()
 
     const QString outdated = root + QStringLiteral("/outdated.sqlite");
     {
-        const QString connection = QStringLiteral("taste-scope-outdated");
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            db.setDatabaseName(outdated);
-            QVERIFY(db.open());
-            QSqlQuery query(db);
-            QVERIFY(query.exec(QStringLiteral("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY)")));
-            QVERIFY(query.exec(QStringLiteral("INSERT INTO schema_migrations VALUES(1)")));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connection);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(outdated));
+        QVERIFY(db.has_value());
+        QVERIFY(db->exec("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY)").has_value());
+        QVERIFY(db->exec("INSERT INTO schema_migrations VALUES(1)").has_value());
     }
     const QByteArray outdatedBefore = readFile(outdated);
     QVERIFY(!TasteProfiles::fromLibrary(StoreFixtureFile::at(outdated), {}, true, false, &profile, &error));

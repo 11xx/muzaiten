@@ -1,6 +1,7 @@
 #include "db/WalCheckpointer.h"
 #include "db/SqlUtil.h"
 #include "core/ThreadGuard.h"
+#include "native/SqliteDb.h"
 
 #include <QFileInfo>
 #include <QFileSystemWatcher>
@@ -8,10 +9,7 @@
 #include <QMetaObject>
 #include <QObject>
 #include <QPointer>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QTimer>
-#include <QVariant>
 
 #include <algorithm>
 #include <condition_variable>
@@ -38,7 +36,6 @@ struct WatchSlot {
     bool stopped = false;
     WalCheckpointWorker *worker = nullptr;
     QThread *workerThread = nullptr;
-    QString connectionName;
 };
 
 struct WatchRegistry {
@@ -113,34 +110,50 @@ public:
 
     bool watch(const QString &path)
     {
+        using muzaiten::native::SqliteDb;
+        using muzaiten::native::SqliteOpenOptions;
         Watched watched;
-        watched.connectionName = QStringLiteral("muzaiten-wal-checkpoint-%1-%2")
-                                     .arg(reinterpret_cast<quintptr>(this))
-                                     .arg(m_watched.size());
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), watched.connectionName);
-        db.setDatabaseName(path);
-        bool ready = db.open();
+        SqliteOpenOptions opts;
+        opts.readOnly = false;
+        opts.createIfMissing = true;
+        opts.walMode = false;
+        opts.foreignKeys = false;
+        opts.synchronousNormal = false;
+        // No busy timeout: a checkpoint never waits, and a WAL restart
+        // that finds a writer leaves the restart to that writer.
+        opts.busyTimeoutMs = 0;
+        auto opened = SqliteDb::open(SqlUtil::fsPath(path), opts);
+        bool ready = opened.has_value();
         if (ready) {
-            QSqlQuery query(db);
-            // No busy timeout: a checkpoint never waits, and a WAL restart
-            // that finds a writer leaves the restart to that writer.
-            ready = query.exec(QStringLiteral("PRAGMA busy_timeout=0"))
-                && query.exec(QStringLiteral("PRAGMA synchronous=NORMAL"))
+            watched.db = std::move(*opened);
+            ready = watched.db.exec("PRAGMA busy_timeout=0;").has_value()
+                && watched.db.exec("PRAGMA synchronous=NORMAL;").has_value()
                 // A restart committed here truncates the WAL to its new frames.
-                && query.exec(QStringLiteral("PRAGMA journal_size_limit=0"))
-                && query.exec(QStringLiteral("PRAGMA journal_mode")) && query.next()
-                && query.value(0).toString().compare(QLatin1String("wal"), Qt::CaseInsensitive) == 0;
-            query.finish();
-            if (ready && query.exec(QStringLiteral("PRAGMA page_size")) && query.next()) {
-                watched.frameBytes = query.value(0).toLongLong() + 24;
+                && watched.db.exec("PRAGMA journal_size_limit=0;").has_value();
+            if (ready) {
+                auto jm = watched.db.prepare("PRAGMA journal_mode;");
+                if (!jm) {
+                    ready = false;
+                } else {
+                    auto row = jm->step();
+                    ready = row.has_value() && *row
+                        && SqlUtil::columnString(*jm, 0).compare(QLatin1String("wal"), Qt::CaseInsensitive) == 0;
+                }
+            }
+            if (ready) {
+                auto ps = watched.db.prepare("PRAGMA page_size;");
+                if (ps) {
+                    auto row = ps->step();
+                    if (row.has_value() && *row) {
+                        watched.frameBytes = ps->columnInt64(0) + 24;
+                    }
+                }
             }
             ready = ready && watched.frameBytes > 24;
         }
-        const std::optional<qint64> version = ready ? dataVersion(db) : std::nullopt;
+        const std::optional<qint64> version = ready ? dataVersion(watched.db) : std::nullopt;
         if (!version) {
-            db.close();
-            db = QSqlDatabase();
-            QSqlDatabase::removeDatabase(watched.connectionName);
+            watched.db.close();
             return false;
         }
         watched.canonicalPath = canonicalDbPath(path);
@@ -149,7 +162,6 @@ public:
         watched.slot = std::make_shared<WatchSlot>();
         watched.slot->worker = this;
         watched.slot->workerThread = QThread::currentThread();
-        watched.slot->connectionName = watched.connectionName;
         registerWatchSlot(watched.canonicalPath, watched.slot);
         const QString walPath = watched.walPath;
         const QString parentDir = QFileInfo(walPath).absolutePath();
@@ -206,7 +218,7 @@ public:
         if (m_idleTimerActive) m_idleTimerActive->store(false, std::memory_order_release);
         delete m_retryTimer;
         m_retryTimer = nullptr;
-        for (const Watched &watched : m_watched) {
+        for (Watched &watched : m_watched) {
             unregisterWatchSlot(watched.canonicalPath, watched.slot);
             if (watched.slot) {
                 std::lock_guard lock(watched.slot->mutex);
@@ -215,11 +227,7 @@ public:
                 watched.slot->worker = nullptr;
                 watched.slot->cv.notify_all();
             }
-            {
-                QSqlDatabase db = QSqlDatabase::database(watched.connectionName, false);
-                db.close();
-            }
-            QSqlDatabase::removeDatabase(watched.connectionName);
+            watched.db.close();
         }
         m_watched.clear();
     }
@@ -234,7 +242,7 @@ private:
     };
 
     struct Watched {
-        QString connectionName;
+        muzaiten::native::SqliteDb db;
         QString canonicalPath;
         QString walPath;
         qint64 frameBytes = 0;
@@ -251,20 +259,19 @@ private:
 
     CheckpointResult runCheckpointForSlot(const std::shared_ptr<WatchSlot> &slot, bool fromPoll)
     {
-        QSqlDatabase db = QSqlDatabase::database(slot->connectionName, false);
-        if (!db.isOpen()) return {};
-        const CheckpointResult res = checkpoint(db);
-        QString canonicalPath;
+        Watched *target = nullptr;
         for (Watched &watched : m_watched) {
             if (watched.slot == slot) {
-                canonicalPath = watched.canonicalPath;
-                if (const std::optional<qint64> version = dataVersion(db)) {
-                    watched.dataVersion = *version;
-                }
+                target = &watched;
                 break;
             }
         }
-        if (!canonicalPath.isEmpty()) invokeAfterCheckpointHook(canonicalPath, fromPoll);
+        if (target == nullptr || !target->db.isOpen()) return {};
+        const CheckpointResult res = checkpoint(target->db);
+        if (const std::optional<qint64> version = dataVersion(target->db)) {
+            target->dataVersion = *version;
+        }
+        if (!target->canonicalPath.isEmpty()) invokeAfterCheckpointHook(target->canonicalPath, fromPoll);
         return res;
     }
 
@@ -340,11 +347,13 @@ private:
         }
     }
 
-    static std::optional<qint64> dataVersion(const QSqlDatabase &db)
+    static std::optional<qint64> dataVersion(const muzaiten::native::SqliteDb &db)
     {
-        QSqlQuery query(db);
-        if (!query.exec(QStringLiteral("PRAGMA data_version")) || !query.next()) return std::nullopt;
-        return query.value(0).toLongLong();
+        auto stmt = db.prepare("PRAGMA data_version;");
+        if (!stmt) return std::nullopt;
+        auto row = stmt->step();
+        if (!row || !*row) return std::nullopt;
+        return stmt->columnInt64(0);
     }
 
     static qint64 walFrames(const Watched &watched)
@@ -408,8 +417,8 @@ private:
             // until the next restart here truncates the file.
             const qint64 frames = walFrames(watched);
             if (frames < WalCheckpointer::kIdleCheckpointFrames) continue;
-            const QSqlDatabase db = QSqlDatabase::database(watched.connectionName, false);
-            const std::optional<qint64> version = dataVersion(db);
+            if (!watched.db.isOpen()) continue;
+            const std::optional<qint64> version = dataVersion(watched.db);
             if (!version) continue;
             const bool paused = *version == watched.dataVersion;
             watched.dataVersion = *version;
@@ -419,8 +428,8 @@ private:
                     std::lock_guard lock(watched.slot->mutex);
                     epochBefore = watched.slot->requestedEpoch;
                 }
-                const CheckpointResult res = checkpoint(db);
-                if (const std::optional<qint64> updatedVersion = dataVersion(db)) {
+                const CheckpointResult res = checkpoint(watched.db);
+                if (const std::optional<qint64> updatedVersion = dataVersion(watched.db)) {
                     watched.dataVersion = *updatedVersion;
                 }
                 invokeAfterCheckpointHook(watched.canonicalPath, /*fromPoll=*/true);
@@ -433,23 +442,26 @@ private:
         checkAndArmIdlePoll();
     }
 
-    static CheckpointResult checkpoint(QSqlDatabase db)
+    static CheckpointResult checkpoint(muzaiten::native::SqliteDb &db)
     {
         CheckpointResult res;
-        QSqlQuery query(db);
-        if (!query.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)")) || !query.next()) return res;
-        res.executed = true;
-        res.busy = query.value(0).toInt() != 0;
-        res.logFrames = query.value(1).toInt();
-        res.checkpointedFrames = query.value(2).toInt();
+        {
+            auto stmt = db.prepare("PRAGMA wal_checkpoint(PASSIVE);");
+            if (!stmt) return res;
+            auto row = stmt->step();
+            if (!row || !*row) return res;
+            res.executed = true;
+            res.busy = stmt->columnInt(0) != 0;
+            res.logFrames = stmt->columnInt(1);
+            res.checkpointedFrames = stmt->columnInt(2);
+        }
         const bool complete = !res.busy && res.logFrames >= 0 && res.checkpointedFrames >= res.logFrames;
-        query.finish();
         // A writer that holds the lock restarts the WAL itself.
-        if (!complete || res.logFrames <= 1 || !query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return res;
-        if (SqlUtil::writeWalFrame(db, nullptr) && db.commit()) {
+        if (!complete || res.logFrames <= 1 || !db.exec("BEGIN IMMEDIATE;")) return res;
+        if (SqlUtil::writeWalFrame(db, nullptr) && db.exec("COMMIT;")) {
             res.restarted = true;
         } else {
-            db.rollback();
+            (void)db.exec("ROLLBACK;");
         }
         return res;
     }

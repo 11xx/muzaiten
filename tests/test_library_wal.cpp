@@ -5,6 +5,7 @@
 #include "app/AppCore.h"
 #include "RuntimeFixture.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "db/WalCheckpointer.h"
 #include "playback/PlaybackBackend.h"
 #include "scanner/ScanDelivery.h"
@@ -15,10 +16,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcessEnvironment>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
-#include <QSqlRecord>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUuid>
@@ -130,19 +127,14 @@ bool releasedWithin(const ScanDelivery &delivery, int released, int ms)
 
 int ratingCount(const QString &path)
 {
-    const QString name = QStringLiteral("library-ratings-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
     int count = -1;
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-        db.setDatabaseName(path);
-        QSqlQuery query(db);
-        if (db.open() && query.exec(QStringLiteral("SELECT COUNT(*) FROM user_track_ratings")) && query.next()) {
-            count = query.value(0).toInt();
+    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path))) {
+        if (auto query = db->prepare("SELECT COUNT(*) FROM user_track_ratings")) {
+            if (auto row = query->step(); row && *row) {
+                count = query->columnInt(0);
+            }
         }
-        query.finish();
-        db.close();
     }
-    QSqlDatabase::removeDatabase(name);
     return count;
 }
 
@@ -150,40 +142,39 @@ int ratingCount(const QString &path)
 // that hold the time of the write.
 QStringList libraryRows(const QString &path, const QString &root)
 {
-    const QString name = QStringLiteral("library-rows-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
     QStringList rows;
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-        db.setDatabaseName(path);
-        if (db.open()) {
-            QSqlQuery query(db);
-            const QStringList statements{
-                QStringLiteral("SELECT * FROM tracks ORDER BY path"),
-                QStringLiteral("SELECT * FROM artists ORDER BY id"),
-                QStringLiteral("SELECT * FROM albums ORDER BY id"),
-                QStringLiteral("SELECT track_path, rating_0_100 FROM user_track_ratings ORDER BY track_path"),
-            };
-            for (const QString &statement : statements) {
-                if (!query.exec(statement)) {
-                    rows.append(query.lastError().text());
-                    continue;
-                }
-                const QSqlRecord record = query.record();
-                while (query.next()) {
-                    QStringList row;
-                    for (int column = 0; column < record.count(); ++column) {
-                        const QString field = record.fieldName(column);
-                        if (field == QLatin1String("scanned_at") || field == QLatin1String("updated_at")) continue;
-                        row.append(field + QLatin1Char('=') + query.value(column).toString().replace(root, QStringLiteral("<root>")));
-                    }
-                    rows.append(row.join(QLatin1Char('|')));
-                }
+    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path))) {
+        const std::array<const char *, 4> statements{
+            "SELECT * FROM tracks ORDER BY path",
+            "SELECT * FROM artists ORDER BY id",
+            "SELECT * FROM albums ORDER BY id",
+            "SELECT track_path, rating_0_100 FROM user_track_ratings ORDER BY track_path",
+        };
+        for (const char *statement : statements) {
+            auto query = db->prepare(statement);
+            if (!query) {
+                rows.append(SqlUtil::fromUtf8(query.error()));
+                continue;
             }
-            query.finish();
-            db.close();
+            const int columnCount = query->columnCount();
+            while (true) {
+                auto stepRes = query->step();
+                if (!stepRes) {
+                    rows.append(SqlUtil::fromUtf8(stepRes.error()));
+                    break;
+                }
+                if (!*stepRes) break;
+                QStringList row;
+                for (int column = 0; column < columnCount; ++column) {
+                    const std::string_view field = query->columnName(column);
+                    if (field == "scanned_at" || field == "updated_at") continue;
+                    row.append(SqlUtil::fromUtf8(field) + QLatin1Char('=')
+                               + SqlUtil::columnString(*query, column).replace(root, QStringLiteral("<root>")));
+                }
+                rows.append(row.join(QLatin1Char('|')));
+            }
         }
     }
-    QSqlDatabase::removeDatabase(name);
     return rows;
 }
 
@@ -269,17 +260,14 @@ void LibraryWalTest::windowConnectionOpensWithAFrameAndHandsItsCheckpointsOff()
     const std::optional<WalHeader> opened = walHeader(path);
     QVERIFY2(opened.has_value() && opened->frames >= 1, "the open must leave a WAL frame behind");
 
-    QSqlDatabase window;
-    for (const QString &name : QSqlDatabase::connectionNames()) {
-        if (!name.startsWith(QLatin1String("main-"))) continue;
-        const QSqlDatabase connection = QSqlDatabase::database(name, false);
-        if (connection.databaseName() == path) window = connection;
+    QVERIFY(core.database()->sqliteDb().isOpen());
+    {
+        auto pragma = core.database()->sqliteDb().prepare("PRAGMA wal_autocheckpoint");
+        QVERIFY(pragma.has_value());
+        auto row = pragma->step();
+        QVERIFY(row.has_value() && *row);
+        QCOMPARE(pragma->columnInt(0), 0);
     }
-    QVERIFY(window.isOpen());
-    QSqlQuery pragma(window);
-    QVERIFY(pragma.exec(QStringLiteral("PRAGMA wal_autocheckpoint")) && pragma.next());
-    QCOMPARE(pragma.value(0).toInt(), 0);
-    pragma.finish();
 
     for (int i = 0; i < 600; ++i) QVERIFY(core.database()->setUserTrackRating(trackPath(root.path(), i), 60));
     // Restarted by the checkpointer, which truncates the file at its restart; a
@@ -304,36 +292,30 @@ void LibraryWalTest::passiveCheckpointDuringAnotherCountsNothingCheckpointed()
 
     // A FULL checkpoint holds the checkpoint lock while it waits for a reader
     // that still reads an older snapshot.
-    const QString readerName = QStringLiteral("library-wal-reader");
     std::optional<WalHeader> written;
     Database::WalCheckpoint probe;
     {
-        QSqlDatabase reader = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), readerName);
-        reader.setDatabaseName(path);
-        QVERIFY(reader.open());
-        QSqlQuery pin(reader);
-        QVERIFY(pin.exec(QStringLiteral("BEGIN")));
-        QVERIFY(pin.exec(QStringLiteral("SELECT COUNT(*) FROM user_track_ratings")) && pin.next());
+        auto reader = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+        QVERIFY(reader.has_value());
+        QVERIFY(reader->exec("BEGIN").has_value());
+        {
+            auto pin = reader->prepare("SELECT COUNT(*) FROM user_track_ratings");
+            QVERIFY(pin.has_value());
+            auto r = pin->step();
+            QVERIFY(r.has_value() && *r);
+        }
         for (int i = 100; i < 200; ++i) QVERIFY(writer.setUserTrackRating(trackPath(dir.path(), i), 40));
         written = walHeader(path);
         QVERIFY(written.has_value() && written->frames > 0);
 
         std::atomic_bool checkpointing = false;
         std::thread full([&path, &checkpointing] {
-            const QString name = QStringLiteral("library-wal-full");
-            {
-                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-                db.setDatabaseName(path);
-                db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=1500"));
-                if (db.open()) {
-                    QSqlQuery query(db);
-                    checkpointing = true;
-                    query.exec(QStringLiteral("PRAGMA wal_checkpoint(FULL)"));
-                    query.finish();
-                }
-                db.close();
+            muzaiten::native::SqliteOpenOptions opts;
+            opts.busyTimeoutMs = 1500;
+            if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
+                checkpointing = true;
+                (void)db->exec("PRAGMA wal_checkpoint(FULL)");
             }
-            QSqlDatabase::removeDatabase(name);
         });
         QElapsedTimer started;
         started.start();
@@ -341,11 +323,8 @@ void LibraryWalTest::passiveCheckpointDuringAnotherCountsNothingCheckpointed()
         QThread::msleep(200);
         probe = writer.checkpointWalPassive();
         full.join();
-        pin.finish();
-        QVERIFY(pin.exec(QStringLiteral("COMMIT")));
-        reader.close();
+        QVERIFY(reader->exec("COMMIT").has_value());
     }
-    QSqlDatabase::removeDatabase(readerName);
 
     QVERIFY(probe.ok);
     QVERIFY(probe.busy);

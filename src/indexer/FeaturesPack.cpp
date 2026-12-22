@@ -1,9 +1,11 @@
 #include "indexer/FeaturesPack.h"
 
 #include "app/StoreGeneration.h"
+#include "db/SqlUtil.h"
 #include "features/FeatureStoreLock.h"
 #include "fs/FilePublish.h"
 #include "indexer/DspVersion.h"
+#include "native/SqliteDb.h"
 
 #include <QDir>
 #include <QFile>
@@ -12,13 +14,8 @@
 #include <QJsonDocument>
 #include <QLockFile>
 #include <QSet>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QStringDecoder>
 #include <QTextStream>
-#include <QUuid>
-#include <QVariant>
 
 #include <cmath>
 
@@ -221,33 +218,55 @@ QList<QJsonObject> readPack(const QString &path)
 class Connection final {
 public:
     explicit Connection(const QString &path)
-        : name(QUuid::createUuid().toString(QUuid::WithoutBraces))
-        , db(QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name))
+        : m_path(path)
     {
-        db.setDatabaseName(path);
     }
     ~Connection()
     {
         db.close();
-        db = QSqlDatabase();
-        QSqlDatabase::removeDatabase(name);
     }
     void open(bool readOnly)
     {
-        db.setConnectOptions(readOnly ? QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000")
-                                     : QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
-        if (!db.open()) {
-            fail(4, QStringLiteral("Could not open feature store: %1").arg(db.lastError().text()));
+        db.close();
+        muzaiten::native::SqliteOpenOptions opts;
+        opts.readOnly = readOnly;
+        opts.createIfMissing = !readOnly;
+        opts.walMode = false;
+        opts.foreignKeys = false;
+        opts.synchronousNormal = false;
+        opts.busyTimeoutMs = 5000;
+        auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(m_path), opts);
+        if (!opened) {
+            fail(4, QStringLiteral("Could not open feature store: %1").arg(SqlUtil::fromUtf8(opened.error())));
         }
+        db = std::move(*opened);
     }
-    QString name;
-    QSqlDatabase db;
+    QString m_path;
+    muzaiten::native::SqliteDb db;
 };
 
-void execute(QSqlQuery &query)
+muzaiten::native::SqliteStmt prepareOrFail(const muzaiten::native::SqliteDb &db, const QString &sql)
 {
-    if (!query.exec()) {
-        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(query.lastError().text()));
+    auto stmt = db.prepare(SqlUtil::toUtf8(sql));
+    if (!stmt) {
+        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(SqlUtil::fromUtf8(stmt.error())));
+    }
+    return std::move(*stmt);
+}
+
+bool stepOrFail(muzaiten::native::SqliteStmt &stmt)
+{
+    auto row = stmt.step();
+    if (!row) {
+        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(SqlUtil::fromUtf8(row.error())));
+    }
+    return *row;
+}
+
+void execOrFail(muzaiten::native::SqliteStmt &stmt)
+{
+    if (auto res = stmt.exec(); !res) {
+        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(SqlUtil::fromUtf8(res.error())));
     }
 }
 
@@ -263,16 +282,13 @@ struct Group {
     QJsonObject record;
 };
 
-QList<Group> loadGroups(QSqlDatabase db)
+QList<Group> loadGroups(const muzaiten::native::SqliteDb &db)
 {
-    QSqlQuery schema(db);
-    schema.prepare(QStringLiteral("SELECT value FROM meta WHERE key = 'schema_version'"));
-    execute(schema);
-    if (!schema.next() || schema.value(0).toString() != QLatin1String("5")) {
+    auto schema = prepareOrFail(db, QStringLiteral("SELECT value FROM meta WHERE key = 'schema_version'"));
+    if (!stepOrFail(schema) || SqlUtil::columnString(schema, 0) != QLatin1String("5")) {
         fail(2, QStringLiteral("Feature packs require schema 5; run refresh with this binary first."));
     }
-    QSqlQuery query(db);
-    query.prepare(QStringLiteral(
+    auto query = prepareOrFail(db, QStringLiteral(
         "SELECT r.content_group_id, f.decode_hash, feat.version = ?, ff.path IS NOT NULL, ff.extractor, ff.version, %1 "
         "FROM (SELECT content_group_id, MIN(path) AS path FROM files "
         "      WHERE status = 'ok' AND content_group_id IS NOT NULL GROUP BY content_group_id) r "
@@ -280,27 +296,26 @@ QList<Group> loadGroups(QSqlDatabase db)
         "LEFT JOIN features feat ON feat.content_group_id = r.content_group_id "
         "LEFT JOIN file_features ff ON ff.path = r.path "
         "ORDER BY f.decode_hash, r.content_group_id").arg(QStringLiteral("ff.") + scalarKeys.join(QStringLiteral(", ff."))));
-    query.addBindValue(QString::fromLatin1(Dsp::kDspVersion));
-    execute(query);
+    query.bind(1, std::string_view(Dsp::kDspVersion));
     QList<Group> groups;
-    while (query.next()) {
-        const QString hash = query.value(1).toString();
+    while (stepOrFail(query)) {
+        const QString hash = SqlUtil::columnString(query, 1);
         bool valid = validHash(hash);
         QJsonObject scalars;
         for (qsizetype i = 0; i < scalarKeys.size(); ++i) {
-            const QVariant value = query.value(static_cast<int>(i) + 6);
+            const int col = static_cast<int>(i) + 6;
             QJsonValue scalar(QJsonValue::Null);
-            if (!value.isNull()) {
+            if (!query.columnIsNull(col)) {
                 bool ok = false;
-                const double number = value.toDouble(&ok);
+                const double number = SqlUtil::columnString(query, col).toDouble(&ok);
                 scalar = ok ? QJsonValue(number) : QJsonValue(QJsonValue::Undefined);
             }
             valid = valid && validScalar(scalarKeys.at(i), scalar);
             scalars.insert(scalarKeys.at(i), scalar);
         }
-        groups.append(Group{query.value(0).toLongLong(), hash, query.value(2).toBool(), query.value(3).toBool(), valid,
-            {{QStringLiteral("decode_hash"), hash}, {QStringLiteral("extractor"), query.value(4).toString()},
-             {QStringLiteral("version"), query.value(5).toString()}, {QStringLiteral("scalars"), scalars}}});
+        groups.append(Group{query.columnInt64(0), hash, query.columnInt(2) != 0, query.columnInt(3) != 0, valid,
+            {{QStringLiteral("decode_hash"), hash}, {QStringLiteral("extractor"), SqlUtil::columnString(query, 4)},
+             {QStringLiteral("version"), SqlUtil::columnString(query, 5)}, {QStringLiteral("scalars"), scalars}}});
     }
     return groups;
 }
@@ -342,53 +357,57 @@ void writePack(const QString &path, const QList<QJsonObject> &records, bool repl
     }
 }
 
-void adopt(QSqlDatabase db, const QList<QPair<qint64, QJsonObject>> &rows)
+void adopt(muzaiten::native::SqliteDb &db, const QList<QPair<qint64, QJsonObject>> &rows)
 {
-    if (!db.transaction()) {
+    auto tx = muzaiten::native::SqliteTransaction::begin(db, muzaiten::native::SqliteTransaction::Mode::Deferred);
+    if (!tx) {
         fail(4, QStringLiteral("Could not begin feature pack import."));
     }
-    try {
-        QStringList updates;
-        for (const QString &key : scalarKeys) {
-            updates.append(key + QStringLiteral(" = excluded.") + key);
+    QStringList updates;
+    for (const QString &key : scalarKeys) {
+        updates.append(key + QStringLiteral(" = excluded.") + key);
+    }
+    const bool recordSource = db.hasTable("analysis_scalar_adoptions");
+    std::optional<muzaiten::native::SqliteStmt> source;
+    if (recordSource) {
+        source.emplace(prepareOrFail(db, QStringLiteral(
+            "INSERT OR REPLACE INTO analysis_scalar_adoptions(content_group_id, path, file_version)"
+            " SELECT f.content_group_id, f.path, s.file_version FROM files f"
+            " JOIN analysis_file_sources s ON s.path = f.path"
+            " WHERE f.content_group_id = ? AND f.decode_hash = ? AND f.status = 'ok'"
+            " AND f.path = (SELECT MIN(path) FROM files WHERE content_group_id = f.content_group_id AND status = 'ok')")));
+    }
+    auto query = prepareOrFail(db, QStringLiteral(
+        "INSERT INTO features(content_group_id, %1, extractor, version) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(content_group_id) DO UPDATE SET %2, extractor = excluded.extractor, version = excluded.version")
+        .arg(scalarKeys.join(QStringLiteral(", ")), updates.join(QStringLiteral(", "))));
+    for (const auto &row : rows) {
+        query.resetAndClear();
+        query.bind(1, row.first);
+        const QJsonObject scalars = row.second.value(QStringLiteral("scalars")).toObject();
+        for (qsizetype i = 0; i < scalarKeys.size(); ++i) {
+            const QJsonValue value = scalars.value(scalarKeys.at(i));
+            const int bindIdx = static_cast<int>(i) + 2;
+            if (value.isNull()) {
+                query.bindNull(bindIdx);
+            } else {
+                query.bind(bindIdx, value.toDouble());
+            }
         }
-        const bool recordSource = db.tables().contains(QStringLiteral("analysis_scalar_adoptions"));
-        QSqlQuery source(db), query(db);
+        SqlUtil::bindText(query, 11, row.second.value(QStringLiteral("extractor")).toString());
+        SqlUtil::bindText(query, 12, row.second.value(QStringLiteral("version")).toString());
+        execOrFail(query);
         if (recordSource) {
-            source.prepare(QStringLiteral(
-                "INSERT OR REPLACE INTO analysis_scalar_adoptions(content_group_id, path, file_version)"
-                " SELECT f.content_group_id, f.path, s.file_version FROM files f"
-                " JOIN analysis_file_sources s ON s.path = f.path"
-                " WHERE f.content_group_id = ? AND f.decode_hash = ? AND f.status = 'ok'"
-                " AND f.path = (SELECT MIN(path) FROM files WHERE content_group_id = f.content_group_id AND status = 'ok')"));
+            source->resetAndClear();
+            source->bind(1, row.first);
+            SqlUtil::bindText(*source, 2, row.second.value(QStringLiteral("decode_hash")).toString());
+            execOrFail(*source);
         }
-        query.prepare(QStringLiteral(
-            "INSERT INTO features(content_group_id, %1, extractor, version) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(content_group_id) DO UPDATE SET %2, extractor = excluded.extractor, version = excluded.version")
-            .arg(scalarKeys.join(QStringLiteral(", ")), updates.join(QStringLiteral(", "))));
-        for (const auto &row : rows) {
-            query.bindValue(0, row.first);
-            const QJsonObject scalars = row.second.value(QStringLiteral("scalars")).toObject();
-            for (qsizetype i = 0; i < scalarKeys.size(); ++i) {
-                const QJsonValue value = scalars.value(scalarKeys.at(i));
-                query.bindValue(static_cast<int>(i) + 1, value.isNull() ? QVariant() : QVariant(value.toDouble()));
-            }
-            query.bindValue(10, row.second.value(QStringLiteral("extractor")).toString());
-            query.bindValue(11, row.second.value(QStringLiteral("version")).toString());
-            execute(query);
-            if (recordSource) {
-                source.bindValue(0, row.first);
-                source.bindValue(1, row.second.value(QStringLiteral("decode_hash")).toString());
-                execute(source);
-            }
-        }
-        if (!db.commit()) {
-            fail(4, QStringLiteral("Could not commit feature pack import."));
-        }
-    } catch (...) {
-        db.rollback();
-        throw;
+    }
+    source.reset();
+    if (!tx->commit()) {
+        fail(4, QStringLiteral("Could not commit feature pack import."));
     }
 }
 
@@ -541,21 +560,20 @@ QJsonObject run(QStringList arguments)
         report.insert(QStringLiteral("records"), incoming.size());
         report.insert(QStringLiteral("destination_groups"), groups.size());
         report.insert(QStringLiteral("destination_unmatched_groups"), groups.size() - matchingGroups.size());
-        QSqlQuery files(connection.db);
-        files.prepare(QStringLiteral("SELECT decode_hash FROM files"));
-        execute(files);
-        int fileCount = 0;
-        int unmatchedFiles = 0;
-        while (files.next()) {
-            ++fileCount;
-            if (!compatibleHashes.contains(files.value(0).toString())) {
-                ++unmatchedFiles;
+        {
+            auto files = prepareOrFail(connection.db, QStringLiteral("SELECT decode_hash FROM files"));
+            int fileCount = 0;
+            int unmatchedFiles = 0;
+            while (stepOrFail(files)) {
+                ++fileCount;
+                if (!compatibleHashes.contains(SqlUtil::columnString(files, 0))) {
+                    ++unmatchedFiles;
+                }
             }
+            report.insert(QStringLiteral("destination_files"), fileCount);
+            report.insert(QStringLiteral("destination_unmatched_files"), unmatchedFiles);
         }
-        report.insert(QStringLiteral("destination_files"), fileCount);
-        report.insert(QStringLiteral("destination_unmatched_files"), unmatchedFiles);
         if (!dryRun && !rows.isEmpty()) {
-            files.finish();
             connection.db.close();
             connection.open(false);
             adopt(connection.db, rows);

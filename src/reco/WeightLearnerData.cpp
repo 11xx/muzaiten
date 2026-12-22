@@ -1,5 +1,7 @@
 #include "reco/WeightLearnerData.h"
 
+#include "db/SqlUtil.h"
+#include "native/SqliteDb.h"
 #include "reco/TrackScorer.h"
 #include "reco/RadioHistory.h"
 
@@ -9,10 +11,6 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
-#include <QUuid>
 
 #include <algorithm>
 #include <cmath>
@@ -135,7 +133,7 @@ bool appendSample(const QString &weightsJson,
 
 } // namespace
 
-LoadResult loadSamples(const QSqlDatabase &history)
+LoadResult loadSamples(const muzaiten::native::SqliteDb &history)
 {
     LoadResult result;
     if (!history.isOpen()) {
@@ -143,32 +141,42 @@ LoadResult loadSamples(const QSqlDatabase &history)
         return result;
     }
 
-    QSqlQuery plays(history);
-    plays.prepare(QString::fromLatin1(kPlayJoinSql));
-    plays.addBindValue(kJoinWindowSecs);
-    if (!plays.exec()) {
-        result.error = plays.lastError().text();
+    auto plays = history.prepare(kPlayJoinSql);
+    if (!plays) {
+        result.error = SqlUtil::fromUtf8(plays.error());
         return result;
     }
-    while (plays.next()) {
-        const bool earlySkip = isEarlySkip(plays.value(2).toString(),
-                                           plays.value(3).toLongLong(),
-                                           plays.value(4).toLongLong());
-        if (appendSample(plays.value(0).toString(), plays.value(1).toString(), earlySkip, 1.0, result)) {
+    plays->bind(1, kJoinWindowSecs);
+    while (true) {
+        auto row = plays->step();
+        if (!row) {
+            result.error = SqlUtil::fromUtf8(row.error());
+            return result;
+        }
+        if (!*row) break;
+        const bool earlySkip = isEarlySkip(SqlUtil::columnString(*plays, 2),
+                                           plays->columnInt64(3),
+                                           plays->columnInt64(4));
+        if (appendSample(SqlUtil::columnString(*plays, 0), SqlUtil::columnString(*plays, 1), earlySkip, 1.0, result)) {
             ++result.playSamples;
         }
     }
 
-    QSqlQuery removals(history);
-    removals.prepare(QString::fromLatin1(kRemovalJoinSql));
-    removals.addBindValue(kJoinWindowSecs);
-    removals.addBindValue(kJoinWindowSecs);
-    if (!removals.exec()) {
-        result.error = removals.lastError().text();
+    auto removals = history.prepare(kRemovalJoinSql);
+    if (!removals) {
+        result.error = SqlUtil::fromUtf8(removals.error());
         return result;
     }
-    while (removals.next()) {
-        if (appendSample(removals.value(0).toString(), removals.value(1).toString(), true, kRemovalWeight, result)) {
+    removals->bind(1, kJoinWindowSecs);
+    removals->bind(2, kJoinWindowSecs);
+    while (true) {
+        auto row = removals->step();
+        if (!row) {
+            result.error = SqlUtil::fromUtf8(row.error());
+            return result;
+        }
+        if (!*row) break;
+        if (appendSample(SqlUtil::columnString(*removals, 0), SqlUtil::columnString(*removals, 1), true, kRemovalWeight, result)) {
             ++result.removalSamples;
         }
     }
@@ -238,21 +246,20 @@ LoadResult loadSamplesFromFile(const StoreFile &file)
 {
     const QString &path = file.path();
     LoadResult result;
-    const QString connectionName =
-        QStringLiteral("muzaiten-radio-learn-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    QSqlDatabase history = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-    history.setDatabaseName(path);
-    if (!history.open()) {
-        result.error = history.lastError().text();
-        history = QSqlDatabase();
-        QSqlDatabase::removeDatabase(connectionName);
+    muzaiten::native::SqliteOpenOptions opts;
+    opts.readOnly = false;
+    opts.createIfMissing = true;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 5000;
+    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts);
+    if (!opened) {
+        result.error = SqlUtil::fromUtf8(opened.error());
         return result;
     }
-
-    result = loadSamples(history);
-    history.close();
-    history = QSqlDatabase();
-    QSqlDatabase::removeDatabase(connectionName);
+    result = loadSamples(*opened);
+    opened->close();
     return result;
 }
 

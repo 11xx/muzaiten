@@ -78,7 +78,7 @@ check_pie_supported()
 
 option(BUILD_TESTING "Build the verification suite" OFF)
 include(CTest)
-find_package(Qt6 6.11 REQUIRED COMPONENTS Core Sql)
+find_package(Qt6 6.11 REQUIRED COMPONENTS Core)
 if(BUILD_TESTING)
     find_package(Qt6 6.11 REQUIRED COMPONENTS Test)
 endif()
@@ -863,23 +863,23 @@ set_source_files_properties(src/search/fold/FoldData.cpp PROPERTIES OBJECT_DEPEN
 add_library(muzaiten_search STATIC ${MUZAITEN_SEARCH_SOURCES} ${MUZAITEN_FOLD_GENERATED})
 muzaiten_configure_library(muzaiten_search)
 muzaiten_use_qt_pch(muzaiten_search)
-target_link_libraries(muzaiten_search PUBLIC muzaiten_core Qt6::Core PRIVATE Qt6::Sql)
+target_link_libraries(muzaiten_search PUBLIC muzaiten_core Qt6::Core)
 
 add_library(muzaiten_sql STATIC ${MUZAITEN_SQL_SOURCES})
 muzaiten_configure_library(muzaiten_sql)
 muzaiten_use_qt_pch(muzaiten_sql)
-target_link_libraries(muzaiten_sql PUBLIC Qt6::Core Qt6::Sql PRIVATE ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(muzaiten_sql PUBLIC muzaiten_native Qt6::Core PRIVATE ${MUZAITEN_SQLITE_TARGET})
 
 add_library(muzaiten_db STATIC ${MUZAITEN_DB_SOURCES})
 set_target_properties(muzaiten_db PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_db)
 muzaiten_use_qt_pch(muzaiten_db)
-target_link_libraries(muzaiten_db PUBLIC muzaiten_core muzaiten_search muzaiten_sql Qt6::Core Qt6::Sql)
+target_link_libraries(muzaiten_db PUBLIC muzaiten_core muzaiten_search muzaiten_sql Qt6::Core)
 
 add_library(muzaiten_features STATIC ${MUZAITEN_FEATURES_SOURCES})
 muzaiten_configure_library(muzaiten_features)
 muzaiten_use_qt_pch(muzaiten_features)
-target_link_libraries(muzaiten_features PUBLIC muzaiten_core Qt6::Core Qt6::Sql PRIVATE muzaiten_sql)
+target_link_libraries(muzaiten_features PUBLIC muzaiten_core muzaiten_native Qt6::Core PRIVATE muzaiten_sql)
 
 add_library(muzaiten_audio_fingerprint STATIC src/features/AudioFingerprint.cpp)
 muzaiten_configure_library(muzaiten_audio_fingerprint)
@@ -894,7 +894,7 @@ target_link_libraries(muzaiten_authority PUBLIC muzaiten_domain muzaiten_audio_f
 add_library(muzaiten_reco STATIC ${MUZAITEN_RECO_SOURCES})
 muzaiten_configure_library(muzaiten_reco)
 muzaiten_use_qt_pch(muzaiten_reco)
-target_link_libraries(muzaiten_reco PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_catalogue_search muzaiten_db muzaiten_domain muzaiten_features Qt6::Sql PkgConfig::GLIB)
+target_link_libraries(muzaiten_reco PUBLIC muzaiten_core muzaiten_native Qt6::Core PRIVATE muzaiten_catalogue_search muzaiten_db muzaiten_domain muzaiten_features PkgConfig::GLIB)
 
 add_library(muzaiten_scrobble STATIC ${MUZAITEN_SCROBBLE_SOURCES})
 set_target_properties(muzaiten_scrobble PROPERTIES AUTOMOC ON)
@@ -940,7 +940,6 @@ target_link_libraries(muzaiten_scanner PUBLIC
     muzaiten_core
     muzaiten_db
     Qt6::Core
-    Qt6::Sql
     PRIVATE PkgConfig::TAGLIB PkgConfig::GLIB muzaiten_domain muzaiten_musicdata
 )
 
@@ -1039,8 +1038,8 @@ set_target_properties(muzaiten_artwork PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_artwork)
 muzaiten_use_qt_pch(muzaiten_artwork)
 target_link_libraries(muzaiten_artwork
-    PUBLIC muzaiten_core Qt6::Core Qt6::Sql
-    PRIVATE PkgConfig::TAGLIB PNG::PNG JPEG::JPEG
+    PUBLIC muzaiten_core muzaiten_native Qt6::Core
+    PRIVATE muzaiten_sql PkgConfig::TAGLIB PNG::PNG JPEG::JPEG
 )
 if(WEBP_FOUND)
     target_link_libraries(muzaiten_artwork PRIVATE PkgConfig::WEBP)
@@ -1081,7 +1080,7 @@ target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_core muzaiten_audio_fingerprint muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
     muzaiten_mpris muzaiten_native muzaiten_player muzaiten_playback muzaiten_playlist
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
-    Qt6::Core Qt6::Sql
+    Qt6::Core
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
     PRIVATE muzaiten_version muzaiten_lastfm_credentials PkgConfig::SECRET PkgConfig::SODIUM PkgConfig::SYSTEMD
             PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
@@ -1125,7 +1124,7 @@ target_link_libraries(muzaiten PRIVATE
     muzaiten_scrobble
     muzaiten_core
     Qt6::Core
-    Qt6::Sql
+
     PkgConfig::Chromaprint
 )
 

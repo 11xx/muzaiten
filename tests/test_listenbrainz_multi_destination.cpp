@@ -1,4 +1,5 @@
 #include "StoreFixtureFile.h"
+#include "native/SqliteDb.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
 #include "scrobble/ListenBrainzScrobbler.h"
@@ -13,8 +14,6 @@
 #include <QScopeGuard>
 #include <QSemaphore>
 #include <QSignalSpy>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include "NativeTestSockets.h"
 #include <QTemporaryDir>
 #include <QTest>
@@ -760,19 +759,8 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("ack-fail-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+        return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
     // (a) Last.fm paused-resume settlement retains HTTP 200 across temporary
@@ -1129,19 +1117,8 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("raise-ignore-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+        return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
     for (const bool lastfm : {false, true}) {
@@ -1354,35 +1331,16 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("mark-owed-ri-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+        return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
     auto pendingOps = [](const QString &dbPath) {
-        const QString conn = QStringLiteral("mark-owed-ri-ops-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
         int count = -1;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                if (q.exec(QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")) && q.next()) {
-                    count = q.value(0).toInt();
-                }
-                db.close();
+        if (auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString())) {
+            if (auto q = db->prepare("SELECT COUNT(*) FROM scrobble_bridge_pending_op")) {
+                if (auto r = q->step(); r && *r) count = q->columnInt(0);
             }
         }
-        QSqlDatabase::removeDatabase(conn);
         return count;
     };
 
@@ -1486,19 +1444,8 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("mixed-count-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+        return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
     for (const bool lastfm : {false, true}) {
@@ -1683,19 +1630,8 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         R"(</scrobbles></lfm>)");
 
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("lfm-disp-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+        return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
     struct Case {
@@ -1896,22 +1832,14 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
     auto metaValueSql = [](const QString &dbPath, const QString &key) {
-        const QString conn = QStringLiteral("ack-meta-check-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
         QString value;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                if (q.prepare(QStringLiteral(
-                        "SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key=?"))) {
-                    q.addBindValue(key);
-                    if (q.exec() && q.next()) value = q.value(0).toString();
-                }
-                db.close();
+        if (auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString())) {
+            if (auto q = db->prepare(
+                    "SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key=?")) {
+                q->bind(1, key.toStdString());
+                if (auto r = q->step(); r && *r) value = QString::fromStdString(q->columnText(0));
             }
         }
-        QSqlDatabase::removeDatabase(conn);
         return value;
     };
 
@@ -2082,19 +2010,8 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
 void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrelatedBridgedWorker()
 {
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("sparse-worker-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+        return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
     QTemporaryDir dir;
@@ -2184,24 +2101,16 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
     auto metaValueSql = [](const QString &dbPath, bool bridged, const QString &key) {
-        const QString conn = QStringLiteral("fence-meta-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
         QString value;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                const QString sql = bridged
-                    ? QStringLiteral("SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key=?")
-                    : QStringLiteral("SELECT value FROM meta WHERE key=?");
-                if (q.prepare(sql)) {
-                    q.addBindValue(key);
-                    if (q.exec() && q.next()) value = q.value(0).toString();
-                }
-                db.close();
+        if (auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString())) {
+            const char *sql = bridged
+                ? "SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key=?"
+                : "SELECT value FROM meta WHERE key=?";
+            if (auto q = db->prepare(sql)) {
+                q->bind(1, key.toStdString());
+                if (auto r = q->step(); r && *r) value = QString::fromStdString(q->columnText(0));
             }
         }
-        QSqlDatabase::removeDatabase(conn);
         return value;
     };
 
@@ -2342,19 +2251,8 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("receipt-fault-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+        return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
     for (const bool lastfm : {false, true}) {

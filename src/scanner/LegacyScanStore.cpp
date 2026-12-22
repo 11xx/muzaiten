@@ -1,12 +1,11 @@
 #include "scanner/LegacyScanStore.h"
 
 #include "db/Database.h"
+#include "db/SqlUtil.h"
+#include "native/SqliteDb.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
 
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QUuid>
 
 LegacyScanStore::LegacyScanStore(StoreFile library, Database &database, StoreFile playlists)
@@ -28,25 +27,25 @@ void LegacyScanStore::clearPendingFill(std::function<void(bool ok, QString error
     auto runClear = [path = m_library.path(), done = std::move(done)]() mutable {
         bool ok = false;
         QString error;
-        const QString connection = QStringLiteral("legacy-clear-pending-%1")
-            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            db.setDatabaseName(path);
-            db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
-            if (!db.open()) {
-                error = db.lastError().text();
+        muzaiten::native::SqliteOpenOptions opts;
+        opts.readOnly = false;
+        opts.createIfMissing = true;
+        opts.walMode = false;
+        opts.foreignKeys = false;
+        opts.synchronousNormal = false;
+        opts.busyTimeoutMs = 5000;
+        auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts);
+        if (!opened) {
+            error = SqlUtil::fromUtf8(opened.error());
+        } else {
+            auto res = opened->exec("UPDATE tracks SET metadata_scanned = 1 WHERE metadata_scanned = 0 AND missing = 0;");
+            if (!res) {
+                error = SqlUtil::fromUtf8(res.error());
             } else {
-                QSqlQuery query(db);
-                if (!query.exec(QStringLiteral("UPDATE tracks SET metadata_scanned = 1 WHERE metadata_scanned = 0 AND missing = 0"))) {
-                    error = query.lastError().text();
-                } else {
-                    ok = true;
-                }
-                db.close();
+                ok = true;
             }
+            opened->close();
         }
-        QSqlDatabase::removeDatabase(connection);
         if (done) done(ok, error);
     };
     if (m_ingest) {

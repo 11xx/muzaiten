@@ -1,11 +1,11 @@
 #pragma once
 
 #include "core/ScanFile.h"
+#include "native/SqliteDb.h"
 
 #include <QHash>
 #include <QList>
 #include <QPair>
-#include <QSqlDatabase>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -125,10 +125,8 @@ private:
     QHash<qint64, QVector<float>> readEmbeddings(const QList<qint64> &groupIds, bool firstOnly) const;
     bool selectedPathCurrent(const QString &path) const;
 
-    QString m_connectionName;
-    QSqlDatabase m_db;
+    mutable muzaiten::native::SqliteDb m_db;
     int m_schemaVersion = -1;
-    bool m_connectionAdded = false;
     bool m_hasTransaction = false;
     std::shared_ptr<const muzaiten::projections::FeaturesProjection> m_projection;
     struct SelectedPaths {

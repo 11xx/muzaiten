@@ -364,14 +364,20 @@ std::string SqliteStmt::lastError() const
     return msg != nullptr ? std::string(msg) : std::string{};
 }
 
+int SqliteStmt::lastErrorCode() const noexcept
+{
+    return db_ != nullptr ? ::sqlite3_extended_errcode(db_) : SQLITE_MISUSE;
+}
+
 // ---------------------------------------------------------------------------
 // SqliteDb
 // ---------------------------------------------------------------------------
 
 SqliteDb::SqliteDb() noexcept = default;
 
-SqliteDb::SqliteDb(sqlite3 *db) noexcept
+SqliteDb::SqliteDb(sqlite3 *db, std::filesystem::path path) noexcept
     : db_(db)
+    , path_(std::move(path))
 {
 }
 
@@ -382,6 +388,7 @@ SqliteDb::~SqliteDb()
 
 SqliteDb::SqliteDb(SqliteDb &&other) noexcept
     : db_(std::exchange(other.db_, nullptr))
+    , path_(std::move(other.path_))
     , walHook_(std::move(other.walHook_))
 {
 }
@@ -391,6 +398,7 @@ SqliteDb &SqliteDb::operator=(SqliteDb &&other) noexcept
     if (this != &other) {
         close();
         db_ = std::exchange(other.db_, nullptr);
+        path_ = std::move(other.path_);
         walHook_ = std::move(other.walHook_);
     }
     return *this;
@@ -405,6 +413,7 @@ void SqliteDb::close() noexcept
         ::sqlite3_close_v2(db_);
         db_ = nullptr;
     }
+    path_.clear();
     walHook_.reset();
 }
 
@@ -427,6 +436,9 @@ std::expected<SqliteDb, std::string> SqliteDb::openImpl(
     const SqliteOpenOptions &options)
 {
     int flags = SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_EXRESCODE;
+    if (options.openUri) {
+        flags |= SQLITE_OPEN_URI;
+    }
     if (options.readOnly) {
         flags |= SQLITE_OPEN_READONLY;
     } else {
@@ -446,7 +458,7 @@ std::expected<SqliteDb, std::string> SqliteDb::openImpl(
         return std::unexpected(std::move(err));
     }
 
-    SqliteDb db(rawDb);
+    SqliteDb db(rawDb, isMemory ? std::filesystem::path(":memory:") : std::filesystem::path(filename));
 
     if (options.busyTimeoutMs >= 0) {
         ::sqlite3_busy_timeout(db.db_, options.busyTimeoutMs);
@@ -492,7 +504,7 @@ std::expected<void, std::string> SqliteDb::exec(std::string_view sql)
     return {};
 }
 
-std::expected<SqliteStmt, std::string> SqliteDb::prepare(std::string_view sql)
+std::expected<SqliteStmt, std::string> SqliteDb::prepare(std::string_view sql) const
 {
     if (db_ == nullptr) {
         return std::unexpected(std::string("SqliteDb is not open"));
@@ -545,7 +557,20 @@ bool SqliteDb::setWalHook(WalHook hook)
     return true;
 }
 
-bool SqliteDb::tableHasColumn(std::string_view table, std::string_view column)
+bool SqliteDb::hasTable(std::string_view table) const
+{
+    auto stmt = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?;");
+    if (!stmt) {
+        return false;
+    }
+    if (!stmt->bind(1, table)) {
+        return false;
+    }
+    auto row = stmt->step();
+    return row.has_value() && *row;
+}
+
+bool SqliteDb::tableHasColumn(std::string_view table, std::string_view column) const
 {
     auto stmt = prepare("PRAGMA table_info(" + quoteIdent(table) + ");");
     if (!stmt) {

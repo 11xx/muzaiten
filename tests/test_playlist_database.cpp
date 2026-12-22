@@ -1,9 +1,8 @@
 #include "db/PlaylistDatabase.h"
+#include "db/SqlUtil.h"
 
 #include <QFile>
 #include <QFileInfo>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QtEndian>
 #include <QtTest>
@@ -197,24 +196,20 @@ void TestPlaylistDatabase::candidatesRoundTripAndV1Migration()
     // Build a v1-shaped database (no candidates column) to exercise the ALTER
     // path in migrate(), not just the fresh CREATE.
     {
-        QSqlDatabase v1 = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("pl-test-v1"));
-        v1.setDatabaseName(dbPath);
-        QVERIFY(v1.open());
-        QSqlQuery q(v1);
-        QVERIFY(q.exec(QStringLiteral("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")));
-        QVERIFY(q.exec(QStringLiteral("CREATE TABLE playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, "
-                                      "comment TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")));
-        QVERIFY(q.exec(QStringLiteral("CREATE TABLE playlist_items (id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                                      "playlist_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, track_path TEXT, "
-                                      "title_snapshot TEXT, artist_snapshot TEXT, album_snapshot TEXT, "
-                                      "duration_ms INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL, "
-                                      "modified_at INTEGER NOT NULL, comment TEXT, query TEXT, "
-                                      "status TEXT NOT NULL DEFAULT 'matched', "
-                                      "FOREIGN KEY(playlist_id) REFERENCES playlists(id) ON DELETE CASCADE)")));
-        QVERIFY(q.exec(QStringLiteral("INSERT INTO schema_migrations(version, applied_at) VALUES(1, datetime('now'))")));
-        v1.close();
+        auto v1 = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+        QVERIFY(v1.has_value());
+        QVERIFY(v1->exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)").has_value());
+        QVERIFY(v1->exec("CREATE TABLE playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, "
+                         "comment TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)").has_value());
+        QVERIFY(v1->exec("CREATE TABLE playlist_items (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                         "playlist_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, track_path TEXT, "
+                         "title_snapshot TEXT, artist_snapshot TEXT, album_snapshot TEXT, "
+                         "duration_ms INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL, "
+                         "modified_at INTEGER NOT NULL, comment TEXT, query TEXT, "
+                         "status TEXT NOT NULL DEFAULT 'matched', "
+                         "FOREIGN KEY(playlist_id) REFERENCES playlists(id) ON DELETE CASCADE)").has_value());
+        QVERIFY(v1->exec("INSERT INTO schema_migrations(version, applied_at) VALUES(1, datetime('now'))").has_value());
     }
-    QSqlDatabase::removeDatabase(QStringLiteral("pl-test-v1"));
 
     PlaylistDatabase db(QStringLiteral("pl-test-5"));
     QVERIFY(db.open(dbPath));  // migrate() must add the candidates column
@@ -247,25 +242,21 @@ void TestPlaylistDatabase::externalIdRoundTripAndV2Migration()
     // Build a v2-shaped database (has candidates, lacks external_id) to exercise
     // the v3 ALTER path in migrate().
     {
-        QSqlDatabase v2 = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("pl-test-v2"));
-        v2.setDatabaseName(dbPath);
-        QVERIFY(v2.open());
-        QSqlQuery q(v2);
-        QVERIFY(q.exec(QStringLiteral("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")));
-        QVERIFY(q.exec(QStringLiteral("CREATE TABLE playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, "
-                                      "comment TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")));
-        QVERIFY(q.exec(QStringLiteral("CREATE TABLE playlist_items (id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                                      "playlist_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, track_path TEXT, "
-                                      "title_snapshot TEXT, artist_snapshot TEXT, album_snapshot TEXT, "
-                                      "duration_ms INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL, "
-                                      "modified_at INTEGER NOT NULL, comment TEXT, query TEXT, "
-                                      "status TEXT NOT NULL DEFAULT 'matched', candidates TEXT, "
-                                      "FOREIGN KEY(playlist_id) REFERENCES playlists(id) ON DELETE CASCADE)")));
-        QVERIFY(q.exec(QStringLiteral("INSERT INTO schema_migrations(version, applied_at) VALUES(1, datetime('now'))")));
-        QVERIFY(q.exec(QStringLiteral("INSERT INTO schema_migrations(version, applied_at) VALUES(2, datetime('now'))")));
-        v2.close();
+        auto v2 = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+        QVERIFY(v2.has_value());
+        QVERIFY(v2->exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)").has_value());
+        QVERIFY(v2->exec("CREATE TABLE playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, "
+                         "comment TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)").has_value());
+        QVERIFY(v2->exec("CREATE TABLE playlist_items (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                         "playlist_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, track_path TEXT, "
+                         "title_snapshot TEXT, artist_snapshot TEXT, album_snapshot TEXT, "
+                         "duration_ms INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL, "
+                         "modified_at INTEGER NOT NULL, comment TEXT, query TEXT, "
+                         "status TEXT NOT NULL DEFAULT 'matched', candidates TEXT, "
+                         "FOREIGN KEY(playlist_id) REFERENCES playlists(id) ON DELETE CASCADE)").has_value());
+        QVERIFY(v2->exec("INSERT INTO schema_migrations(version, applied_at) VALUES(1, datetime('now'))").has_value());
+        QVERIFY(v2->exec("INSERT INTO schema_migrations(version, applied_at) VALUES(2, datetime('now'))").has_value());
     }
-    QSqlDatabase::removeDatabase(QStringLiteral("pl-test-v2"));
 
     PlaylistDatabase db(QStringLiteral("pl-test-extid"));
     QVERIFY(db.open(dbPath));  // migrate() must add the external_id column

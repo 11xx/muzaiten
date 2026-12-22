@@ -3,16 +3,15 @@
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "features/QualityRank.h"
+#include "native/SqliteDb.h"
 #include "reco/SelectedRadioLibrary.h"
 
 #include <QDateTime>
 #include <QFileInfo>
 #include <QHash>
 #include <QLocale>
-#include <QSqlDatabase>
-#include <QSqlQuery>
-#include <QUuid>
 
 #include <algorithm>
 #include <cmath>
@@ -75,23 +74,22 @@ QString qualitySummary(const Track &track, const QStringList &mediaTags, int qua
 QHash<QString, QString> loadMetaRows(const QString &featuresPath)
 {
     QHash<QString, QString> values;
-    const QString connectionName =
-        QStringLiteral("audio-analysis-meta-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-        db.setDatabaseName(featuresPath);
-        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
-        if (db.open()) {
-            QSqlQuery query(db);
-            if (query.exec(QStringLiteral("SELECT key, value FROM meta"))) {
-                while (query.next()) {
-                    values.insert(query.value(0).toString(), query.value(1).toString());
-                }
+    muzaiten::native::SqliteOpenOptions opts;
+    opts.readOnly = true;
+    opts.createIfMissing = false;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = 5000;
+    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(featuresPath), opts);
+    if (opened) {
+        if (auto stmt = opened->prepare("SELECT key, value FROM meta;")) {
+            while (auto row = stmt->step()) {
+                if (!*row) break;
+                values.insert(SqlUtil::columnString(*stmt, 0), SqlUtil::columnString(*stmt, 1));
             }
-            db.close();
         }
     }
-    QSqlDatabase::removeDatabase(connectionName);
     return values;
 }
 

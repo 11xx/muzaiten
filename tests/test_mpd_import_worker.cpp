@@ -1,15 +1,13 @@
 #include "MpdLoopbackFixture.h"
 #include "StoreFixtureFile.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "mpd/MpdImportWorker.h"
 
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QScopeGuard>
 #include <QSignalSpy>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QThread>
@@ -109,28 +107,27 @@ void MpdImportWorkerTest::importWaitsForAnotherLibraryWriter()
             }
             received.append(buffer, static_cast<qsizetype>(bytes));
         }
-        const QString name = QStringLiteral("mpd-import-holder");
         {
-            QSqlDatabase holder = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-            holder.setDatabaseName(path);
-            QSqlQuery query(holder);
+            auto holder = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
             // The lock is held from before the listing is sent until well after
             // the import has received it and reached the library.
-            if (!holder.open() || !query.exec(QStringLiteral("BEGIN IMMEDIATE"))
-                || !query.exec(QStringLiteral(
-                    "INSERT INTO app_settings(key, value, updated_at) VALUES('holder', 'kept', datetime('now'))"))) {
-                holderError = query.lastError().text();
+            if (!holder) {
+                holderError = SqlUtil::fromUtf8(holder.error());
+            } else if (auto r1 = holder->exec("BEGIN IMMEDIATE"); !r1) {
+                holderError = SqlUtil::fromUtf8(r1.error());
+            } else if (auto r2 = holder->exec(
+                    "INSERT INTO app_settings(key, value, updated_at) VALUES('holder', 'kept', datetime('now'))"); !r2) {
+                holderError = SqlUtil::fromUtf8(r2.error());
             }
             const QByteArray response = listAllInfo(kTracks);
             ::send(clientFd, response.constData(), static_cast<size_t>(response.size()), 0);
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-            if (!query.exec(QStringLiteral("COMMIT"))) {
-                holderError = query.lastError().text();
+            if (holder) {
+                if (auto r3 = holder->exec("COMMIT"); !r3) {
+                    holderError = SqlUtil::fromUtf8(r3.error());
+                }
             }
-            query.finish();
-            holder.close();
         }
-        QSqlDatabase::removeDatabase(name);
         ::close(clientFd);
     });
 

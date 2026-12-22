@@ -6,13 +6,11 @@
 #include <QObject>
 #include <QScopeGuard>
 #include <QSignalSpy>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
 
+#include "db/SqlUtil.h"
 #include "extensions/ExtensionArtwork.h"
 #include "scanner/ArtworkCache.h"
 #include "scanner/ArtworkCodec.h"
@@ -47,26 +45,23 @@ namespace {
 class Connection {
 public:
     explicit Connection(const QString &path)
-        : name(QUuid::createUuid().toString()), db(QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name))
     {
-        db.setDatabaseName(path);
-        db.open();
-    }
-    ~Connection()
-    {
-        db.close();
-        db = QSqlDatabase();
-        QSqlDatabase::removeDatabase(name);
+        if (auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path))) {
+            db = std::move(*opened);
+        }
     }
     qint64 scalar(const QString &sql)
     {
-        QSqlQuery q(db);
-        if (!q.exec(sql) || !q.next()) return -1;
-        return q.value(0).toLongLong();
+        auto q = db.prepare(SqlUtil::toUtf8(sql));
+        if (!q) return -1;
+        auto row = q->step();
+        if (!row || !*row) return -1;
+        return q->columnInt64(0);
     }
-    bool exec(const QString &sql) { return QSqlQuery(db).exec(sql); }
-    QString name;
-    QSqlDatabase db;
+    bool exec(const QString &sql) { return db.exec(SqlUtil::toUtf8(sql)).has_value(); }
+    bool transaction() { return db.exec("BEGIN").has_value(); }
+    bool commit() { return db.exec("COMMIT").has_value(); }
+    muzaiten::native::SqliteDb db;
 };
 
 using QRgb = quint32;
@@ -369,22 +364,23 @@ QString entryKey(int index)
 // while each stored blob stays `stored` bytes.
 bool seed(Connection &connection, int count, int cold, int stored = 524288, qint64 accounted = 524288)
 {
-    if (!connection.db.transaction()) return false;
-    QSqlQuery blob(connection.db);
-    blob.prepare(QStringLiteral("INSERT INTO artwork_blobs VALUES(?, 0, 128, 128, 0, zeroblob(?), '2000-01-01')"));
-    QSqlQuery retention(connection.db);
-    retention.prepare(QStringLiteral("INSERT INTO artwork_retention VALUES(?, ?, ?)"));
+    if (!connection.transaction()) return false;
+    auto blob = connection.db.prepare("INSERT INTO artwork_blobs VALUES(?, 0, 128, 128, 0, zeroblob(?), '2000-01-01')");
+    auto retention = connection.db.prepare("INSERT INTO artwork_retention VALUES(?, ?, ?)");
+    if (!blob || !retention) return false;
     for (int i = 0; i < count; ++i) {
-        blob.addBindValue(entryKey(i));
-        blob.addBindValue(stored);
-        retention.addBindValue(entryKey(i));
-        retention.addBindValue(i < cold ? 0 : i);
-        retention.addBindValue(accounted);
-        if (!blob.exec() || !retention.exec()) return false;
+        blob->resetAndClear();
+        SqlUtil::bindText(*blob, 1, entryKey(i));
+        blob->bind(2, stored);
+        retention->resetAndClear();
+        SqlUtil::bindText(*retention, 1, entryKey(i));
+        retention->bind(2, i < cold ? 0 : i);
+        retention->bind(3, accounted);
+        if (!blob->exec() || !retention->exec()) return false;
     }
-    blob.finish();
-    retention.finish();
-    return connection.db.commit() && connection.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"));
+    blob->reset();
+    retention->reset();
+    return connection.commit() && connection.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"));
 }
 
 // Leaves 16 MiB of free pages at the front of the file and 4 MiB of live
@@ -402,10 +398,12 @@ bool fragment(const QString &path)
 QList<QRgb> colors(Connection &connection)
 {
     QList<QRgb> result;
-    QSqlQuery query(connection.db);
-    if (!query.exec(QStringLiteral("SELECT data FROM artwork_blobs"))) return {};
-    while (query.next()) {
-        const TestImage image(ArtworkCodec::decodePng(query.value(0).toByteArray()));
+    auto query = connection.db.prepare("SELECT data FROM artwork_blobs");
+    if (!query) return {};
+    while (true) {
+        auto row = query->step();
+        if (!row || !*row) break;
+        const TestImage image(ArtworkCodec::decodePng(SqlUtil::columnBytes(*query, 0)));
         if (!image.isNull()) result.append(image.pixel(0, 0));
     }
     return result;
@@ -516,10 +514,15 @@ private slots:
         QCOMPARE(qAlpha(letterboxed.pixel(0, 0)), 0);
         QCOMPARE(qAlpha(letterboxed.pixel(64, 64)), 255);
         Connection db(path);
-        QSqlQuery query(db.db);
-        QVERIFY(query.exec(QStringLiteral("SELECT width, data FROM artwork_blobs ORDER BY rowid")));
+        auto query = db.db.prepare("SELECT width, data FROM artwork_blobs ORDER BY rowid");
+        QVERIFY(query.has_value());
         QList<int> colorTypes;
-        while (query.next()) colorTypes.append(static_cast<unsigned char>(query.value(1).toByteArray().at(25)));
+        while (true) {
+            auto row = query->step();
+            QVERIFY(row.has_value());
+            if (!*row) break;
+            colorTypes.append(static_cast<unsigned char>(SqlUtil::columnBytes(*query, 1).at(25)));
+        }
         // PNG IHDR color type: 2 is RGB, 6 is RGB with alpha.
         QCOMPARE(colorTypes, (QList<int>{2, 6}));
     }
@@ -548,14 +551,16 @@ private slots:
                         "blob_bytes INTEGER NOT NULL) WITHOUT ROWID")));
                     QVERIFY(db.exec(QStringLiteral("PRAGMA user_version=1")));
                 }
-                QVERIFY(db.db.transaction());
+                QVERIFY(db.transaction());
+                auto query = db.db.prepare("INSERT INTO artwork_blobs VALUES(?, 0, 1024, 1024, 0, zeroblob(524288), '2000-01-01')");
+                QVERIFY(query.has_value());
                 for (int i = 0; i < 64; ++i) {
-                    QSqlQuery query(db.db);
-                    query.prepare(QStringLiteral("INSERT INTO artwork_blobs VALUES(?, 0, 1024, 1024, 0, zeroblob(524288), '2000-01-01')"));
-                    query.addBindValue(QStringLiteral("!obsolete-%1").arg(i));
-                    QVERIFY(query.exec());
+                    query->resetAndClear();
+                    SqlUtil::bindText(*query, 1, QStringLiteral("!obsolete-%1").arg(i));
+                    QVERIFY(query->exec().has_value());
                 }
-                QVERIFY(db.db.commit());
+                query->reset();
+                QVERIFY(db.commit());
             }
             QVERIFY(QFileInfo(path).size() > 32 * 1024 * 1024);
             // A budget that holds every legacy cover, so nothing is pruned.
@@ -603,13 +608,13 @@ private slots:
         Connection db(path);
         const QString first = source(root, QStringLiteral("first"), qRgb(1, 2, 3), true);
         QVERIFY(!request(*worker, first).isNull());
-        QVERIFY(db.db.transaction());
+        QVERIFY(db.transaction());
         QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
         const auto oldColors = colors(db);
         QVERIFY(!request(*worker, source(root, QStringLiteral("second"), qRgb(9, 8, 7), true)).isNull());
         QCOMPARE(colors(db), oldColors);
         QVERIFY(QFileInfo(path + QStringLiteral("-wal")).size() > 0);
-        QVERIFY(db.db.commit());
+        QVERIFY(db.commit());
         QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
         QVERIFY(colors(db) != oldColors);
         QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
@@ -674,7 +679,7 @@ private slots:
         QVERIFY(!request(*worker, first).isNull());
         QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
         Connection reader(path);
-        QVERIFY(reader.db.transaction());
+        QVERIFY(reader.transaction());
         QCOMPARE(reader.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
         QString last;
         TestImage lastImage;
@@ -686,7 +691,7 @@ private slots:
         QVERIFY(QFileInfo(path + QStringLiteral("-wal")).size() >= 128 * 1024);
         Connection observer(path);
         QVERIFY(!colors(observer).contains(lastImage.pixel(0, 0)));
-        QVERIFY(reader.db.commit());
+        QVERIFY(reader.commit());
         QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
         QCOMPARE(request(*worker, last).pixel(0, 0), lastImage.pixel(0, 0));
         QVERIFY(colors(observer).contains(lastImage.pixel(0, 0)));
@@ -705,7 +710,7 @@ private slots:
         cache(path);
         Connection pin(path);
         QVERIFY(seed(pin, 32, 32));
-        QVERIFY(pin.db.transaction());
+        QVERIFY(pin.transaction());
         QCOMPARE(pin.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 32);
         // Opening under a 4 MiB budget evicts 24 entries, 12 MiB of payload.
         auto worker = cache(path, {.payloadBytes = 8 * 524288, .rows = 100, .fileBytes = 64 * 1024 * 1024});
@@ -713,7 +718,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(observer.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8, 5000);
         const qint64 pinnedWal = QFileInfo(path + QStringLiteral("-wal")).size();
         QVERIFY2(pinnedWal < 6 * 1024 * 1024, qPrintable(QStringLiteral("WAL %1 bytes").arg(pinnedWal)));
-        QVERIFY(pin.db.commit());
+        QVERIFY(pin.commit());
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() < 6 * 1024 * 1024, 10000);
     }
 
@@ -731,11 +736,11 @@ private slots:
         const qint64 freePages = observer.scalar(QStringLiteral("PRAGMA freelist_count"));
         QVERIFY(freePages >= 4096);
         Connection pin(path);
-        QVERIFY(pin.db.transaction());
+        QVERIFY(pin.transaction());
         QCOMPARE(pin.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8);
         auto worker = cache(path, {.payloadBytes = 16 * 524288, .rows = 100, .fileBytes = 64 * 1024 * 1024});
         QTRY_VERIFY_WITH_TIMEOUT(observer.scalar(QStringLiteral("PRAGMA freelist_count")) <= freePages - 256, 5000);
-        QVERIFY(pin.db.commit());
+        QVERIFY(pin.commit());
         QTRY_COMPARE_WITH_TIMEOUT(observer.scalar(QStringLiteral("PRAGMA freelist_count")), 0, 10000);
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() < 6 * 1024 * 1024, 5000);
         QCOMPARE(observer.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8);
@@ -753,7 +758,7 @@ private slots:
         Connection observer(path);
         const qint64 freePages = observer.scalar(QStringLiteral("PRAGMA freelist_count"));
         Connection pin(path);
-        QVERIFY(pin.db.transaction());
+        QVERIFY(pin.transaction());
         QCOMPARE(pin.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8);
         constexpr qint64 brake = 512 * 1024;
         auto worker = cache(path, {.payloadBytes = 16 * 524288, .rows = 100, .fileBytes = 64 * 1024 * 1024, .walBytes = brake});
@@ -763,7 +768,7 @@ private slots:
         const qint64 pinnedWal = QFileInfo(path + QStringLiteral("-wal")).size();
         QVERIFY2(pinnedWal < brake + 1536 * 1024, qPrintable(QStringLiteral("WAL %1 bytes").arg(pinnedWal)));
         QVERIFY(observer.scalar(QStringLiteral("PRAGMA freelist_count")) > freePages - 512);
-        QVERIFY(pin.db.commit());
+        QVERIFY(pin.commit());
         QTRY_COMPARE_WITH_TIMEOUT(observer.scalar(QStringLiteral("PRAGMA freelist_count")), 0, 10000);
         QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
     }

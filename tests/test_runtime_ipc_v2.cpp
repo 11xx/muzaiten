@@ -10,6 +10,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
+#include "db/SqlUtil.h"
 #include "domain/CoreSql.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
@@ -49,9 +50,6 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QScopeGuard>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
@@ -7287,23 +7285,21 @@ void RuntimeIpcV2Test::secondaryWorkflowsLegacy()
     RuntimeFixture fx;
     QVERIFY(fx.seed());
     {
-        const auto connection = u"secondary-duplicate-fixture"_s;
-        const QScopeGuard removeConnection([&] { QSqlDatabase::removeDatabase(connection); });
-        auto db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connection);
-        db.setDatabaseName(QDir(fx.dataDir).filePath(u"features.sqlite"_s));
-        QVERIFY(db.open());
-        QSqlQuery query(db);
-        QVERIFY(query.exec(u"CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"_s));
-        QVERIFY(query.exec(u"INSERT INTO meta VALUES('schema_version', '3')"_s));
-        QVERIFY(query.exec(u"CREATE TABLE content_groups(id INTEGER PRIMARY KEY)"_s));
-        QVERIFY(query.exec(u"INSERT INTO content_groups VALUES(7)"_s));
-        QVERIFY(query.exec(u"CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL,"
-                            u"content_group_id INTEGER, analyzed_at INTEGER NOT NULL, status TEXT NOT NULL)"_s));
-        QVERIFY(query.prepare(u"INSERT INTO files VALUES(?, 1, ?, 7, 100, 'ok')"_s));
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(QDir(fx.dataDir).filePath(u"features.sqlite"_s)));
+        QVERIFY(db.has_value());
+        QVERIFY(db->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
+        QVERIFY(db->exec("INSERT INTO meta VALUES('schema_version', '3')").has_value());
+        QVERIFY(db->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
+        QVERIFY(db->exec("INSERT INTO content_groups VALUES(7)").has_value());
+        QVERIFY(db->exec("CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL,"
+                         "content_group_id INTEGER, analyzed_at INTEGER NOT NULL, status TEXT NOT NULL)").has_value());
+        auto query = db->prepare("INSERT INTO files VALUES(?, 1, ?, 7, 100, 'ok')");
+        QVERIFY(query.has_value());
         for (const auto &path : {fx.track1Path, fx.track2Path}) {
-            query.bindValue(0, path);
-            query.bindValue(1, QFileInfo(path).size());
-            QVERIFY(query.exec());
+            query->resetAndClear();
+            SqlUtil::bindText(*query, 1, path);
+            query->bind(2, QFileInfo(path).size());
+            QVERIFY(query->exec().has_value());
         }
     }
     muzaiten::test::NativeTestTcpServer mpd;
@@ -10101,19 +10097,19 @@ void RuntimeIpcV2Test::artworkColdLocalBeatsWarmCoreAndBatchHardening()
 
     // Verify no record body anywhere in Core contains the signed CDN URL or token!
     {
-        QSqlDatabase qdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, u"nb5-url-check"_s);
-        qdb.setDatabaseName(fx.corePath->filePath());
-        QVERIFY(qdb.open());
-        QSqlQuery q(qdb);
-        QVERIFY(q.exec(u"SELECT body FROM record WHERE kind='evidence'"_s));
-        while (q.next()) {
-            const QByteArray body = q.value(0).toByteArray();
+        auto qdb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(fx.corePath->filePath()));
+        QVERIFY(qdb.has_value());
+        auto q = qdb->prepare("SELECT body FROM record WHERE kind='evidence'");
+        QVERIFY(q.has_value());
+        while (true) {
+            auto r = q->step();
+            QVERIFY(r.has_value());
+            if (!*r) break;
+            const QByteArray body = SqlUtil::columnBytes(*q, 0);
             QVERIFY(!body.contains("TOPSECRET_SIG"));
             QVERIFY(!body.contains("cdn.example.invalid"));
         }
-        qdb.close();
     }
-    QSqlDatabase::removeDatabase(u"nb5-url-check"_s);
 
     client.close();
     runtime.shutdown();
@@ -13916,26 +13912,20 @@ void RuntimeIpcV2Test::scrobbleThresholdIpcAndPersistence()
     // 5. Persistence failure reports storage-error without mutating live status or emitting events.
     subscriber.clearEvents();
     {
-        const QString connName = u"threshold-lock-holder"_s;
-        {
-            QSqlDatabase lockDb = QSqlDatabase::addDatabase(u"QSQLITE"_s, connName);
-            lockDb.setDatabaseName(QDir(fx.dataDir).filePath(u"library.sqlite"_s));
-            QVERIFY(lockDb.open());
-            QSqlQuery lockQuery(lockDb);
-            QVERIFY2(lockQuery.exec(u"BEGIN EXCLUSIVE"_s), qPrintable(lockQuery.lastError().text()));
+        auto lockDb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(QDir(fx.dataDir).filePath(u"library.sqlite"_s)));
+        QVERIFY(lockDb.has_value());
+        auto lockRes = lockDb->exec("BEGIN EXCLUSIVE");
+        QVERIFY2(lockRes.has_value(), lockRes.error().c_str());
 
-            const QJsonObject failedRep = admin.request(u"scrobblers-set-threshold"_s, {
-                {u"scrobble_percent"_s, 30},
-                {u"scrobble_min_secs"_s, 60},
-            }, 12000);
-            QCOMPARE(failedRep.value(u"ok"_s).toBool(), false);
-            QCOMPARE(failedRep.value(u"code"_s).toString(), u"storage-error"_s);
-            QVERIFY(!failedRep.value(u"error"_s).toString().contains(QChar(0x2014)));
+        const QJsonObject failedRep = admin.request(u"scrobblers-set-threshold"_s, {
+            {u"scrobble_percent"_s, 30},
+            {u"scrobble_min_secs"_s, 60},
+        }, 12000);
+        QCOMPARE(failedRep.value(u"ok"_s).toBool(), false);
+        QCOMPARE(failedRep.value(u"code"_s).toString(), u"storage-error"_s);
+        QVERIFY(!failedRep.value(u"error"_s).toString().contains(QChar(0x2014)));
 
-            QVERIFY(lockQuery.exec(u"ROLLBACK"_s));
-            lockDb.close();
-        }
-        QSqlDatabase::removeDatabase(connName);
+        QVERIFY(lockDb->exec("ROLLBACK").has_value());
     }
     const QJsonObject stAfterFail = admin.request(u"scrobblers-status"_s);
     QCOMPARE(stAfterFail.value(u"scrobble_percent"_s).toInt(), 75);

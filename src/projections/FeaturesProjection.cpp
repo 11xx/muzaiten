@@ -1,17 +1,14 @@
 #include "projections/FeaturesProjection.h"
 
+#include "db/SqlUtil.h"
 #include "features/AnalysisSource.h"
-
 #include "indexer/DspVersion.h"
+#include "native/SqliteDb.h"
 
 #include <QByteArray>
 #include <QFileInfo>
 #include <QHash>
 #include <QRegularExpression>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
-#include <QUuid>
 #include <QtEndian>
 
 #include <algorithm>
@@ -74,61 +71,56 @@ struct StringPoolBuilder {
 class ScopedRoDb final {
 public:
     explicit ScopedRoDb(const QString &path)
-        : m_name(QStringLiteral("muzaiten-fproj-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)))
-        , m_db(QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_name))
     {
-        m_db.setDatabaseName(path);
-        m_db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"));
-        m_open = m_db.open();
+        muzaiten::native::SqliteOpenOptions opts;
+        opts.readOnly = true;
+        opts.createIfMissing = false;
+        opts.walMode = false;
+        opts.foreignKeys = false;
+        opts.synchronousNormal = false;
+        opts.busyTimeoutMs = 5000;
+        if (auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
+            m_db = std::move(*opened);
+        }
     }
 
     ~ScopedRoDb()
     {
-        if (m_db.isValid()) {
-            if (m_inTx && m_db.isOpen()) m_db.rollback();
-            m_db.close();
+        if (m_inTx && m_db.isOpen()) {
+            (void)m_db.exec("ROLLBACK;");
         }
-        m_db = QSqlDatabase();
-        QSqlDatabase::removeDatabase(m_name);
+        m_db.close();
     }
 
-    bool isOpen() const { return m_open; }
+    bool isOpen() const { return m_db.isOpen(); }
     bool beginSnapshot()
     {
-        if (!m_open) return false;
-        m_inTx = m_db.transaction();
+        if (!m_db.isOpen()) return false;
+        m_inTx = m_db.exec("BEGIN;").has_value();
         return m_inTx;
     }
-    QSqlDatabase &db() { return m_db; }
+    muzaiten::native::SqliteDb &db() { return m_db; }
 
 private:
-    QString m_name;
-    QSqlDatabase m_db;
-    bool m_open = false;
+    muzaiten::native::SqliteDb m_db;
     bool m_inTx = false;
 };
 
-bool hasTable(const QSqlDatabase &db, const QString &table)
+bool hasTable(const muzaiten::native::SqliteDb &db, std::string_view table)
 {
-    return db.tables().contains(table);
+    return db.hasTable(table);
 }
 
-QString scalarColumnList(int schemaVersion, bool includeGroupId)
+std::string scalarColumnList(int schemaVersion, bool includeGroupId)
 {
-    QStringList cols;
-    if (includeGroupId) cols << QStringLiteral("content_group_id");
+    std::string cols;
+    if (includeGroupId) cols = "content_group_id, ";
     if (schemaVersion >= 3) {
-        cols << QStringLiteral("tempo_bpm")
-             << QStringLiteral("loudness_lufs")
-             << QStringLiteral("energy")
-             << QStringLiteral("spectral_centroid_mean_hz");
+        cols += "tempo_bpm, loudness_lufs, energy, spectral_centroid_mean_hz";
     } else {
-        cols << QStringLiteral("tempo_bpm")
-             << QStringLiteral("loudness")
-             << QStringLiteral("energy")
-             << QStringLiteral("brightness");
+        cols += "tempo_bpm, loudness, energy, brightness";
     }
-    return cols.join(QStringLiteral(", "));
+    return cols;
 }
 
 bool decodeNormalizedFloat16(const QByteArray &blob, int dim, std::vector<std::uint16_t> &out)
@@ -288,67 +280,69 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
     if (!conn.isOpen()) {
         return fail(QStringLiteral("Could not open feature store read-only"));
     }
-    QSqlDatabase &db = conn.db();
-    {
-        QSqlQuery p(db);
-        (void)p.exec(QStringLiteral("PRAGMA query_only=ON"));
-        (void)p.exec(QStringLiteral("PRAGMA cache_size=-4096"));
-        (void)p.exec(QStringLiteral("PRAGMA mmap_size=0"));
-    }
+    auto &db = conn.db();
+    (void)db.exec("PRAGMA query_only=ON;");
+    (void)db.exec("PRAGMA cache_size=-4096;");
+    (void)db.exec("PRAGMA mmap_size=0;");
     if (!conn.beginSnapshot()) {
         return fail(QStringLiteral("Could not start read snapshot on feature store"));
     }
 
     int schemaVersion = -1;
     {
-        QSqlQuery vq(db);
-        if (!vq.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'schema_version'")) || !vq.next()) {
+        auto vq = db.prepare("SELECT value FROM meta WHERE key = 'schema_version';");
+        if (!vq) {
+            return fail(QStringLiteral("Feature store missing schema_version"));
+        }
+        auto row = vq->step();
+        if (!row || !*row) {
             return fail(QStringLiteral("Feature store missing schema_version"));
         }
         bool ok = false;
-        schemaVersion = vq.value(0).toString().toInt(&ok);
+        schemaVersion = SqlUtil::columnString(*vq, 0).toInt(&ok);
         if (!ok || schemaVersion < 1 || schemaVersion > FeatureStore::maximumSchemaVersion) {
             return fail(QStringLiteral("Unsupported feature store schema_version"));
         }
     }
 
-    const bool hasFileSources = hasTable(db, QStringLiteral("analysis_file_sources"));
-    const bool hasScalarAdoptions = hasTable(db, QStringLiteral("analysis_scalar_adoptions"));
-    const bool hasEmbSources = hasTable(db, QStringLiteral("analysis_embedding_sources"));
-    const bool hasNeighborGraph = hasTable(db, QStringLiteral("analysis_neighbor_graph"));
+    const bool hasFileSources = hasTable(db, "analysis_file_sources");
+    const bool hasScalarAdoptions = hasTable(db, "analysis_scalar_adoptions");
+    const bool hasEmbSources = hasTable(db, "analysis_embedding_sources");
+    const bool hasNeighborGraph = hasTable(db, "analysis_neighbor_graph");
 
     // 1. Active semantic generation
     FeatureStore::SemanticGeneration activeGen;
-    if (schemaVersion >= 5 && hasTable(db, QStringLiteral("semantic_generations"))) {
-        QSqlQuery gq(db);
-        if (gq.exec(QStringLiteral(
+    if (schemaVersion >= 5 && hasTable(db, "semantic_generations")) {
+        if (auto gq = db.prepare(
                 "SELECT id, capability, model, checkpoint_sha256, feature_revision, vector_dim"
-                " FROM semantic_generations WHERE active <> 0 ORDER BY id DESC"))
-            && gq.next()) {
-            activeGen.id = gq.value(0).toLongLong();
-            activeGen.capability = gq.value(1).toString();
-            activeGen.model = gq.value(2).toString();
-            activeGen.checkpointSha256 = gq.value(3).toString();
-            activeGen.featureRevision = gq.value(4).toString();
-            activeGen.vectorDimension = gq.value(5).toInt();
-            if (gq.next()) {
-                activeGen = {};
-            } else if (qualifiedMode) {
-                static const QRegularExpression kHex64(QStringLiteral("\\A[0-9a-f]{64}\\z"));
-                if (activeGen.capability.isEmpty() || activeGen.model.isEmpty()
-                    || activeGen.featureRevision.isEmpty() || activeGen.featureRevision == QLatin1String("unknown")
-                    || !kHex64.match(activeGen.checkpointSha256).hasMatch()) {
+                " FROM semantic_generations WHERE active <> 0 ORDER BY id DESC;")) {
+            if (auto row = gq->step(); row && *row) {
+                activeGen.id = gq->columnInt64(0);
+                activeGen.capability = SqlUtil::columnString(*gq, 1);
+                activeGen.model = SqlUtil::columnString(*gq, 2);
+                activeGen.checkpointSha256 = SqlUtil::columnString(*gq, 3);
+                activeGen.featureRevision = SqlUtil::columnString(*gq, 4);
+                activeGen.vectorDimension = gq->columnInt(5);
+                if (auto second = gq->step(); second && *second) {
                     activeGen = {};
+                } else if (qualifiedMode) {
+                    static const QRegularExpression kHex64(QStringLiteral("\\A[0-9a-f]{64}\\z"));
+                    if (activeGen.capability.isEmpty() || activeGen.model.isEmpty()
+                        || activeGen.featureRevision.isEmpty() || activeGen.featureRevision == QLatin1String("unknown")
+                        || !kHex64.match(activeGen.checkpointSha256).hasMatch()) {
+                        activeGen = {};
+                    }
                 }
             }
         }
-    } else if (schemaVersion < 5 && !qualifiedMode && hasTable(db, QStringLiteral("embeddings"))) {
-        QSqlQuery gq(db);
-        if (gq.exec(QStringLiteral("SELECT dim, model, version FROM embeddings LIMIT 1")) && gq.next()) {
-            activeGen.id = 0;
-            activeGen.vectorDimension = gq.value(0).toInt();
-            activeGen.model = gq.value(1).toString();
-            activeGen.featureRevision = gq.value(2).toString();
+    } else if (schemaVersion < 5 && !qualifiedMode && hasTable(db, "embeddings")) {
+        if (auto gq = db.prepare("SELECT dim, model, version FROM embeddings LIMIT 1;")) {
+            if (auto row = gq->step(); row && *row) {
+                activeGen.id = 0;
+                activeGen.vectorDimension = gq->columnInt(0);
+                activeGen.model = SqlUtil::columnString(*gq, 1);
+                activeGen.featureRevision = SqlUtil::columnString(*gq, 2);
+            }
         }
     }
 
@@ -371,27 +365,30 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
     std::vector<qint64> groupIds;
 
     if (!qualifiedMode || (schemaVersion == FeatureStore::maximumSchemaVersion && hasFileSources)) {
-        QSqlQuery fq(db);
-        const QString sql = hasFileSources
-            ? QStringLiteral(
-                  "SELECT f.path, f.content_group_id, s.file_version, s.content_key, s.scalar_version"
-                  " FROM files f LEFT JOIN analysis_file_sources s ON s.path = f.path"
-                  " WHERE f.status = 'ok' AND f.content_group_id IS NOT NULL"
-                  " ORDER BY f.path")
-            : QStringLiteral(
-                  "SELECT f.path, f.content_group_id, NULL, NULL, NULL"
-                  " FROM files f"
-                  " WHERE f.status = 'ok' AND f.content_group_id IS NOT NULL"
-                  " ORDER BY f.path");
-        if (!fq.exec(sql)) {
-            return fail(QStringLiteral("Failed reading files table: %1").arg(fq.lastError().text()));
+        const std::string_view sql = hasFileSources
+            ? "SELECT f.path, f.content_group_id, s.file_version, s.content_key, s.scalar_version"
+              " FROM files f LEFT JOIN analysis_file_sources s ON s.path = f.path"
+              " WHERE f.status = 'ok' AND f.content_group_id IS NOT NULL"
+              " ORDER BY f.path;"
+            : "SELECT f.path, f.content_group_id, NULL, NULL, NULL"
+              " FROM files f"
+              " WHERE f.status = 'ok' AND f.content_group_id IS NOT NULL"
+              " ORDER BY f.path;";
+        auto fq = db.prepare(sql);
+        if (!fq) {
+            return fail(QStringLiteral("Failed reading files table: %1").arg(SqlUtil::fromUtf8(fq.error())));
         }
-        while (fq.next()) {
-            const qint64 gid = fq.value(1).toLongLong();
-            const std::string p = fq.value(0).toString().toStdString();
-            const std::string ver = fq.value(2).isNull() ? std::string{} : fq.value(2).toString().toStdString();
-            const std::string ckey = fq.value(3).isNull() ? std::string{} : fq.value(3).toString().toStdString();
-            const std::string sver = fq.value(4).isNull() ? std::string{} : fq.value(4).toString().toStdString();
+        while (true) {
+            auto row = fq->step();
+            if (!row) {
+                return fail(QStringLiteral("Failed reading files table: %1").arg(SqlUtil::fromUtf8(row.error())));
+            }
+            if (!*row) break;
+            const qint64 gid = fq->columnInt64(1);
+            const std::string p = fq->columnText(0);
+            const std::string ver = fq->columnIsNull(2) ? std::string{} : fq->columnText(2);
+            const std::string ckey = fq->columnIsNull(3) ? std::string{} : fq->columnText(3);
+            const std::string sver = fq->columnIsNull(4) ? std::string{} : fq->columnText(4);
             if (!repByGroup.contains(gid)) {
                 repByGroup.insert(gid, RepInfo{p, ver, ckey, sver});
                 groupIds.push_back(gid);
@@ -460,27 +457,27 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
 
     // 3. DSP scalars
     std::vector<PackedScalars> scalars(groupIds.size(), PackedScalars{-1.0F, 0.0F, -1.0F, -1.0F, 0u, {0, 0, 0}});
-    const auto storeScalarRow = [&](qint64 gid, const QSqlQuery &q, int firstCol) {
+    const auto storeScalarRow = [&](qint64 gid, const muzaiten::native::SqliteStmt &q, int firstCol) {
         const auto gIt = groupIdToIdx.constFind(gid);
         if (gIt == groupIdToIdx.cend()) return;
         PackedScalars &s = scalars[gIt.value()];
-        s.tempoBpm = q.value(firstCol).isNull() ? -1.0F : static_cast<float>(q.value(firstCol).toDouble());
-        s.loudnessLufs = q.value(firstCol + 1).isNull() ? 0.0F : static_cast<float>(q.value(firstCol + 1).toDouble());
-        s.energy = q.value(firstCol + 2).isNull() ? -1.0F : static_cast<float>(q.value(firstCol + 2).toDouble());
-        s.brightness = q.value(firstCol + 3).isNull() ? -1.0F : static_cast<float>(q.value(firstCol + 3).toDouble());
+        s.tempoBpm = q.columnIsNull(firstCol) ? -1.0F : static_cast<float>(q.columnDouble(firstCol));
+        s.loudnessLufs = q.columnIsNull(firstCol + 1) ? 0.0F : static_cast<float>(q.columnDouble(firstCol + 1));
+        s.energy = q.columnIsNull(firstCol + 2) ? -1.0F : static_cast<float>(q.columnDouble(firstCol + 2));
+        s.brightness = q.columnIsNull(firstCol + 3) ? -1.0F : static_cast<float>(q.columnDouble(firstCol + 3));
         s.valid = 1u;
     };
 
-    if (!groupIds.empty() && hasTable(db, QStringLiteral("features"))) {
+    if (!groupIds.empty() && hasTable(db, "features")) {
         if (!qualifiedMode) {
-            QSqlQuery sq(db);
-            sq.prepare(QStringLiteral("SELECT %1 FROM features WHERE version = ?")
-                           .arg(scalarColumnList(schemaVersion, true)));
-            sq.addBindValue(QLatin1String(Dsp::kDspVersion));
-            if (sq.exec()) {
-                while (sq.next()) storeScalarRow(sq.value(0).toLongLong(), sq, 1);
+            if (auto sq = db.prepare("SELECT " + scalarColumnList(schemaVersion, true) + " FROM features WHERE version = ?;")) {
+                sq->bind(1, std::string_view(Dsp::kDspVersion));
+                while (auto row = sq->step()) {
+                    if (!*row) break;
+                    storeScalarRow(sq->columnInt64(0), *sq, 1);
+                }
             }
-        } else if (hasFileSources && hasTable(db, QStringLiteral("file_features"))) {
+        } else if (hasFileSources && hasTable(db, "file_features")) {
             // Map representative path -> groupId for O(1) join against file_features.
             QHash<QString, qint64> repPathToGroup;
             repPathToGroup.reserve(repByGroup.size());
@@ -491,34 +488,32 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                 }
             }
             if (!repPathToGroup.isEmpty()) {
-                QSqlQuery sq(db);
-                sq.prepare(QStringLiteral(
-                    "SELECT path, %1 FROM file_features WHERE version = ? AND extractor = 'muzaiten-dsp'")
-                    .arg(scalarColumnList(schemaVersion, false)));
-                sq.addBindValue(QLatin1String(Dsp::kDspVersion));
-                if (sq.exec()) {
-                    while (sq.next()) {
-                        const auto gIt = repPathToGroup.constFind(sq.value(0).toString());
-                        if (gIt != repPathToGroup.cend()) storeScalarRow(gIt.value(), sq, 1);
+                if (auto sq = db.prepare(
+                        "SELECT path, " + scalarColumnList(schemaVersion, false)
+                        + " FROM file_features WHERE version = ? AND extractor = 'muzaiten-dsp';")) {
+                    sq->bind(1, std::string_view(Dsp::kDspVersion));
+                    while (auto row = sq->step()) {
+                        if (!*row) break;
+                        const auto gIt = repPathToGroup.constFind(SqlUtil::columnString(*sq, 0));
+                        if (gIt != repPathToGroup.cend()) storeScalarRow(gIt.value(), *sq, 1);
                     }
                 }
             }
             if (hasScalarAdoptions) {
-                QSqlQuery aq(db);
-                aq.prepare(QStringLiteral(
-                    "SELECT f.content_group_id, a.path, a.file_version, %1"
-                    " FROM features f JOIN analysis_scalar_adoptions a ON a.content_group_id = f.content_group_id"
-                    " WHERE f.version = ? AND f.extractor = 'muzaiten-dsp'")
-                    .arg(scalarColumnList(schemaVersion, false)));
-                aq.addBindValue(QLatin1String(Dsp::kDspVersion));
-                if (aq.exec()) {
-                    while (aq.next()) {
-                        const qint64 gid = aq.value(0).toLongLong();
+                if (auto aq = db.prepare(
+                        "SELECT f.content_group_id, a.path, a.file_version, "
+                        + scalarColumnList(schemaVersion, false)
+                        + " FROM features f JOIN analysis_scalar_adoptions a ON a.content_group_id = f.content_group_id"
+                        + " WHERE f.version = ? AND f.extractor = 'muzaiten-dsp';")) {
+                    aq->bind(1, std::string_view(Dsp::kDspVersion));
+                    while (auto row = aq->step()) {
+                        if (!*row) break;
+                        const qint64 gid = aq->columnInt64(0);
                         const auto repIt = repByGroup.constFind(gid);
                         if (repIt == repByGroup.cend()) continue;
-                        if (repIt->path == aq.value(1).toString().toStdString()
-                            && AnalysisSource::versionMatchesPersisted(repIt->fileVersion, aq.value(2).toString().toStdString())) {
-                            storeScalarRow(gid, aq, 3);
+                        if (repIt->path == aq->columnText(1)
+                            && AnalysisSource::versionMatchesPersisted(repIt->fileVersion, aq->columnText(2))) {
+                            storeScalarRow(gid, *aq, 3);
                         }
                     }
                 }
@@ -532,42 +527,49 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
     std::vector<std::uint16_t> embeddingsF16;
 
     const bool canLoadEmbeddings = activeGen.valid()
-        && hasTable(db, QStringLiteral("embeddings"))
+        && hasTable(db, "embeddings")
         && (!qualifiedMode || (hasFileSources && hasEmbSources));
     if (canLoadEmbeddings && !groupIds.empty()) {
-        QSqlQuery eq(db);
+        std::expected<muzaiten::native::SqliteStmt, std::string> eq = std::unexpected(std::string());
         if (qualifiedMode) {
-            eq.prepare(QStringLiteral(
+            eq = db.prepare(
                 "SELECT e.content_group_id, e.dim, e.vector, o.path, o.file_version, o.content_key"
                 " FROM embeddings e"
                 " JOIN analysis_embedding_sources o"
                 "   ON o.content_group_id = e.content_group_id AND o.generation_id = e.generation_id"
                 " WHERE e.generation_id = ? AND e.dim = ?"
-                " ORDER BY e.content_group_id"));
-            eq.addBindValue(activeGen.id);
-            eq.addBindValue(activeGen.vectorDimension);
+                " ORDER BY e.content_group_id;");
+            if (eq) {
+                eq->bind(1, activeGen.id);
+                eq->bind(2, activeGen.vectorDimension);
+            }
         } else if (schemaVersion >= 5) {
-            eq.prepare(QStringLiteral(
+            eq = db.prepare(
                 "SELECT content_group_id, dim, vector FROM embeddings"
-                " WHERE generation_id = ? AND dim = ? ORDER BY content_group_id"));
-            eq.addBindValue(activeGen.id);
-            eq.addBindValue(activeGen.vectorDimension);
+                " WHERE generation_id = ? AND dim = ? ORDER BY content_group_id;");
+            if (eq) {
+                eq->bind(1, activeGen.id);
+                eq->bind(2, activeGen.vectorDimension);
+            }
         } else {
-            eq.prepare(QStringLiteral(
+            eq = db.prepare(
                 "SELECT content_group_id, dim, vector, model, version FROM embeddings"
-                " WHERE dim = ? ORDER BY content_group_id"));
-            eq.addBindValue(activeGen.vectorDimension);
+                " WHERE dim = ? ORDER BY content_group_id;");
+            if (eq) {
+                eq->bind(1, activeGen.vectorDimension);
+            }
         }
-        if (eq.exec()) {
+        if (eq) {
             bool legacyMismatch = false;
-            while (eq.next()) {
-                const qint64 gid = eq.value(0).toLongLong();
+            while (auto row = eq->step()) {
+                if (!*row) break;
+                const qint64 gid = eq->columnInt64(0);
                 const auto gIt = groupIdToIdx.constFind(gid);
                 if (gIt == groupIdToIdx.cend()) continue;
                 const std::uint32_t gIdx = gIt.value();
                 if (!qualifiedMode && schemaVersion < 5) {
-                    if (eq.value(3).toString() != activeGen.model
-                        || eq.value(4).toString() != activeGen.featureRevision) {
+                    if (SqlUtil::columnString(*eq, 3) != activeGen.model
+                        || SqlUtil::columnString(*eq, 4) != activeGen.featureRevision) {
                         legacyMismatch = true;
                         break;
                     }
@@ -575,17 +577,17 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                 if (qualifiedMode) {
                     const auto repIt = repByGroup.constFind(gid);
                     if (repIt == repByGroup.cend() || repIt->fileVersion.empty()) continue;
-                    const std::string oPath = eq.value(3).toString().toStdString();
-                    const std::string oVer = eq.value(4).toString().toStdString();
-                    const std::string oKey = eq.value(5).isNull() ? std::string{} : eq.value(5).toString().toStdString();
+                    const std::string oPath = eq->columnText(3);
+                    const std::string oVer = eq->columnText(4);
+                    const std::string oKey = eq->columnIsNull(5) ? std::string{} : eq->columnText(5);
                     const bool matchRep = (oPath == repIt->path
                         && AnalysisSource::versionMatchesPersisted(oVer, repIt->fileVersion));
                     const bool matchKey = (!oKey.empty() && !repIt->contentKey.empty() && oKey == repIt->contentKey);
                     if (!matchRep && !matchKey) continue;
                 }
-                const int dim = eq.value(1).toInt();
+                const int dim = eq->columnInt(1);
                 if (dim != activeGen.vectorDimension) continue;
-                if (!decodeNormalizedFloat16(eq.value(2).toByteArray(), dim, embeddingsF16)) continue;
+                if (!decodeNormalizedFloat16(SqlUtil::columnBytes(*eq, 2), dim, embeddingsF16)) continue;
                 const auto embRow = static_cast<std::int32_t>(embRowToGroupIdx.size());
                 groupToEmbRow[gIdx] = embRow;
                 embRowToGroupIdx.push_back(gIdx);
@@ -605,37 +607,41 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
 
     bool graphQualified = !qualifiedMode;
     if (qualifiedMode && activeGen.valid() && hasNeighborGraph) {
-        QSqlQuery gq(db);
-        gq.prepare(QStringLiteral("SELECT 1 FROM analysis_neighbor_graph WHERE generation_id = ?"));
-        gq.addBindValue(activeGen.id);
-        graphQualified = gq.exec() && gq.next();
+        if (auto gq = db.prepare("SELECT 1 FROM analysis_neighbor_graph WHERE generation_id = ?;")) {
+            gq->bind(1, activeGen.id);
+            auto row = gq->step();
+            graphQualified = row.has_value() && *row;
+        } else {
+            graphQualified = false;
+        }
     }
 
-    if (graphQualified && !embRowToGroupIdx.empty() && hasTable(db, QStringLiteral("track_neighbors"))) {
+    if (graphQualified && !embRowToGroupIdx.empty() && hasTable(db, "track_neighbors")) {
         // Streaming single pass ordered by (content_group_id, rank). Since groupIds
         // is sorted ascending, content_group_id advances monotonically.
-        QSqlQuery nq(db);
+        std::expected<muzaiten::native::SqliteStmt, std::string> nq = std::unexpected(std::string());
         if (schemaVersion >= 5) {
-            nq.prepare(QStringLiteral(
+            nq = db.prepare(
                 "SELECT content_group_id, neighbor_group_id, cosine, top_k"
                 " FROM track_neighbors"
                 " WHERE generation_id = ? AND algorithm_revision = 'cosine-blockwise-v1'"
                 "   AND rank BETWEEN 1 AND top_k"
-                " ORDER BY content_group_id, rank"));
-            nq.addBindValue(activeGen.id);
+                " ORDER BY content_group_id, rank;");
+            if (nq) nq->bind(1, activeGen.id);
         } else {
-            nq.prepare(QStringLiteral(
+            nq = db.prepare(
                 "SELECT content_group_id, neighbor_group_id, cosine, 0"
-                " FROM track_neighbors ORDER BY content_group_id, rank"));
+                " FROM track_neighbors ORDER BY content_group_id, rank;");
         }
-        if (nq.exec()) {
+        if (nq) {
             std::size_t currentGroupCursor = 0;
             qint64 lastSrcGid = std::numeric_limits<qint64>::min();
             std::uint32_t lastSrcIdx = 0;
             bool lastSrcValid = false;
 
-            while (nq.next()) {
-                const qint64 srcGid = nq.value(0).toLongLong();
+            while (auto row = nq->step()) {
+                if (!*row) break;
+                const qint64 srcGid = nq->columnInt64(0);
                 if (srcGid != lastSrcGid) {
                     lastSrcGid = srcGid;
                     const auto srcIt = groupIdToIdx.constFind(srcGid);
@@ -652,13 +658,13 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                 }
                 if (!lastSrcValid) continue;
 
-                const qint64 dstGid = nq.value(1).toLongLong();
+                const qint64 dstGid = nq->columnInt64(1);
                 const auto dstIt = groupIdToIdx.constFind(dstGid);
                 if (dstIt == groupIdToIdx.cend() || groupToEmbRow[dstIt.value()] < 0) continue;
-                const double cosVal = nq.value(2).toDouble();
+                const double cosVal = nq->columnDouble(2);
                 if (!std::isfinite(cosVal)) continue;
                 if (schemaVersion >= 5) {
-                    const std::int32_t rowTopK = nq.value(3).toInt();
+                    const std::int32_t rowTopK = nq->columnInt(3);
                     if (rowTopK > 0) {
                         neighborTopK = (neighborTopK == 0) ? rowTopK : std::min(neighborTopK, rowTopK);
                     }

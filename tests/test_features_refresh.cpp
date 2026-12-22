@@ -1,3 +1,4 @@
+#include "db/SqlUtil.h"
 #include "indexer/Dsp.h"
 
 #include <QCoreApplication>
@@ -13,10 +14,6 @@
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QScopeGuard>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
-#include <QSqlRecord>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
@@ -288,13 +285,12 @@ double bestBitErrorRate(const QByteArray &leftBlob, const QByteArray &rightBlob)
     return best;
 }
 
-bool execSql(QSqlQuery &query, const QString &sql, QString *error)
+bool execSql(muzaiten::native::SqliteDb &db, const QString &sql, QString *error)
 {
-    if (query.exec(sql)) {
+    if (auto res = db.exec(SqlUtil::toUtf8(sql)); res.has_value()) {
         return true;
-    }
-    if (error != nullptr) {
-        *error = query.lastError().text() + QStringLiteral(": ") + sql;
+    } else if (error != nullptr) {
+        *error = SqlUtil::fromUtf8(res.error()) + QStringLiteral(": ") + sql;
     }
     return false;
 }
@@ -307,139 +303,159 @@ QPair<qint64, qint64> fileStats(const QString &path)
 
 void createLibrary(const QString &path, const QStringList &files)
 {
-    const QString connectionName =
-        QStringLiteral("indexer-scan-library-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-        db.setDatabaseName(path);
-        QVERIFY(db.open());
-        QSqlQuery query(db);
-        QString error;
-        QVERIFY2(execSql(query, QStringLiteral(
-                                   "CREATE TABLE tracks("
-                                   " path TEXT PRIMARY KEY,"
-                                   " file_mtime INTEGER NOT NULL,"
-                                   " file_size INTEGER NOT NULL,"
-                                   " duration_ms INTEGER,"
-                                   " scan_error TEXT,"
-                                   " missing INTEGER NOT NULL DEFAULT 0)"),
-                         &error),
-                 qPrintable(error));
+    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+    QVERIFY(opened.has_value());
+    auto &db = *opened;
+    QString error;
+    QVERIFY2(execSql(db, QStringLiteral(
+                             "CREATE TABLE tracks("
+                             " path TEXT PRIMARY KEY,"
+                             " file_mtime INTEGER NOT NULL,"
+                             " file_size INTEGER NOT NULL,"
+                             " duration_ms INTEGER,"
+                             " scan_error TEXT,"
+                             " missing INTEGER NOT NULL DEFAULT 0)"),
+                     &error),
+             qPrintable(error));
 
-        for (const QString &file : files) {
-            const QPair<qint64, qint64> stats = fileStats(file);
-            QSqlQuery insert(db);
-            insert.prepare(QStringLiteral(
-                "INSERT INTO tracks(path, file_mtime, file_size, duration_ms, missing) "
-                "VALUES(?, ?, ?, 210000, 0)"));
-            insert.addBindValue(file);
-            insert.addBindValue(stats.first);
-            insert.addBindValue(stats.second);
-            QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
-        }
-        db.close();
+    auto insert = db.prepare(
+        "INSERT INTO tracks(path, file_mtime, file_size, duration_ms, missing) "
+        "VALUES(?, ?, ?, 210000, 0)");
+    QVERIFY(insert.has_value());
+    for (const QString &file : files) {
+        const QPair<qint64, qint64> stats = fileStats(file);
+        insert->resetAndClear();
+        SqlUtil::bindText(*insert, 1, file);
+        insert->bind(2, stats.first);
+        insert->bind(3, stats.second);
+        auto res = insert->exec();
+        QVERIFY2(res.has_value(), res.error().c_str());
     }
-    QSqlDatabase::removeDatabase(connectionName);
 }
 
-QSqlDatabase openReadOnly(const QString &path, QString *connectionName)
+std::expected<muzaiten::native::SqliteDb, std::string> openReadOnly(const QString &path)
 {
-    *connectionName = QStringLiteral("indexer-scan-read-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), *connectionName);
-    db.setDatabaseName(path);
-    db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
-    return db;
+    muzaiten::native::SqliteOpenOptions opts;
+    opts.readOnly = true;
+    opts.createIfMissing = false;
+    opts.walMode = false;
+    return muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts);
 }
 
-qint64 groupFor(QSqlDatabase &db, const QString &path)
+qint64 groupFor(const muzaiten::native::SqliteDb &db, const QString &path)
 {
-    QSqlQuery query(db);
-    query.prepare(QStringLiteral("SELECT content_group_id FROM files WHERE path = ?"));
-    query.addBindValue(path);
-    if (!query.exec() || !query.next()) {
+    auto query = db.prepare("SELECT content_group_id FROM files WHERE path = ?");
+    if (!query) {
         const QByteArray message = QStringLiteral("missing content group for %1: %2")
-                                       .arg(path, query.lastError().text())
-                                       .toUtf8();
+                                       .arg(path, SqlUtil::fromUtf8(query.error())).toUtf8();
         QTest::qFail(message.constData(), __FILE__, __LINE__);
         return -1;
     }
-    return query.value(0).toLongLong();
+    SqlUtil::bindText(*query, 1, path);
+    auto row = query->step();
+    if (!row || !*row) {
+        const QByteArray message = QStringLiteral("missing content group for %1: %2")
+                                       .arg(path, row ? QStringLiteral("no row") : SqlUtil::fromUtf8(row.error())).toUtf8();
+        QTest::qFail(message.constData(), __FILE__, __LINE__);
+        return -1;
+    }
+    return query->columnInt64(0);
 }
 
-QString decodeHashFor(QSqlDatabase &db, const QString &path)
+QString decodeHashFor(const muzaiten::native::SqliteDb &db, const QString &path)
 {
-    QSqlQuery query(db);
-    query.prepare(QStringLiteral("SELECT decode_hash FROM files WHERE path = ?"));
-    query.addBindValue(path);
-    if (!query.exec() || !query.next()) {
+    auto query = db.prepare("SELECT decode_hash FROM files WHERE path = ?");
+    if (!query) {
         const QByteArray message = QStringLiteral("missing decode hash for %1: %2")
-                                       .arg(path, query.lastError().text())
-                                       .toUtf8();
+                                       .arg(path, SqlUtil::fromUtf8(query.error())).toUtf8();
         QTest::qFail(message.constData(), __FILE__, __LINE__);
         return {};
     }
-    return query.value(0).toString();
+    SqlUtil::bindText(*query, 1, path);
+    auto row = query->step();
+    if (!row || !*row) {
+        const QByteArray message = QStringLiteral("missing decode hash for %1: %2")
+                                       .arg(path, row ? QStringLiteral("no row") : SqlUtil::fromUtf8(row.error())).toUtf8();
+        QTest::qFail(message.constData(), __FILE__, __LINE__);
+        return {};
+    }
+    return SqlUtil::columnString(*query, 0);
 }
 
-QByteArray chromaprintFor(QSqlDatabase &db, const QString &path)
+QByteArray chromaprintFor(const muzaiten::native::SqliteDb &db, const QString &path)
 {
-    QSqlQuery query(db);
-    query.prepare(QStringLiteral("SELECT chromaprint_fp FROM files WHERE path = ?"));
-    query.addBindValue(path);
-    if (!query.exec() || !query.next()) {
+    auto query = db.prepare("SELECT chromaprint_fp FROM files WHERE path = ?");
+    if (!query) {
         const QByteArray message = QStringLiteral("missing chromaprint for %1: %2")
-                                       .arg(path, query.lastError().text())
-                                       .toUtf8();
+                                       .arg(path, SqlUtil::fromUtf8(query.error())).toUtf8();
         QTest::qFail(message.constData(), __FILE__, __LINE__);
         return {};
     }
-    return query.value(0).toByteArray();
+    SqlUtil::bindText(*query, 1, path);
+    auto row = query->step();
+    if (!row || !*row) {
+        const QByteArray message = QStringLiteral("missing chromaprint for %1: %2")
+                                       .arg(path, row ? QStringLiteral("no row") : SqlUtil::fromUtf8(row.error())).toUtf8();
+        QTest::qFail(message.constData(), __FILE__, __LINE__);
+        return {};
+    }
+    return SqlUtil::columnBytes(*query, 0);
 }
 
-void replaceStoredFingerprint(QSqlDatabase &db, const QString &path, const QByteArray &fingerprint)
+void replaceStoredFingerprint(muzaiten::native::SqliteDb &db, const QString &path, const QByteArray &fingerprint)
 {
-    QSqlQuery query(db);
-    query.prepare(QStringLiteral("UPDATE files SET chromaprint_fp = ? WHERE path = ?"));
-    query.addBindValue(fingerprint);
-    query.addBindValue(path);
-    QVERIFY2(query.exec(), qPrintable(query.lastError().text()));
+    auto query = db.prepare("UPDATE files SET chromaprint_fp = ? WHERE path = ?");
+    QVERIFY(query.has_value());
+    SqlUtil::bindBlob(*query, 1, fingerprint);
+    SqlUtil::bindText(*query, 2, path);
+    auto res = query->exec();
+    QVERIFY2(res.has_value(), res.error().c_str());
 }
 
-std::optional<double> optionalFeature(QSqlDatabase &db, qint64 groupId, const QString &column)
+std::optional<double> optionalFeature(const muzaiten::native::SqliteDb &db, qint64 groupId, const QString &column)
 {
-    QSqlQuery query(db);
-    query.prepare(QStringLiteral("SELECT %1 FROM features WHERE content_group_id = ?").arg(column));
-    query.addBindValue(groupId);
-    if (!query.exec() || !query.next()) {
+    auto query = db.prepare(SqlUtil::toUtf8(QStringLiteral("SELECT %1 FROM features WHERE content_group_id = ?").arg(column)));
+    if (!query) {
         const QByteArray message = QStringLiteral("missing feature %1 for group %2: %3")
-                                       .arg(column)
-                                       .arg(groupId)
-                                       .arg(query.lastError().text())
-                                       .toUtf8();
+                                       .arg(column).arg(groupId).arg(SqlUtil::fromUtf8(query.error())).toUtf8();
         QTest::qFail(message.constData(), __FILE__, __LINE__);
         return std::nullopt;
     }
-    if (query.value(0).isNull()) {
+    query->bind(1, groupId);
+    auto row = query->step();
+    if (!row || !*row) {
+        const QByteArray message = QStringLiteral("missing feature %1 for group %2: %3")
+                                       .arg(column).arg(groupId)
+                                       .arg(row ? QStringLiteral("no row") : SqlUtil::fromUtf8(row.error())).toUtf8();
+        QTest::qFail(message.constData(), __FILE__, __LINE__);
         return std::nullopt;
     }
-    return query.value(0).toDouble();
+    if (query->columnIsNull(0)) {
+        return std::nullopt;
+    }
+    return query->columnDouble(0);
 }
 
-QStringList featureRows(QSqlDatabase &db)
+QStringList featureRows(const muzaiten::native::SqliteDb &db)
 {
-    QSqlQuery query(db);
-    if (!query.exec(QStringLiteral(
-            "SELECT content_group_id, tempo_bpm, loudness_lufs, onset_rate_hz, energy, version "
-            "FROM features ORDER BY content_group_id"))) {
-        const QByteArray message = query.lastError().text().toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
+    auto query = db.prepare(
+        "SELECT content_group_id, tempo_bpm, loudness_lufs, onset_rate_hz, energy, version "
+        "FROM features ORDER BY content_group_id");
+    if (!query) {
+        QTest::qFail(query.error().c_str(), __FILE__, __LINE__);
         return {};
     }
     QStringList rows;
-    while (query.next()) {
+    while (true) {
+        auto r = query->step();
+        if (!r) {
+            QTest::qFail(r.error().c_str(), __FILE__, __LINE__);
+            return {};
+        }
+        if (!*r) break;
         QStringList columns;
         for (int index = 0; index < 6; ++index) {
-            columns << (query.value(index).isNull() ? QStringLiteral("NULL") : query.value(index).toString());
+            columns << (query->columnIsNull(index) ? QStringLiteral("NULL") : SqlUtil::columnString(*query, index));
         }
         rows << columns.join(QLatin1Char('|'));
     }
@@ -448,27 +464,23 @@ QStringList featureRows(QSqlDatabase &db)
 
 int fileRowCount(const QString &featuresPath)
 {
-    QString connectionName;
     int count = 0;
-    {
-        QSqlDatabase db = openReadOnly(featuresPath, &connectionName);
-        if (!db.open()) {
-            const QByteArray message = db.lastError().text().toUtf8();
-            QTest::qFail(message.constData(), __FILE__, __LINE__);
-        } else {
-            {
-                QSqlQuery query(db);
-                if (!query.exec(QStringLiteral("SELECT COUNT(*) FROM files")) || !query.next()) {
-                    const QByteArray message = query.lastError().text().toUtf8();
-                    QTest::qFail(message.constData(), __FILE__, __LINE__);
-                } else {
-                    count = query.value(0).toInt();
-                }
-            }
-            db.close();
-        }
+    auto db = openReadOnly(featuresPath);
+    if (!db) {
+        QTest::qFail(db.error().c_str(), __FILE__, __LINE__);
+        return 0;
     }
-    QSqlDatabase::removeDatabase(connectionName);
+    auto query = db->prepare("SELECT COUNT(*) FROM files");
+    if (!query) {
+        QTest::qFail(query.error().c_str(), __FILE__, __LINE__);
+        return 0;
+    }
+    auto row = query->step();
+    if (!row || !*row) {
+        QTest::qFail(row ? "no row" : row.error().c_str(), __FILE__, __LINE__);
+        return 0;
+    }
+    count = query->columnInt(0);
     return count;
 }
 
@@ -477,43 +489,43 @@ int fileRowCount(const QString &featuresPath)
 QStringList storeSnapshot(const QString &featuresPath)
 {
     QStringList rows;
-    QString connectionName;
-    {
-        QSqlDatabase db = openReadOnly(featuresPath, &connectionName);
-        if (!db.open()) {
-            const QByteArray message = db.lastError().text().toUtf8();
-            QTest::qFail(message.constData(), __FILE__, __LINE__);
-        } else {
-            const QStringList queries{
-                QStringLiteral("SELECT path, duration_ms, decode_hash, "
-                               "CASE WHEN chromaprint_fp IS NULL THEN NULL ELSE hex(chromaprint_fp) END, status "
-                               "FROM files ORDER BY path"),
-                QStringLiteral("SELECT path, tempo_bpm, loudness_lufs, loudness_std_db, "
-                               "spectral_centroid_mean_hz, spectral_centroid_std_hz, spectral_flatness_mean, "
-                               "zero_crossing_rate, onset_rate_hz, energy, version "
-                               "FROM file_features ORDER BY path"),
-            };
-            for (const QString &sql : queries) {
-                QSqlQuery query(db);
-                if (!query.exec(sql)) {
-                    const QByteArray message = query.lastError().text().toUtf8();
-                    QTest::qFail(message.constData(), __FILE__, __LINE__);
-                    break;
-                }
-                while (query.next()) {
-                    QStringList columns;
-                    for (int index = 0; index < query.record().count(); ++index) {
-                        columns << (query.value(index).isNull()
-                                        ? QStringLiteral("NULL")
-                                        : query.value(index).toString());
-                    }
-                    rows << columns.join(QLatin1Char('|'));
-                }
+    auto db = openReadOnly(featuresPath);
+    if (!db) {
+        QTest::qFail(db.error().c_str(), __FILE__, __LINE__);
+        return rows;
+    }
+    const std::array<const char *, 2> queries{
+        "SELECT path, duration_ms, decode_hash, "
+        "CASE WHEN chromaprint_fp IS NULL THEN NULL ELSE hex(chromaprint_fp) END, status "
+        "FROM files ORDER BY path",
+        "SELECT path, tempo_bpm, loudness_lufs, loudness_std_db, "
+        "spectral_centroid_mean_hz, spectral_centroid_std_hz, spectral_flatness_mean, "
+        "zero_crossing_rate, onset_rate_hz, energy, version "
+        "FROM file_features ORDER BY path",
+    };
+    for (const char *sql : queries) {
+        auto query = db->prepare(sql);
+        if (!query) {
+            QTest::qFail(query.error().c_str(), __FILE__, __LINE__);
+            break;
+        }
+        const int colCount = query->columnCount();
+        while (true) {
+            auto r = query->step();
+            if (!r) {
+                QTest::qFail(r.error().c_str(), __FILE__, __LINE__);
+                break;
             }
-            db.close();
+            if (!*r) break;
+            QStringList columns;
+            for (int index = 0; index < colCount; ++index) {
+                columns << (query->columnIsNull(index)
+                                ? QStringLiteral("NULL")
+                                : SqlUtil::columnString(*query, index));
+            }
+            rows << columns.join(QLatin1Char('|'));
         }
     }
-    QSqlDatabase::removeDatabase(connectionName);
     return rows;
 }
 
@@ -653,91 +665,91 @@ void IndexerScanTest::generatedFixtureMatrixWritesSchemaV5Features()
              first.value(QStringLiteral("featured_groups")).toInt());
     QCOMPARE(first.value(QStringLiteral("featured_stale")).toInt(), 0);
 
-    QString connectionName;
-    QSqlDatabase db = openReadOnly(features, &connectionName);
-    QVERIFY(db.open());
-
-    // PF-1 contract: every successful file analysis persists its scalar
-    // result immediately, not only whichever paths later become group
-    // representatives. Optional scalar fields remain SQL NULL and the row
-    // itself is still a fresh, final result.
+    QStringList beforeRows;
     {
-        QSqlQuery fileFeatureCount(db);
-        fileFeatureCount.prepare(QStringLiteral(
-            "SELECT COUNT(*), SUM(version = ?) FROM file_features"));
-        fileFeatureCount.addBindValue(QString::fromLatin1(Dsp::kDspVersion));
-        QVERIFY(fileFeatureCount.exec());
-        QVERIFY(fileFeatureCount.next());
-        QCOMPARE(fileFeatureCount.value(0).toInt(), 8);
-        QCOMPARE(fileFeatureCount.value(1).toInt(), 8);
+        auto opened = openReadOnly(features);
+        QVERIFY(opened.has_value());
+        auto &db = *opened;
 
-        QSqlQuery silentFileFeatures(db);
-        silentFileFeatures.prepare(QStringLiteral(
-            "SELECT tempo_bpm, loudness_lufs, energy, version "
-            "FROM file_features WHERE path = ?"));
-        silentFileFeatures.addBindValue(silence);
-        QVERIFY(silentFileFeatures.exec());
-        QVERIFY(silentFileFeatures.next());
-        QVERIFY(silentFileFeatures.value(0).isNull());
-        QVERIFY(silentFileFeatures.value(1).isNull());
-        QVERIFY(silentFileFeatures.value(2).isNull());
-        QCOMPARE(silentFileFeatures.value(3).toString(), QString::fromLatin1(Dsp::kDspVersion));
+        // PF-1 contract: every successful file analysis persists its scalar
+        // result immediately, not only whichever paths later become group
+        // representatives. Optional scalar fields remain SQL NULL and the row
+        // itself is still a fresh, final result.
+        {
+            auto fileFeatureCount = db.prepare("SELECT COUNT(*), SUM(version = ?) FROM file_features");
+            QVERIFY(fileFeatureCount.has_value());
+            fileFeatureCount->bind(1, std::string_view(Dsp::kDspVersion));
+            auto row = fileFeatureCount->step();
+            QVERIFY(row.has_value() && *row);
+            QCOMPARE(fileFeatureCount->columnInt(0), 8);
+            QCOMPARE(fileFeatureCount->columnInt(1), 8);
+
+            auto silentFileFeatures = db.prepare(
+                "SELECT tempo_bpm, loudness_lufs, energy, version "
+                "FROM file_features WHERE path = ?");
+            QVERIFY(silentFileFeatures.has_value());
+            SqlUtil::bindText(*silentFileFeatures, 1, silence);
+            auto sRow = silentFileFeatures->step();
+            QVERIFY(sRow.has_value() && *sRow);
+            QVERIFY(silentFileFeatures->columnIsNull(0));
+            QVERIFY(silentFileFeatures->columnIsNull(1));
+            QVERIFY(silentFileFeatures->columnIsNull(2));
+            QCOMPARE(SqlUtil::columnString(*silentFileFeatures, 3), QString::fromLatin1(Dsp::kDspVersion));
+        }
+
+        for (const QString &file : {sineFlac, sineWav, sineMp3, padded, click120, click90, pink, silence}) {
+            const QByteArray indexed = chromaprintFor(db, file);
+            const QByteArray fpcalc = fpcalcFingerprint(file);
+            const auto indexedValues = decodeFingerprint(indexed);
+            const auto fpcalcValues = decodeFingerprint(fpcalc);
+            QVERIFY2(!indexedValues.empty(), qPrintable(file));
+            QVERIFY2(!fpcalcValues.empty(), qPrintable(file));
+            const double lengthRatio = static_cast<double>(indexedValues.size()) / static_cast<double>(fpcalcValues.size());
+            QVERIFY2(lengthRatio >= 0.9 && lengthRatio <= 1.1,
+                     qPrintable(QStringLiteral("%1 fingerprint length ratio %2").arg(file).arg(lengthRatio)));
+            const double ber = bestBitErrorRate(indexed, fpcalc);
+            QVERIFY2(ber < kFingerprintBerGate,
+                     qPrintable(QStringLiteral("%1 BER %2").arg(file).arg(ber)));
+        }
+
+        const qint64 sineGroup = groupFor(db, sineFlac);
+        QCOMPARE(groupFor(db, sineWav), sineGroup);
+        QCOMPARE(groupFor(db, sineMp3), sineGroup);
+        QVERIFY(groupFor(db, padded) != sineGroup);
+        QCOMPARE(decodeHashFor(db, sineFlac), decodeHashFor(db, sineWav));
+
+        const qint64 click120Group = groupFor(db, click120);
+        const qint64 click90Group = groupFor(db, click90);
+        const std::optional<double> tempo120 = optionalFeature(db, click120Group, QStringLiteral("tempo_bpm"));
+        const std::optional<double> tempo90 = optionalFeature(db, click90Group, QStringLiteral("tempo_bpm"));
+        QVERIFY(tempo120.has_value());
+        QVERIFY(tempo90.has_value());
+        QVERIFY2(std::abs(*tempo120 - 120.0) <= 3.0,
+                 qPrintable(QStringLiteral("120 BPM fixture estimated %1").arg(*tempo120)));
+        QVERIFY2(std::abs(*tempo90 - 90.0) <= 3.0,
+                 qPrintable(QStringLiteral("90 BPM fixture estimated %1").arg(*tempo90)));
+
+        const std::optional<double> onset120 = optionalFeature(db, click120Group, QStringLiteral("onset_rate_hz"));
+        QVERIFY(onset120.has_value());
+        QVERIFY2(std::abs(*onset120 - 2.0) <= 0.4,
+                 qPrintable(QStringLiteral("120 BPM onset rate estimated %1").arg(*onset120)));
+
+        const qint64 pinkGroup = groupFor(db, pink);
+        const std::optional<double> indexedPinkLufs = optionalFeature(db, pinkGroup, QStringLiteral("loudness_lufs"));
+        QVERIFY(indexedPinkLufs.has_value());
+        const double measuredPinkLufs = ffmpegIntegratedLufs(pink);
+        QVERIFY2(std::abs(*indexedPinkLufs - measuredPinkLufs) <= 0.5,
+                 qPrintable(QStringLiteral("indexed %1 LUFS, ffmpeg ebur128 %2 LUFS")
+                                .arg(*indexedPinkLufs)
+                                .arg(measuredPinkLufs)));
+
+        const qint64 silenceGroup = groupFor(db, silence);
+        QVERIFY(!optionalFeature(db, silenceGroup, QStringLiteral("tempo_bpm")).has_value());
+        QVERIFY(!optionalFeature(db, silenceGroup, QStringLiteral("loudness_lufs")).has_value());
+        QVERIFY(!optionalFeature(db, silenceGroup, QStringLiteral("energy")).has_value());
+
+        beforeRows = featureRows(db);
     }
-
-    for (const QString &file : {sineFlac, sineWav, sineMp3, padded, click120, click90, pink, silence}) {
-        const QByteArray indexed = chromaprintFor(db, file);
-        const QByteArray fpcalc = fpcalcFingerprint(file);
-        const auto indexedValues = decodeFingerprint(indexed);
-        const auto fpcalcValues = decodeFingerprint(fpcalc);
-        QVERIFY2(!indexedValues.empty(), qPrintable(file));
-        QVERIFY2(!fpcalcValues.empty(), qPrintable(file));
-        const double lengthRatio = static_cast<double>(indexedValues.size()) / static_cast<double>(fpcalcValues.size());
-        QVERIFY2(lengthRatio >= 0.9 && lengthRatio <= 1.1,
-                 qPrintable(QStringLiteral("%1 fingerprint length ratio %2").arg(file).arg(lengthRatio)));
-        const double ber = bestBitErrorRate(indexed, fpcalc);
-        QVERIFY2(ber < kFingerprintBerGate,
-                 qPrintable(QStringLiteral("%1 BER %2").arg(file).arg(ber)));
-    }
-
-    const qint64 sineGroup = groupFor(db, sineFlac);
-    QCOMPARE(groupFor(db, sineWav), sineGroup);
-    QCOMPARE(groupFor(db, sineMp3), sineGroup);
-    QVERIFY(groupFor(db, padded) != sineGroup);
-    QCOMPARE(decodeHashFor(db, sineFlac), decodeHashFor(db, sineWav));
-
-    const qint64 click120Group = groupFor(db, click120);
-    const qint64 click90Group = groupFor(db, click90);
-    const std::optional<double> tempo120 = optionalFeature(db, click120Group, QStringLiteral("tempo_bpm"));
-    const std::optional<double> tempo90 = optionalFeature(db, click90Group, QStringLiteral("tempo_bpm"));
-    QVERIFY(tempo120.has_value());
-    QVERIFY(tempo90.has_value());
-    QVERIFY2(std::abs(*tempo120 - 120.0) <= 3.0,
-             qPrintable(QStringLiteral("120 BPM fixture estimated %1").arg(*tempo120)));
-    QVERIFY2(std::abs(*tempo90 - 90.0) <= 3.0,
-             qPrintable(QStringLiteral("90 BPM fixture estimated %1").arg(*tempo90)));
-
-    const std::optional<double> onset120 = optionalFeature(db, click120Group, QStringLiteral("onset_rate_hz"));
-    QVERIFY(onset120.has_value());
-    QVERIFY2(std::abs(*onset120 - 2.0) <= 0.4,
-             qPrintable(QStringLiteral("120 BPM onset rate estimated %1").arg(*onset120)));
-
-    const qint64 pinkGroup = groupFor(db, pink);
-    const std::optional<double> indexedPinkLufs = optionalFeature(db, pinkGroup, QStringLiteral("loudness_lufs"));
-    QVERIFY(indexedPinkLufs.has_value());
-    const double measuredPinkLufs = ffmpegIntegratedLufs(pink);
-    QVERIFY2(std::abs(*indexedPinkLufs - measuredPinkLufs) <= 0.5,
-             qPrintable(QStringLiteral("indexed %1 LUFS, ffmpeg ebur128 %2 LUFS")
-                            .arg(*indexedPinkLufs)
-                            .arg(measuredPinkLufs)));
-
-    const qint64 silenceGroup = groupFor(db, silence);
-    QVERIFY(!optionalFeature(db, silenceGroup, QStringLiteral("tempo_bpm")).has_value());
-    QVERIFY(!optionalFeature(db, silenceGroup, QStringLiteral("loudness_lufs")).has_value());
-    QVERIFY(!optionalFeature(db, silenceGroup, QStringLiteral("energy")).has_value());
-
-    const QStringList beforeRows = featureRows(db);
-    db.close();
-    QSqlDatabase::removeDatabase(connectionName);
 
     const QJsonObject second = runIndexer({
         QStringLiteral("refresh"),
@@ -752,12 +764,11 @@ void IndexerScanTest::generatedFixtureMatrixWritesSchemaV5Features()
     QCOMPARE(second.value(QStringLiteral("scanned")).toInt(), 0);
     QCOMPARE(second.value(QStringLiteral("skipped")).toInt(), 8);
 
-    connectionName.clear();
-    db = openReadOnly(features, &connectionName);
-    QVERIFY(db.open());
-    QCOMPARE(featureRows(db), beforeRows);
-    db.close();
-    QSqlDatabase::removeDatabase(connectionName);
+    {
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        QCOMPARE(featureRows(*db), beforeRows);
+    }
 
     const QJsonObject status = runIndexer({
         QStringLiteral("status"),
@@ -813,36 +824,26 @@ void IndexerScanTest::groupIdsStayStableWhenLibraryGrows()
     runIndexer(scanArgs);
 
     {
-        const QString connectionName = QStringLiteral("indexer-scan-fpcalc-%1")
-                                           .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(features);
-            QVERIFY(db.open());
-            replaceStoredFingerprint(db, tone, fpcalcFingerprint(tone));
-            replaceStoredFingerprint(db, click, fpcalcFingerprint(click));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
+        QVERIFY(db.has_value());
+        replaceStoredFingerprint(*db, tone, fpcalcFingerprint(tone));
+        replaceStoredFingerprint(*db, click, fpcalcFingerprint(click));
     }
 
     qint64 toneGroup = -1;
     qint64 clickGroup = -1;
     QStringList toneFeatureBefore;
     {
-        QString connectionName;
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
-        toneGroup = groupFor(db, tone);
-        clickGroup = groupFor(db, click);
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        toneGroup = groupFor(*db, tone);
+        clickGroup = groupFor(*db, click);
         QVERIFY(toneGroup != clickGroup);
-        for (const QString &row : featureRows(db)) {
+        for (const QString &row : featureRows(*db)) {
             if (row.startsWith(QStringLiteral("%1|").arg(toneGroup))) {
                 toneFeatureBefore << row;
             }
         }
-        db.close();
-        QSqlDatabase::removeDatabase(connectionName);
     }
     QCOMPARE(toneFeatureBefore.size(), 1);
 
@@ -850,127 +851,121 @@ void IndexerScanTest::groupIdsStayStableWhenLibraryGrows()
     // regroup must never orphan or misassociate these while their content
     // still exists.
     {
-        const QString connectionName = QStringLiteral("indexer-scan-embed-%1")
-                                           .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
+        QVERIFY(db.has_value());
+        QString error;
+        QVERIFY2(execSql(*db, QStringLiteral(
+                                   "CREATE TABLE IF NOT EXISTS embeddings("
+                                   " content_group_id INTEGER PRIMARY KEY,"
+                                   " model TEXT NOT NULL, version TEXT NOT NULL,"
+                                   " dim INTEGER NOT NULL, vector BLOB NOT NULL)"),
+                         &error),
+                 qPrintable(error));
+        QVERIFY2(execSql(*db, QStringLiteral(
+                                   "CREATE TABLE IF NOT EXISTS track_neighbors("
+                                   " content_group_id INTEGER NOT NULL,"
+                                   " neighbor_group_id INTEGER NOT NULL,"
+                                   " rank INTEGER NOT NULL, cosine REAL NOT NULL,"
+                                   " PRIMARY KEY(content_group_id, rank))"),
+                         &error),
+                 qPrintable(error));
+        QVERIFY2(execSql(*db, QStringLiteral(
+                                   "INSERT INTO semantic_generations("
+                                   "capability, model, checkpoint_sha256, feature_revision, vector_dim,"
+                                   " created_at, active) VALUES('clap', 'test-model', 'test-sha', 'v1', 2, 1, 1)"),
+                         &error), qPrintable(error));
+        const qint64 generationId = db->lastInsertRowId();
         {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(features);
-            QVERIFY(db.open());
-            QSqlQuery query(db);
-            QString error;
-            QVERIFY2(execSql(query, QStringLiteral(
-                                       "CREATE TABLE IF NOT EXISTS embeddings("
-                                       " content_group_id INTEGER PRIMARY KEY,"
-                                       " model TEXT NOT NULL, version TEXT NOT NULL,"
-                                       " dim INTEGER NOT NULL, vector BLOB NOT NULL)"),
-                             &error),
-                     qPrintable(error));
-            QVERIFY2(execSql(query, QStringLiteral(
-                                       "CREATE TABLE IF NOT EXISTS track_neighbors("
-                                       " content_group_id INTEGER NOT NULL,"
-                                       " neighbor_group_id INTEGER NOT NULL,"
-                                       " rank INTEGER NOT NULL, cosine REAL NOT NULL,"
-                                       " PRIMARY KEY(content_group_id, rank))"),
-                             &error),
-                     qPrintable(error));
-            QSqlQuery insert(db);
-            QVERIFY2(execSql(query, QStringLiteral(
-                                       "INSERT INTO semantic_generations("
-                                       "capability, model, checkpoint_sha256, feature_revision, vector_dim,"
-                                       " created_at, active) VALUES('clap', 'test-model', 'test-sha', 'v1', 2, 1, 1)"),
-                             &error), qPrintable(error));
-            const qint64 generationId = query.lastInsertId().toLongLong();
-            insert.prepare(QStringLiteral(
+            auto insert = db->prepare(
                 "INSERT INTO embeddings(content_group_id, generation_id, dim, vector)"
-                " VALUES(?, ?, 2, x'0000803f00000000')"));
-            insert.addBindValue(toneGroup);
-            insert.addBindValue(generationId);
-            QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
-            QSqlQuery neighbor(db);
-            neighbor.prepare(QStringLiteral(
+                " VALUES(?, ?, 2, x'0000803f00000000')");
+            QVERIFY(insert.has_value());
+            insert->bind(1, toneGroup);
+            insert->bind(2, generationId);
+            auto res = insert->exec();
+            QVERIFY2(res.has_value(), res.error().c_str());
+        }
+        {
+            auto neighbor = db->prepare(
                 "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine,"
                 " generation_id, algorithm_revision, top_k)"
-                " VALUES(?, ?, 1, 0.5, ?, 'cosine-blockwise-v1', 1)"));
-            neighbor.addBindValue(toneGroup);
-            neighbor.addBindValue(clickGroup);
-            neighbor.addBindValue(generationId);
-            QVERIFY2(neighbor.exec(), qPrintable(neighbor.lastError().text()));
-            // A one-file addition must not rebuild/delete stable components.
-            // The full-regroup path deletes every group before reinserting it;
-            // this trigger makes that accidental fallback a hard failure.
-            QVERIFY2(execSql(query, QStringLiteral(
-                "CREATE TRIGGER preserve_existing_groups BEFORE DELETE ON content_groups "
-                "WHEN OLD.id IN (%1, %2) "
-                "BEGIN SELECT RAISE(ABORT, 'stable group was rebuilt'); END")
-                .arg(toneGroup)
-                .arg(clickGroup), &error), qPrintable(error));
-            db.close();
+                " VALUES(?, ?, 1, 0.5, ?, 'cosine-blockwise-v1', 1)");
+            QVERIFY(neighbor.has_value());
+            neighbor->bind(1, toneGroup);
+            neighbor->bind(2, clickGroup);
+            neighbor->bind(3, generationId);
+            auto res = neighbor->exec();
+            QVERIFY2(res.has_value(), res.error().c_str());
         }
-        QSqlDatabase::removeDatabase(connectionName);
+        // A one-file addition must not rebuild/delete stable components.
+        // The full-regroup path deletes every group before reinserting it;
+        // this trigger makes that accidental fallback a hard failure.
+        QVERIFY2(execSql(*db, QStringLiteral(
+            "CREATE TRIGGER preserve_existing_groups BEFORE DELETE ON content_groups "
+            "WHEN OLD.id IN (%1, %2) "
+            "BEGIN SELECT RAISE(ABORT, 'stable group was rebuilt'); END")
+            .arg(toneGroup)
+            .arg(clickGroup), &error), qPrintable(error));
     }
 
     ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
             QStringLiteral("anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100"),
             added});
     {
-        const QString connectionName = QStringLiteral("indexer-scan-grow-%1")
-                                           .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(library);
-            QVERIFY(db.open());
-            const QPair<qint64, qint64> stats = fileStats(added);
-            QSqlQuery insert(db);
-            insert.prepare(QStringLiteral(
-                "INSERT INTO tracks(path, file_mtime, file_size, duration_ms, missing) "
-                "VALUES(?, ?, ?, 210000, 0)"));
-            insert.addBindValue(added);
-            insert.addBindValue(stats.first);
-            insert.addBindValue(stats.second);
-            QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(library));
+        QVERIFY(db.has_value());
+        const QPair<qint64, qint64> stats = fileStats(added);
+        auto insert = db->prepare(
+            "INSERT INTO tracks(path, file_mtime, file_size, duration_ms, missing) "
+            "VALUES(?, ?, ?, 210000, 0)");
+        QVERIFY(insert.has_value());
+        SqlUtil::bindText(*insert, 1, added);
+        insert->bind(2, stats.first);
+        insert->bind(3, stats.second);
+        auto res = insert->exec();
+        QVERIFY2(res.has_value(), res.error().c_str());
     }
 
     const QJsonObject grown = runIndexer(scanArgs);
     QCOMPARE(grown.value(QStringLiteral("scanned")).toInt(), 1);
     QCOMPARE(grown.value(QStringLiteral("skipped")).toInt(), 2);
 
-    QString connectionName;
-    QSqlDatabase db = openReadOnly(features, &connectionName);
-    QVERIFY(db.open());
+    auto db = openReadOnly(features);
+    QVERIFY(db.has_value());
 
-    QCOMPARE(groupFor(db, tone), toneGroup);
-    QCOMPARE(groupFor(db, click), clickGroup);
-    const qint64 addedGroup = groupFor(db, added);
+    QCOMPARE(groupFor(*db, tone), toneGroup);
+    QCOMPARE(groupFor(*db, click), clickGroup);
+    const qint64 addedGroup = groupFor(*db, added);
     QVERIFY(addedGroup != toneGroup && addedGroup != clickGroup);
 
     QStringList toneFeatureAfter;
-    for (const QString &row : featureRows(db)) {
+    for (const QString &row : featureRows(*db)) {
         if (row.startsWith(QStringLiteral("%1|").arg(toneGroup))) {
             toneFeatureAfter << row;
         }
     }
     QCOMPARE(toneFeatureAfter, toneFeatureBefore);
 
-    QSqlQuery embedding(db);
-    embedding.prepare(QStringLiteral(
-        "SELECT g.model FROM embeddings e JOIN semantic_generations g ON g.id = e.generation_id"
-        " WHERE e.content_group_id = ?"));
-    embedding.addBindValue(toneGroup);
-    QVERIFY2(embedding.exec() && embedding.next(), "planted embedding lost its group");
-    QCOMPARE(embedding.value(0).toString(), QStringLiteral("test-model"));
+    {
+        auto embedding = db->prepare(
+            "SELECT g.model FROM embeddings e JOIN semantic_generations g ON g.id = e.generation_id"
+            " WHERE e.content_group_id = ?");
+        QVERIFY(embedding.has_value());
+        embedding->bind(1, toneGroup);
+        auto r = embedding->step();
+        QVERIFY2(r.has_value() && *r, "planted embedding lost its group");
+        QCOMPARE(SqlUtil::columnString(*embedding, 0), QStringLiteral("test-model"));
+    }
 
-    QSqlQuery neighbor(db);
-    neighbor.prepare(QStringLiteral(
-        "SELECT neighbor_group_id FROM track_neighbors WHERE content_group_id = ?"));
-    neighbor.addBindValue(toneGroup);
-    QVERIFY2(neighbor.exec() && neighbor.next(), "planted neighbor row lost its group");
-    QCOMPARE(neighbor.value(0).toLongLong(), clickGroup);
-
-    db.close();
-    QSqlDatabase::removeDatabase(connectionName);
+    {
+        auto neighbor = db->prepare(
+            "SELECT neighbor_group_id FROM track_neighbors WHERE content_group_id = ?");
+        QVERIFY(neighbor.has_value());
+        neighbor->bind(1, toneGroup);
+        auto r = neighbor->step();
+        QVERIFY2(r.has_value() && *r, "planted neighbor row lost its group");
+        QCOMPARE(neighbor->columnInt64(0), clickGroup);
+    }
 }
 
 void IndexerScanTest::incrementalRegroupSplitsAndMergesAffectedGroup()
@@ -1006,53 +1001,34 @@ void IndexerScanTest::incrementalRegroupSplitsAndMergesAffectedGroup()
     qint64 originalGroup = -1;
     qint64 stableGroup = -1;
     {
-        QString connectionName;
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
-        originalGroup = groupFor(db, original);
-        QCOMPARE(groupFor(db, copy), originalGroup);
-        stableGroup = groupFor(db, stable);
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        originalGroup = groupFor(*db, original);
+        QCOMPARE(groupFor(*db, copy), originalGroup);
+        stableGroup = groupFor(*db, stable);
         QVERIFY(stableGroup != originalGroup);
-        db.close();
-        QSqlDatabase::removeDatabase(connectionName);
     }
 
     // Protect the unrelated component: incremental split/merge may delete an
     // affected id that becomes orphaned, but it must never rebuild this one.
     {
-        const QString connectionName = QStringLiteral("incremental-trigger-%1")
-                                           .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(features);
-            QVERIFY(db.open());
-            QSqlQuery trigger(db);
-            QVERIFY(trigger.exec(QStringLiteral(
-                "CREATE TRIGGER preserve_stable_group BEFORE DELETE ON content_groups "
-                "WHEN OLD.id=%1 BEGIN SELECT RAISE(ABORT, 'stable group was rebuilt'); END")
-                .arg(stableGroup)));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
+        QVERIFY(db.has_value());
+        QVERIFY(db->exec(SqlUtil::toUtf8(QStringLiteral(
+            "CREATE TRIGGER preserve_stable_group BEFORE DELETE ON content_groups "
+            "WHEN OLD.id=%1 BEGIN SELECT RAISE(ABORT, 'stable group was rebuilt'); END")
+            .arg(stableGroup))).has_value());
     }
 
     const auto markChanged = [&](const QString &path) {
-        const QString connectionName = QStringLiteral("incremental-library-%1")
-                                           .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(library);
-            QVERIFY(db.open());
-            QSqlQuery update(db);
-            update.prepare(QStringLiteral(
-                "UPDATE tracks SET file_mtime=file_mtime+1, file_size=? WHERE path=?"));
-            update.addBindValue(QFileInfo(path).size());
-            update.addBindValue(path);
-            QVERIFY(update.exec());
-            QCOMPARE(update.numRowsAffected(), 1);
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(library));
+        QVERIFY(db.has_value());
+        auto update = db->prepare("UPDATE tracks SET file_mtime=file_mtime+1, file_size=? WHERE path=?");
+        QVERIFY(update.has_value());
+        update->bind(1, QFileInfo(path).size());
+        SqlUtil::bindText(*update, 2, path);
+        QVERIFY(update->exec().has_value());
+        QCOMPARE(db->changes(), 1);
     };
 
     // Changing one member can split a previously transitive component. The
@@ -1067,16 +1043,13 @@ void IndexerScanTest::incrementalRegroupSplitsAndMergesAffectedGroup()
 
     qint64 splitGroup = -1;
     {
-        QString connectionName;
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
-        QCOMPARE(groupFor(db, original), originalGroup);
-        splitGroup = groupFor(db, copy);
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        QCOMPARE(groupFor(*db, original), originalGroup);
+        splitGroup = groupFor(*db, copy);
         QVERIFY(splitGroup != originalGroup);
-        QCOMPARE(groupFor(db, stable), stableGroup);
+        QCOMPARE(groupFor(*db, stable), stableGroup);
         QCOMPARE(split.value(QStringLiteral("groups")).toInt(), 3);
-        db.close();
-        QSqlDatabase::removeDatabase(connectionName);
     }
 
     // Restoring exact decoded identity merges only the two affected groups;
@@ -1087,21 +1060,18 @@ void IndexerScanTest::incrementalRegroupSplitsAndMergesAffectedGroup()
     const QJsonObject merged = runIndexer(scanArgs);
     QCOMPARE(merged.value(QStringLiteral("scanned")).toInt(), 1);
     {
-        QString connectionName;
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
-        QCOMPARE(groupFor(db, original), originalGroup);
-        QCOMPARE(groupFor(db, copy), originalGroup);
-        QCOMPARE(groupFor(db, stable), stableGroup);
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        QCOMPARE(groupFor(*db, original), originalGroup);
+        QCOMPARE(groupFor(*db, copy), originalGroup);
+        QCOMPARE(groupFor(*db, stable), stableGroup);
         QCOMPARE(merged.value(QStringLiteral("groups")).toInt(), 2);
-        QSqlQuery transient(db);
-        transient.prepare(QStringLiteral("SELECT COUNT(*) FROM content_groups WHERE id=?"));
-        transient.addBindValue(splitGroup);
-        QVERIFY(transient.exec());
-        QVERIFY(transient.next());
-        QCOMPARE(transient.value(0).toInt(), 0);
-        db.close();
-        QSqlDatabase::removeDatabase(connectionName);
+        auto transient = db->prepare("SELECT COUNT(*) FROM content_groups WHERE id=?");
+        QVERIFY(transient.has_value());
+        transient->bind(1, splitGroup);
+        auto r = transient->step();
+        QVERIFY(r.has_value() && *r);
+        QCOMPARE(transient->columnInt(0), 0);
     }
 }
 
@@ -1120,20 +1090,18 @@ void IndexerScanTest::contentGroupLookupIsIndexed()
     runIndexer({QStringLiteral("refresh"), QStringLiteral("--library"), library,
                 QStringLiteral("--features"), features, QStringLiteral("--progress=jsonl")});
 
-    QString connectionName;
     {
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
-        QSqlQuery plan(db);
-        QVERIFY(plan.exec(QStringLiteral(
-            "EXPLAIN QUERY PLAN SELECT path FROM files WHERE content_group_id = 1 ORDER BY path")));
-        QVERIFY(plan.next());
-        const QString detail = plan.value(3).toString();
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        auto plan = db->prepare(
+            "EXPLAIN QUERY PLAN SELECT path FROM files WHERE content_group_id = 1 ORDER BY path");
+        QVERIFY(plan.has_value());
+        auto r = plan->step();
+        QVERIFY(r.has_value() && *r);
+        const QString detail = SqlUtil::columnString(*plan, 3);
         // The planner names the index it chose; a scan says SCAN instead.
         QVERIFY2(detail.contains(QStringLiteral("idx_files_content_group")), qPrintable(detail));
-        db.close();
     }
-    QSqlDatabase::removeDatabase(connectionName);
 }
 
 void IndexerScanTest::powerOptionsReportEffectiveJobs()
@@ -1314,53 +1282,38 @@ void IndexerScanTest::incrementalRescanPreservesFeatureRows()
 
     qint64 toneAGroup = -1;
     {
-        QString connectionName;
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
-        toneAGroup = groupFor(db, toneA);
-        db.close();
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        toneAGroup = groupFor(*db, toneA);
     }
 
     // Plant a sentinel in toneA's feature row: incremental rescans must keep
     // the row (freshness is keyed on the dsp version), not wipe + recompute.
     {
-        const QString connectionName = QStringLiteral("indexer-scan-sentinel-%1")
-                                           .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(features);
-            QVERIFY(db.open());
-            QSqlQuery update(db);
-            update.prepare(QStringLiteral("UPDATE features SET tempo_bpm = 999.5 WHERE content_group_id = ?"));
-            update.addBindValue(toneAGroup);
-            QVERIFY2(update.exec(), qPrintable(update.lastError().text()));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
+        QVERIFY(db.has_value());
+        auto update = db->prepare("UPDATE features SET tempo_bpm = 999.5 WHERE content_group_id = ?");
+        QVERIFY(update.has_value());
+        update->bind(1, toneAGroup);
+        auto res = update->exec();
+        QVERIFY2(res.has_value(), res.error().c_str());
     }
 
     ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
             QStringLiteral("anoisesrc=color=pink:duration=20:amplitude=0.2:sample_rate=44100"), added});
     {
-        const QString connectionName = QStringLiteral("indexer-scan-grow-%1")
-                                           .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(library);
-            QVERIFY(db.open());
-            const QPair<qint64, qint64> stats = fileStats(added);
-            QSqlQuery insert(db);
-            insert.prepare(QStringLiteral(
-                "INSERT INTO tracks(path, file_mtime, file_size, duration_ms, missing) "
-                "VALUES(?, ?, ?, 210000, 0)"));
-            insert.addBindValue(added);
-            insert.addBindValue(stats.first);
-            insert.addBindValue(stats.second);
-            QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(library));
+        QVERIFY(db.has_value());
+        const QPair<qint64, qint64> stats = fileStats(added);
+        auto insert = db->prepare(
+            "INSERT INTO tracks(path, file_mtime, file_size, duration_ms, missing) "
+            "VALUES(?, ?, ?, 210000, 0)");
+        QVERIFY(insert.has_value());
+        SqlUtil::bindText(*insert, 1, added);
+        insert->bind(2, stats.first);
+        insert->bind(3, stats.second);
+        auto res = insert->exec();
+        QVERIFY2(res.has_value(), res.error().c_str());
     }
 
     const QJsonObject second = runIndexer(scanArgs);
@@ -1371,25 +1324,28 @@ void IndexerScanTest::incrementalRescanPreservesFeatureRows()
     QCOMPARE(third.value(QStringLiteral("scanned")).toInt(), 0);
 
     {
-        QString connectionName;
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
-        const std::optional<double> tempo = optionalFeature(db, toneAGroup, QStringLiteral("tempo_bpm"));
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        const std::optional<double> tempo = optionalFeature(*db, toneAGroup, QStringLiteral("tempo_bpm"));
         QVERIFY2(tempo.has_value(), "sentinel feature row was wiped by a rescan");
         QCOMPARE(*tempo, 999.5);
-        const qint64 addedGroup = groupFor(db, added);
+        const qint64 addedGroup = groupFor(*db, added);
         QVERIFY(addedGroup != toneAGroup);
-        QSqlQuery count(db);
-        QVERIFY(count.exec(QStringLiteral("SELECT COUNT(*) FROM features")));
-        QVERIFY(count.next());
-        QCOMPARE(count.value(0).toInt(), 3);
+        {
+            auto count = db->prepare("SELECT COUNT(*) FROM features");
+            QVERIFY(count.has_value());
+            auto r = count->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(count->columnInt(0), 3);
+        }
         // The no-op third run must not clobber the incremental run's summary.
-        QSqlQuery meta(db);
-        QVERIFY(meta.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'last_scan_scanned'")));
-        QVERIFY(meta.next());
-        QCOMPARE(meta.value(0).toString(), QStringLiteral("1"));
-        db.close();
-        QSqlDatabase::removeDatabase(connectionName);
+        {
+            auto meta = db->prepare("SELECT value FROM meta WHERE key = 'last_scan_scanned'");
+            QVERIFY(meta.has_value());
+            auto r = meta->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(SqlUtil::columnString(*meta, 0), QStringLiteral("1"));
+        }
     }
 }
 
@@ -1439,16 +1395,16 @@ void IndexerScanTest::featurePhaseProgressAndStaleDenom()
 
     QVector<qint64> groupIds;
     {
-        QString connectionName;
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
-        QSqlQuery query(db);
-        QVERIFY(query.exec(QStringLiteral("SELECT content_group_id FROM features ORDER BY content_group_id")));
-        while (query.next()) {
-            groupIds.push_back(query.value(0).toLongLong());
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        auto query = db->prepare("SELECT content_group_id FROM features ORDER BY content_group_id");
+        QVERIFY(query.has_value());
+        while (true) {
+            auto r = query->step();
+            QVERIFY(r.has_value());
+            if (!*r) break;
+            groupIds.push_back(query->columnInt64(0));
         }
-        db.close();
-        QSqlDatabase::removeDatabase(connectionName);
     }
     // Need missing + older + NULL + at least one fresh remaining.
     QVERIFY2(groupIds.size() >= 4,
@@ -1457,32 +1413,31 @@ void IndexerScanTest::featurePhaseProgressAndStaleDenom()
     const int expectedStale = 3;
 
     {
-        QString connectionName =
-            QStringLiteral("feature-stale-mutate-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
+        QVERIFY(db.has_value());
         {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(features);
-            QVERIFY(db.open());
-            QSqlQuery del(db);
-            del.prepare(QStringLiteral("DELETE FROM features WHERE content_group_id = ?"));
-            del.addBindValue(groupIds.at(0));
-            QVERIFY2(del.exec(), qPrintable(del.lastError().text()));
-
-            QSqlQuery stale(db);
-            stale.prepare(QStringLiteral("UPDATE features SET version = '0' WHERE content_group_id = ?"));
-            stale.addBindValue(groupIds.at(1));
-            QVERIFY2(stale.exec(), qPrintable(stale.lastError().text()));
-
-            // Schema is NOT NULL; empty version is the null-ish stale stand-in
-            // (true SQL NULL only appears via LEFT JOIN on a missing row).
-            QSqlQuery emptyVersion(db);
-            emptyVersion.prepare(QStringLiteral("UPDATE features SET version = '' WHERE content_group_id = ?"));
-            emptyVersion.addBindValue(groupIds.at(2));
-            QVERIFY2(emptyVersion.exec(), qPrintable(emptyVersion.lastError().text()));
-            // Remaining groups stay current version → fresh, excluded from N
-            db.close();
+            auto del = db->prepare("DELETE FROM features WHERE content_group_id = ?");
+            QVERIFY(del.has_value());
+            del->bind(1, groupIds.at(0));
+            auto res = del->exec();
+            QVERIFY2(res.has_value(), res.error().c_str());
         }
-        QSqlDatabase::removeDatabase(connectionName);
+        {
+            auto stale = db->prepare("UPDATE features SET version = '0' WHERE content_group_id = ?");
+            QVERIFY(stale.has_value());
+            stale->bind(1, groupIds.at(1));
+            auto res = stale->exec();
+            QVERIFY2(res.has_value(), res.error().c_str());
+        }
+        // Schema is NOT NULL; empty version is the null-ish stale stand-in
+        // (true SQL NULL only appears via LEFT JOIN on a missing row).
+        {
+            auto emptyVersion = db->prepare("UPDATE features SET version = '' WHERE content_group_id = ?");
+            QVERIFY(emptyVersion.has_value());
+            emptyVersion->bind(1, groupIds.at(2));
+            auto res = emptyVersion->exec();
+            QVERIFY2(res.has_value(), res.error().c_str());
+        }
     }
 
     const QJsonObject staleStatus = runIndexer({
@@ -1523,21 +1478,23 @@ void IndexerScanTest::featurePhaseProgressAndStaleDenom()
     QCOMPARE(refresh.value(QStringLiteral("featured_stale")).toInt(), 0);
 
     {
-        QString connectionName;
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
-        QSqlQuery count(db);
-        QVERIFY(count.exec(QStringLiteral("SELECT COUNT(*) FROM features")));
-        QVERIFY(count.next());
-        QCOMPARE(count.value(0).toInt(), totalGroups);
-        QSqlQuery versions(db);
-        versions.prepare(QStringLiteral("SELECT COUNT(*) FROM features WHERE version = ?"));
-        versions.addBindValue(QString::fromLatin1(Dsp::kDspVersion));
-        QVERIFY(versions.exec());
-        QVERIFY(versions.next());
-        QCOMPARE(versions.value(0).toInt(), totalGroups);
-        db.close();
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        {
+            auto count = db->prepare("SELECT COUNT(*) FROM features");
+            QVERIFY(count.has_value());
+            auto r = count->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(count->columnInt(0), totalGroups);
+        }
+        {
+            auto versions = db->prepare("SELECT COUNT(*) FROM features WHERE version = ?");
+            QVERIFY(versions.has_value());
+            versions->bind(1, std::string_view(Dsp::kDspVersion));
+            auto r = versions->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(versions->columnInt(0), totalGroups);
+        }
     }
 }
 
@@ -1614,24 +1571,22 @@ void prepareFeatureCopyFixture(const QTemporaryDir &dir)
     QCOMPARE(setup.value(QStringLiteral("scanned")).toInt(), kCopyCancelItems);
     QCOMPARE(setup.value(QStringLiteral("featured_fresh")).toInt(), kCopyCancelItems);
 
-    const QString connectionName = QStringLiteral("copy-cancel-%1")
-        .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
     {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-        db.setDatabaseName(dir.filePath(QStringLiteral("features.sqlite")));
-        QVERIFY(db.open());
-        QSqlQuery query(db);
-        query.prepare(QStringLiteral(
-            "SELECT COUNT(*) FROM (SELECT MIN(path) AS path FROM files "
-            "WHERE status='ok' AND content_group_id IS NOT NULL GROUP BY content_group_id) reps "
-            "JOIN file_features ff ON ff.path=reps.path WHERE ff.version=?"));
-        query.addBindValue(QString::fromLatin1(Dsp::kDspVersion));
-        QVERIFY(query.exec());
-        QVERIFY(query.next());
-        QCOMPARE(query.value(0).toInt(), kCopyCancelItems);
-        QVERIFY(query.exec(QStringLiteral("UPDATE features SET version='0'")));
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dir.filePath(QStringLiteral("features.sqlite"))));
+        QVERIFY(db.has_value());
+        {
+            auto query = db->prepare(
+                "SELECT COUNT(*) FROM (SELECT MIN(path) AS path FROM files "
+                "WHERE status='ok' AND content_group_id IS NOT NULL GROUP BY content_group_id) reps "
+                "JOIN file_features ff ON ff.path=reps.path WHERE ff.version=?");
+            QVERIFY(query.has_value());
+            query->bind(1, std::string_view(Dsp::kDspVersion));
+            auto r = query->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(query->columnInt(0), kCopyCancelItems);
+        }
+        QVERIFY(db->exec("UPDATE features SET version='0'").has_value());
     }
-    QSqlDatabase::removeDatabase(connectionName);
     // Missing source paths make a decode fallback fail, so success proves the
     // durable group writes came from the fresh per-file cache.
     QVERIFY(QDir().rename(audioPath, dir.filePath(QStringLiteral("input-audio"))));
@@ -1680,21 +1635,23 @@ void cancelAtCheckpoint(const QTemporaryDir &dir, const QByteArray &checkpoint,
 
 void checkFeatureInventory(const QTemporaryDir &dir, int freshCount, int staleCount)
 {
-    QString connectionName;
+    auto db = openReadOnly(dir.filePath(QStringLiteral("features.sqlite")));
+    QVERIFY(db.has_value());
     {
-        QSqlDatabase db = openReadOnly(dir.filePath(QStringLiteral("features.sqlite")), &connectionName);
-        QVERIFY(db.open());
-        QSqlQuery query(db);
-        query.prepare(QStringLiteral("SELECT COUNT(*) FROM features WHERE version=?"));
-        query.addBindValue(QString::fromLatin1(Dsp::kDspVersion));
-        QVERIFY(query.exec());
-        QVERIFY(query.next());
-        QCOMPARE(query.value(0).toInt(), freshCount);
-        QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*) FROM features WHERE version='0'")));
-        QVERIFY(query.next());
-        QCOMPARE(query.value(0).toInt(), staleCount);
+        auto query = db->prepare("SELECT COUNT(*) FROM features WHERE version=?");
+        QVERIFY(query.has_value());
+        query->bind(1, std::string_view(Dsp::kDspVersion));
+        auto r = query->step();
+        QVERIFY(r.has_value() && *r);
+        QCOMPARE(query->columnInt(0), freshCount);
     }
-    QSqlDatabase::removeDatabase(connectionName);
+    {
+        auto query = db->prepare("SELECT COUNT(*) FROM features WHERE version='0'");
+        QVERIFY(query.has_value());
+        auto r = query->step();
+        QVERIFY(r.has_value() && *r);
+        QCOMPARE(query->columnInt(0), staleCount);
+    }
 }
 
 void checkCancellationJsonl(const QByteArray &bytes, int completed)
@@ -1851,18 +1808,10 @@ void IndexerScanTest::schemaV3StoreUpgradesInPlaceKeepingFeatureRows()
     // v3-shaped features rows (the historical version-mismatch drop wiped
     // them; upgrades are additive now).
     {
-        QString connectionName = QStringLiteral("upgrade-mutate-%1")
-                                     .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(features);
-            QVERIFY(db.open());
-            QSqlQuery mutate(db);
-            QVERIFY(mutate.exec(QStringLiteral("UPDATE meta SET value='3' WHERE key='schema_version'")));
-            QVERIFY(mutate.exec(QStringLiteral("DROP TABLE IF EXISTS file_features")));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
+        QVERIFY(db.has_value());
+        QVERIFY(db->exec("UPDATE meta SET value='3' WHERE key='schema_version'").has_value());
+        QVERIFY(db->exec("DROP TABLE IF EXISTS file_features").has_value());
     }
 
     const QJsonObject rescan = runIndexer({
@@ -1875,24 +1824,30 @@ void IndexerScanTest::schemaV3StoreUpgradesInPlaceKeepingFeatureRows()
     QCOMPARE(rescan.value(QStringLiteral("schema_version")).toInt(), 5);
 
     {
-        QString connectionName;
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
-        QSqlQuery meta(db);
-        QVERIFY(meta.exec(QStringLiteral("SELECT value FROM meta WHERE key='schema_version'")));
-        QVERIFY(meta.next());
-        QCOMPARE(meta.value(0).toString(), QStringLiteral("5"));
-        QSqlQuery count(db);
-        QVERIFY(count.exec(QStringLiteral("SELECT COUNT(*) FROM features")));
-        QVERIFY(count.next());
-        QCOMPARE(count.value(0).toInt(), featuredBefore);
-        QSqlQuery table(db);
-        QVERIFY(table.exec(QStringLiteral(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='file_features'")));
-        QVERIFY(table.next());
-        QCOMPARE(table.value(0).toInt(), 1);
-        db.close();
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        {
+            auto meta = db->prepare("SELECT value FROM meta WHERE key='schema_version'");
+            QVERIFY(meta.has_value());
+            auto r = meta->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(SqlUtil::columnString(*meta, 0), QStringLiteral("5"));
+        }
+        {
+            auto count = db->prepare("SELECT COUNT(*) FROM features");
+            QVERIFY(count.has_value());
+            auto r = count->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(count->columnInt(0), featuredBefore);
+        }
+        {
+            auto table = db->prepare(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='file_features'");
+            QVERIFY(table.has_value());
+            auto r = table->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(table->columnInt(0), 1);
+        }
     }
 }
 
@@ -1908,13 +1863,9 @@ void IndexerScanTest::interruptedSemanticMigrationResumesWithoutDuplicateRows()
                 QStringLiteral("--features"), features, QStringLiteral("--no-semantic"),
                 QStringLiteral("--json")});
 
-    const QString connectionName = QStringLiteral("interrupted-semantic-%1")
-                                       .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
     {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-        db.setDatabaseName(features);
-        QVERIFY(db.open());
-        QSqlQuery query(db);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
+        QVERIFY(db.has_value());
         QString error;
         const QString setup = QStringLiteral(
             "UPDATE meta SET value='4' WHERE key='schema_version';"
@@ -1934,11 +1885,9 @@ void IndexerScanTest::interruptedSemanticMigrationResumesWithoutDuplicateRows()
             "INSERT INTO embeddings VALUES(10, 1, 512, x'00000000');"
             "INSERT INTO track_neighbors VALUES(10, 11, 1, 0.5, 1, 'cosine-blockwise-v1', 1);");
         for (const QString &statement : setup.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
-            QVERIFY2(execSql(query, statement, &error), qPrintable(error));
+            QVERIFY2(execSql(*db, statement, &error), qPrintable(error));
         }
-        db.close();
     }
-    QSqlDatabase::removeDatabase(connectionName);
 
     const QJsonObject result = runIndexer({
         QStringLiteral("refresh"), QStringLiteral("--stage"), QStringLiteral("features"),
@@ -1947,26 +1896,19 @@ void IndexerScanTest::interruptedSemanticMigrationResumesWithoutDuplicateRows()
     });
     QCOMPARE(result.value(QStringLiteral("schema_version")).toInt(), 5);
 
-    QString readConnection;
-    QSqlDatabase db = openReadOnly(features, &readConnection);
-    QVERIFY(db.open());
-    QSqlQuery query(db);
-    QVERIFY(query.exec(QStringLiteral(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
-        " AND name IN ('embeddings_v4', 'track_neighbors_v4')")));
-    QVERIFY(query.next());
-    QCOMPARE(query.value(0).toInt(), 0);
-    QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*) FROM semantic_generations")));
-    QVERIFY(query.next());
-    QCOMPARE(query.value(0).toInt(), 1);
-    QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*) FROM embeddings")));
-    QVERIFY(query.next());
-    QCOMPARE(query.value(0).toInt(), 1);
-    QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*) FROM track_neighbors")));
-    QVERIFY(query.next());
-    QCOMPARE(query.value(0).toInt(), 1);
-    db.close();
-    QSqlDatabase::removeDatabase(readConnection);
+    auto db = openReadOnly(features);
+    QVERIFY(db.has_value());
+    auto scalarInt = [&](std::string_view sql) -> int {
+        auto q = db->prepare(sql);
+        if (!q) return -1;
+        auto r = q->step();
+        return (r && *r) ? q->columnInt(0) : -1;
+    };
+    QCOMPARE(scalarInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                       " AND name IN ('embeddings_v4', 'track_neighbors_v4')"), 0);
+    QCOMPARE(scalarInt("SELECT COUNT(*) FROM semantic_generations"), 1);
+    QCOMPARE(scalarInt("SELECT COUNT(*) FROM embeddings"), 1);
+    QCOMPARE(scalarInt("SELECT COUNT(*) FROM track_neighbors"), 1);
 }
 
 void IndexerScanTest::providerStatusAllowsSlowModelInspection()
@@ -2059,23 +2001,14 @@ void IndexerScanTest::forcedRefreshCopiesWithoutTouchingAudio()
     // store meeting a newer binary). The refresh must decode representatives
     // and, as a side effect, backfill fresh file_features rows.
     {
-        QString connectionName = QStringLiteral("copy-test-%1")
-                                     .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(features);
-            QVERIFY(db.open());
-            QSqlQuery stale(db);
-            QVERIFY(stale.exec(QStringLiteral("UPDATE features SET version='old'")));
-            // Poison the stale cache too: a version-blind copy would leak
-            // these impossible values into current group rows. The fallback
-            // must decode, replace each representative's cache row, and copy
-            // none of these sentinels.
-            QVERIFY(stale.exec(QStringLiteral(
-                "UPDATE file_features SET version='old', tempo_bpm=999, energy=999")));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
+        QVERIFY(db.has_value());
+        QVERIFY(db->exec("UPDATE features SET version='old'").has_value());
+        // Poison the stale cache too: a version-blind copy would leak
+        // these impossible values into current group rows. The fallback
+        // must decode, replace each representative's cache row, and copy
+        // none of these sentinels.
+        QVERIFY(db->exec("UPDATE file_features SET version='old', tempo_bpm=999, energy=999").has_value());
     }
     const QJsonObject migration = runIndexer({
         QStringLiteral("refresh"), QStringLiteral("--library"), library,
@@ -2086,53 +2019,43 @@ void IndexerScanTest::forcedRefreshCopiesWithoutTouchingAudio()
     QCOMPARE(migration.value(QStringLiteral("features_written")).toInt(), groups);
     QCOMPARE(migration.value(QStringLiteral("feature_groups_failed")).toInt(), 0);
     {
-        QString connectionName;
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
         {
-            QSqlQuery freshRepresentatives(db);
-            freshRepresentatives.prepare(QStringLiteral(
+            auto freshRepresentatives = db->prepare(
                 "SELECT COUNT(*) FROM ("
                 " SELECT content_group_id, MIN(path) AS path FROM files "
                 " WHERE content_group_id IS NOT NULL AND status='ok' "
                 " GROUP BY content_group_id"
                 ") reps JOIN file_features ff ON ff.path=reps.path "
-                "WHERE ff.version=?"));
-            freshRepresentatives.addBindValue(QString::fromLatin1(Dsp::kDspVersion));
-            QVERIFY(freshRepresentatives.exec());
-            QVERIFY(freshRepresentatives.next());
-            QCOMPARE(freshRepresentatives.value(0).toInt(), groups);
-
-            QSqlQuery poison(db);
-            QVERIFY(poison.exec(QStringLiteral(
-                "SELECT COUNT(*) FROM features WHERE tempo_bpm=999 OR energy=999")));
-            QVERIFY(poison.next());
-            QCOMPARE(poison.value(0).toInt(), 0);
+                "WHERE ff.version=?");
+            QVERIFY(freshRepresentatives.has_value());
+            freshRepresentatives->bind(1, std::string_view(Dsp::kDspVersion));
+            auto r = freshRepresentatives->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(freshRepresentatives->columnInt(0), groups);
         }
-        db.close();
-        QSqlDatabase::removeDatabase(connectionName);
+        {
+            auto poison = db->prepare("SELECT COUNT(*) FROM features WHERE tempo_bpm=999 OR energy=999");
+            QVERIFY(poison.has_value());
+            auto r = poison->step();
+            QVERIFY(r.has_value() && *r);
+            QCOMPARE(poison->columnInt(0), 0);
+        }
     }
 
-    // Second forced refresh with fresh per-file rows — and NO audio on disk.
+    // Second forced refresh with fresh per-file rows, and NO audio on disk.
     // Success is only possible on the pure copy path; any attempted decode
     // would surface as feature_groups_failed. The trigger additionally proves
     // the feature-only command does not rebuild already-clean content groups;
     // that unrelated O(files) work would erase the warm-path latency win.
     {
-        QString connectionName = QStringLiteral("copy-test2-%1")
-                                     .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(features);
-            QVERIFY(db.open());
-            QSqlQuery stale(db);
-            QVERIFY(stale.exec(QStringLiteral("UPDATE features SET version='old'")));
-            QVERIFY(stale.exec(QStringLiteral(
-                "CREATE TRIGGER reject_unneeded_regroup BEFORE DELETE ON content_groups "
-                "BEGIN SELECT RAISE(ABORT, 'feature-only refresh regrouped clean store'); END")));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
+        QVERIFY(db.has_value());
+        QVERIFY(db->exec("UPDATE features SET version='old'").has_value());
+        QVERIFY(db->exec(
+            "CREATE TRIGGER reject_unneeded_regroup BEFORE DELETE ON content_groups "
+            "BEGIN SELECT RAISE(ABORT, 'feature-only refresh regrouped clean store'); END").has_value());
     }
     for (const QString &path : paths) {
         QVERIFY(QFile::remove(path));
@@ -2181,19 +2104,12 @@ void IndexerScanTest::orphanedFileFeatureRowsAreSwept()
     // Simulate a pruned files row; the per-file scalar row must follow it on
     // the next scan that regroups (adding a third file forces that path).
     {
-        QString connectionName = QStringLiteral("sweep-%1")
-                                     .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(features);
-            QVERIFY(db.open());
-            QSqlQuery prune(db);
-            prune.prepare(QStringLiteral("DELETE FROM files WHERE path = ?"));
-            prune.addBindValue(paths.first());
-            QVERIFY(prune.exec());
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
+        QVERIFY(db.has_value());
+        auto prune = db->prepare("DELETE FROM files WHERE path = ?");
+        QVERIFY(prune.has_value());
+        SqlUtil::bindText(*prune, 1, paths.first());
+        QVERIFY(prune->exec().has_value());
     }
     const QString extra = audioDir.filePath(QStringLiteral("sweep-extra.wav"));
     ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
@@ -2210,17 +2126,14 @@ void IndexerScanTest::orphanedFileFeatureRowsAreSwept()
     });
 
     {
-        QString connectionName;
-        QSqlDatabase db = openReadOnly(features, &connectionName);
-        QVERIFY(db.open());
-        QSqlQuery gone(db);
-        gone.prepare(QStringLiteral("SELECT COUNT(*) FROM file_features WHERE path = ?"));
-        gone.addBindValue(paths.first());
-        QVERIFY(gone.exec());
-        QVERIFY(gone.next());
-        QCOMPARE(gone.value(0).toInt(), 0);
-        db.close();
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = openReadOnly(features);
+        QVERIFY(db.has_value());
+        auto gone = db->prepare("SELECT COUNT(*) FROM file_features WHERE path = ?");
+        QVERIFY(gone.has_value());
+        SqlUtil::bindText(*gone, 1, paths.first());
+        auto r = gone->step();
+        QVERIFY(r.has_value() && *r);
+        QCOMPARE(gone->columnInt(0), 0);
     }
 }
 
@@ -2579,23 +2492,21 @@ sys.exit(2)
 
     // Hold an open read transaction on features.sqlite so any blocking TRUNCATE
     // checkpoint would stall for the full SQLite busy timeout (5000 ms).
-    QString readerConnName;
-    QSqlDatabase readerDb = openReadOnly(features, &readerConnName);
-    QVERIFY(readerDb.open());
+    auto readerDb = openReadOnly(features);
+    QVERIFY(readerDb.has_value());
     const auto closeReader = qScopeGuard([&] {
-        if (readerDb.isOpen()) {
-            QSqlQuery endTx(readerDb);
-            endTx.exec(QStringLiteral("ROLLBACK"));
-            readerDb.close();
+        if (readerDb && readerDb->isOpen()) {
+            (void)readerDb->exec("ROLLBACK");
+            readerDb->close();
         }
-        readerDb = QSqlDatabase();
-        QSqlDatabase::removeDatabase(readerConnName);
     });
     {
-        QSqlQuery pin(readerDb);
-        QVERIFY2(pin.exec(QStringLiteral("BEGIN")), qPrintable(pin.lastError().text()));
-        QVERIFY2(pin.exec(QStringLiteral("SELECT COUNT(*) FROM meta")), qPrintable(pin.lastError().text()));
-        QVERIFY(pin.next());
+        auto b = readerDb->exec("BEGIN");
+        QVERIFY2(b.has_value(), b.error().c_str());
+        auto pin = readerDb->prepare("SELECT COUNT(*) FROM meta");
+        QVERIFY2(pin.has_value(), pin.error().c_str());
+        auto r = pin->step();
+        QVERIFY2(r.has_value() && *r, r ? "no row" : r.error().c_str());
     }
 
     QProcess process;

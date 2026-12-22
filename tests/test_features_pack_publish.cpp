@@ -1,12 +1,11 @@
 #include "ExportPublicationFixture.h"
+#include "db/SqlUtil.h"
 #include "fs/FilePublish.h"
 #include "indexer/DspVersion.h"
 #include "indexer/FeaturesPack.h"
 
 #include <QDir>
 #include <QFileInfo>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QString>
 #include <QStringList>
 #include <QTemporaryDir>
@@ -27,37 +26,29 @@ struct ExportResult {
 // Creates the smallest schema-5 store the export reads: one analysed recording.
 bool createStore(const QString &path)
 {
-    const QString connection = QStringLiteral("features-pack-publish-fixture");
-    bool created = true;
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-        db.setDatabaseName(path);
-        created = db.open();
-        QSqlQuery query(db);
-        const QStringList statements{
-            QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"),
-            QStringLiteral("INSERT INTO meta VALUES('schema_version', '5')"),
-            QStringLiteral("CREATE TABLE files(path TEXT PRIMARY KEY, status TEXT, content_group_id INTEGER, "
-                           "decode_hash TEXT)"),
-            QStringLiteral("CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, version TEXT)"),
-            QStringLiteral("CREATE TABLE file_features(path TEXT PRIMARY KEY, extractor TEXT, version TEXT, "
-                           "tempo_bpm REAL, loudness_lufs REAL, loudness_std_db REAL, "
-                           "spectral_centroid_mean_hz REAL, spectral_centroid_std_hz REAL, "
-                           "spectral_flatness_mean REAL, zero_crossing_rate REAL, onset_rate_hz REAL, energy REAL)"),
-            QStringLiteral("INSERT INTO files VALUES('/synthetic/one.flac', 'ok', 1, '%1')")
-                .arg(QString(64, QLatin1Char('a'))),
-            QStringLiteral("INSERT INTO features VALUES(1, '%1')").arg(QLatin1String(Dsp::kDspVersion)),
-            QStringLiteral("INSERT INTO file_features VALUES('/synthetic/one.flac', 'muzaiten-dsp', '%1', "
-                           "120, -14, 3, 2000, 500, 0.2, 0.05, 2, 0.5)")
-                .arg(QLatin1String(Dsp::kDspVersion)),
-        };
-        for (const QString &statement : statements) {
-            created = created && query.exec(statement);
-        }
-        db.close();
+    auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+    if (!db) return false;
+    const QStringList statements{
+        QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"),
+        QStringLiteral("INSERT INTO meta VALUES('schema_version', '5')"),
+        QStringLiteral("CREATE TABLE files(path TEXT PRIMARY KEY, status TEXT, content_group_id INTEGER, "
+                       "decode_hash TEXT)"),
+        QStringLiteral("CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, version TEXT)"),
+        QStringLiteral("CREATE TABLE file_features(path TEXT PRIMARY KEY, extractor TEXT, version TEXT, "
+                       "tempo_bpm REAL, loudness_lufs REAL, loudness_std_db REAL, "
+                       "spectral_centroid_mean_hz REAL, spectral_centroid_std_hz REAL, "
+                       "spectral_flatness_mean REAL, zero_crossing_rate REAL, onset_rate_hz REAL, energy REAL)"),
+        QStringLiteral("INSERT INTO files VALUES('/synthetic/one.flac', 'ok', 1, '%1')")
+            .arg(QString(64, QLatin1Char('a'))),
+        QStringLiteral("INSERT INTO features VALUES(1, '%1')").arg(QLatin1String(Dsp::kDspVersion)),
+        QStringLiteral("INSERT INTO file_features VALUES('/synthetic/one.flac', 'muzaiten-dsp', '%1', "
+                       "120, -14, 3, 2000, 500, 0.2, 0.05, 2, 0.5)")
+            .arg(QLatin1String(Dsp::kDspVersion)),
+    };
+    for (const QString &statement : statements) {
+        if (!db->exec(SqlUtil::toUtf8(statement))) return false;
     }
-    QSqlDatabase::removeDatabase(connection);
-    return created;
+    return true;
 }
 
 ExportResult exportPack(const QString &path, const QString &store, bool replace)

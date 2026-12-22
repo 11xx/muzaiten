@@ -1,12 +1,10 @@
+#include "db/SqlUtil.h"
 #include "features/AnalysisSource.h"
 #include "features/FeatureStore.h"
 
 #include "indexer/DspVersion.h"
 
 #include <QFile>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
@@ -40,291 +38,254 @@ private slots:
 
 namespace {
 
-bool execSql(QSqlQuery &query, const QString &sql, QString *error)
+bool execSql(muzaiten::native::SqliteDb &db, std::string_view sql, QString *error)
 {
-    if (query.exec(sql)) {
+    if (auto res = db.exec(sql); res.has_value()) {
         return true;
-    }
-    if (error != nullptr) {
-        *error = query.lastError().text() + QStringLiteral(": ") + sql;
+    } else if (error != nullptr) {
+        *error = SqlUtil::fromUtf8(res.error()) + QStringLiteral(": ") + SqlUtil::fromUtf8(sql);
     }
     return false;
 }
 
 bool createFixtureDatabase(const QString &path, int schemaVersion, QString *error)
 {
-    const QString connectionName =
-        QStringLiteral("feature-store-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+    if (!opened) {
+        if (error != nullptr) *error = SqlUtil::fromUtf8(opened.error());
+        return false;
+    }
+    auto &db = *opened;
+
     bool ok = true;
-
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-        db.setDatabaseName(path);
-        if (!db.open()) {
-            if (error != nullptr) {
-                *error = db.lastError().text();
-            }
-            ok = false;
-        }
-
-        if (ok) {
-            QSqlQuery query(db);
-            ok = ok && execSql(query, QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"), error);
-            ok = ok && execSql(query, QStringLiteral(
-                                      "CREATE TABLE files("
-                                      " path TEXT PRIMARY KEY,"
-                                      " mtime INTEGER NOT NULL,"
-                                      " size INTEGER NOT NULL,"
-                                      " duration_ms INTEGER,"
-                                      " decode_hash TEXT,"
-                                      " chromaprint_fp BLOB,"
-                                      " content_group_id INTEGER,"
-                                      " analyzed_at INTEGER NOT NULL,"
-                                      " status TEXT NOT NULL DEFAULT 'ok')"),
-                                  error);
-            ok = ok && execSql(query, QStringLiteral(
-                                      "CREATE TABLE content_groups(id INTEGER PRIMARY KEY AUTOINCREMENT)"),
-                                  error);
-            if (schemaVersion >= 3) {
-                ok = ok && execSql(query, QStringLiteral(
-                                          "CREATE TABLE features("
-                                          " content_group_id INTEGER PRIMARY KEY,"
-                                          " tempo_bpm REAL,"
-                                          " loudness_lufs REAL,"
-                                          " loudness_std_db REAL,"
-                                          " spectral_centroid_mean_hz REAL,"
-                                          " spectral_centroid_std_hz REAL,"
-                                          " spectral_flatness_mean REAL,"
-                                          " zero_crossing_rate REAL,"
-                                          " onset_rate_hz REAL,"
-                                          " energy REAL,"
-                                          " extractor TEXT NOT NULL,"
-                                          " version TEXT NOT NULL)"),
-                                      error);
-            } else {
-                ok = ok && execSql(query, QStringLiteral(
-                                          "CREATE TABLE features("
-                                          " content_group_id INTEGER PRIMARY KEY,"
-                                          " bliss_vector BLOB NOT NULL,"
-                                          " tempo_bpm REAL,"
-                                          " loudness REAL,"
-                                          " energy REAL,"
-                                          " brightness REAL,"
-                                          " extractor TEXT NOT NULL,"
-                                          " version TEXT NOT NULL)"),
-                                      error);
-            }
-            if (schemaVersion >= 5) {
-                ok = ok && execSql(query, QStringLiteral(
-                                          "CREATE TABLE semantic_generations("
-                                          " id INTEGER PRIMARY KEY, capability TEXT, model TEXT,"
-                                          " checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER,"
-                                          " active INTEGER)"), error);
-                ok = ok && execSql(query, QStringLiteral(
-                                          "CREATE TABLE embeddings("
-                                          " content_group_id INTEGER, generation_id INTEGER, dim INTEGER,"
-                                          " vector BLOB, PRIMARY KEY(content_group_id, generation_id))"), error);
-                ok = ok && execSql(query, QStringLiteral(
-                                          "CREATE TABLE track_neighbors("
-                                          " content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER,"
-                                          " cosine REAL, generation_id INTEGER, algorithm_revision TEXT, top_k INTEGER,"
-                                          " PRIMARY KEY(content_group_id, generation_id, rank))"), error);
-                ok = ok && execSql(query, QStringLiteral(
-                                          "INSERT INTO semantic_generations VALUES(1, 'clap', 'fixture-model',"
-                                          " 'fixture-sha', 'fixture-revision', 2, 1)"), error);
-            } else if (schemaVersion >= 2) {
-                ok = ok && execSql(query, QStringLiteral(
-                                          "CREATE TABLE embeddings("
-                                          " content_group_id INTEGER PRIMARY KEY,"
-                                          " model TEXT NOT NULL,"
-                                          " version TEXT NOT NULL,"
-                                          " dim INTEGER NOT NULL,"
-                                          " vector BLOB NOT NULL)"),
-                                      error);
-                ok = ok && execSql(query, QStringLiteral(
-                                          "CREATE TABLE track_neighbors("
-                                          " content_group_id INTEGER NOT NULL,"
-                                          " neighbor_group_id INTEGER NOT NULL,"
-                                          " rank INTEGER NOT NULL,"
-                                          " cosine REAL NOT NULL,"
-                                          " PRIMARY KEY(content_group_id, rank))"),
-                                      error);
-            }
-        }
-
-        if (ok) {
-            QSqlQuery meta(db);
-            meta.prepare(QStringLiteral("INSERT INTO meta(key, value) VALUES('schema_version', ?)"));
-            meta.addBindValue(QString::number(schemaVersion));
-            if (!meta.exec()) {
-                if (error != nullptr) {
-                    *error = meta.lastError().text();
-                }
-                ok = false;
-            }
-        }
-
-        if (ok) {
-            QSqlQuery groups(db);
-            ok = ok && execSql(groups, QStringLiteral("INSERT INTO content_groups(id) VALUES(10)"), error);
-            ok = ok && execSql(groups, QStringLiteral("INSERT INTO content_groups(id) VALUES(11)"), error);
-        }
-
-        auto insertFile = [&](const QString &filePath, qint64 mtime, qint64 size, qint64 durationMs,
-                              const QString &hash, const QByteArray &fingerprint,
-                              std::optional<qint64> groupId, const QString &status) {
-            if (!ok) {
-                return;
-            }
-            QSqlQuery insert(db);
-            insert.prepare(QStringLiteral(
-                "INSERT INTO files(path, mtime, size, duration_ms, decode_hash, chromaprint_fp, "
-                "content_group_id, analyzed_at, status) VALUES(?, ?, ?, ?, ?, ?, ?, 1000, ?)"));
-            insert.addBindValue(filePath);
-            insert.addBindValue(mtime);
-            insert.addBindValue(size);
-            insert.addBindValue(durationMs);
-            insert.addBindValue(hash);
-            insert.addBindValue(fingerprint);
-            insert.addBindValue(groupId.has_value() ? QVariant(*groupId) : QVariant());
-            insert.addBindValue(status);
-            if (!insert.exec()) {
-                if (error != nullptr) {
-                    *error = insert.lastError().text();
-                }
-                ok = false;
-            }
-        };
-
-        insertFile(QStringLiteral("/music/a.flac"), 11, 100, 5000, QStringLiteral("hash-a"),
-                   QByteArray::fromHex("01020304"), 10, QStringLiteral("ok"));
-        insertFile(QStringLiteral("/music/a-copy.wav"), 12, 120, 5000, QStringLiteral("hash-a"),
-                   QByteArray::fromHex("01020304"), 10, QStringLiteral("ok"));
-        insertFile(QStringLiteral("/music/b.flac"), 13, 130, 7000, QStringLiteral("hash-b"),
-                   QByteArray::fromHex("05060708"), 11, QStringLiteral("ok"));
-        insertFile(QStringLiteral("/music/broken.flac"), 14, 140, 0, QString(),
-                   QByteArray(), std::nullopt, QStringLiteral("decode_failed"));
-
-        if (ok && schemaVersion >= 3) {
-            QSqlQuery featureA(db);
-            featureA.prepare(QStringLiteral(
-                "INSERT INTO features(content_group_id, tempo_bpm, loudness_lufs, loudness_std_db, "
-                "spectral_centroid_mean_hz, spectral_centroid_std_hz, spectral_flatness_mean, "
-                "zero_crossing_rate, onset_rate_hz, energy, extractor, version) "
-                "VALUES(10, 120.5, -12.0, 1.5, 2300.0, 120.0, 0.2, 0.04, 2.0, 0.75, 'fixture', ?)"));
-            featureA.addBindValue(QLatin1String(Dsp::kDspVersion));
-            if (!featureA.exec()) {
-                if (error != nullptr) {
-                    *error = featureA.lastError().text();
-                }
-                ok = false;
-            }
-        }
-        if (ok && schemaVersion >= 3) {
-            QSqlQuery featureB(db);
-            featureB.prepare(QStringLiteral(
-                "INSERT INTO features(content_group_id, tempo_bpm, loudness_lufs, loudness_std_db, "
-                "spectral_centroid_mean_hz, spectral_centroid_std_hz, spectral_flatness_mean, "
-                "zero_crossing_rate, onset_rate_hz, energy, extractor, version) "
-                "VALUES(11, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'fixture', ?)"));
-            featureB.addBindValue(QLatin1String(Dsp::kDspVersion));
-            if (!featureB.exec()) {
-                if (error != nullptr) {
-                    *error = featureB.lastError().text();
-                }
-                ok = false;
-            }
-        }
-
-        if (ok && schemaVersion < 3) {
-            QSqlQuery featureA(db);
-            featureA.prepare(QStringLiteral(
-                "INSERT INTO features(content_group_id, bliss_vector, tempo_bpm, loudness, energy, "
-                "brightness, extractor, version) VALUES(10, ?, 120.5, -12.0, 0.75, 0.6, 'fixture', ?)"));
-            featureA.addBindValue(QByteArray::fromHex("0000803f"));
-            featureA.addBindValue(QLatin1String(Dsp::kDspVersion));
-            if (!featureA.exec()) {
-                if (error != nullptr) {
-                    *error = featureA.lastError().text();
-                }
-                ok = false;
-            }
-        }
-        if (ok && schemaVersion < 3) {
-            QSqlQuery featureB(db);
-            featureB.prepare(QStringLiteral(
-                "INSERT INTO features(content_group_id, bliss_vector, tempo_bpm, loudness, energy, "
-                "brightness, extractor, version) VALUES(11, ?, NULL, NULL, NULL, NULL, 'fixture', ?)"));
-            featureB.addBindValue(QByteArray::fromHex("00000040"));
-            featureB.addBindValue(QLatin1String(Dsp::kDspVersion));
-            if (!featureB.exec()) {
-                if (error != nullptr) {
-                    *error = featureB.lastError().text();
-                }
-                ok = false;
-            }
-        }
-
-        if (ok && schemaVersion >= 5) {
-            QSqlQuery embeddingA(db);
-            embeddingA.prepare(QStringLiteral(
-                "INSERT INTO embeddings(content_group_id, generation_id, dim, vector) VALUES(10, 1, 2, ?)"));
-            embeddingA.addBindValue(QByteArray::fromHex("0000803f00000000"));
-            ok = embeddingA.exec();
-        } else if (ok && schemaVersion >= 2) {
-            QSqlQuery embeddingA(db);
-            embeddingA.prepare(QStringLiteral(
-                "INSERT INTO embeddings(content_group_id, model, version, dim, vector) "
-                "VALUES(10, 'fixture-model', 'fixture-version', 2, ?)"));
-            embeddingA.addBindValue(QByteArray::fromHex("0000803f00000000"));
-            if (!embeddingA.exec()) {
-                if (error != nullptr) {
-                    *error = embeddingA.lastError().text();
-                }
-                ok = false;
-            }
-        }
-        if (ok && schemaVersion >= 5) {
-            QSqlQuery embeddingB(db);
-            embeddingB.prepare(QStringLiteral(
-                "INSERT INTO embeddings(content_group_id, generation_id, dim, vector) VALUES(11, 1, 2, ?)"));
-            embeddingB.addBindValue(QByteArray::fromHex("000000000000803f"));
-            ok = embeddingB.exec();
-        } else if (ok && schemaVersion >= 2) {
-            QSqlQuery embeddingB(db);
-            embeddingB.prepare(QStringLiteral(
-                "INSERT INTO embeddings(content_group_id, model, version, dim, vector) "
-                "VALUES(11, 'fixture-model', 'fixture-version', 2, ?)"));
-            embeddingB.addBindValue(QByteArray::fromHex("000000000000803f"));
-            if (!embeddingB.exec()) {
-                if (error != nullptr) {
-                    *error = embeddingB.lastError().text();
-                }
-                ok = false;
-            }
-        }
-        if (ok && schemaVersion >= 5) {
-            QSqlQuery neighbors(db);
-            ok = ok && execSql(neighbors, QStringLiteral(
-                                      "INSERT INTO track_neighbors VALUES(10, 11, 1, 0.5, 1, 'cosine-blockwise-v1', 100)"), error);
-            ok = ok && execSql(neighbors, QStringLiteral(
-                                      "INSERT INTO track_neighbors VALUES(11, 10, 1, 0.5, 1, 'cosine-blockwise-v1', 100)"), error);
-        } else if (ok && schemaVersion >= 2) {
-            QSqlQuery neighbors(db);
-            ok = ok && execSql(neighbors, QStringLiteral(
-                                      "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine) "
-                                      "VALUES(10, 11, 1, 0.5)"),
-                                  error);
-            ok = ok && execSql(neighbors, QStringLiteral(
-                                      "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine) "
-                                      "VALUES(11, 10, 1, 0.5)"),
-                                  error);
-        }
-
-        db.close();
+    ok = ok && execSql(db, "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)", error);
+    ok = ok && execSql(db,
+                       "CREATE TABLE files("
+                       " path TEXT PRIMARY KEY,"
+                       " mtime INTEGER NOT NULL,"
+                       " size INTEGER NOT NULL,"
+                       " duration_ms INTEGER,"
+                       " decode_hash TEXT,"
+                       " chromaprint_fp BLOB,"
+                       " content_group_id INTEGER,"
+                       " analyzed_at INTEGER NOT NULL,"
+                       " status TEXT NOT NULL DEFAULT 'ok')",
+                       error);
+    ok = ok && execSql(db, "CREATE TABLE content_groups(id INTEGER PRIMARY KEY AUTOINCREMENT)", error);
+    if (schemaVersion >= 3) {
+        ok = ok && execSql(db,
+                           "CREATE TABLE features("
+                           " content_group_id INTEGER PRIMARY KEY,"
+                           " tempo_bpm REAL,"
+                           " loudness_lufs REAL,"
+                           " loudness_std_db REAL,"
+                           " spectral_centroid_mean_hz REAL,"
+                           " spectral_centroid_std_hz REAL,"
+                           " spectral_flatness_mean REAL,"
+                           " zero_crossing_rate REAL,"
+                           " onset_rate_hz REAL,"
+                           " energy REAL,"
+                           " extractor TEXT NOT NULL,"
+                           " version TEXT NOT NULL)",
+                           error);
+    } else {
+        ok = ok && execSql(db,
+                           "CREATE TABLE features("
+                           " content_group_id INTEGER PRIMARY KEY,"
+                           " bliss_vector BLOB NOT NULL,"
+                           " tempo_bpm REAL,"
+                           " loudness REAL,"
+                           " energy REAL,"
+                           " brightness REAL,"
+                           " extractor TEXT NOT NULL,"
+                           " version TEXT NOT NULL)",
+                           error);
+    }
+    if (schemaVersion >= 5) {
+        ok = ok && execSql(db,
+                           "CREATE TABLE semantic_generations("
+                           " id INTEGER PRIMARY KEY, capability TEXT, model TEXT,"
+                           " checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER,"
+                           " active INTEGER)", error);
+        ok = ok && execSql(db,
+                           "CREATE TABLE embeddings("
+                           " content_group_id INTEGER, generation_id INTEGER, dim INTEGER,"
+                           " vector BLOB, PRIMARY KEY(content_group_id, generation_id))", error);
+        ok = ok && execSql(db,
+                           "CREATE TABLE track_neighbors("
+                           " content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER,"
+                           " cosine REAL, generation_id INTEGER, algorithm_revision TEXT, top_k INTEGER,"
+                           " PRIMARY KEY(content_group_id, generation_id, rank))", error);
+        ok = ok && execSql(db,
+                           "INSERT INTO semantic_generations VALUES(1, 'clap', 'fixture-model',"
+                           " 'fixture-sha', 'fixture-revision', 2, 1)", error);
+    } else if (schemaVersion >= 2) {
+        ok = ok && execSql(db,
+                           "CREATE TABLE embeddings("
+                           " content_group_id INTEGER PRIMARY KEY,"
+                           " model TEXT NOT NULL,"
+                           " version TEXT NOT NULL,"
+                           " dim INTEGER NOT NULL,"
+                           " vector BLOB NOT NULL)",
+                           error);
+        ok = ok && execSql(db,
+                           "CREATE TABLE track_neighbors("
+                           " content_group_id INTEGER NOT NULL,"
+                           " neighbor_group_id INTEGER NOT NULL,"
+                           " rank INTEGER NOT NULL,"
+                           " cosine REAL NOT NULL,"
+                           " PRIMARY KEY(content_group_id, rank))",
+                           error);
     }
 
-    QSqlDatabase::removeDatabase(connectionName);
+    if (ok) {
+        auto meta = db.prepare("INSERT INTO meta(key, value) VALUES('schema_version', ?)");
+        if (!meta) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(meta.error());
+            ok = false;
+        } else {
+            SqlUtil::bindText(*meta, 1, QString::number(schemaVersion));
+            if (auto res = meta->exec(); !res) {
+                if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+                ok = false;
+            }
+        }
+    }
+
+    ok = ok && execSql(db, "INSERT INTO content_groups(id) VALUES(10)", error);
+    ok = ok && execSql(db, "INSERT INTO content_groups(id) VALUES(11)", error);
+
+    auto insertFile = [&](const QString &filePath, qint64 mtime, qint64 size, qint64 durationMs,
+                          const QString &hash, const QByteArray &fingerprint,
+                          std::optional<qint64> groupId, const QString &status) {
+        if (!ok) return;
+        auto insert = db.prepare(
+            "INSERT INTO files(path, mtime, size, duration_ms, decode_hash, chromaprint_fp, "
+            "content_group_id, analyzed_at, status) VALUES(?, ?, ?, ?, ?, ?, ?, 1000, ?)");
+        if (!insert) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(insert.error());
+            ok = false;
+            return;
+        }
+        SqlUtil::bindText(*insert, 1, filePath);
+        insert->bind(2, mtime);
+        insert->bind(3, size);
+        insert->bind(4, durationMs);
+        SqlUtil::bindText(*insert, 5, hash);
+        SqlUtil::bindBlob(*insert, 6, fingerprint);
+        if (groupId.has_value()) insert->bind(7, *groupId);
+        else insert->bindNull(7);
+        SqlUtil::bindText(*insert, 8, status);
+        if (auto res = insert->exec(); !res) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+            ok = false;
+        }
+    };
+
+    insertFile(QStringLiteral("/music/a.flac"), 11, 100, 5000, QStringLiteral("hash-a"),
+               QByteArray::fromHex("01020304"), 10, QStringLiteral("ok"));
+    insertFile(QStringLiteral("/music/a-copy.wav"), 12, 120, 5000, QStringLiteral("hash-a"),
+               QByteArray::fromHex("01020304"), 10, QStringLiteral("ok"));
+    insertFile(QStringLiteral("/music/b.flac"), 13, 130, 7000, QStringLiteral("hash-b"),
+               QByteArray::fromHex("05060708"), 11, QStringLiteral("ok"));
+    insertFile(QStringLiteral("/music/broken.flac"), 14, 140, 0, QString(),
+               QByteArray(), std::nullopt, QStringLiteral("decode_failed"));
+
+    if (ok && schemaVersion >= 3) {
+        for (const char *sql : {
+            "INSERT INTO features(content_group_id, tempo_bpm, loudness_lufs, loudness_std_db, "
+            "spectral_centroid_mean_hz, spectral_centroid_std_hz, spectral_flatness_mean, "
+            "zero_crossing_rate, onset_rate_hz, energy, extractor, version) "
+            "VALUES(10, 120.5, -12.0, 1.5, 2300.0, 120.0, 0.2, 0.04, 2.0, 0.75, 'fixture', ?)",
+            "INSERT INTO features(content_group_id, tempo_bpm, loudness_lufs, loudness_std_db, "
+            "spectral_centroid_mean_hz, spectral_centroid_std_hz, spectral_flatness_mean, "
+            "zero_crossing_rate, onset_rate_hz, energy, extractor, version) "
+            "VALUES(11, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'fixture', ?)"}) {
+            auto stmt = db.prepare(sql);
+            if (!stmt) {
+                if (error != nullptr) *error = SqlUtil::fromUtf8(stmt.error());
+                ok = false;
+                break;
+            }
+            stmt->bind(1, std::string_view(Dsp::kDspVersion));
+            if (auto res = stmt->exec(); !res) {
+                if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    if (ok && schemaVersion < 3) {
+        auto featureA = db.prepare(
+            "INSERT INTO features(content_group_id, bliss_vector, tempo_bpm, loudness, energy, "
+            "brightness, extractor, version) VALUES(10, ?, 120.5, -12.0, 0.75, 0.6, 'fixture', ?)");
+        auto featureB = db.prepare(
+            "INSERT INTO features(content_group_id, bliss_vector, tempo_bpm, loudness, energy, "
+            "brightness, extractor, version) VALUES(11, ?, NULL, NULL, NULL, NULL, 'fixture', ?)");
+        if (!featureA || !featureB) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(!featureA ? featureA.error() : featureB.error());
+            ok = false;
+        } else {
+            SqlUtil::bindBlob(*featureA, 1, QByteArray::fromHex("0000803f"));
+            featureA->bind(2, std::string_view(Dsp::kDspVersion));
+            SqlUtil::bindBlob(*featureB, 1, QByteArray::fromHex("00000040"));
+            featureB->bind(2, std::string_view(Dsp::kDspVersion));
+            if (auto r1 = featureA->exec(); !r1) {
+                if (error != nullptr) *error = SqlUtil::fromUtf8(r1.error());
+                ok = false;
+            } else if (auto r2 = featureB->exec(); !r2) {
+                if (error != nullptr) *error = SqlUtil::fromUtf8(r2.error());
+                ok = false;
+            }
+        }
+    }
+
+    if (ok && schemaVersion >= 5) {
+        auto embA = db.prepare("INSERT INTO embeddings(content_group_id, generation_id, dim, vector) VALUES(10, 1, 2, ?)");
+        auto embB = db.prepare("INSERT INTO embeddings(content_group_id, generation_id, dim, vector) VALUES(11, 1, 2, ?)");
+        ok = embA.has_value() && embB.has_value();
+        if (ok) {
+            SqlUtil::bindBlob(*embA, 1, QByteArray::fromHex("0000803f00000000"));
+            SqlUtil::bindBlob(*embB, 1, QByteArray::fromHex("000000000000803f"));
+            ok = embA->exec().has_value() && embB->exec().has_value();
+        }
+    } else if (ok && schemaVersion >= 2) {
+        auto embA = db.prepare(
+            "INSERT INTO embeddings(content_group_id, model, version, dim, vector) "
+            "VALUES(10, 'fixture-model', 'fixture-version', 2, ?)");
+        auto embB = db.prepare(
+            "INSERT INTO embeddings(content_group_id, model, version, dim, vector) "
+            "VALUES(11, 'fixture-model', 'fixture-version', 2, ?)");
+        if (!embA || !embB) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(!embA ? embA.error() : embB.error());
+            ok = false;
+        } else {
+            SqlUtil::bindBlob(*embA, 1, QByteArray::fromHex("0000803f00000000"));
+            SqlUtil::bindBlob(*embB, 1, QByteArray::fromHex("000000000000803f"));
+            if (auto r1 = embA->exec(); !r1) {
+                if (error != nullptr) *error = SqlUtil::fromUtf8(r1.error());
+                ok = false;
+            } else if (auto r2 = embB->exec(); !r2) {
+                if (error != nullptr) *error = SqlUtil::fromUtf8(r2.error());
+                ok = false;
+            }
+        }
+    }
+    if (ok && schemaVersion >= 5) {
+        ok = ok && execSql(db, "INSERT INTO track_neighbors VALUES(10, 11, 1, 0.5, 1, 'cosine-blockwise-v1', 100)", error);
+        ok = ok && execSql(db, "INSERT INTO track_neighbors VALUES(11, 10, 1, 0.5, 1, 'cosine-blockwise-v1', 100)", error);
+    } else if (ok && schemaVersion >= 2) {
+        ok = ok && execSql(db,
+                           "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine) "
+                           "VALUES(10, 11, 1, 0.5)",
+                           error);
+        ok = ok && execSql(db,
+                           "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine) "
+                           "VALUES(11, 10, 1, 0.5)",
+                           error);
+    }
+
     return ok;
 }
 
@@ -340,49 +301,43 @@ QString createFixture(QTemporaryDir &temp, int schemaVersion, QString *error)
 bool setFixtureVersions(const QString &path, const QHash<qint64, QString> &rowVersions,
                         const std::optional<QString> &storeVersion, QString *error)
 {
-    const QString connectionName =
-        QStringLiteral("feature-version-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    bool ok = true;
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-        db.setDatabaseName(path);
-        if (!db.open()) {
-            if (error != nullptr) {
-                *error = db.lastError().text();
-            }
-            ok = false;
-        }
-
-        for (auto it = rowVersions.cbegin(); ok && it != rowVersions.cend(); ++it) {
-            QSqlQuery update(db);
-            update.prepare(QStringLiteral("UPDATE features SET version = ? WHERE content_group_id = ?"));
-            update.addBindValue(it.value());
-            update.addBindValue(it.key());
-            if (!update.exec()) {
-                if (error != nullptr) {
-                    *error = update.lastError().text();
-                }
-                ok = false;
-            }
-        }
-
-        if (ok && storeVersion.has_value()) {
-            QSqlQuery meta(db);
-            meta.prepare(QStringLiteral(
-                "INSERT INTO meta(key, value) VALUES('dsp_version', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value"));
-            meta.addBindValue(*storeVersion);
-            if (!meta.exec()) {
-                if (error != nullptr) {
-                    *error = meta.lastError().text();
-                }
-                ok = false;
-            }
-        }
-        db.close();
+    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+    if (!opened) {
+        if (error != nullptr) *error = SqlUtil::fromUtf8(opened.error());
+        return false;
     }
-    QSqlDatabase::removeDatabase(connectionName);
-    return ok;
+    auto &db = *opened;
+
+    auto update = db.prepare("UPDATE features SET version = ? WHERE content_group_id = ?");
+    if (!update) {
+        if (error != nullptr) *error = SqlUtil::fromUtf8(update.error());
+        return false;
+    }
+    for (auto it = rowVersions.cbegin(); it != rowVersions.cend(); ++it) {
+        update->resetAndClear();
+        SqlUtil::bindText(*update, 1, it.value());
+        update->bind(2, it.key());
+        if (auto res = update->exec(); !res) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+            return false;
+        }
+    }
+
+    if (storeVersion.has_value()) {
+        auto meta = db.prepare(
+            "INSERT INTO meta(key, value) VALUES('dsp_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value");
+        if (!meta) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(meta.error());
+            return false;
+        }
+        SqlUtil::bindText(*meta, 1, *storeVersion);
+        if (auto res = meta->exec(); !res) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -452,19 +407,12 @@ void FeatureStoreTest::versionFiveReadsOnlyActiveGeneration()
     const QString path = createFixture(temp, 5, &error);
     QVERIFY2(!path.isEmpty(), qPrintable(error));
     {
-        const QString connectionName = QStringLiteral("feature-generation-%1").arg(QUuid::createUuid().toString());
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(path);
-            QVERIFY(db.open());
-            QSqlQuery query(db);
-            QVERIFY(query.exec(QStringLiteral(
-                "INSERT INTO semantic_generations VALUES(2, 'clap', 'new-model', 'new-sha', 'new-revision', 2, 0)")));
-            QVERIFY(query.exec(QStringLiteral(
-                "INSERT INTO embeddings VALUES(10, 2, 2, x'000000000000803f')")));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+        QVERIFY(db.has_value());
+        QVERIFY(db->exec(
+            "INSERT INTO semantic_generations VALUES(2, 'clap', 'new-model', 'new-sha', 'new-revision', 2, 0)").has_value());
+        QVERIFY(db->exec(
+            "INSERT INTO embeddings VALUES(10, 2, 2, x'000000000000803f')").has_value());
     }
     {
         FeatureStore store(path);
@@ -477,16 +425,9 @@ void FeatureStoreTest::versionFiveReadsOnlyActiveGeneration()
         QCOMPARE(generation.model, QStringLiteral("fixture-model"));
     }
     {
-        const QString connectionName = QStringLiteral("feature-activate-%1").arg(QUuid::createUuid().toString());
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(path);
-            QVERIFY(db.open());
-            QSqlQuery query(db);
-            QVERIFY(query.exec(QStringLiteral("UPDATE semantic_generations SET active = (id = 2)")));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(connectionName);
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+        QVERIFY(db.has_value());
+        QVERIFY(db->exec("UPDATE semantic_generations SET active = (id = 2)").has_value());
     }
     FeatureStore partial(path);
     QCOMPARE(partial.embeddingForGroup(10).at(1), 1.0F);
@@ -830,48 +771,38 @@ void FeatureStoreTest::selectedGroupPathsRecoversBothRenamedCopies()
 
     const QString dbPath = temp.filePath(QStringLiteral("renamed-group.sqlite"));
     {
-        const QString connectionName =
-            QStringLiteral("feature-store-renamed-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setDatabaseName(dbPath);
-            QVERIFY(db.open());
-            QSqlQuery query(db);
-            QString error;
-            QVERIFY2(execSql(query, QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"), &error),
-                     qPrintable(error));
-            QVERIFY2(execSql(query, QStringLiteral("INSERT INTO meta VALUES('schema_version', '5')"), &error),
-                     qPrintable(error));
-            QVERIFY2(execSql(query, QStringLiteral(
-                "CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT NOT NULL DEFAULT 'ok')"),
-                &error), qPrintable(error));
-            QVERIFY2(execSql(query, QStringLiteral("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)"), &error),
-                     qPrintable(error));
-            QVERIFY2(execSql(query, QStringLiteral("INSERT INTO content_groups VALUES(42)"), &error),
-                     qPrintable(error));
-            QVERIFY2(execSql(query, QStringLiteral(
-                "CREATE TABLE analysis_file_sources("
-                " path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT)"),
-                &error), qPrintable(error));
-            QSqlQuery insertFile(db);
-            QVERIFY(insertFile.prepare(QStringLiteral("INSERT INTO files(path, content_group_id) VALUES(?, 42)")));
-            QSqlQuery insertSource(db);
-            QVERIFY(insertSource.prepare(QStringLiteral(
-                "INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) "
-                "VALUES(?, ?, ?, NULL)")));
-            for (const auto &[path, witness, key] : {
-                     std::tuple{origA, *witnessOrigA, contentKeyA},
-                     std::tuple{origB, *witnessOrigB, contentKeyB}}) {
-                insertFile.bindValue(0, path);
-                QVERIFY(insertFile.exec());
-                insertSource.bindValue(0, path);
-                insertSource.bindValue(1, AnalysisSource::version(witness));
-                insertSource.bindValue(2, key);
-                QVERIFY(insertSource.exec());
-            }
-            db.close();
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+        QVERIFY(db.has_value());
+        QString error;
+        QVERIFY2(execSql(*db, "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)", &error), qPrintable(error));
+        QVERIFY2(execSql(*db, "INSERT INTO meta VALUES('schema_version', '5')", &error), qPrintable(error));
+        QVERIFY2(execSql(*db,
+            "CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT NOT NULL DEFAULT 'ok')",
+            &error), qPrintable(error));
+        QVERIFY2(execSql(*db, "CREATE TABLE content_groups(id INTEGER PRIMARY KEY)", &error), qPrintable(error));
+        QVERIFY2(execSql(*db, "INSERT INTO content_groups VALUES(42)", &error), qPrintable(error));
+        QVERIFY2(execSql(*db,
+            "CREATE TABLE analysis_file_sources("
+            " path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT)",
+            &error), qPrintable(error));
+        auto insertFile = db->prepare("INSERT INTO files(path, content_group_id) VALUES(?, 42)");
+        QVERIFY(insertFile.has_value());
+        auto insertSource = db->prepare(
+            "INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) "
+            "VALUES(?, ?, ?, NULL)");
+        QVERIFY(insertSource.has_value());
+        for (const auto &[path, witness, key] : {
+                 std::tuple{origA, *witnessOrigA, contentKeyA},
+                 std::tuple{origB, *witnessOrigB, contentKeyB}}) {
+            insertFile->resetAndClear();
+            SqlUtil::bindText(*insertFile, 1, path);
+            QVERIFY(insertFile->exec().has_value());
+            insertSource->resetAndClear();
+            SqlUtil::bindText(*insertSource, 1, path);
+            SqlUtil::bindText(*insertSource, 2, AnalysisSource::version(witness));
+            SqlUtil::bindText(*insertSource, 3, key);
+            QVERIFY(insertSource->exec().has_value());
         }
-        QSqlDatabase::removeDatabase(connectionName);
     }
 
     // Rename both analyzed copies before analysis refreshes.
@@ -930,20 +861,12 @@ void FeatureStoreTest::embeddingsRejectMixedLegacyModelsDualActiveGenerationsAnd
         QVERIFY2(!path.isEmpty(), qPrintable(error));
 
         {
-            const QString conn = QStringLiteral("feature-dim-mismatch-%1")
-                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-            {
-                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-                db.setDatabaseName(path);
-                QVERIFY(db.open());
-                QSqlQuery q(db);
-                // Group 11 gets a 3-float vector while generation 1 declares vector_dim = 2.
-                QVERIFY(q.exec(QStringLiteral(
-                    "UPDATE embeddings SET dim = 3, vector = x'0000803f0000000000000000'"
-                    " WHERE content_group_id = 11 AND generation_id = 1")));
-                db.close();
-            }
-            QSqlDatabase::removeDatabase(conn);
+            auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+            QVERIFY(db.has_value());
+            // Group 11 gets a 3-float vector while generation 1 declares vector_dim = 2.
+            QVERIFY(db->exec(
+                "UPDATE embeddings SET dim = 3, vector = x'0000803f0000000000000000'"
+                " WHERE content_group_id = 11 AND generation_id = 1").has_value());
         }
 
         {
@@ -958,18 +881,10 @@ void FeatureStoreTest::embeddingsRejectMixedLegacyModelsDualActiveGenerationsAnd
 
         // Activate a second generation simultaneously -> mixed active generations -> empty fallback.
         {
-            const QString conn = QStringLiteral("feature-dual-active-%1")
-                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-            {
-                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-                db.setDatabaseName(path);
-                QVERIFY(db.open());
-                QSqlQuery q(db);
-                QVERIFY(q.exec(QStringLiteral(
-                    "INSERT INTO semantic_generations VALUES(2, 'clap', 'other-model', 'other-sha', 'rev2', 2, 1)")));
-                db.close();
-            }
-            QSqlDatabase::removeDatabase(conn);
+            auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+            QVERIFY(db.has_value());
+            QVERIFY(db->exec(
+                "INSERT INTO semantic_generations VALUES(2, 'clap', 'other-model', 'other-sha', 'rev2', 2, 1)").has_value());
         }
 
         {
@@ -990,18 +905,10 @@ void FeatureStoreTest::embeddingsRejectMixedLegacyModelsDualActiveGenerationsAnd
         QVERIFY2(!path.isEmpty(), qPrintable(error));
 
         {
-            const QString conn = QStringLiteral("feature-mixed-legacy-%1")
-                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-            {
-                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-                db.setDatabaseName(path);
-                QVERIFY(db.open());
-                QSqlQuery q(db);
-                QVERIFY(q.exec(QStringLiteral(
-                    "UPDATE embeddings SET model = 'other-model', version = 'v2' WHERE content_group_id = 11")));
-                db.close();
-            }
-            QSqlDatabase::removeDatabase(conn);
+            auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+            QVERIFY(db.has_value());
+            QVERIFY(db->exec(
+                "UPDATE embeddings SET model = 'other-model', version = 'v2' WHERE content_group_id = 11").has_value());
         }
 
         FeatureStore store(path);
@@ -1029,86 +936,79 @@ void FeatureStoreTest::selectedEmbeddingsRequireProvenanceAndLiveWitness()
 
     const QString dbPath = temp.filePath(QStringLiteral("qualified-embs.sqlite"));
     {
-        const QString conn = QStringLiteral("feature-qualified-embs-%1")
-            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+        QVERIFY(db.has_value());
+        QString error;
+        QVERIFY2(execSql(*db, "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)", &error), qPrintable(error));
+        QVERIFY2(execSql(*db, "INSERT INTO meta VALUES('schema_version', '5')", &error), qPrintable(error));
+        QVERIFY2(execSql(*db,
+            "CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT NOT NULL DEFAULT 'ok')",
+            &error), qPrintable(error));
+        QVERIFY2(execSql(*db, "CREATE TABLE content_groups(id INTEGER PRIMARY KEY)", &error), qPrintable(error));
+        QVERIFY2(execSql(*db, "INSERT INTO content_groups VALUES(10)", &error), qPrintable(error));
+        QVERIFY2(execSql(*db, "INSERT INTO content_groups VALUES(11)", &error), qPrintable(error));
+        QVERIFY2(execSql(*db,
+            "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT, model TEXT,"
+            " checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER, active INTEGER)",
+            &error), qPrintable(error));
+        QVERIFY2(execSql(*db,
+            "CREATE TABLE embeddings(content_group_id INTEGER, generation_id INTEGER, dim INTEGER,"
+            " vector BLOB, PRIMARY KEY(content_group_id, generation_id))", &error), qPrintable(error));
+        QVERIFY2(execSql(*db,
+            "CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY, file_version TEXT NOT NULL,"
+            " content_key TEXT, scalar_version TEXT)", &error), qPrintable(error));
+        QVERIFY2(execSql(*db,
+            "CREATE TABLE analysis_embedding_sources(content_group_id INTEGER, generation_id INTEGER,"
+            " path TEXT NOT NULL, file_version TEXT NOT NULL, content_key TEXT,"
+            " PRIMARY KEY(content_group_id, generation_id))", &error), qPrintable(error));
+
+        const QString sha = QString(64, u'c');
         {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            QVERIFY(db.open());
-            QSqlQuery q(db);
-            QString error;
-            QVERIFY2(execSql(q, QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"), &error),
-                     qPrintable(error));
-            QVERIFY2(execSql(q, QStringLiteral("INSERT INTO meta VALUES('schema_version', '5')"), &error),
-                     qPrintable(error));
-            QVERIFY2(execSql(q, QStringLiteral(
-                "CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT NOT NULL DEFAULT 'ok')"),
-                &error), qPrintable(error));
-            QVERIFY2(execSql(q, QStringLiteral("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)"), &error),
-                     qPrintable(error));
-            QVERIFY2(execSql(q, QStringLiteral("INSERT INTO content_groups VALUES(10)"), &error), qPrintable(error));
-            QVERIFY2(execSql(q, QStringLiteral("INSERT INTO content_groups VALUES(11)"), &error), qPrintable(error));
-            QVERIFY2(execSql(q, QStringLiteral(
-                "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT, model TEXT,"
-                " checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER, active INTEGER)"),
-                &error), qPrintable(error));
-            QVERIFY2(execSql(q, QStringLiteral(
-                "CREATE TABLE embeddings(content_group_id INTEGER, generation_id INTEGER, dim INTEGER,"
-                " vector BLOB, PRIMARY KEY(content_group_id, generation_id))"), &error), qPrintable(error));
-            QVERIFY2(execSql(q, QStringLiteral(
-                "CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY, file_version TEXT NOT NULL,"
-                " content_key TEXT, scalar_version TEXT)"), &error), qPrintable(error));
-            QVERIFY2(execSql(q, QStringLiteral(
-                "CREATE TABLE analysis_embedding_sources(content_group_id INTEGER, generation_id INTEGER,"
-                " path TEXT NOT NULL, file_version TEXT NOT NULL, content_key TEXT,"
-                " PRIMARY KEY(content_group_id, generation_id))"), &error), qPrintable(error));
-
-            const QString sha = QString(64, u'c');
-            q.prepare(QStringLiteral(
-                "INSERT INTO semantic_generations VALUES(1, 'clap', 'fixture-clap', ?, 'rev1', 2, 1)"));
-            q.addBindValue(sha);
-            QVERIFY(q.exec());
-
-            QSqlQuery insFile(db);
-            QVERIFY(insFile.prepare(QStringLiteral("INSERT INTO files(path, content_group_id) VALUES(?, ?)")));
-            QSqlQuery insSrc(db);
-            QVERIFY(insSrc.prepare(QStringLiteral(
-                "INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) "
-                "VALUES(?, ?, '', NULL)")));
-            for (const auto &[p, g, w] : {
-                     std::tuple{fileA, 10, *witA},
-                     std::tuple{fileB, 11, *witB}}) {
-                insFile.bindValue(0, p);
-                insFile.bindValue(1, g);
-                QVERIFY(insFile.exec());
-                insSrc.bindValue(0, p);
-                insSrc.bindValue(1, AnalysisSource::version(w));
-                QVERIFY(insSrc.exec());
-            }
-
-            // Both groups have embeddings in SQLite, but only group 10 carries valid provenance;
-            // empty content_key must not falsely qualify a mismatched entry.
-            QVERIFY2(execSql(q, QStringLiteral(
-                "INSERT INTO embeddings VALUES(10, 1, 2, x'0000803f00000000')"), &error), qPrintable(error));
-            QVERIFY2(execSql(q, QStringLiteral(
-                "INSERT INTO embeddings VALUES(11, 1, 2, x'000000000000803f')"), &error), qPrintable(error));
-
-            QSqlQuery insEmbSrc(db);
-            QVERIFY(insEmbSrc.prepare(QStringLiteral(
-                "INSERT INTO analysis_embedding_sources(content_group_id, generation_id, path, file_version, content_key) "
-                "VALUES(?, 1, ?, ?, '')")));
-            insEmbSrc.bindValue(0, 10);
-            insEmbSrc.bindValue(1, fileA);
-            insEmbSrc.bindValue(2, AnalysisSource::version(*witA));
-            QVERIFY(insEmbSrc.exec());
-            // Group 11 provenance has stale file_version and empty content_key -> must not match empty content_key.
-            insEmbSrc.bindValue(0, 11);
-            insEmbSrc.bindValue(1, fileB);
-            insEmbSrc.bindValue(2, QStringLiteral("stale-version"));
-            QVERIFY(insEmbSrc.exec());
-            db.close();
+            auto q = db->prepare(
+                "INSERT INTO semantic_generations VALUES(1, 'clap', 'fixture-clap', ?, 'rev1', 2, 1)");
+            QVERIFY(q.has_value());
+            SqlUtil::bindText(*q, 1, sha);
+            QVERIFY(q->exec().has_value());
         }
-        QSqlDatabase::removeDatabase(conn);
+
+        auto insFile = db->prepare("INSERT INTO files(path, content_group_id) VALUES(?, ?)");
+        QVERIFY(insFile.has_value());
+        auto insSrc = db->prepare(
+            "INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) "
+            "VALUES(?, ?, '', NULL)");
+        QVERIFY(insSrc.has_value());
+        for (const auto &[p, g, w] : {
+                 std::tuple{fileA, 10, *witA},
+                 std::tuple{fileB, 11, *witB}}) {
+            insFile->resetAndClear();
+            SqlUtil::bindText(*insFile, 1, p);
+            insFile->bind(2, g);
+            QVERIFY(insFile->exec().has_value());
+            insSrc->resetAndClear();
+            SqlUtil::bindText(*insSrc, 1, p);
+            SqlUtil::bindText(*insSrc, 2, AnalysisSource::version(w));
+            QVERIFY(insSrc->exec().has_value());
+        }
+
+        // Both groups have embeddings in SQLite, but only group 10 carries valid provenance;
+        // empty content_key must not falsely qualify a mismatched entry.
+        QVERIFY2(execSql(*db, "INSERT INTO embeddings VALUES(10, 1, 2, x'0000803f00000000')", &error), qPrintable(error));
+        QVERIFY2(execSql(*db, "INSERT INTO embeddings VALUES(11, 1, 2, x'000000000000803f')", &error), qPrintable(error));
+
+        auto insEmbSrc = db->prepare(
+            "INSERT INTO analysis_embedding_sources(content_group_id, generation_id, path, file_version, content_key) "
+            "VALUES(?, 1, ?, ?, '')");
+        QVERIFY(insEmbSrc.has_value());
+        insEmbSrc->bind(1, 10);
+        SqlUtil::bindText(*insEmbSrc, 2, fileA);
+        SqlUtil::bindText(*insEmbSrc, 3, AnalysisSource::version(*witA));
+        QVERIFY(insEmbSrc->exec().has_value());
+        // Group 11 provenance has stale file_version and empty content_key -> must not match empty content_key.
+        insEmbSrc->resetAndClear();
+        insEmbSrc->bind(1, 11);
+        SqlUtil::bindText(*insEmbSrc, 2, fileB);
+        SqlUtil::bindText(*insEmbSrc, 3, QStringLiteral("stale-version"));
+        QVERIFY(insEmbSrc->exec().has_value());
     }
 
     FeatureStore store(dbPath);

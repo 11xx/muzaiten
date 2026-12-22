@@ -28,7 +28,9 @@
 #include "core/GenreTags.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "features/FeatureStore.h"
+#include "native/SqliteDb.h"
 #include "features/QueryEmbedding.h"
 #include "features/QueryVectorCache.h"
 #include "features/QualityRank.h"
@@ -64,9 +66,6 @@
 #include <QScopeGuard>
 #include <QStandardPaths>
 #include <QStringList>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QTextStream>
 #include <QThread>
 #include <QUuid>
@@ -898,26 +897,22 @@ bool loadRadioProfilesForExchange(const StoreGeneration &generation, RadioProfil
     QByteArray legacyWeights;
     const QString libraryPath = generation.library().path();
     if (QFile::exists(libraryPath)) {
-        const QString connection = QStringLiteral("radio-profile-exchange-%1")
-            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        bool opened = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
-            db.setDatabaseName(libraryPath);
-            opened = db.open();
-            if (opened) {
-                QSqlQuery query(db);
-                query.prepare(QStringLiteral("SELECT value FROM app_settings WHERE key = ?"));
-                query.addBindValue(QString::fromLatin1(kRadioScoringWeightsKey));
-                if (query.exec() && query.next()) {
-                    legacyWeights = query.value(0).toString().toUtf8();
-                }
-            }
-        }
-        QSqlDatabase::removeDatabase(connection);
+        muzaiten::native::SqliteOpenOptions opts;
+        opts.readOnly = true;
+        opts.createIfMissing = false;
+        opts.walMode = false;
+        opts.foreignKeys = false;
+        opts.synchronousNormal = false;
+        opts.busyTimeoutMs = 5000;
+        auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(libraryPath), opts);
         if (!opened) {
             return false;
+        }
+        if (auto stmt = opened->prepare("SELECT value FROM app_settings WHERE key = ?;")) {
+            stmt->bind(1, std::string_view(kRadioScoringWeightsKey));
+            if (auto row = stmt->step(); row && *row) {
+                legacyWeights = SqlUtil::columnString(*stmt, 0).toUtf8();
+            }
         }
     }
     return profiles->load(legacyWeights, false);

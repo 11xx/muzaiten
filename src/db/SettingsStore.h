@@ -1,6 +1,7 @@
 #pragma once
 
-#include <QSqlDatabase>
+#include "native/SqliteDb.h"
+
 #include <QString>
 #include <memory>
 
@@ -35,7 +36,6 @@ public:
 private:
     bool m_ready = false;
     QString m_lastError;
-    QString m_connectionName;
-    QSqlDatabase m_db;
+    muzaiten::native::SqliteDb m_db;
     std::shared_ptr<SettingsMirror> m_mirror;
 };

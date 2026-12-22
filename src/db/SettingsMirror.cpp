@@ -1,5 +1,6 @@
 #include "db/SettingsMirror.h"
 #include "db/SqlUtil.h"
+#include "native/SqliteDb.h"
 
 #include <QCoreApplication>
 #include <QFileInfo>
@@ -8,13 +9,8 @@
 #include <QMutexLocker>
 #include <QPointer>
 #include <QReadWriteLock>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QThread>
 #include <QTimer>
-#include <QUuid>
-#include <QVariant>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -68,12 +64,7 @@ public:
     void closeDb()
     {
         if (idleCloseTimer) idleCloseTimer->stop();
-        if (db.isValid()) db.close();
-        db = QSqlDatabase();
-        if (!connection.isEmpty()) {
-            QSqlDatabase::removeDatabase(connection);
-            connection.clear();
-        }
+        db.close();
         policyReady = false;
         checkpointDisabled = false;
     }
@@ -88,8 +79,7 @@ public:
                 return;
             }
         }
-        QSqlQuery pragma(db);
-        pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
+        (void)db.exec("PRAGMA shrink_memory;");
     }
     void schedule()
     {
@@ -184,11 +174,9 @@ public:
             QReadLocker guard(&state->lock);
             disableCheckpoint = state->autoCheckpointDisabled;
         }
-        QSqlQuery pragma(db);
         if (!policyReady) {
-            if (!pragma.exec(QStringLiteral("PRAGMA foreign_keys=ON"))
-                || !pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"))) {
-                error = pragma.lastError().text();
+            if (!SqlUtil::exec(db, "PRAGMA foreign_keys=ON;", &error)
+                || !SqlUtil::exec(db, "PRAGMA synchronous=NORMAL;", &error)) {
                 return false;
             }
             policyReady = true;
@@ -208,42 +196,53 @@ private:
     bool open(QString &error)
     {
         if (db.isOpen()) return applyPolicy(error);
-        if (connection.isEmpty()) {
-            connection = QStringLiteral("muzaiten-settings-%1").arg(QUuid::createUuid().toString());
-            db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            db.setDatabaseName(state->path);
-            db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
+        muzaiten::native::SqliteOpenOptions opts;
+        opts.readOnly = false;
+        opts.createIfMissing = true;
+        opts.walMode = false;
+        opts.foreignKeys = false;
+        opts.synchronousNormal = false;
+        opts.busyTimeoutMs = 5000;
+        auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(state->path), opts);
+        if (!opened) {
+            error = SqlUtil::fromUtf8(opened.error());
+            return false;
         }
-        if (!db.open()) { error = db.lastError().text(); return false; }
+        db = std::move(*opened);
         return applyPolicy(error);
     }
     bool persist(const QHash<QString, std::optional<QString>> &edits, QString &error)
     {
-        QSqlQuery begin(db);
-        if (!begin.exec(QStringLiteral("BEGIN IMMEDIATE"))) { error = begin.lastError().text(); return false; }
-        const QString table = state->table == SettingsMirror::Table::State
-            ? QStringLiteral("settings") : QStringLiteral("app_settings");
-        QSqlQuery insert(db), remove(db);
-        if (!insert.prepare(QStringLiteral(
-                "INSERT INTO %1(key,value,updated_at) VALUES(?,?,datetime('now')) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").arg(table))
-            || !remove.prepare(QStringLiteral("DELETE FROM %1 WHERE key=?").arg(table))) {
-            error = insert.lastError().isValid() ? insert.lastError().text() : remove.lastError().text();
-            db.rollback();
+        auto tx = muzaiten::native::SqliteTransaction::begin(db, muzaiten::native::SqliteTransaction::Mode::Immediate);
+        if (!tx) {
+            error = SqlUtil::fromUtf8(tx.error());
             return false;
         }
+        const std::string table = state->table == SettingsMirror::Table::State ? "settings" : "app_settings";
+        auto insert = SqlUtil::prepare(
+            db,
+            "INSERT INTO " + table + "(key,value,updated_at) VALUES(?,?,datetime('now')) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at;",
+            &error);
+        if (!insert) return false;
+        auto remove = SqlUtil::prepare(db, "DELETE FROM " + table + " WHERE key=?;", &error);
+        if (!remove) return false;
         for (auto it = edits.cbegin(); it != edits.cend(); ++it) {
-            QSqlQuery &query = it.value().has_value() ? insert : remove;
-            query.bindValue(0, it.key());
-            if (it.value()) query.bindValue(1, *it.value());
-            if (!query.exec()) { error = query.lastError().text(); db.rollback(); return false; }
-            query.finish();
+            auto &stmt = it.value().has_value() ? *insert : *remove;
+            stmt.resetAndClear();
+            SqlUtil::bindText(stmt, 1, it.key());
+            if (it.value()) SqlUtil::bindText(stmt, 2, *it.value());
+            if (!SqlUtil::execStmt(stmt, &error)) return false;
         }
-        if (!db.commit()) { error = db.lastError().text(); db.rollback(); return false; }
+        insert.reset();
+        remove.reset();
+        if (auto committed = tx->commit(); !committed) {
+            error = SqlUtil::fromUtf8(committed.error());
+            return false;
+        }
         return true;
     }
-    QString connection;
-    QSqlDatabase db;
+    muzaiten::native::SqliteDb db;
     bool policyReady = false;
     bool checkpointDisabled = false;
 };

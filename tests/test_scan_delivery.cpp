@@ -14,6 +14,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
+#include "db/SqlUtil.h"
 #include "FingerprintCursorFixture.h"
 #include "player/PlayerCore.h"
 #include "scanner/ScanPipeline.h"
@@ -27,9 +28,6 @@
 #include <QSemaphore>
 #include <QScopeGuard>
 #include <QSignalSpy>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QThread>
@@ -66,7 +64,7 @@ private:
     QStringList writeFiles(const QString &directory, int count);
     int countTracks(const QString &where) const;
     void startObserver(bool holdFill);
-    QSqlDatabase libraryConnection() const;
+    muzaiten::native::SqliteDb &libraryConnection() const;
     Track knownTrack(const QString &path, qint64 size) const;
     void submitScan(const QString &root);
     void submitRoots(const QVector<ScanRoot> &roots);
@@ -156,9 +154,11 @@ QStringList ScanDeliveryTest::writeFiles(const QString &directory, int count)
 
 int ScanDeliveryTest::countTracks(const QString &where) const
 {
-    QSqlQuery query(libraryConnection());
-    if (!query.exec(QStringLiteral("SELECT COUNT(*) FROM tracks WHERE ") + where) || !query.next()) return -1;
-    return query.value(0).toInt();
+    auto query = libraryConnection().prepare(SqlUtil::toUtf8(QStringLiteral("SELECT COUNT(*) FROM tracks WHERE ") + where));
+    if (!query) return -1;
+    auto row = query->step();
+    if (!row || !*row) return -1;
+    return query->columnInt(0);
 }
 
 void ScanDeliveryTest::startObserver(bool holdFill)
@@ -227,14 +227,9 @@ void ScanDeliveryTest::scanKeepsTheRuntimeSelection()
     QCOMPARE(sentinel.readAll(), before);
 }
 
-QSqlDatabase ScanDeliveryTest::libraryConnection() const
+muzaiten::native::SqliteDb &ScanDeliveryTest::libraryConnection() const
 {
-    for (const QString &name : QSqlDatabase::connectionNames()) {
-        if (!name.startsWith(QStringLiteral("main-"))) continue;
-        const auto connection = QSqlDatabase::database(name);
-        if (connection.databaseName() == m_core->databasePath()) return connection;
-    }
-    return {};
+    return m_core->database()->sqliteDb();
 }
 
 Track ScanDeliveryTest::knownTrack(const QString &path, qint64 size) const
@@ -275,10 +270,9 @@ void ScanDeliveryTest::tagBatchFailureStopsScanOnce()
     startObserver(true);
 
     // In the file, so the ingestion service's connection meets it too.
-    QSqlQuery fault(libraryConnection());
-    QVERIFY(fault.exec(QStringLiteral(
+    QVERIFY(libraryConnection().exec(
         "CREATE TRIGGER fail_tag_batches BEFORE UPDATE ON tracks "
-        "BEGIN SELECT RAISE(ABORT, 'injected tag batch failure'); END")));
+        "BEGIN SELECT RAISE(ABORT, 'injected tag batch failure'); END").has_value());
 
     submitRoots(database->enabledScanRoots());
     QVERIFY(m_service->m_scanRun > 0);
@@ -289,11 +283,15 @@ void ScanDeliveryTest::tagBatchFailureStopsScanOnce()
     QVERIFY(m_outcomes.first().error.contains(QStringLiteral("injected tag batch failure")));
     QVERIFY(database->scanRoots().value(0).lastError.contains(QStringLiteral("injected tag batch failure")));
     QVERIFY(!database->trackForPath(absent).missing);
-    QSqlQuery count(libraryConnection());
-    QVERIFY(count.exec(QStringLiteral("SELECT COUNT(*) FROM tracks WHERE file_size = -1")) && count.next());
-    QCOMPARE(count.value(0).toInt(), 600);
+    {
+        auto count = libraryConnection().prepare("SELECT COUNT(*) FROM tracks WHERE file_size = -1");
+        QVERIFY(count.has_value());
+        auto row = count->step();
+        QVERIFY(row.has_value() && *row);
+        QCOMPARE(count->columnInt(0), 600);
+    }
 
-    QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER fail_tag_batches")));
+    QVERIFY(libraryConnection().exec("DROP TRIGGER fail_tag_batches").has_value());
     QVERIFY2(database->beginTransaction(), qPrintable(database->lastError()));
     QVERIFY(database->upsertTrack(knownTrack(paths.first(), 2)));
     QVERIFY2(database->commitTransaction(), qPrintable(database->lastError()));
@@ -313,10 +311,9 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
     Database *database = m_core->database();
     QVERIFY2(database->insertEnumeratedPlaceholders(placeholders), qPrintable(database->lastError()));
     QCOMPARE(database->enumeratedOnlyCount(), 300);
-    QSqlQuery fault(libraryConnection());
-    QVERIFY(fault.exec(QStringLiteral(
+    QVERIFY(libraryConnection().exec(
         "CREATE TRIGGER fail_fill BEFORE UPDATE ON tracks "
-        "BEGIN SELECT RAISE(ABORT, 'injected fill failure'); END")));
+        "BEGIN SELECT RAISE(ABORT, 'injected fill failure'); END").has_value());
     int fills = 0;
     QObject observations;
     connect(m_service, &ScanService::finished, &observations, [&](const ScanOutcome &outcome) {
@@ -340,7 +337,7 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
     QVERIFY(!m_service->m_session);
     QCOMPARE(m_service->m_pendingRoots.size(), 1);
     QCOMPARE(m_service->m_pendingRoots.first().id, 7);
-    QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER fail_fill")));
+    QVERIFY(libraryConnection().exec("DROP TRIGGER fail_fill").has_value());
     QVERIFY2(database->beginTransaction(), qPrintable(database->lastError()));
     QVERIFY2(database->commitTransaction(), qPrintable(database->lastError()));
 }
@@ -438,12 +435,13 @@ void ScanDeliveryTest::scanWritesNeverRunOnTheWindowConnection()
     QVERIFY(database->saveScanRoot(scanRoot));
     startObserver(false);
 
-    QSqlQuery guard(libraryConnection());
     for (const QString &statement : {QStringLiteral("INSERT ON main.tracks"), QStringLiteral("UPDATE ON main.tracks"),
                                      QStringLiteral("UPDATE ON main.scan_roots")}) {
         const QString name = QStringLiteral("window_write_%1").arg(QString(statement).replace(QRegularExpression(QStringLiteral("\\W")), QStringLiteral("_")));
-        QVERIFY2(guard.exec(QStringLiteral("CREATE TEMP TRIGGER %1 BEFORE %2 BEGIN SELECT RAISE(ABORT, 'scan write on the window connection'); END")
-                                .arg(name, statement)), qPrintable(guard.lastError().text()));
+        auto res = libraryConnection().exec(SqlUtil::toUtf8(
+            QStringLiteral("CREATE TEMP TRIGGER %1 BEFORE %2 BEGIN SELECT RAISE(ABORT, 'scan write on the window connection'); END")
+                .arg(name, statement)));
+        QVERIFY2(res.has_value(), res.error().c_str());
     }
 
     submitRoots(database->enabledScanRoots());
@@ -552,10 +550,14 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
     QCOMPARE(m_outcomes.first().skipped, 0);
     QCOMPARE(countTracks(QStringLiteral("file_size = -1")), 0);
     QCOMPARE(database->enumeratedOnlyCount(), 600);
-    QSqlQuery ratings(libraryConnection());
-    QVERIFY(ratings.exec(QStringLiteral("SELECT COUNT(*), MIN(rating_0_100) FROM user_track_ratings")) && ratings.next());
-    QCOMPARE(ratings.value(0).toInt(), 600);
-    QVERIFY(ratings.value(1).toInt() >= 60);
+    {
+        auto ratings = libraryConnection().prepare("SELECT COUNT(*), MIN(rating_0_100) FROM user_track_ratings");
+        QVERIFY(ratings.has_value());
+        auto row = ratings->step();
+        QVERIFY(row.has_value() && *row);
+        QCOMPARE(ratings->columnInt(0), 600);
+        QVERIFY(ratings->columnInt(1) >= 60);
+    }
     QVERIFY(database->trackRatingSnapshot(known.first()).hasUserRating);
 }
 
@@ -710,28 +712,35 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     auto *player = m_runtime->client().player();
     QTRY_COMPARE(player->queue().size(), 3);
 
-    QSqlQuery sql(libraryConnection());
     const auto raw = [&] {
-        QSqlQuery query(libraryConnection());
-        query.prepare(QStringLiteral("SELECT t.id, m.data, t.scanned_at FROM tracks t "
-                                     "JOIN track_metadata m ON m.track_id = t.id WHERE t.path = ?"));
-        query.addBindValue(target);
-        if (!query.exec() || !query.next()) return QVariantList{};
-        return QVariantList{query.value(0), query.value(1), query.value(2)};
+        auto query = libraryConnection().prepare(
+            "SELECT t.id, m.data, t.scanned_at FROM tracks t "
+            "JOIN track_metadata m ON m.track_id = t.id WHERE t.path = ?");
+        if (!query) return QVariantList{};
+        SqlUtil::bindText(*query, 1, target);
+        auto row = query->step();
+        if (!row || !*row) return QVariantList{};
+        return QVariantList{QVariant::fromValue<qint64>(query->columnInt64(0)),
+                            SqlUtil::columnBytes(*query, 1),
+                            SqlUtil::columnString(*query, 2)};
     };
     const auto original = raw();
     QCOMPARE(original.size(), 3);
     QVERIFY(!original.at(1).toByteArray().isEmpty());
-    QVERIFY(sql.exec(QStringLiteral("CREATE TABLE presence_changes (kind TEXT NOT NULL)")));
-    QVERIFY(sql.exec(QStringLiteral("CREATE TRIGGER measure_presence AFTER UPDATE ON tracks "
-                                    "BEGIN INSERT INTO presence_changes VALUES('track'); END")));
-    QVERIFY(sql.exec(QStringLiteral("CREATE TRIGGER measure_archive AFTER UPDATE ON track_metadata "
-                                    "BEGIN INSERT INTO presence_changes VALUES('archive'); END")));
+    QVERIFY(libraryConnection().exec("CREATE TABLE presence_changes (kind TEXT NOT NULL)").has_value());
+    QVERIFY(libraryConnection().exec("CREATE TRIGGER measure_presence AFTER UPDATE ON tracks "
+                                     "BEGIN INSERT INTO presence_changes VALUES('track'); END").has_value());
+    QVERIFY(libraryConnection().exec("CREATE TRIGGER measure_archive AFTER UPDATE ON track_metadata "
+                                     "BEGIN INSERT INTO presence_changes VALUES('archive'); END").has_value());
     const auto writes = [&] {
-        QSqlQuery query(libraryConnection());
-        if (!query.exec(QStringLiteral("SELECT kind FROM presence_changes ORDER BY rowid"))) return QStringList{};
+        auto query = libraryConnection().prepare("SELECT kind FROM presence_changes ORDER BY rowid");
+        if (!query) return QStringList{};
         QStringList rows;
-        while (query.next()) rows.append(query.value(0).toString());
+        while (true) {
+            auto r = query->step();
+            if (!r || !*r) break;
+            rows.append(SqlUtil::columnString(*query, 0));
+        }
         return rows;
     };
     QStringList receipts;
@@ -776,7 +785,7 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     QVERIFY(QFile::rename(away, target));
     QCOMPARE(QFileInfo(target).lastModified(), fingerprint);
     QCOMPARE(QFileInfo(target).size(), stored.fileSize);
-    QVERIFY(sql.exec(QStringLiteral("DELETE FROM presence_changes")));
+    QVERIFY(libraryConnection().exec("DELETE FROM presence_changes").has_value());
     receipts.clear();
     scan();
     QCOMPARE(receipts, (QStringList{QStringLiteral("present"), QStringLiteral("finished")}));
@@ -804,7 +813,7 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     qInfo("presence stage no change");
     libraryChanges.clear();
     playlistChanges.clear();
-    QVERIFY(sql.exec(QStringLiteral("DELETE FROM presence_changes")));
+    QVERIFY(libraryConnection().exec("DELETE FROM presence_changes").has_value());
     receipts.clear();
     scan();
     QCOMPARE(receipts, QStringList{QStringLiteral("finished")});
@@ -1168,36 +1177,35 @@ void ScanDeliveryTest::availabilityAndStampRefusalsAreReported()
         QTRY_VERIFY_WITH_TIMEOUT(finished.size() > previous && !m_service->running(), 10000);
     };
 
-    QSqlQuery fault(libraryConnection());
     QVERIFY(QFile::rename(target, aside));
-    QVERIFY(fault.exec(QStringLiteral("CREATE TRIGGER refuse_absence BEFORE UPDATE OF missing ON tracks "
-                                      "WHEN NEW.missing = 1 BEGIN SELECT RAISE(ABORT, 'absence refused'); END")));
+    QVERIFY(libraryConnection().exec("CREATE TRIGGER refuse_absence BEFORE UPDATE OF missing ON tracks "
+                                     "WHEN NEW.missing = 1 BEGIN SELECT RAISE(ABORT, 'absence refused'); END").has_value());
     scan();
     QVERIFY(finished.last().first().value<ScanOutcome>().error.contains(QStringLiteral("absence refused")));
     QCOMPARE(missing.size(), 0);
     QVERIFY(!db.trackForPath(target).missing);
-    QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER refuse_absence")));
+    QVERIFY(libraryConnection().exec("DROP TRIGGER refuse_absence").has_value());
 
     scan();
     QCOMPARE(missing.size(), 1);
     QVERIFY(db.trackForPath(target).missing);
     QVERIFY(QFile::rename(aside, target));
-    QVERIFY(fault.exec(QStringLiteral("CREATE TRIGGER refuse_presence BEFORE UPDATE OF missing ON tracks "
-                                      "WHEN NEW.missing = 0 BEGIN SELECT RAISE(ABORT, 'presence refused'); END")));
+    QVERIFY(libraryConnection().exec("CREATE TRIGGER refuse_presence BEFORE UPDATE OF missing ON tracks "
+                                     "WHEN NEW.missing = 0 BEGIN SELECT RAISE(ABORT, 'presence refused'); END").has_value());
     scan();
     QVERIFY(finished.last().first().value<ScanOutcome>().error.contains(QStringLiteral("presence refused")));
     QCOMPARE(present.size(), 0);
     QVERIFY(db.trackForPath(target).missing);
-    QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER refuse_presence")));
+    QVERIFY(libraryConnection().exec("DROP TRIGGER refuse_presence").has_value());
     scan();
     QCOMPARE(present.size(), 1);
     QVERIFY(!db.trackForPath(target).missing);
 
-    QVERIFY(fault.exec(QStringLiteral("CREATE TRIGGER refuse_stamp BEFORE UPDATE ON scan_roots "
-                                      "BEGIN SELECT RAISE(ABORT, 'stamp refused'); END")));
+    QVERIFY(libraryConnection().exec("CREATE TRIGGER refuse_stamp BEFORE UPDATE ON scan_roots "
+                                     "BEGIN SELECT RAISE(ABORT, 'stamp refused'); END").has_value());
     scan();
     QVERIFY(finished.last().first().value<ScanOutcome>().error.contains(QStringLiteral("stamp refused")));
-    QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER refuse_stamp")));
+    QVERIFY(libraryConnection().exec("DROP TRIGGER refuse_stamp").has_value());
 }
 
 // The playlist write can fail after a real library commit. An ordinary retry
@@ -1244,11 +1252,13 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
 
     PlaylistDatabase editor(QStringLiteral("lease-playlist-availability"));
     QVERIFY2(editor.open(m_core->playlistDatabasePath()), qPrintable(editor.lastError()));
-    QSqlQuery fault(QSqlDatabase::database(QStringLiteral("lease-playlist-availability")));
-    const QString refuse = QStringLiteral(
+    auto faultDb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(m_core->playlistDatabasePath()));
+    QVERIFY(faultDb.has_value());
+    const auto faultExec = [&](std::string_view statement) { return faultDb->exec(statement).has_value(); };
+    const std::string_view refuse =
         "CREATE TRIGGER refuse_presence BEFORE UPDATE OF scan_missing ON playlist_items "
-        "BEGIN SELECT RAISE(ABORT, 'playlist availability refused'); END");
-    const QString accept = QStringLiteral("DROP TRIGGER refuse_presence");
+        "BEGIN SELECT RAISE(ABORT, 'playlist availability refused'); END";
+    const std::string_view accept = "DROP TRIGGER refuse_presence";
     const auto statuses = [&] {
         QVector<PlaylistItemStatus> result;
         for (const auto &item : playlists.items(playlist)) result.append(item.status);
@@ -1262,7 +1272,7 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     const QStringList onlyFinished{QStringLiteral("finished")};
 
     QVERIFY(QFile::rename(target, aside));
-    QVERIFY(fault.exec(refuse));
+    QVERIFY(faultExec(refuse));
     scan();
     QVERIFY(outcome().error.contains(QStringLiteral("playlist availability refused")));
     QVERIFY(db.trackForPath(target).missing);
@@ -1271,7 +1281,7 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     QCOMPARE(statuses(), matched);
     QTRY_VERIFY(player->queue().at(0).missing && player->queue().at(2).missing);
 
-    QVERIFY(fault.exec(accept));
+    QVERIFY(faultExec(accept));
     scan();
     QCOMPARE(outcome().error, QString());
     QCOMPARE(statuses(), allMissing);
@@ -1279,7 +1289,7 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     QCOMPARE(missing.size(), 1);
 
     QVERIFY(QFile::rename(aside, target));
-    QVERIFY(fault.exec(refuse));
+    QVERIFY(faultExec(refuse));
     scan();
     QVERIFY(outcome().error.contains(QStringLiteral("playlist availability refused")));
     QVERIFY(!db.trackForPath(target).missing);
@@ -1288,7 +1298,7 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     QCOMPARE(receipts, onlyFinished);
     QTRY_VERIFY(!player->queue().at(0).missing && !player->queue().at(2).missing);
 
-    QVERIFY(fault.exec(accept));
+    QVERIFY(faultExec(accept));
     auto item = playlists.items(playlist).at(0);
     item.comment = QStringLiteral("Keep the comment on the recovered occurrence");
     QVERIFY(editor.updateItem(item));
@@ -1318,11 +1328,11 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     scan();
     QCOMPARE(statuses(), allMissing);
     QVERIFY(QFile::rename(aside, target));
-    QVERIFY(fault.exec(refuse));
+    QVERIFY(faultExec(refuse));
     scan();
     QVERIFY(outcome().error.contains(QStringLiteral("playlist availability refused")));
     QVERIFY(QFile::rename(target, aside));
-    QVERIFY(fault.exec(accept));
+    QVERIFY(faultExec(accept));
     scan();
     QCOMPARE(outcome().error, QString());
     QVERIFY(db.trackForPath(target).missing);
@@ -1336,10 +1346,10 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     QVERIFY(changed.open(QIODevice::ReadWrite));
     QVERIFY(changed.setFileTime(QFileInfo(target).lastModified().addSecs(8), QFileDevice::FileModificationTime));
     changed.close();
-    QVERIFY(fault.exec(refuse));
+    QVERIFY(faultExec(refuse));
     scan();
     QVERIFY(outcome().error.contains(QStringLiteral("playlist availability refused")));
-    QVERIFY(fault.exec(accept));
+    QVERIFY(faultExec(accept));
     scan();
     QCOMPARE(outcome().error, QString());
     QCOMPARE(outcome().indexed, 1);

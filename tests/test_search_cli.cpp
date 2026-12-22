@@ -17,6 +17,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include "db/SqlUtil.h"
+
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -25,9 +27,6 @@
 #include <QProcessEnvironment>
 #include <QStandardPaths>
 #include <QSet>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QString>
 #include <QTemporaryDir>
 #include <QTest>
@@ -63,13 +62,12 @@ struct SemanticFeatureRow {
     QByteArray vectorBlob;
 };
 
-bool execFeatureSql(QSqlQuery &query, const QString &sql, QString *error)
+bool execFeatureSql(muzaiten::native::SqliteDb &db, std::string_view sql, QString *error)
 {
-    if (query.exec(sql)) {
+    if (auto res = db.exec(sql); res.has_value()) {
         return true;
-    }
-    if (error != nullptr) {
-        *error = query.lastError().text() + QStringLiteral(": ") + sql;
+    } else if (error != nullptr) {
+        *error = SqlUtil::fromUtf8(res.error()) + QStringLiteral(": ") + SqlUtil::fromUtf8(sql);
     }
     return false;
 }
@@ -78,137 +76,118 @@ bool createSemanticFeatureFixture(const QString &path, const QVector<SemanticFea
 {
     QDir().mkpath(QFileInfo(path).absolutePath());
     QFile::remove(path);
-    const QString connectionName =
-        QStringLiteral("semantic-feature-fixture-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+
+    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+    if (!opened) {
+        if (error != nullptr) {
+            *error = SqlUtil::fromUtf8(opened.error());
+        }
+        return false;
+    }
+    auto &db = *opened;
+
     bool ok = true;
+    ok = ok && execFeatureSql(db, "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)", error);
+    ok = ok && execFeatureSql(db,
+                              "CREATE TABLE files("
+                              " path TEXT PRIMARY KEY,"
+                              " mtime INTEGER NOT NULL,"
+                              " size INTEGER NOT NULL,"
+                              " duration_ms INTEGER,"
+                              " decode_hash TEXT,"
+                              " chromaprint_fp BLOB,"
+                              " content_group_id INTEGER,"
+                              " analyzed_at INTEGER NOT NULL,"
+                              " status TEXT NOT NULL DEFAULT 'ok')",
+                              error);
+    ok = ok && execFeatureSql(db, "CREATE TABLE content_groups(id INTEGER PRIMARY KEY AUTOINCREMENT)", error);
+    ok = ok && execFeatureSql(db,
+                              "CREATE TABLE features("
+                              " content_group_id INTEGER PRIMARY KEY,"
+                              " bliss_vector BLOB NOT NULL,"
+                              " tempo_bpm REAL,"
+                              " loudness REAL,"
+                              " energy REAL,"
+                              " brightness REAL,"
+                              " extractor TEXT NOT NULL,"
+                              " version TEXT NOT NULL)",
+                              error);
+    ok = ok && execFeatureSql(db,
+                              "CREATE TABLE embeddings("
+                              " content_group_id INTEGER PRIMARY KEY,"
+                              " model TEXT NOT NULL,"
+                              " version TEXT NOT NULL,"
+                              " dim INTEGER NOT NULL,"
+                              " vector BLOB NOT NULL)",
+                              error);
+    ok = ok && execFeatureSql(db,
+                              "CREATE TABLE track_neighbors("
+                              " content_group_id INTEGER NOT NULL,"
+                              " neighbor_group_id INTEGER NOT NULL,"
+                              " rank INTEGER NOT NULL,"
+                              " cosine REAL NOT NULL,"
+                              " PRIMARY KEY(content_group_id, rank))",
+                              error);
+    ok = ok && execFeatureSql(db, "INSERT INTO meta(key, value) VALUES('schema_version', '2')", error);
 
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-        db.setDatabaseName(path);
-        if (!db.open()) {
-            if (error != nullptr) {
-                *error = db.lastError().text();
-            }
+    QSet<qint64> groups;
+    if (ok) {
+        auto group = db.prepare("INSERT INTO content_groups(id) VALUES(?)");
+        if (!group) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(group.error());
             ok = false;
-        }
-
-        if (ok) {
-            QSqlQuery query(db);
-            ok = ok && execFeatureSql(query, QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"), error);
-            ok = ok && execFeatureSql(query, QStringLiteral(
-                                          "CREATE TABLE files("
-                                          " path TEXT PRIMARY KEY,"
-                                          " mtime INTEGER NOT NULL,"
-                                          " size INTEGER NOT NULL,"
-                                          " duration_ms INTEGER,"
-                                          " decode_hash TEXT,"
-                                          " chromaprint_fp BLOB,"
-                                          " content_group_id INTEGER,"
-                                          " analyzed_at INTEGER NOT NULL,"
-                                          " status TEXT NOT NULL DEFAULT 'ok')"),
-                                      error);
-            ok = ok && execFeatureSql(query, QStringLiteral(
-                                          "CREATE TABLE content_groups(id INTEGER PRIMARY KEY AUTOINCREMENT)"),
-                                      error);
-            ok = ok && execFeatureSql(query, QStringLiteral(
-                                          "CREATE TABLE features("
-                                          " content_group_id INTEGER PRIMARY KEY,"
-                                          " bliss_vector BLOB NOT NULL,"
-                                          " tempo_bpm REAL,"
-                                          " loudness REAL,"
-                                          " energy REAL,"
-                                          " brightness REAL,"
-                                          " extractor TEXT NOT NULL,"
-                                          " version TEXT NOT NULL)"),
-                                      error);
-            ok = ok && execFeatureSql(query, QStringLiteral(
-                                          "CREATE TABLE embeddings("
-                                          " content_group_id INTEGER PRIMARY KEY,"
-                                          " model TEXT NOT NULL,"
-                                          " version TEXT NOT NULL,"
-                                          " dim INTEGER NOT NULL,"
-                                          " vector BLOB NOT NULL)"),
-                                      error);
-            ok = ok && execFeatureSql(query, QStringLiteral(
-                                          "CREATE TABLE track_neighbors("
-                                          " content_group_id INTEGER NOT NULL,"
-                                          " neighbor_group_id INTEGER NOT NULL,"
-                                          " rank INTEGER NOT NULL,"
-                                          " cosine REAL NOT NULL,"
-                                          " PRIMARY KEY(content_group_id, rank))"),
-                                      error);
-        }
-
-        if (ok) {
-            QSqlQuery meta(db);
-            meta.prepare(QStringLiteral("INSERT INTO meta(key, value) VALUES('schema_version', '2')"));
-            if (!meta.exec()) {
-                if (error != nullptr) {
-                    *error = meta.lastError().text();
-                }
-                ok = false;
-            }
-        }
-
-        QSet<qint64> groups;
-        if (ok) {
+        } else {
             for (const SemanticFeatureRow &row : rows) {
-                if (groups.contains(row.groupId)) {
-                    continue;
-                }
-                QSqlQuery group(db);
-                group.prepare(QStringLiteral("INSERT INTO content_groups(id) VALUES(?)"));
-                group.addBindValue(row.groupId);
-                if (!group.exec()) {
-                    if (error != nullptr) {
-                        *error = group.lastError().text();
-                    }
+                if (groups.contains(row.groupId)) continue;
+                group->resetAndClear();
+                group->bind(1, row.groupId);
+                if (auto res = group->exec(); !res) {
+                    if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
                     ok = false;
                     break;
                 }
                 groups.insert(row.groupId);
             }
         }
+    }
 
-        if (ok) {
+    if (ok) {
+        auto file = db.prepare(
+            "INSERT INTO files(path, mtime, size, duration_ms, decode_hash, chromaprint_fp, "
+            "content_group_id, analyzed_at, status) VALUES(?, 1, 1, 1000, ?, ?, ?, 1000, 'ok')");
+        auto embedding = db.prepare(
+            "INSERT INTO embeddings(content_group_id, model, version, dim, vector) "
+            "VALUES(?, 'fixture-model', 'fixture-version', ?, ?)");
+        if (!file || !embedding) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(!file ? file.error() : embedding.error());
+            ok = false;
+        } else {
+            const QByteArray fp = QByteArray::fromHex("01020304");
             for (const SemanticFeatureRow &row : rows) {
-                QSqlQuery file(db);
-                file.prepare(QStringLiteral(
-                    "INSERT INTO files(path, mtime, size, duration_ms, decode_hash, chromaprint_fp, "
-                    "content_group_id, analyzed_at, status) VALUES(?, 1, 1, 1000, ?, ?, ?, 1000, 'ok')"));
-                file.addBindValue(row.path);
-                file.addBindValue(QStringLiteral("hash-%1").arg(row.groupId));
-                file.addBindValue(QByteArray::fromHex("01020304"));
-                file.addBindValue(row.groupId);
-                if (!file.exec()) {
-                    if (error != nullptr) {
-                        *error = file.lastError().text();
-                    }
+                file->resetAndClear();
+                SqlUtil::bindText(*file, 1, row.path);
+                SqlUtil::bindText(*file, 2, QStringLiteral("hash-%1").arg(row.groupId));
+                SqlUtil::bindBlob(*file, 3, fp);
+                file->bind(4, row.groupId);
+                if (auto res = file->exec(); !res) {
+                    if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
                     ok = false;
                     break;
                 }
 
-                QSqlQuery embedding(db);
-                embedding.prepare(QStringLiteral(
-                    "INSERT INTO embeddings(content_group_id, model, version, dim, vector) "
-                    "VALUES(?, 'fixture-model', 'fixture-version', ?, ?)"));
-                embedding.addBindValue(row.groupId);
-                embedding.addBindValue(row.vectorBlob.size() / static_cast<int>(sizeof(float)));
-                embedding.addBindValue(row.vectorBlob);
-                if (!embedding.exec()) {
-                    if (error != nullptr) {
-                        *error = embedding.lastError().text();
-                    }
+                embedding->resetAndClear();
+                embedding->bind(1, row.groupId);
+                embedding->bind(2, static_cast<int>(row.vectorBlob.size() / static_cast<qsizetype>(sizeof(float))));
+                SqlUtil::bindBlob(*embedding, 3, row.vectorBlob);
+                if (auto res = embedding->exec(); !res) {
+                    if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
                     ok = false;
                     break;
                 }
             }
         }
-
-        db.close();
     }
 
-    QSqlDatabase::removeDatabase(connectionName);
     return ok;
 }
 

@@ -1,10 +1,9 @@
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
+#include "db/SqlUtil.h"
 
 #include <QEventLoop>
 #include <QSignalSpy>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
@@ -13,22 +12,16 @@ namespace {
 
 QString readSettingFromSqlite(const QString &dbPath, const QString &key)
 {
-    const QString conn = QStringLiteral("verify-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
     QString value;
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-        db.setDatabaseName(dbPath);
-        if (db.open()) {
-            QSqlQuery q(db);
-            q.prepare(QStringLiteral("SELECT value FROM settings WHERE key = ?"));
-            q.addBindValue(key);
-            if (q.exec() && q.next()) {
-                value = q.value(0).toString();
+    auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+    if (db) {
+        if (auto q = db->prepare("SELECT value FROM settings WHERE key = ?")) {
+            SqlUtil::bindText(*q, 1, key);
+            if (auto row = q->step(); row && *row) {
+                value = SqlUtil::columnString(*q, 0);
             }
-            db.close();
         }
     }
-    QSqlDatabase::removeDatabase(conn);
     return value;
 }
 

@@ -1,5 +1,6 @@
 #include "StoreFixtureFile.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "scanner/LegacyScanStore.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
@@ -8,9 +9,6 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QScopeGuard>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
@@ -38,7 +36,7 @@ private slots:
 
 private:
     QString databasePath() const { return m_dir->filePath(QStringLiteral("library.sqlite")); }
-    QSqlDatabase fixture() const { return QSqlDatabase::database(m_fixtureName); }
+    muzaiten::native::SqliteDb &fixture() const { return m_fixture->sqliteDb(); }
     int count(const QString &where) const;
     QVector<Track> placeholders(int first, int count) const;
     QVector<Track> tagged(int first, int count) const;
@@ -87,9 +85,11 @@ void ScanIngestServiceTest::cleanup()
 
 int ScanIngestServiceTest::count(const QString &where) const
 {
-    QSqlQuery query(fixture());
-    if (!query.exec(QStringLiteral("SELECT COUNT(*) FROM tracks WHERE ") + where) || !query.next()) return -1;
-    return query.value(0).toInt();
+    auto query = fixture().prepare(SqlUtil::toUtf8(QStringLiteral("SELECT COUNT(*) FROM tracks WHERE ") + where));
+    if (!query) return -1;
+    auto row = query->step();
+    if (!row || !*row) return -1;
+    return query->columnInt(0);
 }
 
 QVector<Track> ScanIngestServiceTest::placeholders(int first, int count) const
@@ -186,10 +186,9 @@ void ScanIngestServiceTest::notificationsFollowTheirCommits()
 // transaction.
 void ScanIngestServiceTest::rejectedWriteFailsOnceAndClosesTheGate()
 {
-    QSqlQuery fault(fixture());
-    QVERIFY(fault.exec(QStringLiteral(
+    QVERIFY(fixture().exec(
         "CREATE TRIGGER fail_third BEFORE INSERT ON tracks WHEN NEW.path LIKE '%000002.flac' "
-        "BEGIN SELECT RAISE(ABORT, 'injected ingest failure'); END")));
+        "BEGIN SELECT RAISE(ABORT, 'injected ingest failure'); END").has_value());
 
     ScanIngestService service(StoreFixtureFile::at(databasePath()));
     QStringList failures;
@@ -216,7 +215,7 @@ void ScanIngestServiceTest::rejectedWriteFailsOnceAndClosesTheGate()
     QVERIFY(committed.isEmpty());
     QCOMPARE(count(QStringLiteral("1")), 0);
 
-    QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER fail_third")));
+    QVERIFY(fixture().exec("DROP TRIGGER fail_third").has_value());
     auto next = std::make_shared<ScanDelivery>();
     const quint64 nextRun = service.newRun();
     QVERIFY(acquire(*next));
@@ -278,14 +277,16 @@ void ScanIngestServiceTest::walBrakeHoldsReleaseWhileAReaderPinsTheWal()
     service.submitPlaceholders(run, placeholders(0, 100), delivery);
     QVERIFY(releasedWithin(*delivery, 1, 5000));
 
-    const QString readerName = QStringLiteral("ingest-reader-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
     {
-        QSqlDatabase reader = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), readerName);
-        reader.setDatabaseName(databasePath());
-        QVERIFY(reader.open());
-        QSqlQuery pin(reader);
-        QVERIFY(pin.exec(QStringLiteral("BEGIN")));
-        QVERIFY(pin.exec(QStringLiteral("SELECT COUNT(*) FROM tracks")) && pin.next());
+        auto reader = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(databasePath()));
+        QVERIFY(reader.has_value());
+        QVERIFY(reader->exec("BEGIN").has_value());
+        {
+            auto pin = reader->prepare("SELECT COUNT(*) FROM tracks");
+            QVERIFY(pin.has_value());
+            auto r = pin->step();
+            QVERIFY(r.has_value() && *r);
+        }
 
         int released = 1;
         bool held = false;
@@ -302,12 +303,9 @@ void ScanIngestServiceTest::walBrakeHoldsReleaseWhileAReaderPinsTheWal()
         QCOMPARE(delivery->state().released, released);
         QCOMPARE(QFileInfo(databasePath() + QStringLiteral("-wal")).size(), heldWal);
 
-        pin.finish();
-        QVERIFY(pin.exec(QStringLiteral("COMMIT")));
+        QVERIFY(reader->exec("COMMIT").has_value());
         QVERIFY(releasedWithin(*delivery, released + 1, 5000));
-        reader.close();
     }
-    QSqlDatabase::removeDatabase(readerName);
 }
 
 // Claim: destroying the service skips the writes still queued, closing their
@@ -327,20 +325,12 @@ void ScanIngestServiceTest::teardownSkipsQueuedWritesAndClosesTheirGates()
         // Keeps the first batch waiting on the write lock while the second
         // queues behind it, until after the service has begun stopping.
         holder = std::thread([path = databasePath(), &locked] {
-            const QString name = QStringLiteral("ingest-holder-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-            {
-                QSqlDatabase connection = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-                connection.setDatabaseName(path);
-                if (connection.open()) {
-                    QSqlQuery query(connection);
-                    query.exec(QStringLiteral("BEGIN IMMEDIATE"));
-                    locked = true;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(400));
-                    query.exec(QStringLiteral("COMMIT"));
-                }
-                connection.close();
+            if (auto connection = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path))) {
+                (void)connection->exec("BEGIN IMMEDIATE");
+                locked = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                (void)connection->exec("COMMIT");
             }
-            QSqlDatabase::removeDatabase(name);
         });
         QTRY_VERIFY(locked.load());
         QVERIFY(acquire(*first));

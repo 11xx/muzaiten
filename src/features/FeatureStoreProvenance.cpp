@@ -1,70 +1,52 @@
 #include "features/FeatureStoreProvenance.h"
 
+#include "db/SqlUtil.h"
 #include "features/AnalysisSource.h"
 #include "features/FeatureStoreLock.h"
 #include "indexer/DspVersion.h"
+#include "native/SqliteDb.h"
 
 #include <QFileInfo>
 #include <QHash>
 #include <QLockFile>
 #include <QSet>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
-#include <QUuid>
-#include <QVariant>
 
 namespace FeatureStoreProvenance {
 namespace {
 
-class ScopedDb final {
-public:
-    ScopedDb(const QString &path, bool readOnly)
-        : m_name(QStringLiteral("muzaiten-prov-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)))
-        , m_db(QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_name))
-    {
-        m_db.setDatabaseName(path);
-        m_db.setConnectOptions(readOnly
-            ? QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=1500")
-            : QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
-        m_open = m_db.open();
-    }
+using muzaiten::native::SqliteDb;
+using muzaiten::native::SqliteOpenOptions;
+using muzaiten::native::SqliteTransaction;
 
-    ~ScopedDb()
-    {
-        if (m_db.isValid()) m_db.close();
-        m_db = QSqlDatabase();
-        QSqlDatabase::removeDatabase(m_name);
-    }
-
-    bool isOpen() const { return m_open; }
-    QSqlDatabase &db() { return m_db; }
-
-private:
-    QString m_name;
-    QSqlDatabase m_db;
-    bool m_open = false;
-};
-
-QString metaValue(QSqlDatabase &db, const QString &key)
+std::expected<SqliteDb, std::string> openDb(const QString &path, bool readOnly)
 {
-    QSqlQuery q(db);
-    q.prepare(QStringLiteral("SELECT value FROM meta WHERE key = ?"));
-    q.addBindValue(key);
-    if (!q.exec() || !q.next()) return {};
-    return q.value(0).toString();
+    SqliteOpenOptions opts;
+    opts.readOnly = readOnly;
+    opts.createIfMissing = !readOnly;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
+    opts.busyTimeoutMs = readOnly ? 1500 : 5000;
+    return SqliteDb::open(SqlUtil::fsPath(path), opts);
 }
 
-qint64 scalarCount(QSqlDatabase &db, const QString &sql)
+QString metaValue(const SqliteDb &db, const char *key)
 {
-    QSqlQuery q(db);
-    if (!q.exec(sql) || !q.next()) return 0;
-    return q.value(0).toLongLong();
+    auto stmt = db.prepare("SELECT value FROM meta WHERE key = ?;");
+    if (!stmt) return {};
+    stmt->bind(1, key);
+    auto row = stmt->step();
+    if (!row || !*row) return {};
+    return SqlUtil::columnString(*stmt, 0);
 }
 
-bool hasTable(const QSqlDatabase &db, const QString &name)
+qint64 scalarCount(const SqliteDb &db, std::string_view sql)
 {
-    return db.tables().contains(name);
+    auto stmt = db.prepare(sql);
+    if (!stmt) return 0;
+    auto row = stmt->step();
+    if (!row || !*row) return 0;
+    return stmt->columnInt64(0);
 }
 
 enum class Eligibility {
@@ -74,36 +56,36 @@ enum class Eligibility {
     Eligible,
 };
 
-Eligibility inspectEligibility(QSqlDatabase &db)
+Eligibility inspectEligibility(const SqliteDb &db)
 {
-    if (!hasTable(db, QStringLiteral("meta")) || !hasTable(db, QStringLiteral("files"))) {
+    if (!db.hasTable("meta") || !db.hasTable("files")) {
         return Eligibility::NotNeeded;
     }
-    const int schema = metaValue(db, QStringLiteral("schema_version")).toInt();
+    const int schema = metaValue(db, "schema_version").toInt();
     if (schema < 5) {
         return Eligibility::NotNeeded;
     }
-    if (metaValue(db, QStringLiteral("provenance_native")) == QLatin1String("1")) {
+    if (metaValue(db, "provenance_native") == QLatin1String("1")) {
         return Eligibility::NativeStore;
     }
-    if (metaValue(db, QStringLiteral("provenance_backfill_v1")) == QLatin1String("1")) {
+    if (metaValue(db, "provenance_backfill_v1") == QLatin1String("1")) {
         return Eligibility::AlreadyBackfilled;
     }
-    if (hasTable(db, QStringLiteral("analysis_file_sources"))
-        && scalarCount(db, QStringLiteral("SELECT COUNT(*) FROM analysis_file_sources")) > 0) {
+    if (db.hasTable("analysis_file_sources")
+        && scalarCount(db, "SELECT COUNT(*) FROM analysis_file_sources;") > 0) {
         return Eligibility::AlreadyBackfilled;
     }
-    if (scalarCount(db, QStringLiteral("SELECT COUNT(*) FROM files WHERE status = 'ok'")) <= 0) {
+    if (scalarCount(db, "SELECT COUNT(*) FROM files WHERE status = 'ok';") <= 0) {
         return Eligibility::NotNeeded;
     }
     return Eligibility::Eligible;
 }
 
-bool execSql(QSqlDatabase &db, const QString &sql, QString *errorOut)
+bool execSql(SqliteDb &db, std::string_view sql, QString *errorOut)
 {
-    QSqlQuery q(db);
-    if (!q.exec(sql)) {
-        if (errorOut) *errorOut = q.lastError().text();
+    auto res = db.exec(sql);
+    if (!res) {
+        if (errorOut) *errorOut = SqlUtil::fromUtf8(res.error());
         return false;
     }
     return true;
@@ -114,14 +96,11 @@ bool execSql(QSqlDatabase &db, const QString &sql, QString *errorOut)
 bool needsBackfill(const QString &featuresPath)
 {
     if (featuresPath.isEmpty() || !QFileInfo::exists(featuresPath)) return false;
-    ScopedDb conn(featuresPath, /*readOnly=*/true);
-    if (!conn.isOpen()) return false;
-    {
-        QSqlQuery pragma(conn.db());
-        (void)pragma.exec(QStringLiteral("PRAGMA query_only=ON"));
-        (void)pragma.exec(QStringLiteral("PRAGMA mmap_size=0"));
-    }
-    return inspectEligibility(conn.db()) == Eligibility::Eligible;
+    auto opened = openDb(featuresPath, /*readOnly=*/true);
+    if (!opened) return false;
+    (void)opened->exec("PRAGMA query_only=ON;");
+    (void)opened->exec("PRAGMA mmap_size=0;");
+    return inspectEligibility(*opened) == Eligibility::Eligible;
 }
 
 BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &witnesses)
@@ -140,15 +119,15 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
         return result;
     }
 
-    ScopedDb conn(featuresPath, /*readOnly=*/false);
-    if (!conn.isOpen()) {
-        result.error = conn.db().lastError().text();
+    auto opened = openDb(featuresPath, /*readOnly=*/false);
+    if (!opened) {
+        result.error = SqlUtil::fromUtf8(opened.error());
         return result;
     }
-    QSqlDatabase &db = conn.db();
-    (void)execSql(db, QStringLiteral("PRAGMA busy_timeout=5000"), nullptr);
-    (void)execSql(db, QStringLiteral("PRAGMA synchronous=NORMAL"), nullptr);
-    (void)execSql(db, QStringLiteral("PRAGMA mmap_size=0"), nullptr);
+    SqliteDb &db = *opened;
+    (void)execSql(db, "PRAGMA busy_timeout=5000;", nullptr);
+    (void)execSql(db, "PRAGMA synchronous=NORMAL;", nullptr);
+    (void)execSql(db, "PRAGMA mmap_size=0;", nullptr);
 
     const Eligibility eligibility = inspectEligibility(db);
     if (eligibility == Eligibility::NativeStore) {
@@ -173,86 +152,95 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
         }
     }
 
-    if (!db.transaction()) {
-        result.error = db.lastError().text();
+    auto tx = SqliteTransaction::begin(db, SqliteTransaction::Mode::Deferred);
+    if (!tx) {
+        result.error = SqlUtil::fromUtf8(tx.error());
         return result;
     }
 
     const auto rollback = [&] {
-        db.rollback();
+        (void)tx->rollback();
         return result;
     };
 
     // Ensure provenance tables exist with identical schemas to FeaturesMain / features-clap.
-    if (!execSql(db, QStringLiteral(
+    if (!execSql(db,
             "CREATE TABLE IF NOT EXISTS analysis_file_sources("
-            " path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT)"),
+            " path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT);",
             &result.error)
-        || !execSql(db, QStringLiteral(
-            "CREATE INDEX IF NOT EXISTS idx_analysis_source_key ON analysis_file_sources(content_key)"),
+        || !execSql(db,
+            "CREATE INDEX IF NOT EXISTS idx_analysis_source_key ON analysis_file_sources(content_key);",
             &result.error)
-        || !execSql(db, QStringLiteral(
+        || !execSql(db,
             "CREATE TABLE IF NOT EXISTS analysis_scalar_adoptions("
-            " content_group_id INTEGER PRIMARY KEY, path TEXT NOT NULL, file_version TEXT NOT NULL)"),
+            " content_group_id INTEGER PRIMARY KEY, path TEXT NOT NULL, file_version TEXT NOT NULL);",
             &result.error)
-        || !execSql(db, QStringLiteral(
+        || !execSql(db,
             "CREATE TABLE IF NOT EXISTS analysis_embedding_sources("
             " content_group_id INTEGER NOT NULL, generation_id INTEGER NOT NULL,"
             " path TEXT NOT NULL, file_version TEXT NOT NULL, content_key TEXT,"
-            " PRIMARY KEY(content_group_id, generation_id))"),
+            " PRIMARY KEY(content_group_id, generation_id));",
             &result.error)
-        || !execSql(db, QStringLiteral(
-            "CREATE TABLE IF NOT EXISTS analysis_neighbor_graph(generation_id INTEGER PRIMARY KEY)"),
+        || !execSql(db,
+            "CREATE TABLE IF NOT EXISTS analysis_neighbor_graph(generation_id INTEGER PRIMARY KEY);",
             &result.error)) {
         return rollback();
     }
 
     // Load fresh per-file scalars set if file_features exists.
     QSet<QString> freshFileFeatures;
-    if (hasTable(db, QStringLiteral("file_features"))) {
-        QSqlQuery ff(db);
-        ff.prepare(QStringLiteral("SELECT path FROM file_features WHERE version = ? AND extractor = 'muzaiten-dsp'"));
-        ff.addBindValue(QLatin1String(Dsp::kDspVersion));
-        if (ff.exec()) {
-            while (ff.next()) freshFileFeatures.insert(ff.value(0).toString());
+    if (db.hasTable("file_features")) {
+        if (auto ff = db.prepare("SELECT path FROM file_features WHERE version = ? AND extractor = 'muzaiten-dsp';")) {
+            ff->bind(1, std::string_view(Dsp::kDspVersion));
+            while (auto row = ff->step()) {
+                if (!*row) break;
+                freshFileFeatures.insert(SqlUtil::columnString(*ff, 0));
+            }
         }
     }
 
     // Load fresh group features set.
     QSet<qint64> freshGroupFeatures;
-    if (hasTable(db, QStringLiteral("features"))) {
-        QSqlQuery gf(db);
-        gf.prepare(QStringLiteral("SELECT content_group_id FROM features WHERE version = ? AND extractor = 'muzaiten-dsp'"));
-        gf.addBindValue(QLatin1String(Dsp::kDspVersion));
-        if (gf.exec()) {
-            while (gf.next()) freshGroupFeatures.insert(gf.value(0).toLongLong());
+    if (db.hasTable("features")) {
+        if (auto gf = db.prepare("SELECT content_group_id FROM features WHERE version = ? AND extractor = 'muzaiten-dsp';")) {
+            gf->bind(1, std::string_view(Dsp::kDspVersion));
+            while (auto row = gf->step()) {
+                if (!*row) break;
+                freshGroupFeatures.insert(gf->columnInt64(0));
+            }
         }
     }
 
     // Track each group's MIN(path) representative and matched version.
     QHash<qint64, QString> groupRepPath;
     QHash<QString, QString> matchedVersionByPath;
-    QSqlQuery insertSource(db);
-    if (!insertSource.prepare(QStringLiteral(
-            "INSERT OR REPLACE INTO analysis_file_sources(path, file_version, content_key, scalar_version)"
-            " VALUES(?, ?, NULL, ?)"))) {
-        result.error = insertSource.lastError().text();
+    auto insertSource = db.prepare(
+        "INSERT OR REPLACE INTO analysis_file_sources(path, file_version, content_key, scalar_version)"
+        " VALUES(?, ?, NULL, ?);");
+    if (!insertSource) {
+        result.error = SqlUtil::fromUtf8(insertSource.error());
         return rollback();
     }
 
-    QSqlQuery scanFiles(db);
-    if (!scanFiles.exec(QStringLiteral(
-            "SELECT path, mtime, size, content_group_id FROM files WHERE status = 'ok' ORDER BY path"))) {
-        result.error = scanFiles.lastError().text();
+    auto scanFiles = db.prepare(
+        "SELECT path, mtime, size, content_group_id FROM files WHERE status = 'ok' ORDER BY path;");
+    if (!scanFiles) {
+        result.error = SqlUtil::fromUtf8(scanFiles.error());
         return rollback();
     }
-    const QString expectedDsp = QLatin1String(Dsp::kDspVersion);
-    while (scanFiles.next()) {
-        const QString path = scanFiles.value(0).toString();
-        const qint64 mtime = scanFiles.value(1).toLongLong();
-        const qint64 size = scanFiles.value(2).toLongLong();
-        const bool hasGroup = !scanFiles.value(3).isNull();
-        const qint64 groupId = hasGroup ? scanFiles.value(3).toLongLong() : -1;
+    const std::string_view expectedDsp(Dsp::kDspVersion);
+    while (true) {
+        auto row = scanFiles->step();
+        if (!row) {
+            result.error = SqlUtil::fromUtf8(row.error());
+            return rollback();
+        }
+        if (!*row) break;
+        const QString path = SqlUtil::columnString(*scanFiles, 0);
+        const qint64 mtime = scanFiles->columnInt64(1);
+        const qint64 size = scanFiles->columnInt64(2);
+        const bool hasGroup = !scanFiles->columnIsNull(3);
+        const qint64 groupId = hasGroup ? scanFiles->columnInt64(3) : -1;
         if (hasGroup && !groupRepPath.contains(groupId)) {
             // Query is ORDER BY path, so the first ok row per group is MIN(path).
             groupRepPath.insert(groupId, path);
@@ -264,26 +252,33 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
 
         const QString version = AnalysisSource::version(witness);
         const bool hasFileScalar = freshFileFeatures.contains(path);
-        insertSource.bindValue(0, path);
-        insertSource.bindValue(1, version);
-        insertSource.bindValue(2, hasFileScalar ? QVariant(expectedDsp) : QVariant());
-        if (!insertSource.exec()) {
-            result.error = insertSource.lastError().text();
+        insertSource->resetAndClear();
+        SqlUtil::bindText(*insertSource, 1, path);
+        SqlUtil::bindText(*insertSource, 2, version);
+        if (hasFileScalar) {
+            insertSource->bind(3, expectedDsp);
+        } else {
+            insertSource->bindNull(3);
+        }
+        if (auto res = insertSource->exec(); !res) {
+            result.error = SqlUtil::fromUtf8(res.error());
             return rollback();
         }
         matchedVersionByPath.insert(path, version);
         ++result.matchedFiles;
         if (hasFileScalar) ++result.matchedScalars;
     }
+    scanFiles->reset();
+    insertSource->reset();
 
     // Backfill analysis_scalar_adoptions for groups whose representative matched
     // and whose group features row is fresh but lacks a matching file_features row.
     if (!freshGroupFeatures.isEmpty()) {
-        QSqlQuery insertAdoption(db);
-        if (!insertAdoption.prepare(QStringLiteral(
-                "INSERT OR REPLACE INTO analysis_scalar_adoptions(content_group_id, path, file_version)"
-                " VALUES(?, ?, ?)"))) {
-            result.error = insertAdoption.lastError().text();
+        auto insertAdoption = db.prepare(
+            "INSERT OR REPLACE INTO analysis_scalar_adoptions(content_group_id, path, file_version)"
+            " VALUES(?, ?, ?);");
+        if (!insertAdoption) {
+            result.error = SqlUtil::fromUtf8(insertAdoption.error());
             return rollback();
         }
         for (auto it = groupRepPath.cbegin(); it != groupRepPath.cend(); ++it) {
@@ -292,11 +287,12 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
             if (!freshGroupFeatures.contains(groupId) || freshFileFeatures.contains(repPath)) continue;
             const auto verIt = matchedVersionByPath.constFind(repPath);
             if (verIt == matchedVersionByPath.cend()) continue;
-            insertAdoption.bindValue(0, groupId);
-            insertAdoption.bindValue(1, repPath);
-            insertAdoption.bindValue(2, verIt.value());
-            if (!insertAdoption.exec()) {
-                result.error = insertAdoption.lastError().text();
+            insertAdoption->resetAndClear();
+            insertAdoption->bind(1, groupId);
+            SqlUtil::bindText(*insertAdoption, 2, repPath);
+            SqlUtil::bindText(*insertAdoption, 3, verIt.value());
+            if (auto res = insertAdoption->exec(); !res) {
+                result.error = SqlUtil::fromUtf8(res.error());
                 return rollback();
             }
             ++result.matchedScalars;
@@ -306,83 +302,94 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
     // Backfill analysis_embedding_sources & analysis_neighbor_graph for the
     // active valid semantic generation.
     qint64 activeGenId = -1;
-    if (hasTable(db, QStringLiteral("semantic_generations")) && hasTable(db, QStringLiteral("embeddings"))) {
-        QSqlQuery genQ(db);
-        if (genQ.exec(QStringLiteral(
+    if (db.hasTable("semantic_generations") && db.hasTable("embeddings")) {
+        if (auto genQ = db.prepare(
                 "SELECT id FROM semantic_generations WHERE active <> 0"
                 " AND length(checkpoint_sha256) = 64 AND feature_revision <> 'unknown'"
-                " ORDER BY id DESC LIMIT 1"))
-            && genQ.next()) {
-            activeGenId = genQ.value(0).toLongLong();
+                " ORDER BY id DESC LIMIT 1;")) {
+            if (auto row = genQ->step(); row && *row) {
+                activeGenId = genQ->columnInt64(0);
+            }
         }
     }
     if (activeGenId >= 0) {
-        QSqlQuery insertEmb(db);
-        if (!insertEmb.prepare(QStringLiteral(
-                "INSERT OR REPLACE INTO analysis_embedding_sources"
-                "(content_group_id, generation_id, path, file_version, content_key)"
-                " VALUES(?, ?, ?, ?, NULL)"))) {
-            result.error = insertEmb.lastError().text();
+        auto insertEmb = db.prepare(
+            "INSERT OR REPLACE INTO analysis_embedding_sources"
+            "(content_group_id, generation_id, path, file_version, content_key)"
+            " VALUES(?, ?, ?, ?, NULL);");
+        if (!insertEmb) {
+            result.error = SqlUtil::fromUtf8(insertEmb.error());
             return rollback();
         }
-        QSqlQuery embQ(db);
-        embQ.prepare(QStringLiteral("SELECT content_group_id FROM embeddings WHERE generation_id = ?"));
-        embQ.addBindValue(activeGenId);
-        if (!embQ.exec()) {
-            result.error = embQ.lastError().text();
+        auto embQ = db.prepare("SELECT content_group_id FROM embeddings WHERE generation_id = ?;");
+        if (!embQ) {
+            result.error = SqlUtil::fromUtf8(embQ.error());
             return rollback();
         }
-        while (embQ.next()) {
-            const qint64 groupId = embQ.value(0).toLongLong();
+        embQ->bind(1, activeGenId);
+        while (true) {
+            auto row = embQ->step();
+            if (!row) {
+                result.error = SqlUtil::fromUtf8(row.error());
+                return rollback();
+            }
+            if (!*row) break;
+            const qint64 groupId = embQ->columnInt64(0);
             const auto repIt = groupRepPath.constFind(groupId);
             if (repIt == groupRepPath.cend()) continue;
             const auto verIt = matchedVersionByPath.constFind(repIt.value());
             if (verIt == matchedVersionByPath.cend()) continue;
-            insertEmb.bindValue(0, groupId);
-            insertEmb.bindValue(1, activeGenId);
-            insertEmb.bindValue(2, repIt.value());
-            insertEmb.bindValue(3, verIt.value());
-            if (!insertEmb.exec()) {
-                result.error = insertEmb.lastError().text();
+            insertEmb->resetAndClear();
+            insertEmb->bind(1, groupId);
+            insertEmb->bind(2, activeGenId);
+            SqlUtil::bindText(*insertEmb, 3, repIt.value());
+            SqlUtil::bindText(*insertEmb, 4, verIt.value());
+            if (auto res = insertEmb->exec(); !res) {
+                result.error = SqlUtil::fromUtf8(res.error());
                 return rollback();
             }
             ++result.matchedEmbeddings;
         }
-        if (result.matchedEmbeddings > 0 && hasTable(db, QStringLiteral("track_neighbors"))) {
-            QSqlQuery hasNeighbors(db);
-            hasNeighbors.prepare(QStringLiteral(
+        embQ->reset();
+        insertEmb->reset();
+        if (result.matchedEmbeddings > 0 && db.hasTable("track_neighbors")) {
+            auto hasNeighbors = db.prepare(
                 "SELECT 1 FROM track_neighbors WHERE generation_id = ?"
-                " AND algorithm_revision = 'cosine-blockwise-v1' LIMIT 1"));
-            hasNeighbors.addBindValue(activeGenId);
-            if (hasNeighbors.exec() && hasNeighbors.next()) {
-                QSqlQuery insertGraph(db);
-                insertGraph.prepare(QStringLiteral(
-                    "INSERT OR REPLACE INTO analysis_neighbor_graph(generation_id) VALUES(?)"));
-                insertGraph.addBindValue(activeGenId);
-                if (!insertGraph.exec()) {
-                    result.error = insertGraph.lastError().text();
-                    return rollback();
+                " AND algorithm_revision = 'cosine-blockwise-v1' LIMIT 1;");
+            if (hasNeighbors) {
+                hasNeighbors->bind(1, activeGenId);
+                if (auto row = hasNeighbors->step(); row && *row) {
+                    hasNeighbors->reset();
+                    auto insertGraph = db.prepare(
+                        "INSERT OR REPLACE INTO analysis_neighbor_graph(generation_id) VALUES(?);");
+                    if (!insertGraph) {
+                        result.error = SqlUtil::fromUtf8(insertGraph.error());
+                        return rollback();
+                    }
+                    insertGraph->bind(1, activeGenId);
+                    if (auto res = insertGraph->exec(); !res) {
+                        result.error = SqlUtil::fromUtf8(res.error());
+                        return rollback();
+                    }
+                    result.matchedNeighborGraph = true;
                 }
-                result.matchedNeighborGraph = true;
             }
         }
     }
 
-    QSqlQuery markDone(db);
-    markDone.prepare(QStringLiteral(
-        "INSERT INTO meta(key, value) VALUES('provenance_backfill_v1', '1')"
-        " ON CONFLICT(key) DO UPDATE SET value = '1'"));
-    if (!markDone.exec()) {
-        result.error = markDone.lastError().text();
+    if (!execSql(db,
+            "INSERT INTO meta(key, value) VALUES('provenance_backfill_v1', '1')"
+            " ON CONFLICT(key) DO UPDATE SET value = '1';",
+            &result.error)) {
         return rollback();
     }
 
-    if (!db.commit()) {
-        result.error = db.lastError().text();
+    if (auto committed = tx->commit(); !committed) {
+        result.error = SqlUtil::fromUtf8(committed.error());
         return rollback();
     }
 
-    (void)execSql(db, QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)"), nullptr);
+    (void)execSql(db, "PRAGMA wal_checkpoint(PASSIVE);", nullptr);
     return result;
 }
 

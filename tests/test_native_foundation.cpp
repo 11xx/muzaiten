@@ -470,12 +470,19 @@ void testSqliteDb()
     }
     CHECK(!db.isInTransaction());
 
+    CHECK(db.path() == dbPath);
+    CHECK(db.hasTable("items"));
+    CHECK(!db.hasTable("no_such_table"));
     CHECK(db.tableHasColumn("items", "label"));
     CHECK(!db.tableHasColumn("items", "extra_col"));
     CHECK(db.ensureColumn("items", "extra_col", "extra_col INTEGER").has_value());
     CHECK(db.tableHasColumn("items", "extra_col"));
     // Idempotent second call.
     CHECK(db.ensureColumn("items", "extra_col", "extra_col INTEGER").has_value());
+    CHECK(isBusyErrorCode(5));
+    CHECK(isBusyErrorCode(6));
+    CHECK(isBusyErrorCode(261));
+    CHECK(!isBusyErrorCode(1));
 
     CHECK(db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").has_value());
     CHECK(db.validateSchemaVersion("meta", "schemaVersion", 5).has_value());

@@ -1,8 +1,7 @@
+#include "native/SqliteDb.h"
 #include "projections/MappedProjection.h"
 
 #include <QFile>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QUuid>
 #include <QtTest>
@@ -213,33 +212,30 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString dbPath = dir.filePath(QStringLiteral("test.sqlite"));
-        const QString connName = QStringLiteral("stamp-test-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
         {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
-            db.setDatabaseName(dbPath);
-            QVERIFY(db.open());
-            QSqlQuery q(db);
-            QVERIFY(q.exec(QStringLiteral("PRAGMA journal_mode=WAL")));
-            QVERIFY(q.exec(QStringLiteral("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")));
-            QVERIFY(q.exec(QStringLiteral("INSERT INTO t VALUES(1, 'alpha')")));
+            const QByteArray utf8 = dbPath.toUtf8();
+            auto db = muzaiten::native::SqliteDb::open(
+                std::filesystem::path(std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()))));
+            QVERIFY(db.has_value());
+            QVERIFY(db->exec("PRAGMA journal_mode=WAL").has_value());
+            QVERIFY(db->exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)").has_value());
+            QVERIFY(db->exec("INSERT INTO t VALUES(1, 'alpha')").has_value());
 
             const std::string s1 = sqliteFileStamp(dbPath);
             QVERIFY(!s1.empty());
 
             // In-place update inside WAL changes stamp immediately
-            QVERIFY(q.exec(QStringLiteral("UPDATE t SET v = 'bravo' WHERE id = 1")));
+            QVERIFY(db->exec("UPDATE t SET v = 'bravo' WHERE id = 1").has_value());
             const std::string s2 = sqliteFileStamp(dbPath);
             QVERIFY(!s2.empty());
             QVERIFY(s1 != s2);
 
             // Checkpoint TRUNCATE changes stamp again
-            QVERIFY(q.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")));
+            QVERIFY(db->exec("PRAGMA wal_checkpoint(TRUNCATE)").has_value());
             const std::string s3 = sqliteFileStamp(dbPath);
             QVERIFY(!s3.empty());
             QVERIFY(s2 != s3);
-            db.close();
         }
-        QSqlDatabase::removeDatabase(connName);
     }
 };
 

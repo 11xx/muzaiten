@@ -1,7 +1,7 @@
 #pragma once
 
-#include <QSqlDatabase>
-#include <QSqlQuery>
+#include "native/SqliteDb.h"
+
 #include <QString>
 #include <QVector>
 
@@ -76,11 +76,12 @@ public:
 
 private:
     friend class Database;
-    TrackSearchCursor(const QSqlDatabase &db, QString localSql, QString mpdSql);
+    TrackSearchCursor(const muzaiten::native::SqliteDb &db, QString localSql, QString mpdSql);
     void advancePhase();
 
     enum class Phase { Local, Mpd, Done };
-    QSqlQuery m_query;
+    const muzaiten::native::SqliteDb *m_db = nullptr;
+    std::optional<muzaiten::native::SqliteStmt> m_stmt;
     QString   m_localSql;
     QString   m_mpdSql;
     Phase     m_phase = Phase::Local;
@@ -341,6 +342,8 @@ public:
     };
     SearchContentState searchContentState(bool mpdOnly = false) const;
     void setRejectContentGroupPinWrites(bool reject) { m_rejectContentGroupPinWrites = reject; }
+    muzaiten::native::SqliteDb &sqliteDb() { return m_db; }
+    const muzaiten::native::SqliteDb &sqliteDb() const { return m_db; }
 
 private:
     struct ExclusionFilterState;
@@ -352,10 +355,10 @@ private:
     qint64 upsertArtist(const QString &name, const QString &sortName = {});
     qint64 upsertAlbum(const Track &track, qint64 albumArtistId);
     bool updateTrackSongIdentityKey(qint64 trackId, const QString &artist, const QString &title);
-    bool updateTrackSongIdentityKey(QSqlQuery &prepared, qint64 trackId, const QString &artist, const QString &title);
+    bool updateTrackSongIdentityKey(muzaiten::native::SqliteStmt &prepared, qint64 trackId, const QString &artist, const QString &title);
 
     QString m_connectionName;
-    QSqlDatabase m_db;
+    mutable muzaiten::native::SqliteDb m_db;
     mutable QString m_lastError;
     std::shared_ptr<SettingsMirror> m_settingsMirror;
 

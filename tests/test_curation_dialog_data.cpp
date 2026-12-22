@@ -2,6 +2,7 @@
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "features/FeatureStore.h"
 #include "indexer/DspVersion.h"
 #include "reco/GenreCuration.h"
@@ -9,9 +10,6 @@
 
 #include <QDir>
 #include <QFileInfo>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QSet>
 #include <QTemporaryDir>
 #include <QTest>
@@ -60,14 +58,12 @@ Track makeTrack(const QString &path, const QString &title, const QString &artist
     return track;
 }
 
-bool execSql(QSqlDatabase &db, const QString &sql, QString *error)
+bool execSql(muzaiten::native::SqliteDb &db, const QString &sql, QString *error)
 {
-    QSqlQuery query(db);
-    if (query.exec(sql)) {
+    if (auto res = db.exec(SqlUtil::toUtf8(sql)); res.has_value()) {
         return true;
-    }
-    if (error != nullptr) {
-        *error = query.lastError().text() + QStringLiteral(": ") + sql;
+    } else if (error != nullptr) {
+        *error = SqlUtil::fromUtf8(res.error()) + QStringLiteral(": ") + sql;
     }
     return false;
 }
@@ -75,114 +71,112 @@ bool execSql(QSqlDatabase &db, const QString &sql, QString *error)
 void createFeatureDb(const QString &path, const QVector<QPair<QString, qint64>> &files,
                      bool withEmbeddings = false)
 {
-    const QString connectionName =
-        QStringLiteral("curation-feature-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-        db.setDatabaseName(path);
-        QVERIFY(db.open());
-        QString error;
-        QVERIFY2(execSql(db, QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"), &error),
-                 qPrintable(error));
-        QVERIFY2(execSql(db, QStringLiteral(
-                             "INSERT INTO meta(key, value) VALUES"
-                             "('schema_version', '3'),"
-                             "('dsp_version', 'muzaiten-dsp-test'),"
-                             "('last_scan_finished_at', '1767225600'),"
-                             "('last_scan_elapsed_secs', '2530.0'),"
-                             "('last_scan_scanned', '12'),"
-                             "('last_scan_skipped', '3'),"
-                             "('last_scan_failed', '1'),"
-                             "('last_scan_mean_ms_per_track', '1200.5'),"
-                             "('last_scan_power', 'background')"),
-                         &error),
-                 qPrintable(error));
-        QVERIFY2(execSql(db, QStringLiteral(
-                             "CREATE TABLE files("
-                             " path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL,"
-                             " duration_ms INTEGER, decode_hash TEXT, chromaprint_fp BLOB,"
-                             " content_group_id INTEGER, analyzed_at INTEGER NOT NULL,"
-                             " status TEXT NOT NULL DEFAULT 'ok')"),
-                         &error),
-                 qPrintable(error));
-        QVERIFY2(execSql(db, QStringLiteral("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)"), &error),
-                 qPrintable(error));
-        QVERIFY2(execSql(db, QStringLiteral(
-                             "CREATE TABLE features("
-                             " content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness_lufs REAL,"
-                             " loudness_std_db REAL, spectral_centroid_mean_hz REAL,"
-                             " spectral_centroid_std_hz REAL, spectral_flatness_mean REAL,"
-                             " zero_crossing_rate REAL, onset_rate_hz REAL, energy REAL,"
-                             " extractor TEXT NOT NULL, version TEXT NOT NULL)"),
-                         &error),
-                 qPrintable(error));
-        QSet<qint64> insertedGroups;
-        for (const auto &file : files) {
-            if (!insertedGroups.contains(file.second)) {
-                QSqlQuery group(db);
-                group.prepare(QStringLiteral("INSERT INTO content_groups(id) VALUES(?)"));
-                group.addBindValue(file.second);
-                QVERIFY2(group.exec(), qPrintable(group.lastError().text()));
-                insertedGroups.insert(file.second);
-            }
-            QSqlQuery insert(db);
-            insert.prepare(QStringLiteral(
-                "INSERT INTO files(path, mtime, size, content_group_id, analyzed_at, status)"
-                " VALUES(?, 1, 1024, ?, 100, 'ok')"));
-            insert.addBindValue(file.first);
-            insert.addBindValue(file.second);
-            QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
+    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+    QVERIFY(opened.has_value());
+    auto &db = *opened;
+    QString error;
+    QVERIFY2(execSql(db, QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"), &error),
+             qPrintable(error));
+    QVERIFY2(execSql(db, QStringLiteral(
+                         "INSERT INTO meta(key, value) VALUES"
+                         "('schema_version', '3'),"
+                         "('dsp_version', 'muzaiten-dsp-test'),"
+                         "('last_scan_finished_at', '1767225600'),"
+                         "('last_scan_elapsed_secs', '2530.0'),"
+                         "('last_scan_scanned', '12'),"
+                         "('last_scan_skipped', '3'),"
+                         "('last_scan_failed', '1'),"
+                         "('last_scan_mean_ms_per_track', '1200.5'),"
+                         "('last_scan_power', 'background')"),
+                     &error),
+             qPrintable(error));
+    QVERIFY2(execSql(db, QStringLiteral(
+                         "CREATE TABLE files("
+                         " path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL,"
+                         " duration_ms INTEGER, decode_hash TEXT, chromaprint_fp BLOB,"
+                         " content_group_id INTEGER, analyzed_at INTEGER NOT NULL,"
+                         " status TEXT NOT NULL DEFAULT 'ok')"),
+                     &error),
+             qPrintable(error));
+    QVERIFY2(execSql(db, QStringLiteral("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)"), &error),
+             qPrintable(error));
+    QVERIFY2(execSql(db, QStringLiteral(
+                         "CREATE TABLE features("
+                         " content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness_lufs REAL,"
+                         " loudness_std_db REAL, spectral_centroid_mean_hz REAL,"
+                         " spectral_centroid_std_hz REAL, spectral_flatness_mean REAL,"
+                         " zero_crossing_rate REAL, onset_rate_hz REAL, energy REAL,"
+                         " extractor TEXT NOT NULL, version TEXT NOT NULL)"),
+                     &error),
+             qPrintable(error));
+    QSet<qint64> insertedGroups;
+    for (const auto &file : files) {
+        if (!insertedGroups.contains(file.second)) {
+            auto group = db.prepare("INSERT INTO content_groups(id) VALUES(?)");
+            QVERIFY(group.has_value());
+            group->bind(1, file.second);
+            auto res = group->exec();
+            QVERIFY2(res.has_value(), res.error().c_str());
+            insertedGroups.insert(file.second);
         }
-        if (!files.isEmpty()) {
-            QSqlQuery feature(db);
-            feature.prepare(QStringLiteral(
-                "INSERT INTO features(content_group_id, extractor, version) VALUES(?, 'test', 'v1')"));
-            feature.addBindValue(files.first().second);
-            QVERIFY2(feature.exec(), qPrintable(feature.lastError().text()));
-        }
-        if (withEmbeddings) {
-            QVERIFY2(execSql(db, QStringLiteral(
-                                 "CREATE TABLE embeddings("
-                                 " content_group_id INTEGER PRIMARY KEY, model TEXT NOT NULL,"
-                                 " version TEXT NOT NULL, dim INTEGER NOT NULL, vector BLOB NOT NULL)"),
-                             &error),
-                     qPrintable(error));
-            QVERIFY2(execSql(db, QStringLiteral(
-                                 "CREATE TABLE track_neighbors("
-                                 " content_group_id INTEGER NOT NULL, neighbor_group_id INTEGER NOT NULL,"
-                                 " rank INTEGER NOT NULL, cosine REAL NOT NULL,"
-                                 " PRIMARY KEY(content_group_id, rank))"),
-                             &error),
-                     qPrintable(error));
-            for (const auto &file : files) {
-                QSqlQuery embedding(db);
-                embedding.prepare(QStringLiteral(
-                    "INSERT OR IGNORE INTO embeddings(content_group_id, model, version, dim, vector)"
-                    " VALUES(?, 'test-clap', 'v1', 2, x'0000803f00000000')"));
-                embedding.addBindValue(file.second);
-                QVERIFY2(embedding.exec(), qPrintable(embedding.lastError().text()));
-            }
-            if (files.size() >= 2) {
-                QSqlQuery neighbor(db);
-                neighbor.prepare(QStringLiteral(
-                    "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine)"
-                    " VALUES(?, ?, ?, 0.5)"));
-                neighbor.addBindValue(files.at(0).second);
-                neighbor.addBindValue(files.at(1).second);
-                neighbor.addBindValue(1);
-                QVERIFY2(neighbor.exec(), qPrintable(neighbor.lastError().text()));
-                neighbor.prepare(QStringLiteral(
-                    "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine)"
-                    " VALUES(?, ?, ?, 0.5)"));
-                neighbor.addBindValue(files.at(1).second);
-                neighbor.addBindValue(files.at(0).second);
-                neighbor.addBindValue(1);
-                QVERIFY2(neighbor.exec(), qPrintable(neighbor.lastError().text()));
-            }
-        }
-        db.close();
+        auto insert = db.prepare(
+            "INSERT INTO files(path, mtime, size, content_group_id, analyzed_at, status)"
+            " VALUES(?, 1, 1024, ?, 100, 'ok')");
+        QVERIFY(insert.has_value());
+        SqlUtil::bindText(*insert, 1, file.first);
+        insert->bind(2, file.second);
+        auto res = insert->exec();
+        QVERIFY2(res.has_value(), res.error().c_str());
     }
-    QSqlDatabase::removeDatabase(connectionName);
+    if (!files.isEmpty()) {
+        auto feature = db.prepare(
+            "INSERT INTO features(content_group_id, extractor, version) VALUES(?, 'test', 'v1')");
+        QVERIFY(feature.has_value());
+        feature->bind(1, files.first().second);
+        auto res = feature->exec();
+        QVERIFY2(res.has_value(), res.error().c_str());
+    }
+    if (withEmbeddings) {
+        QVERIFY2(execSql(db, QStringLiteral(
+                             "CREATE TABLE embeddings("
+                             " content_group_id INTEGER PRIMARY KEY, model TEXT NOT NULL,"
+                             " version TEXT NOT NULL, dim INTEGER NOT NULL, vector BLOB NOT NULL)"),
+                         &error),
+                 qPrintable(error));
+        QVERIFY2(execSql(db, QStringLiteral(
+                             "CREATE TABLE track_neighbors("
+                             " content_group_id INTEGER NOT NULL, neighbor_group_id INTEGER NOT NULL,"
+                             " rank INTEGER NOT NULL, cosine REAL NOT NULL,"
+                             " PRIMARY KEY(content_group_id, rank))"),
+                         &error),
+                 qPrintable(error));
+        for (const auto &file : files) {
+            auto embedding = db.prepare(
+                "INSERT OR IGNORE INTO embeddings(content_group_id, model, version, dim, vector)"
+                " VALUES(?, 'test-clap', 'v1', 2, x'0000803f00000000')");
+            QVERIFY(embedding.has_value());
+            embedding->bind(1, file.second);
+            auto res = embedding->exec();
+            QVERIFY2(res.has_value(), res.error().c_str());
+        }
+        if (files.size() >= 2) {
+            auto neighbor = db.prepare(
+                "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine)"
+                " VALUES(?, ?, ?, 0.5)");
+            QVERIFY(neighbor.has_value());
+            neighbor->bind(1, files.at(0).second);
+            neighbor->bind(2, files.at(1).second);
+            neighbor->bind(3, 1);
+            auto res1 = neighbor->exec();
+            QVERIFY2(res1.has_value(), res1.error().c_str());
+            neighbor->resetAndClear();
+            neighbor->bind(1, files.at(1).second);
+            neighbor->bind(2, files.at(0).second);
+            neighbor->bind(3, 1);
+            auto res2 = neighbor->exec();
+            QVERIFY2(res2.has_value(), res2.error().c_str());
+        }
+    }
 }
 
 const GenreCuration::ReportRow *findGenre(const QVector<GenreCuration::ReportRow> &rows, const QString &genre)

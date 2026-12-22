@@ -23,6 +23,7 @@ struct SqliteOpenOptions {
     bool walMode = true;
     bool foreignKeys = true;
     bool synchronousNormal = true;
+    bool openUri = false;
     int busyTimeoutMs = 5000;
 };
 
@@ -110,6 +111,7 @@ public:
     [[nodiscard]] std::string_view columnName(int col) const noexcept;
 
     [[nodiscard]] std::string lastError() const;
+    [[nodiscard]] int lastErrorCode() const noexcept;
 
 private:
     void finalize() noexcept;
@@ -142,9 +144,10 @@ public:
     [[nodiscard]] bool isOpen() const noexcept { return db_ != nullptr; }
     explicit operator bool() const noexcept { return isOpen(); }
     [[nodiscard]] sqlite3 *raw() const noexcept { return db_; }
+    [[nodiscard]] const std::filesystem::path &path() const noexcept { return path_; }
 
     [[nodiscard]] std::expected<void, std::string> exec(std::string_view sql);
-    [[nodiscard]] std::expected<SqliteStmt, std::string> prepare(std::string_view sql);
+    [[nodiscard]] std::expected<SqliteStmt, std::string> prepare(std::string_view sql) const;
 
     [[nodiscard]] int64_t lastInsertRowId() const noexcept;
     [[nodiscard]] int changes() const noexcept;
@@ -157,7 +160,8 @@ public:
     // clears any installed hook. Returns false if the database is closed.
     bool setWalHook(WalHook hook);
 
-    [[nodiscard]] bool tableHasColumn(std::string_view table, std::string_view column);
+    [[nodiscard]] bool hasTable(std::string_view table) const;
+    [[nodiscard]] bool tableHasColumn(std::string_view table, std::string_view column) const;
     [[nodiscard]] std::expected<void, std::string> ensureColumn(
         std::string_view table,
         std::string_view column,
@@ -174,7 +178,7 @@ public:
 private:
     struct WalHookState;
 
-    explicit SqliteDb(sqlite3 *db) noexcept;
+    explicit SqliteDb(sqlite3 *db, std::filesystem::path path = {}) noexcept;
 
     static std::expected<SqliteDb, std::string> openImpl(
         const char *filename,
@@ -182,6 +186,7 @@ private:
         const SqliteOpenOptions &options);
 
     sqlite3 *db_ = nullptr;
+    std::filesystem::path path_;
     std::unique_ptr<WalHookState> walHook_;
 };
 
@@ -279,5 +284,12 @@ private:
 
 // Escapes %, _, and escapeChar for use in a SQL LIKE ... ESCAPE clause.
 [[nodiscard]] std::string escapeLike(std::string_view value, char escapeChar = '\\');
+
+// True when a SQLite extended error code represents SQLITE_BUSY or SQLITE_LOCKED.
+[[nodiscard]] inline bool isBusyErrorCode(int extendedCode) noexcept
+{
+    const int primary = extendedCode & 0xff;
+    return primary == 5 || primary == 6;
+}
 
 } // namespace muzaiten::native

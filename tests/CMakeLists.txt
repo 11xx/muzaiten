@@ -34,7 +34,7 @@ foreach(extension_test protocol outbox host)
     set(extension_target "test_extension_${extension_test}")
     add_executable(${extension_target} "${extension_target}.cpp")
     target_include_directories(${extension_target} PRIVATE ../src)
-    target_link_libraries(${extension_target} PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
+    target_link_libraries(${extension_target} PRIVATE testlib::runtime Qt6::Core Qt6::Test)
     target_compile_features(${extension_target} PRIVATE cxx_std_26)
     add_test(NAME ${extension_target} COMMAND ${extension_target})
     set_tests_properties(${extension_target} PROPERTIES
@@ -42,7 +42,7 @@ foreach(extension_test protocol outbox host)
 endforeach()
 add_executable(test_extension_fault_modes test_extension_fault_modes.cpp)
 target_include_directories(test_extension_fault_modes PRIVATE ../src)
-target_link_libraries(test_extension_fault_modes PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_extension_fault_modes PRIVATE testlib::runtime Qt6::Core Qt6::Test)
 target_compile_features(test_extension_fault_modes PRIVATE cxx_std_26)
 add_dependencies(test_extension_fault_modes muzaiten muzaiten-runtime)
 add_test(NAME test_extension_fault_modes COMMAND test_extension_fault_modes)
@@ -51,14 +51,14 @@ set_tests_properties(test_extension_fault_modes PROPERTIES
     ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MUZAITEN_RUNTIME_BINARY=${PROJECT_BINARY_DIR}/muzaiten-runtime")
 add_executable(test_extension_activation_check test_extension_activation_check.cpp)
 target_include_directories(test_extension_activation_check PRIVATE ../src)
-target_link_libraries(test_extension_activation_check PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_extension_activation_check PRIVATE testlib::runtime Qt6::Core Qt6::Test)
 target_compile_features(test_extension_activation_check PRIVATE cxx_std_26)
 add_test(NAME test_extension_activation_check COMMAND test_extension_activation_check)
 set_tests_properties(test_extension_activation_check PROPERTIES TIMEOUT 30)
 
 add_executable(test_playback_source_breaker test_playback_source_breaker.cpp)
 target_include_directories(test_playback_source_breaker PRIVATE ../src)
-target_link_libraries(test_playback_source_breaker PRIVATE testlib::runtime testlib::player testlib::playback Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_playback_source_breaker PRIVATE testlib::runtime testlib::player testlib::playback Qt6::Core Qt6::Test)
 target_compile_features(test_playback_source_breaker PRIVATE cxx_std_26)
 add_test(NAME test_playback_source_breaker COMMAND test_playback_source_breaker)
 set_tests_properties(test_playback_source_breaker PROPERTIES TIMEOUT 60)
@@ -76,7 +76,7 @@ set_tests_properties(test_extension_settings_host PROPERTIES
 
 add_executable(test_s1_identity_conversion test_s1_identity_conversion.cpp)
 target_include_directories(test_s1_identity_conversion PRIVATE ../src)
-target_link_libraries(test_s1_identity_conversion PRIVATE testlib::runtime testlib::domain testlib::db Qt6::Core Qt6::Sql Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_s1_identity_conversion PRIVATE testlib::runtime testlib::domain testlib::db Qt6::Core Qt6::Test ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_s1_identity_conversion PRIVATE cxx_std_26)
 add_dependencies(test_s1_identity_conversion muzaiten)
 add_test(NAME test_s1_identity_conversion COMMAND test_s1_identity_conversion)
@@ -85,7 +85,7 @@ set_tests_properties(test_s1_identity_conversion PROPERTIES
 
 add_executable(test_extension_leases_reporting test_extension_leases_reporting.cpp)
 target_include_directories(test_extension_leases_reporting PRIVATE ../src)
-target_link_libraries(test_extension_leases_reporting PRIVATE testlib::domain testlib::runtime Qt6::Core Qt6::Sql Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_extension_leases_reporting PRIVATE testlib::domain testlib::runtime Qt6::Core Qt6::Test ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_extension_leases_reporting PRIVATE cxx_std_26)
 add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
 add_test(NAME test_extension_compatibility COMMAND "${Python3_EXECUTABLE}" -IB
@@ -147,7 +147,7 @@ set_tests_properties(test_s6_prospective_gapless_start PROPERTIES
 
 add_executable(test_extension_playlists_radio test_extension_playlists_radio.cpp)
 target_include_directories(test_extension_playlists_radio PRIVATE ../src)
-target_link_libraries(test_extension_playlists_radio PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_extension_playlists_radio PRIVATE testlib::runtime Qt6::Core Qt6::Test)
 target_compile_features(test_extension_playlists_radio PRIVATE cxx_std_26)
 add_test(NAME test_extension_playlists_radio COMMAND test_extension_playlists_radio)
 set_tests_properties(test_extension_playlists_radio PROPERTIES
@@ -216,12 +216,12 @@ foreach(collection_test observed_playlists observed_draft observed_playback remo
     add_test(NAME ${collection_target} COMMAND ${collection_target})
 endforeach()
 foreach(playback_test test_observed_draft test_observed_playback)
-    target_link_libraries(${playback_test} PRIVATE testlib::player testlib::db testlib::playback Qt6::Sql)
+    target_link_libraries(${playback_test} PRIVATE testlib::player testlib::db testlib::playback)
 endforeach()
 
 add_executable(test_queue_playlist_diff test_queue_playlist_diff.cpp)
 target_include_directories(test_queue_playlist_diff PRIVATE ../src)
-target_link_libraries(test_queue_playlist_diff PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_queue_playlist_diff PRIVATE testlib::runtime Qt6::Core Qt6::Test)
 target_compile_features(test_queue_playlist_diff PRIVATE cxx_std_26)
 add_test(NAME test_queue_playlist_diff COMMAND test_queue_playlist_diff)
 add_executable(test_index_cache test_index_cache.cpp)
@@ -234,7 +234,7 @@ add_executable(test_artwork_cache
     test_artwork_cache.cpp
 )
 target_include_directories(test_artwork_cache PRIVATE ../src)
-target_link_libraries(test_artwork_cache PRIVATE "$<LINK_ONLY:testlib::artwork>" Qt6::Core Qt6::Sql Qt6::Test PkgConfig::TAGLIB PNG::PNG JPEG::JPEG)
+target_link_libraries(test_artwork_cache PRIVATE "$<LINK_ONLY:testlib::artwork>" testlib::sql Qt6::Core Qt6::Test PkgConfig::TAGLIB PNG::PNG JPEG::JPEG)
 if(WEBP_FOUND)
     target_link_libraries(test_artwork_cache PRIVATE PkgConfig::WEBP)
     target_compile_definitions(test_artwork_cache PRIVATE MUZAITEN_HAVE_WEBP=1)
@@ -294,7 +294,7 @@ add_executable(test_sql_util
     test_sql_util.cpp
 )
 target_include_directories(test_sql_util PRIVATE ../src)
-target_link_libraries(test_sql_util PRIVATE testlib::db Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_sql_util PRIVATE testlib::db Qt6::Core Qt6::Test)
 target_compile_features(test_sql_util PRIVATE cxx_std_26)
 add_test(NAME test_sql_util COMMAND test_sql_util)
 
@@ -302,7 +302,7 @@ add_executable(test_schema
     test_schema.cpp
 )
 target_include_directories(test_schema PRIVATE ../src)
-target_link_libraries(test_schema PRIVATE testlib::db Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_schema PRIVATE testlib::db Qt6::Core Qt6::Test)
 target_compile_features(test_schema PRIVATE cxx_std_26)
 add_test(NAME test_schema COMMAND test_schema)
 
@@ -316,7 +316,6 @@ target_link_libraries(test_search_cli PRIVATE
     testlib::reco
     testlib::scrobble
     Qt6::Core
-    Qt6::Sql
     Qt6::Test
 )
 target_compile_features(test_search_cli PRIVATE cxx_std_26)
@@ -327,7 +326,7 @@ add_executable(test_playlist_database
     test_playlist_database.cpp
 )
 target_include_directories(test_playlist_database PRIVATE ../src)
-target_link_libraries(test_playlist_database PRIVATE testlib::db Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_playlist_database PRIVATE testlib::db Qt6::Core Qt6::Test)
 target_compile_features(test_playlist_database PRIVATE cxx_std_26)
 add_test(NAME test_playlist_database COMMAND test_playlist_database)
 set_tests_properties(test_playlist_database PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -336,7 +335,7 @@ add_executable(test_listen_history
     test_listen_history.cpp
 )
 target_include_directories(test_listen_history PRIVATE ../src)
-target_link_libraries(test_listen_history PRIVATE testlib::scrobble Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_listen_history PRIVATE testlib::scrobble Qt6::Core Qt6::Test)
 target_compile_features(test_listen_history PRIVATE cxx_std_26)
 add_test(NAME test_listen_history COMMAND test_listen_history)
 set_tests_properties(test_listen_history PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -354,14 +353,14 @@ add_executable(test_wal_checkpointer
     test_wal_checkpointer.cpp
 )
 target_include_directories(test_wal_checkpointer PRIVATE ../src)
-target_link_libraries(test_wal_checkpointer PRIVATE testlib::db testlib::scrobble Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_wal_checkpointer PRIVATE testlib::db testlib::scrobble Qt6::Core Qt6::Test)
 target_compile_features(test_wal_checkpointer PRIVATE cxx_std_26)
 add_test(NAME test_wal_checkpointer COMMAND test_wal_checkpointer)
 set_tests_properties(test_wal_checkpointer PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_library_wal test_library_wal.cpp)
 target_include_directories(test_library_wal PRIVATE ../src)
-target_link_libraries(test_library_wal PRIVATE testlib::runtime Qt6::Sql Qt6::Test)
+target_link_libraries(test_library_wal PRIVATE testlib::runtime Qt6::Test)
 target_compile_features(test_library_wal PRIVATE cxx_std_26)
 add_test(NAME test_library_wal COMMAND test_library_wal)
 set_tests_properties(test_library_wal PROPERTIES TIMEOUT 120)
@@ -388,7 +387,7 @@ add_executable(test_query_vector_cache
     test_query_vector_cache.cpp
 )
 target_include_directories(test_query_vector_cache PRIVATE ../src)
-target_link_libraries(test_query_vector_cache PRIVATE testlib::features Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_query_vector_cache PRIVATE testlib::features Qt6::Core Qt6::Test)
 target_compile_features(test_query_vector_cache PRIVATE cxx_std_26)
 add_test(NAME test_query_vector_cache COMMAND test_query_vector_cache)
 set_tests_properties(test_query_vector_cache PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -397,7 +396,7 @@ add_executable(test_feature_store
     test_feature_store.cpp
 )
 target_include_directories(test_feature_store PRIVATE ../src)
-target_link_libraries(test_feature_store PRIVATE testlib::features Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_feature_store PRIVATE testlib::features testlib::sql Qt6::Core Qt6::Test)
 target_compile_features(test_feature_store PRIVATE cxx_std_26)
 add_test(NAME test_feature_store COMMAND test_feature_store)
 set_tests_properties(test_feature_store PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -406,7 +405,7 @@ add_executable(test_reboot_fs_identity
     test_reboot_fs_identity.cpp
 )
 target_include_directories(test_reboot_fs_identity PRIVATE ../src)
-target_link_libraries(test_reboot_fs_identity PRIVATE testlib::runtime testlib::domain testlib::features Qt6::Core Qt6::Sql Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_reboot_fs_identity PRIVATE testlib::runtime testlib::domain testlib::features Qt6::Core Qt6::Test ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_reboot_fs_identity PRIVATE cxx_std_26)
 add_dependencies(test_reboot_fs_identity muzaiten-umber)
 add_test(NAME test_reboot_fs_identity COMMAND test_reboot_fs_identity)
@@ -418,7 +417,7 @@ add_executable(test_mapped_projection
     test_mapped_projection.cpp
 )
 target_include_directories(test_mapped_projection PRIVATE ../src)
-target_link_libraries(test_mapped_projection PRIVATE testlib::core Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_mapped_projection PRIVATE testlib::core testlib::native Qt6::Core Qt6::Test)
 target_compile_features(test_mapped_projection PRIVATE cxx_std_26)
 add_test(NAME test_mapped_projection COMMAND test_mapped_projection)
 set_tests_properties(test_mapped_projection PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -427,7 +426,7 @@ add_executable(test_features_projection
     test_features_projection.cpp
 )
 target_include_directories(test_features_projection PRIVATE ../src)
-target_link_libraries(test_features_projection PRIVATE testlib::features Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_features_projection PRIVATE testlib::features testlib::sql Qt6::Core Qt6::Test)
 target_compile_features(test_features_projection PRIVATE cxx_std_26)
 add_test(NAME test_features_projection COMMAND test_features_projection)
 set_tests_properties(test_features_projection PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -444,7 +443,7 @@ add_executable(test_curation_dialog_data
     test_curation_dialog_data.cpp
 )
 target_include_directories(test_curation_dialog_data PRIVATE ../src)
-target_link_libraries(test_curation_dialog_data PRIVATE testlib::reco Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_curation_dialog_data PRIVATE testlib::reco testlib::sql Qt6::Core Qt6::Test)
 target_compile_features(test_curation_dialog_data PRIVATE cxx_std_26)
 add_test(NAME test_curation_dialog_data COMMAND test_curation_dialog_data)
 set_tests_properties(test_curation_dialog_data PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -522,14 +521,14 @@ add_executable(features_cancel_fixture
 target_include_directories(features_cancel_fixture PRIVATE ../src)
 target_link_libraries(features_cancel_fixture PRIVATE
     testlib::version
-    testlib::core testlib::dsp testlib::features testlib::audio_fingerprint Qt6::Core Qt6::Sql PkgConfig::Chromaprint
+    testlib::core testlib::dsp testlib::features testlib::sql testlib::audio_fingerprint Qt6::Core PkgConfig::Chromaprint
 )
 target_compile_features(features_cancel_fixture PRIVATE cxx_std_26)
 target_compile_options(features_cancel_fixture PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
 )
 target_include_directories(test_features_refresh PRIVATE ../src)
-target_link_libraries(test_features_refresh PRIVATE Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_features_refresh PRIVATE testlib::sql Qt6::Core Qt6::Test)
 target_compile_features(test_features_refresh PRIVATE cxx_std_26)
 add_dependencies(test_features_refresh muzaiten features_cancel_fixture)
 add_test(NAME test_features_refresh COMMAND test_features_refresh)
@@ -546,7 +545,7 @@ add_executable(test_play_events
     test_play_events.cpp
 )
 target_include_directories(test_play_events PRIVATE ../src)
-target_link_libraries(test_play_events PRIVATE testlib::scrobble Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_play_events PRIVATE testlib::scrobble Qt6::Core Qt6::Test)
 target_compile_features(test_play_events PRIVATE cxx_std_26)
 add_test(NAME test_play_events COMMAND test_play_events)
 set_tests_properties(test_play_events PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -561,7 +560,6 @@ target_link_libraries(test_radio PRIVATE
     testlib::reco
     testlib::scrobble
     Qt6::Core
-    Qt6::Sql
     Qt6::Test
 )
 target_compile_features(test_radio PRIVATE cxx_std_26)
@@ -587,7 +585,7 @@ add_executable(test_features_pack_publish
     ../src/indexer/FeaturesPack.cpp
 )
 target_include_directories(test_features_pack_publish PRIVATE ../src)
-target_link_libraries(test_features_pack_publish PRIVATE testlib::core testlib::features Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_features_pack_publish PRIVATE testlib::core testlib::features testlib::sql Qt6::Core Qt6::Test)
 target_compile_features(test_features_pack_publish PRIVATE cxx_std_26)
 add_test(NAME test_features_pack_publish COMMAND test_features_pack_publish)
 set_tests_properties(test_features_pack_publish PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -614,7 +612,7 @@ add_executable(test_scan_pipeline
     test_scan_pipeline.cpp
 )
 target_include_directories(test_scan_pipeline PRIVATE ../src)
-target_link_libraries(test_scan_pipeline PRIVATE testlib::scanner Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_scan_pipeline PRIVATE testlib::scanner Qt6::Core Qt6::Test)
 target_compile_features(test_scan_pipeline PRIVATE cxx_std_26)
 add_test(NAME test_scan_pipeline COMMAND test_scan_pipeline)
 
@@ -642,7 +640,7 @@ add_executable(test_scan_ingest_service
     test_scan_ingest_service.cpp
 )
 target_include_directories(test_scan_ingest_service PRIVATE ../src)
-target_link_libraries(test_scan_ingest_service PRIVATE testlib::scanner Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_scan_ingest_service PRIVATE testlib::scanner Qt6::Core Qt6::Test)
 target_compile_features(test_scan_ingest_service PRIVATE cxx_std_26)
 add_test(NAME test_scan_ingest_service COMMAND test_scan_ingest_service)
 
@@ -650,7 +648,7 @@ add_executable(test_scan_delivery
     test_scan_delivery.cpp
 )
 target_include_directories(test_scan_delivery PRIVATE ../src)
-target_link_libraries(test_scan_delivery PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_scan_delivery PRIVATE testlib::runtime Qt6::Core Qt6::Test)
 target_compile_features(test_scan_delivery PRIVATE cxx_std_26)
 add_test(NAME test_scan_delivery COMMAND test_scan_delivery)
 
@@ -682,7 +680,7 @@ add_executable(test_settings_mirror
     test_settings_mirror.cpp
 )
 target_include_directories(test_settings_mirror PRIVATE ../src)
-target_link_libraries(test_settings_mirror PRIVATE testlib::db Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_settings_mirror PRIVATE testlib::db Qt6::Core Qt6::Test)
 target_compile_features(test_settings_mirror PRIVATE cxx_std_26)
 add_test(NAME test_settings_mirror COMMAND test_settings_mirror)
 
@@ -714,7 +712,7 @@ add_executable(test_mpd_import_worker
     test_mpd_import_worker.cpp
 )
 target_include_directories(test_mpd_import_worker PRIVATE ../src)
-target_link_libraries(test_mpd_import_worker PRIVATE testlib::mpd testlib::db Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_mpd_import_worker PRIVATE testlib::mpd testlib::db Qt6::Core Qt6::Test)
 target_compile_features(test_mpd_import_worker PRIVATE cxx_std_26)
 add_test(NAME test_mpd_import_worker COMMAND test_mpd_import_worker)
 
@@ -733,7 +731,7 @@ target_include_directories(test_listenbrainz_multi_destination PRIVATE
     ../src
     ${CMAKE_CURRENT_BINARY_DIR}/../generated
 )
-target_link_libraries(test_listenbrainz_multi_destination PRIVATE testlib::scrobble Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_listenbrainz_multi_destination PRIVATE testlib::scrobble Qt6::Core Qt6::Test)
 target_compile_features(test_listenbrainz_multi_destination PRIVATE cxx_std_26)
 add_test(NAME test_listenbrainz_multi_destination COMMAND test_listenbrainz_multi_destination)
 
@@ -749,7 +747,7 @@ add_executable(test_scrobble_sessions
     test_scrobble_sessions.cpp
 )
 target_include_directories(test_scrobble_sessions PRIVATE ../src)
-target_link_libraries(test_scrobble_sessions PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_scrobble_sessions PRIVATE testlib::runtime Qt6::Core Qt6::Test)
 target_compile_features(test_scrobble_sessions PRIVATE cxx_std_26)
 add_test(NAME test_scrobble_sessions COMMAND test_scrobble_sessions)
 
@@ -1033,7 +1031,7 @@ add_executable(playlist_match_bench
     ../tools/playlist-import/match_bench.cpp
 )
 target_include_directories(playlist_match_bench PRIVATE ../src)
-target_link_libraries(playlist_match_bench PRIVATE testlib::playlist Qt6::Core Qt6::Sql)
+target_link_libraries(playlist_match_bench PRIVATE testlib::playlist Qt6::Core)
 target_compile_features(playlist_match_bench PRIVATE cxx_std_26)
 endif()
 
@@ -1062,7 +1060,7 @@ set_tests_properties(test_runtime_ipc_client PROPERTIES
 add_executable(test_runtime_ipc_v2 test_runtime_ipc_v2.cpp)
 add_dependencies(test_runtime_ipc_v2 muzaiten-runtime muzaiten-artwork-signer)
 target_include_directories(test_runtime_ipc_v2 PRIVATE ../src)
-target_link_libraries(test_runtime_ipc_v2 PRIVATE testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core Qt6::Core Qt6::Sql Qt6::Test PkgConfig::TAGLIB)
+target_link_libraries(test_runtime_ipc_v2 PRIVATE testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core Qt6::Core Qt6::Test PkgConfig::TAGLIB)
 target_compile_features(test_runtime_ipc_v2 PRIVATE cxx_std_26)
 target_compile_options(test_runtime_ipc_v2 PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
@@ -1121,7 +1119,7 @@ endforeach()
 
 add_executable(test_taste_profile test_taste_profile.cpp)
 target_include_directories(test_taste_profile PRIVATE ../src)
-target_link_libraries(test_taste_profile PRIVATE testlib::db testlib::features testlib::reco Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_taste_profile PRIVATE testlib::db testlib::features testlib::reco Qt6::Core Qt6::Test)
 target_compile_features(test_taste_profile PRIVATE cxx_std_26)
 add_dependencies(test_taste_profile muzaiten)
 add_test(NAME test_taste_profile COMMAND test_taste_profile)

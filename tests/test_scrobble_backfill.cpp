@@ -2,6 +2,7 @@
 #include "StoreFixtureFile.h"
 #include "runtime/AnalysisService.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
 #include "musicdata/ReaderRules.h"
@@ -545,18 +546,14 @@ bool seedHistoricalImport(const QString &file)
     }
     const auto schema = QString::fromUtf8(tar.readAllStandardOutput()).split(u';');
     if (!QDir().mkpath(QFileInfo(file).absolutePath())) return false;
-    const QString connection = u"history-v8-fixture"_s;
-    const auto remove = qScopeGuard([&] { QSqlDatabase::removeDatabase(connection); });
-    auto db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connection);
-    db.setDatabaseName(file);
-    if (!db.open()) return false;
-    QSqlQuery query(db);
+    auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(file));
+    if (!db) return false;
     for (const auto &statement : schema) {
-        if (!statement.trimmed().isEmpty() && !query.exec(statement)) return false;
+        if (!statement.trimmed().isEmpty() && !db->exec(SqlUtil::toUtf8(statement))) return false;
     }
-    return query.exec(u"INSERT INTO meta VALUES ('schemaVersion','8')"_s)
-        && query.exec(u"INSERT INTO imported_listens VALUES (41,'listenbrainz',1700000000,'Fixture track',"
-            "'Fixture artist','Old release',NULL,'/synthetic-media/01.flac')"_s);
+    return db->exec("INSERT INTO meta VALUES ('schemaVersion','8')").has_value()
+        && db->exec("INSERT INTO imported_listens VALUES (41,'listenbrainz',1700000000,'Fixture track',"
+            "'Fixture artist','Old release',NULL,'/synthetic-media/01.flac')").has_value();
 }
 
 }
@@ -820,19 +817,8 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
 
     const QString dbPath = core.databasePath();
     auto execTriggerSql = [&](const QString &sql) {
-        const QString conn = u"backfill-route-trigger-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+        return db.has_value() && db->exec(SqlUtil::toUtf8(sql)).has_value();
     };
 
     // 1. Start multi-page import, hold page 2 so the worker is actively running

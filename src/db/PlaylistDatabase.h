@@ -1,9 +1,9 @@
 #pragma once
 
 #include "core/Playlist.h"
+#include "native/SqliteDb.h"
 
 #include <QHash>
-#include <QSqlDatabase>
 #include <QString>
 #include <QVector>
 
@@ -69,7 +69,7 @@ private:
     bool touchPlaylist(qint64 playlistId);
 
     QString m_connectionName;
-    QSqlDatabase m_db;
+    mutable muzaiten::native::SqliteDb m_db;
     mutable QString m_lastError;
     bool m_batchActive = false;
 };

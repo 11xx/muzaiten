@@ -2,6 +2,7 @@
 #include "core/GenreTags.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
+#include "db/SqlUtil.h"
 #include "features/FeatureStore.h"
 #include "features/QualityRank.h"
 #include "features/SongIdentity.h"
@@ -21,9 +22,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
-#include <QSqlDatabase>
-#include <QSqlError>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QUuid>
 #include <QtTest>
@@ -1066,17 +1064,12 @@ void RadioTest::weightLearnerDataPreservesPenaltyGradientSign()
             QVERIFY(store.commitBatch());
         }
 
-        const QString conn = QStringLiteral("wl-sign-test-%1")
-            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
         WeightLearnerData::LoadResult loaded;
         {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(historyPath);
-            QVERIFY(db.open());
-            loaded = WeightLearnerData::loadSamples(db);
-            db.close();
+            auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(historyPath));
+            QVERIFY(db.has_value());
+            loaded = WeightLearnerData::loadSamples(*db);
         }
-        QSqlDatabase::removeDatabase(conn);
         QVERIFY2(loaded.error.isEmpty(), qPrintable(loaded.error));
         QCOMPARE(loaded.samples.size(), qsizetype(240));
 
@@ -3614,13 +3607,12 @@ struct FeatureScalarRow {
     double energy = -1.0;
 };
 
-bool execFeatureFixtureSql(QSqlQuery &query, const QString &sql, QString *error)
+bool execFeatureFixtureSql(muzaiten::native::SqliteDb &db, std::string_view sql, QString *error)
 {
-    if (query.exec(sql)) {
+    if (auto res = db.exec(sql); res.has_value()) {
         return true;
-    }
-    if (error != nullptr) {
-        *error = query.lastError().text() + QStringLiteral(": ") + sql;
+    } else if (error != nullptr) {
+        *error = SqlUtil::fromUtf8(res.error()) + QStringLiteral(": ") + SqlUtil::fromUtf8(sql);
     }
     return false;
 }
@@ -3632,171 +3624,161 @@ QString createRadioFeatureFixture(const QTemporaryDir &dir,
                                   QHash<qint64, FeatureScalarRow> scalars = {})
 {
     const QString path = dir.filePath(QStringLiteral("features.sqlite"));
-    const QString connectionName =
-        QStringLiteral("radio-feature-fixture-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+    if (!opened) {
+        if (error != nullptr) *error = SqlUtil::fromUtf8(opened.error());
+        return QString();
+    }
+    auto &fixture = *opened;
+
     bool ok = true;
+    ok = ok && execFeatureFixtureSql(fixture, "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)", error);
+    ok = ok && execFeatureFixtureSql(fixture,
+                                     "CREATE TABLE files("
+                                     " path TEXT PRIMARY KEY,"
+                                     " mtime INTEGER NOT NULL,"
+                                     " size INTEGER NOT NULL,"
+                                     " duration_ms INTEGER,"
+                                     " decode_hash TEXT,"
+                                     " chromaprint_fp BLOB,"
+                                     " content_group_id INTEGER,"
+                                     " analyzed_at INTEGER NOT NULL,"
+                                     " status TEXT NOT NULL DEFAULT 'ok')",
+                                     error);
+    ok = ok && execFeatureFixtureSql(fixture,
+                                     "CREATE TABLE content_groups(id INTEGER PRIMARY KEY AUTOINCREMENT)",
+                                     error);
+    ok = ok && execFeatureFixtureSql(fixture,
+                                     "CREATE TABLE features("
+                                     " content_group_id INTEGER PRIMARY KEY,"
+                                     " tempo_bpm REAL,"
+                                     " loudness_lufs REAL,"
+                                     " loudness_std_db REAL,"
+                                     " spectral_centroid_mean_hz REAL,"
+                                     " spectral_centroid_std_hz REAL,"
+                                     " spectral_flatness_mean REAL,"
+                                     " zero_crossing_rate REAL,"
+                                     " onset_rate_hz REAL,"
+                                     " energy REAL,"
+                                     " extractor TEXT NOT NULL,"
+                                     " version TEXT NOT NULL)",
+                                     error);
+    if (!neighbors.isEmpty()) {
+        ok = ok && execFeatureFixtureSql(fixture,
+                                         "CREATE TABLE embeddings("
+                                         " content_group_id INTEGER PRIMARY KEY,"
+                                         " model TEXT NOT NULL,"
+                                         " version TEXT NOT NULL,"
+                                         " dim INTEGER NOT NULL,"
+                                         " vector BLOB NOT NULL)",
+                                         error);
+        ok = ok && execFeatureFixtureSql(fixture,
+                                         "CREATE TABLE track_neighbors("
+                                         " content_group_id INTEGER NOT NULL,"
+                                         " neighbor_group_id INTEGER NOT NULL,"
+                                         " rank INTEGER NOT NULL,"
+                                         " cosine REAL NOT NULL,"
+                                         " PRIMARY KEY(content_group_id, rank))",
+                                         error);
+    }
+    ok = ok && execFeatureFixtureSql(fixture, "INSERT INTO meta(key, value) VALUES('schema_version', '3')", error);
 
-    {
-        QSqlDatabase fixture = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-        fixture.setDatabaseName(path);
-        if (!fixture.open()) {
-            if (error != nullptr) {
-                *error = fixture.lastError().text();
-            }
+    QSet<qint64> insertedGroups;
+    if (ok) {
+        auto group = fixture.prepare("INSERT INTO content_groups(id) VALUES(?)");
+        if (!group) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(group.error());
             ok = false;
-        }
-
-        if (ok) {
-            QSqlQuery query(fixture);
-            ok = ok && execFeatureFixtureSql(query, QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"), error);
-            ok = ok && execFeatureFixtureSql(query, QStringLiteral(
-                                                   "CREATE TABLE files("
-                                                   " path TEXT PRIMARY KEY,"
-                                                   " mtime INTEGER NOT NULL,"
-                                                   " size INTEGER NOT NULL,"
-                                                   " duration_ms INTEGER,"
-                                                   " decode_hash TEXT,"
-                                                   " chromaprint_fp BLOB,"
-                                                   " content_group_id INTEGER,"
-                                                   " analyzed_at INTEGER NOT NULL,"
-                                                   " status TEXT NOT NULL DEFAULT 'ok')"),
-                                               error);
-            ok = ok && execFeatureFixtureSql(query, QStringLiteral(
-                                                   "CREATE TABLE content_groups(id INTEGER PRIMARY KEY AUTOINCREMENT)"),
-                                               error);
-            ok = ok && execFeatureFixtureSql(query, QStringLiteral(
-                                                   "CREATE TABLE features("
-                                                   " content_group_id INTEGER PRIMARY KEY,"
-                                                   " tempo_bpm REAL,"
-                                                   " loudness_lufs REAL,"
-                                                   " loudness_std_db REAL,"
-                                                   " spectral_centroid_mean_hz REAL,"
-                                                   " spectral_centroid_std_hz REAL,"
-                                                   " spectral_flatness_mean REAL,"
-                                                   " zero_crossing_rate REAL,"
-                                                   " onset_rate_hz REAL,"
-                                                   " energy REAL,"
-                                                   " extractor TEXT NOT NULL,"
-                                                   " version TEXT NOT NULL)"),
-                                               error);
-            if (!neighbors.isEmpty()) {
-                ok = ok && execFeatureFixtureSql(query, QStringLiteral(
-                                                       "CREATE TABLE embeddings("
-                                                       " content_group_id INTEGER PRIMARY KEY,"
-                                                       " model TEXT NOT NULL,"
-                                                       " version TEXT NOT NULL,"
-                                                       " dim INTEGER NOT NULL,"
-                                                       " vector BLOB NOT NULL)"),
-                                                   error);
-                ok = ok && execFeatureFixtureSql(query, QStringLiteral(
-                                                       "CREATE TABLE track_neighbors("
-                                                       " content_group_id INTEGER NOT NULL,"
-                                                       " neighbor_group_id INTEGER NOT NULL,"
-                                                       " rank INTEGER NOT NULL,"
-                                                       " cosine REAL NOT NULL,"
-                                                       " PRIMARY KEY(content_group_id, rank))"),
-                                                   error);
-            }
-        }
-
-        if (ok) {
-            QSqlQuery meta(fixture);
-            meta.prepare(QStringLiteral("INSERT INTO meta(key, value) VALUES('schema_version', ?)"));
-            meta.addBindValue(QStringLiteral("3"));
-            if (!meta.exec()) {
-                if (error != nullptr) {
-                    *error = meta.lastError().text();
-                }
-                ok = false;
-            }
-        }
-
-        QSet<qint64> insertedGroups;
-        if (ok) {
+        } else {
             for (auto it = contentGroups.cbegin(); it != contentGroups.cend(); ++it) {
-                if (it.value() < 0 || insertedGroups.contains(it.value())) {
-                    continue;
-                }
-                QSqlQuery group(fixture);
-                group.prepare(QStringLiteral("INSERT INTO content_groups(id) VALUES(?)"));
-                group.addBindValue(it.value());
-                if (!group.exec()) {
-                    if (error != nullptr) {
-                        *error = group.lastError().text();
-                    }
+                if (it.value() < 0 || insertedGroups.contains(it.value())) continue;
+                group->resetAndClear();
+                group->bind(1, it.value());
+                if (auto res = group->exec(); !res) {
+                    if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
                     ok = false;
                     break;
                 }
                 insertedGroups.insert(it.value());
             }
         }
-
-        if (ok) {
-            for (auto it = contentGroups.cbegin(); it != contentGroups.cend(); ++it) {
-                QSqlQuery insert(fixture);
-                insert.prepare(QStringLiteral(
-                    "INSERT INTO files(path, mtime, size, duration_ms, decode_hash, chromaprint_fp, "
-                    "content_group_id, analyzed_at, status) VALUES(?, 1, 1, 1000, ?, ?, ?, 1000, 'ok')"));
-                insert.addBindValue(it.key());
-                insert.addBindValue(QStringLiteral("hash-%1").arg(it.value()));
-                insert.addBindValue(QByteArray::fromHex("01020304"));
-                insert.addBindValue(it.value() >= 0 ? QVariant(it.value()) : QVariant());
-                if (!insert.exec()) {
-                    if (error != nullptr) {
-                        *error = insert.lastError().text();
-                    }
-                    ok = false;
-                    break;
-                }
-            }
-        }
-
-        if (ok) {
-            for (auto it = scalars.cbegin(); it != scalars.cend(); ++it) {
-                QSqlQuery insert(fixture);
-                insert.prepare(QStringLiteral(
-                    "INSERT INTO features(content_group_id, tempo_bpm, loudness_lufs, loudness_std_db, "
-                    "spectral_centroid_mean_hz, spectral_centroid_std_hz, spectral_flatness_mean, "
-                    "zero_crossing_rate, onset_rate_hz, energy, extractor, version) "
-                    "VALUES(?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 'fixture', ?)"));
-                insert.addBindValue(it.key());
-                insert.addBindValue(it.value().tempoBpm > 0.0 ? QVariant(it.value().tempoBpm) : QVariant());
-                insert.addBindValue(it.value().energy >= 0.0 ? QVariant(it.value().energy) : QVariant());
-                insert.addBindValue(QLatin1String(Dsp::kDspVersion));
-                if (!insert.exec()) {
-                    if (error != nullptr) {
-                        *error = insert.lastError().text();
-                    }
-                    ok = false;
-                    break;
-                }
-            }
-        }
-
-        if (ok) {
-            for (const FeatureNeighborRow &neighbor : neighbors) {
-                QSqlQuery insert(fixture);
-                insert.prepare(QStringLiteral(
-                    "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine) "
-                    "VALUES(?, ?, ?, ?)"));
-                insert.addBindValue(neighbor.contentGroupId);
-                insert.addBindValue(neighbor.neighborGroupId);
-                insert.addBindValue(neighbor.rank);
-                insert.addBindValue(neighbor.cosine);
-                if (!insert.exec()) {
-                    if (error != nullptr) {
-                        *error = insert.lastError().text();
-                    }
-                    ok = false;
-                    break;
-                }
-            }
-        }
-
-        fixture.close();
     }
 
-    QSqlDatabase::removeDatabase(connectionName);
+    if (ok) {
+        auto insert = fixture.prepare(
+            "INSERT INTO files(path, mtime, size, duration_ms, decode_hash, chromaprint_fp, "
+            "content_group_id, analyzed_at, status) VALUES(?, 1, 1, 1000, ?, ?, ?, 1000, 'ok')");
+        if (!insert) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(insert.error());
+            ok = false;
+        } else {
+            const QByteArray fp = QByteArray::fromHex("01020304");
+            for (auto it = contentGroups.cbegin(); it != contentGroups.cend(); ++it) {
+                insert->resetAndClear();
+                SqlUtil::bindText(*insert, 1, it.key());
+                SqlUtil::bindText(*insert, 2, QStringLiteral("hash-%1").arg(it.value()));
+                SqlUtil::bindBlob(*insert, 3, fp);
+                if (it.value() >= 0) insert->bind(4, it.value());
+                else insert->bindNull(4);
+                if (auto res = insert->exec(); !res) {
+                    if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (ok) {
+        auto insert = fixture.prepare(
+            "INSERT INTO features(content_group_id, tempo_bpm, loudness_lufs, loudness_std_db, "
+            "spectral_centroid_mean_hz, spectral_centroid_std_hz, spectral_flatness_mean, "
+            "zero_crossing_rate, onset_rate_hz, energy, extractor, version) "
+            "VALUES(?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 'fixture', ?)");
+        if (!insert) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(insert.error());
+            ok = false;
+        } else {
+            for (auto it = scalars.cbegin(); it != scalars.cend(); ++it) {
+                insert->resetAndClear();
+                insert->bind(1, it.key());
+                if (it.value().tempoBpm > 0.0) insert->bind(2, it.value().tempoBpm);
+                else insert->bindNull(2);
+                if (it.value().energy >= 0.0) insert->bind(3, it.value().energy);
+                else insert->bindNull(3);
+                insert->bind(4, std::string_view(Dsp::kDspVersion));
+                if (auto res = insert->exec(); !res) {
+                    if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (ok && !neighbors.isEmpty()) {
+        auto insert = fixture.prepare(
+            "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine) "
+            "VALUES(?, ?, ?, ?)");
+        if (!insert) {
+            if (error != nullptr) *error = SqlUtil::fromUtf8(insert.error());
+            ok = false;
+        } else {
+            for (const FeatureNeighborRow &neighbor : neighbors) {
+                insert->resetAndClear();
+                insert->bind(1, neighbor.contentGroupId);
+                insert->bind(2, neighbor.neighborGroupId);
+                insert->bind(3, neighbor.rank);
+                insert->bind(4, neighbor.cosine);
+                if (auto res = insert->exec(); !res) {
+                    if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+
     return ok ? path : QString();
 }
 
@@ -4706,20 +4688,13 @@ void RadioTest::genrePipeBackfillResplitsStoredMetadata()
     }
 
     {
-        const QString rawConnection = QStringLiteral("genre-pipe-backfill-raw-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawConnection);
-            raw.setDatabaseName(dbPath);
-            QVERIFY(raw.open());
-            QSqlQuery q(raw);
-            QVERIFY(q.exec(QStringLiteral("DELETE FROM track_genres")));
-            QVERIFY(q.exec(QStringLiteral(
-                "INSERT INTO track_genres(track_id, genre, genre_folded) "
-                "SELECT id, 'Alternative | Other', 'alternative | other' FROM tracks WHERE path LIKE '%01.flac'")));
-            QVERIFY(q.exec(QStringLiteral("DELETE FROM schema_migrations WHERE version = 13")));
-            raw.close();
-        }
-        QSqlDatabase::removeDatabase(rawConnection);
+        auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
+        QVERIFY(raw.has_value());
+        QVERIFY(raw->exec("DELETE FROM track_genres").has_value());
+        QVERIFY(raw->exec(
+            "INSERT INTO track_genres(track_id, genre, genre_folded) "
+            "SELECT id, 'Alternative | Other', 'alternative | other' FROM tracks WHERE path LIKE '%01.flac'").has_value());
+        QVERIFY(raw->exec("DELETE FROM schema_migrations WHERE version = 13").has_value());
     }
 
     {

@@ -1,4 +1,5 @@
 #include "StoreFixtureFile.h"
+#include "native/SqliteDb.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
@@ -9,8 +10,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QScopeGuard>
-#include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QUuid>
 #include <QVariant>
@@ -19,6 +18,54 @@
 #include <array>
 #include <barrier>
 #include <thread>
+
+namespace {
+
+using muzaiten::native::SqliteDb;
+using muzaiten::native::SqliteOpenOptions;
+
+SqliteOpenOptions rawOpenOptions(bool readOnly = false)
+{
+    SqliteOpenOptions opts;
+    opts.readOnly = readOnly;
+    opts.createIfMissing = !readOnly;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.busyTimeoutMs = 5000;
+    return opts;
+}
+
+bool execSqlOn(const QString &dbPath, const QString &sql)
+{
+    auto db = SqliteDb::open(dbPath.toStdString(), rawOpenOptions());
+    return db && static_cast<bool>(db->exec(sql.toStdString()));
+}
+
+int countSqlOn(const QString &dbPath, const QString &sql)
+{
+    auto db = SqliteDb::open(dbPath.toStdString(), rawOpenOptions());
+    if (!db) return -1;
+    auto stmt = db->prepare(sql.toStdString());
+    if (!stmt) return -1;
+    auto step = stmt->step();
+    if (!step || !*step) return -1;
+    return stmt->columnInt(0);
+}
+
+bool isWriteLocked(const QString &dbPath)
+{
+    auto opts = rawOpenOptions();
+    opts.busyTimeoutMs = 10;
+    auto db = SqliteDb::open(dbPath.toStdString(), opts);
+    if (!db) return false;
+    if (db->exec("BEGIN IMMEDIATE")) {
+        (void)db->exec("ROLLBACK");
+        return false;
+    }
+    return true;
+}
+
+} // namespace
 
 class TestListenHistory final : public QObject {
     Q_OBJECT
@@ -82,56 +129,50 @@ private:
     // columns, no delivery rows, and no migration marker.
     static void writeLegacyHistory(const QString &path)
     {
-        const QString connection = QStringLiteral("legacy-history-fixture");
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            db.setDatabaseName(path);
-            QVERIFY(db.open());
+        auto db = SqliteDb::open(path.toStdString(), rawOpenOptions());
+        QVERIFY(db.has_value());
 
-            QSqlQuery create(db);
-            QVERIFY(create.exec(QStringLiteral(
-                "CREATE TABLE listens ("
-                " id INTEGER PRIMARY KEY,"
-                " listened_at INTEGER NOT NULL,"
-                " title TEXT NOT NULL,"
-                " artist TEXT NOT NULL,"
-                " album TEXT,"
-                " path TEXT,"
-                " duration_ms INTEGER,"
-                " track_json TEXT NOT NULL,"
-                " owed_lastfm INTEGER NOT NULL DEFAULT 0,"
-                " sent_lastfm INTEGER NOT NULL DEFAULT 0,"
-                " owed_listenbrainz INTEGER NOT NULL DEFAULT 0,"
-                " sent_listenbrainz INTEGER NOT NULL DEFAULT 0,"
-                " UNIQUE(listened_at, artist, title))")));
-            QVERIFY(create.exec(QStringLiteral("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")));
-            QVERIFY(create.exec(QStringLiteral("INSERT INTO meta(key, value) VALUES('schemaVersion', '7')")));
+        QVERIFY(db->exec(
+            "CREATE TABLE listens ("
+            " id INTEGER PRIMARY KEY,"
+            " listened_at INTEGER NOT NULL,"
+            " title TEXT NOT NULL,"
+            " artist TEXT NOT NULL,"
+            " album TEXT,"
+            " path TEXT,"
+            " duration_ms INTEGER,"
+            " track_json TEXT NOT NULL,"
+            " owed_lastfm INTEGER NOT NULL DEFAULT 0,"
+            " sent_lastfm INTEGER NOT NULL DEFAULT 0,"
+            " owed_listenbrainz INTEGER NOT NULL DEFAULT 0,"
+            " sent_listenbrainz INTEGER NOT NULL DEFAULT 0,"
+            " UNIQUE(listened_at, artist, title))").has_value());
+        QVERIFY(db->exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").has_value());
+        QVERIFY(db->exec("INSERT INTO meta(key, value) VALUES('schemaVersion', '7')").has_value());
 
-            // Owed to both, delivered to neither; delivered to Last.fm only;
-            // owed to ListenBrainz only; owed to nobody.
-            const QList<std::array<int, 5>> rows = {
-                {1000, 1, 0, 1, 0},
-                {2000, 1, 1, 0, 0},
-                {3000, 0, 0, 1, 0},
-                {4000, 0, 0, 0, 0},
-            };
-            for (const auto &row : rows) {
-                QSqlQuery insert(db);
-                insert.prepare(QStringLiteral(
-                    "INSERT INTO listens(listened_at, title, artist, album, path, duration_ms, track_json,"
-                    " owed_lastfm, sent_lastfm, owed_listenbrainz, sent_listenbrainz)"
-                    " VALUES(?, ?, 'Artist', 'Album', '/music/a.flac', 200000, '{\"title\":\"Song\"}', ?, ?, ?, ?)"));
-                insert.addBindValue(row[0]);
-                insert.addBindValue(QStringLiteral("Song %1").arg(row[0]));
-                insert.addBindValue(row[1]);
-                insert.addBindValue(row[2]);
-                insert.addBindValue(row[3]);
-                insert.addBindValue(row[4]);
-                QVERIFY(insert.exec());
-            }
-            db.close();
+        // Owed to both, delivered to neither; delivered to Last.fm only;
+        // owed to ListenBrainz only; owed to nobody.
+        const QList<std::array<int, 5>> rows = {
+            {1000, 1, 0, 1, 0},
+            {2000, 1, 1, 0, 0},
+            {3000, 0, 0, 1, 0},
+            {4000, 0, 0, 0, 0},
+        };
+        auto insert = db->prepare(
+            "INSERT INTO listens(listened_at, title, artist, album, path, duration_ms, track_json,"
+            " owed_lastfm, sent_lastfm, owed_listenbrainz, sent_listenbrainz)"
+            " VALUES(?, ?, 'Artist', 'Album', '/music/a.flac', 200000, '{\"title\":\"Song\"}', ?, ?, ?, ?)");
+        QVERIFY(insert.has_value());
+        for (const auto &row : rows) {
+            insert->resetAndClear();
+            insert->bind(1, row[0]);
+            insert->bind(2, QStringLiteral("Song %1").arg(row[0]).toStdString());
+            insert->bind(3, row[1]);
+            insert->bind(4, row[2]);
+            insert->bind(5, row[3]);
+            insert->bind(6, row[4]);
+            QVERIFY(insert->exec().has_value());
         }
-        QSqlDatabase::removeDatabase(connection);
     }
 
     static Track makeTrack(const QString &title = QStringLiteral("Song"),
@@ -152,25 +193,19 @@ private:
     // number representations are compared exactly.
     static QStringList rawRadioPickRows(const QString &path)
     {
-        const QString connection = QStringLiteral("raw-radio-picks");
         QStringList rows;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            db.setDatabaseName(path);
-            db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
-            if (db.open()) {
-                QSqlQuery query(db);
-                if (query.exec(QStringLiteral(
-                        "SELECT quote(id) || '|' || quote(occurred_at) || '|' || quote(track_path) || '|' || "
-                        "quote(mb_recording_id) || '|' || quote(session_kind) || '|' || quote(exploration) || '|' || "
-                        "quote(weights_json) || '|' || quote(components_json) || '|' || quote(score) "
-                        "FROM radio_picks ORDER BY id"))) {
-                    while (query.next()) rows << query.value(0).toString();
+        if (auto db = SqliteDb::open(path.toStdString(), rawOpenOptions(/*readOnly=*/true))) {
+            if (auto query = db->prepare(
+                    "SELECT quote(id) || '|' || quote(occurred_at) || '|' || quote(track_path) || '|' || "
+                    "quote(mb_recording_id) || '|' || quote(session_kind) || '|' || quote(exploration) || '|' || "
+                    "quote(weights_json) || '|' || quote(components_json) || '|' || quote(score) "
+                    "FROM radio_picks ORDER BY id")) {
+                while (auto step = query->step()) {
+                    if (!*step) break;
+                    rows << QString::fromStdString(query->columnText(0));
                 }
             }
-            db.close();
         }
-        QSqlDatabase::removeDatabase(connection);
         return rows;
     }
 
@@ -281,18 +316,9 @@ void TestListenHistory::recordRollsBackWhenDeliveryInsertFails()
     ListenHistoryStore store(path);
     QVERIFY(store.isOpen());
 
-    const QString connection = QStringLiteral("record-listen-delivery-failure");
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-        db.setDatabaseName(path);
-        QVERIFY(db.open());
-        QSqlQuery trigger(db);
-        QVERIFY(trigger.exec(QStringLiteral(
-            "CREATE TRIGGER reject_delivery BEFORE INSERT ON listen_deliveries "
-            "BEGIN SELECT RAISE(ABORT, 'delivery rejected'); END")));
-        db.close();
-    }
-    QSqlDatabase::removeDatabase(connection);
+    QVERIFY(execSqlOn(path, QStringLiteral(
+        "CREATE TRIGGER reject_delivery BEFORE INSERT ON listen_deliveries "
+        "BEGIN SELECT RAISE(ABORT, 'delivery rejected'); END")));
 
     QCOMPARE(store.recordListen(makeTrack(), 1000, {ListenHistoryStore::LastFm}), -1);
     QCOMPARE(store.totalCount(), 0);
@@ -941,28 +967,27 @@ void TestListenHistory::migrationLeavesLegacyColumnsInPlace()
         QCOMPARE(store.pendingCount(ListenHistoryStore::LastFm), 2);
     }
 
-    const QString connection = QStringLiteral("legacy-columns-check");
     {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-        db.setDatabaseName(path);
-        QVERIFY(db.open());
+        auto db = SqliteDb::open(path.toStdString(), rawOpenOptions());
+        QVERIFY(db.has_value());
 
-        QSqlQuery columns(db);
-        QVERIFY(columns.exec(QStringLiteral("SELECT COUNT(*) FROM pragma_table_info('listens') "
-                                            "WHERE name IN ('owed_lastfm','sent_lastfm',"
-                                            "'owed_listenbrainz','sent_listenbrainz')")));
-        QVERIFY(columns.next());
-        QCOMPARE(columns.value(0).toInt(), 4);
+        auto columns = db->prepare(
+            "SELECT COUNT(*) FROM pragma_table_info('listens') "
+            "WHERE name IN ('owed_lastfm','sent_lastfm',"
+            "'owed_listenbrainz','sent_listenbrainz')");
+        QVERIFY(columns.has_value());
+        auto colStep = columns->step();
+        QVERIFY(colStep.has_value() && *colStep);
+        QCOMPARE(columns->columnInt(0), 4);
 
         // The fresh listen left them at their defaults rather than writing them.
-        QSqlQuery fresh(db);
-        QVERIFY(fresh.exec(QStringLiteral("SELECT owed_lastfm, sent_lastfm FROM listens WHERE listened_at = 9000")));
-        QVERIFY(fresh.next());
-        QCOMPARE(fresh.value(0).toInt(), 0);
-        QCOMPARE(fresh.value(1).toInt(), 0);
-        db.close();
+        auto fresh = db->prepare("SELECT owed_lastfm, sent_lastfm FROM listens WHERE listened_at = 9000");
+        QVERIFY(fresh.has_value());
+        auto freshStep = fresh->step();
+        QVERIFY(freshStep.has_value() && *freshStep);
+        QCOMPARE(fresh->columnInt(0), 0);
+        QCOMPARE(fresh->columnInt(1), 0);
     }
-    QSqlDatabase::removeDatabase(connection);
 }
 
 void TestListenHistory::bridgedClearPendingPreservesSentAndAvoidsDoubleCounting()
@@ -995,21 +1020,16 @@ void TestListenHistory::bridgedClearPendingPreservesSentAndAvoidsDoubleCounting(
     }
     // Simulate a row that was previously cleared while adopted (ready=0, sent=0).
     {
-        const QString conn = QStringLiteral("bridged-clear-seed");
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            QVERIFY(db.open());
-            QSqlQuery update(db);
-            update.prepare(QStringLiteral("UPDATE scrobble_delivery SET ready=0 WHERE generation_id=? AND listen_id=? AND destination_id=?"));
-            update.addBindValue(ScrobbleDeliveryStore::legacyGeneration);
-            update.addBindValue(QStringLiteral("legacy:%1").arg(bridgedAlreadyCleared));
-            update.addBindValue(target);
-            QVERIFY(update.exec());
-            QCOMPARE(update.numRowsAffected(), 1);
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(conn);
+        auto db = SqliteDb::open(deliveryPath.toStdString(), rawOpenOptions());
+        QVERIFY(db.has_value());
+        auto update = db->prepare(
+            "UPDATE scrobble_delivery SET ready=0 WHERE generation_id=? AND listen_id=? AND destination_id=?");
+        QVERIFY(update.has_value());
+        update->bind(1, ScrobbleDeliveryStore::legacyGeneration.toStdString());
+        update->bind(2, QStringLiteral("legacy:%1").arg(bridgedAlreadyCleared).toStdString());
+        update->bind(3, target.toStdString());
+        QVERIFY(update->exec().has_value());
+        QCOMPARE(db->changes(), 1);
     }
 
     QVERIFY(store.bindBridgedDeliveries(deliveryPath));
@@ -1064,18 +1084,9 @@ void TestListenHistory::bridgedClearPendingRollsBackAtomicallyOnError()
     }
     QVERIFY(store.bindBridgedDeliveries(deliveryPath));
 
-    const QString conn = QStringLiteral("bridged-clear-trigger");
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-        db.setDatabaseName(historyPath);
-        QVERIFY(db.open());
-        QSqlQuery trigger(db);
-        QVERIFY(trigger.exec(QStringLiteral(
-            "CREATE TRIGGER reject_delivery_delete BEFORE DELETE ON listen_deliveries "
-            "BEGIN SELECT RAISE(ABORT, 'delete rejected'); END")));
-        db.close();
-    }
-    QSqlDatabase::removeDatabase(conn);
+    QVERIFY(execSqlOn(historyPath, QStringLiteral(
+        "CREATE TRIGGER reject_delivery_delete BEFORE DELETE ON listen_deliveries "
+        "BEGIN SELECT RAISE(ABORT, 'delete rejected'); END")));
 
     QCOMPARE(store.clearPending(target), -1);
     QCOMPARE(store.pendingCount(target), 2);
@@ -1120,24 +1131,22 @@ void TestListenHistory::bridgedForgetDestinationPurgesAdoptedAndLegacyRows()
     QCOMPARE(store.pendingCount(other), 2);
     QCOMPARE(store.totalCount(), 2);
 
-    const QString conn = QStringLiteral("bridged-forget-check");
     {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-        db.setDatabaseName(deliveryPath);
-        QVERIFY(db.open());
-        QSqlQuery count(db);
-        count.prepare(QStringLiteral("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id = ?"));
-        count.bindValue(0, target);
-        QVERIFY(count.exec() && count.next());
-        QCOMPARE(count.value(0).toInt(), 0);
-        count.finish();
+        auto db = SqliteDb::open(deliveryPath.toStdString(), rawOpenOptions());
+        QVERIFY(db.has_value());
+        auto count = db->prepare("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id = ?");
+        QVERIFY(count.has_value());
+        count->bind(1, target.toStdString());
+        auto step = count->step();
+        QVERIFY(step.has_value() && *step);
+        QCOMPARE(count->columnInt(0), 0);
 
-        count.bindValue(0, other);
-        QVERIFY(count.exec() && count.next());
-        QCOMPARE(count.value(0).toInt(), 2);
-        db.close();
+        count->resetAndClear();
+        count->bind(1, other.toStdString());
+        step = count->step();
+        QVERIFY(step.has_value() && *step);
+        QCOMPARE(count->columnInt(0), 2);
     }
-    QSqlDatabase::removeDatabase(conn);
 }
 
 void TestListenHistory::bridgedForgetDestinationRollsBackAtomicallyOnError()
@@ -1159,18 +1168,9 @@ void TestListenHistory::bridgedForgetDestinationRollsBackAtomicallyOnError()
     }
     QVERIFY(store.bindBridgedDeliveries(deliveryPath));
 
-    const QString conn = QStringLiteral("bridged-forget-trigger");
-    {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-        db.setDatabaseName(historyPath);
-        QVERIFY(db.open());
-        QSqlQuery trigger(db);
-        QVERIFY(trigger.exec(QStringLiteral(
-            "CREATE TRIGGER reject_forget_delete BEFORE DELETE ON listen_deliveries "
-            "BEGIN SELECT RAISE(ABORT, 'forget delete rejected'); END")));
-        db.close();
-    }
-    QSqlDatabase::removeDatabase(conn);
+    QVERIFY(execSqlOn(historyPath, QStringLiteral(
+        "CREATE TRIGGER reject_forget_delete BEFORE DELETE ON listen_deliveries "
+        "BEGIN SELECT RAISE(ABORT, 'forget delete rejected'); END")));
 
     QCOMPARE(store.forgetDestination(target), -1);
     QCOMPARE(store.pendingCount(target), 1);
@@ -1207,23 +1207,12 @@ void TestListenHistory::bridgedClearAndForgetLeaveBothStoresUntouchedOnAdoptedFa
     // 1. Mid-transaction Phase 1 failure on adopted after main probe succeeds
     // and after Phase 1 inserts its pending-op intent: neither database nor
     // scrobble_bridge_pending_op may persist any change.
-    {
-        const QString conn = QStringLiteral("fail-adopted-phase1");
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            QVERIFY(db.open());
-            QSqlQuery q(db);
-            QVERIFY(q.exec(QStringLiteral(
-                "CREATE TRIGGER block_adopted_update BEFORE UPDATE ON scrobble_delivery "
-                "BEGIN SELECT RAISE(ABORT, 'simulated adopted update failure'); END")));
-            QVERIFY(q.exec(QStringLiteral(
-                "CREATE TRIGGER block_adopted_delete BEFORE DELETE ON scrobble_delivery "
-                "BEGIN SELECT RAISE(ABORT, 'simulated adopted delete failure'); END")));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(conn);
-    }
+    QVERIFY(execSqlOn(deliveryPath, QStringLiteral(
+        "CREATE TRIGGER block_adopted_update BEFORE UPDATE ON scrobble_delivery "
+        "BEGIN SELECT RAISE(ABORT, 'simulated adopted update failure'); END")));
+    QVERIFY(execSqlOn(deliveryPath, QStringLiteral(
+        "CREATE TRIGGER block_adopted_delete BEFORE DELETE ON scrobble_delivery "
+        "BEGIN SELECT RAISE(ABORT, 'simulated adopted delete failure'); END")));
 
     {
         ListenHistoryStore store(historyPath);
@@ -1233,21 +1222,9 @@ void TestListenHistory::bridgedClearAndForgetLeaveBothStoresUntouchedOnAdoptedFa
         QCOMPARE(store.forgetDestination(target), -1);
     }
 
-    {
-        const QString conn = QStringLiteral("cleanup-adopted-triggers");
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            QVERIFY(db.open());
-            QSqlQuery q(db);
-            QVERIFY(q.exec(QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")) && q.next());
-            QCOMPARE(q.value(0).toInt(), 0);
-            QVERIFY(q.exec(QStringLiteral("DROP TRIGGER block_adopted_update")));
-            QVERIFY(q.exec(QStringLiteral("DROP TRIGGER block_adopted_delete")));
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(conn);
-    }
+    QCOMPARE(countSqlOn(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 0);
+    QVERIFY(execSqlOn(deliveryPath, QStringLiteral("DROP TRIGGER block_adopted_update")));
+    QVERIFY(execSqlOn(deliveryPath, QStringLiteral("DROP TRIGGER block_adopted_delete")));
 
     // 2. OS-level WAL failure on the adopted ledger while main remains writable:
     // placing a directory at the -wal path forces EISDIR on WAL open without
@@ -1318,47 +1295,29 @@ void TestListenHistory::bridgedClearAndForgetRecoverAfterInterruptionBetweenWalC
     }
 
     auto pendingOpCount = [&]() {
-        const QString conn = QStringLiteral("bridge-op-count-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        int count = -1;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                if (q.exec(QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")) && q.next()) {
-                    count = q.value(0).toInt();
-                }
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return count;
+        return countSqlOn(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op"));
     };
 
     // Simulate a crash right after Phase 1 (adopted committed clear_pending
     // with cutoff = nativePending) and before Phase 2 deleted nativePending
     // from main.listen_deliveries.
     {
-        const QString conn = QStringLiteral("simulate-clear-interrupt");
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            QVERIFY(db.open());
-            QSqlQuery q(db);
-            QVERIFY(q.prepare(QStringLiteral(
-                "UPDATE scrobble_delivery SET ready=0 WHERE generation_id='legacy-installation'"
-                " AND destination_id=? AND sent=0 AND ready=1")));
-            q.addBindValue(target);
-            QVERIFY(q.exec());
-            QVERIFY(q.prepare(QStringLiteral(
-                "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
-                "VALUES('op-clear-1', 'clear_pending', ?, ?)")));
-            q.addBindValue(target);
-            q.addBindValue(nativePending);
-            QVERIFY(q.exec());
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(conn);
+        auto db = SqliteDb::open(deliveryPath.toStdString(), rawOpenOptions());
+        QVERIFY(db.has_value());
+        auto q = db->prepare(
+            "UPDATE scrobble_delivery SET ready=0 WHERE generation_id='legacy-installation'"
+            " AND destination_id=? AND sent=0 AND ready=1");
+        QVERIFY(q.has_value());
+        q->bind(1, target.toStdString());
+        QVERIFY(q->exec().has_value());
+
+        auto ins = db->prepare(
+            "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+            "VALUES('op-clear-1', 'clear_pending', ?, ?)");
+        QVERIFY(ins.has_value());
+        ins->bind(1, target.toStdString());
+        ins->bind(2, nativePending);
+        QVERIFY(ins->exec().has_value());
     }
 
     // Even a read-only reader sees the consistent post-clear view before
@@ -1402,24 +1361,20 @@ void TestListenHistory::bridgedClearAndForgetRecoverAfterInterruptionBetweenWalC
     // (adopted rows deleted + durable op recorded with cutoff = nativeSent,
     // before main deleted rows <= cutoff).
     {
-        const QString conn = QStringLiteral("simulate-forget-interrupt");
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            QVERIFY(db.open());
-            QSqlQuery q(db);
-            QVERIFY(q.prepare(QStringLiteral("DELETE FROM scrobble_delivery WHERE destination_id = ?")));
-            q.addBindValue(target);
-            QVERIFY(q.exec());
-            QVERIFY(q.prepare(QStringLiteral(
-                "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
-                "VALUES('op-forget-1', 'forget_destination', ?, ?)")));
-            q.addBindValue(target);
-            q.addBindValue(nativeSent);
-            QVERIFY(q.exec());
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(conn);
+        auto db = SqliteDb::open(deliveryPath.toStdString(), rawOpenOptions());
+        QVERIFY(db.has_value());
+        auto del = db->prepare("DELETE FROM scrobble_delivery WHERE destination_id = ?");
+        QVERIFY(del.has_value());
+        del->bind(1, target.toStdString());
+        QVERIFY(del->exec().has_value());
+
+        auto ins = db->prepare(
+            "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+            "VALUES('op-forget-1', 'forget_destination', ?, ?)");
+        QVERIFY(ins.has_value());
+        ins->bind(1, target.toStdString());
+        ins->bind(2, nativeSent);
+        QVERIFY(ins->exec().has_value());
     }
 
     {
@@ -1613,21 +1568,15 @@ void TestListenHistory::bridgedClearForgetAndReconcileSyncHistoryWalBeforeIntent
             QVERIFY(delivery.isOpen());
         }
         {
-            const QString conn = QStringLiteral("seed-reconcile-sync");
-            {
-                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-                db.setDatabaseName(deliveryPath);
-                QVERIFY(db.open());
-                QSqlQuery q(db);
-                QVERIFY(q.prepare(QStringLiteral(
-                    "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
-                    "VALUES('op-sync-1', 'clear_pending', ?, ?)")));
-                q.addBindValue(target);
-                q.addBindValue(native);
-                QVERIFY(q.exec());
-                db.close();
-            }
-            QSqlDatabase::removeDatabase(conn);
+            auto db = SqliteDb::open(deliveryPath.toStdString(), rawOpenOptions());
+            QVERIFY(db.has_value());
+            auto q = db->prepare(
+                "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+                "VALUES('op-sync-1', 'clear_pending', ?, ?)");
+            QVERIFY(q.has_value());
+            q->bind(1, target.toStdString());
+            q->bind(2, native);
+            QVERIFY(q->exec().has_value());
         }
 
         ListenHistoryStore reopened(historyPath);
@@ -1663,21 +1612,7 @@ void TestListenHistory::bridgedMixedMarkOwedRecoversCompleteSelectionAfterInterr
     }
 
     auto pendingOpCount = [&](const QString &table) {
-        const QString conn = QStringLiteral("mark-owed-count-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        int count = -1;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                if (q.exec(QStringLiteral("SELECT COUNT(*) FROM ") + table) && q.next()) {
-                    count = q.value(0).toInt();
-                }
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return count;
+        return countSqlOn(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM ") + table);
     };
 
     // Simulate interruption / EIO on history.sqlite-wal after Phase 1 committed
@@ -1749,19 +1684,7 @@ void TestListenHistory::bridgedSurvivingClearIntentBlocksLaterMarkOwedUntilRetir
     }
 
     auto execDelivery = [&](const QString &sql) {
-        const QString conn = QStringLiteral("surviving-op-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(deliveryPath, sql);
     };
 
     // Block deletion of scrobble_bridge_pending_op so clearPending leaves its
@@ -1855,19 +1778,7 @@ void TestListenHistory::bridgedMultiDestinationClearPendingRollsBackAllOnSecondD
     }
 
     auto execDelivery = [&](const QString &sql) {
-        const QString conn = QStringLiteral("multi-clear-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(deliveryPath, sql);
     };
 
     QVERIFY(execDelivery(QStringLiteral(
@@ -1915,36 +1826,18 @@ void TestListenHistory::scrobbleQueueRetriesAfterTemporaryReconciliationFailure(
         QVERIFY(delivery.isOpen());
     }
     {
-        const QString conn = QStringLiteral("queue-retry-seed");
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            QVERIFY(db.open());
-            QSqlQuery q(db);
-            QVERIFY(q.prepare(QStringLiteral(
-                "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
-                "VALUES('op-queue-1', 'clear_pending', ?, ?)")));
-            q.addBindValue(target);
-            q.addBindValue(second);
-            QVERIFY(q.exec());
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(conn);
+        auto db = SqliteDb::open(deliveryPath.toStdString(), rawOpenOptions());
+        QVERIFY(db.has_value());
+        auto q = db->prepare(
+            "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+            "VALUES('op-queue-1', 'clear_pending', ?, ?)");
+        QVERIFY(q.has_value());
+        q->bind(1, target.toStdString());
+        q->bind(2, second);
+        QVERIFY(q->exec().has_value());
     }
     auto execHistory = [&](const QString &sql) {
-        const QString conn = QStringLiteral("queue-retry-hist-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(historyPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(historyPath, sql);
     };
 
     QVERIFY(execHistory(QStringLiteral(
@@ -1999,19 +1892,7 @@ void TestListenHistory::bridgedConcurrentReconcileAndMarkOwedDoNotEraseRequeue()
     writer.setBridgedDeliveriesPath(deliveryPath);
 
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("conc-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(dbPath, sql);
     };
 
     // Leave an unretired clear_pending intent in delivery.sqlite while history
@@ -2063,42 +1944,21 @@ void TestListenHistory::bridgedConcurrentReconcileAndMarkOwedDoNotEraseRequeue()
 
     opened.arrive_and_wait();
 
-    const QString delLockConn = QStringLiteral("conc-del-lock-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    QSqlDatabase delLock = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), delLockConn);
-    delLock.setDatabaseName(deliveryPath);
-    QVERIFY(delLock.open());
+    auto delLock = SqliteDb::open(deliveryPath.toStdString(), rawOpenOptions());
+    QVERIFY(delLock.has_value());
     const auto closeDelLock = qScopeGuard([&] {
-        if (delLock.isOpen()) {
-            QSqlQuery(delLock).exec(QStringLiteral("ROLLBACK"));
-            delLock.close();
+        if (delLock && delLock->isOpen()) {
+            (void)delLock->exec("ROLLBACK");
+            delLock->close();
         }
-        delLock = QSqlDatabase();
-        QSqlDatabase::removeDatabase(delLockConn);
     });
-    QVERIFY(QSqlQuery(delLock).exec(QStringLiteral("BEGIN IMMEDIATE")));
+    QVERIFY(delLock->exec("BEGIN IMMEDIATE").has_value());
     deliveryLocked.arrive_and_wait();
 
     // Wait until the uploader thread holds history.sqlite's write lock (proving
     // main -> adopted lock order) while waiting on delivery.sqlite.
     const auto historyWriteLocked = [&] {
-        const QString probeConn = QStringLiteral("conc-probe-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool locked = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), probeConn);
-            db.setDatabaseName(historyPath);
-            db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=10"));
-            if (db.open()) {
-                QSqlQuery q(db);
-                if (q.exec(QStringLiteral("BEGIN IMMEDIATE"))) {
-                    q.exec(QStringLiteral("ROLLBACK"));
-                } else {
-                    locked = true;
-                }
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(probeConn);
-        return locked;
+        return isWriteLocked(historyPath);
     };
     QTRY_VERIFY_WITH_TIMEOUT(historyWriteLocked(), 5000);
     QVERIFY(!uploaderDone.load());
@@ -2112,8 +1972,8 @@ void TestListenHistory::bridgedConcurrentReconcileAndMarkOwedDoNotEraseRequeue()
 
     // Release delivery.sqlite so the uploader finishes replay + retirement and
     // the writer then commits the requeue cleanly without losing native.
-    QVERIFY(QSqlQuery(delLock).exec(QStringLiteral("ROLLBACK")));
-    delLock.close();
+    QVERIFY(delLock->exec("ROLLBACK").has_value());
+    delLock->close();
 
     uploader.join();
     requeuer.join();
@@ -2179,19 +2039,7 @@ void TestListenHistory::bridgedMarkSentMaterializesPendingMarkOwedAndVerifiesAff
     // While pending-op retirement is blocked, acknowledging the projected native
     // listen must fail rather than reporting false success.
     auto execDelivery = [&](const QString &sql) {
-        const QString conn = QStringLiteral("mark-sent-del-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(deliveryPath, sql);
     };
     QVERIFY(execDelivery(QStringLiteral(
         "CREATE TRIGGER block_mark_owed_retire BEFORE DELETE ON scrobble_bridge_pending_op "
@@ -2265,24 +2113,7 @@ void TestListenHistory::bridgedBatchedMutationsDoNotDeadlockWithConcurrentReconc
         ready.arrive_and_wait();
 
         const auto deliveryWriteLocked = [&] {
-            const QString probeConn = QStringLiteral("lock-order-probe-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-            bool locked = false;
-            {
-                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), probeConn);
-                db.setDatabaseName(deliveryPath);
-                db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=10"));
-                if (db.open()) {
-                    QSqlQuery q(db);
-                    if (q.exec(QStringLiteral("BEGIN IMMEDIATE"))) {
-                        q.exec(QStringLiteral("ROLLBACK"));
-                    } else {
-                        locked = true;
-                    }
-                    db.close();
-                }
-            }
-            QSqlDatabase::removeDatabase(probeConn);
-            return locked;
+            return isWriteLocked(deliveryPath);
         };
 
         QElapsedTimer elapsed;
@@ -2316,18 +2147,7 @@ void TestListenHistory::bridgedBatchedMutationsDoNotDeadlockWithConcurrentReconc
         QCOMPARE(ro.pendingCount(dst), mode == Mode::MarkOwed ? 2 : 0);
         QCOMPARE(ro.sentCount(dst), 0);
 
-        const QString checkConn = QStringLiteral("lock-order-ops-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        int pendingOps = -1;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), checkConn);
-            db.setDatabaseName(deliveryPath);
-            QVERIFY(db.open());
-            QSqlQuery q(db);
-            QVERIFY(q.exec(QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")) && q.next());
-            pendingOps = q.value(0).toInt();
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(checkConn);
+        const int pendingOps = countSqlOn(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op"));
         QCOMPARE(pendingOps, 0);
     }
 }
@@ -2343,19 +2163,7 @@ void TestListenHistory::scrobbleQueueAndStoresEnforceDeliverySettlementContract(
     const Track nativeTrack = makeTrack(QStringLiteral("NativeContract"));
 
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("settle-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(dbPath, sql);
     };
 
     ListenHistoryStore writer(historyPath);
@@ -2441,34 +2249,10 @@ void TestListenHistory::scrobbleQueueAndStoresEnforceDeliverySettlementContract(
 void TestListenHistory::bridgedRaiseIgnoreTriggersRejectDirectBatchedAndReplayedMutations()
 {
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("ri-mut-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(dbPath, sql);
     };
     auto countSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("ri-mut-cnt-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        int count = -1;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                if (q.exec(sql) && q.next()) count = q.value(0).toInt();
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return count;
+        return countSqlOn(dbPath, sql);
     };
 
     // (a) Direct and batched forgetDestination, clearPending, and mixed markOwed
@@ -2619,34 +2403,10 @@ void TestListenHistory::bridgedRaiseIgnoreTriggersRejectDirectBatchedAndReplayed
 void TestListenHistory::bridgedPhaseOneRejectsSkippedPendingOpAndPendingListenInserts()
 {
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("p1-skip-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(dbPath, sql);
     };
     auto countSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("p1-skip-cnt-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        int count = -1;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                if (q.exec(sql) && q.next()) count = q.value(0).toInt();
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return count;
+        return countSqlOn(dbPath, sql);
     };
 
     for (const bool batched : {false, true}) {
@@ -2870,34 +2630,10 @@ void TestListenHistory::bridgedReplayMarkOwedPreservesNewerAdoptedClearPending()
 void TestListenHistory::bridgedLegacyMarkOwedRefusesIncompleteMembersAndRecoversCompleteSet()
 {
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("leg-owed-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(dbPath, sql);
     };
     auto countSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("leg-owed-cnt-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        int count = -1;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                if (q.exec(sql) && q.next()) count = q.value(0).toInt();
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return count;
+        return countSqlOn(dbPath, sql);
     };
 
     QTemporaryDir dir;
@@ -2979,34 +2715,10 @@ void TestListenHistory::bridgedLegacyMarkOwedRefusesIncompleteMembersAndRecovers
 void TestListenHistory::bridgedVerifiedMarkOwedRecoversExplicitSubsetAndRejectsTampering()
 {
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("ver-owed-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(dbPath, sql);
     };
     auto countSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("ver-owed-cnt-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        int count = -1;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                if (q.exec(sql) && q.next()) count = q.value(0).toInt();
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return count;
+        return countSqlOn(dbPath, sql);
     };
 
     QTemporaryDir dir;
@@ -3047,23 +2759,19 @@ void TestListenHistory::bridgedVerifiedMarkOwedRecoversExplicitSubsetAndRejectsT
                                  QCryptographicHash::Sha256).toHex());
     QString opId;
     {
-        const QString conn = QStringLiteral("ver-owed-inspect");
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(deliveryPath);
-            QVERIFY(db.open());
-            QSqlQuery q(db);
-            QVERIFY(q.exec(QStringLiteral(
-                "SELECT op_id, adopted_applied, member_count, member_checksum, cutoff_listen_id "
-                "FROM scrobble_bridge_pending_op")) && q.next());
-            opId = q.value(0).toString();
-            QCOMPARE(q.value(1).toInt(), 1);
-            QCOMPARE(q.value(2).toLongLong(), 2);
-            QCOMPARE(q.value(3).toString(), expectedChecksum);
-            QCOMPARE(q.value(4).toLongLong(), id3);
-            db.close();
-        }
-        QSqlDatabase::removeDatabase(conn);
+        auto db = SqliteDb::open(deliveryPath.toStdString(), rawOpenOptions());
+        QVERIFY(db.has_value());
+        auto q = db->prepare(
+            "SELECT op_id, adopted_applied, member_count, member_checksum, cutoff_listen_id "
+            "FROM scrobble_bridge_pending_op");
+        QVERIFY(q.has_value());
+        auto step = q->step();
+        QVERIFY(step.has_value() && *step);
+        opId = QString::fromStdString(q->columnText(0));
+        QCOMPARE(q->columnInt(1), 1);
+        QCOMPARE(static_cast<qint64>(q->columnInt64(2)), 2);
+        QCOMPARE(QString::fromStdString(q->columnText(3)), expectedChecksum);
+        QCOMPARE(static_cast<qint64>(q->columnInt64(4)), id3);
     }
 
     auto assertRefused = [&] {
@@ -3122,34 +2830,10 @@ void TestListenHistory::bridgedVerifiedMarkOwedRecoversExplicitSubsetAndRejectsT
 void TestListenHistory::bridgedLegacyIntentsRefuseUnappliedAdoptedStateWithoutOverwriting()
 {
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("leg-unapp-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(dbPath, sql);
     };
     auto countSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("leg-unapp-cnt-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        int count = -1;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                if (q.exec(sql) && q.next()) count = q.value(0).toInt();
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return count;
+        return countSqlOn(dbPath, sql);
     };
 
     const QString dst = ListenHistoryStore::LastFm;
@@ -3263,34 +2947,10 @@ void TestListenHistory::bridgedLegacyIntentsRefuseUnappliedAdoptedStateWithoutOv
 void TestListenHistory::bridgedOldFormatSparseMarkOwedIsolatesDestinationAndUnblocksUnrelatedQueues()
 {
     auto execSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("sparse-iso-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        bool ok = false;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                ok = q.exec(sql);
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return ok;
+        return execSqlOn(dbPath, sql);
     };
     auto countSql = [](const QString &dbPath, const QString &sql) {
-        const QString conn = QStringLiteral("sparse-iso-cnt-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        int count = -1;
-        {
-            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
-            db.setDatabaseName(dbPath);
-            if (db.open()) {
-                QSqlQuery q(db);
-                if (q.exec(sql) && q.next()) count = q.value(0).toInt();
-                db.close();
-            }
-        }
-        QSqlDatabase::removeDatabase(conn);
-        return count;
+        return countSqlOn(dbPath, sql);
     };
 
     QTemporaryDir dir;
