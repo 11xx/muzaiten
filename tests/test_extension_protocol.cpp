@@ -2,11 +2,18 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QScopeGuard>
 #include <QTest>
 #include <QTemporaryDir>
+#include <cerrno>
+#include <csignal>
 #include <memory>
+#ifdef Q_OS_UNIX
+#include <unistd.h>
+#endif
 
 namespace {
 QString fixturePath()
@@ -79,6 +86,8 @@ private slots:
     void helperDirectionRejectsRepeatedAndOverLimitIds();
     void publicReasonAndRequestErrorAllowlist();
     void settingsStartupDeliveryOptIn();
+    void processGroupTeardownAndEnvHygiene();
+    void logFrameFloodTriggersProtocolError();
 };
 
 void ExtensionProtocolTest::initTestCase()
@@ -377,6 +386,148 @@ void ExtensionProtocolTest::settingsStartupDeliveryOptIn()
         process.stop();
         QVERIFY(QTest::qWaitFor([&] { return !process.running(); }, 5000));
     }
+}
+
+void ExtensionProtocolTest::processGroupTeardownAndEnvHygiene()
+{
+#ifndef Q_OS_UNIX
+    QSKIP("Process-group isolation test requires POSIX");
+#else
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString scriptPath = dir.filePath(QStringLiteral("pg_helper.py"));
+    const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+child = subprocess.Popen(["/bin/sleep", "30"])
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        sys.stdout.write(json.dumps({
+            "v": 1, "type": "hello", "protocol_version": 1,
+            "extension": {"id": "example.pg", "version": "1.0"},
+            "capabilities": msg["granted"],
+        }) + "\n")
+        sys.stdout.flush()
+    elif t == "request" and msg.get("method") == "actions.invoke":
+        info = {
+            "grandchild_pid": child.pid,
+            "has_dbus": "DBUS_SESSION_BUS_ADDRESS" in os.environ,
+            "has_display": "DISPLAY" in os.environ,
+            "has_wayland": "WAYLAND_DISPLAY" in os.environ,
+        }
+        sys.stdout.write(json.dumps({
+            "v": 1, "type": "reply", "id": msg["id"],
+            "result": {"kind": "message", "text": json.dumps(info)},
+        }) + "\n")
+        sys.stdout.flush()
+)PY";
+    {
+        QFile f(scriptPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write(script), script.size());
+    }
+    QVERIFY(QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+    const QByteArray prevDbus = qgetenv("DBUS_SESSION_BUS_ADDRESS");
+    const QByteArray prevDisplay = qgetenv("DISPLAY");
+    const QByteArray prevWayland = qgetenv("WAYLAND_DISPLAY");
+    const auto restoreEnv = qScopeGuard([&] {
+        if (prevDbus.isNull()) qunsetenv("DBUS_SESSION_BUS_ADDRESS"); else qputenv("DBUS_SESSION_BUS_ADDRESS", prevDbus);
+        if (prevDisplay.isNull()) qunsetenv("DISPLAY"); else qputenv("DISPLAY", prevDisplay);
+        if (prevWayland.isNull()) qunsetenv("WAYLAND_DISPLAY"); else qputenv("WAYLAND_DISPLAY", prevWayland);
+    });
+    qputenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/synthetic-sentinel-bus");
+    qputenv("DISPLAY", ":99");
+    qputenv("WAYLAND_DISPLAY", "wayland-99");
+
+    ExtensionManifest manifest;
+    manifest.valid = true;
+    manifest.protocolVersions = {1};
+    manifest.status.id = QStringLiteral("example.pg");
+    manifest.status.version = QStringLiteral("1.0");
+    manifest.status.executable = scriptPath;
+    manifest.status.capabilities = {QStringLiteral("actions")};
+    manifest.status.granted = manifest.status.capabilities;
+
+    ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")),
+                             dir.filePath(QStringLiteral("state")), dir.filePath(QStringLiteral("cache")));
+    auto observed = std::make_shared<Observations>();
+    process.becameReady = [observed] { ++observed->ready; };
+    QVERIFY(process.start());
+    QVERIFY(QTest::qWaitFor([&] { return observed->ready == 1; }, 5000));
+
+    process.request(1, QStringLiteral("actions.invoke"),
+                    {{QStringLiteral("action"), QStringLiteral("probe")}, {QStringLiteral("input"), QJsonObject{}}},
+                    3000, [observed](Async::Result<QJsonObject> r) { observed->replies.append(std::move(r)); });
+    QVERIFY(QTest::qWaitFor([&] { return observed->replies.size() == 1; }, 5000));
+    QVERIFY(observed->replies.first().ok());
+    const QJsonObject info = QJsonDocument::fromJson(
+        observed->replies.first().value->value(QStringLiteral("text")).toString().toUtf8()).object();
+    const pid_t grandchildPid = static_cast<pid_t>(info.value(QStringLiteral("grandchild_pid")).toInteger(0));
+    QVERIFY(grandchildPid > 0);
+    QCOMPARE(info.value(QStringLiteral("has_dbus")).toBool(true), false);
+    QCOMPARE(info.value(QStringLiteral("has_display")).toBool(true), false);
+    QCOMPARE(info.value(QStringLiteral("has_wayland")).toBool(true), false);
+    QCOMPARE(::kill(grandchildPid, 0), 0);
+
+    process.stop();
+    QVERIFY(QTest::qWaitFor([&] { return !process.running(); }, 5000));
+    QVERIFY(QTest::qWaitFor([&] {
+        return ::kill(grandchildPid, 0) == -1 && errno == ESRCH;
+    }, 3000));
+#endif
+}
+
+void ExtensionProtocolTest::logFrameFloodTriggersProtocolError()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString scriptPath = dir.filePath(QStringLiteral("log_flood.py"));
+    const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("type") == "hello":
+        sys.stdout.write(json.dumps({
+            "v": 1, "type": "hello", "protocol_version": 1,
+            "extension": {"id": "example.flood", "version": "1.0"},
+            "capabilities": msg["granted"],
+        }) + "\n")
+        for _ in range(400):
+            sys.stdout.write('{"v":1,"type":"log"}\n')
+        sys.stdout.flush()
+)PY";
+    {
+        QFile f(scriptPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write(script), script.size());
+    }
+    QVERIFY(QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+    ExtensionManifest manifest;
+    manifest.valid = true;
+    manifest.protocolVersions = {1};
+    manifest.status.id = QStringLiteral("example.flood");
+    manifest.status.version = QStringLiteral("1.0");
+    manifest.status.executable = scriptPath;
+    manifest.status.capabilities = {QStringLiteral("actions")};
+    manifest.status.granted = manifest.status.capabilities;
+
+    ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")),
+                             dir.filePath(QStringLiteral("state")), dir.filePath(QStringLiteral("cache")));
+    auto observed = std::make_shared<Observations>();
+    process.stopped = [observed](QString reason, bool crashed) {
+        ++observed->stops;
+        observed->stopReason = std::move(reason);
+        observed->crashed = crashed;
+    };
+    QVERIFY(process.start());
+    QVERIFY(QTest::qWaitFor([&] { return observed->stops == 1; }, 5000));
+    QCOMPARE(observed->stopReason, QStringLiteral("extension_protocol_error"));
+    QVERIFY(observed->crashed);
 }
 
 QTEST_GUILESS_MAIN(ExtensionProtocolTest)

@@ -8,6 +8,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -15,6 +16,110 @@
 #include <QSet>
 #include <QStringDecoder>
 #include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <fcntl.h>
+#include <mutex>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+struct CachedFileDigest {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    off_t size = 0;
+    timespec mtim{};
+    timespec ctim{};
+    qint64 recordedWallNs = 0;
+    QByteArray sha256;
+};
+
+qint64 realtimeNowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+qint64 timespecToNs(const timespec &ts)
+{
+    return static_cast<qint64>(ts.tv_sec) * 1000000000LL + static_cast<qint64>(ts.tv_nsec);
+}
+
+bool statMatches(const CachedFileDigest &entry, const struct stat &st)
+{
+    // Guard against coarse filesystem timestamp collisions on rapid in-place writes.
+    constexpr qint64 kRacyThresholdNs = 20LL * 1000 * 1000;
+    const qint64 latestTouchNs = std::max(timespecToNs(st.st_mtim), timespecToNs(st.st_ctim));
+    if (entry.recordedWallNs - latestTouchNs < kRacyThresholdNs) return false;
+    return entry.dev == st.st_dev && entry.ino == st.st_ino && entry.size == st.st_size
+        && entry.mtim.tv_sec == st.st_mtim.tv_sec && entry.mtim.tv_nsec == st.st_mtim.tv_nsec
+        && entry.ctim.tv_sec == st.st_ctim.tv_sec && entry.ctim.tv_nsec == st.st_ctim.tv_nsec;
+}
+
+bool cachedFileSha256(const QString &canonicalPath, QByteArray &outDigest, qint64 maxBytes = 256LL << 20)
+{
+    const QByteArray encoded = QFile::encodeName(canonicalPath);
+    struct stat st{};
+    if (::stat(encoded.constData(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > maxBytes)
+        return false;
+
+    static std::mutex cacheMutex;
+    static QHash<QString, CachedFileDigest> cache;
+    static QVector<QString> order;
+    {
+        std::scoped_lock lock(cacheMutex);
+        if (const auto it = cache.constFind(canonicalPath); it != cache.cend() && statMatches(*it, st)) {
+            outDigest = it->sha256;
+            return true;
+        }
+    }
+
+    const int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat before{}, after{};
+    if (::fstat(fd, &before) != 0 || !S_ISREG(before.st_mode) || before.st_size < 0 || before.st_size > maxBytes) {
+        ::close(fd);
+        return false;
+    }
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    std::array<char, 65536> buf{};
+    qint64 total = 0;
+    for (;;) {
+        const ssize_t n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        total += n;
+        if (total > maxBytes) {
+            ::close(fd);
+            return false;
+        }
+        hash.addData(QByteArrayView(buf.data(), static_cast<qsizetype>(n)));
+    }
+    const bool stable = ::fstat(fd, &after) == 0 && before.st_dev == after.st_dev && before.st_ino == after.st_ino
+        && before.st_size == after.st_size && before.st_mtim.tv_sec == after.st_mtim.tv_sec
+        && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec && before.st_ctim.tv_sec == after.st_ctim.tv_sec
+        && before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+    ::close(fd);
+    outDigest = hash.result();
+    if (stable) {
+        const qint64 nowNs = realtimeNowNs();
+        std::scoped_lock lock(cacheMutex);
+        if (!cache.contains(canonicalPath)) {
+            if (order.size() >= 512) cache.remove(order.takeFirst());
+            order.append(canonicalPath);
+        }
+        cache.insert(canonicalPath, CachedFileDigest{
+            after.st_dev, after.st_ino, after.st_size, after.st_mtim, after.st_ctim, nowNs, outDigest
+        });
+    }
+    return true;
+}
+}
 
 namespace ExtensionManifestReader {
 static ExtensionManifest read(const QString &path, bool verifyExecutable)
@@ -410,17 +515,51 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         result.status.settings = std::move(*parsedSettings);
     }
     if (verifyExecutable) {
-        QFile binary(result.status.executable);
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        if (!binary.open(QIODevice::ReadOnly) || !hash.addData(&binary))
+        QByteArray binaryHash;
+        if (!cachedFileSha256(result.status.executable, binaryHash))
             return fail(QStringLiteral("Cannot fingerprint extension executable"));
-        const QByteArray binaryHash = hash.result();
-        hash.reset();
+        QCryptographicHash hash(QCryptographicHash::Sha256);
         hash.addData(bytes);
         hash.addData(QByteArray(1, '\0'));
         hash.addData(result.status.executable.toUtf8());
         hash.addData(QByteArray(1, '\0'));
         hash.addData(binaryHash);
+        const QDir manifestDir(QFileInfo(path).absolutePath());
+        const auto isScriptOrCodeArg = [](const QFileInfo &info) {
+            if (info.isExecutable()) return true;
+            const QString suffix = info.suffix().toLower();
+            static const QSet<QString> codeSuffixes{
+                QStringLiteral("py"), QStringLiteral("pyw"), QStringLiteral("js"), QStringLiteral("mjs"),
+                QStringLiteral("cjs"), QStringLiteral("ts"), QStringLiteral("mts"), QStringLiteral("cts"),
+                QStringLiteral("sh"), QStringLiteral("bash"), QStringLiteral("zsh"), QStringLiteral("rb"),
+                QStringLiteral("pl"), QStringLiteral("lua"), QStringLiteral("php"), QStringLiteral("jar"),
+                QStringLiteral("wasm"),
+            };
+            if (codeSuffixes.contains(suffix)) return true;
+            QFile probe(info.canonicalFilePath());
+            return probe.open(QIODevice::ReadOnly) && probe.read(2) == "#!";
+        };
+        for (qsizetype i = 0; i < result.arguments.size(); ++i) {
+            const QString &arg = result.arguments.at(i);
+            if (arg.isEmpty() || arg.startsWith(QLatin1Char('-'))) continue;
+            if (i > 0 && result.arguments.at(i - 1).startsWith(QStringLiteral("--"))
+                && !result.arguments.at(i - 1).contains(QLatin1Char('='))) {
+                continue;
+            }
+            const QFileInfo argInfo(manifestDir.absoluteFilePath(arg));
+            if (!argInfo.exists() || !argInfo.isFile() || !isScriptOrCodeArg(argInfo)) continue;
+            const QString canonicalArg = argInfo.canonicalFilePath();
+            if (canonicalArg.isEmpty()) continue;
+            QByteArray argHash;
+            if (!cachedFileSha256(canonicalArg, argHash))
+                return fail(QStringLiteral("Cannot fingerprint extension script argument"));
+            hash.addData(QByteArrayView("\0arg\0", 5));
+            hash.addData(QByteArray::number(i));
+            hash.addData(QByteArray(1, '\0'));
+            hash.addData(canonicalArg.toUtf8());
+            hash.addData(QByteArray(1, '\0'));
+            hash.addData(argHash);
+        }
         result.fingerprint = hash.result().toHex();
     }
     result.valid = true;

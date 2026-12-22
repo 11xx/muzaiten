@@ -12,6 +12,7 @@
 #include <csetjmp>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <jpeglib.h>
 #include <linux/openat2.h>
 #include <mutex>
@@ -346,24 +347,41 @@ struct Root {
     bool valid = false;
 };
 
+QByteArray canonicalRootRelative(const QString &path)
+{
+    const auto cleaned = QDir::cleanPath(QDir(path).absolutePath());
+    if (cleaned.size() < 2 || !cleaned.startsWith(u'/')) return {};
+    const auto encodedLeaf = QFile::encodeName(cleaned);
+    // Reject a symlink at the extension's own cache directory leaf while allowing
+    // symlinked host ancestors such as $HOME or $XDG_CACHE_HOME.
+    struct stat leaf{};
+    if (::lstat(encodedLeaf.constData(), &leaf) != 0 || !S_ISDIR(leaf.st_mode)) return {};
+    std::error_code ec;
+    const auto canonical = std::filesystem::canonical(std::filesystem::path(encodedLeaf.constData()), ec);
+    if (ec) return {};
+    const auto native = QByteArray(canonical.c_str());
+    if (native.size() < 2 || !native.startsWith('/')) return {};
+    return native.sliced(1);
+}
+
 std::shared_ptr<const Root> pinRoot(const QString &path, const Permit &permit)
 {
     if (!permit.active()) return {};
-    const auto absolute = QDir::cleanPath(QDir(path).absolutePath());
-    if (absolute.size() < 2 || !absolute.startsWith(u'/')) return {};
-    auto root = std::make_shared<Root>(QFile::encodeName(absolute.sliced(1)));
+    const auto rel = canonicalRootRelative(path);
+    if (rel.isEmpty()) return {};
+    auto root = std::make_shared<Root>(rel);
     return root->valid ? root : nullptr;
 }
 
 bool rootMatchesPath(const Root &root, const QString &path)
 {
     if (!root.valid) return false;
-    const auto absolute = QDir::cleanPath(QDir(path).absolutePath());
-    if (absolute.size() < 2 || !absolute.startsWith(u'/')) return false;
-    const auto encodedAbs = QFile::encodeName(absolute);
-    if (QFile::encodeName(absolute.sliced(1)) != root.path) return false;
+    const auto rel = canonicalRootRelative(path);
+    if (rel.isEmpty() || rel != root.path) return false;
+    const auto fd = openRoot(rel);
+    if (fd.get() < 0) return false;
     struct stat st{};
-    return ::stat(encodedAbs.constData(), &st) == 0 && S_ISDIR(st.st_mode)
+    return ::fstat(fd.get(), &st) == 0 && S_ISDIR(st.st_mode)
         && st.st_dev == root.dev && st.st_ino == root.ino;
 }
 

@@ -656,6 +656,9 @@ void ExtensionHost::Impl::sendCatalogueRoute(const QUuid &key, CatalogueRoute &r
             reply = catalogueFailure(reply.request, u"stale_connection"_s);
         auto &checked = detail ? active->detail : active->page;
         if (append && !checked) reply = catalogueFailure(reply.request, u"stale_navigation"_s);
+        constexpr qsizetype kMaxRouteRetainedBytes = 8 * 1024 * 1024;
+        if (reply.ok() && append && checked->retainedBytes + reply.value->retainedBytes > kMaxRouteRetainedBytes)
+            reply = catalogueFailure(reply.request, u"catalogue_limit"_s);
         if (reply.ok()) {
             (detail ? active->detailSerial : active->pageSerial) = serial;
             auto &delta = *reply.value;

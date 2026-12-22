@@ -10,7 +10,31 @@ using muzaiten::extension_host_detail::parseExtensionTrackObject;
 using muzaiten::extension_host_detail::plainText;
 using muzaiten::extension_host_detail::readApproval;
 
-bool parseRadioPageObject(const QString &extensionId, const QJsonObject &reply, ExtensionRadioPage &out)
+bool validListingField(const QString &listing)
+{
+    if (listing.isEmpty()) return true;
+    if (listing.toUtf8().size() > 512 || !listing.isValidUtf16()
+        || listing.contains(QChar::Null) || listing.contains(QStringLiteral("://"))) {
+        return false;
+    }
+    for (const QChar c : listing) {
+        if (c.category() == QChar::Other_Control) return false;
+    }
+    return true;
+}
+
+bool validBoundedToken(const QString &text, qsizetype maxUtf8Bytes)
+{
+    if (text.toUtf8().size() > maxUtf8Bytes || !text.isValidUtf16() || text.contains(QChar::Null))
+        return false;
+    for (const QChar c : text) {
+        if (c.category() == QChar::Other_Control) return false;
+    }
+    return true;
+}
+
+bool parseRadioPageObject(const QString &extensionId, const ServiceRoutingTable *routing,
+                          const QJsonObject &reply, ExtensionRadioPage &out)
 {
     out.sessionId = reply.value(QStringLiteral("session_id")).toString();
     if (out.sessionId.isEmpty() || out.sessionId.toUtf8().size() > 512) {
@@ -20,6 +44,9 @@ bool parseRadioPageObject(const QString &extensionId, const QJsonObject &reply, 
     out.nextCursor = reply.value(QStringLiteral("next_cursor")).isString()
         ? reply.value(QStringLiteral("next_cursor")).toString()
         : QString{};
+    if (!validBoundedToken(out.nextCursor, 4096)) {
+        return false;
+    }
     if (!reply.value(QStringLiteral("tracks")).isArray()) {
         return false;
     }
@@ -36,12 +63,15 @@ bool parseRadioPageObject(const QString &extensionId, const QJsonObject &reply, 
         if (!parseExtensionTrackObject(extensionId, obj, track)) {
             return false;
         }
-        const QString scope = obj.value(QStringLiteral("scope")).toString().trimmed().toLower();
+        const QString item = obj.value(QStringLiteral("item")).toString();
+        const QString scope = obj.value(QStringLiteral("scope")).toString().trimmed();
+        const QString service = obj.value(QStringLiteral("service")).toString().trimmed();
         const QString listing = obj.value(QStringLiteral("listing")).toString().trimmed();
-        if (!listing.isEmpty()) track.extensionListingId = listing;
-        if (scope != QLatin1String("public") && listing.isEmpty()) {
-            track.extensionConnectionId = out.accountPin;
+        if (!validListingField(listing)) {
+            return false;
         }
+        if (!listing.isEmpty()) track.extensionListingId = listing;
+        applyEffectiveActionItemScope(track, routing, extensionId, out.accountPin, scope, service, item, listing);
         out.tracks.append(std::move(track));
     }
     if (reply.contains(QStringLiteral("chips"))) {
@@ -68,7 +98,7 @@ bool parseRadioPageObject(const QString &extensionId, const QJsonObject &reply, 
 static bool validPlaylistCursor(const QJsonValue &cursor)
 {
     return cursor.isNull() || cursor.isUndefined()
-        || (cursor.isString() && !cursor.toString().isEmpty() && !cursor.toString().contains(QChar::Null));
+        || (cursor.isString() && !cursor.toString().isEmpty() && validBoundedToken(cursor.toString(), 4096));
 }
 } // namespace
 using namespace Qt::StringLiterals;
@@ -94,13 +124,14 @@ bool parseExtensionTrackObject(const QString &extensionId, const QJsonObject &ob
     out.sampleRateHz = std::max(0, object.value(QStringLiteral("sample_rate_hz")).toInt());
     out.bitDepth = std::max(0, object.value(QStringLiteral("bit_depth")).toInt());
     out.channels = std::max(0, object.value(QStringLiteral("channels")).toInt());
-    if (const auto art = object.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
-        out.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
-        out.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
-        out.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
-        out.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
-        out.extensionArtworkProvisional = art.value(QStringLiteral("provisional")).isBool()
-            && art.value(QStringLiteral("provisional")).toBool();
+    if (const auto artVal = object.value(QStringLiteral("artwork")); !artVal.isUndefined() && !artVal.isNull()) {
+        if (const auto parsed = ExtensionArtworkDescriptor::parse(artVal)) {
+            out.extensionArtworkRef = parsed->ref;
+            out.extensionArtworkSha256 = parsed->sha256Hex();
+            out.extensionArtworkWidth = parsed->width.value_or(0);
+            out.extensionArtworkHeight = parsed->height.value_or(0);
+            out.extensionArtworkProvisional = parsed->provisional;
+        }
     }
     const QString likeStatus = plainText(object.value(QStringLiteral("like_status")).toString()).toLower();
     if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
@@ -338,11 +369,16 @@ bool ExtensionHost::Impl::libraryRequestBinding(const Entry &entry, quint64 gene
 
 void ExtensionHost::Impl::clearCheckedProvenance(Entry &entry)
 {
-    if (entry.publicProvenance.isEmpty()) return;
+    const QString cachedPrefix = QStringLiteral("ext-owner|0|") + entry.manifest.status.id + QLatin1Char('|');
     {
         QMutexLocker lock(&publicCache->mutex);
         for (auto it = entry.publicProvenance.cbegin(); it != entry.publicProvenance.cend(); ++it)
             publicCache->checkedByOwnerKey.remove(it.key().cacheKey());
+        publicCache->cachedOrder.removeIf([&](const QString &key) {
+            if (!key.startsWith(cachedPrefix)) return false;
+            publicCache->cachedByOwnerKey.remove(key);
+            return true;
+        });
     }
     entry.publicProvenance.clear();
     entry.publicProvenanceOrder.clear();
@@ -591,6 +627,7 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
                         const QString scope = object.value(QStringLiteral("scope")).toString().trimmed();
                         const QString service = object.value(QStringLiteral("service")).toString().trimmed();
                         const QString listing = object.value(QStringLiteral("listing")).toString().trimmed();
+                        if (!validListingField(listing)) { valid = false; break; }
                         if (!listing.isEmpty()) track.extensionListingId = listing;
                         applyEffectiveActionItemScope(track, routing.get(), id, connId, scope, service, item, listing);
                         const QString likeStatus = plainText(object.value(QStringLiteral("like_status")).toString()).toLower();
@@ -605,13 +642,15 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
                         const QString isrc = plainText(object.value(QStringLiteral("isrc")).toString());
                         if (!isrc.isEmpty() && isrc.size() <= 32 && !isrc.contains(QLatin1String("://")))
                             track.isrc = isrc;
-                        if (const auto art = object.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
-                            track.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
-                            track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
-                            track.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
-                            track.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
-                            track.extensionArtworkProvisional = art.value(QStringLiteral("provisional")).isBool()
-                                && art.value(QStringLiteral("provisional")).toBool();
+                        if (const auto artVal = object.value(QStringLiteral("artwork"));
+                            !artVal.isUndefined() && !artVal.isNull()) {
+                            if (const auto parsed = ExtensionArtworkDescriptor::parse(artVal)) {
+                                track.extensionArtworkRef = parsed->ref;
+                                track.extensionArtworkSha256 = parsed->sha256Hex();
+                                track.extensionArtworkWidth = parsed->width.value_or(0);
+                                track.extensionArtworkHeight = parsed->height.value_or(0);
+                                track.extensionArtworkProvisional = parsed->provisional;
+                            }
                         }
                         actionResult.tracks.append(std::move(track));
                     }
@@ -677,8 +716,9 @@ Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const Q
 {
     QJsonObject params{{QStringLiteral("playlist_id"), playlistId}};
     if (!cursor.isEmpty()) params.insert(QStringLiteral("cursor"), cursor);
+    const auto routing = serviceRouting();
     return d->requestTrackAction(id, QStringLiteral("playlists.read"), std::move(params), accountPin,
-        [id, playlistId, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [id, playlistId, routing, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionPlaylistDetail> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
@@ -692,13 +732,29 @@ Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const Q
                 detail.ordering = reply.value->value(u"ordering"_s).toString();
                 const auto total = reply.value->value(u"total_count"_s);
                 detail.totalCount = total.toInt(-1);
-                for (const auto &value : reply.value->value(u"available_orderings"_s).toArray())
-                    detail.availableOrderings.append(value.toString());
+                const auto orderingsVal = reply.value->value(u"available_orderings"_s);
+                const auto orderingsArr = orderingsVal.toArray();
+                bool orderingsValid = orderingsVal.isUndefined() || orderingsVal.isNull()
+                    || (orderingsVal.isArray() && orderingsArr.size() <= 32);
+                if (orderingsValid && orderingsVal.isArray()) {
+                    for (const auto &value : orderingsArr) {
+                        if (!value.isString() || value.toString().isEmpty()
+                            || !validBoundedToken(value.toString(), 64)) {
+                            orderingsValid = false;
+                            break;
+                        }
+                        detail.availableOrderings.append(value.toString());
+                    }
+                }
                 detail.nextCursor = reply.value->value(QStringLiteral("next")).isString()
                     ? reply.value->value(QStringLiteral("next")).toString() : QString{};
                 const auto itemsVal = reply.value->value(QStringLiteral("items"));
                 const auto itemsArr = itemsVal.toArray();
-                bool valid = !playlistId.isEmpty() && detail.playlistId == playlistId && !detail.revision.trimmed().isEmpty()
+                bool valid = !playlistId.isEmpty() && detail.playlistId == playlistId
+                    && !detail.revision.trimmed().isEmpty() && validBoundedToken(detail.revision, 512)
+                    && validBoundedToken(detail.collectionKind, 64)
+                    && validBoundedToken(detail.ordering, 64)
+                    && orderingsValid
                     && validPlaylistCursor(reply.value->value(u"next"_s))
                     && (total.isUndefined() || total.isNull() || detail.totalCount >= 0)
                     && itemsVal.isArray() && itemsArr.size() <= 5000;
@@ -718,13 +774,15 @@ Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const Q
                         valid = false;
                         break;
                     }
-                    const QString scope = obj.value(QStringLiteral("scope")).toString().trimmed().toLower();
+                    const QString scope = obj.value(QStringLiteral("scope")).toString().trimmed();
+                    const QString service = obj.value(QStringLiteral("service")).toString().trimmed();
                     const QString listing = obj.value(QStringLiteral("listing")).toString().trimmed();
-                    if (!listing.isEmpty()) entry.track.extensionListingId = listing;
-                    if (scope != QLatin1String("public") && listing.isEmpty()
-                        && entry.track.extensionConnectionId.isEmpty() && !connId.isEmpty()) {
-                        entry.track.extensionConnectionId = connId;
+                    if (!validListingField(listing)) {
+                        valid = false;
+                        break;
                     }
+                    if (!listing.isEmpty()) entry.track.extensionListingId = listing;
+                    applyEffectiveActionItemScope(entry.track, routing.get(), id, connId, scope, service, entry.item, listing);
                     entry.track.queueOccurrenceId = entry.occurrenceKey;
                     keys.insert(entry.occurrenceKey);
                     detail.items.append(std::move(entry));
@@ -862,7 +920,14 @@ void ExtensionHost::notePublicTrackMetadata(const QString &ownerCacheKey, const 
 {
     if (!ownerCacheKey.startsWith(QStringLiteral("ext-owner|0|"))) return;
     if (title.isEmpty() && durationMs <= 0) return;
+    constexpr qsizetype kMaxCachedPublicMetadata = 4096;
     QMutexLocker lock(&d->publicCache->mutex);
+    if (!d->publicCache->cachedByOwnerKey.contains(ownerCacheKey)) {
+        while (d->publicCache->cachedOrder.size() >= kMaxCachedPublicMetadata) {
+            d->publicCache->cachedByOwnerKey.remove(d->publicCache->cachedOrder.takeFirst());
+        }
+        d->publicCache->cachedOrder.append(ownerCacheKey);
+    }
     auto &entry = d->publicCache->cachedByOwnerKey[ownerCacheKey];
     if (entry.title.isEmpty() && !title.isEmpty()) entry.title = title;
     if (entry.durationMs <= 0 && durationMs > 0) entry.durationMs = durationMs;
@@ -907,15 +972,16 @@ Async::RequestId ExtensionHost::startExtensionRadio(const QString &id, const Ext
 {
     QJsonObject params{{QStringLiteral("seed"), seed.toJson()}};
     if (!chip.isEmpty()) params.insert(QStringLiteral("chip"), chip);
-    const auto route = serviceRouting()->extension(id);
+    const auto routing = serviceRouting();
+    const auto route = routing->extension(id);
     const auto pin = accountPin.isEmpty() && route ? route->activeConnectionId : accountPin;
     return d->requestTrackAction(id, QStringLiteral("radio.start"), std::move(params), pin,
-        [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [id, routing, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionRadioPage> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
                 ExtensionRadioPage page;
-                if (parseRadioPageObject(id, *reply.value, page)) result.value = std::move(page);
+                if (parseRadioPageObject(id, routing.get(), *reply.value, page)) result.value = std::move(page);
                 else {
                     result.status = Async::Status::Failed;
                     result.error = {QStringLiteral("invalid_radio_reply"), QStringLiteral("Extension returned an invalid radio page")};
@@ -930,13 +996,14 @@ Async::RequestId ExtensionHost::nextExtensionRadio(const QString &id, const QStr
                                                    const QString &accountPin)
 {
     QJsonObject params{{QStringLiteral("session_id"), sessionId}, {QStringLiteral("cursor"), cursor}};
+    const auto routing = serviceRouting();
     return d->requestTrackAction(id, QStringLiteral("radio.next"), std::move(params), accountPin,
-        [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [id, routing, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionRadioPage> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
                 ExtensionRadioPage page;
-                if (parseRadioPageObject(id, *reply.value, page)) result.value = std::move(page);
+                if (parseRadioPageObject(id, routing.get(), *reply.value, page)) result.value = std::move(page);
                 else {
                     result.status = Async::Status::Failed;
                     result.error = {QStringLiteral("invalid_radio_reply"), QStringLiteral("Extension returned an invalid radio continuation")};
@@ -951,13 +1018,14 @@ Async::RequestId ExtensionHost::tuneExtensionRadio(const QString &id, const QStr
                                                    const QString &accountPin)
 {
     QJsonObject params{{QStringLiteral("session_id"), sessionId}, {QStringLiteral("chip"), chip}};
+    const auto routing = serviceRouting();
     return d->requestTrackAction(id, QStringLiteral("radio.tune"), std::move(params), accountPin,
-        [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [id, routing, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionRadioPage> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
                 ExtensionRadioPage page;
-                if (parseRadioPageObject(id, *reply.value, page)) result.value = std::move(page);
+                if (parseRadioPageObject(id, routing.get(), *reply.value, page)) result.value = std::move(page);
                 else {
                     result.status = Async::Status::Failed;
                     result.error = {QStringLiteral("invalid_radio_reply"), QStringLiteral("Extension returned an invalid radio tune reply")};

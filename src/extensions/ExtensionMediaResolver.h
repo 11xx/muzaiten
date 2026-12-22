@@ -33,6 +33,7 @@ struct ExtensionMediaHooks {
     std::function<Async::RequestId(const MediaLease &lease, MediaResolver::CheckDone done)> checkLease;
     std::function<std::optional<quint64>(const PlayableSource &, bool)> beginRead;
     std::function<void(const QString &, quint64)> endRead;
+    std::function<QStringList(const QString &extensionId)> allowedLocalRoots;
 };
 
 class ExtensionMediaResolver final : public MediaResolver {

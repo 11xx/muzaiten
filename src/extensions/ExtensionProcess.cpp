@@ -1,4 +1,5 @@
 #include "extensions/ExtensionProcess.h"
+#include "extensions/ExtensionSecrets.h"
 #include "core/PlaybackTiming.h"
 #include "core/Version.h"
 
@@ -12,16 +13,25 @@
 #include <QPointer>
 #include <QStringDecoder>
 #include <QRegularExpression>
+#include <sodium.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <utility>
+#ifdef Q_OS_UNIX
+#include <csignal>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#endif
 
 namespace {
 constexpr qsizetype defaultLineLimit = 1024 * 1024;
 constexpr qsizetype bulkLineLimit = 16 * 1024 * 1024;
 constexpr int pendingLimit = 16;
 constexpr qint64 lateReplyMs = 120000;
+constexpr int maxLogFramesPerSecond = 256;
 qint64 now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 void remember(QHash<qint64, qint64> &retired, qint64 id)
 {
@@ -132,12 +142,29 @@ ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QSt
 ExtensionProcess::~ExtensionProcess()
 {
     clearIncoming();
+    killProcessGroup();
     if (m_process && m_process->state() != QProcess::NotRunning) {
         auto *process = m_process;
         process->setParent(nullptr);
         process->disconnect(this);
         connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), process, &QObject::deleteLater);
         process->kill();
+    }
+    ExtensionSecrets::wipe(m_input);
+}
+
+void ExtensionProcess::killProcessGroup()
+{
+#ifdef Q_OS_UNIX
+    qint64 pgid = m_processGroupId;
+    if (pgid <= 0 && m_process) pgid = m_process->processId();
+    if (pgid > 0 && pgid != static_cast<qint64>(::getpid()) && pgid != static_cast<qint64>(::getpgrp())) {
+        ::kill(-static_cast<pid_t>(pgid), SIGTERM);
+        ::kill(-static_cast<pid_t>(pgid), SIGKILL);
+    }
+#endif
+    if (m_process && m_process->state() != QProcess::NotRunning) {
+        m_process->kill();
     }
 }
 bool ExtensionProcess::running() const { return m_process && m_process->state() != QProcess::NotRunning; }
@@ -158,6 +185,7 @@ bool ExtensionProcess::start()
     if (m_process) m_process->deleteLater();
     m_process = new QProcess(this);
     m_input.clear();
+    m_inputOffset = 0;
     m_tombstones.clear();
     m_cancelOutstanding.clear();
     m_speculativeWire.clear();
@@ -165,6 +193,9 @@ bool ExtensionProcess::start()
     clearIncoming();
     m_incomingRetired.clear();
     m_lastIncoming = m_nextId = 0;
+    m_processGroupId = 0;
+    m_logWindowStart = 0;
+    m_logFrameCount = 0;
     m_stderrLine.clear();
     m_dropStderrLine = false;
     m_ready = m_stopping = m_failureReported = false;
@@ -172,9 +203,9 @@ bool ExtensionProcess::start()
     const auto inherited = QProcessEnvironment::systemEnvironment();
     for (const auto &key : inherited.keys()) {
         if (key == QStringLiteral("HOME") || key == QStringLiteral("PATH") || key == QStringLiteral("LANG")
-            || key.startsWith(QStringLiteral("LC_")) || key.startsWith(QStringLiteral("XDG_"))
-            || key == QStringLiteral("DBUS_SESSION_BUS_ADDRESS") || key == QStringLiteral("WAYLAND_DISPLAY")
-            || key == QStringLiteral("DISPLAY")) environment.insert(key, inherited.value(key));
+            || key.startsWith(QStringLiteral("LC_")) || key.startsWith(QStringLiteral("XDG_"))) {
+            environment.insert(key, inherited.value(key));
+        }
     }
     environment.insert(QStringLiteral("MUZAITEN_EXTENSION_DATA_DIR"), m_data);
     environment.insert(QStringLiteral("MUZAITEN_EXTENSION_STATE_DIR"), m_state);
@@ -186,7 +217,20 @@ bool ExtensionProcess::start()
     m_process->setWorkingDirectory(m_data);
     m_process->setProgram(m_manifest.status.executable);
     m_process->setArguments(m_manifest.arguments);
+#ifdef Q_OS_UNIX
+    const pid_t parentPid = ::getpid();
+    m_process->setChildProcessModifier([parentPid] {
+        ::setpgid(0, 0);
+#ifdef __linux__
+        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (::getppid() != parentPid) ::_exit(127);
+#endif
+    });
+#endif
     connect(m_process, &QProcess::started, this, [this] {
+#ifdef Q_OS_UNIX
+        if (m_process && m_process->processId() > 0) m_processGroupId = m_process->processId();
+#endif
         QJsonObject hello{{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("hello")},
                           {QStringLiteral("protocol_versions"), ExtensionProtocol::versions},
                           {QStringLiteral("host_features"), QJsonArray::fromStringList(ExtensionProtocol::features)},
@@ -208,6 +252,8 @@ bool ExtensionProcess::start()
             [this](int, QProcess::ExitStatus) {
         m_ready = false;
         m_timer.stop();
+        killProcessGroup();
+        m_processGroupId = 0;
         clearIncoming();
         const auto ids = m_pending.keys();
         for (const auto id : ids) finish(id, Async::Status::Failed, {}, QStringLiteral("extension_exited"));
@@ -219,6 +265,9 @@ bool ExtensionProcess::start()
     m_helloDeadline = now() + 5000;
     m_timer.start();
     m_process->start();
+#ifdef Q_OS_UNIX
+    if (m_process && m_process->processId() > 0) m_processGroupId = m_process->processId();
+#endif
     return true;
 }
 void ExtensionProcess::readTimingOutput()
@@ -266,7 +315,7 @@ void ExtensionProcess::readTimingOutput()
     }
 }
 
-bool ExtensionProcess::send(const QJsonObject &message, quint64 timingAttempt)
+bool ExtensionProcess::send(const QJsonObject &message, quint64 timingAttempt, bool sensitive)
 {
     const auto dispatched = [timingAttempt, &message](bool ok) {
         if (timingAttempt) PlaybackTiming::record(timingAttempt, QByteArray::number(message.value(QStringLiteral("id")).toInteger()),
@@ -274,13 +323,18 @@ bool ExtensionProcess::send(const QJsonObject &message, quint64 timingAttempt)
         return ok;
     };
     if (!running()) return dispatched(false);
-    const QByteArray line = QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n';
-    if (line.size() > defaultLineLimit || m_process->bytesToWrite() + line.size() > 4 * defaultLineLimit) {
+    QByteArray line = QJsonDocument(message).toJson(QJsonDocument::Compact);
+    line.append('\n');
+    const qsizetype size = line.size();
+    if (size > defaultLineLimit || m_process->bytesToWrite() + size > 4 * defaultLineLimit) {
+        if (sensitive) ExtensionSecrets::wipe(line);
         dispatched(false);
         fail(QStringLiteral("extension_output_limit"));
         return false;
     }
-    if (!dispatched(m_process->write(line) == line.size())) {
+    const qint64 written = m_process->write(line);
+    if (sensitive) ExtensionSecrets::wipe(line);
+    if (!dispatched(written == size)) {
         fail(QStringLiteral("extension_write_failed"));
         return false;
     }
@@ -337,8 +391,9 @@ void ExtensionProcess::dispatch()
                                   {QStringLiteral("params"), it->params},
                                   {QStringLiteral("deadline_ms"), std::max<qint64>(1, it->deadline - now())}};
         it->sent = true;
-        if (it->method == QStringLiteral("auth.answer")) it->params.remove(QStringLiteral("answer"));
-        if (!send(message, it->timingAttempt)) return;
+        const bool isAuthAnswer = it->method == QStringLiteral("auth.answer");
+        if (isAuthAnswer) it->params.remove(QStringLiteral("answer"));
+        if (!send(message, it->timingAttempt, isAuthAnswer)) return;
     }
 }
 void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value, QString code, QString reason,
@@ -348,6 +403,7 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
     if (it == m_pending.end()) return;
     auto pending = std::move(it.value());
     m_pending.erase(it);
+    if (pending.method == QStringLiteral("auth.answer")) pending.params.remove(QStringLiteral("answer"));
     if (!m_cancelOutstanding.contains(id)) m_speculativeWire.remove(id);
     if (pending.sent) remember(m_tombstones, id);
     if (pending.timingAttempt && PlaybackTiming::collecting && status == Async::Status::Ok) {
@@ -473,9 +529,11 @@ void ExtensionProcess::clearIncoming()
 {
     for (const auto &incoming : std::as_const(m_incoming)) incoming->retire();
     m_incoming.clear();
+    m_sensitiveIncoming.clear();
 }
 void ExtensionProcess::finishIncoming(qint64 id, QJsonObject value, QString code)
 {
+    const bool sensitive = m_sensitiveIncoming.remove(id);
     const auto incoming = m_incoming.take(id);
     if (!incoming) return;
     if (!incoming->active() && code != QStringLiteral("canceled")) code = QStringLiteral("timeout");
@@ -484,7 +542,7 @@ void ExtensionProcess::finishIncoming(qint64 id, QJsonObject value, QString code
     QJsonObject reply{{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("reply")}, {QStringLiteral("id"), id}};
     if (code.isEmpty()) reply.insert(QStringLiteral("result"), value);
     else reply.insert(QStringLiteral("error"), QJsonObject{{QStringLiteral("code"), code}});
-    send(reply);
+    send(reply, 0, sensitive);
 }
 void ExtensionProcess::receiveRequest(const QJsonObject &message)
 {
@@ -500,6 +558,8 @@ void ExtensionProcess::receiveRequest(const QJsonObject &message)
     m_lastIncoming = id;
     auto incoming = std::make_shared<Incoming>(std::min<qint64>(deadline, 8000));
     m_incoming.insert(id, incoming);
+    if (method == QStringLiteral("secrets.get") || method == QStringLiteral("secrets.put"))
+        m_sensitiveIncoming.insert(id);
     if (!requested) { finishIncoming(id, {}, QStringLiteral("unknown_method")); return; }
     requested(method, params.toObject(), incoming, [self = QPointer(this), id, weak = std::weak_ptr(incoming)](QJsonObject data, QString code) {
         if (self && self->m_incoming.value(id) == weak.lock()) self->finishIncoming(id, std::move(data), std::move(code));
@@ -508,7 +568,8 @@ void ExtensionProcess::receiveRequest(const QJsonObject &message)
 void ExtensionProcess::readOutput()
 {
     if (m_stopping || m_failureReported) {
-        m_input.clear();
+        ExtensionSecrets::wipe(m_input);
+        m_inputOffset = 0;
         m_process->readAllStandardOutput();
         return;
     }
@@ -521,8 +582,21 @@ void ExtensionProcess::readOutput()
         }
         return defaultLineLimit;
     };
+    const auto compactInput = [&] {
+        if (m_inputOffset <= 0) return;
+        if (m_inputOffset >= m_input.size()) {
+            m_input.clear();
+            m_inputOffset = 0;
+        } else if (m_inputOffset >= 65536) {
+            m_input.remove(0, m_inputOffset);
+            m_inputOffset = 0;
+        }
+    };
     const qsizetype currentLimit = activeLineLimit();
-    if (m_process->bytesAvailable() + m_input.size() > 2 * currentLimit) {
+    const qsizetype buffered = m_input.size() - m_inputOffset;
+    if (m_process->bytesAvailable() + buffered > 2 * currentLimit) {
+        ExtensionSecrets::wipe(m_input);
+        m_inputOffset = 0;
         fail(QStringLiteral("extension_protocol_error"));
         return;
     }
@@ -532,21 +606,49 @@ void ExtensionProcess::readOutput()
         m_input += chunk;
         consumed += chunk.size();
         qsizetype newline = -1;
-        while ((newline = m_input.indexOf('\n')) >= 0) {
-            if (newline + 1 > activeLineLimit()) { fail(QStringLiteral("extension_protocol_error")); return; }
-            const QByteArray line = m_input.left(newline);
-            m_input.remove(0, newline + 1);
-            QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::Stateless);
-            [[maybe_unused]] const QString decoded = decoder.decode(line);
-            QJsonParseError error;
-            const auto document = QJsonDocument::fromJson(line, &error);
-            if (decoder.hasError() || error.error != QJsonParseError::NoError || !document.isObject()) {
-                fail(QStringLiteral("extension_protocol_error")); return;
+        while ((newline = m_input.indexOf('\n', m_inputOffset)) >= 0) {
+            const qsizetype lineStart = m_inputOffset;
+            const qsizetype lineLen = newline - lineStart;
+            if (lineLen + 1 > activeLineLimit()) {
+                ExtensionSecrets::wipe(m_input);
+                m_inputOffset = 0;
+                fail(QStringLiteral("extension_protocol_error"));
+                return;
             }
-            receive(document.object(), newline + 1);
-            if (m_failureReported || m_stopping) return;
+            const QByteArrayView lineView(m_input.constData() + lineStart, lineLen);
+            QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::Stateless);
+            [[maybe_unused]] const QString decoded = decoder.decode(lineView);
+            QJsonParseError error;
+            const auto document = QJsonDocument::fromJson(
+                QByteArray::fromRawData(lineView.data(), lineView.size()), &error);
+            // Advance cursor before receive() so re-entrant reads never re-parse this frame.
+            m_inputOffset = newline + 1;
+            if (decoder.hasError() || error.error != QJsonParseError::NoError || !document.isObject()) {
+                ExtensionSecrets::wipe(m_input);
+                m_inputOffset = 0;
+                fail(QStringLiteral("extension_protocol_error"));
+                return;
+            }
+            const QJsonObject obj = document.object();
+            if (obj.value(QStringLiteral("type")) == QStringLiteral("request")
+                && obj.value(QStringLiteral("method")) == QStringLiteral("secrets.put")
+                && m_input.isDetached() && lineStart + lineLen <= m_input.size()) {
+                sodium_memzero(m_input.data() + lineStart, static_cast<size_t>(lineLen));
+            }
+            receive(obj, lineLen + 1);
+            if (m_failureReported || m_stopping) {
+                ExtensionSecrets::wipe(m_input);
+                m_inputOffset = 0;
+                return;
+            }
         }
-        if (m_input.size() >= activeLineLimit()) { fail(QStringLiteral("extension_protocol_error")); return; }
+        compactInput();
+        if (m_input.size() - m_inputOffset >= activeLineLimit()) {
+            ExtensionSecrets::wipe(m_input);
+            m_inputOffset = 0;
+            fail(QStringLiteral("extension_protocol_error"));
+            return;
+        }
         if (consumed >= 256 * 1024) {
             if (!m_readScheduled) {
                 m_readScheduled = true;
@@ -670,7 +772,17 @@ void ExtensionProcess::receive(const QJsonObject &message, qsizetype lineBytes)
             }
         }
         if (notified) notified(name, data.toObject());
-    } else if (type != QStringLiteral("log")) {
+    } else if (type == QStringLiteral("log")) {
+        const qint64 t = now();
+        if (m_logWindowStart == 0 || t - m_logWindowStart >= 1000) {
+            m_logWindowStart = t;
+            m_logFrameCount = 0;
+        }
+        if (++m_logFrameCount > maxLogFramesPerSecond) {
+            fail(QStringLiteral("extension_protocol_error"));
+            return;
+        }
+    } else {
         fail(QStringLiteral("extension_protocol_error"));
     }
 }
@@ -688,7 +800,7 @@ void ExtensionProcess::fail(const QString &code)
     m_ready = false;
     m_timer.stop();
     clearIncoming();
-    if (running()) m_process->kill();
+    if (running()) killProcessGroup();
     const auto ids = m_pending.keys();
     for (const auto id : ids) finish(id, Async::Status::Failed, {}, code);
     if (stopped) stopped(code, true);
@@ -717,5 +829,5 @@ void ExtensionProcess::stop()
     clearIncoming();
     const auto ids = m_pending.keys();
     for (const auto id : ids) finish(id, Async::Status::Canceled, {}, QStringLiteral("canceled"));
-    if (running()) m_process->kill();
+    if (running()) killProcessGroup();
 }

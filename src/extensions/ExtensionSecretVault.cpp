@@ -63,8 +63,43 @@ private:
 
 class Plaintext {
 public:
-    QByteArray data;
-    ~Plaintext() { ExtensionSecrets::wipe(data); }
+    Plaintext() = default;
+    ~Plaintext() { reset(); }
+    Plaintext(const Plaintext &) = delete;
+    Plaintext &operator=(const Plaintext &) = delete;
+
+    bool allocate(qsizetype size)
+    {
+        reset();
+        if (size < 0) return false;
+        if (size == 0) return true;
+        if (sodium_init() < 0) return false;
+        ptr = static_cast<unsigned char *>(sodium_malloc(static_cast<size_t>(size)));
+        if (!ptr) return false;
+        len = size;
+        return true;
+    }
+
+    void reset()
+    {
+        if (ptr) {
+            sodium_free(ptr);
+            ptr = nullptr;
+        }
+        len = 0;
+    }
+
+    unsigned char *raw() { return ptr; }
+    const unsigned char *raw() const { return ptr; }
+    qsizetype size() const { return len; }
+    QByteArrayView view() const
+    {
+        return ptr ? QByteArrayView(reinterpret_cast<const char *>(ptr), len) : QByteArrayView();
+    }
+
+private:
+    unsigned char *ptr = nullptr;
+    qsizetype len = 0;
 };
 
 Result ioError(int code)
@@ -271,9 +306,10 @@ public:
     bool decrypt(QByteArrayView file, Plaintext &plain) const
     {
         if (file.first(prefixSize) != prefix) return false;
-        plain.data.resize(file.size() - headerSize - tagSize);
+        const qsizetype plainLen = file.size() - headerSize - tagSize;
+        if (!plain.allocate(plainLen)) return false;
         return crypto_aead_xchacha20poly1305_ietf_decrypt(
-            bytes(plain.data.data()), nullptr, nullptr, bytes(file.data() + headerSize), file.size() - headerSize,
+            plain.raw(), nullptr, nullptr, bytes(file.data() + headerSize), file.size() - headerSize,
             bytes(file.data()), headerSize, bytes(file.data() + headerSize - nonceSize), data) == 0;
     }
 
@@ -282,11 +318,16 @@ public:
         qsizetype length = 0;
         for (const auto &[slot, value] : records) length += slot.size() + sizeof(quint32) + value.size();
         Plaintext plain;
-        plain.data.reserve(length);
+        if (length > 0 && !plain.allocate(length)) return {};
+        qsizetype offset = 0;
         for (const auto &[slot, value] : records) {
-            plain.data.append(slot);
-            appendNumber(plain.data, static_cast<quint32>(value.size()));
-            plain.data.append(value);
+            std::memcpy(plain.raw() + offset, slot.data(), static_cast<size_t>(slot.size()));
+            offset += slot.size();
+            const quint32 bigSize = qToBigEndian(static_cast<quint32>(value.size()));
+            std::memcpy(plain.raw() + offset, &bigSize, sizeof bigSize);
+            offset += sizeof bigSize;
+            std::memcpy(plain.raw() + offset, value.data(), static_cast<size_t>(value.size()));
+            offset += value.size();
         }
 
         QByteArray file = prefix + verifier();
@@ -295,7 +336,7 @@ public:
         auto *nonce = output + headerSize - nonceSize;
         randombytes_buf(nonce, nonceSize);
         crypto_aead_xchacha20poly1305_ietf_encrypt(output + headerSize, nullptr,
-            bytes(plain.data.constData()), length, output, headerSize, nullptr, nonce, data);
+            plain.raw(), length, output, headerSize, nullptr, nonce, data);
         return file;
     }
 
@@ -337,7 +378,9 @@ Opened open(const QString &stateRoot, QByteArrayView scope, bool create, QByteAr
     if (!current()) return {Result::Cancelled, {}};
 
     if (create) {
-        const auto saved = store.publish(key->encrypt({}), true, current);
+        const auto encrypted = key->encrypt({});
+        if (encrypted.isEmpty()) return {Result::Unavailable, {}};
+        const auto saved = store.publish(encrypted, true, current);
         if (saved != Result::Ok) return {saved, {}};
     } else {
         const auto verifier = key->verifier();
@@ -345,13 +388,16 @@ Opened open(const QString &stateRoot, QByteArrayView scope, bool create, QByteAr
             return {Result::AuthenticationFailed, {}};
         Plaintext plain;
         Records records;
-        if (!key->decrypt(file, plain) || !parse(plain.data, records)) return {Result::Damaged, {}};
+        if (!key->decrypt(file, plain) || !parse(plain.view(), records)) return {Result::Damaged, {}};
     }
     return {Result::Ok, std::move(key)};
 }
 
-Result access(const QString &stateRoot, QByteArrayView scope, const Unlocked &key, QByteArrayView slot,
-              Operation operation, QByteArrayView value, QByteArray &output, const ExtensionSecrets::Active &current)
+namespace {
+template<typename StoreOutput>
+Result accessImpl(const QString &stateRoot, QByteArrayView scope, const Unlocked &key, QByteArrayView slot,
+                  Operation operation, QByteArrayView value, StoreOutput &&storeOutput,
+                  const ExtensionSecrets::Active &current)
 {
     if (!current()) return Result::Cancelled;
     if (!key) return Result::Locked;
@@ -363,13 +409,13 @@ Result access(const QString &stateRoot, QByteArrayView scope, const Unlocked &ke
     if (read != Result::Ok) return read == Result::Missing ? Result::Damaged : read;
     Plaintext plain;
     Records records;
-    if (!key->decrypt(file, plain) || !parse(plain.data, records)) return Result::Damaged;
+    if (!key->decrypt(file, plain) || !parse(plain.view(), records)) return Result::Damaged;
     const auto found = records.find(slot);
 
     switch (operation) {
     case Operation::Get:
         if (found == records.end()) return Result::Missing;
-        output = found->second.toByteArray();
+        storeOutput(found->second);
         return Result::Ok;
     case Operation::DeleteIfEqual:
         if (found != records.end() && found->second != value) return Result::Conflict;
@@ -387,6 +433,28 @@ Result access(const QString &stateRoot, QByteArrayView scope, const Unlocked &ke
         break;
     }
 
-    return store.publish(key->encrypt(records), false, current);
+    const auto encrypted = key->encrypt(records);
+    if (encrypted.isEmpty()) return Result::Unavailable;
+    return store.publish(encrypted, false, current);
+}
+}
+
+Result access(const QString &stateRoot, QByteArrayView scope, const Unlocked &key, QByteArrayView slot,
+              Operation operation, QByteArrayView value, QByteArray &output, const ExtensionSecrets::Active &current)
+{
+    return accessImpl(stateRoot, scope, key, slot, operation, value,
+                      [&output](QByteArrayView found) { output = found.toByteArray(); }, current);
+}
+
+Result access(const QString &stateRoot, QByteArrayView scope, const Unlocked &key, QByteArrayView slot,
+              Operation operation, QByteArrayView value, ExtensionSecrets::Value &output,
+              const ExtensionSecrets::Active &current)
+{
+    return accessImpl(stateRoot, scope, key, slot, operation, value,
+                      [&output](QByteArrayView found) {
+                          output = found.isEmpty()
+                              ? ExtensionSecrets::Value{}
+                              : std::make_shared<ExtensionSecrets::Sensitive>(found);
+                      }, current);
 }
 }

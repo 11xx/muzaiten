@@ -655,6 +655,28 @@ void ExtensionActivationCheckTest::siblingTamperDetection()
     QVERIFY(QFile::remove(siblingPath));
     QVERIFY(writeFile(siblingPath, siblingBytes));
     QVERIFY(store.verifyManagedFiles(ext, record));
+
+    // Unlisted extra file in version directory is rejected.
+    const QString extraFile = QDir(versionDir).filePath(u"sitecustomize.py"_s);
+    QVERIFY(writeFile(extraFile, "print('shadow')\n"));
+    QVERIFY(!store.verifyManagedFiles(ext, record));
+    QVERIFY(QFile::remove(extraFile));
+    QVERIFY(store.verifyManagedFiles(ext, record));
+
+    // Unlisted extra file in .release directory is rejected.
+    const QString extraReceipt = QDir(versionDir).filePath(u".release/extra.txt"_s);
+    QVERIFY(writeFile(extraReceipt, "unexpected\n"));
+    QVERIFY(!store.verifyManagedFiles(ext, record));
+    QVERIFY(QFile::remove(extraReceipt));
+    QVERIFY(store.verifyManagedFiles(ext, record));
+
+    // Unlisted extra subdirectory in version directory is rejected.
+    const QString extraDir = QDir(versionDir).filePath(u"extra_dir"_s);
+    QVERIFY(QDir().mkpath(extraDir));
+    QVERIFY(!store.verifyManagedFiles(ext, record));
+    QVERIFY(QDir().rmdir(extraDir));
+    QVERIFY(store.verifyManagedFiles(ext, record));
+
     QVERIFY(writeFile(QDir(versionDir).filePath(u".release/metadata.json"_s), metaBytes + " "));
     QVERIFY(!store.verifyManagedFiles(ext, record));
 }

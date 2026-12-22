@@ -116,7 +116,7 @@ def verify(key, fingerprint, signed, signature, first_party=False):
     rows = [line.split() for line in result.stdout.decode("ascii", "replace").splitlines()]
     valid = [r for r in rows if r[:2] == ["[GNUPG:]", "VALIDSIG"]]
     require(result.returncode == 0 and len(valid) == 1 and len(valid[0]) >= 12
-            and fingerprint == valid[0][-1] and valid[0][9] in ("8", "9", "10", "11")
+            and fingerprint == valid[0][11] and valid[0][10] == "00" and valid[0][9] in ("8", "9", "10", "11")
             and not any(len(r) > 1 and r[1] in ("EXPSIG", "EXPKEYSIG", "REVKEYSIG") for r in rows),
             "Invalid OpenPGP signature for the pinned fingerprint")
     if first_party:
@@ -209,7 +209,7 @@ def fetch(repository, name, limit, policy):
 
 def fsync_dir(path):
     with contextlib.ExitStack() as stack:
-        fd = os.open(path, os.O_DIRECTORY)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
         stack.callback(os.close, fd)
         os.fsync(fd)
 

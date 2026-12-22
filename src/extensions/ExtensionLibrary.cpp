@@ -177,6 +177,50 @@ CoreResult<bool> ownsListingForAccount(const CoreStore &core, const QString &ext
     return false;
 }
 
+CoreResult<std::optional<std::string>> listingForResolvedSubjectForAccount(
+    const CoreStore &core, const QString &extensionId, const QString &connectionId,
+    const QSet<QString> &allowedConnections, std::span<const std::string> allowedServices,
+    const std::string &subjectId, const CoreViewOptions &options)
+{
+    const auto ext = extensionId.toStdString();
+    if (allowedConnections.isEmpty())
+        return core.listingForResolvedSubject(ext, connectionId.toStdString(), subjectId, options, allowedServices);
+    if (!connectionId.isEmpty()) {
+        const auto direct = core.listingForResolvedSubject(
+            ext, connectionId.toStdString(), subjectId, options, allowedServices);
+        if (!direct || direct->has_value()) return direct;
+    }
+    for (const auto &candidate : allowedConnections) {
+        if (candidate == connectionId) continue;
+        const auto found = core.listingForResolvedSubject(
+            ext, candidate.toStdString(), subjectId, options, allowedServices);
+        if (!found || found->has_value()) return found;
+    }
+    return std::optional<std::string>{};
+}
+
+CoreResult<std::vector<std::string>> listingResolvedSubjectsForAccount(
+    const CoreStore &core, const QString &extensionId, const QString &connectionId,
+    const QSet<QString> &allowedConnections, std::span<const std::string> allowedServices,
+    const std::string &listingId, const CoreViewOptions &options)
+{
+    const auto ext = extensionId.toStdString();
+    if (allowedConnections.isEmpty())
+        return core.listingResolvedSubjects(ext, connectionId.toStdString(), listingId, options, allowedServices);
+    if (!connectionId.isEmpty()) {
+        const auto direct = core.listingResolvedSubjects(
+            ext, connectionId.toStdString(), listingId, options, allowedServices);
+        if (!direct || !direct->empty()) return direct;
+    }
+    for (const auto &candidate : allowedConnections) {
+        if (candidate == connectionId) continue;
+        const auto found = core.listingResolvedSubjects(
+            ext, candidate.toStdString(), listingId, options, allowedServices);
+        if (!found || !found->empty()) return found;
+    }
+    return std::vector<std::string>{};
+}
+
 CoreResult<bool> ownsOccurrence(const QString &extensionId, const QString &connectionId,
                                 const QSet<QString> &allowedConnections,
                                 std::span<const std::string> allowedServices,
@@ -560,7 +604,8 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
         for (const auto &requested : request.subjects) {
             if (cancelled()) return std::unexpected(u"canceled"_s);
             auto id = requested.toStdString();
-            const auto listing = core->listingForResolvedSubject(ext, conn, id, options, allowedServices);
+            const auto listing = listingForResolvedSubjectForAccount(
+                *core, extensionId, connectionId, allowedConnections, allowedServices, id, options);
             if (!listing) return std::unexpected(readError(listing.error()));
             if (!*listing) return std::unexpected(u"scope_denied"_s);
             subjects.emplace_back(**listing, std::move(id));
@@ -582,11 +627,11 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
     } else {
         // Validate the complete explicit scope before emitting any part of it.
         for (const auto &listing : request.listings) {
-            const auto id = listing.toStdString();
-            const auto owned = core->ownsListing(ext, conn, id, allowedServices);
+            const auto owned = ownsListingForAccount(
+                *core, extensionId, connectionId, allowedConnections, allowedServices, listing);
             if (!owned) return std::unexpected(readError(owned.error()));
             if (!*owned) return std::unexpected(u"scope_denied"_s);
-            if (listing > position.afterListing) candidates.push_back(id);
+            if (listing > position.afterListing) candidates.push_back(listing.toStdString());
         }
         std::ranges::sort(candidates);
         candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
@@ -596,10 +641,12 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
     for (const auto &listing : candidates) {
         if (cancelled()) return std::unexpected(u"canceled"_s);
         if (++visited > listingWindow || response.items.size() >= request.limit) return continuation();
-        const auto owned = core->ownsListing(ext, conn, listing, allowedServices);
+        const auto owned = ownsListingForAccount(
+            *core, extensionId, connectionId, allowedConnections, allowedServices, QString::fromStdString(listing));
         if (!owned) return std::unexpected(readError(owned.error()));
         if (*owned) {
-            const auto subjects = core->listingResolvedSubjects(ext, conn, listing, options, allowedServices);
+            const auto subjects = listingResolvedSubjectsForAccount(
+                *core, extensionId, connectionId, allowedConnections, allowedServices, listing, options);
             if (!subjects) return std::unexpected(readError(subjects.error()));
             if (subjects->size() > maxExpandedRows) return std::unexpected(u"resource_limit"_s);
             qsizetype count = 0;
@@ -619,7 +666,9 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
                     for (const auto &src : *sources) {
                         if (cancelled()) return std::unexpected(u"canceled"_s);
                         if (src.kind == RecordingSourceKind::Listing && src.privateSource) {
-                            const auto owns = core->ownsListing(ext, conn, src.id, allowedServices);
+                            const auto owns = ownsListingForAccount(
+                                *core, extensionId, connectionId, allowedConnections, allowedServices,
+                                QString::fromStdString(src.id));
                             if (!owns) return std::unexpected(readError(owns.error()));
                             if (!*owns) continue;
                         }

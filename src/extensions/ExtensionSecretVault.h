@@ -19,5 +19,8 @@ Opened open(const QString &stateRoot, QByteArrayView scope, bool create, QByteAr
 ExtensionSecrets::Result access(const QString &stateRoot, QByteArrayView scope, const Unlocked &key,
                                 QByteArrayView slot, ExtensionSecrets::Operation operation, QByteArrayView value,
                                 QByteArray &output, const ExtensionSecrets::Active &current);
+ExtensionSecrets::Result access(const QString &stateRoot, QByteArrayView scope, const Unlocked &key,
+                                QByteArrayView slot, ExtensionSecrets::Operation operation, QByteArrayView value,
+                                ExtensionSecrets::Value &output, const ExtensionSecrets::Active &current);
 
 }

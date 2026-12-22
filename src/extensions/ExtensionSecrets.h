@@ -20,14 +20,20 @@ public:
 
     struct Sensitive {
         explicit Sensitive(QByteArray value);
+        explicit Sensitive(QByteArrayView value);
         ~Sensitive();
         Sensitive(const Sensitive &) = delete;
         Sensitive &operator=(const Sensitive &) = delete;
         QByteArray bytes;
         quint64 redactionHandle = 0;
+    private:
+        unsigned char *lockedData = nullptr;
+        qsizetype lockedSize = 0;
+        void initFromView(QByteArrayView value);
     };
     using Value = std::shared_ptr<const Sensitive>;
     static void wipe(QByteArray &bytes);
+    static void wipe(QString &text);
     static Value passphrase(QString text);
 
     struct VaultState {

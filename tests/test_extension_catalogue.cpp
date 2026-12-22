@@ -387,9 +387,14 @@ bool writeAccountRoutingHelper(const QTemporaryDir &root, const QString &extId,
 
     const QString scriptPath = binDir + u"/conn_iso_helper.py"_s;
     const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, shutil, sys
 
-wav_uri = pathlib.Path(%1).as_uri()
+data_dir = pathlib.Path(os.environ["MUZAITEN_EXTENSION_DATA_DIR"])
+data_dir.mkdir(parents=True, exist_ok=True)
+local_wav = data_dir / "sample.wav"
+if not local_wav.exists():
+    shutil.copyfile(%1, local_wav)
+wav_uri = local_wav.as_uri()
 log_path = (pathlib.Path(os.environ["MUZAITEN_EXTENSION_STATE_DIR"]) / "resolves.jsonl") if %4 else pathlib.Path(%2)
 log_path.parent.mkdir(parents=True, exist_ok=True)
 next_req = 1
@@ -5179,8 +5184,13 @@ for raw in sys.stdin:
             if (!QDir().mkpath(manifestDir) || !QDir().mkpath(binDir)) return false;
             const QString scriptPath = QDir(binDir).filePath(extId + u".py"_s);
             const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
-import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+import json, os, pathlib, shutil, sys
+data_dir = pathlib.Path(os.environ["MUZAITEN_EXTENSION_DATA_DIR"])
+data_dir.mkdir(parents=True, exist_ok=True)
+local_wav = data_dir / "sample.wav"
+if not local_wav.exists():
+    shutil.copyfile(%1, local_wav)
+wav_uri = local_wav.as_uri()
 def emit(obj):
     obj["v"] = 1
     sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
@@ -8075,7 +8085,9 @@ import json, pathlib, sys
 
 mode = sys.argv[1]
 ext_id = sys.argv[2]
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 next_req = 1
 binding = {}
 isrc_calls = 0
@@ -8881,7 +8893,9 @@ for raw in sys.stdin:
         const QString helperPath = binDir + u"/pubiso_helper.py"_s;
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 ext_id = %2
 next_req = 1
 binding = {}
@@ -10170,7 +10184,9 @@ for raw in sys.stdin:
         const QString helperPath = QDir(binDir).filePath(u"pubiso_helper.py"_s);
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 ext_id = sys.argv[1]
 next_req = 1
 binding = {}
@@ -10460,7 +10476,9 @@ for raw in sys.stdin:
         const QString scriptPath = QDir(binDir).filePath(u"pinproj_helper.py"_s);
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 log_path = pathlib.Path(%2)
 next_req = 1
 pending_switch = {}
@@ -11189,7 +11207,9 @@ for raw in sys.stdin:
         const QString scriptPath = QDir(binDir).filePath(u"v29dual_helper.py"_s);
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 binding = {}
 def emit(obj):
     obj["v"] = 1
@@ -11557,7 +11577,9 @@ for raw in sys.stdin:
         const QString helperPath = QDir(binDir).filePath(u"publeak_helper.py"_s);
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 report_log = pathlib.Path(%2)
 ext_id = sys.argv[1]
 next_req = 1
@@ -12580,7 +12602,9 @@ for raw in sys.stdin:
         constexpr qint64 resolvedDurationMs = 215000;
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 ext_id = sys.argv[1]
 next_req = 1
 binding = {}
@@ -12841,7 +12865,9 @@ for raw in sys.stdin:
         const QString helperPath = QDir(binDir).filePath(u"nometa_helper.py"_s);
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 ext_id = sys.argv[1]
 next_req = 1
 binding = {}
@@ -13294,7 +13320,9 @@ for raw in sys.stdin:
         const QString helperPath = QDir(binDir).filePath(u"save-refresh-helper.py"_s);
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 ext_id = %2
 def emit(msg):
     msg["v"] = 1
@@ -13643,7 +13671,9 @@ for line in sys.stdin:
         const QString helperPath = QDir(binDir).filePath(u"export_strip_helper.py"_s);
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 ext_id = %2
 next_req = 1
 binding = {}
@@ -14071,7 +14101,9 @@ for raw in sys.stdin:
         const QString helperPath = QDir(binDir).filePath(u"unbound_share_helper.py"_s);
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 ext_id = %2
 next_req = 1
 binding = {}
@@ -14409,7 +14441,9 @@ for raw in sys.stdin:
         const QString helperPath = QDir(binDir).filePath(u"edited_keep_helper.py"_s);
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 ext_id = %2
 next_req = 1
 binding = {}
@@ -15716,7 +15750,9 @@ import json, pathlib, sys
 
 mode = sys.argv[1]
 ext_id = sys.argv[2]
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 binding = {}
 
 def emit(obj):
@@ -16422,7 +16458,9 @@ for raw in sys.stdin:
         const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
 import json, pathlib, sys
 
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 binding = {}
 def emit(obj):
     obj["v"] = 1
@@ -18104,7 +18142,9 @@ for raw in sys.stdin:
 import json, pathlib, sys
 
 ext_id = sys.argv[1]
-wav_uri = pathlib.Path(%1).as_uri()
+_data_dir = pathlib.Path(__import__("os").environ["MUZAITEN_EXTENSION_DATA_DIR"]); _data_dir.mkdir(parents=True, exist_ok=True); _local_wav = _data_dir / "sample.wav"
+if not _local_wav.exists(): __import__("shutil").copyfile(%1, _local_wav)
+wav_uri = _local_wav.as_uri()
 binding = {}
 
 def emit(obj):

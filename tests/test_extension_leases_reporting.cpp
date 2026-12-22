@@ -576,6 +576,7 @@ private slots:
     void mediaResolveParsesProvisionalArtworkFlag();
     void prospectiveGaplessStartWireMarkerAndSettlement();
     void armedPreparedHandleRefreshesBeforeExpiryKeepsGapless();
+    void mediaResolverConfinesLocalFileUrls();
 };
 
 void ExtensionLeasesReportingTest::initTestCase()
@@ -5262,6 +5263,54 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         QVERIFY(resolver.liveLeases.isEmpty());
         QVERIFY(resolver.liveReads.isEmpty());
     }
+}
+
+void ExtensionLeasesReportingTest::mediaResolverConfinesLocalFileUrls()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString allowedDir = dir.filePath(u"allowed"_s);
+    const QString outsideDir = dir.filePath(u"outside"_s);
+    QVERIFY(QDir().mkpath(allowedDir));
+    QVERIFY(QDir().mkpath(outsideDir));
+    const QString insideFile = QDir(allowedDir).filePath(u"track.wav"_s);
+    const QString outsideFile = QDir(outsideDir).filePath(u"secret.wav"_s);
+    const QString escapeLink = QDir(allowedDir).filePath(u"escape.wav"_s);
+    for (const QString &p : {insideFile, outsideFile}) {
+        QFile f(p);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write("RIFF", 4), 4);
+    }
+    QVERIFY(QFile::link(outsideFile, escapeLink));
+
+    const auto expiry = QDateTime::currentMSecsSinceEpoch() + 600000;
+    QString returnedUrl;
+    ExtensionMediaHooks hooks;
+    hooks.allowedLocalRoots = [&](const QString &) { return QStringList{allowedDir}; };
+    hooks.request = [&](QString, QString, QJsonObject, auto done, quint64) {
+        const QJsonObject handle{{u"url"_s, returnedUrl},
+                                 {u"expires_at_ms"_s, expiry},
+                                 {u"report_context"_s, QJsonObject{}}};
+        done({1, 0, Async::Status::Ok, QJsonObject{{u"handle"_s, handle}}, {}});
+        return 1;
+    };
+    ExtensionMediaResolver resolver(std::move(hooks));
+    const Track track = makeExtTrack(u"example.local"_s, u"song-1"_s);
+    const auto resolveUrl = [&](const QString &urlText) {
+        returnedUrl = urlText;
+        Async::Result<PlayableSource> res;
+        resolver.resolve(track, ResolvePurpose::Play, QualityPolicy{}, [&](auto r) { res = std::move(r); });
+        return res;
+    };
+
+    // Regular file inside allowedLocalRoots succeeds.
+    QVERIFY(resolveUrl(QUrl::fromLocalFile(insideFile).toString()).ok());
+    // File outside allowedLocalRoots is rejected.
+    QCOMPARE(resolveUrl(QUrl::fromLocalFile(outsideFile).toString()).error.code, u"invalid_media_handle"_s);
+    // Symlink inside allowedLocalRoots pointing outside is rejected.
+    QCOMPARE(resolveUrl(QUrl::fromLocalFile(escapeLink).toString()).error.code, u"invalid_media_handle"_s);
+    // Special device file /dev/zero is rejected.
+    QCOMPARE(resolveUrl(u"file:///dev/zero"_s).error.code, u"invalid_media_handle"_s);
 }
 
 QTEST_MAIN(ExtensionLeasesReportingTest)

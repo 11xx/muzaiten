@@ -4,6 +4,7 @@
 
 #include <QObject>
 #include <QJsonObject>
+#include <QPointer>
 #include <QString>
 #include <QVector>
 #include <QThread>
@@ -102,7 +103,7 @@ public:
 private:
     class Worker;
     Worker *m_worker;
-    QThread *m_thread;
+    QPointer<QThread> m_thread;
     bool m_closed = false;
     bool m_stopped = false;
     QVector<std::function<void()>> m_stopCallbacks;

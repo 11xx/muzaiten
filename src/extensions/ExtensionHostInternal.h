@@ -394,6 +394,7 @@ public:
         mutable QMutex mutex;
         QHash<QString, PublicExtensionMetadata> checkedByOwnerKey;
         QHash<QString, PublicExtensionMetadata> cachedByOwnerKey;
+        QVector<QString> cachedOrder;
     };
     std::shared_ptr<PublicCacheState> publicCache = std::make_shared<PublicCacheState>();
     QThreadPool artworkWorker;
@@ -457,6 +458,7 @@ public:
     qint64 monotonicNow() const;
     static void clearLibraryCursors(Entry &entry);
     void failPendingScoped(Entry &entry, const QString &code, const QString &message);
+    void failIdleMediaRequests(Entry &entry, const QString &code, const QString &message);
     void replaceProcess(Entry &entry, const QString &failMessage);
     QJsonObject effectiveSettingsFor(const Entry &entry) const;
     bool restartRequiredFor(const Entry &entry, const QJsonObject &effective) const;

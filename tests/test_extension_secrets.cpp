@@ -1357,6 +1357,8 @@ private slots:
             QVERIFY(q.exec(u"ALTER TABLE connections DROP COLUMN legacy_credentials"_s));
             QVERIFY(q.exec(u"ALTER TABLE connections DROP COLUMN credential_fingerprint"_s));
             QVERIFY(q.exec(u"ALTER TABLE connections DROP COLUMN legacy_slot_names"_s));
+            QVERIFY(q.exec(u"ALTER TABLE events DROP COLUMN hidden_ms"_s));
+            QVERIFY(q.exec(u"ALTER TABLE events DROP COLUMN discarded_ms"_s));
             QVERIFY(q.exec(u"PRAGMA user_version=3"_s));
             for (const auto &id : {retired, active}) {
                 q.prepare(u"INSERT INTO connections(id,extension_id,fingerprint,account_hash,generation,retired) VALUES(?,?,?,?,1,?)"_s);

@@ -1,16 +1,24 @@
 #include "core/MediaRef.h"
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
+#include "extensions/ExtensionArtworkWorker.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionManifest.h"
+#include "extensions/ExtensionProcess.h"
+#include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionSettings.h"
 #include "player/PlaybackSessionEvent.h"
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#include <utime.h>
+#endif
 
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDeadlineTimer>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -238,6 +246,10 @@ private slots:
     void catalogueRoutePreventsIdleStop();
     void manifestSettingsValidation();
     void extensionSettingsPersistenceUpgradeAndRestart();
+    void replaceProcessDuringIdleStoppingDrainsIdleMediaRequests();
+    void fingerprintIncludesScriptArgsAndCacheInvalidatesOnChange();
+    void artworkPinRootAllowsSymlinkedAncestorAndRejectsSymlinkLeaf();
+    void secretsWipeAndPassphraseAreCowSafeAndGuardDeleteIfEqual();
 };
 
 void ExtensionHostTest::initTestCase()
@@ -1771,6 +1783,171 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     QCOMPARE(recovered.snapshot.values.value(QStringLiteral("prefer_high_quality")).toBool(), true);
     QVERIFY(fx.host->resetExtensionSettings(declId).ok);
     QVERIFY(!QFileInfo::exists(storeFile));
+}
+
+void ExtensionHostTest::replaceProcessDuringIdleStoppingDrainsIdleMediaRequests()
+{
+    Fixture fx;
+    QVERIFY(fx.directory.isValid());
+    fx.timing.maintenanceMs = 20;
+    fx.timing.idleMs = 150;
+    const QString id = QStringLiteral("example.idlereplace");
+    QVERIFY(fx.add(id, {}, QJsonArray{QStringLiteral("work.status")}));
+    QVERIFY(fx.start());
+    QVERIFY(fx.host->setEnabled(id, true));
+
+    Track track;
+    track.path = MediaRef{id, QStringLiteral("song-1")}.toUri();
+    track.title = QStringLiteral("Song 1");
+
+    // Start the helper via an initial media.resolve so it becomes Ready.
+    std::optional<Async::Result<PlayableSource>> initial;
+    fx.host->resolver().resolve(track, ResolvePurpose::Play, [&](auto r) { initial = std::move(r); });
+    QVERIFY(QTest::qWaitFor([&] { return initial.has_value(); }, 5000));
+    QVERIFY2(initial->ok(), qPrintable(initial->error.code));
+
+    auto *proc = fx.host->findChild<ExtensionProcess *>();
+    QVERIFY(proc != nullptr);
+    QElapsedTimer waitIdle;
+    waitIdle.start();
+    while (!proc->stopping() && waitIdle.elapsed() < 3000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+    }
+    QVERIFY2(proc->stopping(), "Expected helper to enter idleStopping window");
+
+    // Queue media.resolve during idleStopping, then immediately trigger replaceProcess().
+    std::optional<Async::Result<PlayableSource>> queuedDuringIdleStop;
+    fx.host->resolver().resolve(track, ResolvePurpose::Play, [&](auto r) { queuedDuringIdleStop = std::move(r); });
+    QVERIFY2(fx.host->setEnabled(id, true, false, {QStringLiteral("work.status")}),
+             qPrintable(fx.host->lastError()));
+
+    QVERIFY(QTest::qWaitFor([&] { return queuedDuringIdleStop.has_value(); }, 5000));
+    QCOMPARE(queuedDuringIdleStop->status, Async::Status::Failed);
+    QCOMPARE(queuedDuringIdleStop->error.code, QStringLiteral("extension_unavailable"));
+
+    // Subsequent media.resolve must NOT deadlock in idleStopping.
+    std::optional<Async::Result<PlayableSource>> afterReplace;
+    fx.host->resolver().resolve(track, ResolvePurpose::Play, [&](auto r) { afterReplace = std::move(r); });
+    QVERIFY(QTest::qWaitFor([&] { return afterReplace.has_value(); }, 5000));
+    QVERIFY2(afterReplace->ok(), qPrintable(afterReplace->error.code));
+}
+
+void ExtensionHostTest::fingerprintIncludesScriptArgsAndCacheInvalidatesOnChange()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString scriptPath = dir.filePath(QStringLiteral("helper.py"));
+    const QString manifestPath = dir.filePath(QStringLiteral("example.script.extension.json"));
+
+    auto writeBytes = [](const QString &path, const QByteArray &data) {
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+        return f.write(data) == data.size();
+    };
+    QVERIFY(writeBytes(scriptPath, "print('v1')\n"));
+    const QJsonObject manifestObj{
+        {QStringLiteral("manifest_version"), 1},
+        {QStringLiteral("id"), QStringLiteral("example.script")},
+        {QStringLiteral("name"), QStringLiteral("Script Fixture")},
+        {QStringLiteral("version"), QStringLiteral("1.0")},
+        {QStringLiteral("executable"), QStringLiteral("/usr/bin/python3")},
+        {QStringLiteral("args"), QJsonArray{QStringLiteral("-u"), QStringLiteral("helper.py")}},
+        {QStringLiteral("protocol_versions"), QJsonArray{1}},
+        {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("actions")}},
+    };
+    QVERIFY(writeBytes(manifestPath, QJsonDocument(manifestObj).toJson(QJsonDocument::Compact)));
+
+#ifdef Q_OS_UNIX
+    // Backdate script mtime by 10 seconds to exercise the steady-state SHA-256 cache hit path.
+    struct utimbuf past{std::time(nullptr) - 10, std::time(nullptr) - 10};
+    ::utime(QFile::encodeName(scriptPath).constData(), &past);
+#endif
+
+    const auto firstRead = ExtensionManifestReader::read(manifestPath);
+    QVERIFY2(firstRead.valid, qPrintable(firstRead.status.message));
+    const auto secondRead = ExtensionManifestReader::read(manifestPath);
+    QVERIFY(secondRead.valid);
+    QCOMPARE(secondRead.fingerprint, firstRead.fingerprint);
+
+    // Same-length in-place modification immediately invalidates cached fingerprint.
+    QVERIFY(writeBytes(scriptPath, "print('v2')\n"));
+    const auto thirdRead = ExtensionManifestReader::read(manifestPath);
+    QVERIFY(thirdRead.valid);
+    QVERIFY(thirdRead.fingerprint != firstRead.fingerprint);
+
+    // Immediate second same-length write (within coarse timer tick) also invalidates.
+    QVERIFY(writeBytes(scriptPath, "print('v3')\n"));
+    const auto fourthRead = ExtensionManifestReader::read(manifestPath);
+    QVERIFY(fourthRead.valid);
+    QVERIFY(fourthRead.fingerprint != thirdRead.fingerprint);
+}
+
+void ExtensionHostTest::artworkPinRootAllowsSymlinkedAncestorAndRejectsSymlinkLeaf()
+{
+#ifndef Q_OS_UNIX
+    QSKIP("Symlink pinRoot test requires POSIX");
+#else
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString realBase = dir.filePath(QStringLiteral("real"));
+    const QString realCache = QDir(realBase).filePath(QStringLiteral("ext-cache"));
+    QVERIFY(QDir().mkpath(realCache));
+
+    const QString symBase = dir.filePath(QStringLiteral("sym-home"));
+    QVERIFY(QFile::link(realBase, symBase));
+    const QString throughSymlinkAncestor = QDir(symBase).filePath(QStringLiteral("ext-cache"));
+
+    const ExtensionArtwork::Permit permit;
+    const auto root = ExtensionArtwork::pinRoot(throughSymlinkAncestor, permit);
+    QVERIFY2(root != nullptr, "pinRoot must succeed when an ancestor directory is a symlink");
+    QVERIFY(ExtensionArtwork::rootMatchesPath(*root, throughSymlinkAncestor));
+    QVERIFY(ExtensionArtwork::rootMatchesPath(*root, realCache));
+
+    // A symlink at the cache directory leaf itself must still be rejected.
+    const QString symLeaf = dir.filePath(QStringLiteral("leaf-link"));
+    QVERIFY(QFile::link(realCache, symLeaf));
+    QVERIFY(ExtensionArtwork::pinRoot(symLeaf, permit) == nullptr);
+#endif
+}
+
+void ExtensionHostTest::secretsWipeAndPassphraseAreCowSafeAndGuardDeleteIfEqual()
+{
+    // 1. Detached QByteArray is zeroed in place.
+    QByteArray ownedBytes("secret-value-1234", 17);
+    QVERIFY(ownedBytes.isDetached());
+    const char *rawBefore = ownedBytes.constData();
+    QVERIFY(rawBefore[0] == 's');
+    ExtensionSecrets::wipe(ownedBytes);
+    QVERIFY(ownedBytes.isEmpty());
+
+    // 2. Shared COW QByteArray does not detach and corrupt the live sibling reference.
+    QByteArray original("shared-token-9876", 17);
+    QByteArray copy = original;
+    QVERIFY(!copy.isDetached());
+    ExtensionSecrets::wipe(copy);
+    QVERIFY(copy.isEmpty());
+    QCOMPARE(original, QByteArray("shared-token-9876"));
+    ExtensionSecrets::wipe(original);
+    QVERIFY(original.isEmpty());
+
+    // 3. Passphrase stores bytes in locked Sensitive storage and wipes owned QString cleanly.
+    QString ownedPass = QString::fromUtf8("vault-pass-42");
+    QVERIFY(ownedPass.isDetached());
+    const auto value = ExtensionSecrets::passphrase(std::move(ownedPass));
+    QVERIFY(value != nullptr);
+    QCOMPARE(value->bytes, QByteArray("vault-pass-42"));
+
+    // 4. DeleteIfEqual on SessionMemory returns Unsupported instead of crashing.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    ExtensionSecrets secrets({dir.path()}, dir.path(), ExtensionSecretBackend::SessionMemory);
+    std::optional<ExtensionSecrets::Result> observed;
+    secrets.request(QStringLiteral("example.ext"), QByteArray("fp"), QStringLiteral("conn"),
+                    QStringLiteral("slot"), ExtensionSecrets::Operation::DeleteIfEqual,
+                    QByteArray("val"), QDeadlineTimer(1000), [] { return true; },
+                    [&](ExtensionSecrets::Result r, QByteArrayView) { observed = r; });
+    QVERIFY(observed.has_value());
+    QCOMPARE(*observed, ExtensionSecrets::Result::Unsupported);
 }
 
 QTEST_GUILESS_MAIN(ExtensionHostTest)

@@ -3,13 +3,62 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QFile>
 #include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <filesystem>
+#ifdef Q_OS_UNIX
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <linux/openat2.h>
+#include <sys/syscall.h>
+#endif
+#endif
 
 namespace {
 constexpr qint64 kLeaseSafetyMarginMs = 30000;
+
+bool confinedRegularLocalFile(const QString &localPath, const QStringList &allowedRoots)
+{
+    if (localPath.isEmpty() || !QDir::isAbsolutePath(localPath) || allowedRoots.isEmpty())
+        return false;
+    std::error_code ec;
+    const auto targetPath = std::filesystem::path(QFile::encodeName(localPath).constData());
+    const auto canonicalTarget = std::filesystem::canonical(targetPath, ec);
+    if (ec) return false;
+    for (const QString &root : allowedRoots) {
+        if (root.isEmpty()) continue;
+        std::error_code rootEc;
+        const auto canonicalRoot = std::filesystem::canonical(
+            std::filesystem::path(QFile::encodeName(root).constData()), rootEc);
+        if (rootEc) continue;
+        const auto rel = canonicalTarget.lexically_relative(canonicalRoot);
+        if (rel.empty() || rel.is_absolute()) continue;
+        const std::string relStr = rel.string();
+        if (relStr == "." || relStr == ".." || relStr.starts_with("../")) continue;
+#ifdef __linux__
+        const int rootFd = ::open(canonicalRoot.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (rootFd < 0) continue;
+        const open_how how{O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0,
+            RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
+        const int fileFd = static_cast<int>(::syscall(SYS_openat2, rootFd, relStr.c_str(), &how, sizeof how));
+        ::close(rootFd);
+        if (fileFd < 0) continue;
+        struct stat st{};
+        const bool isReg = ::fstat(fileFd, &st) == 0 && S_ISREG(st.st_mode);
+        ::close(fileFd);
+        if (isReg) return true;
+#else
+        std::error_code statusEc;
+        if (std::filesystem::is_regular_file(canonicalTarget, statusEc) && !statusEc) return true;
+#endif
+    }
+    return false;
+}
 
 std::optional<StreamRepresentation> parseRepresentation(const QJsonObject &handle)
 {
@@ -297,10 +346,13 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
                 url.setHost(QStringLiteral("127.0.0.1"));
             QHostAddress address;
             const bool loopback = address.setAddress(url.host()) && address.isLoopback();
+            const bool localAllowed = url.isLocalFile() && QDir::isAbsolutePath(url.toLocalFile())
+                && (url.host().isEmpty() || url.host() == QStringLiteral("localhost"))
+                && m_hooks.allowedLocalRoots
+                && confinedRegularLocalFile(url.toLocalFile(), m_hooks.allowedLocalRoots(extensionId));
             const bool allowed = url.scheme() == QStringLiteral("https")
                 || (url.scheme() == QStringLiteral("http") && loopback)
-                || (url.isLocalFile() && QDir::isAbsolutePath(url.toLocalFile())
-                    && (url.host().isEmpty() || url.host() == QStringLiteral("localhost")));
+                || localAllowed;
             const bool kindOk = deliveryKind.isEmpty() || deliveryKind == QStringLiteral("direct")
                 || (deliveryKind == QStringLiteral("loopback-gateway") && loopback
                     && url.scheme() == QStringLiteral("http"));

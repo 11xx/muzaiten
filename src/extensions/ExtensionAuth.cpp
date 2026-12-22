@@ -1,4 +1,6 @@
 #include "extensions/ExtensionAuth.h"
+#include "extensions/ExtensionSecrets.h"
+#include <sodium.h>
 
 #include <QHostAddress>
 #include <QJsonArray>
@@ -160,19 +162,24 @@ private:
 
     void read(QTcpSocket *socket)
     {
-        const auto bytes = socket->peek(maxHttpBytes);
+        QByteArray bytes = socket->peek(maxHttpBytes);
         const auto end = bytes.indexOf("\r\n\r\n");
-        if (end < 0 && bytes.size() < maxHttpBytes) return;
+        if (end < 0 && bytes.size() < maxHttpBytes) {
+            ExtensionSecrets::wipe(bytes);
+            return;
+        }
         socket->read(bytes.size());
         const auto startLine = bytes.left(bytes.indexOf("\r\n")).split(' ');
         if (!armed() || m_expiry.hasExpired() || end < 0 || end + 4 != bytes.size() || startLine.size() != 3 || startLine[0] != "GET"
             || (startLine[2] != "HTTP/1.1" && startLine[2] != "HTTP/1.0")) {
+            ExtensionSecrets::wipe(bytes);
             reply(socket, false);
             return;
         }
         const auto target = startLine[1];
         const auto url = QUrl::fromEncoded(target, QUrl::StrictMode);
         if (target.indexOf('?') != m_path.size() || !target.startsWith(m_path) || !url.isValid() || url.hasFragment()) {
+            ExtensionSecrets::wipe(bytes);
             reply(socket, false);
             return;
         }
@@ -183,7 +190,18 @@ private:
         const bool denied = codes.isEmpty() && errors.size() == 1 && !errors.first().isEmpty();
         const bool succeeded = errors.isEmpty() && codes.size() == 1
             && !bounded({{QStringLiteral("code"), codes.first()}}, QStringLiteral("code"), 2048).isEmpty();
-        if (states.size() != 1 || states.first() != m_state || (!denied && !succeeded)) {
+        bool stateMatches = false;
+        if (states.size() == 1) {
+            QByteArray gotState = states.first().toUtf8();
+            QByteArray expectedState = m_state.toUtf8();
+            stateMatches = gotState.size() == expectedState.size() && !expectedState.isEmpty()
+                && sodium_memcmp(gotState.constData(), expectedState.constData(),
+                                 static_cast<size_t>(expectedState.size())) == 0;
+            ExtensionSecrets::wipe(gotState);
+            ExtensionSecrets::wipe(expectedState);
+        }
+        ExtensionSecrets::wipe(bytes);
+        if (!stateMatches || (!denied && !succeeded)) {
             reply(socket, false);
             return;
         }

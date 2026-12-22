@@ -262,6 +262,14 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
               return beginRead(source, speculative);
           },
           .endRead = [this](const QString &id, quint64 reservation) { endRead(id, reservation); },
+          .allowedLocalRoots = [this](const QString &id) -> QStringList {
+              if (!find(id)) return {};
+              return {
+                  QDir(paths.dataRoot).filePath(id),
+                  QDir(paths.stateRoot).filePath(id),
+                  QDir(paths.cacheRoot).filePath(id),
+              };
+          },
       })
 {
     qRegisterMetaType<std::shared_ptr<const ServiceRoutingTable>>("std::shared_ptr<const ServiceRoutingTable>");
@@ -798,7 +806,25 @@ void ExtensionHost::Impl::verifyApprovals()
     if (approvedPaths.isEmpty()) return;
     StartupTiming::mark("approval_checks_scheduled");
     ++approvalRunning;
-    using Results = QMap<QString, ExtensionManifest>;
+    struct ApprovalCheckInput {
+        QString path;
+        QJsonObject release;
+        bool checkManaged = false;
+    };
+    struct ApprovalCheckOutput {
+        ExtensionManifest manifest;
+        bool managedTampered = false;
+    };
+    QMap<QString, ApprovalCheckInput> inputs;
+    const auto pathsById = std::exchange(approvedPaths, {});
+    for (const auto &[id, path] : pathsById.asKeyValueRange()) {
+        const auto release = releases.records().value(id).toObject();
+        const bool checkManaged = !release.isEmpty()
+            && path == releases.manifest(id, release)
+            && !release.contains("probation") && !release.contains("restore_approval");
+        inputs.insert(id, ApprovalCheckInput{path, release, checkManaged});
+    }
+    using Results = QMap<QString, ApprovalCheckOutput>;
     auto *watch = new QFutureWatcher<Results>(q);
     QObject::connect(watch, &QFutureWatcher<Results>::finished, q, [this, watch] {
         watch->deleteLater();
@@ -808,8 +834,9 @@ void ExtensionHost::Impl::verifyApprovals()
             return;
         }
         auto results = watch->result();
-        for (auto [id, manifest] : results.asKeyValueRange()) {
+        for (auto [id, output] : results.asKeyValueRange()) {
             auto &entry = entries.at(id);
+            auto &manifest = output.manifest;
             if (manifest.status.id != id) {
                 entry.manifest.valid = false;
                 entry.manifest.status.state = ExtensionStatus::State::Refused;
@@ -830,12 +857,7 @@ void ExtensionHost::Impl::verifyApprovals()
             entry.enabled = entry.approval.enabled && entry.manifest.valid;
             auto &status = entry.manifest.status;
             status.granted = grantFor(entry.manifest, entry.approval);
-            const auto release = releases.records().value(id).toObject();
-            const bool managedTampered = !release.isEmpty() && entry.manifest.valid
-                && entry.manifest.path == releases.manifest(id, release)
-                && !release.contains("probation") && !release.contains("restore_approval")
-                && !releases.verifyManagedFiles(id, release);
-            if (managedTampered) {
+            if (output.managedTampered) {
                 status.granted.clear();
                 status.state = ExtensionStatus::State::NeedsApproval;
                 status.message = u"Managed files changed. Install a verified release again."_s;
@@ -850,10 +872,14 @@ void ExtensionHost::Impl::verifyApprovals()
         emit q->extensionsChanged();
         loadConnections();
     });
-    watch->setFuture(QtConcurrent::run([pathsById = std::exchange(approvedPaths, {})] {
+    watch->setFuture(QtConcurrent::run([inputs = std::move(inputs), managedRoot = paths.managedRoot] {
         Results results;
-        for (const auto &[id, path] : pathsById.asKeyValueRange())
-            results.insert(id, ExtensionManifestReader::read(path));
+        for (const auto &[id, input] : inputs.asKeyValueRange()) {
+            auto manifest = ExtensionManifestReader::read(input.path);
+            const bool tampered = manifest.valid && input.checkManaged
+                && !ExtensionReleaseStore::verifyManagedFilesInRoot(managedRoot, id, input.release);
+            results.insert(id, ApprovalCheckOutput{std::move(manifest), tampered});
+        }
         return results;
     }));
 }
@@ -1043,9 +1069,22 @@ void ExtensionHost::Impl::failPendingScoped(Entry &entry, const QString &code, c
     syncMaintenanceTimer();
 }
 
+void ExtensionHost::Impl::failIdleMediaRequests(Entry &entry, const QString &code, const QString &message)
+{
+    entry.idleStopping = false;
+    auto waiting = std::exchange(entry.idleMediaRequests, {});
+    for (auto &req : waiting) {
+        if (!requests.remove(req.id)) continue;
+        QTimer::singleShot(0, q, [id = req.id, code, message, done = std::move(req.done)]() mutable {
+            if (done) done({id, 0, Async::Status::Failed, {}, {code, message}});
+        });
+    }
+}
+
 void ExtensionHost::Impl::replaceProcess(Entry &entry, const QString &failMessage)
 {
     failPendingScoped(entry, QStringLiteral("extension_unavailable"), failMessage);
+    failIdleMediaRequests(entry, QStringLiteral("extension_unavailable"), failMessage);
     failPendingTrackThumbs(entry.manifest.status.id);
     entry.artworkRoot.reset();
     entry.speculativeResolves.clear();
@@ -1411,9 +1450,12 @@ void ExtensionHost::Impl::requestSecret(Entry &entry, quint64 generation, Extens
     }
     QByteArray value;
     if (put) {
-        const auto text = params.value(QStringLiteral("value")).toString();
+        QString text = params.value(QStringLiteral("value")).toString();
         value = text.toUtf8();
-        if (value.isEmpty() || value.size() > ExtensionSecrets::maxValueBytes || secretText(value) != text) {
+        const bool validSecret = !value.isEmpty() && value.size() <= ExtensionSecrets::maxValueBytes
+            && secretText(value) == text;
+        ExtensionSecrets::wipe(text);
+        if (!validSecret) {
             ExtensionSecrets::wipe(value);
             reply({}, QStringLiteral("invalid_secret_request"));
             return;
@@ -1591,10 +1633,12 @@ void ExtensionHost::Impl::notified(const QString &id, quint64 generation, const 
     const bool scoped = data.contains(QStringLiteral("connection")) || data.contains(QStringLiteral("generation"));
     if (scoped && (!ref || ref != entry->binding || entry->removing)) return;
     if (name == QStringLiteral("status")) {
-        if (data.contains(QStringLiteral("account_label")))
-            entry->accountLabel = plainText(data.value(QStringLiteral("account_label")).toString()).left(120);
-        if (data.contains(QStringLiteral("account_handle")))
-            entry->accountHandle = plainText(data.value(QStringLiteral("account_handle")).toString()).left(120);
+        if (entry->binding && !entry->removing) {
+            if (data.contains(QStringLiteral("account_label")))
+                entry->accountLabel = plainText(data.value(QStringLiteral("account_label")).toString()).left(120);
+            if (data.contains(QStringLiteral("account_handle")))
+                entry->accountHandle = plainText(data.value(QStringLiteral("account_handle")).toString()).left(120);
+        }
         if (data.contains(QStringLiteral("account_avatar"))) {
             const auto nextAvatar = entry->binding
                 ? ExtensionArtworkDescriptor::parse(data.value(QStringLiteral("account_avatar")))
@@ -2584,6 +2628,7 @@ void ExtensionHost::Impl::beginShutdownStop()
         }
         entry.leases.clear();
         failPendingScoped(entry, QStringLiteral("extension_unavailable"), QStringLiteral("Extension host is shutting down"));
+        failIdleMediaRequests(entry, QStringLiteral("extension_unavailable"), QStringLiteral("Extension host is shutting down"));
         failPendingTrackThumbs(id);
         entry.artworkRoot.reset();
         clearLibraryCursors(entry);
@@ -2631,8 +2676,10 @@ void ExtensionHost::Impl::checkShutdown()
         shutdownExpired = true;
         emit q->notice(QStringLiteral("Extension shutdown exceeded its budget; retained reports will recover on restart"), 12000);
     }
-    if (outboxClosed && !running && secrets.idle() && artwork.isEmpty()
-        && !libraryRead && approvalRunning == 0) {
+    const bool hardTimeoutReached = shutdownExpired && outboxClosed && !running
+        && now() >= shutdownDeadline + 2000;
+    if ((outboxClosed && !running && secrets.idle() && artwork.isEmpty()
+         && !libraryRead && approvalRunning == 0) || hardTimeoutReached) {
         finishShutdown(!shutdownExpired && correlationsDrained && shutdownStorageClean);
     }
 }
@@ -3116,6 +3163,7 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
         }
         // Cancel every queued consumer for this extension.
         d->failPendingScoped(*entry, QStringLiteral("extension_unavailable"), QStringLiteral("Extension was disabled"));
+        d->failIdleMediaRequests(*entry, QStringLiteral("extension_unavailable"), QStringLiteral("Extension was disabled"));
         d->failPendingTrackThumbs(id);
         entry->artworkRoot.reset();
         for (const auto reqId : d->requests.keys()) {
@@ -3162,12 +3210,8 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
         d->scheduleWakes();
         return true;
     }
-    entry->enabled = enabled;
-    entry->manifest.status.state = enabled ? ExtensionStatus::State::Stopped : ExtensionStatus::State::Disabled;
-    if (!enabled && entry->process) entry->process->stop();
-    if (entry->updating) { d->error = QStringLiteral("An extension update is in progress"); return false; }
-    if (!enabled && (entry->manifest.status.outboxBacklog > 0 || entry->totalPendingWrites() > 0))
-        emit notice(QStringLiteral("Extension disabled; pending reports are retained"), 12000);
+    entry->enabled = true;
+    entry->manifest.status.state = ExtensionStatus::State::Stopped;
     emit extensionsChanged();
     if (!deferStart) {
         d->tick();

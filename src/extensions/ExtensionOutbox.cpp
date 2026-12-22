@@ -239,10 +239,19 @@ public:
     }
     bool pruneAcknowledged()
     {
+        const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - 7LL * 24 * 60 * 60 * 1000;
         QSqlQuery prune(db);
         prune.prepare(QStringLiteral("DELETE FROM events WHERE COALESCE(acked_ms,discarded_ms)<?"));
-        prune.addBindValue(QDateTime::currentMSecsSinceEpoch() - 7LL * 24 * 60 * 60 * 1000);
-        return prune.exec() && exec(QStringLiteral("DELETE FROM sessions WHERE ended=1 AND NOT EXISTS (SELECT 1 FROM events WHERE events.extension_id=sessions.extension_id AND events.session=sessions.session)"));
+        prune.addBindValue(cutoff);
+        if (!prune.exec()) return false;
+        if (!exec(QStringLiteral(
+                "DELETE FROM session_listens WHERE EXISTS ("
+                "SELECT 1 FROM sessions WHERE sessions.extension_id=session_listens.extension_id"
+                " AND sessions.session=session_listens.session AND sessions.ended=1"
+                " AND NOT EXISTS (SELECT 1 FROM events WHERE events.extension_id=sessions.extension_id"
+                " AND events.session=sessions.session))")))
+            return false;
+        return exec(QStringLiteral("DELETE FROM sessions WHERE ended=1 AND NOT EXISTS (SELECT 1 FROM events WHERE events.extension_id=sessions.extension_id AND events.session=sessions.session)"));
     }
     static QVariant optionalText(const QString &value) { return value.isEmpty() ? QVariant() : QVariant(value); }
     bool backlogs(QVector<ExtensionBacklog> &values, const QString &extension = {})
@@ -602,9 +611,19 @@ ExtensionOutbox::ExtensionOutbox(QString path, QObject *parent) : QObject(parent
 }
 ExtensionOutbox::~ExtensionOutbox()
 {
-    if (!m_closed) {
-        auto *worker = m_worker;
-        QMetaObject::invokeMethod(worker, [worker] { worker->close(); QThread::currentThread()->quit(); }, Qt::QueuedConnection);
+    if (m_thread) {
+        m_thread->disconnect(this);
+        if (!m_closed) {
+            m_closed = true;
+            auto *worker = m_worker;
+            QMetaObject::invokeMethod(worker, [worker] {
+                worker->close();
+                QThread::currentThread()->quit();
+            }, Qt::QueuedConnection);
+        }
+        if (m_thread->isRunning()) {
+            m_thread->wait(5000);
+        }
     }
 }
 void ExtensionOutbox::setMigrationTestHook(MigrationHook hook)
