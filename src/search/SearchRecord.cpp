@@ -1,7 +1,5 @@
 #include "search/SearchRecord.h"
 
-#include <QThread>
-
 #include <algorithm>
 #include <atomic>
 #include <system_error>
@@ -79,7 +77,8 @@ void foldRecordBatch(QVector<SearchRecord> &records, QHash<QString, QString> *po
     constexpr qsizetype kClaim = 32;
     constexpr qsizetype kMinPerThread = 128;
     const qsizetype count = records.size();
-    const qsizetype cores = std::clamp(QThread::idealThreadCount() - 1, 1, 12);
+    const int hwThreads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    const qsizetype cores = std::clamp(hwThreads - 1, 1, 12);
     const qsizetype workers = std::clamp<qsizetype>(count / kMinPerThread, 1, cores);
 
     SearchRecord *const data = records.data(); // detaches before any worker reads

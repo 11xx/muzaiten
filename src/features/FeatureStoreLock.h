@@ -2,11 +2,14 @@
 
 #include <QString>
 
-// Writer-lock identity for a feature store. Every spelling that reaches one
-// database file (directory or file symlinks, relative paths, and symlinks to a
-// store or directory that does not exist yet) takes the same QLockFile. Hard
-// links name one inode through two paths; they are not resolved and do not
-// share a lock.
+#include <cstdint>
+#include <string>
+
+// Writer-lock identity and POSIX RAII lockfile for a feature store (and other
+// local single-writer stores). Every spelling that reaches one database file
+// (directory or file symlinks, relative paths, and symlinks to a store or
+// directory that does not exist yet) takes the same lock path. Hard links name
+// one inode through two paths; they are not resolved and do not share a lock.
 namespace FeatureStoreLock {
 
 // Absolute path of the store with every symlink replaced by its target, whether
@@ -24,5 +27,43 @@ QString lockPath(const QString &storePath);
 // writer lock can exist before the first write creates the store. Returns false
 // when the path does not resolve or the directory cannot be created.
 bool prepareDirectory(const QString &storePath);
+
+// Exclusive advisory + O_CREAT|O_EXCL RAII file lock compatible with Qt's
+// Linux lockfile layout (PID / executable name / hostname + flock(LOCK_EX)).
+// Automatically recovers stale locks whose owner process died or released its
+// advisory flock.
+class FileLock final {
+public:
+    enum class Error {
+        None,
+        LockFailed,
+        PermissionError,
+        UnknownError,
+    };
+
+    explicit FileLock(const QString &path);
+    ~FileLock();
+
+    FileLock(const FileLock &) = delete;
+    FileLock &operator=(const FileLock &) = delete;
+
+    // Attempts to acquire the lock, retrying up to timeoutMs (0 = single probe).
+    bool tryLock(int timeoutMs = 0);
+    void unlock() noexcept;
+
+    [[nodiscard]] bool isLocked() const noexcept { return m_fd >= 0; }
+    [[nodiscard]] Error error() const noexcept { return m_error; }
+    [[nodiscard]] QString errorString() const;
+
+private:
+    bool tryCreateExclusive();
+    bool tryRemoveStale();
+
+    std::string m_path;
+    int m_fd = -1;
+    std::uint64_t m_dev = 0;
+    std::uint64_t m_ino = 0;
+    Error m_error = Error::None;
+};
 
 } // namespace FeatureStoreLock

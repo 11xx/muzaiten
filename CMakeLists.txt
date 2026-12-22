@@ -404,6 +404,7 @@ set(MUZAITEN_FEATURES_SOURCES
     src/features/QualityRank.cpp
     src/features/QueryEmbedding.cpp
     src/features/QueryVectorCache.cpp
+    src/features/Sha256Stream.cpp
     src/features/SongIdentity.cpp
     src/projections/FeaturesProjection.cpp
 )
@@ -863,7 +864,7 @@ set_source_files_properties(src/search/fold/FoldData.cpp PROPERTIES OBJECT_DEPEN
 add_library(muzaiten_search STATIC ${MUZAITEN_SEARCH_SOURCES} ${MUZAITEN_FOLD_GENERATED})
 muzaiten_configure_library(muzaiten_search)
 muzaiten_use_qt_pch(muzaiten_search)
-target_link_libraries(muzaiten_search PUBLIC muzaiten_core Qt6::Core)
+target_link_libraries(muzaiten_search PUBLIC muzaiten_core muzaiten_native Qt6::Core)
 
 add_library(muzaiten_sql STATIC ${MUZAITEN_SQL_SOURCES})
 muzaiten_configure_library(muzaiten_sql)
@@ -879,7 +880,7 @@ target_link_libraries(muzaiten_db PUBLIC muzaiten_core muzaiten_native muzaiten_
 add_library(muzaiten_features STATIC ${MUZAITEN_FEATURES_SOURCES})
 muzaiten_configure_library(muzaiten_features)
 muzaiten_use_qt_pch(muzaiten_features)
-target_link_libraries(muzaiten_features PUBLIC muzaiten_core muzaiten_native Qt6::Core PRIVATE muzaiten_sql)
+target_link_libraries(muzaiten_features PUBLIC muzaiten_core muzaiten_native Qt6::Core PRIVATE muzaiten_sql PkgConfig::SODIUM)
 
 add_library(muzaiten_audio_fingerprint STATIC src/features/AudioFingerprint.cpp)
 set_target_properties(muzaiten_audio_fingerprint PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -1165,6 +1166,7 @@ target_compile_options(muzaiten_dsp PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
     $<$<AND:$<CXX_COMPILER_ID:GNU,Clang>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:-O3>
 )
+muzaiten_require_qt_free(muzaiten_dsp "")
 
 target_link_libraries(muzaiten PRIVATE muzaiten_dsp)
 target_link_libraries(muzaiten_playback PRIVATE muzaiten_dsp)

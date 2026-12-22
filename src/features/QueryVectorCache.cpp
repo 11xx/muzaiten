@@ -2,14 +2,17 @@
 
 #include "app/AppPaths.h"
 #include "db/SqlUtil.h"
+#include "native/Fs.h"
 
-#include <QDateTime>
-#include <QDir>
-#include <QFileInfo>
 #include <QtEndian>
 
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <string>
 
 namespace {
 
@@ -51,12 +54,27 @@ QVector<float> vectorFromBlob(const QByteArray &blob, int dim)
     return vector;
 }
 
+QString currentUtcIso8601()
+{
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t secs = std::chrono::system_clock::to_time_t(now);
+    std::tm utc{};
+    ::gmtime_r(&secs, &utc);
+    char buf[32]{};
+    const int n = std::snprintf(
+        buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+        utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+        utc.tm_hour, utc.tm_min, utc.tm_sec);
+    return n > 0 ? QString::fromLatin1(buf, n) : QString{};
+}
+
 } // namespace
 
 QueryVectorCache::QueryVectorCache(const QString &databasePath)
 {
-    const QFileInfo info(databasePath);
-    if (!info.absoluteDir().exists() && !QDir().mkpath(info.absolutePath())) {
+    const std::filesystem::path dbFsPath = SqlUtil::fsPath(databasePath);
+    const std::filesystem::path parentDir = dbFsPath.parent_path();
+    if (!parentDir.empty() && !muzaiten::native::ensureDir(parentDir)) {
         return;
     }
 
@@ -103,7 +121,8 @@ bool QueryVectorCache::ensureSchema()
 
 QString QueryVectorCache::defaultPath()
 {
-    return QDir(AppPaths::cacheDir()).filePath(QStringLiteral("semantic-query.sqlite"));
+    const std::string p = (SqlUtil::fsPath(AppPaths::cacheDir()) / "semantic-query.sqlite").string();
+    return QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size()));
 }
 
 QString QueryVectorCache::normalizedQueryText(const QString &text)
@@ -148,7 +167,7 @@ QVector<float> QueryVectorCache::lookup(const Identity &identity, const QString 
     if (auto touch = m_db.prepare(
             "UPDATE query_vectors SET last_used_at = ?"
             " WHERE checkpoint_sha256 = ? AND feature_revision = ? AND query_text = ?;")) {
-        SqlUtil::bindText(*touch, 1, QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+        SqlUtil::bindText(*touch, 1, currentUtcIso8601());
         SqlUtil::bindText(*touch, 2, identity.checkpointSha256);
         SqlUtil::bindText(*touch, 3, identity.featureRevision);
         SqlUtil::bindText(*touch, 4, key);
@@ -167,7 +186,7 @@ bool QueryVectorCache::store(const Identity &identity, const QString &queryText,
         return false;
     }
 
-    const QString now = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    const QString now = currentUtcIso8601();
     auto stmt = m_db.prepare(
         "INSERT OR REPLACE INTO query_vectors"
         " (checkpoint_sha256, feature_revision, query_text, capability, model,"

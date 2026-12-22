@@ -4,22 +4,23 @@
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "domain/CoreStore.h"
+#include "native/Crypto.h"
 #include "projections/CatalogueCompiler.h"
 #include "runtime/CoreErrorClassify.h"
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
 #include "search/SearchSource.h"
 
-#include <QFile>
-#include <QFileInfo>
-#include <QMutexLocker>
 #include <QPointer>
 #include <QScopeGuard>
 #include <QThread>
-#include <QTimer>
-#include <QUuid>
+#include <QTimerEvent>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <unistd.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -27,6 +28,26 @@
 namespace Search {
 
 namespace {
+
+std::string encodePath(const QString &path)
+{
+    const QByteArray utf8 = path.toUtf8();
+    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+}
+
+bool pathExists(const QString &path)
+{
+    if (path.isEmpty()) return false;
+    std::error_code ec;
+    return std::filesystem::exists(std::filesystem::path(encodePath(path)), ec);
+}
+
+void removeFileQuietly(const QString &path)
+{
+    if (!path.isEmpty()) {
+        ::unlink(encodePath(path).c_str());
+    }
+}
 
 void trimMallocHeap()
 {
@@ -82,17 +103,17 @@ SearchWorker::SearchWorker(const StoreFile &dbPath, QObject *parent, CacheWriter
 
 SearchWorker::~SearchWorker()
 {
+    if (m_refreshTimerId != 0) {
+        killTimer(m_refreshTimerId);
+        m_refreshTimerId = 0;
+    }
     cancelSelectedBuild();
-    if (m_selectedBuildThread) {
-        m_selectedBuildThread->wait();
-        delete m_selectedBuildThread;
-        m_selectedBuildThread = nullptr;
+    if (m_selectedBuildThread.joinable()) {
+        m_selectedBuildThread.join();
     }
     cancelCacheWrite();
-    if (m_cacheThread) {
-        m_cacheThread->wait();
-        delete m_cacheThread;
-        m_cacheThread = nullptr;
+    if (m_cacheThread.joinable()) {
+        m_cacheThread.join();
     }
     m_coreReader.reset();
     closeSnapshot();
@@ -101,13 +122,13 @@ SearchWorker::~SearchWorker()
 
 void SearchWorker::setReadBudgets(SelectedSearchSource::Budgets budgets)
 {
-    QMutexLocker lock(&m_budgetMutex);
+    std::scoped_lock lock(m_budgetMutex);
     m_readBudgets = budgets;
 }
 
 SelectedSearchSource::Budgets SearchWorker::readBudgets() const
 {
-    QMutexLocker lock(&m_budgetMutex);
+    std::scoped_lock lock(m_budgetMutex);
     return m_readBudgets;
 }
 
@@ -144,7 +165,7 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
     // Open (or reuse) a DB connection on this worker thread.
     if (!m_db) {
         const QString connName = QStringLiteral("search-worker-%1")
-                                     .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+                                     .arg(QString::fromStdString(muzaiten::native::randomUuidV4()));
         m_db = new Database(connName);
         if (!m_db->open(m_dbPath.path())) {
             const QString err = m_db->lastError();
@@ -197,7 +218,7 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
         closeSnapshot();
         if (hadInFlightStream) {
             ++m_buildGeneration;
-            if (m_cacheThread || m_cacheWritePending) {
+            if (m_cacheThread.joinable() || m_cacheWritePending) {
                 cancelCacheWrite();
                 m_cacheWriteSignature = current;
                 m_cacheWritePending = true;
@@ -240,7 +261,7 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
     }
     const QString reason = forceRefresh ? QStringLiteral("forced-refresh")
         : haveDiskSignature ? IndexCache::mismatchReason(diskSignature, current)
-        : QFileInfo::exists(cachePath) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
+        : pathExists(cachePath) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
     emit cacheDecision(reason, current.contentRevision);
 
     if (!forceRefresh && cached.ok && cached.signature == current) {
@@ -287,13 +308,28 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
 
 void SearchWorker::scheduleRefresh(quint64 generation)
 {
-    const auto epoch = m_scopeEpoch.load();
-    QTimer::singleShot(150, this, [this, generation, epoch] {
-        if (m_buildGeneration == generation && m_scopeEpoch.load() == epoch
+    if (m_refreshTimerId != 0) {
+        killTimer(m_refreshTimerId);
+        m_refreshTimerId = 0;
+    }
+    m_refreshTimerGeneration = generation;
+    m_refreshTimerEpoch = m_scopeEpoch.load();
+    m_refreshTimerId = startTimer(150);
+}
+
+void SearchWorker::timerEvent(QTimerEvent *event)
+{
+    if (event != nullptr && event->timerId() == m_refreshTimerId) {
+        killTimer(m_refreshTimerId);
+        m_refreshTimerId = 0;
+        if (m_buildGeneration == m_refreshTimerGeneration
+            && m_scopeEpoch.load() == m_refreshTimerEpoch
             && !QThread::currentThread()->isInterruptionRequested()) {
             startBuild(false, true);
         }
-    });
+        return;
+    }
+    QObject::timerEvent(event);
 }
 
 CacheSignature SearchWorker::currentLiveSignature()
@@ -335,7 +371,7 @@ void SearchWorker::cancelSelectedBuild()
 
 void SearchWorker::startSelectedBuild(quint64 generation, const CacheSignature &target)
 {
-    if (m_selectedBuildThread) {
+    if (m_selectedBuildThread.joinable()) {
         if (m_selectedBuildCancelled) m_selectedBuildCancelled->store(true);
         m_selectedBuildPending = true;
         return;
@@ -347,38 +383,35 @@ void SearchWorker::startSelectedBuild(quint64 generation, const CacheSignature &
     m_selectedBuildSignature = target;
     m_pendingBuildRatings.clear();
     auto outcome = std::make_shared<SelectedBuildOutcome>();
-    m_selectedBuildThread = QThread::create(
+    m_selectedBuildThread = std::jthread(
         [dbPath = m_dbPath.path(), core = m_core, budgets = readBudgets(),
-         cancelled, outcome, this, epoch]() mutable {
+         cancelled, outcome, this, generation, epoch]() mutable {
             const auto isCancelled = [cancelled, this, epoch] {
                 return cancelled->load() || m_scopeEpoch.load() != epoch;
             };
             try {
-                if (isCancelled()) return;
-                const QString connName = QStringLiteral("search-build-%1")
-                    .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-                Database bgDb(connName);
-                if (!bgDb.openReadOnly(dbPath)) {
-                    outcome->error = Async::classifyStorageMessage(bgDb.lastError(), QStringLiteral("search_index"));
-                    return;
-                }
-                if (!bgDb.beginTransaction()) {
-                    outcome->error = Async::classifyStorageMessage(bgDb.lastError(), QStringLiteral("search_index"));
-                    return;
-                }
-                const auto rollback = qScopeGuard([&bgDb] { bgDb.rollbackTransaction(); });
-                auto compiled = muzaiten::projections::compileCatalogueProjection(
-                    bgDb, *core, budgets, isCancelled, /*writeProjectionFile=*/true);
-                outcome->signature = compiled.signature;
-                if (!outcome->signature.valid()) {
-                    outcome->error = Async::classifyStorageMessage(
-                        QStringLiteral("Selected search content revision is unavailable"), QStringLiteral("search_index"));
-                    return;
-                }
-                if (compiled.ok && !isCancelled()) {
-                    outcome->mapped = std::move(compiled.snapshot);
-                    outcome->records = std::move(compiled.fallbackRecords);
-                    outcome->ok = true;
+                if (!isCancelled()) {
+                    const QString connName = QStringLiteral("search-build-%1")
+                        .arg(QString::fromStdString(muzaiten::native::randomUuidV4()));
+                    Database bgDb(connName);
+                    if (!bgDb.openReadOnly(dbPath)) {
+                        outcome->error = Async::classifyStorageMessage(bgDb.lastError(), QStringLiteral("search_index"));
+                    } else if (!bgDb.beginTransaction()) {
+                        outcome->error = Async::classifyStorageMessage(bgDb.lastError(), QStringLiteral("search_index"));
+                    } else {
+                        const auto rollback = qScopeGuard([&bgDb] { bgDb.rollbackTransaction(); });
+                        auto compiled = muzaiten::projections::compileCatalogueProjection(
+                            bgDb, *core, budgets, isCancelled, /*writeProjectionFile=*/true);
+                        outcome->signature = compiled.signature;
+                        if (!outcome->signature.valid()) {
+                            outcome->error = Async::classifyStorageMessage(
+                                QStringLiteral("Selected search content revision is unavailable"), QStringLiteral("search_index"));
+                        } else if (compiled.ok && !isCancelled()) {
+                            outcome->mapped = std::move(compiled.snapshot);
+                            outcome->records = std::move(compiled.fallbackRecords);
+                            outcome->ok = true;
+                        }
+                    }
                 }
             } catch (const AsyncStoreRejection &error) {
                 if (!isCancelled() && error.error().kind != Async::ErrorKind::Cancelled) outcome->error = error.error();
@@ -391,66 +424,64 @@ void SearchWorker::startSelectedBuild(quint64 generation, const CacheSignature &
                 }
             }
             trimMallocHeap();
-        });
-    connect(m_selectedBuildThread, &QThread::finished, this,
-            [this, generation, epoch, cancelled, outcome] {
-        m_selectedBuildThread->wait();
-        delete m_selectedBuildThread;
-        m_selectedBuildThread = nullptr;
-        m_selectedBuildCancelled.reset();
-        m_selectedBuildSignature = {};
-        const bool wasPending = m_selectedBuildPending;
-        const bool pendingForce = m_selectedBuildPendingForce;
-        m_selectedBuildPending = false;
-        m_selectedBuildPendingForce = false;
+            QMetaObject::invokeMethod(this, [this, generation, epoch, cancelled, outcome]() {
+                if (m_selectedBuildThread.joinable()) {
+                    m_selectedBuildThread.join();
+                }
+                m_selectedBuildCancelled.reset();
+                m_selectedBuildSignature = {};
+                const bool wasPending = m_selectedBuildPending;
+                const bool pendingForce = m_selectedBuildPendingForce;
+                m_selectedBuildPending = false;
+                m_selectedBuildPendingForce = false;
 
-        const bool superseded = cancelled->load() || generation != m_buildGeneration
-            || epoch != m_scopeEpoch.load() || QThread::currentThread()->isInterruptionRequested();
-        if (!superseded) {
-            if (outcome->ok) {
-                const bool hadIndex = !m_index.isEmpty() && m_installedSignature.valid();
-                if (outcome->mapped) {
-                    m_index.attachMapped(std::move(outcome->mapped));
+                const bool superseded = cancelled->load() || generation != m_buildGeneration
+                    || epoch != m_scopeEpoch.load() || QThread::currentThread()->isInterruptionRequested();
+                if (!superseded) {
+                    if (outcome->ok) {
+                        const bool hadIndex = !m_index.isEmpty() && m_installedSignature.valid();
+                        if (outcome->mapped) {
+                            m_index.attachMapped(std::move(outcome->mapped));
+                        } else {
+                            m_index.build(std::move(outcome->records));
+                        }
+                        m_installedSignature = outcome->signature;
+                        m_cacheDirty = false;
+                        m_lastBuildFailed = false;
+                        for (const auto &patch : m_pendingBuildRatings) {
+                            if (m_index.updateTrackRating(patch.path, patch.rating0To100, patch.recordingSubject))
+                                m_cacheDirty = true;
+                        }
+                        m_pendingBuildRatings.clear();
+                        if (hadIndex) emit indexRefreshed(m_index.size());
+                        else emit indexLoaded(m_index.size());
+
+                        const auto live = currentLiveSignature();
+                        if (live == outcome->signature) {
+                            m_cacheDirty = false;
+                            m_cacheWriteSignature = outcome->signature;
+                            m_cacheWritePending = true;
+                            startCacheWrite();
+                        } else if (live.valid() && live != outcome->signature && !wasPending) {
+                            scheduleRefresh(generation);
+                        }
+                    } else if (outcome->error.has_value()) {
+                        m_pendingBuildRatings.clear();
+                        m_lastBuildFailed = true;
+                        emitBuildError(*outcome->error);
+                    }
                 } else {
-                    m_index.build(std::move(outcome->records));
+                    m_pendingBuildRatings.clear();
                 }
-                m_installedSignature = outcome->signature;
-                m_cacheDirty = false;
-                m_lastBuildFailed = false;
-                for (const auto &patch : m_pendingBuildRatings) {
-                    if (m_index.updateTrackRating(patch.path, patch.rating0To100, patch.recordingSubject))
-                        m_cacheDirty = true;
+                outcome->mapped.reset();
+                outcome->records = QVector<SearchRecord>{};
+                trimMallocHeap();
+                if (wasPending && epoch == m_scopeEpoch.load()
+                    && !QThread::currentThread()->isInterruptionRequested()) {
+                    buildSelected(pendingForce);
                 }
-                m_pendingBuildRatings.clear();
-                if (hadIndex) emit indexRefreshed(m_index.size());
-                else emit indexLoaded(m_index.size());
-
-                const auto live = currentLiveSignature();
-                if (live == outcome->signature) {
-                    m_cacheDirty = false;
-                    m_cacheWriteSignature = outcome->signature;
-                    m_cacheWritePending = true;
-                    startCacheWrite();
-                } else if (live.valid() && live != outcome->signature && !wasPending) {
-                    scheduleRefresh(generation);
-                }
-            } else if (outcome->error.has_value()) {
-                m_pendingBuildRatings.clear();
-                m_lastBuildFailed = true;
-                emitBuildError(*outcome->error);
-            }
-        } else {
-            m_pendingBuildRatings.clear();
-        }
-        outcome->mapped.reset();
-        outcome->records = QVector<SearchRecord>{};
-        trimMallocHeap();
-        if (wasPending && epoch == m_scopeEpoch.load()
-            && !QThread::currentThread()->isInterruptionRequested()) {
-            buildSelected(pendingForce);
-        }
-    }, Qt::QueuedConnection);
-    m_selectedBuildThread->start();
+            }, Qt::QueuedConnection);
+        });
 }
 
 void SearchWorker::buildSelected(bool forceRefresh)
@@ -512,13 +543,13 @@ void SearchWorker::buildSelected(bool forceRefresh)
 
     if (cancelled()) return;
 
-    if (!forceRefresh && current == m_installedSignature && !m_selectedBuildThread && !m_selectedBuildPending) {
+    if (!forceRefresh && current == m_installedSignature && !m_selectedBuildThread.joinable() && !m_selectedBuildPending) {
         m_lastBuildFailed = false;
         emit cacheDecision(QStringLiteral("hit"), current.catalogueRevision);
         emit indexLoaded(m_index.size());
         return;
     }
-    if (!forceRefresh && m_selectedBuildThread && m_selectedBuildSignature == current && !m_selectedBuildPendingForce) {
+    if (!forceRefresh && m_selectedBuildThread.joinable() && m_selectedBuildSignature == current && !m_selectedBuildPendingForce) {
         return;
     }
 
@@ -533,7 +564,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
     // mismatching or corrupt header (e.g. a stale or tampered cache), do not
     // bypass it with an older catalogue.idx fast hit.
     bool legacyDisagrees = false;
-    if (!forceRefresh && QFileInfo::exists(path)) {
+    if (!forceRefresh && pathExists(path)) {
         CacheSignature legacySig;
         const bool headerOk = IndexCache::readHeaderSignature(path, &legacySig);
         legacyDisagrees = !headerOk || legacySig != current;
@@ -600,7 +631,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
 
     const QString reason = forceRefresh ? QStringLiteral("forced-refresh")
         : haveDiskSignature ? IndexCache::mismatchReason(diskSignature, current)
-        : QFileInfo::exists(path) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
+        : pathExists(path) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
     emit cacheDecision(reason, current.catalogueRevision);
 
     if (!forceRefresh && cached.ok && cached.signature == current) {
@@ -701,7 +732,7 @@ void SearchWorker::cancelCacheWrite()
 
 void SearchWorker::startCacheWrite()
 {
-    if (m_cacheThread || !m_cacheWritePending) return;
+    if (m_cacheThread.joinable() || !m_cacheWritePending) return;
     m_cacheWritePending = false;
     const quint64 generation = m_buildGeneration;
     const CacheSignature signature = m_cacheWriteSignature;
@@ -715,11 +746,11 @@ void SearchWorker::startCacheWrite()
         const QString catPath = m_core ? muzaiten::projections::catalogueProjectionPath(*m_core) : QString{};
         const QString stagedCatPath = catPath.isEmpty()
             ? QString{}
-            : catPath + QStringLiteral(".ratings-staged-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+            : catPath + QStringLiteral(".ratings-staged-") + QString::fromStdString(muzaiten::native::randomUuidV4());
         auto updatedMapped = std::make_shared<std::shared_ptr<const muzaiten::projections::CatalogueSnapshot>>();
-        m_cacheThread = QThread::create(
-            [path = scopedCachePath(m_core.get()), stagedCatPath, signature, mapped = std::move(mapped),
-             overrides = std::move(overrides), cancelled, prepared, updatedMapped, this, epoch]() mutable {
+        m_cacheThread = std::jthread(
+            [path = scopedCachePath(m_core.get()), catPath, stagedCatPath, signature, mapped = std::move(mapped),
+             overrides = std::move(overrides), cancelled, prepared, updatedMapped, this, generation, epoch]() mutable {
                 const auto isCancelled = [cancelled, this, epoch] {
                     return cancelled->load() || m_scopeEpoch.load() != epoch;
                 };
@@ -727,10 +758,10 @@ void SearchWorker::startCacheWrite()
                     if (mapped->writeUpdatedRatings(stagedCatPath, overrides, isCancelled)) {
                         *updatedMapped = muzaiten::projections::CatalogueSnapshot::open(stagedCatPath, mapped->stamp());
                         if (!*updatedMapped) {
-                            QFile::remove(stagedCatPath);
+                            removeFileQuietly(stagedCatPath);
                         }
                     } else {
-                        QFile::remove(stagedCatPath);
+                        removeFileQuietly(stagedCatPath);
                     }
                 }
                 if (!isCancelled()) {
@@ -747,97 +778,93 @@ void SearchWorker::startCacheWrite()
                 }
                 mapped.reset();
                 trimMallocHeap();
-            });
-        connect(m_cacheThread, &QThread::finished, this,
-                [this, generation, signature, cancelled, prepared, updatedMapped, catPath, stagedCatPath, epoch] {
-            m_cacheThread->wait();
-            delete m_cacheThread;
-            m_cacheThread = nullptr;
-            m_cacheCancelled.reset();
-            bool published = false;
-            bool catPromoted = false;
-            if (!cancelled->load() && generation == m_buildGeneration && epoch == m_scopeEpoch.load()
-                && !QThread::currentThread()->isInterruptionRequested()) {
-                const auto live = currentLiveSignature();
-                if (!live.valid()) {
-                    emitBuildError(Async::classifyStorageMessage(
-                        QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
-                } else if (live == signature) {
-                    if (*updatedMapped && !catPath.isEmpty() && !stagedCatPath.isEmpty()) {
-                        const QByteArray srcEnc = QFile::encodeName(stagedCatPath);
-                        const QByteArray dstEnc = QFile::encodeName(catPath);
-                        if (::rename(srcEnc.constData(), dstEnc.constData()) == 0) {
-                            catPromoted = true;
-                            // Preserve CatalogueDelta live radio flags: rating-only
-                            // rewrites do not persist flag edits.
-                            muzaiten::projections::CatalogueRegistry::publishCached(
-                                catPath, *updatedMapped, std::nullopt, /*clearDelta=*/false);
-                            if (m_index.isMapped() && m_installedSignature == signature) {
-                                // Keep any newer rating edits made while the write ran.
-                                const auto pendingOverrides = m_index.mappedRatingOverrides();
-                                m_index.attachMapped(*updatedMapped);
-                                for (auto it = pendingOverrides.cbegin(); it != pendingOverrides.cend(); ++it) {
-                                    const auto idx = static_cast<std::uint32_t>(it.key());
-                                    if (idx < (*updatedMapped)->trackCount()
-                                        && (*updatedMapped)->tracks()[idx].effectiveRating != it.value()) {
-                                        const auto p = (*updatedMapped)->qstring((*updatedMapped)->tracks()[idx].path);
-                                        m_index.updateTrackRating(p, it.value());
+                QMetaObject::invokeMethod(this, [this, generation, signature, cancelled, prepared, updatedMapped, catPath, stagedCatPath, epoch]() {
+                    if (m_cacheThread.joinable()) {
+                        m_cacheThread.join();
+                    }
+                    m_cacheCancelled.reset();
+                    bool published = false;
+                    bool catPromoted = false;
+                    if (!cancelled->load() && generation == m_buildGeneration && epoch == m_scopeEpoch.load()
+                        && !QThread::currentThread()->isInterruptionRequested()) {
+                        const auto live = currentLiveSignature();
+                        if (!live.valid()) {
+                            emitBuildError(Async::classifyStorageMessage(
+                                QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
+                        } else if (live == signature) {
+                            if (*updatedMapped && !catPath.isEmpty() && !stagedCatPath.isEmpty()) {
+                                const std::string srcEnc = encodePath(stagedCatPath);
+                                const std::string dstEnc = encodePath(catPath);
+                                if (::rename(srcEnc.c_str(), dstEnc.c_str()) == 0) {
+                                    catPromoted = true;
+                                    // Preserve CatalogueDelta live radio flags: rating-only
+                                    // rewrites do not persist flag edits.
+                                    muzaiten::projections::CatalogueRegistry::publishCached(
+                                        catPath, *updatedMapped, std::nullopt, /*clearDelta=*/false);
+                                    if (m_index.isMapped() && m_installedSignature == signature) {
+                                        // Keep any newer rating edits made while the write ran.
+                                        const auto pendingOverrides = m_index.mappedRatingOverrides();
+                                        m_index.attachMapped(*updatedMapped);
+                                        for (auto it = pendingOverrides.cbegin(); it != pendingOverrides.cend(); ++it) {
+                                            const auto idx = static_cast<std::uint32_t>(it.key());
+                                            if (idx < (*updatedMapped)->trackCount()
+                                                && (*updatedMapped)->tracks()[idx].effectiveRating != it.value()) {
+                                                const auto p = (*updatedMapped)->qstring((*updatedMapped)->tracks()[idx].path);
+                                                m_index.updateTrackRating(p, it.value());
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            if (*prepared) published = (*prepared)->publish();
+                        } else if (!m_cursor && !m_selectedBuildThread.joinable()) {
+                            scheduleRefresh(generation);
                         }
                     }
-                    if (*prepared) published = (*prepared)->publish();
-                } else if (!m_cursor && !m_selectedBuildThread) {
-                    scheduleRefresh(generation);
-                }
-            }
-            if (!catPromoted && !stagedCatPath.isEmpty()) {
-                QFile::remove(stagedCatPath);
-            }
-            updatedMapped->reset();
-            prepared->reset();
-            trimMallocHeap();
-            emit cacheWriteFinished(published);
-            startCacheWrite();
-        }, Qt::QueuedConnection);
-        m_cacheThread->start();
+                    if (!catPromoted && !stagedCatPath.isEmpty()) {
+                        removeFileQuietly(stagedCatPath);
+                    }
+                    updatedMapped->reset();
+                    prepared->reset();
+                    trimMallocHeap();
+                    emit cacheWriteFinished(published);
+                    startCacheWrite();
+                }, Qt::QueuedConnection);
+            });
         return;
     }
-    m_cacheThread = QThread::create(
+    m_cacheThread = std::jthread(
         [writer = m_cacheWriter, path = scopedCachePath(m_core.get()), signature,
-         records = m_index.records(), cancelled, prepared, this, epoch]() mutable {
+         records = m_index.records(), cancelled, prepared, this, generation, epoch]() mutable {
             *prepared = writer(path, signature, records, [cancelled, this, epoch] {
                 return cancelled->load() || m_scopeEpoch.load() != epoch;
             });
             records = QVector<SearchRecord>{};
             trimMallocHeap();
+            QMetaObject::invokeMethod(this, [this, generation, signature, cancelled, prepared, epoch]() {
+                if (m_cacheThread.joinable()) {
+                    m_cacheThread.join();
+                }
+                m_cacheCancelled.reset();
+                bool published = false;
+                if (!cancelled->load() && generation == m_buildGeneration && epoch == m_scopeEpoch.load()
+                    && !QThread::currentThread()->isInterruptionRequested()) {
+                    const auto live = currentLiveSignature();
+                    if (!live.valid()) {
+                        emitBuildError(Async::classifyStorageMessage(
+                            QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
+                    } else if (live == signature) {
+                        if (*prepared) published = (*prepared)->publish();
+                    } else if (!m_cursor && !m_selectedBuildThread.joinable()) {
+                        scheduleRefresh(generation);
+                    }
+                }
+                prepared->reset();
+                trimMallocHeap();
+                emit cacheWriteFinished(published);
+                startCacheWrite();
+            }, Qt::QueuedConnection);
         });
-    connect(m_cacheThread, &QThread::finished, this,
-            [this, generation, signature, cancelled, prepared, epoch] {
-        m_cacheThread->wait();
-        delete m_cacheThread;
-        m_cacheThread = nullptr;
-        m_cacheCancelled.reset();
-        bool published = false;
-        if (!cancelled->load() && generation == m_buildGeneration && epoch == m_scopeEpoch.load()
-            && !QThread::currentThread()->isInterruptionRequested()) {
-            const auto live = currentLiveSignature();
-            if (!live.valid()) {
-                emitBuildError(Async::classifyStorageMessage(
-                    QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
-            } else if (live == signature) {
-                if (*prepared) published = (*prepared)->publish();
-            } else if (!m_cursor && !m_selectedBuildThread) {
-                scheduleRefresh(generation);
-            }
-        }
-        prepared->reset();
-        trimMallocHeap();
-        emit cacheWriteFinished(published);
-        startCacheWrite();
-    }, Qt::QueuedConnection);
-    m_cacheThread->start();
 }
 
 void SearchWorker::clearIndex()
@@ -898,7 +925,7 @@ void SearchWorker::updateTrackRating(const QString &path, int rating0To100, cons
                                         rating0To100, true);
         }
     }
-    if (m_selectedBuildThread) {
+    if (m_selectedBuildThread.joinable()) {
         m_pendingBuildRatings.push_back({path, rating0To100, recordingSubject});
     }
     const bool changed = m_index.updateTrackRating(path, rating0To100, recordingSubject);
@@ -906,7 +933,7 @@ void SearchWorker::updateTrackRating(const QString &path, int rating0To100, cons
         m_cacheDirty = true;
         emit ratingsUpdated();
     }
-    if (persistCache && m_cacheDirty && m_installedSignature.valid() && !m_cursor && !m_selectedBuildThread) {
+    if (persistCache && m_cacheDirty && m_installedSignature.valid() && !m_cursor && !m_selectedBuildThread.joinable()) {
         m_cacheDirty = false;
         m_cacheWriteSignature = m_installedSignature;
         cancelCacheWrite();

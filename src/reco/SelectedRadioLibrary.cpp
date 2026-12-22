@@ -8,12 +8,12 @@
 #include "runtime/LocalCatalogue.h"
 #include "scanner/LibraryScanner.h"
 
-#include <QDir>
-#include <QFileInfo>
-#include <QUrl>
-
 #include <algorithm>
+#include <filesystem>
+#include <optional>
 #include <set>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -26,6 +26,94 @@ namespace {
 QString display(std::string_view value)
 {
     return value.empty() ? QString{} : QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+}
+
+std::string encodeUtf8(const QString &value)
+{
+    const QByteArray utf8 = value.toUtf8();
+    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+}
+
+bool isCleanAbsolutePath(QStringView path)
+{
+    if (path.isEmpty() || path.front() != u'/') {
+        return false;
+    }
+    if (path.size() == 1) {
+        return true;
+    }
+    if (path.back() == u'/') {
+        return false;
+    }
+    qsizetype i = 1;
+    while (i < path.size()) {
+        qsizetype next = path.indexOf(u'/', i);
+        if (next < 0) next = path.size();
+        const QStringView part = path.mid(i, next - i);
+        if (part.isEmpty() || part == u"." || part == u"..") {
+            return false;
+        }
+        i = next + 1;
+    }
+    return true;
+}
+
+int hexValue(char ch) noexcept
+{
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+std::optional<QString> parseLocalFileUrl(std::string_view locator)
+{
+    // Strict RFC 8089 file URI with empty host: "file:///..." or "file:/...".
+    if (locator.size() < 6) {
+        return std::nullopt;
+    }
+    auto lowerAscii = [](char c) -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
+    };
+    if (lowerAscii(locator[0]) != 'f' || lowerAscii(locator[1]) != 'i'
+        || lowerAscii(locator[2]) != 'l' || lowerAscii(locator[3]) != 'e'
+        || locator[4] != ':') {
+        return std::nullopt;
+    }
+    std::string_view rest = locator.substr(5);
+    if (rest.starts_with("//")) {
+        rest.remove_prefix(2);
+        // Empty authority requires the path to start immediately with '/'.
+        if (rest.empty() || rest.front() != '/') {
+            return std::nullopt;
+        }
+    } else if (!rest.starts_with("/")) {
+        return std::nullopt;
+    }
+
+    std::string decoded;
+    decoded.reserve(rest.size());
+    for (std::size_t i = 0; i < rest.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(rest[i]);
+        if (c < 0x20 || c == 0x7F || c == '?' || c == '#') {
+            return std::nullopt;
+        }
+        if (c == '%') {
+            if (i + 2 >= rest.size()) {
+                return std::nullopt;
+            }
+            const int hi = hexValue(rest[i + 1]);
+            const int lo = hexValue(rest[i + 2]);
+            if (hi < 0 || lo < 0) {
+                return std::nullopt;
+            }
+            decoded.push_back(static_cast<char>((hi << 4) | lo));
+            i += 2;
+        } else {
+            decoded.push_back(static_cast<char>(c));
+        }
+    }
+    return display(decoded);
 }
 
 QStringList splitUnitSeparated(std::string_view raw)
@@ -56,10 +144,11 @@ T integer(const Value &body, std::string_view key, T missing = 0)
 Track bridgeTrack(const Value &columns, const QString &path, std::string_view file)
 {
     const auto text = [&](std::string_view key) { return display(textMember(columns, key)); };
+    const std::filesystem::path fsPath(encodeUtf8(path));
     Track track;
     track.path = path;
-    track.filename = QFileInfo(path).fileName();
-    track.parentDir = QFileInfo(path).absolutePath();
+    track.filename = display(fsPath.filename().string());
+    track.parentDir = display(fsPath.parent_path().string());
     track.title = text("title");
     track.artistName = text("artist_name");
     track.albumArtistName = text("album_artist_name");
@@ -250,11 +339,11 @@ CoreResult<void> appendBridgedFiles(const CoreStore &core,
     const auto bridged = core.visitBridgedLocalFiles([&](std::string_view file, std::string_view locator,
         std::string_view recording, const Value &columns) {
         if (failure) return;
-        const auto url = QUrl::fromEncoded(QByteArrayView(locator.data(), locator.size()).toByteArray(), QUrl::StrictMode);
-        if (!url.isLocalFile() || !url.host().isEmpty()) return;
-        const auto path = url.toLocalFile();
+        const auto parsedPath = parseLocalFileUrl(locator);
+        if (!parsedPath) return;
+        const QString &path = *parsedPath;
         if (files.contains(path) || !LibraryScanner::isSupportedAudioFile(path) || !bridgeRowForPath(columns, path)) return;
-        const auto native = QFile::encodeName(path).toStdString();
+        const auto native = encodeUtf8(path);
         if (!inLibraryRoots(native, roots)) return;
         if (!preloadedAliases && !lazyAliases) {
             auto loaded = core.allRecordingAliases();
@@ -443,11 +532,11 @@ try {
 
 CoreResult<std::optional<File>> readFile(const CoreStore &core, const Database &config, const QString &path)
 try {
-    if (!path.startsWith(u'/') || path.contains(u'\0') || QDir::cleanPath(path) != path
+    if (!path.startsWith(u'/') || path.contains(u'\0') || !isCleanAbsolutePath(path)
         || !LibraryScanner::isSupportedAudioFile(path)) {
         return std::optional<File>{};
     }
-    const auto native = QFile::encodeName(path).toStdString();
+    const auto native = encodeUtf8(path);
     if (LocalCatalogue::representablePath(native) != path) {
         return std::optional<File>{};
     }
@@ -582,10 +671,10 @@ CoreResult<std::string> observedRecording(const CoreStore &core, const Track &tr
     const std::optional<std::vector<std::string>> &roots)
 {
     const auto &path = track.path;
-    if (!path.startsWith(u'/') || path.contains(u'\0') || QDir::cleanPath(path) != path
+    if (!path.startsWith(u'/') || path.contains(u'\0') || !isCleanAbsolutePath(path)
         || !LibraryScanner::isSupportedAudioFile(path))
         return std::string{};
-    const auto native = QFile::encodeName(path).toStdString();
+    const auto native = encodeUtf8(path);
     if (LocalCatalogue::representablePath(native) != path || !inLibraryRoots(native, roots)) return std::string{};
 
     auto recording = core.currentObservedRecordingForPath(native);

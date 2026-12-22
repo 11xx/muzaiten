@@ -1,15 +1,13 @@
 #include "reco/TrackScorer.h"
 
 #include "core/FoldKey.h"
-
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QJsonValue>
+#include "native/Json.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
+#include <string_view>
 
 namespace {
 
@@ -93,23 +91,25 @@ double crowdingScale(qsizetype seedGenreCount, qsizetype candidateGenreCount, do
                      / (static_cast<double>(seedGenreCount) * static_cast<double>(candidateGenreCount)));
 }
 
-bool assignNumber(const QJsonObject &object, const QString &key, double &target, double minimum,
+bool assignNumber(const muzaiten::native::Json &object, std::string_view key, double &target, double minimum,
                   double maximum = std::numeric_limits<double>::infinity(), QString *error = nullptr)
 {
-    const QJsonValue value = object.value(key);
-    if (value.isUndefined()) {
+    const muzaiten::native::Json *value = muzaiten::native::findField(object, key);
+    if (value == nullptr) {
         return true;
     }
-    if (!value.isDouble()) {
+    if (!value->is_number()) {
         if (error != nullptr) {
-            *error = QStringLiteral("%1 must be a number").arg(key);
+            *error = QStringLiteral("%1 must be a number")
+                         .arg(QString::fromUtf8(key.data(), static_cast<qsizetype>(key.size())));
         }
         return false;
     }
-    const double number = value.toDouble();
+    const double number = value->get<double>();
     if (!std::isfinite(number) || number < minimum || number > maximum) {
         if (error != nullptr) {
-            *error = QStringLiteral("%1 is outside its allowed range").arg(key);
+            *error = QStringLiteral("%1 is outside its allowed range")
+                         .arg(QString::fromUtf8(key.data(), static_cast<qsizetype>(key.size())));
         }
         return false;
     }
@@ -315,11 +315,12 @@ bool setWeightValue(Weights &weights, const QString &key, double value)
 
 QByteArray weightsToJson(const Weights &weights)
 {
-    QJsonObject object;
+    muzaiten::native::Json object = muzaiten::native::Json::object();
     for (const WeightEntry &entry : kWeightEntries) {
-        object.insert(QString::fromLatin1(entry.key), weights.*(entry.member));
+        object[entry.key] = weights.*(entry.member);
     }
-    return QJsonDocument(object).toJson(QJsonDocument::Compact);
+    const std::string dumped = muzaiten::native::dumpJson(object);
+    return QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size()));
 }
 
 Weights weightsFromJson(const QByteArray &json, QString *error)
@@ -332,29 +333,30 @@ Weights weightsFromJson(const QByteArray &json, QString *error)
         return weights;
     }
 
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(json, &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+    auto parsed = muzaiten::native::parseJson(
+        std::string_view(json.constData(), static_cast<std::size_t>(json.size())));
+    if (!parsed || !parsed->is_object()) {
         if (error != nullptr) {
-            *error = parseError.error != QJsonParseError::NoError
-                ? parseError.errorString()
+            *error = !parsed
+                ? QString::fromUtf8(parsed.error().data(), static_cast<qsizetype>(parsed.error().size()))
                 : QStringLiteral("radio scoring weights must be a JSON object");
         }
         return weights;
     }
 
-    const QJsonObject object = document.object();
-    for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
-        if (findWeightEntry(it.key()) == kWeightEntries.cend()) {
+    const muzaiten::native::Json &object = *parsed;
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        const QString key = QString::fromUtf8(it.key().data(), static_cast<qsizetype>(it.key().size()));
+        if (findWeightEntry(key) == kWeightEntries.cend()) {
             if (error != nullptr) {
-                *error = QStringLiteral("unknown radio scoring weight: %1").arg(it.key());
+                *error = QStringLiteral("unknown radio scoring weight: %1").arg(key);
             }
             return weights;
         }
     }
 
     for (const WeightEntry &entry : kWeightEntries) {
-        if (!assignNumber(object, QString::fromLatin1(entry.key), weights.*(entry.member),
+        if (!assignNumber(object, entry.key, weights.*(entry.member),
                           entry.minimum, entry.maximum, error)) {
             // Invalid input rejects the whole object: keys assigned before the
             // failing one must not leak through, callers treat error as all-or-nothing.

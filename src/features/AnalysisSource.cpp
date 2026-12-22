@@ -1,9 +1,8 @@
 #include "features/AnalysisSource.h"
 
 #include "core/StereoWave.h"
+#include "features/Sha256Stream.h"
 
-#include <QCryptographicHash>
-#include <QFile>
 #include <QScopeGuard>
 #include <QStringList>
 
@@ -65,14 +64,15 @@ bool versionMatchesPersisted(const QString &stored, const QString &live)
 
 std::optional<ScanReadWitness> observe(const QString &path)
 {
-    return scanPathWitness(QFile::encodeName(path).toStdString());
+    return scanPathWitness(path.toUtf8().toStdString());
 }
 
 QString contentKey(const QString &path, const ScanReadWitness &expected, qint64 &budget)
 {
     const auto size = expected.signature.size;
     if (size <= 0 || size > maxFileBytes || size > budget) return {};
-    const int fd = open(QFile::encodeName(path).constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    const QByteArray encodedPath = path.toUtf8();
+    const int fd = open(encodedPath.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return {};
     const QScopeGuard closeFd([fd] { close(fd); });
     const auto current = [fd] {
@@ -98,17 +98,17 @@ QString contentKey(const QString &path, const ScanReadWitness &expected, qint64 
     const quint64 offset = stereo ? stereo->offset : 0;
     quint64 remaining = stereo ? stereo->bytes : static_cast<quint64>(size);
     quint64 position = offset;
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    muzaiten::features::Sha256Stream hash;
     std::array<char, 64 * 1024> buffer;
     while (remaining) {
         const auto count = std::min<quint64>(remaining, buffer.size());
         if (!read(position, std::span(buffer).first(count))) return {};
-        hash.addData(QByteArrayView(buffer.data(), static_cast<qsizetype>(count)));
+        hash.update(buffer.data(), static_cast<std::size_t>(count));
         position += count;
         remaining -= count;
     }
     if (current() != expected || observe(path) != expected) return {};
-    const auto digest = QString::fromLatin1(hash.result().toHex());
+    const auto digest = QString::fromStdString(hash.finalizeHex());
     return stereo ? QStringLiteral("wave-stereo-pcm16/1:%1:%2:%3").arg(stereo->rate).arg(stereo->bytes / 4).arg(digest)
                   : QStringLiteral("file-sha256/1:") + digest;
 }

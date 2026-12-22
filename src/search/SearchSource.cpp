@@ -4,18 +4,17 @@
 #include "core/MetadataBlob.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
+#include "native/Crypto.h"
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/LocalCatalogue.h"
 #include "scanner/DirectoryExclusion.h"
 
-#include <QCryptographicHash>
 #include <QDataStream>
-#include <QDir>
-#include <QFile>
 #include <QHash>
 #include <QIODevice>
 #include <QScopeGuard>
 #include <algorithm>
+#include <filesystem>
 #include <stdexcept>
 #include <vector>
 #if defined(__GLIBC__)
@@ -64,7 +63,8 @@ CacheSignature buildSelectedSignature(const Database &profile, const CorePath &p
         AppPaths::dataDir(path.profilePaths(), false), 0);
     signature.coreGeneration = QString::fromStdString(revision->localGeneration);
     signature.coreWriterOrigin = QString::fromStdString(revision->writerOrigin);
-    signature.coreScopeDigest = QString::fromLatin1(QCryptographicHash::hash(scope, QCryptographicHash::Sha256).toHex());
+    signature.coreScopeDigest = QString::fromStdString(muzaiten::native::sha256Hex(
+        std::string_view(scope.constData(), static_cast<std::size_t>(scope.size()))));
     signature.catalogueRevision = revision->revision;
     if (outRoots) *outRoots = std::move(roots);
     if (outExcluded) *outExcluded = std::move(excluded);
@@ -281,8 +281,12 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
 QString scopedCachePath(const CorePath *path)
 {
     if (!path) return IndexCache::defaultPath();
-    return QDir(AppPaths::cacheDir(path->profilePaths(), true)).filePath(
-        QStringLiteral("search-index-%1.cache").arg(QString::fromStdString(path->generationId().text())));
+    const QByteArray dirUtf8 = AppPaths::cacheDir(path->profilePaths(), true).toUtf8();
+    const std::filesystem::path p = std::filesystem::path(
+        std::string(dirUtf8.constData(), static_cast<std::size_t>(dirUtf8.size())))
+        / ("search-index-" + path->generationId().text() + ".cache");
+    const std::string s = p.string();
+    return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
 }
 
 CacheSignature readSelectedSignature(const Database &profile, const CorePath &path, const CoreStore &core)

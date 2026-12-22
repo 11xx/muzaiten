@@ -2,28 +2,43 @@
 
 #include "app/AppPaths.h"
 #include "core/GenreTags.h"
+#include "features/FeatureStoreLock.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
 #include "reco/TrackScorer.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QLockFile>
-#include <QSaveFile>
 #include <QSet>
-#include <QStringDecoder>
-#include <QTemporaryFile>
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <filesystem>
+#include <set>
+#include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
+
+using muzaiten::native::Json;
+
+std::string toStdString(const QString &s)
+{
+    const QByteArray utf8 = s.toUtf8();
+    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+}
+
+QString toQString(std::string_view sv)
+{
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
 
 bool reject(QString *error, const QString &message)
 {
@@ -31,62 +46,65 @@ bool reject(QString *error, const QString &message)
     return false;
 }
 
-bool keys(const QJsonObject &object, const QSet<QString> &required,
-          const QSet<QString> &optional, QString *error)
+bool keys(const Json &object, const std::set<std::string> &required,
+          const std::set<std::string> &optional, QString *error)
 {
     for (auto it = object.begin(); it != object.end(); ++it) {
         if (!required.contains(it.key()) && !optional.contains(it.key())) {
-            return reject(error, QStringLiteral("Unknown taste profile key: %1.").arg(it.key()));
+            return reject(error, QStringLiteral("Unknown taste profile key: %1.").arg(toQString(it.key())));
         }
     }
-    for (const QString &key : required) {
+    for (const std::string &key : required) {
         if (!object.contains(key)) {
-            return reject(error, QStringLiteral("Missing taste profile key: %1.").arg(key));
+            return reject(error, QStringLiteral("Missing taste profile key: %1.").arg(toQString(key)));
         }
     }
     return true;
 }
 
-bool document(const QByteArray &bytes, QJsonObject *object, QString *error)
+bool document(const QByteArray &bytes, Json *object, QString *error)
 {
-    QStringDecoder decoder(QStringDecoder::Utf8);
-    const QString text = decoder(bytes);
-    Q_UNUSED(text);
-    QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(bytes, &parseError);
-    if (decoder.hasError() || parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+    const std::string_view raw(bytes.constData(), static_cast<std::size_t>(bytes.size()));
+    if (!muzaiten::native::isValidUtf8(raw)) {
+        return reject(error, QStringLiteral("Taste profile must be a complete UTF-8 JSON object."));
+    }
+    auto parsed = muzaiten::native::parseJson(raw, static_cast<std::size_t>(TasteProfiles::MaximumStoreBytes));
+    if (!parsed || !parsed->is_object()) {
         return reject(error, QStringLiteral("Taste profile must be a complete UTF-8 JSON object."));
     }
     // Decode key tokens so escaped spellings cannot bypass duplicate detection.
-    QList<QSet<QString>> stack;
-    for (qsizetype i = 0; i < bytes.size(); ++i) {
-        if (bytes.at(i) == '{') {
-            stack.append(QSet<QString>{});
-        } else if (bytes.at(i) == '}') {
-            stack.removeLast();
-        } else if (bytes.at(i) == '"') {
-            const qsizetype start = i++;
-            while (i < bytes.size() && bytes.at(i) != '"') {
-                if (bytes.at(i) == '\\') {
+    std::vector<std::set<std::string>> stack;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '{') {
+            stack.emplace_back();
+        } else if (raw[i] == '}') {
+            if (!stack.empty()) stack.pop_back();
+        } else if (raw[i] == '"') {
+            const std::size_t start = i++;
+            while (i < raw.size() && raw[i] != '"') {
+                if (raw[i] == '\\') {
                     ++i;
                 }
                 ++i;
             }
-            qsizetype next = i + 1;
-            while (next < bytes.size() && QByteArray(" \t\r\n").contains(bytes.at(next))) {
+            std::size_t next = i + 1;
+            while (next < raw.size() && (raw[next] == ' ' || raw[next] == '\t'
+                                         || raw[next] == '\r' || raw[next] == '\n')) {
                 ++next;
             }
-            if (next < bytes.size() && bytes.at(next) == ':' && !stack.isEmpty()) {
-                const QString key = QJsonDocument::fromJson("[" + bytes.mid(start, i - start + 1) + "]")
-                                        .array().first().toString();
-                if (stack.last().contains(key)) {
-                    return reject(error, QStringLiteral("Duplicate taste profile key: %1.").arg(key));
+            if (next < raw.size() && raw[next] == ':' && !stack.empty()) {
+                auto parsedKey = muzaiten::native::parseJson(raw.substr(start, i - start + 1));
+                const std::string key = (parsedKey && parsedKey->is_string())
+                    ? parsedKey->get<std::string>()
+                    : std::string{};
+                if (stack.back().contains(key)) {
+                    return reject(error, QStringLiteral("Duplicate taste profile key: %1.").arg(toQString(key)));
                 }
-                stack.last().insert(key);
+                stack.back().insert(key);
             }
         }
     }
-    *object = doc.object();
+    *object = std::move(*parsed);
     return true;
 }
 
@@ -110,15 +128,14 @@ bool genreLabel(const QString &label)
     return true;
 }
 
-bool shares(const QJsonValue &value, bool genres, QMap<QString, double> *result, QString *error)
+bool shares(const Json &value, bool genres, QMap<QString, double> *result, QString *error)
 {
-    if (!value.isObject() || value.toObject().size() > 256) {
+    if (!value.is_object() || value.size() > 256) {
         return reject(error, QStringLiteral("Taste shares must be an object with at most 256 buckets."));
     }
     double total = 0.0;
-    const QJsonObject object = value.toObject();
-    for (auto it = object.begin(); it != object.end(); ++it) {
-        const QString label = it.key();
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        const QString label = toQString(it.key());
         bool valid = genreLabel(label);
         if (!genres) {
             bool ok = false;
@@ -126,56 +143,130 @@ bool shares(const QJsonValue &value, bool genres, QMap<QString, double> *result,
             valid = ok && decade >= 1000 && decade <= 2990 && decade % 10 == 0
                 && label == QString::number(decade);
         }
-        const double share = it.value().toDouble();
-        if (!valid || !it.value().isDouble() || !std::isfinite(share) || share <= 0.0 || share > 1.0) {
+        const bool isNum = it.value().is_number();
+        const double share = isNum ? it.value().get<double>() : 0.0;
+        if (!valid || !isNum || !std::isfinite(share) || share <= 0.0 || share > 1.0) {
             return reject(error, QStringLiteral("Invalid taste share bucket."));
         }
         total += share;
         result->insert(label, share);
     }
-    if (!object.isEmpty() && std::abs(total - 1.0) > 0.000001) {
+    if (!value.empty() && std::abs(total - 1.0) > 0.000001) {
         return reject(error, QStringLiteral("Taste shares must sum to 1."));
     }
     return true;
 }
 
-QJsonObject objectFor(const TasteProfile &profile)
+Json jsonNumber(double value)
 {
-    QJsonObject genres;
+    if (std::isfinite(value) && std::trunc(value) == value
+        && value >= -9007199254740992.0 && value <= 9007199254740992.0) {
+        return static_cast<std::int64_t>(value);
+    }
+    return value;
+}
+
+Json objectFor(const TasteProfile &profile)
+{
+    Json genres = Json::object();
     for (auto it = profile.genres.begin(); it != profile.genres.end(); ++it) {
-        genres.insert(it.key(), it.value());
+        genres[toStdString(it.key())] = jsonNumber(it.value());
     }
-    QJsonObject features;
+    Json features = Json::object();
     for (auto it = profile.features.begin(); it != profile.features.end(); ++it) {
-        features.insert(it.key(), QJsonObject{{QStringLiteral("q25"), it->q25},
-                                             {QStringLiteral("q50"), it->q50},
-                                             {QStringLiteral("q75"), it->q75}});
+        features[toStdString(it.key())] = Json{
+            {"q25", jsonNumber(it->q25)},
+            {"q50", jsonNumber(it->q50)},
+            {"q75", jsonNumber(it->q75)},
+        };
     }
-    QJsonObject object{{QStringLiteral("format"), QStringLiteral("muzaiten-taste-profile")},
-                       {QStringLiteral("version"), 1}, {QStringLiteral("genres"), genres},
-                       {QStringLiteral("features"), features}};
+    Json object{
+        {"format", "muzaiten-taste-profile"},
+        {"version", 1},
+        {"genres", std::move(genres)},
+        {"features", std::move(features)},
+    };
     if (!profile.decades.isEmpty()) {
-        QJsonObject decades;
+        Json decades = Json::object();
         for (auto it = profile.decades.begin(); it != profile.decades.end(); ++it) {
-            decades.insert(it.key(), it.value());
+            decades[toStdString(it.key())] = jsonNumber(it.value());
         }
-        object.insert(QStringLiteral("decades"), decades);
+        object["decades"] = std::move(decades);
     }
     return object;
 }
 
+std::string serializeIndented(const Json &object)
+{
+    const std::string dumped = muzaiten::native::dumpJson(object, 4);
+    std::string out;
+    out.reserve(dumped.size() + 16);
+    std::size_t lineStart = 0;
+    while (lineStart < dumped.size()) {
+        const std::size_t nl = dumped.find('\n', lineStart);
+        const std::size_t lineEnd = nl == std::string::npos ? dumped.size() : nl;
+        const std::string_view line(dumped.data() + lineStart, lineEnd - lineStart);
+        std::size_t indent = 0;
+        while (indent < line.size() && line[indent] == ' ') {
+            ++indent;
+        }
+        if (line.ends_with(": {}")) {
+            out.append(line.substr(0, line.size() - 2));
+            out.append("{\n");
+            out.append(indent, ' ');
+            out.push_back('}');
+        } else if (line.ends_with(": {},")) {
+            out.append(line.substr(0, line.size() - 3));
+            out.append("{\n");
+            out.append(indent, ' ');
+            out.append("},");
+        } else {
+            out.append(line);
+        }
+        out.push_back('\n');
+        if (nl == std::string::npos) {
+            break;
+        }
+        lineStart = nl + 1;
+    }
+    return out;
+}
+
 bool readBytes(const QString &path, qsizetype maximum, QByteArray *bytes, QString *error)
 {
-    QFile file(path);
-    if (!QFileInfo(path).isFile() || !file.open(QIODevice::ReadOnly)) {
+    const std::string fsPath = toStdString(path);
+    const int fd = ::open(fsPath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
         return reject(error, QStringLiteral("Could not open local taste profile file."));
     }
-    if (file.size() > maximum) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return reject(error, QStringLiteral("Could not open local taste profile file."));
+    }
+    if (st.st_size > maximum) {
+        ::close(fd);
         return reject(error, QStringLiteral("Taste profile file exceeds its size limit."));
     }
-    *bytes = file.read(maximum + 1);
-    return file.error() == QFileDevice::NoError && bytes->size() <= maximum
-        ? true : reject(error, QStringLiteral("Could not read bounded taste profile file."));
+    bytes->clear();
+    char buf[8192];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            bytes->append(buf, static_cast<qsizetype>(n));
+            if (bytes->size() > maximum) {
+                ::close(fd);
+                return reject(error, QStringLiteral("Could not read bounded taste profile file."));
+            }
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        ::close(fd);
+        return reject(error, QStringLiteral("Could not read bounded taste profile file."));
+    }
+    ::close(fd);
+    return true;
 }
 
 bool rejectExisting(QString *error)
@@ -197,38 +288,90 @@ bool lacksHardLinks(int code)
     }
 }
 
+bool writeAllFd(int fd, const QByteArray &bytes) noexcept
+{
+    qsizetype offset = 0;
+    while (offset < bytes.size()) {
+        const ssize_t n = ::write(fd, bytes.constData() + offset, static_cast<std::size_t>(bytes.size() - offset));
+        if (n > 0) {
+            offset += static_cast<qsizetype>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return false;
+    }
+    return true;
+}
+
+bool fsyncFd(int fd) noexcept
+{
+    for (;;) {
+        if (::fsync(fd) == 0) return true;
+        if (errno == EINTR) continue;
+        return false;
+    }
+}
+
 // Creating the destination exclusively never replaces an existing entry. A
 // failure after creation leaves the entry in place: by then another process may
 // own the name, and unlinking it could remove that process's file.
 bool createExclusive(const QString &path, const QByteArray &bytes, QString *error)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
-        const QFileInfo target(path);
-        return target.exists() || target.isSymLink()
-            ? rejectExisting(error)
-            : reject(error, QStringLiteral("Could not write taste profile: %1.").arg(file.errorString()));
+    const std::string fsPath = toStdString(path);
+    const int fd = ::open(fsPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        const int err = errno;
+        if (err == EEXIST) {
+            return rejectExisting(error);
+        }
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(std::filesystem::path(fsPath), ec);
+        if (!ec && (std::filesystem::exists(st) || std::filesystem::is_symlink(st))) {
+            return rejectExisting(error);
+        }
+        return reject(error, QStringLiteral("Could not write taste profile: %1.")
+                                 .arg(QString::fromStdString(std::system_category().message(err))));
     }
-    if (file.write(bytes) != bytes.size() || !file.flush() || ::fsync(file.handle()) != 0) {
-        return reject(error, QStringLiteral("Could not write taste profile: %1.").arg(file.errorString()));
+    const bool ok = writeAllFd(fd, bytes) && fsyncFd(fd);
+    const int writeErr = errno;
+    const bool closed = ::close(fd) == 0;
+    const int closeErr = errno;
+    if (!ok || !closed) {
+        return reject(error, QStringLiteral("Could not write taste profile: %1.")
+                                 .arg(QString::fromStdString(std::system_category().message(!ok ? writeErr : closeErr))));
     }
     return true;
 }
 
 bool atomicWrite(const QString &path, const QByteArray &bytes, bool replace, QString *error)
 {
+    const std::string fsPath = toStdString(path);
     if (!replace) {
-        QTemporaryFile temporary(path + QStringLiteral(".XXXXXX"));
-        if (!temporary.open() || temporary.write(bytes) != bytes.size() || !temporary.flush()
-            || ::fsync(temporary.handle()) != 0) {
+        std::string tempPath;
+        int fd = -1;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            tempPath = fsPath + "." + muzaiten::native::randomHex(6);
+            fd = ::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd >= 0) break;
+            if (errno != EEXIST) break;
+        }
+        if (fd < 0) {
+            return reject(error, QStringLiteral("Could not prepare atomic taste profile write."));
+        }
+        const bool ok = writeAllFd(fd, bytes) && fsyncFd(fd);
+        const bool closed = ::close(fd) == 0;
+        if (!ok || !closed) {
+            ::unlink(tempPath.c_str());
             return reject(error, QStringLiteral("Could not prepare atomic taste profile write."));
         }
         // Linking the completed sibling file publishes atomically without
         // replacing a destination that appeared after the preview.
-        if (::link(QFile::encodeName(temporary.fileName()).constData(), QFile::encodeName(path).constData()) == 0) {
+        const int linked = ::link(tempPath.c_str(), fsPath.c_str());
+        const int code = errno;
+        ::unlink(tempPath.c_str());
+        if (linked == 0) {
             return true;
         }
-        const int code = errno;
         if (code == EEXIST) {
             return rejectExisting(error);
         }
@@ -238,10 +381,12 @@ bool atomicWrite(const QString &path, const QByteArray &bytes, bool replace, QSt
         return reject(error, QStringLiteral("Could not write taste profile: %1.")
                                  .arg(QString::fromStdString(std::system_category().message(code))));
     }
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly)
-        || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
-        || file.write(bytes) != bytes.size() || !file.commit()) {
+    const auto written = muzaiten::native::atomicWriteFile(
+        std::filesystem::path(fsPath),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(bytes.constData()),
+                                 static_cast<std::size_t>(bytes.size())),
+        0600);
+    if (!written) {
         return reject(error, QStringLiteral("Could not atomically write taste profile."));
     }
     return true;
@@ -294,17 +439,22 @@ bool saveSeeds(const QMap<QString, TasteProfile> &profiles, QString *error)
         return reject(error, QStringLiteral("At most %1 local taste seeds can be stored.")
                                  .arg(TasteProfiles::MaximumSeeds));
     }
-    QJsonArray entries;
+    Json entries = Json::array();
     for (auto it = profiles.begin(); it != profiles.end(); ++it) {
-        entries.append(QJsonObject{{QStringLiteral("name"), it.key()},
-                                   {QStringLiteral("profile"), objectFor(it.value())}});
+        entries.push_back(Json{
+            {"name", toStdString(it.key())},
+            {"profile", objectFor(it.value())},
+        });
     }
-    const QByteArray bytes = QJsonDocument(QJsonObject{
-        {QStringLiteral("format"), QStringLiteral("muzaiten-taste-seeds")},
-        {QStringLiteral("version"), 1}, {QStringLiteral("profiles"), entries}}).toJson();
-    if (bytes.size() > TasteProfiles::MaximumStoreBytes) {
+    const std::string dumped = serializeIndented(Json{
+        {"format", "muzaiten-taste-seeds"},
+        {"version", 1},
+        {"profiles", std::move(entries)},
+    });
+    if (static_cast<qsizetype>(dumped.size()) > TasteProfiles::MaximumStoreBytes) {
         return reject(error, QStringLiteral("Local taste seed store would exceed its size limit."));
     }
+    const QByteArray bytes(dumped.data(), static_cast<qsizetype>(dumped.size()));
     return atomicWrite(TasteProfiles::storagePath(), bytes, true, error);
 }
 
@@ -343,42 +493,36 @@ bool parse(const QByteArray &bytes, TasteProfile *profile, QString *error)
     if (bytes.size() > MaximumBytes) {
         return reject(error, QStringLiteral("Taste profile file exceeds 64 KiB."));
     }
-    QJsonObject object;
+    Json object;
     if (!document(bytes, &object, error)
-        || !keys(object, {QStringLiteral("format"), QStringLiteral("version"),
-                          QStringLiteral("genres"), QStringLiteral("features")},
-                         {QStringLiteral("decades")}, error)) {
+        || !keys(object, {"format", "version", "genres", "features"}, {"decades"}, error)) {
         return false;
     }
-    if (object.value(QStringLiteral("format")) != QJsonValue(QStringLiteral("muzaiten-taste-profile"))
-        || !object.value(QStringLiteral("version")).isDouble()
-        || object.value(QStringLiteral("version")).toDouble() != 1.0) {
+    const Json *versionVal = muzaiten::native::findField(object, "version");
+    if (muzaiten::native::getString(object, "format") != "muzaiten-taste-profile"
+        || versionVal == nullptr || !versionVal->is_number() || versionVal->get<double>() != 1.0) {
         return reject(error, QStringLiteral("Unsupported taste profile format or version; expected v1."));
     }
     TasteProfile parsed;
-    if (!shares(object.value(QStringLiteral("genres")), true, &parsed.genres, error)
-        || (object.contains(QStringLiteral("decades"))
-            && !shares(object.value(QStringLiteral("decades")), false, &parsed.decades, error))) {
+    if (!shares(object.at("genres"), true, &parsed.genres, error)
+        || (object.contains("decades") && !shares(object.at("decades"), false, &parsed.decades, error))) {
         return false;
     }
-    const QJsonValue features = object.value(QStringLiteral("features"));
-    if (!features.isObject()
-        || !keys(features.toObject(), {}, {QStringLiteral("tempo_bpm"), QStringLiteral("energy")}, error)) {
+    const Json &features = object.at("features");
+    if (!features.is_object() || !keys(features, {}, {"tempo_bpm", "energy"}, error)) {
         return reject(error, QStringLiteral("Taste features must contain only tempo_bpm and energy quartiles."));
     }
-    const QJsonObject featureObject = features.toObject();
-    for (auto it = featureObject.begin(); it != featureObject.end(); ++it) {
-        if (!it.value().isObject()
-            || !keys(it.value().toObject(), {QStringLiteral("q25"), QStringLiteral("q50"),
-                                            QStringLiteral("q75")}, {}, error)) {
+    for (auto it = features.begin(); it != features.end(); ++it) {
+        if (!it.value().is_object() || !keys(it.value(), {"q25", "q50", "q75"}, {}, error)) {
             return reject(error, QStringLiteral("Taste quartiles require exactly q25, q50 and q75."));
         }
         QVector<double> values;
-        for (const QString &key : {QStringLiteral("q25"), QStringLiteral("q50"), QStringLiteral("q75")}) {
-            const QJsonValue entry = it.value().toObject().value(key);
-            const double value = entry.toDouble();
-            const bool tempo = it.key() == QLatin1String("tempo_bpm");
-            if (!entry.isDouble() || !std::isfinite(value) || value < 0.0
+        const bool tempo = it.key() == "tempo_bpm";
+        for (const char *key : {"q25", "q50", "q75"}) {
+            const Json &entry = it.value().at(key);
+            const bool isNum = entry.is_number();
+            const double value = isNum ? entry.get<double>() : 0.0;
+            if (!isNum || !std::isfinite(value) || value < 0.0
                 || value > (tempo ? 1000.0 : 1.0) || (tempo && value == 0.0)) {
                 return reject(error, QStringLiteral("Invalid taste feature quartile."));
             }
@@ -387,13 +531,13 @@ bool parse(const QByteArray &bytes, TasteProfile *profile, QString *error)
         if (values[0] > values[1] || values[1] > values[2]) {
             return reject(error, QStringLiteral("Taste feature quartiles must be ordered."));
         }
-        parsed.features.insert(it.key(), {values[0], values[1], values[2]});
+        parsed.features.insert(toQString(it.key()), {values[0], values[1], values[2]});
     }
     if (parsed.genres.isEmpty() && parsed.features.isEmpty()) {
         return reject(error, QStringLiteral("Taste seed needs a supported genre or feature distribution."));
     }
     // Export and seed storage write objectFor(parsed); the bound applies to its serialization.
-    if (QJsonDocument(objectFor(parsed)).toJson().size() > MaximumBytes) {
+    if (static_cast<qsizetype>(serializeIndented(objectFor(parsed)).size()) > MaximumBytes) {
         return reject(error, QStringLiteral("Normalized taste profile exceeds 64 KiB."));
     }
     *profile = std::move(parsed);
@@ -407,7 +551,8 @@ bool encode(const TasteProfile &profile, QByteArray *bytes, QString *error)
             return reject(error, QStringLiteral("Invalid taste feature quartile."));
         }
     }
-    const QByteArray encoded = QJsonDocument(objectFor(profile)).toJson();
+    const std::string dumped = serializeIndented(objectFor(profile));
+    const QByteArray encoded(dumped.data(), static_cast<qsizetype>(dumped.size()));
     TasteProfile validated;
     if (!parse(encoded, &validated, error)) {
         return false;
@@ -418,7 +563,7 @@ bool encode(const TasteProfile &profile, QByteArray *bytes, QString *error)
 
 bool exceedsBound(const TasteProfile &profile)
 {
-    return QJsonDocument(objectFor(profile)).toJson().size() > MaximumBytes;
+    return static_cast<qsizetype>(serializeIndented(objectFor(profile)).size()) > MaximumBytes;
 }
 
 bool read(const QString &path, TasteProfile *profile, QString *error)
@@ -545,7 +690,9 @@ double similarity(const TasteProfile &profile, const TrackScorer::Candidate &can
 
 QString storagePath()
 {
-    return QDir(AppPaths::configDir()).filePath(QStringLiteral("radio-taste-seeds.json"));
+    const std::filesystem::path p = std::filesystem::path(toStdString(AppPaths::configDir()))
+        / "radio-taste-seeds.json";
+    return toQString(p.string());
 }
 
 bool load(QMap<QString, TasteProfile> *profiles, QString *error)
@@ -553,29 +700,35 @@ bool load(QMap<QString, TasteProfile> *profiles, QString *error)
     error->clear();
     QMap<QString, TasteProfile> loaded;
     const QString path = storagePath();
-    if (!QFileInfo::exists(path)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(std::filesystem::path(toStdString(path)), ec)) {
         profiles->clear();
         return true;
     }
     QByteArray bytes;
-    QJsonObject object;
+    Json object;
     if (!readBytes(path, TasteProfiles::MaximumStoreBytes, &bytes, error) || !document(bytes, &object, error)
-        || !keys(object, {QStringLiteral("format"), QStringLiteral("version"), QStringLiteral("profiles")}, {}, error)) {
+        || !keys(object, {"format", "version", "profiles"}, {}, error)) {
         return false;
     }
-    if (object.value(QStringLiteral("format")) != QJsonValue(QStringLiteral("muzaiten-taste-seeds"))
-        || object.value(QStringLiteral("version")) != QJsonValue(1)
-        || !object.value(QStringLiteral("profiles")).isArray()
-        || object.value(QStringLiteral("profiles")).toArray().size() > TasteProfiles::MaximumSeeds) {
+    const Json *versionVal = muzaiten::native::findField(object, "version");
+    const Json *profilesArr = muzaiten::native::getArray(object, "profiles");
+    if (muzaiten::native::getString(object, "format") != "muzaiten-taste-seeds"
+        || versionVal == nullptr || !versionVal->is_number() || versionVal->get<double>() != 1.0
+        || profilesArr == nullptr
+        || static_cast<int>(profilesArr->size()) > TasteProfiles::MaximumSeeds) {
         return reject(error, QStringLiteral("Invalid local taste seed store."));
     }
-    for (const QJsonValue &value : object.value(QStringLiteral("profiles")).toArray()) {
-        const QJsonObject entry = value.toObject();
-        const QString name = entry.value(QStringLiteral("name")).toString();
+    for (const Json &value : *profilesArr) {
+        if (!value.is_object() || !keys(value, {"name", "profile"}, {}, error)) {
+            return reject(error, QStringLiteral("Invalid or duplicate local taste seed."));
+        }
+        const QString name = toQString(muzaiten::native::getString(value, "name"));
+        const Json *profileObj = muzaiten::native::getObject(value, "profile");
         TasteProfile profile;
-        if (!value.isObject() || !keys(entry, {QStringLiteral("name"), QStringLiteral("profile")}, {}, error)
-            || !validName(name) || loaded.contains(name) || !entry.value(QStringLiteral("profile")).isObject()
-            || !parse(QJsonDocument(entry.value(QStringLiteral("profile")).toObject()).toJson(), &profile, error)) {
+        const std::string dumpedProfile = profileObj != nullptr ? serializeIndented(*profileObj) : std::string{};
+        if (!validName(name) || loaded.contains(name) || profileObj == nullptr
+            || !parse(QByteArray(dumpedProfile.data(), static_cast<qsizetype>(dumpedProfile.size())), &profile, error)) {
             return reject(error, QStringLiteral("Invalid or duplicate local taste seed."));
         }
         loaded.insert(name, profile);
@@ -593,8 +746,8 @@ bool importProfile(const QString &name, const TasteProfile &profile, bool replac
     if (!encode(profile, &bytes, error)) {
         return false;
     }
-    QLockFile lock(storagePath() + QStringLiteral(".lock"));
-    if (!dryRun && !lock.tryLock()) {
+    FeatureStoreLock::FileLock lock(storagePath() + QStringLiteral(".lock"));
+    if (!dryRun && !lock.tryLock(30'000)) {
         return reject(error, QStringLiteral("Taste seed store is busy."));
     }
     QMap<QString, TasteProfile> profiles;
@@ -613,8 +766,8 @@ bool importProfile(const QString &name, const TasteProfile &profile, bool replac
 
 bool remove(const QString &name, QString *error)
 {
-    QLockFile lock(storagePath() + QStringLiteral(".lock"));
-    if (!lock.tryLock()) {
+    FeatureStoreLock::FileLock lock(storagePath() + QStringLiteral(".lock"));
+    if (!lock.tryLock(30'000)) {
         return reject(error, QStringLiteral("Taste seed store is busy."));
     }
     QMap<QString, TasteProfile> profiles;

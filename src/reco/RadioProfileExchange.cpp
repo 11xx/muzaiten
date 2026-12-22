@@ -1,18 +1,36 @@
 #include "reco/RadioProfileExchange.h"
 
 #include "fs/FilePublish.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
 
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QSet>
-#include <QStringDecoder>
-
+#include <cerrno>
 #include <cmath>
+#include <filesystem>
+#include <set>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
+
+using muzaiten::native::Json;
+
+std::string toStdString(const QString &s)
+{
+    const QByteArray utf8 = s.toUtf8();
+    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+}
+
+QString toQString(std::string_view sv)
+{
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
 
 bool reject(QString *error, const QString &message)
 {
@@ -20,82 +38,89 @@ bool reject(QString *error, const QString &message)
     return false;
 }
 
-bool exactKeys(const QJsonObject &object, const QSet<QString> &keys, QString *error)
+bool exactKeys(const Json &object, const std::set<std::string> &keys, QString *error)
 {
     for (auto it = object.begin(); it != object.end(); ++it) {
         if (!keys.contains(it.key())) {
-            return reject(error, QStringLiteral("Unknown profile key: %1.").arg(it.key()));
+            return reject(error, QStringLiteral("Unknown profile key: %1.").arg(toQString(it.key())));
         }
     }
-    for (const QString &key : keys) {
+    for (const std::string &key : keys) {
         if (!object.contains(key)) {
-            return reject(error, QStringLiteral("Missing profile key: %1.").arg(key));
+            return reject(error, QStringLiteral("Missing profile key: %1.").arg(toQString(key)));
         }
     }
     return true;
 }
 
-// QJsonDocument accepts duplicate keys; exchange objects require unique keys.
-bool uniqueKeys(const QByteArray &bytes, QString *error)
+// JSON parsers silently collapse duplicate keys; exchange objects require unique keys.
+bool uniqueKeys(std::string_view bytes, QString *error)
 {
-    QList<QSet<QString>> objects;
-    for (qsizetype i = 0; i < bytes.size(); ++i) {
-        const char ch = bytes.at(i);
+    std::vector<std::set<std::string>> objects;
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        const char ch = bytes[i];
         if (ch == '{') {
-            objects.append(QSet<QString>{});
+            objects.emplace_back();
         } else if (ch == '}') {
-            objects.removeLast();
+            if (!objects.empty()) objects.pop_back();
         } else if (ch == '"') {
-            const qsizetype start = i++;
-            while (i < bytes.size() && bytes.at(i) != '"') {
-                if (bytes.at(i) == '\\') {
+            const std::size_t start = i++;
+            while (i < bytes.size() && bytes[i] != '"') {
+                if (bytes[i] == '\\') {
                     ++i;
                 }
                 ++i;
             }
-            qsizetype next = i + 1;
-            while (next < bytes.size() && (bytes.at(next) == ' ' || bytes.at(next) == '\t'
-                                         || bytes.at(next) == '\r' || bytes.at(next) == '\n')) {
+            std::size_t next = i + 1;
+            while (next < bytes.size() && (bytes[next] == ' ' || bytes[next] == '\t'
+                                           || bytes[next] == '\r' || bytes[next] == '\n')) {
                 ++next;
             }
-            if (next < bytes.size() && bytes.at(next) == ':' && !objects.isEmpty()) {
-                const QString key = QJsonDocument::fromJson("[" + bytes.mid(start, i - start + 1) + "]")
-                                        .array().first().toString();
-                if (objects.last().contains(key)) {
-                    return reject(error, QStringLiteral("Duplicate profile key: %1.").arg(key));
+            if (next < bytes.size() && bytes[next] == ':' && !objects.empty()) {
+                auto parsedKey = muzaiten::native::parseJson(bytes.substr(start, i - start + 1));
+                const std::string key = (parsedKey && parsedKey->is_string()) ? parsedKey->get<std::string>() : std::string{};
+                if (objects.back().contains(key)) {
+                    return reject(error, QStringLiteral("Duplicate profile key: %1.").arg(toQString(key)));
                 }
-                objects.last().insert(key);
+                objects.back().insert(key);
             }
         }
     }
     return true;
 }
 
-bool number(const QJsonObject &object, const QString &key, double minimum, double maximum,
+bool number(const Json &object, std::string_view key, double minimum, double maximum,
             double *value, QString *error)
 {
-    const QJsonValue entry = object.value(key);
-    const double parsed = entry.toDouble();
-    if (!entry.isDouble() || !std::isfinite(parsed) || parsed < minimum || parsed > maximum) {
-        return reject(error, QStringLiteral("Invalid profile value: %1.").arg(key));
+    const Json *entry = muzaiten::native::findField(object, key);
+    if (entry == nullptr || !entry->is_number()) {
+        return reject(error, QStringLiteral("Invalid profile value: %1.").arg(toQString(key)));
+    }
+    const double parsed = entry->get<double>();
+    if (!std::isfinite(parsed) || parsed < minimum || parsed > maximum) {
+        return reject(error, QStringLiteral("Invalid profile value: %1.").arg(toQString(key)));
     }
     *value = parsed;
     return true;
 }
 
-QJsonObject objectForProfile(const RadioProfile &profile)
+Json objectForProfile(const RadioProfile &profile)
 {
-    return {
-        {QStringLiteral("format"), QStringLiteral("muzaiten-radio-profile")},
-        {QStringLiteral("version"), 1},
-        {QStringLiteral("name"), profile.name},
-        {QStringLiteral("origin"), RadioProfileExchange::originName(profile.origin)},
-        {QStringLiteral("weights"), QJsonDocument::fromJson(TrackScorer::weightsToJson(profile.weights)).object()},
-        {QStringLiteral("sessionDecay"), QJsonObject{
-             {QStringLiteral("decayStartTrack"), profile.sessionDecay.decayStartTrack},
-             {QStringLiteral("decayCurve"), profile.sessionDecay.decayCurve},
-             {QStringLiteral("noveltyDecayFloor"), profile.sessionDecay.noveltyDecayFloor},
-             {QStringLiteral("ratingDecayFloor"), profile.sessionDecay.ratingDecayFloor}}},
+    const QByteArray wBytes = TrackScorer::weightsToJson(profile.weights);
+    auto wParsed = muzaiten::native::parseJson(
+        std::string_view(wBytes.constData(), static_cast<std::size_t>(wBytes.size())));
+    return Json{
+        {"format", "muzaiten-radio-profile"},
+        {"version", 1},
+        {"name", toStdString(profile.name)},
+        {"origin", toStdString(RadioProfileExchange::originName(profile.origin))},
+        {"weights", (wParsed && wParsed->is_object()) ? std::move(*wParsed) : Json::object()},
+        {"sessionDecay", Json{
+            {"decayStartTrack", profile.sessionDecay.decayStartTrack},
+            {"decayCurve", profile.sessionDecay.decayCurve},
+            {"noveltyDecayFloor", profile.sessionDecay.noveltyDecayFloor},
+            {"ratingDecayFloor", profile.sessionDecay.ratingDecayFloor},
+        }},
     };
 }
 
@@ -125,36 +150,32 @@ bool parse(const QByteArray &bytes, RadioProfile *profile, QString *error)
     if (bytes.size() > MaximumBytes) {
         return reject(error, QStringLiteral("Radio profile file exceeds 64 KiB."));
     }
-    QStringDecoder decoder(QStringDecoder::Utf8);
-    const QString text = decoder(bytes);
-    Q_UNUSED(text);
-    if (decoder.hasError()) {
+    const std::string_view raw(bytes.constData(), static_cast<std::size_t>(bytes.size()));
+    if (!muzaiten::native::isValidUtf8(raw)) {
         return reject(error, QStringLiteral("Radio profile file must be valid UTF-8."));
     }
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(bytes, &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+    const auto document = muzaiten::native::parseJson(raw, static_cast<std::size_t>(MaximumBytes));
+    if (!document || !document->is_object()) {
         return reject(error, QStringLiteral("Radio profile file must be a complete JSON object."));
     }
-    if (!uniqueKeys(bytes, error)) {
+    if (!uniqueKeys(raw, error)) {
         return false;
     }
-    const QJsonObject object = document.object();
-    if (!exactKeys(object, {QStringLiteral("format"), QStringLiteral("version"), QStringLiteral("name"),
-                           QStringLiteral("origin"), QStringLiteral("weights"), QStringLiteral("sessionDecay")}, error)) {
+    const Json &object = *document;
+    if (!exactKeys(object, {"format", "version", "name", "origin", "weights", "sessionDecay"}, error)) {
         return false;
     }
-    if (object.value(QStringLiteral("format")) != QJsonValue(QStringLiteral("muzaiten-radio-profile"))) {
+    if (muzaiten::native::getString(object, "format") != "muzaiten-radio-profile") {
         return reject(error, QStringLiteral("Unknown radio profile format."));
     }
-    const QJsonValue version = object.value(QStringLiteral("version"));
-    if (!version.isDouble() || version.toDouble() != 1.0) {
+    const Json *version = muzaiten::native::findField(object, "version");
+    if (version == nullptr || !version->is_number() || version->get<double>() != 1.0) {
         return reject(error, QStringLiteral("Unsupported radio profile version; expected 1."));
     }
     RadioProfile parsed;
-    const QJsonValue name = object.value(QStringLiteral("name"));
-    parsed.name = name.toString();
-    if (!name.isString() || parsed.name.isEmpty() || parsed.name != parsed.name.trimmed()
+    const Json *nameVal = muzaiten::native::findField(object, "name");
+    parsed.name = (nameVal && nameVal->is_string()) ? toQString(nameVal->get<std::string>()) : QString{};
+    if (nameVal == nullptr || !nameVal->is_string() || parsed.name.isEmpty() || parsed.name != parsed.name.trimmed()
         || parsed.name.size() > MaximumNameLength) {
         return reject(error, QStringLiteral("Profile name must be 1 to 200 characters without surrounding whitespace."));
     }
@@ -174,47 +195,47 @@ bool parse(const QByteArray &bytes, RadioProfile *profile, QString *error)
             return reject(error, QStringLiteral("Profile name contains an invalid character."));
         }
     }
-    const QString origin = object.value(QStringLiteral("origin")).toString();
-    if (origin == QLatin1String("manual")) {
+    const std::string origin = muzaiten::native::getString(object, "origin");
+    if (origin == "manual") {
         parsed.origin = RadioProfile::Origin::Manual;
-    } else if (origin == QLatin1String("learned")) {
+    } else if (origin == "learned") {
         parsed.origin = RadioProfile::Origin::Learned;
     } else {
         return reject(error, QStringLiteral("Profile origin must be manual or learned."));
     }
-    const QJsonValue weights = object.value(QStringLiteral("weights"));
-    QSet<QString> weightKeys;
+    const Json *weights = muzaiten::native::getObject(object, "weights");
+    std::set<std::string> weightKeys;
     for (const TrackScorer::WeightSpec &spec : TrackScorer::weightSpecs()) {
-        weightKeys.insert(spec.key);
+        weightKeys.insert(toStdString(spec.key));
     }
-    if (!weights.isObject() || !exactKeys(weights.toObject(), weightKeys, error)) {
+    if (weights == nullptr || !exactKeys(*weights, weightKeys, error)) {
         if (error->isEmpty()) {
             *error = QStringLiteral("Profile weights must be an object.");
         }
         return false;
     }
-    parsed.weights = TrackScorer::weightsFromJson(QJsonDocument(weights.toObject()).toJson(), error);
+    const std::string dumpedWeights = muzaiten::native::dumpJson(*weights);
+    parsed.weights = TrackScorer::weightsFromJson(
+        QByteArray(dumpedWeights.data(), static_cast<qsizetype>(dumpedWeights.size())), error);
     if (!error->isEmpty()) {
         return false;
     }
-    const QJsonValue decayValue = object.value(QStringLiteral("sessionDecay"));
-    const QJsonObject decay = decayValue.toObject();
-    if (!decayValue.isObject() || !exactKeys(decay, {QStringLiteral("decayStartTrack"), QStringLiteral("decayCurve"),
-                           QStringLiteral("noveltyDecayFloor"), QStringLiteral("ratingDecayFloor")}, error)) {
+    const Json *decay = muzaiten::native::getObject(object, "sessionDecay");
+    if (decay == nullptr || !exactKeys(*decay, {"decayStartTrack", "decayCurve", "noveltyDecayFloor", "ratingDecayFloor"}, error)) {
         if (error->isEmpty()) {
             *error = QStringLiteral("Profile session decay must be an object.");
         }
         return false;
     }
     double start = 0.0;
-    if (!number(decay, QStringLiteral("decayStartTrack"), 1.0, 1000.0, &start, error)
+    if (!number(*decay, "decayStartTrack", 1.0, 1000.0, &start, error)
         || std::floor(start) != start) {
         return reject(error, QStringLiteral("decayStartTrack must be an integer from 1 to 1000."));
     }
     parsed.sessionDecay.decayStartTrack = static_cast<int>(start);
-    if (!number(decay, QStringLiteral("decayCurve"), 0.0, 1.0, &parsed.sessionDecay.decayCurve, error)
-        || !number(decay, QStringLiteral("noveltyDecayFloor"), 0.0, 1.0, &parsed.sessionDecay.noveltyDecayFloor, error)
-        || !number(decay, QStringLiteral("ratingDecayFloor"), 0.0, 1.0, &parsed.sessionDecay.ratingDecayFloor, error)) {
+    if (!number(*decay, "decayCurve", 0.0, 1.0, &parsed.sessionDecay.decayCurve, error)
+        || !number(*decay, "noveltyDecayFloor", 0.0, 1.0, &parsed.sessionDecay.noveltyDecayFloor, error)
+        || !number(*decay, "ratingDecayFloor", 0.0, 1.0, &parsed.sessionDecay.ratingDecayFloor, error)) {
         return false;
     }
     *profile = std::move(parsed);
@@ -240,7 +261,8 @@ bool encode(const RadioProfile &profile, bool allowLearned, QByteArray *bytes, Q
             return reject(error, QStringLiteral("Invalid profile value: %1.").arg(spec.key));
         }
     }
-    const QByteArray encoded = QJsonDocument(objectForProfile(exported)).toJson(QJsonDocument::Indented);
+    const std::string dumped = muzaiten::native::dumpJson(objectForProfile(exported), 4) + "\n";
+    const QByteArray encoded(dumped.data(), static_cast<qsizetype>(dumped.size()));
     RadioProfile validated;
     if (!parse(encoded, &validated, error)) {
         return false;
@@ -252,17 +274,38 @@ bool encode(const RadioProfile &profile, bool allowLearned, QByteArray *bytes, Q
 bool read(const QString &path, RadioProfile *profile, QString *error)
 {
     error->clear();
-    QFile file(path);
-    if (!QFileInfo(path).isFile() || !file.open(QIODevice::ReadOnly)) {
+    const std::string fsPath = toStdString(path);
+    const int fd = ::open(fsPath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
         return reject(error, QStringLiteral("Could not open radio profile file."));
     }
-    if (file.size() > MaximumBytes) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return reject(error, QStringLiteral("Could not open radio profile file."));
+    }
+    if (st.st_size > MaximumBytes) {
+        ::close(fd);
         return reject(error, QStringLiteral("Radio profile file exceeds 64 KiB."));
     }
-    const QByteArray bytes = file.read(MaximumBytes + 1);
-    if (file.error() != QFileDevice::NoError) {
+    QByteArray bytes;
+    char buf[8192];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            bytes.append(buf, static_cast<qsizetype>(n));
+            if (bytes.size() > MaximumBytes) {
+                ::close(fd);
+                return reject(error, QStringLiteral("Radio profile file exceeds 64 KiB."));
+            }
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        ::close(fd);
         return reject(error, QStringLiteral("Could not read radio profile file."));
     }
+    ::close(fd);
     return parse(bytes, profile, error);
 }
 
@@ -272,8 +315,10 @@ bool write(const QString &path, const RadioProfile &profile, bool allowLearned, 
     if (!encode(profile, allowLearned, &bytes, error)) {
         return false;
     }
-    const QFileInfo target(path);
-    if (!replace && (target.exists() || target.isSymLink())) {
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(std::filesystem::path(toStdString(path)), ec);
+    const bool existsOrLink = !ec && (std::filesystem::exists(st) || std::filesystem::is_symlink(st));
+    if (!replace && existsOrLink) {
         return reject(error, QStringLiteral("Export file already exists. Explicit replace is required."));
     }
     const FilePublish::Outcome outcome = FilePublish::publish(path, bytes, replace);

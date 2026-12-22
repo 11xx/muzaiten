@@ -1,9 +1,6 @@
 #include "projections/MappedProjection.h"
 
 #include <QByteArray>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 
 #include <algorithm>
 #include <atomic>
@@ -11,7 +8,10 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <string>
+#include <system_error>
 #include <vector>
 
 #include <fcntl.h>
@@ -226,9 +226,9 @@ bool writeZeros(int fd, std::size_t count) noexcept
     return true;
 }
 
-bool fsyncDirectory(const QByteArray &dirPath) noexcept
+bool fsyncDirectory(const std::string &dirPath) noexcept
 {
-    const int dirFd = ::open(dirPath.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const int dirFd = ::open(dirPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirFd < 0) return false;
     int rc = 0;
     do {
@@ -236,6 +236,30 @@ bool fsyncDirectory(const QByteArray &dirPath) noexcept
     } while (rc < 0 && errno == EINTR);
     ::close(dirFd);
     return rc == 0;
+}
+
+std::string encodePath(const QString &path)
+{
+    const QByteArray utf8 = path.toUtf8();
+    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+}
+
+bool mkpathOwnerOnly(const std::filesystem::path &dir)
+{
+    if (dir.empty()) return false;
+    std::filesystem::path current;
+    for (const auto &part : dir) {
+        current /= part;
+        if (current.empty() || current == "/") continue;
+        if (::mkdir(current.c_str(), 0700) == 0) continue;
+        if (errno == EEXIST) {
+            struct stat st{};
+            if (::stat(current.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
 
 std::uint64_t computeHeaderChecksum(const WireHeader &header,
@@ -384,16 +408,18 @@ bool isLocalMmapFilesystem(int fd) noexcept
 bool isPathMmapSafe(const QString &path)
 {
     if (path.isEmpty()) return false;
-    QString probe = path;
+    std::error_code ec;
+    std::filesystem::path probe = std::filesystem::absolute(std::filesystem::path(encodePath(path)), ec);
+    if (ec || probe.empty()) probe = std::filesystem::path(encodePath(path));
     int fd = -1;
     for (int depth = 0; depth < 32; ++depth) {
-        const QByteArray encoded = QFile::encodeName(probe);
-        if (encoded.isEmpty()) return false;
-        fd = ::open(encoded.constData(), (depth == 0 ? O_RDONLY : (O_RDONLY | O_DIRECTORY)) | O_CLOEXEC);
+        const std::string encoded = probe.string();
+        if (encoded.empty()) return false;
+        fd = ::open(encoded.c_str(), (depth == 0 ? O_RDONLY : (O_RDONLY | O_DIRECTORY)) | O_CLOEXEC);
         if (fd >= 0) break;
         if (errno != ENOENT) return false;
-        const QString parent = QFileInfo(probe).absolutePath();
-        if (parent.isEmpty() || parent == probe) return false;
+        const std::filesystem::path parent = probe.parent_path();
+        if (parent.empty() || parent == probe) return false;
         probe = parent;
     }
     if (fd < 0) return false;
@@ -413,13 +439,13 @@ OpenResult openMappedProjection(const QString &path,
         out.error = QStringLiteral("Mapped projections disabled via MZT_DISABLE_MMAP_PROJECTIONS");
         return out;
     }
-    const QByteArray encoded = QFile::encodeName(path);
-    if (encoded.isEmpty()) {
+    const std::string encoded = encodePath(path);
+    if (encoded.empty()) {
         out.failure = OpenFailure::NotFound;
         out.error = QStringLiteral("Empty projection path");
         return out;
     }
-    const int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    const int fd = ::open(encoded.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         out.failure = OpenFailure::NotFound;
         out.error = QString::fromLocal8Bit(std::strerror(errno));
@@ -583,11 +609,16 @@ bool writeMappedProjection(const QString &path,
     if (stamp.size() > kMaxStampBytes) return fail(QStringLiteral("Stamp exceeds maximum size"));
     if (sections.size() > kMaxSections) return fail(QStringLiteral("Too many sections"));
 
-    const QFileInfo targetInfo(path);
-    const QString parentPath = targetInfo.absolutePath();
+    std::error_code ec;
+    const std::filesystem::path targetFsPath = std::filesystem::absolute(std::filesystem::path(encodePath(path)), ec);
+    const std::filesystem::path parentFsPath = (ec || targetFsPath.empty())
+        ? std::filesystem::path(encodePath(path)).parent_path()
+        : targetFsPath.parent_path();
+    const std::string parentStr = parentFsPath.empty() ? std::string(".") : parentFsPath.string();
     // Projections hold library-derived data; their directory is as private as the profile.
-    if (!QDir().mkpath(parentPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) {
-        return fail(QStringLiteral("Failed to create directory %1").arg(parentPath));
+    if (!mkpathOwnerOnly(std::filesystem::path(parentStr))) {
+        return fail(QStringLiteral("Failed to create directory %1")
+                        .arg(QString::fromUtf8(parentStr.data(), static_cast<qsizetype>(parentStr.size()))));
     }
 
     const std::uint64_t tableOffset = sizeof(WireHeader) + stamp.size();
@@ -657,14 +688,12 @@ bool writeMappedProjection(const QString &path,
     header.headerChecksum = computeHeaderChecksum(header, stamp, wireSections);
 
     const std::uint64_t seq = g_tempCounter.fetch_add(1, std::memory_order_relaxed);
-    const QString tmpPath = QStringLiteral("%1.tmp.%2.%3")
-                                .arg(path)
-                                .arg(static_cast<qulonglong>(::getpid()))
-                                .arg(static_cast<qulonglong>(seq));
-    const QByteArray tmpEncoded = QFile::encodeName(tmpPath);
-    const QByteArray finalEncoded = QFile::encodeName(path);
+    const std::string finalEncoded = encodePath(path);
+    const std::string tmpEncoded = finalEncoded + ".tmp." + std::to_string(static_cast<unsigned long long>(::getpid()))
+        + "." + std::to_string(static_cast<unsigned long long>(seq));
+    const QString tmpPath = QString::fromUtf8(tmpEncoded.data(), static_cast<qsizetype>(tmpEncoded.size()));
 
-    const int fd = ::open(tmpEncoded.constData(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    const int fd = ::open(tmpEncoded.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     if (fd < 0) {
         return fail(QStringLiteral("Failed to create temp projection %1: %2")
                         .arg(tmpPath, QString::fromLocal8Bit(std::strerror(errno))));
@@ -706,25 +735,25 @@ bool writeMappedProjection(const QString &path,
         ok = false;
     }
     if (!ok) {
-        ::unlink(tmpEncoded.constData());
+        ::unlink(tmpEncoded.c_str());
         return fail(QStringLiteral("Failed writing projection %1: %2")
                         .arg(path, QString::fromLocal8Bit(std::strerror(writeErr))));
     }
-    if (::rename(tmpEncoded.constData(), finalEncoded.constData()) != 0) {
+    if (::rename(tmpEncoded.c_str(), finalEncoded.c_str()) != 0) {
         const int renErr = errno;
-        ::unlink(tmpEncoded.constData());
+        ::unlink(tmpEncoded.c_str());
         return fail(QStringLiteral("Failed publishing projection %1: %2")
                         .arg(path, QString::fromLocal8Bit(std::strerror(renErr))));
     }
-    (void)fsyncDirectory(QFile::encodeName(parentPath));
+    (void)fsyncDirectory(parentStr);
     return true;
 }
 
 std::string sqliteFileStamp(const QString &dbPath)
 {
-    const QByteArray encoded = QFile::encodeName(dbPath);
-    if (encoded.isEmpty()) return {};
-    const int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC);
+    const std::string encoded = encodePath(dbPath);
+    if (encoded.empty()) return {};
+    const int fd = ::open(encoded.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return {};
     struct stat st{};
     unsigned char hdr[100]{};
@@ -746,8 +775,8 @@ std::string sqliteFileStamp(const QString &dbPath)
     std::int64_t walMtimeSec = 0;
     std::int64_t walMtimeNsec = 0;
     std::uint64_t walFingerprint = 0;
-    const QByteArray walEncoded = QFile::encodeName(dbPath + QStringLiteral("-wal"));
-    const int walFd = ::open(walEncoded.constData(), O_RDONLY | O_CLOEXEC);
+    const std::string walEncoded = encoded + "-wal";
+    const int walFd = ::open(walEncoded.c_str(), O_RDONLY | O_CLOEXEC);
     if (walFd >= 0) {
         struct stat wst{};
         if (::fstat(walFd, &wst) == 0 && S_ISREG(wst.st_mode) && wst.st_size > 0) {
@@ -770,8 +799,8 @@ std::string sqliteFileStamp(const QString &dbPath)
             // Mix SQLite's -shm WAL-index header (mxFrame, iChange, checksums) so
             // in-place commits reusing an untruncated WAL within one mtime tick
             // produce a distinct stamp.
-            const QByteArray shmEncoded = QFile::encodeName(dbPath + QStringLiteral("-shm"));
-            const int shmFd = ::open(shmEncoded.constData(), O_RDONLY | O_CLOEXEC);
+            const std::string shmEncoded = encoded + "-shm";
+            const int shmFd = ::open(shmEncoded.c_str(), O_RDONLY | O_CLOEXEC);
             if (shmFd >= 0) {
                 std::byte shmHdr[136]{};
                 if (preadExact(shmFd, shmHdr, sizeof(shmHdr), 0)) {
@@ -806,13 +835,24 @@ std::string sqliteFileStamp(const QString &dbPath)
 QString projectionCachePath(const QString &cacheDir, const QString &prefix, const QString &sourcePath)
 {
     if (cacheDir.isEmpty() || sourcePath.isEmpty()) return {};
-    const QFileInfo info(sourcePath);
-    const QString canonical = info.canonicalFilePath().isEmpty() ? info.absoluteFilePath() : info.canonicalFilePath();
-    const QByteArray utf8 = canonical.toUtf8();
-    const std::uint64_t hash = xxh64(std::span(reinterpret_cast<const std::byte *>(utf8.constData()),
-                                               static_cast<std::size_t>(utf8.size())));
-    return QDir(cacheDir).filePath(QStringLiteral("projections/%1-%2.idx")
-                                       .arg(prefix, QString::number(hash, 16).rightJustified(16, u'0')));
+    const std::filesystem::path srcFs(encodePath(sourcePath));
+    std::error_code ec;
+    std::filesystem::path canonFs = std::filesystem::canonical(srcFs, ec);
+    if (ec || canonFs.empty()) {
+        ec.clear();
+        canonFs = std::filesystem::absolute(srcFs, ec);
+        if (ec || canonFs.empty()) canonFs = srcFs;
+    }
+    const std::string canonical = canonFs.string();
+    const std::uint64_t hash = xxh64(std::span(reinterpret_cast<const std::byte *>(canonical.data()),
+                                               canonical.size()));
+    char hexBuf[17]{};
+    std::snprintf(hexBuf, sizeof(hexBuf), "%016llx", static_cast<unsigned long long>(hash));
+    const std::filesystem::path outPath = std::filesystem::path(encodePath(cacheDir))
+        / "projections"
+        / (encodePath(prefix) + "-" + std::string(hexBuf) + ".idx");
+    const std::string outStr = outPath.string();
+    return QString::fromUtf8(outStr.data(), static_cast<qsizetype>(outStr.size()));
 }
 
 } // namespace muzaiten::projections

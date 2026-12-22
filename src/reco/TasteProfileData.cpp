@@ -5,12 +5,13 @@
 #include "core/GenreTags.h"
 #include "db/Database.h"
 #include "features/FeatureStore.h"
+#include "native/Crypto.h"
 #include "projections/CatalogueSnapshot.h"
 #include "reco/TrackScorer.h"
 #include "reco/SelectedRadioLibrary.h"
 
-#include <QFileInfo>
-#include <QUuid>
+#include <filesystem>
+#include <system_error>
 
 namespace TasteProfiles {
 
@@ -29,7 +30,10 @@ bool fromLibrary(const StoreFile &libraryFile, const QString &featuresPath, bool
 bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath,
                        QVector<TrackScorer::Candidate> *candidates, QString *error, const muzaiten::domain::CorePath *selected)
 {
-    if (!QFileInfo(libraryFile.path()).isFile()) {
+    const QByteArray libUtf8 = libraryFile.path().toUtf8();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(
+            std::filesystem::path(std::string(libUtf8.constData(), static_cast<std::size_t>(libUtf8.size()))), ec)) {
         *error = QStringLiteral("No local library is available for taste export.");
         return false;
     }
@@ -38,7 +42,7 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
     FeatureStore rawFeatures(featuresPath);
     std::unique_ptr<FeatureStore> selectedFeatures;
     {
-        Database library(QStringLiteral("taste-export-%1").arg(QUuid::createUuid().toString()));
+        Database library(QStringLiteral("taste-export-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
         const auto unreadable = [error](const QString &reason) {
             *error = QStringLiteral("Could not read taste aggregates from the local library: %1.").arg(reason);
             return false;

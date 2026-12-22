@@ -7,6 +7,12 @@
 #include "features/FeatureStoreIndexes.h"
 #include "features/FeatureStoreLock.h"
 #include "features/ProviderClient.h"
+#include "features/Sha256Stream.h"
+#include "native/Crypto.h"
+#include "native/EventLoop.h"
+#include "native/Fs.h"
+#include "native/Json.h"
+#include "native/Process.h"
 #include "native/SqliteDb.h"
 #include "projections/FeaturesProjection.h"
 #include "fs/MediaProbe.h"
@@ -19,28 +25,17 @@
 
 #include <QByteArray>
 #include <QCoreApplication>
-#include <QCryptographicHash>
-#include <QDateTime>
-#include <QDeadlineTimer>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QScopeGuard>
 #include <QJsonDocument>
-#include <QJsonArray>
 #include <QJsonObject>
-#include <QLockFile>
-#include <QProcess>
+#include <QScopeGuard>
 #include <QSet>
-#include <QTextStream>
-#include <QUrl>
-#include <QUuid>
 #include <QtEndian>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -51,6 +46,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <map>
@@ -60,10 +56,15 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
 #include <chromaprint.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #ifdef Q_OS_LINUX
 #include <sys/resource.h>
@@ -263,14 +264,107 @@ struct ScalarExtraction {
     Dsp::ScalarFeatures features;
 };
 
+using muzaiten::native::AsyncProcess;
+using muzaiten::native::EventLoop;
+using muzaiten::native::Json;
+using muzaiten::native::ProcessSpec;
 using muzaiten::native::SqliteDb;
 using muzaiten::native::SqliteOpenOptions;
 using muzaiten::native::SqliteStmt;
 
+std::string toStdString(const QString &s)
+{
+    const QByteArray utf8 = s.toUtf8();
+    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+}
+
+QString toQString(std::string_view sv)
+{
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
+qint64 currentEpochSeconds()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+Json qJsonToNative(const QJsonObject &obj)
+{
+    if (obj.isEmpty()) {
+        return Json::object();
+    }
+    const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+    auto parsed = muzaiten::native::parseJson(
+        std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+    return (parsed && parsed->is_object()) ? std::move(*parsed) : Json::object();
+}
+
+QJsonObject nativeToQJson(const Json &obj)
+{
+    if (!obj.is_object() || obj.empty()) {
+        return {};
+    }
+    const std::string dumped = muzaiten::native::dumpJson(obj);
+    return QJsonDocument::fromJson(QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size()))).object();
+}
+
+Json stringListToJsonArray(const QStringList &list)
+{
+    Json arr = Json::array();
+    for (const QString &item : list) {
+        arr.push_back(toStdString(item));
+    }
+    return arr;
+}
+
+void writeLine(FILE *stream, std::string_view line)
+{
+    if (!line.empty()) {
+        std::fwrite(line.data(), 1, line.size(), stream);
+    }
+    std::fputc('\n', stream);
+    std::fflush(stream);
+}
+
+std::string canonicalPathOrAbsolute(const QString &path)
+{
+    const std::filesystem::path fsPath = SqlUtil::fsPath(path);
+    if (fsPath.empty()) return {};
+    std::error_code ec;
+    const std::filesystem::path canon = std::filesystem::canonical(fsPath, ec);
+    if (!ec && !canon.empty()) return canon.string();
+    ec.clear();
+    const std::filesystem::path abs = std::filesystem::absolute(fsPath, ec);
+    return (!ec && !abs.empty()) ? abs.string() : fsPath.string();
+}
+
+std::string sqliteImmutableFileUri(std::string_view canonicalPath)
+{
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string uri = "file://";
+    uri.reserve(canonicalPath.size() + 32);
+    for (unsigned char c : canonicalPath) {
+        const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '/' || c == '-' || c == '_' || c == '.' || c == '~';
+        if (safe) {
+            uri.push_back(static_cast<char>(c));
+        } else {
+            uri.push_back('%');
+            uri.push_back(kHex[(c >> 4u) & 0x0Fu]);
+            uri.push_back(kHex[c & 0x0Fu]);
+        }
+    }
+    uri += "?immutable=1";
+    return uri;
+}
+
 QString readStateSetting(const StoreFile &state, const QString &key, const QString &fallback = {})
 {
     const QString &statePath = state.path();
-    if (!QFileInfo::exists(statePath)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(SqlUtil::fsPath(statePath), ec)) {
         return fallback;
     }
     SqliteOpenOptions opts;
@@ -533,9 +627,10 @@ void bindScalarRow(SqliteStmt &stmt, const QString &path, const std::optional<Ds
 
 SqliteDb openFeaturesDatabase(const QString &path)
 {
-    QFileInfo info(path);
-    if (!info.dir().exists() && !QDir().mkpath(info.dir().absolutePath())) {
-        fail(QStringLiteral("could not create %1").arg(info.dir().absolutePath()));
+    const std::filesystem::path fsPath = SqlUtil::fsPath(path);
+    const std::filesystem::path parentDir = fsPath.parent_path();
+    if (!parentDir.empty() && !muzaiten::native::ensureDir(parentDir)) {
+        fail(QStringLiteral("could not create %1").arg(toQString(parentDir.string())));
     }
 
     SqliteOpenOptions opts;
@@ -682,7 +777,7 @@ void initSemanticSchema(SqliteDb &database)
                 "INSERT INTO semantic_generations(capability, model, checkpoint_sha256, feature_revision,"
                 " vector_dim, provider_path, provider_version, created_at, completed_at, active)"
                 " VALUES('clap', ?, ?, ?, ?, 'legacy-v4-migration', NULL, ?, ?, ?);");
-            const qint64 now = QDateTime::currentSecsSinceEpoch();
+            const qint64 now = currentEpochSeconds();
             SqlUtil::bindText(generation, 1, model);
             SqlUtil::bindText(generation, 2, checkpoint);
             SqlUtil::bindText(generation, 3, revision);
@@ -864,7 +959,7 @@ void initSchema(SqliteDb &database)
 
     {
         auto created = prepareOrFail(database, "INSERT OR IGNORE INTO meta(key, value) VALUES('created_at', ?);");
-        SqlUtil::bindText(created, 1, QString::number(QDateTime::currentSecsSinceEpoch()));
+        SqlUtil::bindText(created, 1, QString::number(currentEpochSeconds()));
         execPrepared(created);
     }
     {
@@ -979,9 +1074,9 @@ std::pair<std::vector<Candidate>, int> splitPending(const SqliteDb &database,
     return {pending, skipped};
 }
 
-QString compactProcessErrorText(const QByteArray &stderrBytes)
+QString compactProcessErrorText(std::string_view stderrBytes)
 {
-    QString value = QString::fromUtf8(stderrBytes).trimmed();
+    QString value = QString::fromUtf8(stderrBytes.data(), static_cast<qsizetype>(stderrBytes.size())).trimmed();
     value.replace(QLatin1Char('\n'), QLatin1Char(' '));
     value.replace(QLatin1Char('\r'), QLatin1Char(' '));
     if (value.size() > 500) {
@@ -990,14 +1085,14 @@ QString compactProcessErrorText(const QByteArray &stderrBytes)
     return value;
 }
 
-void appendBoundedProcessStderr(QByteArray &target, const QByteArray &chunk)
+void appendBoundedProcessStderr(std::string &target, std::span<const uint8_t> chunk)
 {
-    constexpr qsizetype kMaxStderrBytes = 64 * 1024;
-    if (chunk.isEmpty() || target.size() >= kMaxStderrBytes) {
+    constexpr std::size_t kMaxStderrBytes = 64 * 1024;
+    if (chunk.empty() || target.size() >= kMaxStderrBytes) {
         return;
     }
-    const qsizetype room = kMaxStderrBytes - target.size();
-    target.append(chunk.constData(), std::min(room, chunk.size()));
+    const std::size_t room = kMaxStderrBytes - target.size();
+    target.append(reinterpret_cast<const char *>(chunk.data()), std::min(room, chunk.size()));
 }
 
 // Bytes of canonical f32 PCM for `durationMs` of audio.
@@ -1146,79 +1241,118 @@ private:
 DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance &allowance,
                              const QByteArray *staged = nullptr)
 {
-    QProcess process;
-    process.setReadChannel(QProcess::StandardOutput);
-    process.start(QStringLiteral("ffmpeg"), {
-        QStringLiteral("-hide_banner"),
-        QStringLiteral("-loglevel"),
-        QStringLiteral("error"),
-        QStringLiteral("-i"),
-        staged != nullptr ? QStringLiteral("pipe:0") : path,
-        QStringLiteral("-vn"),
-        QStringLiteral("-f"),
-        QStringLiteral("f32le"),
-        QStringLiteral("-ac"),
-        QStringLiteral("1"),
-        QStringLiteral("-ar"),
-        QString::number(Dsp::kSampleRateHz),
-        QStringLiteral("-"),
-    });
-    if (!process.waitForStarted(5000)) {
-        fail(QStringLiteral("spawning ffmpeg for %1").arg(path));
-    }
-    if (staged != nullptr) {
-        // The wait loop below services stdin while it drains stdout, so a
-        // file larger than the pipe never deadlocks against ffmpeg's output.
-        process.write(*staged);
-        process.closeWriteChannel();
-    }
-
+    EventLoop loop;
     DecodedAudio decoded;
     decoded.pcm.reserve(static_cast<std::size_t>(allowance.pcmBytes()));
-    QByteArray stderrBuf;
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    std::string stderrBuf;
+    muzaiten::features::Sha256Stream hash;
     // Summed unrounded: each chunk hashes in well under a millisecond.
     std::chrono::steady_clock::duration hashTime{};
-    const auto drain = [&]() {
-        appendBoundedProcessStderr(stderrBuf, process.readAllStandardError());
-        for (qint64 available = process.bytesAvailable(); available > 0; available = process.bytesAvailable()) {
-            allowance.require(static_cast<qint64>(decoded.pcm.sizeBytes()) + available);
+    std::exception_ptr interrupted;
+    bool timedOut = false;
+    bool exited = false;
+    int childExitCode = -1;
+    int childTermSignal = 0;
+
+    std::unique_ptr<AsyncProcess> proc;
+
+    ProcessSpec spec;
+    spec.executable = "ffmpeg";
+    spec.args = {
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        staged != nullptr ? std::string("pipe:0") : toStdString(path),
+        "-vn",
+        "-f",
+        "f32le",
+        "-ac",
+        "1",
+        "-ar",
+        std::to_string(Dsp::kSampleRateHz),
+        "-",
+    };
+
+    AsyncProcess::Callbacks callbacks;
+    callbacks.onStdout = [&](std::span<const uint8_t> chunk) {
+        if (interrupted || timedOut || chunk.empty()) {
+            return;
+        }
+        try {
+            allowance.require(static_cast<qint64>(decoded.pcm.sizeBytes() + chunk.size()));
             decoded.pcm.reserve(static_cast<std::size_t>(allowance.pcmBytes()));
-            char *tail = decoded.pcm.appendSpace(static_cast<std::size_t>(available));
-            const qint64 read = process.read(tail, available);
-            if (read <= 0) {
-                return;
-            }
+            char *tail = decoded.pcm.appendSpace(chunk.size());
+            std::memcpy(tail, chunk.data(), chunk.size());
             if (hashPcm) {
                 const auto hashStarted = std::chrono::steady_clock::now();
-                hash.addData(QByteArrayView(tail, read));
+                hash.update(chunk);
                 hashTime += std::chrono::steady_clock::now() - hashStarted;
             }
-            decoded.pcm.commit(static_cast<std::size_t>(read));
-            appendBoundedProcessStderr(stderrBuf, process.readAllStandardError());
+            decoded.pcm.commit(chunk.size());
+        } catch (const DecodeInterrupted &) {
+            interrupted = std::current_exception();
+            if (proc) {
+                (void)proc->killGroup(SIGKILL);
+            }
+            loop.quit();
         }
     };
-    const QDeadlineTimer deadline(kProcessTimeoutMs);
-    try {
-        while (process.state() != QProcess::NotRunning) {
-            drain();
-            if (stopRequested()) {
-                throw DecodeCanceled();
-            }
-            if (deadline.hasExpired()) {
-                process.kill();
-                process.waitForFinished(1000);
-                fail(QStringLiteral("ffmpeg timed out for %1").arg(path));
-            }
-            process.waitForReadyRead(static_cast<int>(std::min<qint64>(deadline.remainingTime(), 200)));
-        }
-        drain();
-    } catch (const DecodeInterrupted &) {
-        process.kill();
-        process.waitForFinished(1000);
-        throw;
+    callbacks.onStderr = [&](std::span<const uint8_t> chunk) {
+        appendBoundedProcessStderr(stderrBuf, chunk);
+    };
+    callbacks.onExit = [&](int exitCode, int termSignal) {
+        childExitCode = exitCode;
+        childTermSignal = termSignal;
+        exited = true;
+        loop.quit();
+    };
+
+    auto started = AsyncProcess::start(loop, spec, std::move(callbacks));
+    if (!started) {
+        fail(QStringLiteral("spawning ffmpeg for %1").arg(path));
     }
-    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+    proc = std::move(*started);
+    if (staged != nullptr) {
+        (void)proc->writeStdin(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t *>(staged->constData()),
+            static_cast<std::size_t>(staged->size())));
+        proc->closeStdin();
+    } else {
+        proc->closeStdin();
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kProcessTimeoutMs);
+    const EventLoop::TimerId watchTimer = loop.scheduleEvery(
+        std::chrono::milliseconds{100},
+        [&]() {
+            if (exited || interrupted || timedOut) {
+                return;
+            }
+            if (stopRequested()) {
+                interrupted = std::make_exception_ptr(DecodeCanceled());
+                (void)proc->killGroup(SIGKILL);
+                loop.quit();
+                return;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                timedOut = true;
+                (void)proc->killGroup(SIGKILL);
+                loop.quit();
+            }
+        });
+
+    loop.run();
+    (void)loop.cancelTimer(watchTimer);
+    proc.reset();
+
+    if (interrupted) {
+        std::rethrow_exception(interrupted);
+    }
+    if (timedOut) {
+        fail(QStringLiteral("ffmpeg timed out for %1").arg(path));
+    }
+    if (childTermSignal != 0 || childExitCode != 0) {
         const QString detail = compactProcessErrorText(stderrBuf);
         fail(QStringLiteral("ffmpeg failed for %1%2").arg(path, detail.isEmpty() ? QString() : QStringLiteral(": ") + detail));
     }
@@ -1229,7 +1363,7 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
     }
     allowance.settle(static_cast<qint64>(byteCount));
     if (hashPcm) {
-        decoded.decodeHash = QString::fromLatin1(hash.result().toHex());
+        decoded.decodeHash = toQString(hash.finalizeHex());
         decoded.hashMs = std::chrono::duration_cast<std::chrono::milliseconds>(hashTime).count();
     }
     const std::size_t sampleCount = byteCount / sizeof(float);
@@ -1348,7 +1482,12 @@ struct Staging {
 
 QString fileExtension(const QString &path)
 {
-    return QFileInfo(path).suffix().toLower();
+    const qsizetype slash = path.lastIndexOf(u'/');
+    const qsizetype dot = path.lastIndexOf(u'.');
+    if (dot < 0 || dot <= slash) {
+        return {};
+    }
+    return path.mid(dot + 1).toLower();
 }
 
 // Reader loop for one staging thread. Candidates are claimed in order and
@@ -1363,20 +1502,55 @@ void stageCandidates(const std::vector<Candidate> &pending, std::atomic_size_t &
         }
         const Candidate &candidate = pending[index];
         StagedInput &input = staging.inputs[index];
-        QFile file(candidate.path);
-        const bool readable = !staging.fallbacks.contains(fileExtension(candidate.path))
-            && file.open(QIODevice::ReadOnly);
-        const qint64 size = readable ? file.size() : 0;
+        int fd = -1;
+        qint64 size = 0;
+        if (!staging.fallbacks.contains(fileExtension(candidate.path))) {
+            fd = ::open(toStdString(candidate.path).c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                struct stat st{};
+                if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                    size = static_cast<qint64>(st.st_size);
+                } else {
+                    ::close(fd);
+                    fd = -1;
+                }
+            }
+        }
+        const auto closeFd = qScopeGuard([&fd] {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        });
         if (!staging.buffer.acquire(index, size)) {
             break;
         }
-        if (readable) {
+        if (fd >= 0) {
             struct stat before {}, after {};
-            const auto source = fstat(file.handle(), &before) == 0 ? scanReadWitness(before) : std::nullopt;
-            input.bytes = file.readAll();
-            if (source && fstat(file.handle(), &after) == 0 && source == scanReadWitness(after)
-                && source == AnalysisSource::observe(candidate.path) && input.bytes.size() == source->signature.size)
+            const auto source = ::fstat(fd, &before) == 0 ? scanReadWitness(before) : std::nullopt;
+            if (size > 0) {
+                input.bytes.reserve(static_cast<qsizetype>(size));
+            }
+            char buf[65536];
+            bool readOk = true;
+            for (;;) {
+                const ssize_t n = ::read(fd, buf, sizeof(buf));
+                if (n > 0) {
+                    input.bytes.append(buf, static_cast<qsizetype>(n));
+                    continue;
+                }
+                if (n == 0) break;
+                if (errno == EINTR) continue;
+                readOk = false;
+                break;
+            }
+            if (!readOk) {
+                input.bytes.clear();
+            }
+            if (readOk && source && ::fstat(fd, &after) == 0 && source == scanReadWitness(after)
+                && source == AnalysisSource::observe(candidate.path) && input.bytes.size() == source->signature.size) {
                 input.source = source;
+            }
             input.granted = size;
             if (input.bytes.isEmpty()) {
                 staging.consume(input);
@@ -1638,7 +1812,7 @@ void upsertFile(SqliteDb &database, const FileAnalysis &analysis)
     } else {
         query.bindNull(6);
     }
-    query.bind(7, QDateTime::currentSecsSinceEpoch());
+    query.bind(7, currentEpochSeconds());
     SqlUtil::bindText(query, 8, analysis.status);
     execPrepared(query);
 }
@@ -2493,31 +2667,29 @@ void emitFeatureProgress(int processed, int total,
     const double phaseElapsedSecs = std::chrono::duration<double>(now - phaseStarted).count();
     const auto snapshot = phaseRate.update(phaseElapsedSecs, processed, total);
     if (g_progressJsonl) {
-        QJsonObject payload{
-            {QStringLiteral("protocol_version"), 1},
-            {QStringLiteral("request_id"), g_progressRequestId},
-            {QStringLiteral("event"), QStringLiteral("progress")},
-            {QStringLiteral("phase"), QStringLiteral("scalar-features")},
-            {QStringLiteral("completed"), processed},
-            {QStringLiteral("total"), total},
-            {QStringLiteral("unit"), QStringLiteral("groups")},
+        Json payload{
+            {"protocol_version", 1},
+            {"request_id", toStdString(g_progressRequestId)},
+            {"event", "progress"},
+            {"phase", "scalar-features"},
+            {"completed", processed},
+            {"total", total},
+            {"unit", "groups"},
         };
         if (snapshot.rateText != QLatin1String("-")) {
-            payload.insert(QStringLiteral("rate"), snapshot.rateText.toDouble());
+            payload["rate"] = snapshot.rateText.toDouble();
         }
         if (snapshot.etaText != QLatin1String("-")) {
-            payload.insert(QStringLiteral("eta_seconds"), snapshot.etaText.toLongLong());
+            payload["eta_seconds"] = static_cast<int64_t>(snapshot.etaText.toLongLong());
         }
-        QTextStream(stdout) << QJsonDocument(payload).toJson(QJsonDocument::Compact) << '\n';
+        writeLine(stdout, muzaiten::native::dumpJson(payload));
         return;
     }
-    QTextStream err(stderr);
-    err.setEncoding(QStringConverter::Utf8);
-    err << "progress " << processed << '/' << total
-        << " elapsed=" << QString::number(elapsedSecs, 'f', 1)
-        << " rate=" << snapshot.rateText
-        << " eta=" << snapshot.etaText << '\n';
-    err.flush();
+    const QString line = QStringLiteral("progress %1/%2 elapsed=%3 rate=%4 eta=%5")
+        .arg(processed)
+        .arg(total)
+        .arg(QString::number(elapsedSecs, 'f', 1), snapshot.rateText, snapshot.etaText);
+    writeLine(stderr, toStdString(line));
 }
 
 // A stale group whose representative already has fresh per-file scalars:
@@ -2787,16 +2959,16 @@ qint64 staleFeatureCount(const SqliteDb &database)
     return stepOrFail(query) ? query.columnInt64(0) : 0;
 }
 
-QJsonObject statusJson(const SqliteDb &database)
+Json statusJson(const SqliteDb &database)
 {
-    QJsonObject statuses;
+    Json statuses = Json::object();
     qint64 files = 0;
     {
         auto statusQuery = prepareOrFail(database, "SELECT status, COUNT(*) FROM files GROUP BY status ORDER BY status;");
         while (stepOrFail(statusQuery)) {
             const qint64 count = statusQuery.columnInt64(1);
             files += count;
-            statuses.insert(SqlUtil::columnString(statusQuery, 0), static_cast<double>(count));
+            statuses[statusQuery.columnText(0)] = count;
         }
     }
 
@@ -2811,29 +2983,29 @@ QJsonObject statusJson(const SqliteDb &database)
     const qint64 groups = strictCount("SELECT COUNT(*) FROM content_groups;");
     const qint64 featured = strictCount("SELECT COUNT(*) FROM features;");
     const qint64 featuredStale = staleFeatureCount(database);
-    return QJsonObject{
-        {QStringLiteral("schema_version"), kSchemaVersion},
-        {QStringLiteral("dsp_version"), QString::fromLatin1(Dsp::kDspVersion)},
-        {QStringLiteral("files"), static_cast<double>(files)},
-        {QStringLiteral("statuses"), statuses},
-        {QStringLiteral("groups"), static_cast<double>(groups)},
-        {QStringLiteral("features"), static_cast<double>(featured)},
-        {QStringLiteral("featured_groups"), static_cast<double>(featured)},
-        {QStringLiteral("featured_fresh"), static_cast<double>(featured - featuredStale)},
-        {QStringLiteral("featured_stale"), static_cast<double>(featuredStale)},
-        {QStringLiteral("pending"), 0},
-        {QStringLiteral("missing_indexes"), QJsonArray::fromStringList(missingStoreIndexes(database))},
+    return Json{
+        {"schema_version", kSchemaVersion},
+        {"dsp_version", Dsp::kDspVersion},
+        {"files", files},
+        {"statuses", std::move(statuses)},
+        {"groups", groups},
+        {"features", featured},
+        {"featured_groups", featured},
+        {"featured_fresh", featured - featuredStale},
+        {"featured_stale", featuredStale},
+        {"pending", 0},
+        {"missing_indexes", stringListToJsonArray(missingStoreIndexes(database))},
     };
 }
 
-QJsonObject timingStatsJson(std::vector<qint64> values)
+Json timingStatsJson(std::vector<qint64> values)
 {
     if (values.empty()) {
-        return QJsonObject{
-            {QStringLiteral("total_ms"), 0},
-            {QStringLiteral("mean_ms"), 0.0},
-            {QStringLiteral("p50_ms"), 0},
-            {QStringLiteral("p95_ms"), 0},
+        return Json{
+            {"total_ms", 0},
+            {"mean_ms", 0.0},
+            {"p50_ms", 0},
+            {"p95_ms", 0},
         };
     }
     std::sort(values.begin(), values.end());
@@ -2849,59 +3021,59 @@ QJsonObject timingStatsJson(std::vector<qint64> values)
                 values.size() - 1));
         return values.at(index);
     };
-    return QJsonObject{
-        {QStringLiteral("total_ms"), static_cast<double>(total)},
-        {QStringLiteral("mean_ms"), static_cast<double>(total) / static_cast<double>(values.size())},
-        {QStringLiteral("p50_ms"), static_cast<double>(percentile(0.50))},
-        {QStringLiteral("p95_ms"), static_cast<double>(percentile(0.95))},
+    return Json{
+        {"total_ms", total},
+        {"mean_ms", static_cast<double>(total) / static_cast<double>(values.size())},
+        {"p50_ms", percentile(0.50)},
+        {"p95_ms", percentile(0.95)},
     };
 }
 
-QJsonObject timingsJson(const TimingAccumulator &timings)
+Json timingsJson(const TimingAccumulator &timings)
 {
-    return QJsonObject{
-        {QStringLiteral("stage_wait"), timingStatsJson(timings.stageWait)},
-        {QStringLiteral("decode"), timingStatsJson(timings.decode)},
-        {QStringLiteral("hash"), timingStatsJson(timings.hash)},
-        {QStringLiteral("dsp"), timingStatsJson(timings.dsp)},
-        {QStringLiteral("fp"), timingStatsJson(timings.fp)},
+    return Json{
+        {"stage_wait", timingStatsJson(timings.stageWait)},
+        {"decode", timingStatsJson(timings.decode)},
+        {"hash", timingStatsJson(timings.hash)},
+        {"dsp", timingStatsJson(timings.dsp)},
+        {"fp", timingStatsJson(timings.fp)},
     };
 }
 
-QJsonObject featureFillTimingsJson(const TimingAccumulator &timings)
+Json featureFillTimingsJson(const TimingAccumulator &timings)
 {
-    return QJsonObject{
-        {QStringLiteral("decode"), timingStatsJson(timings.decode)},
-        {QStringLiteral("dsp"), timingStatsJson(timings.dsp)},
+    return Json{
+        {"decode", timingStatsJson(timings.decode)},
+        {"dsp", timingStatsJson(timings.dsp)},
     };
 }
 
-QJsonObject scanJson(int scanned, int skipped, int failed, int groups, int featured,
-                     int featuredStale, double elapsedSecs = 0.0, const QJsonObject &timings = {},
-                     bool canceled = false, const QString &power = QStringLiteral("turbo"),
-                     int jobs = 1, const FeatureFillResult *featureFill = nullptr)
+Json scanJson(int scanned, int skipped, int failed, int groups, int featured,
+              int featuredStale, double elapsedSecs = 0.0, const Json &timings = Json::object(),
+              bool canceled = false, const QString &power = QStringLiteral("turbo"),
+              int jobs = 1, const FeatureFillResult *featureFill = nullptr)
 {
-    QJsonObject object{
-        {QStringLiteral("schema_version"), kSchemaVersion},
-        {QStringLiteral("scanned"), scanned},
-        {QStringLiteral("skipped"), skipped},
-        {QStringLiteral("failed"), failed},
-        {QStringLiteral("canceled"), canceled},
-        {QStringLiteral("power"), power},
-        {QStringLiteral("jobs"), jobs},
-        {QStringLiteral("groups"), groups},
-        {QStringLiteral("dsp_version"), QString::fromLatin1(Dsp::kDspVersion)},
-        {QStringLiteral("featured_groups"), featured},
-        {QStringLiteral("featured_fresh"), featured - featuredStale},
-        {QStringLiteral("featured_stale"), featuredStale},
-        {QStringLiteral("elapsed_secs"), elapsedSecs},
-        {QStringLiteral("timings"), timings.isEmpty() ? timingsJson({}) : timings},
+    Json object{
+        {"schema_version", kSchemaVersion},
+        {"scanned", scanned},
+        {"skipped", skipped},
+        {"failed", failed},
+        {"canceled", canceled},
+        {"power", toStdString(power)},
+        {"jobs", jobs},
+        {"groups", groups},
+        {"dsp_version", Dsp::kDspVersion},
+        {"featured_groups", featured},
+        {"featured_fresh", featured - featuredStale},
+        {"featured_stale", featuredStale},
+        {"elapsed_secs", elapsedSecs},
+        {"timings", (!timings.is_object() || timings.empty()) ? timingsJson({}) : timings},
     };
     if (featureFill != nullptr) {
-        object.insert(QStringLiteral("feature_groups_processed"), featureFill->processed);
-        object.insert(QStringLiteral("features_written"), featureFill->written);
-        object.insert(QStringLiteral("feature_groups_failed"), featureFill->failed);
-        object.insert(QStringLiteral("feature_fill_timings"), featureFillTimingsJson(featureFill->timings));
+        object["feature_groups_processed"] = featureFill->processed;
+        object["features_written"] = featureFill->written;
+        object["feature_groups_failed"] = featureFill->failed;
+        object["feature_fill_timings"] = featureFillTimingsJson(featureFill->timings);
     }
     return object;
 }
@@ -2949,7 +3121,7 @@ void writeLastScanSummary(SqliteDb &database, int scanned, int skipped, int fail
         ? elapsedSecs * 1000.0 / static_cast<double>(scanned)
         : 0.0;
     upsertMeta(database, QStringLiteral("last_scan_finished_at"),
-               QString::number(QDateTime::currentSecsSinceEpoch()));
+               QString::number(currentEpochSeconds()));
     upsertMeta(database, QStringLiteral("last_scan_elapsed_secs"), QString::number(elapsedSecs, 'f', 3));
     upsertMeta(database, QStringLiteral("last_scan_scanned"), QString::number(scanned));
     upsertMeta(database, QStringLiteral("last_scan_skipped"), QString::number(skipped));
@@ -2958,53 +3130,55 @@ void writeLastScanSummary(SqliteDb &database, int scanned, int skipped, int fail
     upsertMeta(database, QStringLiteral("last_scan_power"), power);
 }
 
-void emitJson(const QJsonObject &object)
+void emitJson(const Json &object)
 {
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
-    out << QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact)) << '\n';
+    writeLine(stdout, muzaiten::native::dumpJson(object));
 }
 
-void emitPlain(const QJsonObject &object)
+void emitPlain(const Json &object)
 {
-    QTextStream out(stdout);
-    out.setEncoding(QStringConverter::Utf8);
-    for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
-        if (it.value().isObject()) {
-            out << it.key() << ": " << QString::fromUtf8(QJsonDocument(it.value().toObject()).toJson(QJsonDocument::Compact)) << '\n';
-        } else if (it.value().isArray()) {
-            out << it.key() << ": " << QString::fromUtf8(QJsonDocument(it.value().toArray()).toJson(QJsonDocument::Compact)) << '\n';
-        } else {
-            out << it.key() << ": " << it.value().toVariant().toString() << '\n';
+    if (!object.is_object()) return;
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        std::string valueText;
+        if (it.value().is_object() || it.value().is_array()) {
+            valueText = muzaiten::native::dumpJson(it.value());
+        } else if (it.value().is_string()) {
+            valueText = it.value().get<std::string>();
+        } else if (it.value().is_boolean()) {
+            valueText = it.value().get<bool>() ? "true" : "false";
+        } else if (it.value().is_number_integer()) {
+            valueText = std::to_string(it.value().get<int64_t>());
+        } else if (it.value().is_number_unsigned()) {
+            valueText = std::to_string(it.value().get<uint64_t>());
+        } else if (it.value().is_number_float()) {
+            valueText = toStdString(QString::number(it.value().get<double>()));
         }
+        writeLine(stdout, it.key() + ": " + valueText);
     }
 }
 
 void emitVerboseFile(const FileAnalysis &analysis)
 {
-    QTextStream err(stderr);
-    err.setEncoding(QStringConverter::Utf8);
-    err << "file " << analysis.status
-        << " stage_wait=" << analysis.timings.stageWaitMs
-        << " decode=" << analysis.timings.decodeMs
-        << " hash=" << analysis.timings.hashMs
-        << " dsp=" << analysis.timings.dspMs
-        << " fp=" << analysis.timings.fpMs
-        << " input=" << analysis.decodeInput
-        << ' ' << analysis.candidate.path << '\n';
-    err.flush();
+    const QString line = QStringLiteral("file %1 stage_wait=%2 decode=%3 hash=%4 dsp=%5 fp=%6 input=%7 %8")
+        .arg(analysis.status)
+        .arg(analysis.timings.stageWaitMs)
+        .arg(analysis.timings.decodeMs)
+        .arg(analysis.timings.hashMs)
+        .arg(analysis.timings.dspMs)
+        .arg(analysis.timings.fpMs)
+        .arg(analysis.decodeInput, analysis.candidate.path);
+    writeLine(stderr, toStdString(line));
 }
 
 void emitVerboseFeatureRepresentative(const FeatureAnalysis &analysis)
 {
-    QTextStream err(stderr);
-    err.setEncoding(QStringConverter::Utf8);
-    err << "representative "
-        << (analysis.oversized ? "oversized" : analysis.failed ? "decode_failed" : "ok")
-        << " decode=" << analysis.timings.decodeMs
-        << " dsp=" << analysis.timings.dspMs
-        << ' ' << analysis.representative.path << '\n';
-    err.flush();
+    const QString line = QStringLiteral("representative %1 decode=%2 dsp=%3 %4")
+        .arg(analysis.oversized ? QStringLiteral("oversized")
+                                : (analysis.failed ? QStringLiteral("decode_failed") : QStringLiteral("ok")))
+        .arg(analysis.timings.decodeMs)
+        .arg(analysis.timings.dspMs)
+        .arg(analysis.representative.path);
+    writeLine(stderr, toStdString(line));
 }
 
 // Recent throughput over a sliding window, not the lifetime average: after
@@ -3045,52 +3219,47 @@ void emitProgress(int analyzed, int total, std::chrono::steady_clock::time_point
         ? QString::number(static_cast<qint64>(std::ceil(static_cast<double>(total - analyzed) / rate)))
         : QStringLiteral("-");
     if (g_progressJsonl) {
-        QJsonObject payload{
-            {QStringLiteral("protocol_version"), 1},
-            {QStringLiteral("request_id"), g_progressRequestId},
-            {QStringLiteral("event"), QStringLiteral("progress")},
-            {QStringLiteral("phase"), QStringLiteral("native-files")},
-            {QStringLiteral("completed"), analyzed},
-            {QStringLiteral("total"), total},
-            {QStringLiteral("unit"), QStringLiteral("files")},
-            {QStringLiteral("rate"), rate},
+        Json payload{
+            {"protocol_version", 1},
+            {"request_id", toStdString(g_progressRequestId)},
+            {"event", "progress"},
+            {"phase", "native-files"},
+            {"completed", analyzed},
+            {"total", total},
+            {"unit", "files"},
+            {"rate", rate},
         };
         if (eta != QLatin1String("-")) {
-            payload.insert(QStringLiteral("eta_seconds"), eta.toLongLong());
+            payload["eta_seconds"] = static_cast<int64_t>(eta.toLongLong());
         }
-        QTextStream(stdout) << QJsonDocument(payload).toJson(QJsonDocument::Compact) << '\n';
+        writeLine(stdout, muzaiten::native::dumpJson(payload));
         return;
     }
-    QTextStream err(stderr);
-    err.setEncoding(QStringConverter::Utf8);
-    err << "progress " << analyzed << '/' << total
-        << " elapsed=" << QString::number(elapsedSecs, 'f', 1)
-        << " rate=" << QString::number(rate, 'f', 1)
-        << " eta=" << eta << '\n';
-    err.flush();
+    const QString line = QStringLiteral("progress %1/%2 elapsed=%3 rate=%4 eta=%5")
+        .arg(analyzed)
+        .arg(total)
+        .arg(QString::number(elapsedSecs, 'f', 1), QString::number(rate, 'f', 1), eta);
+    writeLine(stderr, toStdString(line));
 }
 
 void emitPhase(const QString &phase)
 {
     if (g_progressJsonl) {
-        const QJsonObject payload{
-            {QStringLiteral("protocol_version"), 1},
-            {QStringLiteral("request_id"), g_progressRequestId},
-            {QStringLiteral("event"), QStringLiteral("phase")},
-            {QStringLiteral("phase"), phase},
+        const Json payload{
+            {"protocol_version", 1},
+            {"request_id", toStdString(g_progressRequestId)},
+            {"event", "phase"},
+            {"phase", toStdString(phase)},
         };
-        QTextStream(stdout) << QJsonDocument(payload).toJson(QJsonDocument::Compact) << '\n';
+        writeLine(stdout, muzaiten::native::dumpJson(payload));
         return;
     }
-    QTextStream err(stderr);
-    err.setEncoding(QStringConverter::Utf8);
-    err << "phase " << phase << '\n';
-    err.flush();
+    writeLine(stderr, "phase " + toStdString(phase));
 }
 
 // Decoded-memory admission across both analysis pools of one run.
-QJsonObject decodeBudgetJson(const DecodeLimits &limits, const DecodeGate::AdmissionStats &files,
-                             int filesOversized, const FeatureFillResult *fill)
+Json decodeBudgetJson(const DecodeLimits &limits, const DecodeGate::AdmissionStats &files,
+                      int filesOversized, const FeatureFillResult *fill)
 {
     DecodeGate::AdmissionStats total = files;
     int oversized = filesOversized;
@@ -3100,13 +3269,13 @@ QJsonObject decodeBudgetJson(const DecodeLimits &limits, const DecodeGate::Admis
         total.yields += fill->admission.yields;
         oversized += fill->oversized;
     }
-    return QJsonObject{
-        {QStringLiteral("budget_bytes"), static_cast<double>(limits.budgetBytes)},
-        {QStringLiteral("ceiling_bytes"), static_cast<double>(limits.ceilingBytes)},
-        {QStringLiteral("peak_reserved_bytes"), static_cast<double>(total.peakReservedBytes)},
-        {QStringLiteral("exclusive_admissions"), total.exclusiveAdmissions},
-        {QStringLiteral("yields"), total.yields},
-        {QStringLiteral("oversized"), oversized},
+    return Json{
+        {"budget_bytes", limits.budgetBytes},
+        {"ceiling_bytes", limits.ceilingBytes},
+        {"peak_reserved_bytes", total.peakReservedBytes},
+        {"exclusive_admissions", total.exclusiveAdmissions},
+        {"yields", total.yields},
+        {"oversized", oversized},
     };
 }
 
@@ -3142,11 +3311,13 @@ void checkpointFeaturesWal(SqliteDb &database, bool nonBlocking = false)
 
 void checkpointFeaturesWalFile(const QString &featuresPath, bool nonBlocking = false)
 {
-    const QFileInfo info(featuresPath);
-    if (!info.exists() || !info.isFile()) return;
-    const QString canonicalPath = info.canonicalFilePath().isEmpty() ? info.absoluteFilePath() : info.canonicalFilePath();
-    const QFileInfo walInfo(canonicalPath + QStringLiteral("-wal"));
-    if (!walInfo.exists() || walInfo.size() <= 0) return;
+    std::error_code ec;
+    const std::filesystem::path fsPath = SqlUtil::fsPath(featuresPath);
+    if (!std::filesystem::is_regular_file(fsPath, ec)) return;
+    const std::string canonicalPath = canonicalPathOrAbsolute(featuresPath);
+    const std::filesystem::path walPath(canonicalPath + "-wal");
+    ec.clear();
+    if (!std::filesystem::exists(walPath, ec) || std::filesystem::file_size(walPath, ec) == 0 || ec) return;
     SqliteOpenOptions opts;
     opts.readOnly = false;
     opts.createIfMissing = false;
@@ -3154,12 +3325,12 @@ void checkpointFeaturesWalFile(const QString &featuresPath, bool nonBlocking = f
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 0;
-    if (auto database = SqliteDb::open(SqlUtil::fsPath(canonicalPath), opts)) {
+    if (auto database = SqliteDb::open(std::filesystem::path(canonicalPath), opts)) {
         checkpointFeaturesWal(*database, nonBlocking);
     }
 }
 
-QJsonObject runNativeRefresh(const RefreshOptions &options)
+Json runNativeRefresh(const RefreshOptions &options)
 {
     g_stopRequested.store(false, std::memory_order_relaxed);
     std::signal(SIGTERM, requestStop);
@@ -3206,17 +3377,17 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
         const FeatureFillResult fill = ensureFeatureRows(database, {}, effective.jobs, limits, options.progress,
                                                          options.verbose, scanStarted);
         const int featured = currentFeatureCount(database);
-        QJsonObject payload = scanJson(0, 0, 0, groups, featured,
-                                             static_cast<int>(staleFeatureCount(database)),
-                                             std::chrono::duration<double>(
-                                                 std::chrono::steady_clock::now() - scanStarted)
-                                                 .count(),
-                                             {},
-                                             fill.canceled,
-                                             effectivePowerName,
-                                             effective.jobs,
-                                             &fill);
-        payload.insert(QStringLiteral("decode_budget"), decodeBudgetJson(limits, {}, 0, &fill));
+        Json payload = scanJson(0, 0, 0, groups, featured,
+                                static_cast<int>(staleFeatureCount(database)),
+                                std::chrono::duration<double>(
+                                    std::chrono::steady_clock::now() - scanStarted)
+                                    .count(),
+                                Json::object(),
+                                fill.canceled,
+                                effectivePowerName,
+                                effective.jobs,
+                                &fill);
+        payload["decode_budget"] = decodeBudgetJson(limits, {}, 0, &fill);
         checkpointFeaturesWal(database, fill.canceled || stopRequested());
         return payload;
     }
@@ -3250,16 +3421,16 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
         // clobber the meta rows describing the last real scan.
         const double elapsedSecs =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - scanStarted).count();
-        QJsonObject payload =
+        Json payload =
             scanJson(0, skipped, 0, currentGroupCount(database), currentFeatureCount(database),
                      static_cast<int>(staleFeatureCount(database)),
                      elapsedSecs,
-                     {},
+                     Json::object(),
                      fill.canceled,
                      effectivePowerName,
                      effective.jobs,
                      fillPtr);
-        payload.insert(QStringLiteral("decode_budget"), decodeBudgetJson(limits, {}, 0, fillPtr));
+        payload["decode_budget"] = decodeBudgetJson(limits, {}, 0, fillPtr);
         checkpointFeaturesWal(database, fill.canceled || stopRequested());
         return payload;
     }
@@ -3349,24 +3520,24 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
     }
     analyzePending(pending, effective.jobs, gate, limits, staging.get(), completion);
     const auto decodeAdaptationJson = [&]() {
-        return QJsonObject{
-            {QStringLiteral("media_class"), MediaProbe::name(mediaClass)},
-            {QStringLiteral("initial"), gate.initialTarget()},
-            {QStringLiteral("final"), gate.target()},
+        return Json{
+            {"media_class", toStdString(MediaProbe::name(mediaClass))},
+            {"initial", gate.initialTarget()},
+            {"final", gate.target()},
         };
     };
     const auto stagingJson = [&]() {
-        return QJsonObject{
-            {QStringLiteral("budget_bytes"), static_cast<double>(stagingBytes)},
-            {QStringLiteral("fallback_extensions"),
-             QJsonArray::fromStringList(staging ? staging->fallbacks.sorted() : QStringList())},
+        return Json{
+            {"budget_bytes", stagingBytes},
+            {"fallback_extensions",
+             stringListToJsonArray(staging ? staging->fallbacks.sorted() : QStringList())},
         };
     };
     commitIfNeeded(true);
     commitTransaction(database);
 
     if (stopRequested()) {
-        QJsonObject payload =
+        Json payload =
             scanJson(scanned, skipped, failed, currentGroupCount(database), currentFeatureCount(database),
                      static_cast<int>(staleFeatureCount(database)),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - scanStarted).count(),
@@ -3374,10 +3545,9 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
                      true,
                      effectivePowerName,
                      effective.jobs);
-        payload.insert(QStringLiteral("decode_adaptation"), decodeAdaptationJson());
-        payload.insert(QStringLiteral("staging"), stagingJson());
-        payload.insert(QStringLiteral("decode_budget"),
-                       decodeBudgetJson(limits, gate.admissionStats(), oversized, nullptr));
+        payload["decode_adaptation"] = decodeAdaptationJson();
+        payload["staging"] = stagingJson();
+        payload["decode_budget"] = decodeBudgetJson(limits, gate.admissionStats(), oversized, nullptr);
         checkpointFeaturesWal(database, /*nonBlocking=*/true);
         return payload;
     }
@@ -3403,7 +3573,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
     if (options.stage == Stage::All && !fill.canceled) {
         writeLastScanSummary(database, scanned, skipped, failed, elapsedSecs, effectivePowerName);
     }
-    QJsonObject payload =
+    Json payload =
         scanJson(scanned, skipped, failed, groups, currentFeatureCount(database),
                  static_cast<int>(staleFeatureCount(database)),
                  elapsedSecs,
@@ -3412,24 +3582,23 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
                  effectivePowerName,
                  effective.jobs,
                  fillPtr);
-    payload.insert(QStringLiteral("decode_adaptation"), decodeAdaptationJson());
-    payload.insert(QStringLiteral("staging"), stagingJson());
-    payload.insert(QStringLiteral("decode_budget"),
-                   decodeBudgetJson(limits, gate.admissionStats(), oversized, fillPtr));
+    payload["decode_adaptation"] = decodeAdaptationJson();
+    payload["staging"] = stagingJson();
+    payload["decode_budget"] = decodeBudgetJson(limits, gate.admissionStats(), oversized, fillPtr);
     checkpointFeaturesWal(database, fill.canceled || stopRequested());
     return payload;
 }
 
-void emitTerminalResult(const QJsonObject &payload, bool json, bool progressJsonl)
+void emitTerminalResult(const Json &payload, bool json, bool progressJsonl)
 {
     if (progressJsonl) {
-        const QJsonObject event{
-            {QStringLiteral("protocol_version"), 1},
-            {QStringLiteral("request_id"), g_progressRequestId},
-            {QStringLiteral("event"), QStringLiteral("result")},
-            {QStringLiteral("result"), payload},
+        const Json event{
+            {"protocol_version", 1},
+            {"request_id", toStdString(g_progressRequestId)},
+            {"event", "result"},
+            {"result", payload},
         };
-        QTextStream(stdout) << QJsonDocument(event).toJson(QJsonDocument::Compact) << '\n';
+        writeLine(stdout, muzaiten::native::dumpJson(event));
     } else if (json) {
         emitJson(payload);
     } else {
@@ -3449,7 +3618,7 @@ int providerFailureCode(const FeatureProvider::Invocation &invocation)
 int runRefresh(const RefreshOptions &options)
 {
     g_progressJsonl = options.progress;
-    g_progressRequestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    g_progressRequestId = QString::fromStdString(muzaiten::native::randomUuidV4());
 
     // The lock file lives beside the store, so its directory must exist before
     // the lock is taken; the store itself is created later, under the lock.
@@ -3457,17 +3626,17 @@ int runRefresh(const RefreshOptions &options)
     if (lockFile.isEmpty() || !FeatureStoreLock::prepareDirectory(options.featuresPath)) {
         failWithCode(4, QStringLiteral("could not prepare the feature store at %1").arg(options.featuresPath));
     }
-    QLockFile lock(lockFile);
+    FeatureStoreLock::FileLock lock(lockFile);
     if (!lock.tryLock(0)) {
-        failWithCode(5, QStringLiteral("feature store is busy: %1").arg(lock.error()));
+        failWithCode(5, QStringLiteral("feature store is busy: %1").arg(lock.errorString()));
     }
 
-    QJsonObject result = runNativeRefresh(options);
+    Json result = runNativeRefresh(options);
 #ifdef MUZAITEN_FEATURES_TEST_CHECKPOINTS
     featuresTestCheckpoint("native-complete", 0);
 #endif
-    if (result.value(QStringLiteral("canceled")).toBool() || stopRequested()) {
-        result.insert(QStringLiteral("canceled"), true);
+    if (muzaiten::native::getBool(result, "canceled", false) || stopRequested()) {
+        result["canceled"] = true;
         emitTerminalResult(result, options.json, options.progress);
         return 130;
     }
@@ -3484,7 +3653,7 @@ int runRefresh(const RefreshOptions &options)
     };
     if (!semanticEnabled) {
         refreshProjection();
-        result.insert(QStringLiteral("semantic"), QJsonObject{{QStringLiteral("state"), QStringLiteral("disabled")}});
+        result["semantic"] = Json{{"state", "disabled"}};
         emitTerminalResult(result, options.json, options.progress);
         return 0;
     }
@@ -3493,7 +3662,7 @@ int runRefresh(const RefreshOptions &options)
         options.statePath, QStringLiteral("analysis.semantic.providerPath"));
     const auto provider = FeatureProvider::discover(options.providerPath, savedProvider);
     if (stopRequested()) {
-        result.insert(QStringLiteral("canceled"), true);
+        result["canceled"] = true;
         emitTerminalResult(result, options.json, options.progress);
         return 130;
     }
@@ -3502,15 +3671,15 @@ int runRefresh(const RefreshOptions &options)
     }
     const QString device = readStateSetting(
         options.statePath, QStringLiteral("analysis.semantic.device"), QStringLiteral("auto"));
-    QJsonObject scanParameters{
-        {QStringLiteral("features"), options.featuresPath},
-        {QStringLiteral("device"), device},
+    Json scanParameters{
+        {"features", toStdString(options.featuresPath)},
+        {"device", toStdString(device)},
     };
     if (options.limit > 0) {
-        scanParameters.insert(QStringLiteral("limit"), options.limit);
+        scanParameters["limit"] = options.limit;
     }
     if (options.semanticDecodeWorkers.has_value()) {
-        scanParameters.insert(QStringLiteral("decode_workers"), *options.semanticDecodeWorkers);
+        scanParameters["decode_workers"] = *options.semanticDecodeWorkers;
     }
     constexpr int kSemanticScanTimeoutMs = 4 * 60 * 60 * 1000;
     constexpr int kSemanticNeighborTimeoutMs = 30 * 60 * 1000;
@@ -3518,23 +3687,24 @@ int runRefresh(const RefreshOptions &options)
     const FeatureProvider::Invocation scan = FeatureProvider::invoke(
         provider->path,
         QStringLiteral("scan"),
-        scanParameters,
+        nativeToQJson(scanParameters),
         options.progress,
         stopRequested,
         kSemanticScanTimeoutMs,
         kSemanticIdleTimeoutMs);
+    const Json scanResultJson = qJsonToNative(scan.result);
     if (providerFailureCode(scan) == 130 || stopRequested()) {
-        result.insert(QStringLiteral("canceled"), true);
-        QJsonObject semantic{
-            {QStringLiteral("state"), QStringLiteral("canceled")},
-            {QStringLiteral("provider_path"), provider->path},
-            {QStringLiteral("provider_source"), provider->source},
-            {QStringLiteral("capabilities"), provider->capabilities},
+        result["canceled"] = true;
+        Json semantic{
+            {"state", "canceled"},
+            {"provider_path", toStdString(provider->path)},
+            {"provider_source", toStdString(provider->source)},
+            {"capabilities", qJsonToNative(provider->capabilities)},
         };
         if (!scan.result.isEmpty()) {
-            semantic.insert(QStringLiteral("scan"), scan.result);
+            semantic["scan"] = scanResultJson;
         }
-        result.insert(QStringLiteral("semantic"), semantic);
+        result["semantic"] = std::move(semantic);
         checkpointFeaturesWalFile(options.featuresPath, /*nonBlocking=*/true);
         emitTerminalResult(result, options.json, options.progress);
         return 130;
@@ -3545,29 +3715,29 @@ int runRefresh(const RefreshOptions &options)
                          .arg(scan.errorCode, scan.errorMessage));
     }
 
-    QJsonObject semantic{
-        {QStringLiteral("state"), QStringLiteral("ready")},
-        {QStringLiteral("provider_path"), provider->path},
-        {QStringLiteral("provider_source"), provider->source},
-        {QStringLiteral("capabilities"), provider->capabilities},
-        {QStringLiteral("scan"), scan.result},
+    Json semantic{
+        {"state", "ready"},
+        {"provider_path", toStdString(provider->path)},
+        {"provider_source", toStdString(provider->source)},
+        {"capabilities", qJsonToNative(provider->capabilities)},
+        {"scan", scanResultJson},
     };
-    if (scan.result.value(QStringLiteral("embedded")).toInt() > 0) {
+    if (muzaiten::native::getInt64(scanResultJson, "embedded", 0) > 0) {
         const FeatureProvider::Invocation neighbor = FeatureProvider::invoke(
             provider->path,
             QStringLiteral("neighbors"),
-            QJsonObject{{QStringLiteral("features"), options.featuresPath}},
+            nativeToQJson(Json{{"features", toStdString(options.featuresPath)}}),
             options.progress,
             stopRequested,
             kSemanticNeighborTimeoutMs,
             kSemanticIdleTimeoutMs);
         if (providerFailureCode(neighbor) == 130 || stopRequested()) {
-            result.insert(QStringLiteral("canceled"), true);
-            semantic.insert(QStringLiteral("state"), QStringLiteral("canceled"));
+            result["canceled"] = true;
+            semantic["state"] = "canceled";
             if (!neighbor.result.isEmpty()) {
-                semantic.insert(QStringLiteral("neighbors"), neighbor.result);
+                semantic["neighbors"] = qJsonToNative(neighbor.result);
             }
-            result.insert(QStringLiteral("semantic"), semantic);
+            result["semantic"] = std::move(semantic);
             checkpointFeaturesWalFile(options.featuresPath, /*nonBlocking=*/true);
             emitTerminalResult(result, options.json, options.progress);
             return 130;
@@ -3577,15 +3747,15 @@ int runRefresh(const RefreshOptions &options)
                          QStringLiteral("CLAP provider neighbor rebuild failed (%1): %2")
                              .arg(neighbor.errorCode, neighbor.errorMessage));
         }
-        semantic.insert(QStringLiteral("neighbors"), neighbor.result);
+        semantic["neighbors"] = qJsonToNative(neighbor.result);
     } else {
-        semantic.insert(QStringLiteral("neighbors"), QJsonObject{{QStringLiteral("state"), QStringLiteral("unchanged")}});
+        semantic["neighbors"] = Json{{"state", "unchanged"}};
     }
-    result.insert(QStringLiteral("semantic"), semantic);
+    result["semantic"] = std::move(semantic);
     checkpointFeaturesWalFile(options.featuresPath);
     refreshProjection();
     if (stopRequested()) {
-        result.insert(QStringLiteral("canceled"), true);
+        result["canceled"] = true;
         emitTerminalResult(result, options.json, options.progress);
         return 130;
     }
@@ -3658,39 +3828,44 @@ QString unsupportedSchemaCause(const SqliteDb &database)
 // one, so nothing here falls back to the writer's openFeaturesDatabase().
 SqliteDb openCurrentStoreReadOnly(const QString &path)
 {
-    const QFileInfo info(path);
-    if (!info.exists()) {
+    const std::filesystem::path fsPath = SqlUtil::fsPath(path);
+    std::error_code ec;
+    const auto st = std::filesystem::status(fsPath, ec);
+    if (ec || !std::filesystem::exists(st)) {
         failWithCode(4, QStringLiteral("feature store absent: %1 does not exist").arg(path));
     }
-    if (!info.isFile()) {
+    if (!std::filesystem::is_regular_file(st)) {
         failUnreadableStore(path, QStringLiteral("not a file"));
     }
-    const QString canonicalPath = info.canonicalFilePath().isEmpty() ? info.absoluteFilePath() : info.canonicalFilePath();
-    const QFileInfo canonicalInfo(canonicalPath);
+    const std::string canonicalPath = canonicalPathOrAbsolute(path);
+    const std::filesystem::path canonicalFs(canonicalPath);
+    const std::filesystem::path canonicalParent = canonicalFs.parent_path();
+    const std::string parentDir = canonicalParent.empty() ? std::string(".") : canonicalParent.string();
     // SQLite resolves symlinks to their canonical target and places WAL/SHM
     // sidecars beside that target, so writability and sidecar checks must use
     // the canonical path. When neither sidecar exists and the target directory
     // cannot be written, no writer can be active either, so the store is read
     // as immutable instead.
-    const bool immutable = !QFileInfo(canonicalInfo.absolutePath()).isWritable()
-        && !QFileInfo::exists(canonicalPath + QStringLiteral("-wal"))
-        && !QFileInfo::exists(canonicalPath + QStringLiteral("-shm"));
+    std::error_code sidecarEc;
+    const bool walExists = std::filesystem::exists(std::filesystem::path(canonicalPath + "-wal"), sidecarEc);
+    sidecarEc.clear();
+    const bool shmExists = std::filesystem::exists(std::filesystem::path(canonicalPath + "-shm"), sidecarEc);
+    const bool immutable = (::access(parentDir.c_str(), W_OK) != 0) && !walExists && !shmExists;
     SqliteOpenOptions opts;
     opts.readOnly = true;
     opts.createIfMissing = false;
     opts.walMode = false;
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
-    QString targetPath = canonicalPath;
+    std::filesystem::path targetPath(canonicalPath);
     if (immutable) {
-        targetPath = QUrl::fromLocalFile(canonicalPath).toString(QUrl::FullyEncoded)
-            + QStringLiteral("?immutable=1");
+        targetPath = std::filesystem::path(sqliteImmutableFileUri(canonicalPath));
         opts.openUri = true;
         opts.busyTimeoutMs = -1;
     } else {
         opts.busyTimeoutMs = 5000;
     }
-    auto opened = SqliteDb::open(SqlUtil::fsPath(targetPath), opts);
+    auto opened = SqliteDb::open(targetPath, opts);
     if (!opened) {
         failUnreadableStore(path, SqlUtil::fromUtf8(opened.error()));
     }
@@ -3712,50 +3887,52 @@ SqliteDb openCurrentStoreReadOnly(const QString &path)
 
 // The semantic provider's state. Without a feature-store path the provider
 // reports only its capabilities, model, runtime and device.
-QJsonObject semanticStatusJson(const StatusOptions &options)
+Json semanticStatusJson(const StatusOptions &options)
 {
     const bool enabled = settingEnabled(readStateSetting(
         options.statePath, QStringLiteral("analysis.semantic.enabled"), QStringLiteral("false")));
-    QJsonObject semantic{{QStringLiteral("enabled"), enabled}};
+    Json semantic{{"enabled", enabled}};
     const QString savedProvider = readStateSetting(
         options.statePath, QStringLiteral("analysis.semantic.providerPath"));
     if (const auto provider = FeatureProvider::discover(options.providerPath, savedProvider)) {
-        semantic.insert(QStringLiteral("state"), QStringLiteral("provider-ready"));
-        semantic.insert(QStringLiteral("provider_path"), provider->path);
-        semantic.insert(QStringLiteral("provider_source"), provider->source);
-        QJsonObject parameters;
+        semantic["state"] = "provider-ready";
+        semantic["provider_path"] = toStdString(provider->path);
+        semantic["provider_source"] = toStdString(provider->source);
+        Json parameters = Json::object();
         if (!options.semanticOnly) {
-            parameters.insert(QStringLiteral("features"), options.featuresPath);
+            parameters["features"] = toStdString(options.featuresPath);
         }
         const auto providerStatus = FeatureProvider::invoke(
             provider->path,
             QStringLiteral("status"),
-            parameters,
+            nativeToQJson(parameters),
             false,
             [] { return false; },
             kProviderStatusTimeoutMs);
         if (providerStatus.exitCode == 0) {
-            semantic.insert(QStringLiteral("provider"), providerStatus.result);
-            const QJsonObject model = providerStatus.result.value(QStringLiteral("model")).toObject();
-            if (!model.value(QStringLiteral("present")).toBool()
-                || !model.value(QStringLiteral("valid")).toBool()) {
-                semantic.insert(QStringLiteral("state"), QStringLiteral("model-missing"));
-            } else if (!providerStatus.result.value(QStringLiteral("model_extra_installed")).toBool()) {
-                semantic.insert(QStringLiteral("state"), QStringLiteral("provider-missing-component"));
+            const Json statusObj = qJsonToNative(providerStatus.result);
+            semantic["provider"] = statusObj;
+            const Json *model = muzaiten::native::getObject(statusObj, "model");
+            if (model == nullptr
+                || !muzaiten::native::getBool(*model, "present", false)
+                || !muzaiten::native::getBool(*model, "valid", false)) {
+                semantic["state"] = "model-missing";
+            } else if (!muzaiten::native::getBool(statusObj, "model_extra_installed", false)) {
+                semantic["state"] = "provider-missing-component";
             }
         } else {
-            semantic.insert(QStringLiteral("state"), QStringLiteral("provider-error"));
-            semantic.insert(QStringLiteral("error"), providerStatus.errorMessage);
+            semantic["state"] = "provider-error";
+            semantic["error"] = toStdString(providerStatus.errorMessage);
         }
     } else {
-        semantic.insert(QStringLiteral("state"), QStringLiteral("provider-missing"));
+        semantic["state"] = "provider-missing";
     }
     return semantic;
 }
 
 int runStatus(const StatusOptions &options)
 {
-    QJsonObject payload;
+    Json payload = Json::object();
     if (!options.semanticOnly) {
         SqliteDb database = openCurrentStoreReadOnly(options.featuresPath);
         try {
@@ -3764,7 +3941,7 @@ int runStatus(const StatusOptions &options)
             failUnreadableStore(options.featuresPath, QString::fromUtf8(error.what()));
         }
     }
-    payload.insert(QStringLiteral("semantic"), semanticStatusJson(options));
+    payload["semantic"] = semanticStatusJson(options);
     options.json ? emitJson(payload) : emitPlain(payload);
     return 0;
 }
@@ -3776,20 +3953,22 @@ int runStatus(const StatusOptions &options)
 // same data error (exit 4) the diagnostics report.
 int runIndexes(const IndexesOptions &options)
 {
-    const QFileInfo info(options.featuresPath);
-    if (!info.exists()) {
+    const std::filesystem::path fsPath = SqlUtil::fsPath(options.featuresPath);
+    std::error_code ec;
+    const auto st = std::filesystem::status(fsPath, ec);
+    if (ec || !std::filesystem::exists(st)) {
         failWithCode(4, QStringLiteral("feature store absent: %1 does not exist").arg(options.featuresPath));
     }
-    if (!info.isFile()) {
+    if (!std::filesystem::is_regular_file(st)) {
         failUnreadableStore(options.featuresPath, QStringLiteral("not a file"));
     }
     const QString lockFile = FeatureStoreLock::lockPath(options.featuresPath);
     if (lockFile.isEmpty()) {
         failWithCode(4, QStringLiteral("could not resolve the feature store at %1").arg(options.featuresPath));
     }
-    QLockFile lock(lockFile);
+    FeatureStoreLock::FileLock lock(lockFile);
     if (!lock.tryLock(0)) {
-        if (lock.error() == QLockFile::LockFailedError) {
+        if (lock.error() == FeatureStoreLock::FileLock::Error::LockFailed) {
             failWithCode(5, QStringLiteral("feature store is busy"));
         }
         failWithCode(4, QStringLiteral("could not take the writer lock %1").arg(lockFile));
@@ -3803,7 +3982,9 @@ int runIndexes(const IndexesOptions &options)
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
-    auto opened = SqliteDb::open(SqlUtil::fsPath(info.absoluteFilePath()), opts);
+    std::error_code absEc;
+    const std::filesystem::path absPath = std::filesystem::absolute(fsPath, absEc);
+    auto opened = SqliteDb::open((absEc || absPath.empty()) ? fsPath : absPath, opts);
     if (!opened) {
         failUnreadableStore(options.featuresPath, SqlUtil::fromUtf8(opened.error()));
     }
@@ -3824,23 +4005,21 @@ int runIndexes(const IndexesOptions &options)
         transaction.commit();
         checkpointFeaturesWal(database);
     } else {
-        const QString canonicalPath = info.canonicalFilePath().isEmpty()
-            ? info.absoluteFilePath()
-            : info.canonicalFilePath();
-        const QFileInfo walInfo(canonicalPath + QStringLiteral("-wal"));
-        if (walInfo.exists() && walInfo.size() > 0) {
+        const std::string canonicalPath = canonicalPathOrAbsolute(options.featuresPath);
+        const std::filesystem::path walPath(canonicalPath + "-wal");
+        std::error_code walEc;
+        if (std::filesystem::exists(walPath, walEc) && std::filesystem::file_size(walPath, walEc) > 0 && !walEc) {
             checkpointFeaturesWal(database);
         }
     }
 
     if (options.json) {
-        emitJson(QJsonObject{{QStringLiteral("created"), QJsonArray::fromStringList(created)}});
+        emitJson(Json{{"created", stringListToJsonArray(created)}});
     } else {
-        QTextStream out(stdout);
-        out.setEncoding(QStringConverter::Utf8);
-        out << (created.isEmpty() ? QStringLiteral("indexes up to date")
-                                  : QStringLiteral("created: %1").arg(created.join(QStringLiteral(", "))))
-            << '\n';
+        const QString line = created.isEmpty()
+            ? QStringLiteral("indexes up to date")
+            : QStringLiteral("created: %1").arg(created.join(QStringLiteral(", ")));
+        writeLine(stdout, toStdString(line));
     }
     return 0;
 }
@@ -3938,15 +4117,15 @@ FeatureProvider::Resolved requireProvider(const ProviderOptions &options)
 
 int runProviderOperation(const ProviderOptions &options,
                          const QString &operation,
-                         const QJsonObject &parameters,
+                         const Json &parameters,
                          bool lockStore)
 {
     g_stopRequested.store(false, std::memory_order_relaxed);
     std::signal(SIGTERM, requestStop);
     std::signal(SIGINT, requestStop);
     g_progressJsonl = options.progress;
-    g_progressRequestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    std::optional<QLockFile> lock;
+    g_progressRequestId = QString::fromStdString(muzaiten::native::randomUuidV4());
+    std::optional<FeatureStoreLock::FileLock> lock;
     if (lockStore) {
         const QString lockFile = FeatureStoreLock::lockPath(options.featuresPath);
         if (lockFile.isEmpty() || !FeatureStoreLock::prepareDirectory(options.featuresPath)) {
@@ -3963,6 +4142,7 @@ int runProviderOperation(const ProviderOptions &options,
     // to full discovery once in case a later candidate is the working one.
     const bool fastResolve = operation == QLatin1String("query");
     const int timeoutMs = fastResolve ? kProcessTimeoutMs : 0;
+    const QJsonObject qParams = nativeToQJson(parameters);
     FeatureProvider::Resolved provider;
     FeatureProvider::Invocation invocation;
     if (fastResolve) {
@@ -3972,31 +4152,32 @@ int runProviderOperation(const ProviderOptions &options,
         if (trusted) {
             provider = *trusted;
             invocation = FeatureProvider::invoke(
-                provider.path, operation, parameters, options.progress, stopRequested, timeoutMs);
+                provider.path, operation, qParams, options.progress, stopRequested, timeoutMs);
         }
         if (!trusted || invocation.exitCode != 0) {
             const QString trustedPath = trusted ? trusted->path : QString();
             const FeatureProvider::Resolved discovered = requireProvider(options);
-            if (QFileInfo(discovered.path).canonicalFilePath()
-                != QFileInfo(trustedPath).canonicalFilePath()) {
+            const std::string discoveredCanon = canonicalPathOrAbsolute(discovered.path);
+            const std::string trustedCanon = trustedPath.isEmpty() ? std::string{} : canonicalPathOrAbsolute(trustedPath);
+            if (discoveredCanon != trustedCanon) {
                 provider = discovered;
                 invocation = FeatureProvider::invoke(
-                    provider.path, operation, parameters, options.progress, stopRequested, timeoutMs);
+                    provider.path, operation, qParams, options.progress, stopRequested, timeoutMs);
             }
         }
     } else {
         provider = requireProvider(options);
         invocation = FeatureProvider::invoke(
-            provider.path, operation, parameters, options.progress, stopRequested, timeoutMs);
+            provider.path, operation, qParams, options.progress, stopRequested, timeoutMs);
     }
     if (invocation.exitCode != 0) {
         failWithCode(providerFailureCode(invocation),
                      QStringLiteral("provider %1 failed (%2): %3")
                          .arg(operation, invocation.errorCode, invocation.errorMessage));
     }
-    QJsonObject result = invocation.result;
-    result.insert(QStringLiteral("provider_path"), provider.path);
-    result.insert(QStringLiteral("provider_source"), provider.source);
+    Json result = qJsonToNative(invocation.result);
+    result["provider_path"] = toStdString(provider.path);
+    result["provider_source"] = toStdString(provider.source);
     emitTerminalResult(result, options.json, options.progress);
     return 0;
 }
@@ -4006,7 +4187,7 @@ int runModelDownload(const ProviderOptions &options)
     // "audio" skips the ~500 MB text tower: radio and the analysis scan only
     // need the audio graph; free-text semantic queries need the full bundle.
     return runProviderOperation(options, QStringLiteral("model-download"),
-                                QJsonObject{{QStringLiteral("components"), options.components}}, false);
+                                Json{{"components", toStdString(options.components)}}, false);
 }
 
 int runQuery(const ProviderOptions &options)
@@ -4014,8 +4195,7 @@ int runQuery(const ProviderOptions &options)
     return runProviderOperation(
         options,
         QStringLiteral("query"),
-        QJsonObject{{QStringLiteral("text"), options.text},
-                    {QStringLiteral("device"), options.device}},
+        Json{{"text", toStdString(options.text)}, {"device", toStdString(options.device)}},
         false);
 }
 
@@ -4027,7 +4207,7 @@ int runNeighbors(const ProviderOptions &options)
     return runProviderOperation(
         options,
         QStringLiteral("neighbors"),
-        QJsonObject{{QStringLiteral("features"), options.featuresPath}},
+        Json{{"features", toStdString(options.featuresPath)}},
         true);
 }
 

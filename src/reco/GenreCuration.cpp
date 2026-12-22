@@ -5,7 +5,6 @@
 #include "reco/SelectedRadioLibrary.h"
 
 #include <QHash>
-#include <QRegularExpression>
 #include <QSet>
 
 #include <algorithm>
@@ -23,18 +22,58 @@ bool hasNonAsciiLetter(const QString &s)
     return false;
 }
 
-QString punctuationFoldKey(QString s)
+QString punctuationFoldKey(const QString &s)
 {
-    static const QRegularExpression nonAlnum(QStringLiteral("[^a-z0-9]"));
-    s.remove(nonAlnum);
-    return s;
+    QString out;
+    out.reserve(s.size());
+    for (const QChar c : s) {
+        const char16_t u = c.unicode();
+        if ((u >= u'a' && u <= u'z') || (u >= u'0' && u <= u'9')) {
+            out.append(c);
+        }
+    }
+    return out;
 }
 
 bool looksLikeClassifierToken(const QString &genre)
 {
-    static const QRegularExpression classifier(QStringLiteral(
-        "^(?:[a-z]{1,4}:[^\\s].*|\\d+_information:.*|[a-z0-9_.-]{1,32}:[^\\s].*)$"));
-    return classifier.match(genre).hasMatch();
+    const qsizetype colon = genre.indexOf(u':');
+    if (colon <= 0) {
+        return false;
+    }
+    const QStringView prefix = QStringView(genre).left(colon);
+    const QStringView suffix = QStringView(genre).mid(colon + 1);
+
+    // Matches \d+_information:.*
+    constexpr QStringView kInfoSuffix = u"_information";
+    if (prefix.size() > kInfoSuffix.size() && prefix.endsWith(kInfoSuffix)) {
+        const QStringView digits = prefix.left(prefix.size() - kInfoSuffix.size());
+        bool allDigits = !digits.isEmpty();
+        for (const QChar c : digits) {
+            if (!(c >= u'0' && c <= u'9')) {
+                allDigits = false;
+                break;
+            }
+        }
+        if (allDigits) {
+            return true;
+        }
+    }
+
+    // Matches [a-z0-9_.-]{1,32}:[^\s].* (which also covers [a-z]{1,4}:[^\s].*)
+    if (prefix.size() <= 32 && !suffix.isEmpty() && !suffix.front().isSpace()) {
+        for (const QChar c : prefix) {
+            const char16_t u = c.unicode();
+            const bool ok = (u >= u'a' && u <= u'z')
+                || (u >= u'0' && u <= u'9')
+                || u == u'_' || u == u'.' || u == u'-';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 } // namespace

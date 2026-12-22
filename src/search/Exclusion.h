@@ -8,10 +8,9 @@
 // queries, with wildcard boundaries preserved. Globs are auto-lowered to the
 // cheapest matcher at compile time: a bare word or `*word*` becomes a substring
 // test, `word*` a prefix, `*word` a suffix, and anything with interior `*`/`?`
-// falls back to a compiled wildcard regex.
+// runs an iterative wildcard matcher over the folded tokens.
 
 #include <QMetaType>
-#include <QRegularExpression>
 #include <QString>
 #include <QStringView>
 #include <QVector>
@@ -47,16 +46,22 @@ public:
     bool isValid() const { return m_valid; }
 
 private:
-    enum class Kind { Substring, Prefix, Suffix, Regex };
+    enum class Kind { Substring, Prefix, Suffix, Glob };
+    enum class TokenKind { Literal, Star, Question };
+    struct Token {
+        TokenKind kind;
+        QString text;
+    };
 
     bool matchField(QStringView normField) const;
     bool matchFieldUtf8(std::string_view normField) const;
+    bool matchGlobUnanchored(QStringView segment) const;
 
-    ExcludeScope        m_scope = ExcludeScope::Path;
-    Kind                m_kind  = Kind::Substring;
-    QString             m_needle;   // folded, for substring/prefix/suffix
-    QRegularExpression  m_regex;    // for Kind::Regex (case-insensitive)
-    bool                m_valid = false;
+    ExcludeScope    m_scope = ExcludeScope::Path;
+    Kind            m_kind  = Kind::Substring;
+    QString         m_needle;   // folded, for substring/prefix/suffix
+    QVector<Token>  m_tokens;   // folded, for Kind::Glob
+    bool            m_valid = false;
 };
 
 using ExclusionSet = QVector<ExcludeMatcher>;

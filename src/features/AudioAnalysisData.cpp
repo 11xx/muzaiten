@@ -8,13 +8,12 @@
 #include "native/SqliteDb.h"
 #include "reco/SelectedRadioLibrary.h"
 
-#include <QDateTime>
-#include <QFileInfo>
 #include <QHash>
-#include <QLocale>
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <system_error>
 
 namespace {
 
@@ -239,7 +238,8 @@ StatusSummary loadStatus(const QString &featuresPath)
 {
     StatusSummary summary;
     summary.path = featuresPath;
-    summary.found = QFileInfo::exists(featuresPath);
+    std::error_code ec;
+    summary.found = std::filesystem::exists(SqlUtil::fsPath(featuresPath), ec);
     if (!summary.found) {
         summary.message = QStringLiteral("features.sqlite not found");
         return summary;
@@ -433,8 +433,8 @@ QString copyDisplayTitle(const DuplicateCopy &copy)
     if (!copy.title.trimmed().isEmpty()) {
         return copy.title;
     }
-    const QFileInfo info(copy.path);
-    return info.fileName().isEmpty() ? copy.path : info.fileName();
+    const std::string name = SqlUtil::fsPath(copy.path).filename().string();
+    return name.empty() ? copy.path : QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()));
 }
 
 } // namespace AudioAnalysisData

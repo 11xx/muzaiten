@@ -6,19 +6,19 @@
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "domain/CoreStore.h"
+#include "native/Crypto.h"
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/LocalCatalogue.h"
 #include "scanner/DirectoryExclusion.h"
 #include "scanner/LibraryScanner.h"
 #include "search/SearchRecord.h"
 
-#include <QCryptographicHash>
 #include <QDataStream>
-#include <QDir>
 #include <QHash>
 #include <QIODevice>
 
 #include <algorithm>
+#include <filesystem>
 #include <mutex>
 #include <unordered_map>
 
@@ -87,9 +87,11 @@ std::string pathKey(const QString &cachePath)
 QString catalogueProjectionPath(const CorePath &path)
 {
     const QString cacheDir = AppPaths::cacheDir(path.profilePaths(), true);
-    const QString projectionsDir = QDir(cacheDir).filePath(QStringLiteral("projections"));
-    return QDir(projectionsDir).filePath(
-        QStringLiteral("catalogue-%1.idx").arg(QString::fromStdString(path.generationId().text())));
+    const std::filesystem::path dest = std::filesystem::path(pathKey(cacheDir))
+        / "projections"
+        / ("catalogue-" + path.generationId().text() + ".idx");
+    const std::string s = dest.string();
+    return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
 }
 
 std::string catalogueStampFromSignature(const Search::CacheSignature &signature)
@@ -144,7 +146,8 @@ std::string buildCatalogueStamp(const Database &profile,
         AppPaths::dataDir(path.profilePaths(), false), 0);
     sig.coreGeneration = QString::fromStdString(revision->localGeneration);
     sig.coreWriterOrigin = QString::fromStdString(revision->writerOrigin);
-    sig.coreScopeDigest = QString::fromLatin1(QCryptographicHash::hash(scope, QCryptographicHash::Sha256).toHex());
+    sig.coreScopeDigest = QString::fromStdString(muzaiten::native::sha256Hex(
+        std::string_view(scope.constData(), static_cast<std::size_t>(scope.size()))));
     sig.catalogueRevision = revision->revision;
     if (mpdRevisionOut) *mpdRevisionOut = mpdRevision->toStdString();
     if (rootsOut) *rootsOut = std::move(roots);

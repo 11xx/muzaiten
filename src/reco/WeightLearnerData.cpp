@@ -1,6 +1,7 @@
 #include "reco/WeightLearnerData.h"
 
 #include "db/SqlUtil.h"
+#include "native/Json.h"
 #include "native/SqliteDb.h"
 #include "reco/TrackScorer.h"
 #include "reco/RadioHistory.h"
@@ -8,32 +9,32 @@
 #include <QMap>
 #include <QSet>
 
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace {
+
+using muzaiten::native::Json;
 
 QVector<TrackScorer::Component> componentsFromJson(const QByteArray &json)
 {
     QVector<TrackScorer::Component> components;
-    const QJsonDocument document = QJsonDocument::fromJson(json);
-    if (!document.isArray()) {
+    auto parsed = muzaiten::native::parseJson(
+        std::string_view(json.constData(), static_cast<std::size_t>(json.size())));
+    if (!parsed || !parsed->is_array()) {
         return components;
     }
-    const QJsonArray array = document.array();
-    components.reserve(array.size());
-    for (const QJsonValue &value : array) {
-        const QJsonObject object = value.toObject();
-        const QString name = object.value(QStringLiteral("name")).toString();
-        const QJsonValue componentValue = object.value(QStringLiteral("value"));
-        if (name.isEmpty() || !componentValue.isDouble()) {
+    components.reserve(static_cast<qsizetype>(parsed->size()));
+    for (const Json &value : *parsed) {
+        if (!value.is_object()) continue;
+        const std::string name = muzaiten::native::getString(value, "name");
+        const auto val = muzaiten::native::findField(value, "value");
+        const auto num = val ? muzaiten::native::getDouble(*val) : std::nullopt;
+        if (name.empty() || !num.has_value()) {
             continue;
         }
-        components.push_back({name, componentValue.toDouble()});
+        components.push_back({QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size())), *num});
     }
     return components;
 }
@@ -194,10 +195,16 @@ LoadResult loadSamples(const muzaiten::domain::HistoryStore &history)
         if (!byStart.contains(event.started))
             byStart.insert(event.started, isEarlySkip(event.outcome, event.playedMs, event.durationMs));
     });
-    const auto removed = RadioHistory::visitRuntime(history, "org.muzaiten.queue-removal/1", [&](const QJsonObject &row) {
-        if (!row.value(QStringLiteral("was_radio_pick")).toBool() || !row.value(QStringLiteral("was_unheard")).toBool()) return;
-        const auto path = row.value(QStringLiteral("track")).toObject().value(QStringLiteral("path")).toString();
-        if (!path.isEmpty()) removals[path].insert(row.value(QStringLiteral("occurred_at")).toInteger());
+    const auto removed = RadioHistory::visitRuntime(history, "org.muzaiten.queue-removal/1", [&](const Json &row) {
+        if (!muzaiten::native::getBool(row, "was_radio_pick", false)
+            || !muzaiten::native::getBool(row, "was_unheard", false)) return;
+        const Json *track = muzaiten::native::getObject(row, "track");
+        if (!track) return;
+        const std::string pathStr = muzaiten::native::getString(*track, "path");
+        if (!pathStr.empty()) {
+            const QString path = QString::fromUtf8(pathStr.data(), static_cast<qsizetype>(pathStr.size()));
+            removals[path].insert(muzaiten::native::getInt64(row, "occurred_at", 0));
+        }
     });
     for (const auto *read : {&played, &removed}) {
         if (!*read) {
@@ -205,26 +212,32 @@ LoadResult loadSamples(const muzaiten::domain::HistoryStore &history)
             return result;
         }
     }
-    QList<QJsonObject> picks;
-    const auto picked = RadioHistory::visitRuntime(history, "org.muzaiten.radio-pick/1", [&](const QJsonObject &row) {
+    std::vector<Json> picks;
+    const auto picked = RadioHistory::visitRuntime(history, "org.muzaiten.radio-pick/1", [&](const Json &row) {
         picks.push_back(row);
     });
     if (!picked) {
         result.error = QString::fromStdString(picked.error().detail);
         return result;
     }
-    const auto stamp = [](const QJsonObject &row) { return row.value(QStringLiteral("occurred_at")).toInteger(); };
+    const auto stamp = [](const Json &row) { return muzaiten::native::getInt64(row, "occurred_at", 0); };
     std::stable_sort(picks.begin(), picks.end(), [&](const auto &a, const auto &b) { return stamp(a) < stamp(b); });
-    QVector<QJsonObject> unheard;
-    const auto sample = [&](const QJsonObject &row, bool early, double weight) {
+    std::vector<Json> unheard;
+    const auto sample = [&](const Json &row, bool early, double weight) {
+        const Json *wObj = muzaiten::native::getObject(row, "weights");
+        const Json *cArr = muzaiten::native::getArray(row, "components");
+        const std::string wStr = muzaiten::native::dumpJson(wObj ? *wObj : Json::object());
+        const std::string cStr = muzaiten::native::dumpJson(cArr ? *cArr : Json::array());
         return appendSample(
-            QString::fromUtf8(QJsonDocument(row.value(QStringLiteral("weights")).toObject()).toJson(QJsonDocument::Compact)),
-            QString::fromUtf8(QJsonDocument(row.value(QStringLiteral("components")).toArray()).toJson(QJsonDocument::Compact)),
+            QString::fromUtf8(wStr.data(), static_cast<qsizetype>(wStr.size())),
+            QString::fromUtf8(cStr.data(), static_cast<qsizetype>(cStr.size())),
             early, weight, result);
     };
     for (const auto &pick : picks) {
-        const auto path = pick.value(QStringLiteral("track")).toObject().value(QStringLiteral("path")).toString();
-        if (path.isEmpty()) continue;
+        const Json *track = muzaiten::native::getObject(pick, "track");
+        const std::string pathStr = track ? muzaiten::native::getString(*track, "path") : std::string{};
+        if (pathStr.empty()) continue;
+        const QString path = QString::fromUtf8(pathStr.data(), static_cast<qsizetype>(pathStr.size()));
         const auto lower = stamp(pick);
         const auto inWindow = [&](qint64 at) {
             return at >= lower && static_cast<quint64>(at) - static_cast<quint64>(lower) <= kJoinWindowSecs;

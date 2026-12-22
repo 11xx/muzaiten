@@ -3,17 +3,14 @@
 #include "app/AppPaths.h"
 #include "core/AllocatorTuning.h"
 #include "musicdata/ReaderRules.h"
+#include "native/Json.h"
 #include "projections/CatalogueSnapshot.h"
 #include "reco/RadioHistory.h"
 #include "reco/WeightLearnerData.h"
 
-#include <QDir>
-#include <QFile>
-#include <QJsonArray>
-#include <QJsonObject>
-
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <mutex>
 
@@ -804,9 +801,11 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
 QString historyAffinityProjectionPath(const HistoryPath &path)
 {
     const QString cacheDir = AppPaths::cacheDir(path.corePath().profilePaths(), true);
-    const QString projectionsDir = QDir(cacheDir).filePath(QStringLiteral("projections"));
-    return QDir(projectionsDir).filePath(
-        QStringLiteral("history-affinity-%1.idx").arg(QString::fromStdString(path.corePath().generationId().text())));
+    const std::filesystem::path dest = std::filesystem::path(toUtf8(cacheDir))
+        / "projections"
+        / ("history-affinity-" + path.corePath().generationId().text() + ".idx");
+    const std::string s = dest.string();
+    return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
 }
 
 std::string buildHistoryAffinityStamp(const HistoryPath &historyPath,
@@ -963,20 +962,22 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
     std::unordered_map<std::string, Cutoff> byRecordingCutoff;
 
     const auto forgotRes = RadioHistory::visitRuntime(history, "org.muzaiten.forget-behavior/1",
-        [&](const QJsonObject &body) {
-            const std::int64_t ts = body.value(QStringLiteral("occurred_at")).toInteger();
-            const bool imported = body.value(QStringLiteral("include_imported")).toBool();
+        [&](const muzaiten::native::Json &body) {
+            const std::int64_t ts = muzaiten::native::getInt64(body, "occurred_at", 0);
+            const bool imported = muzaiten::native::getBool(body, "include_imported", false);
             const auto bump = [&](Cutoff &c) {
                 c.play = std::max(c.play, ts);
                 if (imported) c.imported = std::max(c.imported, ts);
             };
-            for (const auto &pv : body.value(QStringLiteral("paths")).toArray()) {
-                if (!pv.isString()) continue;
-                const std::string p = toUtf8(pv.toString());
-                if (!p.empty()) bump(byPathCutoff[p]);
+            if (const auto *paths = muzaiten::native::getArray(body, "paths")) {
+                for (const auto &pv : *paths) {
+                    if (!pv.is_string()) continue;
+                    const std::string p = pv.get<std::string>();
+                    if (!p.empty()) bump(byPathCutoff[p]);
+                }
             }
-            for (const auto &field : {QStringLiteral("recording"), QStringLiteral("observed_recording")}) {
-                const std::string r = canonicalOf(toUtf8(body.value(field).toString()));
+            for (const char *field : {"recording", "observed_recording"}) {
+                const std::string r = canonicalOf(muzaiten::native::getString(body, field));
                 if (!r.empty()) bump(byRecordingCutoff[r]);
             }
         });

@@ -1,8 +1,12 @@
 #include "search/RankConfig.h"
 
-#include <QJsonArray>
+#include "native/Json.h"
+
 #include <QJsonDocument>
 #include <QJsonObject>
+
+#include <string>
+#include <string_view>
 
 namespace Search {
 
@@ -30,25 +34,92 @@ RankKind RankConfig::rankKindFromString(const QString &s, RankKind fallback)
 
 namespace {
 
-QString dirToString(MusicSort::SortDirection d)
+using muzaiten::native::Json;
+
+std::string toStdString(const QString &s)
 {
-    return d == MusicSort::SortDirection::Ascending ? QStringLiteral("asc") : QStringLiteral("desc");
+    const QByteArray utf8 = s.toUtf8();
+    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
 }
 
-MusicSort::SortDirection dirFromString(const QString &s)
+QString toQString(std::string_view sv)
 {
-    return s == QStringLiteral("asc") ? MusicSort::SortDirection::Ascending
-                                      : MusicSort::SortDirection::Descending;
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
 }
 
-QString scopeToString(ExcludeScope s)
+std::string dirToString(MusicSort::SortDirection d)
 {
-    return s == ExcludeScope::AnyField ? QStringLiteral("any") : QStringLiteral("path");
+    return d == MusicSort::SortDirection::Ascending ? "asc" : "desc";
 }
 
-ExcludeScope scopeFromString(const QString &s)
+MusicSort::SortDirection dirFromString(std::string_view s)
 {
-    return s == QStringLiteral("any") ? ExcludeScope::AnyField : ExcludeScope::Path;
+    return s == "asc" ? MusicSort::SortDirection::Ascending
+                      : MusicSort::SortDirection::Descending;
+}
+
+std::string scopeToString(ExcludeScope s)
+{
+    return s == ExcludeScope::AnyField ? "any" : "path";
+}
+
+ExcludeScope scopeFromString(std::string_view s)
+{
+    return s == "any" ? ExcludeScope::AnyField : ExcludeScope::Path;
+}
+
+Json toNativeJson(const RankConfig &cfg)
+{
+    Json ruleArr = Json::array();
+    for (const RankRule &r : cfg.rules) {
+        ruleArr.push_back({
+            {"kind", toStdString(RankConfig::rankKindToString(r.kind))},
+            {"field", toStdString(MusicSort::sortFieldToString(r.field))},
+            {"param", toStdString(r.param)},
+            {"dir", dirToString(r.dir)},
+            {"enabled", r.enabled},
+        });
+    }
+    Json exclArr = Json::array();
+    for (const ExcludeRule &e : cfg.excludes) {
+        exclArr.push_back({
+            {"glob", toStdString(e.glob)},
+            {"scope", scopeToString(e.scope)},
+        });
+    }
+    return Json{
+        {"rules", std::move(ruleArr)},
+        {"excludes", std::move(exclArr)},
+    };
+}
+
+RankConfig fromNativeJson(const Json &obj)
+{
+    RankConfig c;
+    if (const Json *rules = muzaiten::native::getArray(obj, "rules")) {
+        for (const Json &o : *rules) {
+            if (!o.is_object()) continue;
+            RankRule r;
+            r.kind = RankConfig::rankKindFromString(toQString(muzaiten::native::getString(o, "kind")),
+                                                    RankKind::Relevance);
+            r.field = MusicSort::sortFieldFromString(toQString(muzaiten::native::getString(o, "field")),
+                                                     MusicSort::SortField::AlbumArtist);
+            r.param = toQString(muzaiten::native::getString(o, "param"));
+            r.dir = dirFromString(muzaiten::native::getString(o, "dir"));
+            r.enabled = muzaiten::native::getBool(o, "enabled", true);
+            c.rules.push_back(r);
+        }
+    }
+    if (const Json *excludes = muzaiten::native::getArray(obj, "excludes")) {
+        for (const Json &o : *excludes) {
+            if (!o.is_object()) continue;
+            ExcludeRule e;
+            e.glob = toQString(muzaiten::native::getString(o, "glob"));
+            e.scope = scopeFromString(muzaiten::native::getString(o, "scope"));
+            if (!e.glob.trimmed().isEmpty()) c.excludes.push_back(e);
+        }
+    }
+    return c;
 }
 
 } // namespace
@@ -67,67 +138,36 @@ RankConfig RankConfig::defaultConfig()
 
 QJsonObject RankConfig::toJson() const
 {
-    QJsonArray ruleArr;
-    for (const RankRule &r : rules) {
-        QJsonObject o;
-        o.insert(QStringLiteral("kind"), rankKindToString(r.kind));
-        o.insert(QStringLiteral("field"), MusicSort::sortFieldToString(r.field));
-        o.insert(QStringLiteral("param"), r.param);
-        o.insert(QStringLiteral("dir"), dirToString(r.dir));
-        o.insert(QStringLiteral("enabled"), r.enabled);
-        ruleArr.append(o);
-    }
-    QJsonArray exclArr;
-    for (const ExcludeRule &e : excludes) {
-        QJsonObject o;
-        o.insert(QStringLiteral("glob"), e.glob);
-        o.insert(QStringLiteral("scope"), scopeToString(e.scope));
-        exclArr.append(o);
-    }
-    QJsonObject root;
-    root.insert(QStringLiteral("rules"), ruleArr);
-    root.insert(QStringLiteral("excludes"), exclArr);
-    return root;
+    const std::string dumped = muzaiten::native::dumpJson(toNativeJson(*this));
+    return QJsonDocument::fromJson(QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size()))).object();
 }
 
 RankConfig RankConfig::fromJson(const QJsonObject &obj)
 {
-    RankConfig c;
-    for (const QJsonValue &v : obj.value(QStringLiteral("rules")).toArray()) {
-        const QJsonObject o = v.toObject();
-        RankRule r;
-        r.kind = rankKindFromString(o.value(QStringLiteral("kind")).toString(), RankKind::Relevance);
-        r.field = MusicSort::sortFieldFromString(o.value(QStringLiteral("field")).toString(),
-                                                 MusicSort::SortField::AlbumArtist);
-        r.param = o.value(QStringLiteral("param")).toString();
-        r.dir = dirFromString(o.value(QStringLiteral("dir")).toString());
-        r.enabled = o.value(QStringLiteral("enabled")).toBool(true);
-        c.rules.push_back(r);
-    }
-    for (const QJsonValue &v : obj.value(QStringLiteral("excludes")).toArray()) {
-        const QJsonObject o = v.toObject();
-        ExcludeRule e;
-        e.glob = o.value(QStringLiteral("glob")).toString();
-        e.scope = scopeFromString(o.value(QStringLiteral("scope")).toString());
-        if (!e.glob.trimmed().isEmpty()) c.excludes.push_back(e);
-    }
-    return c;
+    const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+    auto parsed = muzaiten::native::parseJson(
+        std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+    return (parsed && parsed->is_object()) ? fromNativeJson(*parsed) : RankConfig{};
 }
 
 RankConfig RankConfig::fromJsonString(const QString &json)
 {
     if (json.trimmed().isEmpty()) return defaultConfig();
-    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
-    if (!doc.isObject()) return defaultConfig();
-    const QJsonObject config = doc.object();
-    if (!config.value(QStringLiteral("rules")).isArray()
-        && !config.value(QStringLiteral("excludes")).isArray()) return defaultConfig();
-    return fromJson(config);
+    const QByteArray utf8 = json.toUtf8();
+    auto parsed = muzaiten::native::parseJson(
+        std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    if (!parsed || !parsed->is_object()) return defaultConfig();
+    if (muzaiten::native::getArray(*parsed, "rules") == nullptr
+        && muzaiten::native::getArray(*parsed, "excludes") == nullptr) {
+        return defaultConfig();
+    }
+    return fromNativeJson(*parsed);
 }
 
 QString RankConfig::toJsonString() const
 {
-    return QString::fromUtf8(QJsonDocument(toJson()).toJson(QJsonDocument::Compact));
+    const std::string dumped = muzaiten::native::dumpJson(toNativeJson(*this));
+    return QString::fromUtf8(dumped.data(), static_cast<qsizetype>(dumped.size()));
 }
 
 } // namespace Search

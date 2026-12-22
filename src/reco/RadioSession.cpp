@@ -2,8 +2,8 @@
 
 #include "core/FoldKey.h"
 #include "core/GenreTags.h"
+#include "native/Json.h"
 
-#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRandomGenerator>
@@ -13,6 +13,8 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -78,43 +80,69 @@ void pushRecentArtist(QStringList &artists, const QString &folded, int limit)
     }
 }
 
-QJsonArray stringListToJson(const QStringList &strings)
+using muzaiten::native::Json;
+
+std::string toStdString(const QString &s)
 {
-    QJsonArray json;
+    const QByteArray utf8 = s.toUtf8();
+    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+}
+
+QString toQString(std::string_view sv)
+{
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
+Json stringListToJson(const QStringList &strings)
+{
+    Json json = Json::array();
     for (const QString &value : strings) {
-        json.append(value);
+        json.push_back(toStdString(value));
     }
     return json;
 }
 
-QStringList stringListFromJson(const QJsonValue &value);
+QStringList stringListFromJson(const Json *value);
 
-QJsonObject candidateToJson(const TrackScorer::Candidate &candidate, const QString &sourcePath)
+Json candidateToJson(const TrackScorer::Candidate &candidate, const QString &sourcePath)
 {
-    QJsonObject object{
-        {QStringLiteral("path"), candidate.path},
-        {QStringLiteral("contentGroupId"), QString::number(candidate.contentGroupId)},
-        {QStringLiteral("songKey"), candidate.songKey},
-        {QStringLiteral("artistFolded"), candidate.artistFolded},
-        {QStringLiteral("albumKey"), candidate.albumKey},
-        {QStringLiteral("genresFolded"), stringListToJson(GenreTags::informative(candidate.genresFolded))},
-        {QStringLiteral("year"), candidate.year},
-        {QStringLiteral("tempoBpm"), candidate.tempoBpm},
-        {QStringLiteral("energy"), candidate.energy},
-        {QStringLiteral("effectiveRating0To100"), candidate.effectiveRating0To100},
-        {QStringLiteral("hasUserRating"), candidate.hasUserRating},
-        {QStringLiteral("sourcePath"), sourcePath},
+    return Json{
+        {"path", toStdString(candidate.path)},
+        {"contentGroupId", std::to_string(candidate.contentGroupId)},
+        {"songKey", toStdString(candidate.songKey)},
+        {"artistFolded", toStdString(candidate.artistFolded)},
+        {"albumKey", toStdString(candidate.albumKey)},
+        {"genresFolded", stringListToJson(GenreTags::informative(candidate.genresFolded))},
+        {"year", candidate.year},
+        {"tempoBpm", candidate.tempoBpm},
+        {"energy", candidate.energy},
+        {"effectiveRating0To100", candidate.effectiveRating0To100},
+        {"hasUserRating", candidate.hasUserRating},
+        {"sourcePath", toStdString(sourcePath)},
     };
-    return object;
 }
 
-bool qint64NumberFromJson(const QJsonValue &value, qint64 minimum, qint64 maximum,
+bool qint64NumberFromJson(const Json &value, qint64 minimum, qint64 maximum,
                           qint64 *result)
 {
-    if (result == nullptr || !value.isDouble()) {
+    if (result == nullptr || !value.is_number()) {
         return false;
     }
-    const double number = value.toDouble();
+    if (value.is_number_integer()) {
+        const qint64 n = value.get<qint64>();
+        if (n < minimum || n > maximum) return false;
+        *result = n;
+        return true;
+    }
+    if (value.is_number_unsigned()) {
+        const auto u = value.get<quint64>();
+        if (maximum < 0 || u > static_cast<quint64>(maximum)) return false;
+        const auto n = static_cast<qint64>(u);
+        if (n < minimum) return false;
+        *result = n;
+        return true;
+    }
+    const double number = value.get<double>();
     if (!std::isfinite(number) || std::trunc(number) != number) {
         return false;
     }
@@ -129,11 +157,11 @@ bool qint64NumberFromJson(const QJsonValue &value, qint64 minimum, qint64 maximu
     return true;
 }
 
-bool candidateGroupFromJson(const QJsonValue &value, qint64 *group)
+bool candidateGroupFromJson(const Json &value, qint64 *group)
 {
-    if (value.isString()) {
+    if (value.is_string()) {
         bool ok = false;
-        const qint64 parsed = value.toString().toLongLong(&ok, 10);
+        const qint64 parsed = toQString(value.get<std::string>()).toLongLong(&ok, 10);
         if (!ok || parsed < -1) {
             return false;
         }
@@ -155,112 +183,106 @@ bool candidateIdentityCompatible(const TrackScorer::Candidate &source,
         && !source.albumKey.isEmpty() && source.albumKey == alias.albumKey;
 }
 
-bool candidateFromJson(const QJsonObject &object, TrackScorer::Candidate *candidate,
+bool candidateFromJson(const Json &object, TrackScorer::Candidate *candidate,
                        QString *sourcePath)
 {
-    if (candidate == nullptr || !object.value(QStringLiteral("path")).isString()) {
+    const Json *pathVal = muzaiten::native::findField(object, "path");
+    if (candidate == nullptr || pathVal == nullptr || !pathVal->is_string()) {
         return false;
     }
-    const QString path = object.value(QStringLiteral("path")).toString();
+    const QString path = toQString(pathVal->get<std::string>());
     if (path.isEmpty()) {
         return false;
     }
 
     TrackScorer::Candidate restored;
     restored.path = path;
-    if (object.contains(QStringLiteral("contentGroupId"))
-        && !candidateGroupFromJson(object.value(QStringLiteral("contentGroupId")),
-                                    &restored.contentGroupId)) {
-        return false;
-    }
-
-    const auto readString = [&](const QString &key, QString *target) {
-        if (!object.contains(key)) {
-            return true;
-        }
-        const QJsonValue value = object.value(key);
-        if (!value.isString()) {
+    if (const Json *v = muzaiten::native::findField(object, "contentGroupId")) {
+        if (!candidateGroupFromJson(*v, &restored.contentGroupId)) {
             return false;
         }
-        *target = value.toString();
+    }
+
+    const auto readString = [&](std::string_view key, QString *target) {
+        const Json *value = muzaiten::native::findField(object, key);
+        if (value == nullptr) {
+            return true;
+        }
+        if (!value->is_string()) {
+            return false;
+        }
+        *target = toQString(value->get<std::string>());
         return true;
     };
-    if (!readString(QStringLiteral("songKey"), &restored.songKey)
-        || !readString(QStringLiteral("artistFolded"), &restored.artistFolded)
-        || !readString(QStringLiteral("albumKey"), &restored.albumKey)) {
+    if (!readString("songKey", &restored.songKey)
+        || !readString("artistFolded", &restored.artistFolded)
+        || !readString("albumKey", &restored.albumKey)) {
         return false;
     }
 
-    if (object.contains(QStringLiteral("genresFolded"))) {
-        const QJsonValue value = object.value(QStringLiteral("genresFolded"));
-        if (!value.isArray()) {
+    if (const Json *value = muzaiten::native::findField(object, "genresFolded")) {
+        if (!value->is_array()) {
             return false;
         }
         QStringList genres;
-        for (const QJsonValue &item : value.toArray()) {
-            if (!item.isString()) {
+        for (const Json &item : *value) {
+            if (!item.is_string()) {
                 return false;
             }
-            genres.push_back(item.toString());
+            genres.push_back(toQString(item.get<std::string>()));
         }
         restored.genresFolded = GenreTags::informative(genres);
     }
 
     qint64 integer = 0;
-    if (object.contains(QStringLiteral("year"))) {
-        if (!qint64NumberFromJson(object.value(QStringLiteral("year")), 0, kMaximumCandidateYear,
-                                  &integer)) {
+    if (const Json *value = muzaiten::native::findField(object, "year")) {
+        if (!qint64NumberFromJson(*value, 0, kMaximumCandidateYear, &integer)) {
             return false;
         }
         restored.year = static_cast<int>(integer);
     }
-    if (object.contains(QStringLiteral("tempoBpm"))) {
-        const QJsonValue value = object.value(QStringLiteral("tempoBpm"));
-        if (!value.isDouble()) {
+    if (const Json *value = muzaiten::native::findField(object, "tempoBpm")) {
+        if (!value->is_number()) {
             return false;
         }
-        const double tempo = value.toDouble();
+        const double tempo = value->get<double>();
         if (!std::isfinite(tempo)
             || (tempo != -1.0 && (tempo <= 0.0 || tempo > kMaximumCandidateTempoBpm))) {
             return false;
         }
         restored.tempoBpm = tempo;
     }
-    if (object.contains(QStringLiteral("energy"))) {
-        const QJsonValue value = object.value(QStringLiteral("energy"));
-        if (!value.isDouble()) {
+    if (const Json *value = muzaiten::native::findField(object, "energy")) {
+        if (!value->is_number()) {
             return false;
         }
-        const double energy = value.toDouble();
+        const double energy = value->get<double>();
         if (!std::isfinite(energy)
             || (energy != -1.0 && (energy < 0.0 || energy > kMaximumCandidateEnergy))) {
             return false;
         }
         restored.energy = energy;
     }
-    if (object.contains(QStringLiteral("effectiveRating0To100"))) {
-        if (!qint64NumberFromJson(object.value(QStringLiteral("effectiveRating0To100")), -1, 100,
-                                  &integer)) {
+    if (const Json *value = muzaiten::native::findField(object, "effectiveRating0To100")) {
+        if (!qint64NumberFromJson(*value, -1, 100, &integer)) {
             return false;
         }
         restored.effectiveRating0To100 = static_cast<int>(integer);
     }
-    if (object.contains(QStringLiteral("hasUserRating"))) {
-        const QJsonValue value = object.value(QStringLiteral("hasUserRating"));
-        if (!value.isBool()) {
+    if (const Json *value = muzaiten::native::findField(object, "hasUserRating")) {
+        if (!value->is_boolean()) {
             return false;
         }
-        restored.hasUserRating = value.toBool();
+        restored.hasUserRating = value->get<bool>();
     }
 
     *candidate = std::move(restored);
     if (sourcePath != nullptr) {
-        if (object.contains(QStringLiteral("sourcePath"))) {
-            const QJsonValue value = object.value(QStringLiteral("sourcePath"));
-            if (!value.isString()) {
+        if (const Json *value = muzaiten::native::findField(object, "sourcePath")) {
+            if (!value->is_string()) {
                 return false;
             }
-            *sourcePath = value.toString();
+            *sourcePath = toQString(value->get<std::string>());
         }
         if (sourcePath->isEmpty()) {
             *sourcePath = path;
@@ -321,7 +343,7 @@ TrackScorer::Candidate candidateFromTrack(const Track &track)
     return candidate;
 }
 
-QJsonArray stringSetToJson(const QSet<QString> &strings)
+Json stringSetToJson(const QSet<QString> &strings)
 {
     QStringList sorted;
     sorted.reserve(strings.size());
@@ -332,43 +354,50 @@ QJsonArray stringSetToJson(const QSet<QString> &strings)
     return stringListToJson(sorted);
 }
 
-QStringList stringListFromJson(const QJsonValue &value)
+QStringList stringListFromJson(const Json *value)
 {
     QStringList strings;
-    const QJsonArray array = value.toArray();
-    strings.reserve(array.size());
-    for (const QJsonValue &item : array) {
-        const QString text = item.toString();
-        if (!text.isEmpty()) {
-            strings.push_back(text);
+    if (value == nullptr || !value->is_array()) {
+        return strings;
+    }
+    strings.reserve(static_cast<qsizetype>(value->size()));
+    for (const Json &item : *value) {
+        if (!item.is_string()) continue;
+        const std::string text = item.get<std::string>();
+        if (!text.empty()) {
+            strings.push_back(toQString(text));
         }
     }
     return strings;
 }
 
-QSet<QString> stringSetFromJson(const QJsonValue &value)
+QSet<QString> stringSetFromJson(const Json *value)
 {
     const QStringList strings = stringListFromJson(value);
     return QSet<QString>(strings.cbegin(), strings.cend());
 }
 
-QJsonArray groupListToJson(const QList<qint64> &groups)
+Json groupListToJson(const QList<qint64> &groups)
 {
-    QJsonArray json;
+    Json json = Json::array();
     for (qint64 group : groups) {
-        json.append(QString::number(group));
+        json.push_back(std::to_string(group));
     }
     return json;
 }
 
-QList<qint64> groupListFromJson(const QJsonValue &value)
+QList<qint64> groupListFromJson(const Json *value)
 {
     QList<qint64> groups;
-    const QJsonArray array = value.toArray();
-    groups.reserve(array.size());
-    for (const QJsonValue &item : array) {
+    if (value == nullptr || !value->is_array()) {
+        return groups;
+    }
+    groups.reserve(static_cast<qsizetype>(value->size()));
+    for (const Json &item : *value) {
         bool ok = false;
-        const qint64 group = item.toString().toLongLong(&ok);
+        const qint64 group = item.is_string()
+            ? toQString(item.get<std::string>()).toLongLong(&ok)
+            : -1;
         groups.push_back(ok ? group : -1);
     }
     return groups;
@@ -1494,46 +1523,46 @@ QVector<RadioSession::PickReason> RadioSession::pickReasons() const
 
 QJsonObject RadioSession::constraintState() const
 {
-    QJsonObject albumCounts;
+    Json albumCounts = Json::object();
     QStringList albumKeys = m_albumCounts.keys();
     albumKeys.sort();
     for (const QString &albumKey : albumKeys) {
-        albumCounts.insert(albumKey, m_albumCounts.value(albumKey));
+        albumCounts[toStdString(albumKey)] = m_albumCounts.value(albumKey);
     }
 
-    QJsonArray playedGenres;
+    Json playedGenres = Json::array();
     for (const QStringList &genres : m_playedGenres) {
-        playedGenres.append(stringListToJson(genres));
+        playedGenres.push_back(stringListToJson(genres));
     }
 
-    QJsonArray playedScalars;
+    Json playedScalars = Json::array();
     for (const PlayedScalars &scalars : m_playedScalars) {
-        QJsonObject object;
+        Json object = Json::object();
         if (scalars.tempoBpm > 0.0) {
-            object.insert(QStringLiteral("tempoBpm"), scalars.tempoBpm);
+            object["tempoBpm"] = scalars.tempoBpm;
         }
         if (scalars.energy >= 0.0) {
-            object.insert(QStringLiteral("energy"), scalars.energy);
+            object["energy"] = scalars.energy;
         }
-        playedScalars.append(object);
+        playedScalars.push_back(std::move(object));
     }
 
-    QJsonObject state{
-        {QStringLiteral("usedSongKeys"), stringSetToJson(m_usedSongKeys)},
-        {QStringLiteral("usedPaths"), stringSetToJson(m_usedPaths)},
-        {QStringLiteral("albumGroupCounts"), albumCounts},
-        {QStringLiteral("recentArtists"), stringListToJson(m_recentArtists)},
-        {QStringLiteral("playedGenres"), playedGenres},
-        {QStringLiteral("playedScalars"), playedScalars},
-        {QStringLiteral("playedContentGroups"), groupListToJson(m_playedContentGroups)},
+    Json state{
+        {"usedSongKeys", stringSetToJson(m_usedSongKeys)},
+        {"usedPaths", stringSetToJson(m_usedPaths)},
+        {"albumGroupCounts", std::move(albumCounts)},
+        {"recentArtists", stringListToJson(m_recentArtists)},
+        {"playedGenres", std::move(playedGenres)},
+        {"playedScalars", std::move(playedScalars)},
+        {"playedContentGroups", groupListToJson(m_playedContentGroups)},
     };
     if (m_contextMode == ContextMode::MovingContext) {
-        QJsonArray confirmedContext;
+        Json confirmedContext = Json::array();
         QSet<QString> contextPaths;
         for (const ConfirmedContextEntry &entry : m_confirmedContext) {
-            confirmedContext.append(QJsonObject{
-                {QStringLiteral("path"), entry.path},
-                {QStringLiteral("weight"), entry.weight},
+            confirmedContext.push_back(Json{
+                {"path", toStdString(entry.path)},
+                {"weight", entry.weight},
             });
             contextPaths.insert(entry.path);
         }
@@ -1543,107 +1572,126 @@ QJsonObject RadioSession::constraintState() const
 
         QStringList sortedContextPaths = contextPaths.values();
         sortedContextPaths.sort();
-        QJsonArray contextCandidates;
+        Json contextCandidates = Json::array();
         for (const QString &path : sortedContextPaths) {
             const auto candidate = m_byPath.constFind(path);
             if (candidate != m_byPath.constEnd()) {
-                contextCandidates.append(candidateToJson(
+                contextCandidates.push_back(candidateToJson(
                     candidate.value(), m_contextSourcePaths.value(path, path)));
             }
         }
 
-        state.insert(QStringLiteral("generatedPickCount"), m_generatedPickCount);
-        state.insert(QStringLiteral("confirmedContext"), confirmedContext);
-        state.insert(QStringLiteral("pendingPaths"), stringListToJson(m_pendingPaths));
-        state.insert(QStringLiteral("contextCandidates"), contextCandidates);
+        state["generatedPickCount"] = m_generatedPickCount;
+        state["confirmedContext"] = std::move(confirmedContext);
+        state["pendingPaths"] = stringListToJson(m_pendingPaths);
+        state["contextCandidates"] = std::move(contextCandidates);
     }
     if (m_contextMode == ContextMode::MovingContext || m_anchors.size() > 1) {
-        QJsonArray anchorRoundOrder;
+        Json anchorRoundOrder = Json::array();
         for (const int index : m_anchorRoundOrder) {
-            anchorRoundOrder.append(anchorIdentity(m_anchors.at(index)));
+            anchorRoundOrder.push_back(toStdString(anchorIdentity(m_anchors.at(index))));
         }
-        state.insert(QStringLiteral("anchorRoundOrder"), anchorRoundOrder);
-        state.insert(QStringLiteral("anchorCursor"), m_anchorCursor);
+        state["anchorRoundOrder"] = std::move(anchorRoundOrder);
+        state["anchorCursor"] = m_anchorCursor;
     }
     if (m_anchors.size() > 1) {
-        state.insert(QStringLiteral("generatedPickCount"), m_generatedPickCount);
+        state["generatedPickCount"] = m_generatedPickCount;
     }
     if (m_usesOwnedRng) {
-        state.insert(QStringLiteral("rngState"), QString::number(m_ownedRngState, 16));
+        state["rngState"] = toStdString(QString::number(m_ownedRngState, 16));
     }
     if (!m_tasteProfileName.isEmpty()) {
-        state.insert(QStringLiteral("tasteSeed"), QJsonObject{
-            {QStringLiteral("name"), m_tasteProfileName},
-            {QStringLiteral("profile"), QJsonDocument::fromJson(tasteProfileBytes()).object()}});
+        const QByteArray tasteBytes = tasteProfileBytes();
+        auto parsedTaste = muzaiten::native::parseJson(
+            std::string_view(tasteBytes.constData(), static_cast<std::size_t>(tasteBytes.size())));
+        state["tasteSeed"] = Json{
+            {"name", toStdString(m_tasteProfileName)},
+            {"profile", (parsedTaste && parsedTaste->is_object()) ? std::move(*parsedTaste) : Json::object()},
+        };
     }
-    return state;
+    const std::string dumped = muzaiten::native::dumpJson(state);
+    return QJsonDocument::fromJson(QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size()))).object();
 }
 
-void RadioSession::restoreConstraintState(const QJsonObject &state)
+void RadioSession::restoreConstraintState(const QJsonObject &stateObj)
 {
-    const QJsonObject taste = state.value(QStringLiteral("tasteSeed")).toObject();
-    const QString name = taste.value(QStringLiteral("name")).toString();
-    TasteProfile profile;
-    QString error;
-    if (TasteProfiles::validName(name)
-        && TasteProfiles::parse(QJsonDocument(taste.value(QStringLiteral("profile")).toObject()).toJson(),
-                                &profile, &error)) {
-        setTasteProfile(name, std::move(profile));
-    }
-    if (state.contains(QStringLiteral("usedSongKeys"))) {
-        m_usedSongKeys = stringSetFromJson(state.value(QStringLiteral("usedSongKeys")));
-    }
-    if (state.contains(QStringLiteral("usedPaths"))) {
-        m_usedPaths = stringSetFromJson(state.value(QStringLiteral("usedPaths")));
-    }
-    if (state.contains(QStringLiteral("albumGroupCounts"))) {
-        m_albumCounts.clear();
-        const QJsonObject counts = state.value(QStringLiteral("albumGroupCounts")).toObject();
-        for (auto it = counts.constBegin(); it != counts.constEnd(); ++it) {
-            const int count = it.value().toInt(0);
-            if (!it.key().isEmpty() && count > 0) {
-                m_albumCounts.insert(it.key(), count);
+    const QByteArray stateBytes = QJsonDocument(stateObj).toJson(QJsonDocument::Compact);
+    const auto parsedState = muzaiten::native::parseJson(
+        std::string_view(stateBytes.constData(), static_cast<std::size_t>(stateBytes.size())));
+    const Json state = (parsedState && parsedState->is_object()) ? *parsedState : Json::object();
+
+    if (const Json *taste = muzaiten::native::getObject(state, "tasteSeed")) {
+        const QString name = toQString(muzaiten::native::getString(*taste, "name"));
+        const Json *profileObj = muzaiten::native::getObject(*taste, "profile");
+        TasteProfile profile;
+        QString error;
+        if (TasteProfiles::validName(name) && profileObj != nullptr) {
+            const std::string dumped = muzaiten::native::dumpJson(*profileObj);
+            if (TasteProfiles::parse(QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size())),
+                                     &profile, &error)) {
+                setTasteProfile(name, std::move(profile));
             }
         }
     }
-    if (state.contains(QStringLiteral("recentArtists"))) {
-        m_recentArtists = stringListFromJson(state.value(QStringLiteral("recentArtists")));
+    if (const Json *v = muzaiten::native::findField(state, "usedSongKeys")) {
+        m_usedSongKeys = stringSetFromJson(v);
+    }
+    if (const Json *v = muzaiten::native::findField(state, "usedPaths")) {
+        m_usedPaths = stringSetFromJson(v);
+    }
+    if (const Json *counts = muzaiten::native::findField(state, "albumGroupCounts")) {
+        m_albumCounts.clear();
+        if (counts->is_object()) {
+            for (auto it = counts->begin(); it != counts->end(); ++it) {
+                const auto parsedCount = muzaiten::native::getDouble(it.value());
+                const int count = parsedCount ? static_cast<int>(*parsedCount) : 0;
+                if (!it.key().empty() && count > 0) {
+                    m_albumCounts.insert(toQString(it.key()), count);
+                }
+            }
+        }
+    }
+    if (const Json *v = muzaiten::native::findField(state, "recentArtists")) {
+        m_recentArtists = stringListFromJson(v);
         while (m_recentArtists.size() > kThrottleArtists) {
             m_recentArtists.removeFirst();
         }
     }
-    if (state.contains(QStringLiteral("playedGenres"))) {
+    if (const Json *groups = muzaiten::native::findField(state, "playedGenres")) {
         m_playedGenres.clear();
-        const QJsonArray groups = state.value(QStringLiteral("playedGenres")).toArray();
-        for (const QJsonValue &group : groups) {
-            m_playedGenres.push_back(stringListFromJson(group));
+        if (groups->is_array()) {
+            for (const Json &group : *groups) {
+                m_playedGenres.push_back(stringListFromJson(&group));
+            }
         }
         while (m_playedGenres.size() > kThrottleArtists) {
             m_playedGenres.removeFirst();
         }
     }
-    if (state.contains(QStringLiteral("playedScalars"))) {
+    if (const Json *rows = muzaiten::native::findField(state, "playedScalars")) {
         m_playedScalars.clear();
-        const QJsonArray rows = state.value(QStringLiteral("playedScalars")).toArray();
-        for (const QJsonValue &row : rows) {
-            const QJsonObject object = row.toObject();
-            PlayedScalars scalars;
-            scalars.tempoBpm = object.value(QStringLiteral("tempoBpm")).toDouble(-1.0);
-            scalars.energy = object.value(QStringLiteral("energy")).toDouble(-1.0);
-            m_playedScalars.push_back(scalars);
+        if (rows->is_array()) {
+            for (const Json &row : *rows) {
+                PlayedScalars scalars;
+                if (row.is_object()) {
+                    scalars.tempoBpm = muzaiten::native::getDouble(row, "tempoBpm", -1.0);
+                    scalars.energy = muzaiten::native::getDouble(row, "energy", -1.0);
+                }
+                m_playedScalars.push_back(scalars);
+            }
         }
         while (m_playedScalars.size() > kThrottleArtists) {
             m_playedScalars.removeFirst();
         }
     }
-    if (state.contains(QStringLiteral("playedContentGroups"))) {
-        m_playedContentGroups = groupListFromJson(state.value(QStringLiteral("playedContentGroups")));
+    if (const Json *v = muzaiten::native::findField(state, "playedContentGroups")) {
+        m_playedContentGroups = groupListFromJson(v);
         while (m_playedContentGroups.size() > kThrottleArtists) {
             m_playedContentGroups.removeFirst();
         }
     }
-    if (m_usesOwnedRng && state.contains(QStringLiteral("rngState"))) {
-        const QString text = state.value(QStringLiteral("rngState")).toString();
+    if (m_usesOwnedRng && state.contains("rngState")) {
+        const QString text = toQString(muzaiten::native::getString(state, "rngState"));
         bool ok = false;
         quint64 rngState = text.toULongLong(&ok, 16);
         if (!ok) {
@@ -1655,10 +1703,9 @@ void RadioSession::restoreConstraintState(const QJsonObject &state)
     }
 
     if (m_contextMode == ContextMode::MovingContext || m_anchors.size() > 1) {
-        if (state.contains(QStringLiteral("generatedPickCount"))) {
-            const int generatedPickCount = state.value(QStringLiteral("generatedPickCount")).toInt(-1);
-            if (generatedPickCount >= 0) {
-                m_generatedPickCount = generatedPickCount;
+        if (const Json *v = muzaiten::native::findField(state, "generatedPickCount")) {
+            if (const auto parsed = muzaiten::native::getInt64(*v); parsed && *parsed >= 0) {
+                m_generatedPickCount = static_cast<int>(*parsed);
             }
         }
     }
@@ -1667,42 +1714,41 @@ void RadioSession::restoreConstraintState(const QJsonObject &state)
         QVector<ConfirmedContextEntry> restoredConfirmed;
         QSet<QString> confirmedReferencePaths;
         QSet<QString> pendingReferencePaths;
-        if (state.contains(QStringLiteral("confirmedContext"))) {
-            const QJsonValue value = state.value(QStringLiteral("confirmedContext"));
-            if (value.isArray()) {
-                for (const QJsonValue &row : value.toArray()) {
-                    if (!row.isObject()) {
-                        continue;
-                    }
-                    const QJsonObject object = row.toObject();
-                    const QJsonValue pathValue = object.value(QStringLiteral("path"));
-                    const QJsonValue weightValue = object.value(QStringLiteral("weight"));
-                    if (!pathValue.isString() || pathValue.toString().isEmpty() || !weightValue.isDouble()) {
-                        continue;
-                    }
-                    const double weight = weightValue.toDouble();
-                    if (!std::isfinite(weight) || weight < kConfirmedContextMinimumWeight || weight > 1.0) {
-                        continue;
-                    }
-                    restoredConfirmed.push_back({pathValue.toString(), weight});
-                    confirmedReferencePaths.insert(pathValue.toString());
+        if (const Json *value = muzaiten::native::getArray(state, "confirmedContext")) {
+            for (const Json &row : *value) {
+                if (!row.is_object()) {
+                    continue;
                 }
+                const Json *pathValue = muzaiten::native::findField(row, "path");
+                const Json *weightValue = muzaiten::native::findField(row, "weight");
+                if (pathValue == nullptr || !pathValue->is_string() || pathValue->get<std::string>().empty()
+                    || weightValue == nullptr || !weightValue->is_number()) {
+                    continue;
+                }
+                const double weight = weightValue->get<double>();
+                if (!std::isfinite(weight) || weight < kConfirmedContextMinimumWeight || weight > 1.0) {
+                    continue;
+                }
+                const QString path = toQString(pathValue->get<std::string>());
+                restoredConfirmed.push_back({path, weight});
+                confirmedReferencePaths.insert(path);
             }
         }
 
         QStringList restoredPending;
-        if (state.contains(QStringLiteral("pendingPaths"))) {
-            const QJsonValue value = state.value(QStringLiteral("pendingPaths"));
-            if (value.isArray()) {
-                QSet<QString> seen;
-                for (const QJsonValue &item : value.toArray()) {
-                    if (!item.isString() || item.toString().isEmpty() || seen.contains(item.toString())) {
-                        continue;
-                    }
-                    seen.insert(item.toString());
-                    restoredPending.push_back(item.toString());
-                    pendingReferencePaths.insert(item.toString());
+        if (const Json *value = muzaiten::native::getArray(state, "pendingPaths")) {
+            QSet<QString> seen;
+            for (const Json &item : *value) {
+                if (!item.is_string() || item.get<std::string>().empty()) {
+                    continue;
                 }
+                const QString path = toQString(item.get<std::string>());
+                if (seen.contains(path)) {
+                    continue;
+                }
+                seen.insert(path);
+                restoredPending.push_back(path);
+                pendingReferencePaths.insert(path);
             }
         }
         QSet<QString> referencedPaths = confirmedReferencePaths;
@@ -1715,25 +1761,26 @@ void RadioSession::restoreConstraintState(const QJsonObject &state)
         QVector<ContextSnapshot> snapshots;
         QSet<QString> duplicateSnapshotPaths;
         QHash<QString, int> snapshotCounts;
-        if (state.contains(QStringLiteral("contextCandidates"))) {
+        if (const Json *value = muzaiten::native::findField(state, "contextCandidates")) {
             m_contextSourcePaths.clear();
-            const QJsonValue value = state.value(QStringLiteral("contextCandidates"));
-            if (value.isArray()) {
-                for (const QJsonValue &row : value.toArray()) {
-                    if (!row.isObject()) {
+            if (value->is_array()) {
+                for (const Json &row : *value) {
+                    if (!row.is_object()) {
                         continue;
                     }
-                    const QJsonObject object = row.toObject();
-                    const QJsonValue pathValue = object.value(QStringLiteral("path"));
-                    if (!pathValue.isString() || !referencedPaths.contains(pathValue.toString())) {
+                    const Json *pathValue = muzaiten::native::findField(row, "path");
+                    if (pathValue == nullptr || !pathValue->is_string()) {
                         continue;
                     }
-                    const QString path = pathValue.toString();
+                    const QString path = toQString(pathValue->get<std::string>());
+                    if (!referencedPaths.contains(path)) {
+                        continue;
+                    }
                     if (++snapshotCounts[path] > 1) {
                         duplicateSnapshotPaths.insert(path);
                     }
                     ContextSnapshot snapshot;
-                    if (candidateFromJson(object, &snapshot.candidate, &snapshot.sourcePath)) {
+                    if (candidateFromJson(row, &snapshot.candidate, &snapshot.sourcePath)) {
                         snapshots.push_back(std::move(snapshot));
                     }
                 }
@@ -1798,8 +1845,7 @@ void RadioSession::restoreConstraintState(const QJsonObject &state)
     }
 
     if (m_anchors.size() > 1
-        && (state.contains(QStringLiteral("anchorRoundOrder"))
-            || state.contains(QStringLiteral("anchorCursor")))) {
+        && (state.contains("anchorRoundOrder") || state.contains("anchorCursor"))) {
         QHash<QString, int> indicesByIdentity;
         bool valid = true;
         for (int index = 0; index < m_anchors.size(); ++index) {
@@ -1812,23 +1858,29 @@ void RadioSession::restoreConstraintState(const QJsonObject &state)
         }
 
         QVector<int> order;
-        const QJsonArray values = state.value(QStringLiteral("anchorRoundOrder")).toArray();
+        const Json *values = muzaiten::native::getArray(state, "anchorRoundOrder");
         QSet<QString> seenIdentities;
-        for (const QJsonValue &value : values) {
-            const QString identity = value.toString();
-            if (!value.isString() || identity.isEmpty() || seenIdentities.contains(identity)
-                || !indicesByIdentity.contains(identity)) {
-                valid = false;
-                break;
+        if (values != nullptr) {
+            for (const Json &value : *values) {
+                if (!value.is_string()) {
+                    valid = false;
+                    break;
+                }
+                const QString identity = toQString(value.get<std::string>());
+                if (identity.isEmpty() || seenIdentities.contains(identity)
+                    || !indicesByIdentity.contains(identity)) {
+                    valid = false;
+                    break;
+                }
+                seenIdentities.insert(identity);
+                order.push_back(indicesByIdentity.value(identity));
             }
-            seenIdentities.insert(identity);
-            order.push_back(indicesByIdentity.value(identity));
         }
         if (valid && order.size() == m_anchors.size()) {
-            const int cursor = state.value(QStringLiteral("anchorCursor")).toInt(-1);
+            const auto cursor = muzaiten::native::getInt64(state, "anchorCursor", -1);
             if (cursor >= 0 && cursor <= order.size()) {
                 m_anchorRoundOrder = std::move(order);
-                m_anchorCursor = cursor;
+                m_anchorCursor = static_cast<int>(cursor);
             } else {
                 valid = false;
             }

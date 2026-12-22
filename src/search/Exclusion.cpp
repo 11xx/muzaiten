@@ -3,87 +3,58 @@
 #include "search/SearchRecord.h"
 #include "search/fold/Fold.h"
 
-#include <QRegularExpression>
 #include <QVarLengthArray>
 
 namespace Search {
 
-enum class GlobTokenKind { Literal, Star, Question };
-
-struct GlobToken {
-    GlobTokenKind kind;
-    QString text;
-};
-
-static QVector<GlobToken> foldGlob(const QString &glob)
+ExcludeMatcher::ExcludeMatcher(const ExcludeRule &rule)
+    : m_scope(rule.scope)
 {
-    QVector<GlobToken> tokens;
+    const QString g = rule.glob.trimmed();
+    if (g.isEmpty()) {
+        return;
+    }
+
+    QVector<Token> tokens;
     QString literalRun;
     const auto appendLiteralRun = [&] {
         if (!literalRun.isEmpty()) {
             const QString folded = Fold::foldText(literalRun);
             if (!folded.isEmpty()) {
-                tokens.push_back({GlobTokenKind::Literal, folded});
+                tokens.push_back({TokenKind::Literal, folded});
             }
             literalRun.clear();
         }
     };
 
-    for (const QChar c : glob) {
+    for (const QChar c : g) {
         if (c == QLatin1Char('*') || c == QLatin1Char('?')) {
             appendLiteralRun();
-            tokens.push_back({c == QLatin1Char('*') ? GlobTokenKind::Star : GlobTokenKind::Question, {}});
+            tokens.push_back({c == QLatin1Char('*') ? TokenKind::Star : TokenKind::Question, {}});
         } else {
             literalRun += c;
         }
     }
     appendLiteralRun();
-    return tokens;
-}
 
-static QString globRegex(const QVector<GlobToken> &tokens)
-{
-    QString pattern;
-    for (const GlobToken &token : tokens) {
-        if (token.kind == GlobTokenKind::Literal) {
-            pattern += QRegularExpression::escape(token.text);
-        } else {
-            const QString wildcard = token.kind == GlobTokenKind::Star
-                ? QStringLiteral("*") : QStringLiteral("?");
-            pattern += QRegularExpression::wildcardToRegularExpression(
-                wildcard, QRegularExpression::UnanchoredWildcardConversion);
-        }
-    }
-    return pattern;
-}
-
-ExcludeMatcher::ExcludeMatcher(const ExcludeRule &rule)
-    : m_scope(rule.scope)
-{
-    QString g = rule.glob.trimmed();
-    if (g.isEmpty()) {
-        return;
-    }
-
-    const QVector<GlobToken> tokens = foldGlob(g);
     bool hasQuestion = false;
     bool hasInterior = false;
     for (qsizetype i = 0; i < tokens.size(); ++i) {
-        const GlobTokenKind kind = tokens.at(i).kind;
-        hasQuestion |= kind == GlobTokenKind::Question;
-        hasInterior |= kind != GlobTokenKind::Literal && i > 0 && i + 1 < tokens.size();
+        const TokenKind kind = tokens.at(i).kind;
+        hasQuestion |= kind == TokenKind::Question;
+        hasInterior |= kind != TokenKind::Literal && i > 0 && i + 1 < tokens.size();
     }
     hasInterior |= hasQuestion;
 
     if (hasInterior) {
-        m_kind = Kind::Regex;
-        m_regex = QRegularExpression(globRegex(tokens), QRegularExpression::CaseInsensitiveOption);
-        m_valid = m_regex.isValid();
+        m_kind = Kind::Glob;
+        m_tokens = std::move(tokens);
+        m_valid = !m_tokens.isEmpty();
         return;
     }
 
-    const bool lead = !tokens.isEmpty() && tokens.first().kind == GlobTokenKind::Star;
-    const bool trail = !tokens.isEmpty() && tokens.last().kind == GlobTokenKind::Star;
+    const bool lead = !tokens.isEmpty() && tokens.first().kind == TokenKind::Star;
+    const bool trail = !tokens.isEmpty() && tokens.last().kind == TokenKind::Star;
     const qsizetype first = lead ? 1 : 0;
     const qsizetype last = tokens.size() - (trail ? 1 : 0);
     QString core;
@@ -92,7 +63,7 @@ ExcludeMatcher::ExcludeMatcher(const ExcludeRule &rule)
     }
 
     if (core.isEmpty()) {
-        return;  // pattern was just "*" — matches everything; treat as invalid/no-op
+        return;  // pattern was just "*": matches everything; treat as invalid/no-op
     }
 
     if (lead && trail) {
@@ -102,12 +73,84 @@ ExcludeMatcher::ExcludeMatcher(const ExcludeRule &rule)
     } else if (lead) {
         m_kind = Kind::Suffix;
     } else {
-        // Bare word (no wildcards): treat as substring — the intuitive "exclude
-        // anything containing this".
+        // Bare word (no wildcards): treat as substring ("exclude anything containing this").
         m_kind = Kind::Substring;
     }
     m_needle = core;
     m_valid = true;
+}
+
+bool ExcludeMatcher::matchGlobUnanchored(QStringView segment) const
+{
+    const qsizetype n = segment.size();
+    const qsizetype m = m_tokens.size();
+    if (m == 0) {
+        return true;
+    }
+
+    const auto advanceOneCodePoint = [&](qsizetype pos) -> qsizetype {
+        if (pos >= n) {
+            return n;
+        }
+        if (segment.at(pos).isHighSurrogate() && pos + 1 < n && segment.at(pos + 1).isLowSurrogate()) {
+            return pos + 2;
+        }
+        return pos + 1;
+    };
+
+    const auto matchLiteralAt = [&](qsizetype pos, QStringView lit) -> bool {
+        if (pos + lit.size() > n) {
+            return false;
+        }
+        for (qsizetype k = 0; k < lit.size(); ++k) {
+            if (segment.at(pos + k).toLower() != lit.at(k)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Unanchored match is equivalent to matching `* <tokens> *`: start with an
+    // implicit star before token 0 and succeed as soon as all tokens match.
+    qsizetype ti = 0;
+    qsizetype si = 0;
+    qsizetype starTi = 0;
+    qsizetype starSi = 0;
+
+    while (ti < m) {
+        const Token &tok = m_tokens.at(ti);
+        if (tok.kind == TokenKind::Star) {
+            ++ti;
+            starTi = ti;
+            starSi = si;
+            continue;
+        }
+        if (tok.kind == TokenKind::Question) {
+            if (si < n && segment.at(si) != QLatin1Char('\n')) {
+                si = advanceOneCodePoint(si);
+                ++ti;
+                continue;
+            }
+        } else {
+            if (matchLiteralAt(si, tok.text)) {
+                si += tok.text.size();
+                ++ti;
+                continue;
+            }
+        }
+
+        if (starSi >= n) {
+            return false;
+        }
+        if (segment.at(starSi) == QLatin1Char('\n') && starTi > 0) {
+            // An explicit interior `*` does not cross a newline, matching wildcard regex `.`.
+            return false;
+        }
+        starSi = advanceOneCodePoint(starSi);
+        si = starSi;
+        ti = starTi;
+    }
+    return true;
 }
 
 bool ExcludeMatcher::matchField(QStringView normField) const
@@ -117,13 +160,13 @@ bool ExcludeMatcher::matchField(QStringView normField) const
     case Kind::Substring: return normField.contains(m_needle);
     case Kind::Prefix:
     case Kind::Suffix:
-    case Kind::Regex:
+    case Kind::Glob:
         // A norm holds one segment per folded form; a glob matches a form, never
         // a span across two of them.
         for (const QStringView segment : normField.tokenize(Fold::kSegmentSeparator)) {
             const bool hit = m_kind == Kind::Prefix ? segment.startsWith(m_needle)
                            : m_kind == Kind::Suffix ? segment.endsWith(m_needle)
-                                                    : m_regex.matchView(segment).hasMatch();
+                                                    : matchGlobUnanchored(segment);
             if (hit) return true;
         }
         return false;

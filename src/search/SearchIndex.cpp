@@ -7,7 +7,6 @@
 #include "search/SearchRecord.h"
 #include "search/fold/Fold.h"
 
-#include <QThread>
 #include <QVarLengthArray>
 
 #include <algorithm>
@@ -444,7 +443,8 @@ QVector<ScoredResult> SearchIndex::match(const SearchQuery &query, bool fuzzyMod
 
     // Fan the scan across cores, leaving one for the GUI and audio threads,
     // and stay serial for small indexes where spawning would not pay off.
-    int workers = std::clamp(QThread::idealThreadCount() - 1, 1, 12);
+    const int hwThreads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    int workers = std::clamp(hwThreads - 1, 1, 12);
     constexpr int kMinPerThread = 2500;
     workers = std::clamp(n / kMinPerThread, 1, workers);
 
@@ -704,7 +704,8 @@ QVector<ScoredResult> SearchIndex::matchMapped(const SearchQuery &query, bool fu
         }
     };
 
-    int workers = std::clamp(QThread::idealThreadCount() - 1, 1, 12);
+    const int hwThreads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    int workers = std::clamp(hwThreads - 1, 1, 12);
     constexpr int kMinPerThread = 2500;
     workers = std::clamp(n / kMinPerThread, 1, workers);
 

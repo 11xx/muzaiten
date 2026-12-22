@@ -1000,7 +1000,7 @@ add_executable(semantic_status_fixture
     ../src/features/ProviderClient.cpp
 )
 target_include_directories(semantic_status_fixture PRIVATE ../src)
-target_link_libraries(semantic_status_fixture PRIVATE Qt6::Core)
+target_link_libraries(semantic_status_fixture PRIVATE muzaiten_native Qt6::Core)
 target_compile_features(semantic_status_fixture PRIVATE cxx_std_26)
 target_compile_options(semantic_status_fixture PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>

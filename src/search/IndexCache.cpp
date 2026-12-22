@@ -3,21 +3,29 @@
 #include "app/AppPaths.h"
 #include "db/Database.h"
 #include "db/Schema.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
 #include "search/fold/Fold.h"
 
 #include <QByteArray>
 #include <QDataStream>
-#include <QDir>
-#include <QFile>
 #include <QHash>
-#include <QSaveFile>
-#include <QTemporaryFile>
+#include <QIODevice>
 
 #include <zstd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <limits>
+#include <string>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace Search::IndexCache {
 
@@ -39,20 +47,209 @@ constexpr quint32 kMaxChunkRecords = 65536;
 // declared length can only come from a damaged or tampered file.
 constexpr quint32 kMaxHeaderStringBytes = 64 * 1024;
 
-// Reads a QString only after checking its declared byte length, so the length
-// field alone cannot make the stream allocate.
-bool readBoundedString(QDataStream &s, QString &out)
+std::string encodePath(const QString &path)
 {
-    QIODevice *device = s.device();
-    const qint64 start = device->pos();
-    quint32 length = 0;
-    s >> length;
-    if (s.status() != QDataStream::Ok) return false;
-    if (length != 0xFFFFFFFFu && length > kMaxHeaderStringBytes) return false;
-    if (!device->seek(start)) return false;
-    s >> out;
-    return s.status() == QDataStream::Ok;
+    const QByteArray utf8 = path.toUtf8();
+    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
 }
+
+class ScopedFd final {
+public:
+    explicit ScopedFd(int fd = -1) noexcept : m_fd(fd) {}
+    ~ScopedFd() { close(); }
+    ScopedFd(const ScopedFd &) = delete;
+    ScopedFd &operator=(const ScopedFd &) = delete;
+
+    int get() const noexcept { return m_fd; }
+    bool valid() const noexcept { return m_fd >= 0; }
+    void reset(int fd = -1) noexcept
+    {
+        close();
+        m_fd = fd;
+    }
+    bool close() noexcept
+    {
+        if (m_fd < 0) return true;
+        const int rc = ::close(m_fd);
+        m_fd = -1;
+        return rc == 0;
+    }
+
+private:
+    int m_fd = -1;
+};
+
+bool writeAll(int fd, const void *data, std::size_t size) noexcept
+{
+    const auto *p = static_cast<const unsigned char *>(data);
+    std::size_t offset = 0;
+    while (offset < size) {
+        const ssize_t n = ::write(fd, p + offset, size - offset);
+        if (n > 0) {
+            offset += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return false;
+    }
+    return true;
+}
+
+bool fsyncFd(int fd) noexcept
+{
+    for (;;) {
+        if (::fsync(fd) == 0) return true;
+        if (errno == EINTR) continue;
+        return false;
+    }
+}
+
+class FdReader final {
+public:
+    explicit FdReader(int fd, quint64 fileSize) noexcept
+        : m_fd(fd), m_fileSize(fileSize)
+    {
+    }
+
+    quint64 remaining() const noexcept
+    {
+        return m_offset <= m_fileSize ? (m_fileSize - m_offset) : 0;
+    }
+
+    bool atEnd() noexcept
+    {
+        if (m_bufPos < m_bufLen) return false;
+        unsigned char probe = 0;
+        for (;;) {
+            const ssize_t n = ::read(m_fd, &probe, 1);
+            if (n == 0) return true;
+            if (n > 0) {
+                m_buf[0] = probe;
+                m_bufPos = 0;
+                m_bufLen = 1;
+                return false;
+            }
+            if (errno == EINTR) continue;
+            return false;
+        }
+    }
+
+    bool readExact(void *dest, std::size_t size) noexcept
+    {
+        auto *out = static_cast<unsigned char *>(dest);
+        while (size > 0) {
+            if (m_bufPos < m_bufLen) {
+                const std::size_t avail = m_bufLen - m_bufPos;
+                const std::size_t take = std::min(avail, size);
+                std::memcpy(out, m_buf + m_bufPos, take);
+                m_bufPos += take;
+                out += take;
+                size -= take;
+                m_offset += take;
+                continue;
+            }
+            if (size >= sizeof(m_buf)) {
+                const ssize_t n = ::read(m_fd, out, size);
+                if (n > 0) {
+                    const auto count = static_cast<std::size_t>(n);
+                    out += count;
+                    size -= count;
+                    m_offset += count;
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                return false;
+            }
+            const ssize_t n = ::read(m_fd, m_buf, sizeof(m_buf));
+            if (n > 0) {
+                m_bufPos = 0;
+                m_bufLen = static_cast<std::size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        return true;
+    }
+
+    bool readU32(quint32 &out) noexcept
+    {
+        unsigned char b[4]{};
+        if (!readExact(b, 4)) return false;
+        out = (static_cast<quint32>(b[0]) << 24)
+            | (static_cast<quint32>(b[1]) << 16)
+            | (static_cast<quint32>(b[2]) << 8)
+            | static_cast<quint32>(b[3]);
+        return true;
+    }
+
+    bool readI32(qint32 &out) noexcept
+    {
+        quint32 u = 0;
+        if (!readU32(u)) return false;
+        out = static_cast<qint32>(u);
+        return true;
+    }
+
+    bool readU64(quint64 &out) noexcept
+    {
+        unsigned char b[8]{};
+        if (!readExact(b, 8)) return false;
+        out = (static_cast<quint64>(b[0]) << 56)
+            | (static_cast<quint64>(b[1]) << 48)
+            | (static_cast<quint64>(b[2]) << 40)
+            | (static_cast<quint64>(b[3]) << 32)
+            | (static_cast<quint64>(b[4]) << 24)
+            | (static_cast<quint64>(b[5]) << 16)
+            | (static_cast<quint64>(b[6]) << 8)
+            | static_cast<quint64>(b[7]);
+        return true;
+    }
+
+    bool readI64(qint64 &out) noexcept
+    {
+        quint64 u = 0;
+        if (!readU64(u)) return false;
+        out = static_cast<qint64>(u);
+        return true;
+    }
+
+    bool readBoundedString(QString &out)
+    {
+        quint32 byteLen = 0;
+        if (!readU32(byteLen)) return false;
+        if (byteLen == 0xFFFFFFFFu) {
+            out = QString();
+            return true;
+        }
+        if (byteLen > kMaxHeaderStringBytes || (byteLen % 2u) != 0u) {
+            return false;
+        }
+        if (byteLen == 0) {
+            out = QStringLiteral("");
+            return true;
+        }
+        std::vector<unsigned char> raw(byteLen);
+        if (!readExact(raw.data(), byteLen)) return false;
+        const qsizetype units = static_cast<qsizetype>(byteLen / 2u);
+        out.resize(units);
+        auto *dst = reinterpret_cast<char16_t *>(out.data());
+        for (qsizetype i = 0; i < units; ++i) {
+            dst[i] = static_cast<char16_t>(
+                (static_cast<unsigned int>(raw[static_cast<std::size_t>(i * 2)]) << 8u)
+                | static_cast<unsigned int>(raw[static_cast<std::size_t>(i * 2 + 1)]));
+        }
+        return true;
+    }
+
+private:
+    int m_fd = -1;
+    quint64 m_fileSize = 0;
+    quint64 m_offset = 0;
+    unsigned char m_buf[16384]{};
+    std::size_t m_bufPos = 0;
+    std::size_t m_bufLen = 0;
+};
 
 struct ZstdCCtxDeleter { void operator()(ZSTD_CCtx *ctx) const { ZSTD_freeCCtx(ctx); } };
 struct ZstdDCtxDeleter { void operator()(ZSTD_DCtx *ctx) const { ZSTD_freeDCtx(ctx); } };
@@ -100,18 +297,17 @@ void writeSignature(QDataStream &s, const CacheSignature &sig)
       << sig.coreGeneration << sig.coreWriterOrigin << sig.coreScopeDigest << sig.catalogueRevision;
 }
 
-bool readSignature(QDataStream &s, CacheSignature &sig)
+bool readSignature(FdReader &r, CacheSignature &sig)
 {
-    s >> sig.formatVersion;
-    if (sig.formatVersion != kFormatVersion) return false;
-    s >> sig.foldVersion >> sig.schemaVersion;
-    if (!readBoundedString(s, sig.databaseId) || !readBoundedString(s, sig.databasePath)) return false;
-    s >> sig.contentRevision;
-    if (!readBoundedString(s, sig.contentToken)
-        || !readBoundedString(s, sig.coreGeneration) || !readBoundedString(s, sig.coreWriterOrigin)
-        || !readBoundedString(s, sig.coreScopeDigest)) return false;
-    s >> sig.catalogueRevision;
-    return s.status() == QDataStream::Ok && sig.valid();
+    if (!r.readU32(sig.formatVersion) || sig.formatVersion != kFormatVersion) return false;
+    if (!r.readU32(sig.foldVersion) || !r.readI32(sig.schemaVersion)) return false;
+    if (!r.readBoundedString(sig.databaseId) || !r.readBoundedString(sig.databasePath)) return false;
+    if (!r.readI64(sig.contentRevision)) return false;
+    if (!r.readBoundedString(sig.contentToken)
+        || !r.readBoundedString(sig.coreGeneration) || !r.readBoundedString(sig.coreWriterOrigin)
+        || !r.readBoundedString(sig.coreScopeDigest)) return false;
+    if (!r.readI64(sig.catalogueRevision)) return false;
+    return sig.valid();
 }
 
 void writeRecord(QDataStream &s, const SearchRecord &r)
@@ -219,11 +415,129 @@ SearchRecord readRecord(QDataStream &s, QHash<QString, QString> *pool)
     return r;
 }
 
+bool createUniqueSibling(const QString &destinationPath, ScopedFd &fdOut, QString &stagedPathOut)
+{
+    const std::string base = encodePath(destinationPath);
+    if (base.empty()) return false;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const std::string candidate = base + "." + muzaiten::native::randomHex(6) + ".tmp";
+        const int fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            fdOut.reset(fd);
+            stagedPathOut = QString::fromUtf8(candidate.data(), static_cast<qsizetype>(candidate.size()));
+            return true;
+        }
+        if (errno != EEXIST) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool writeStagedFromGenerator(int fd, const CacheSignature &signature,
+                              quint64 recordCount,
+                              const std::function<SearchRecord(quint64)> &at,
+                              const ChunkLimits &limits,
+                              const std::function<bool()> &cancelled)
+{
+    if ((cancelled && cancelled()) || !signature.valid() || signature.formatVersion != kFormatVersion
+        || limits.records == 0 || limits.records > kMaxChunkRecords
+        || limits.maxBytes == 0 || limits.maxBytes > kMaxChunkBytes
+        || limits.targetBytes > limits.maxBytes
+        || static_cast<quint64>(signature.databaseId.size()) * 2 > kMaxHeaderStringBytes
+        || static_cast<quint64>(signature.databasePath.size()) * 2 > kMaxHeaderStringBytes
+        || static_cast<quint64>(signature.contentToken.size()) * 2 > kMaxHeaderStringBytes) {
+        return false;
+    }
+
+    {
+        QByteArray header;
+        QDataStream s(&header, QIODevice::WriteOnly);
+        s.setVersion(kDataStreamVersion);
+        s << kMagic;
+        writeSignature(s, signature);
+        s << recordCount;
+        if (s.status() != QDataStream::Ok
+            || !writeAll(fd, header.constData(), static_cast<std::size_t>(header.size()))) {
+            return false;
+        }
+    }
+
+    std::unique_ptr<ZSTD_CCtx, ZstdCCtxDeleter> cctx(ZSTD_createCCtx());
+    QByteArray raw;
+    raw.reserve(static_cast<qsizetype>(std::min<quint64>(limits.targetBytes, 8ull * 1024 * 1024)));
+    QByteArray compressed;
+    QByteArray chunkHeader;
+    quint32 count = 0;
+    const auto flush = [&] {
+        if (cancelled && cancelled()) return false;
+        if (count == 0) return true;
+        if (!zstdCompressInto(cctx.get(), raw, compressed) || compressed.isEmpty()) return false;
+        chunkHeader.clear();
+        {
+            QDataStream s(&chunkHeader, QIODevice::WriteOnly);
+            s.setVersion(kDataStreamVersion);
+            s << count << static_cast<quint64>(raw.size()) << static_cast<quint64>(compressed.size());
+            if (s.status() != QDataStream::Ok) return false;
+        }
+        if (!writeAll(fd, chunkHeader.constData(), static_cast<std::size_t>(chunkHeader.size()))
+            || !writeAll(fd, compressed.constData(), static_cast<std::size_t>(compressed.size()))) {
+            return false;
+        }
+        raw.resize(0);
+        count = 0;
+        return true;
+    };
+    QByteArray serialized;
+    for (quint64 i = 0; i < recordCount; ++i) {
+        if (cancelled && cancelled()) {
+            return false;
+        }
+        const SearchRecord record = at(i);
+        serialized.clear();
+        {
+            QDataStream one(&serialized, QIODevice::WriteOnly);
+            one.setVersion(kDataStreamVersion);
+            writeRecord(one, record);
+            if (one.status() != QDataStream::Ok) {
+                return false;
+            }
+        }
+        const auto size = static_cast<quint64>(serialized.size());
+        if (size > limits.maxBytes
+            || (static_cast<quint64>(raw.size()) + size > limits.maxBytes && !flush())) {
+            return false;
+        }
+        raw += serialized;
+        ++count;
+        if ((count == limits.records || static_cast<quint64>(raw.size()) >= limits.targetBytes)
+            && !flush()) {
+            return false;
+        }
+    }
+    if (!flush()) {
+        return false;
+    }
+    {
+        QByteArray trailer;
+        QDataStream s(&trailer, QIODevice::WriteOnly);
+        s.setVersion(kDataStreamVersion);
+        s << quint32(0);
+        if (s.status() != QDataStream::Ok
+            || !writeAll(fd, trailer.constData(), static_cast<std::size_t>(trailer.size()))) {
+            return false;
+        }
+    }
+    return fsyncFd(fd);
+}
+
 } // namespace
 
 QString defaultPath()
 {
-    return QDir(AppPaths::cacheDir()).filePath(QStringLiteral("search-index.cache"));
+    const std::filesystem::path p = std::filesystem::path(encodePath(AppPaths::cacheDir())) / "search-index.cache";
+    const std::string s = p.string();
+    return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
 }
 
 CacheSignature currentSignature(const Database &db, bool mpdOnly)
@@ -264,104 +578,11 @@ QString mismatchReason(const CacheSignature &cached, const CacheSignature &curre
     return QStringLiteral("hit");
 }
 
-static bool writeCacheFromGenerator(const QString &path, const CacheSignature &signature,
-                                    quint64 recordCount,
-                                    const std::function<SearchRecord(quint64)> &at,
-                                    const ChunkLimits &limits,
-                                    const std::function<bool()> &cancelled)
-{
-    if ((cancelled && cancelled()) || !signature.valid() || signature.formatVersion != kFormatVersion
-        || limits.records == 0 || limits.records > kMaxChunkRecords
-        || limits.maxBytes == 0 || limits.maxBytes > kMaxChunkBytes
-        || limits.targetBytes > limits.maxBytes
-        || static_cast<quint64>(signature.databaseId.size()) * 2 > kMaxHeaderStringBytes
-        || static_cast<quint64>(signature.databasePath.size()) * 2 > kMaxHeaderStringBytes
-        || static_cast<quint64>(signature.contentToken.size()) * 2 > kMaxHeaderStringBytes) {
-        return false;
-    }
-
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly)) return false;
-    QDataStream s(&file);
-    s.setVersion(kDataStreamVersion);
-    s << kMagic;
-    writeSignature(s, signature);
-    s << recordCount;
-
-    std::unique_ptr<ZSTD_CCtx, ZstdCCtxDeleter> cctx(ZSTD_createCCtx());
-    QByteArray raw;
-    raw.reserve(static_cast<qsizetype>(std::min<quint64>(limits.targetBytes, 8ull * 1024 * 1024)));
-    QByteArray compressed;
-    quint32 count = 0;
-    const auto flush = [&] {
-        if (cancelled && cancelled()) return false;
-        if (count == 0) return true;
-        if (!zstdCompressInto(cctx.get(), raw, compressed) || compressed.isEmpty()) return false;
-        s << count << static_cast<quint64>(raw.size()) << static_cast<quint64>(compressed.size());
-        if (s.status() != QDataStream::Ok
-            || s.writeRawData(compressed.constData(), compressed.size()) != compressed.size()) {
-            return false;
-        }
-        raw.resize(0);
-        count = 0;
-        return true;
-    };
-    QByteArray serialized;
-    for (quint64 i = 0; i < recordCount; ++i) {
-        if (cancelled && cancelled()) {
-            file.cancelWriting();
-            return false;
-        }
-        const SearchRecord record = at(i);
-        serialized.clear();
-        {
-            QDataStream one(&serialized, QIODevice::WriteOnly);
-            one.setVersion(kDataStreamVersion);
-            writeRecord(one, record);
-            if (one.status() != QDataStream::Ok) {
-                file.cancelWriting();
-                return false;
-            }
-        }
-        const auto size = static_cast<quint64>(serialized.size());
-        if (size > limits.maxBytes
-            || (static_cast<quint64>(raw.size()) + size > limits.maxBytes && !flush())) {
-            file.cancelWriting();
-            return false;
-        }
-        raw += serialized;
-        ++count;
-        if ((count == limits.records || static_cast<quint64>(raw.size()) >= limits.targetBytes)
-            && !flush()) {
-            file.cancelWriting();
-            return false;
-        }
-    }
-    if (!flush()) {
-        file.cancelWriting();
-        return false;
-    }
-    s << quint32(0);
-    if (s.status() != QDataStream::Ok) {
-        file.cancelWriting();
-        return false;
-    }
-    return file.commit();
-}
-
-static bool writeCache(const QString &path, const CacheSignature &signature,
-                       const QVector<SearchRecord> &records, const ChunkLimits &limits,
-                       const std::function<bool()> &cancelled)
-{
-    return writeCacheFromGenerator(path, signature, static_cast<quint64>(records.size()),
-        [&records](quint64 i) -> SearchRecord { return records[static_cast<qsizetype>(i)]; },
-        limits, cancelled);
-}
-
 bool write(const QString &path, const CacheSignature &signature,
            const QVector<SearchRecord> &records, const ChunkLimits &limits)
 {
-    return writeCache(path, signature, records, limits, {});
+    auto prepared = prepare(path, signature, records, {}, limits);
+    return prepared && prepared->publish();
 }
 
 PreparedWrite::PreparedWrite(QString destination, QString staged)
@@ -371,16 +592,23 @@ PreparedWrite::PreparedWrite(QString destination, QString staged)
 
 PreparedWrite::~PreparedWrite()
 {
-    if (!m_staged.isEmpty()) QFile::remove(m_staged);
+    if (!m_staged.isEmpty()) {
+        ::unlink(encodePath(m_staged).c_str());
+    }
 }
 
 bool PreparedWrite::publish()
 {
     if (m_staged.isEmpty()) return false;
+    const std::string src = encodePath(m_staged);
+    const std::string dst = encodePath(m_destination);
     // Both paths share a directory; rename replaces the cache atomically.
-    if (std::rename(QFile::encodeName(m_staged).constData(),
-                    QFile::encodeName(m_destination).constData()) != 0) return false;
+    if (std::rename(src.c_str(), dst.c_str()) != 0) return false;
     m_staged.clear();
+    const std::filesystem::path parent = std::filesystem::path(dst).parent_path();
+    if (!parent.empty()) {
+        (void)muzaiten::native::fsyncDir(parent);
+    }
     return true;
 }
 
@@ -389,15 +617,10 @@ std::unique_ptr<PreparedWrite> prepare(
     const QVector<SearchRecord> &records, const std::function<bool()> &cancelled,
     const ChunkLimits &limits)
 {
-    QTemporaryFile staged(path + QStringLiteral(".XXXXXX"));
-    if (!staged.open()) return {};
-    const QString stagedPath = staged.fileName();
-    staged.close();
-    if (!writeCache(stagedPath, signature, records, limits, cancelled)
-        || (cancelled && cancelled())) return {};
-    auto prepared = std::unique_ptr<PreparedWrite>(new PreparedWrite(path, stagedPath));
-    staged.setAutoRemove(false);
-    return prepared;
+    return prepareFromGenerator(
+        path, signature, static_cast<quint64>(records.size()),
+        [&records](quint64 i) -> SearchRecord { return records[static_cast<qsizetype>(i)]; },
+        cancelled, limits);
 }
 
 std::unique_ptr<PreparedWrite> prepareFromGenerator(
@@ -405,15 +628,18 @@ std::unique_ptr<PreparedWrite> prepareFromGenerator(
     const std::function<SearchRecord(quint64)> &at,
     const std::function<bool()> &cancelled, const ChunkLimits &limits)
 {
-    QTemporaryFile staged(path + QStringLiteral(".XXXXXX"));
-    if (!staged.open()) return {};
-    const QString stagedPath = staged.fileName();
-    staged.close();
-    if (!writeCacheFromGenerator(stagedPath, signature, recordCount, at, limits, cancelled)
-        || (cancelled && cancelled())) return {};
-    auto prepared = std::unique_ptr<PreparedWrite>(new PreparedWrite(path, stagedPath));
-    staged.setAutoRemove(false);
-    return prepared;
+    ScopedFd fd;
+    QString stagedPath;
+    if (!createUniqueSibling(path, fd, stagedPath)) return {};
+    const bool ok = writeStagedFromGenerator(fd.get(), signature, recordCount, at, limits, cancelled)
+        && fd.close()
+        && !(cancelled && cancelled());
+    if (!ok) {
+        fd.close();
+        ::unlink(encodePath(stagedPath).c_str());
+        return {};
+    }
+    return std::unique_ptr<PreparedWrite>(new PreparedWrite(path, std::move(stagedPath)));
 }
 
 namespace {
@@ -423,22 +649,22 @@ bool forEachRecordImpl(const QString &path, CacheSignature *outSignature,
                        const std::function<void(quint64)> &onTotal,
                        const CacheSignature *expected, ReadMode mode, const std::function<bool()> &cancelled)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return false;
-    QDataStream s(&file);
-    s.setVersion(kDataStreamVersion);
+    const std::string encoded = encodePath(path);
+    ScopedFd fd(::open(encoded.c_str(), O_RDONLY | O_CLOEXEC));
+    if (!fd.valid()) return false;
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
 
+    FdReader reader(fd.get(), static_cast<quint64>(st.st_size));
     quint32 magic = 0;
-    s >> magic;
-    if (magic != kMagic) return false;
+    if (!reader.readU32(magic) || magic != kMagic) return false;
     CacheSignature signature;
-    const bool valid = readSignature(s, signature);
+    const bool valid = readSignature(reader, signature);
     if (outSignature != nullptr) *outSignature = signature;
     if (!valid || (expected != nullptr && signature != *expected)) return false;
 
     quint64 total = 0;
-    s >> total;
-    if (s.status() != QDataStream::Ok) return false;
+    if (!reader.readU64(total)) return false;
     if (onTotal) onTotal(total);
     quint64 seen = 0;
     QHash<QString, QString> pool;
@@ -449,17 +675,16 @@ bool forEachRecordImpl(const QString &path, CacheSignature *outSignature,
     while (true) {
         if (cancelled && cancelled()) return false;
         quint32 count = 0;
-        s >> count;
-        if (s.status() != QDataStream::Ok) return false;
-        if (count == 0) return seen == total && s.atEnd();
+        if (!reader.readU32(count)) return false;
+        if (count == 0) return seen == total && reader.atEnd();
         quint64 rawSize = 0, compressedSize = 0;
-        s >> rawSize >> compressedSize;
-        if (s.status() != QDataStream::Ok || count > kMaxChunkRecords
+        if (!reader.readU64(rawSize) || !reader.readU64(compressedSize)) return false;
+        if (count > kMaxChunkRecords
             || count > total - seen || rawSize == 0 || rawSize > kMaxChunkBytes
             || compressedSize == 0 || compressedSize > ZSTD_compressBound(kMaxChunkBytes)
-            || compressedSize > static_cast<quint64>(file.bytesAvailable())) return false;
+            || compressedSize > reader.remaining()) return false;
         compressed.resize(static_cast<qsizetype>(compressedSize));
-        if (s.readRawData(compressed.data(), compressed.size()) != compressed.size()) return false;
+        if (!reader.readExact(compressed.data(), static_cast<std::size_t>(compressedSize))) return false;
         if (!zstdDecompressInto(dctx.get(), compressed, rawSize, raw) || raw.isEmpty()) return false;
         QDataStream chunk(raw);
         chunk.setVersion(kDataStreamVersion);
@@ -480,15 +705,16 @@ bool forEachRecordImpl(const QString &path, CacheSignature *outSignature,
 bool readHeaderSignature(const QString &path, CacheSignature *outSignature)
 {
     if (outSignature) *outSignature = {};
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return false;
-    QDataStream s(&file);
-    s.setVersion(kDataStreamVersion);
+    const std::string encoded = encodePath(path);
+    ScopedFd fd(::open(encoded.c_str(), O_RDONLY | O_CLOEXEC));
+    if (!fd.valid()) return false;
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
+    FdReader reader(fd.get(), static_cast<quint64>(st.st_size));
     quint32 magic = 0;
-    s >> magic;
-    if (s.status() != QDataStream::Ok || magic != kMagic) return false;
+    if (!reader.readU32(magic) || magic != kMagic) return false;
     CacheSignature sig;
-    const bool valid = readSignature(s, sig);
+    const bool valid = readSignature(reader, sig);
     if (outSignature) *outSignature = sig;
     return valid && sig.valid();
 }

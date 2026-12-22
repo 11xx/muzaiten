@@ -17,17 +17,18 @@
 #include "search/SearchQuery.h"
 #include "search/SearchSource.h"
 
-#include <QMutex>
 #include <QObject>
 #include <QString>
 #include <QVector>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 
 class Database;
 class TrackSearchCursor;
-class QThread;
+class QTimerEvent;
 
 namespace muzaiten::domain { class CorePath; class CoreStore; }
 
@@ -116,6 +117,9 @@ signals:
     void resultsReady(quint64 queryId, QVector<Search::ScoredResult> results,
                       int totalMatches, int hiddenMatches);
 
+protected:
+    void timerEvent(QTimerEvent *event) override;
+
 private:
     // Whether the in-flight stream feeds the live index (cold start, streams in
     // visibly) or a staging index swapped in on completion (background refresh
@@ -135,8 +139,11 @@ private:
     void startCacheWrite();
     bool m_snapshotOpen = false;
     bool m_lastBuildFailed = false;
-    mutable QMutex m_budgetMutex;
+    mutable std::mutex m_budgetMutex;
     SelectedSearchSource::Budgets m_readBudgets;
+    int m_refreshTimerId = 0;
+    quint64 m_refreshTimerGeneration = 0;
+    quint64 m_refreshTimerEpoch = 0;
 
     StoreFile   m_dbPath;
     std::shared_ptr<const muzaiten::domain::CorePath> m_core;
@@ -165,7 +172,7 @@ private:
         int rating0To100 = -1;
         QString recordingSubject;
     };
-    QThread *m_selectedBuildThread = nullptr;
+    std::jthread m_selectedBuildThread;
     std::shared_ptr<std::atomic<bool>> m_selectedBuildCancelled;
     CacheSignature m_selectedBuildSignature;
     bool m_selectedBuildPending = false;
@@ -174,7 +181,7 @@ private:
 
     bool m_hasCustomCacheWriter = false;
     CacheWriter m_cacheWriter;
-    QThread *m_cacheThread = nullptr;
+    std::jthread m_cacheThread;
     std::shared_ptr<std::atomic<bool>> m_cacheCancelled;
     // Only the active writer holds a COW record snapshot. A pending write uses
     // the live index when the active writer exits, so rebuilds cannot queue copies.

@@ -1,123 +1,161 @@
 #include "reco/RadioProfile.h"
 
 #include "app/AppPaths.h"
+#include "native/Fs.h"
+#include "native/Json.h"
 #include "reco/RadioProfileExchange.h"
 
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
+#include <QDebug>
 #include <QSet>
-#include <QSaveFile>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <system_error>
 
 namespace {
 
-QString nowUtc()
+using muzaiten::native::Json;
+
+std::string toStdString(const QString &s)
 {
-    return QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    const QByteArray utf8 = s.toUtf8();
+    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
 }
 
-QJsonObject decayToJson(const TrackScorer::RadioSessionDecay &decay)
+QString toQString(std::string_view sv)
 {
-    return {
-        {QStringLiteral("decayStartTrack"), decay.decayStartTrack},
-        {QStringLiteral("decayCurve"), decay.decayCurve},
-        {QStringLiteral("noveltyDecayFloor"), decay.noveltyDecayFloor},
-        {QStringLiteral("ratingDecayFloor"), decay.ratingDecayFloor},
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
+QString nowUtc()
+{
+    const auto now = std::chrono::system_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
+    const std::time_t secs = static_cast<std::time_t>(ms.count() / 1000);
+    int millis = static_cast<int>(ms.count() % 1000);
+    if (millis < 0) millis += 1000;
+    std::tm utc{};
+    ::gmtime_r(&secs, &utc);
+    char buf[32]{};
+    const int n = std::snprintf(
+        buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+        utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+        utc.tm_hour, utc.tm_min, utc.tm_sec, millis);
+    return n > 0 ? QString::fromLatin1(buf, n) : QString{};
+}
+
+Json decayToJson(const TrackScorer::RadioSessionDecay &decay)
+{
+    return Json{
+        {"decayStartTrack", decay.decayStartTrack},
+        {"decayCurve", decay.decayCurve},
+        {"noveltyDecayFloor", decay.noveltyDecayFloor},
+        {"ratingDecayFloor", decay.ratingDecayFloor},
     };
 }
 
-TrackScorer::RadioSessionDecay decayFromJson(const QJsonObject &object)
+TrackScorer::RadioSessionDecay decayFromJson(const Json &object)
 {
     TrackScorer::RadioSessionDecay decay = TrackScorer::defaultSessionDecay();
-    if (object.contains(QStringLiteral("decayStartTrack"))) {
-        decay.decayStartTrack = object.value(QStringLiteral("decayStartTrack")).toInt(decay.decayStartTrack);
+    if (const Json *v = muzaiten::native::findField(object, "decayStartTrack")) {
+        if (const auto n = muzaiten::native::getDouble(*v)) {
+            decay.decayStartTrack = static_cast<int>(*n);
+        }
     }
-    if (object.contains(QStringLiteral("decayCurve"))) {
-        decay.decayCurve = object.value(QStringLiteral("decayCurve")).toDouble(decay.decayCurve);
+    if (const Json *v = muzaiten::native::findField(object, "decayCurve")) {
+        if (const auto n = muzaiten::native::getDouble(*v)) {
+            decay.decayCurve = *n;
+        }
     }
-    if (object.contains(QStringLiteral("noveltyDecayFloor"))) {
-        decay.noveltyDecayFloor = object.value(QStringLiteral("noveltyDecayFloor")).toDouble(decay.noveltyDecayFloor);
+    if (const Json *v = muzaiten::native::findField(object, "noveltyDecayFloor")) {
+        if (const auto n = muzaiten::native::getDouble(*v)) {
+            decay.noveltyDecayFloor = *n;
+        }
     }
-    if (object.contains(QStringLiteral("ratingDecayFloor"))) {
-        decay.ratingDecayFloor = object.value(QStringLiteral("ratingDecayFloor")).toDouble(decay.ratingDecayFloor);
+    if (const Json *v = muzaiten::native::findField(object, "ratingDecayFloor")) {
+        if (const auto n = muzaiten::native::getDouble(*v)) {
+            decay.ratingDecayFloor = *n;
+        }
     }
     return decay;
 }
 
-QJsonObject profileToJson(const RadioProfile &profile)
+Json profileToJson(const RadioProfile &profile)
 {
-    const QJsonDocument weights = QJsonDocument::fromJson(TrackScorer::weightsToJson(profile.weights));
-    return {
-        {QStringLiteral("name"), profile.name},
-        {QStringLiteral("createdAtUtc"), profile.createdAtUtc},
-        {QStringLiteral("modifiedAtUtc"), profile.modifiedAtUtc},
-        {QStringLiteral("weights"), weights.object()},
-        {QStringLiteral("sessionDecay"), decayToJson(profile.sessionDecay)},
-        {QStringLiteral("origin"), RadioProfileExchange::originName(profile.origin)},
+    const QByteArray weightsBytes = TrackScorer::weightsToJson(profile.weights);
+    auto weights = muzaiten::native::parseJson(
+        std::string_view(weightsBytes.constData(), static_cast<std::size_t>(weightsBytes.size())));
+    return Json{
+        {"name", toStdString(profile.name)},
+        {"createdAtUtc", toStdString(profile.createdAtUtc)},
+        {"modifiedAtUtc", toStdString(profile.modifiedAtUtc)},
+        {"weights", (weights && weights->is_object()) ? std::move(*weights) : Json::object()},
+        {"sessionDecay", decayToJson(profile.sessionDecay)},
+        {"origin", toStdString(RadioProfileExchange::originName(profile.origin))},
     };
 }
 
-QJsonObject historyToJson(const RadioProfileStore::History &history)
+Json historyToJson(const RadioProfileStore::History &history)
 {
-    QJsonArray snapshots;
+    Json snapshots = Json::array();
     for (const RadioProfile &snapshot : history.snapshots) {
-        snapshots.append(profileToJson(snapshot));
+        snapshots.push_back(profileToJson(snapshot));
     }
-    return {{QStringLiteral("current"), history.current}, {QStringLiteral("snapshots"), snapshots}};
+    return Json{{"current", history.current}, {"snapshots", std::move(snapshots)}};
 }
 
-bool profileFromJson(const QJsonValue &value, RadioProfile *profile, QString *error)
+bool profileFromJson(const Json &value, RadioProfile *profile, QString *error)
 {
-    if (!value.isObject()) {
+    if (!value.is_object()) {
         *error = QStringLiteral("profile is not an object");
         return false;
     }
-    const QJsonObject object = value.toObject();
     RadioProfile parsed;
-    parsed.name = object.value(QStringLiteral("name")).toString().trimmed();
+    parsed.name = toQString(muzaiten::native::getString(value, "name")).trimmed();
     if (parsed.name.isEmpty()) {
         *error = QStringLiteral("profile name is empty");
         return false;
     }
-    const QString origin = object.value(QStringLiteral("origin")).toString();
-    if (origin == QLatin1String("manual")) {
+    const std::string origin = muzaiten::native::getString(value, "origin");
+    if (origin == "manual") {
         parsed.origin = RadioProfile::Origin::Manual;
-    } else if (origin == QLatin1String("learned")
-               || (origin.isEmpty() && parsed.name.startsWith(QLatin1String("learned-")))) {
+    } else if (origin == "learned"
+               || (origin.empty() && parsed.name.startsWith(QLatin1String("learned-")))) {
         parsed.origin = RadioProfile::Origin::Learned;
     }
-    parsed.createdAtUtc = object.value(QStringLiteral("createdAtUtc")).toString();
-    parsed.modifiedAtUtc = object.value(QStringLiteral("modifiedAtUtc")).toString();
+    parsed.createdAtUtc = toQString(muzaiten::native::getString(value, "createdAtUtc"));
+    parsed.modifiedAtUtc = toQString(muzaiten::native::getString(value, "modifiedAtUtc"));
     if (parsed.createdAtUtc.isEmpty()) {
         parsed.createdAtUtc = nowUtc();
     }
     if (parsed.modifiedAtUtc.isEmpty()) {
         parsed.modifiedAtUtc = parsed.createdAtUtc;
     }
-    const QJsonValue weights = object.value(QStringLiteral("weights"));
-    if (!weights.isObject()) {
+    const Json *weights = muzaiten::native::getObject(value, "weights");
+    if (weights == nullptr) {
         *error = QStringLiteral("profile weights are not an object");
         return false;
     }
     QString weightsError;
-    parsed.weights = TrackScorer::weightsFromJson(QJsonDocument(weights.toObject()).toJson(QJsonDocument::Compact),
-                                                  &weightsError);
+    const std::string dumpedWeights = muzaiten::native::dumpJson(*weights);
+    parsed.weights = TrackScorer::weightsFromJson(
+        QByteArray(dumpedWeights.data(), static_cast<qsizetype>(dumpedWeights.size())),
+        &weightsError);
     if (!weightsError.isEmpty()) {
         *error = QStringLiteral("invalid profile weights: %1").arg(weightsError);
         return false;
     }
-    const QJsonValue decay = object.value(QStringLiteral("sessionDecay"));
-    if (!decay.isObject()) {
+    const Json *decay = muzaiten::native::getObject(value, "sessionDecay");
+    if (decay == nullptr) {
         *error = QStringLiteral("profile session decay is not an object");
         return false;
     }
-    parsed.sessionDecay = decayFromJson(decay.toObject());
+    parsed.sessionDecay = decayFromJson(*decay);
     *profile = std::move(parsed);
     return true;
 }
@@ -150,8 +188,9 @@ RadioProfileStore::RadioProfileStore()
 bool RadioProfileStore::load(const QByteArray &legacyWeightsJson, bool persistLegacy)
 {
     const QString path = storagePath();
-    QFile file(path);
-    if (!QFileInfo::exists(path)) {
+    const std::filesystem::path fsPath(toStdString(path));
+    std::error_code ec;
+    if (!std::filesystem::exists(fsPath, ec)) {
         restoreFactoryDefaults();
         if (!legacyWeightsJson.isEmpty()) {
             QString error;
@@ -169,54 +208,63 @@ bool RadioProfileStore::load(const QByteArray &legacyWeightsJson, bool persistLe
         }
         return true;
     }
-    if (!file.open(QIODevice::ReadOnly)) {
+    const auto text = muzaiten::native::readFileText(fsPath);
+    if (!text) {
         qWarning().noquote() << "Could not read radio profiles:" << path;
         restoreFactoryDefaults();
         return false;
     }
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+    const auto document = muzaiten::native::parseJson(*text);
+    if (!document || !document->is_object()) {
         qWarning().noquote() << "Ignoring malformed radio profiles:" << path;
         restoreFactoryDefaults();
         return false;
     }
-    const QJsonArray profiles = document.object().value(QStringLiteral("profiles")).toArray();
+    const Json *profiles = muzaiten::native::getArray(*document, "profiles");
     QVector<RadioProfile> loaded;
-    loaded.reserve(profiles.size());
-    QSet<QString> names;
-    for (const QJsonValue &value : profiles) {
-        RadioProfile profile;
-        QString error;
-        if (!profileFromJson(value, &profile, &error) || names.contains(profile.name)) {
-            qWarning().noquote() << "Ignoring malformed radio profiles:" << path << error;
-            restoreFactoryDefaults();
-            return false;
-        }
-        names.insert(profile.name);
-        loaded.push_back(std::move(profile));
+    if (profiles != nullptr) {
+        loaded.reserve(static_cast<qsizetype>(profiles->size()));
     }
-    const QString active = document.object().value(QStringLiteral("activeProfile")).toString();
+    QSet<QString> names;
+    if (profiles != nullptr) {
+        for (const Json &value : *profiles) {
+            RadioProfile profile;
+            QString error;
+            if (!profileFromJson(value, &profile, &error) || names.contains(profile.name)) {
+                qWarning().noquote() << "Ignoring malformed radio profiles:" << path << error;
+                restoreFactoryDefaults();
+                return false;
+            }
+            names.insert(profile.name);
+            loaded.push_back(std::move(profile));
+        }
+    }
+    const QString active = toQString(muzaiten::native::getString(*document, "activeProfile"));
     if (loaded.isEmpty() || !names.contains(active)) {
         qWarning().noquote() << "Ignoring malformed radio profiles:" << path;
         restoreFactoryDefaults();
         return false;
     }
     QHash<QString, History> histories;
-    const QJsonObject historiesObject = document.object().value(QStringLiteral("histories")).toObject();
+    const Json *historiesObject = muzaiten::native::getObject(*document, "histories");
     for (const RadioProfile &profile : loaded) {
         History history;
-        const QJsonObject historyObject = historiesObject.value(profile.name).toObject();
-        const QJsonArray snapshots = historyObject.value(QStringLiteral("snapshots")).toArray();
-        for (const QJsonValue &snapshotValue : snapshots) {
-            RadioProfile snapshot;
-            QString error;
-            if (!profileFromJson(snapshotValue, &snapshot, &error)) {
-                qWarning().noquote() << "Ignoring malformed radio profile history:" << path << error;
-                restoreFactoryDefaults();
-                return false;
+        const Json *historyObject = historiesObject != nullptr
+            ? muzaiten::native::getObject(*historiesObject, toStdString(profile.name))
+            : nullptr;
+        if (historyObject != nullptr) {
+            if (const Json *snapshots = muzaiten::native::getArray(*historyObject, "snapshots")) {
+                for (const Json &snapshotValue : *snapshots) {
+                    RadioProfile snapshot;
+                    QString error;
+                    if (!profileFromJson(snapshotValue, &snapshot, &error)) {
+                        qWarning().noquote() << "Ignoring malformed radio profile history:" << path << error;
+                        restoreFactoryDefaults();
+                        return false;
+                    }
+                    history.snapshots.push_back(std::move(snapshot));
+                }
             }
-            history.snapshots.push_back(std::move(snapshot));
         }
         if (history.snapshots.isEmpty()) {
             history.snapshots.push_back(profile);
@@ -225,8 +273,15 @@ bool RadioProfileStore::load(const QByteArray &legacyWeightsJson, bool persistLe
             history.snapshots.removeFirst();
         }
         const int lastSnapshot = static_cast<int>(history.snapshots.size()) - 1;
-        history.current = std::clamp(historyObject.value(QStringLiteral("current")).toInt(lastSnapshot),
-                                     0, lastSnapshot);
+        int current = lastSnapshot;
+        if (historyObject != nullptr) {
+            if (const Json *curField = muzaiten::native::findField(*historyObject, "current")) {
+                if (const auto parsed = muzaiten::native::getDouble(*curField)) {
+                    current = static_cast<int>(*parsed);
+                }
+            }
+        }
+        history.current = std::clamp(current, 0, lastSnapshot);
         // The persisted profile is authoritative for compatibility with files
         // written before histories existed; align its current snapshot with it.
         history.snapshots[history.current] = profile;
@@ -240,27 +295,28 @@ bool RadioProfileStore::load(const QByteArray &legacyWeightsJson, bool persistLe
 
 bool RadioProfileStore::save() const
 {
-    QJsonArray profiles;
+    Json profiles = Json::array();
     for (const RadioProfile &profile : m_profiles) {
-        profiles.append(profileToJson(profile));
+        profiles.push_back(profileToJson(profile));
     }
-    QJsonObject histories;
+    Json histories = Json::object();
     for (auto it = m_histories.cbegin(); it != m_histories.cend(); ++it) {
-        histories.insert(it.key(), historyToJson(it.value()));
+        histories[toStdString(it.key())] = historyToJson(it.value());
     }
-    const QJsonObject root{
-        {QStringLiteral("version"), 1},
-        {QStringLiteral("activeProfile"), m_activeProfileName},
-        {QStringLiteral("profiles"), profiles},
-        {QStringLiteral("histories"), histories},
+    const Json root{
+        {"version", 1},
+        {"activeProfile", toStdString(m_activeProfileName)},
+        {"profiles", std::move(profiles)},
+        {"histories", std::move(histories)},
     };
-    QSaveFile file(storagePath());
-    if (!file.open(QIODevice::WriteOnly)) {
-        qWarning().noquote() << "Could not save radio profiles:" << storagePath();
+    const QString path = storagePath();
+    const std::string bytes = muzaiten::native::dumpJson(root, 4) + "\n";
+    const auto written = muzaiten::native::atomicWriteFile(std::filesystem::path(toStdString(path)), bytes);
+    if (!written) {
+        qWarning().noquote() << "Could not save radio profiles:" << path;
         return false;
     }
-    const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
-    return file.write(bytes) == bytes.size() && file.commit();
+    return true;
 }
 
 const QVector<RadioProfile> &RadioProfileStore::profiles() const
@@ -581,7 +637,8 @@ bool RadioProfileStore::importProfile(const RadioProfile &profile, bool replace,
 
 QString RadioProfileStore::storagePath()
 {
-    return QDir(AppPaths::configDir()).filePath(QStringLiteral("radio-profiles.json"));
+    const std::filesystem::path p = std::filesystem::path(toStdString(AppPaths::configDir())) / "radio-profiles.json";
+    return toQString(p.string());
 }
 
 void RadioProfileStore::restoreFactoryDefaults()

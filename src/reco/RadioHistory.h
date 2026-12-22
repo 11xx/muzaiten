@@ -1,8 +1,7 @@
 #pragma once
 
 #include "domain/HistoryStore.h"
-
-#include <QJsonObject>
+#include "native/Json.h"
 
 namespace RadioHistory {
 using muzaiten::domain::CoreResult;
@@ -14,6 +13,6 @@ struct Play {
 };
 
 CoreResult<void> visitRuntime(const HistoryStore &history, std::string_view kind,
-    const std::function<void(const QJsonObject &)> &visit);
+    const std::function<void(const muzaiten::native::Json &)> &visit);
 CoreResult<void> visitPlays(const HistoryStore &history, const std::function<void(const Play &)> &visit);
 }

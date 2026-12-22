@@ -9,8 +9,6 @@
 #include "projections/FeaturesProjection.h"
 
 #include <QDebug>
-#include <QFileInfo>
-#include <QRegularExpression>
 #include <QSet>
 #include <QtEndian>
 
@@ -18,7 +16,9 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <span>
+#include <system_error>
 #include <utility>
 
 namespace {
@@ -183,7 +183,8 @@ SqliteOpenOptions readOnlyOptions()
 
 FeatureStore::FeatureStore(const QString &path)
 {
-    if (!QFileInfo::exists(path)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(SqlUtil::fsPath(path), ec)) {
         return;
     }
 
@@ -1209,10 +1210,17 @@ FeatureStore::SemanticGeneration FeatureStore::activeSemanticGeneration() const
         return {};
     }
     if (m_selected) {
-        static const QRegularExpression digest(QStringLiteral("\\A[0-9a-f]{64}\\z"));
+        const auto isLowerHex64 = [](const QString &s) {
+            if (s.size() != 64) return false;
+            for (const QChar c : s) {
+                const char16_t u = c.unicode();
+                if (!((u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f'))) return false;
+            }
+            return true;
+        };
         if (generation.capability.isEmpty() || generation.model.isEmpty()
             || generation.featureRevision.isEmpty() || generation.featureRevision == QLatin1String("unknown")
-            || !digest.match(generation.checkpointSha256).hasMatch()) return {};
+            || !isLowerHex64(generation.checkpointSha256)) return {};
     }
     return generation;
 }

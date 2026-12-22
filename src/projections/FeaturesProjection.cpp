@@ -6,15 +6,15 @@
 #include "native/SqliteDb.h"
 
 #include <QByteArray>
-#include <QFileInfo>
 #include <QHash>
-#include <QRegularExpression>
 #include <QtEndian>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <system_error>
 #include <vector>
 
 namespace muzaiten::projections {
@@ -267,7 +267,8 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
         if (errorOut) *errorOut = msg;
         return false;
     };
-    if (featuresDbPath.isEmpty() || indexPath.isEmpty() || !QFileInfo::exists(featuresDbPath)) {
+    std::error_code ec;
+    if (featuresDbPath.isEmpty() || indexPath.isEmpty() || !std::filesystem::exists(SqlUtil::fsPath(featuresDbPath), ec)) {
         return fail(QStringLiteral("Feature store missing"));
     }
 
@@ -326,10 +327,17 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                 if (auto second = gq->step(); second && *second) {
                     activeGen = {};
                 } else if (qualifiedMode) {
-                    static const QRegularExpression kHex64(QStringLiteral("\\A[0-9a-f]{64}\\z"));
+                    const auto isLowerHex64 = [](const QString &s) {
+                        if (s.size() != 64) return false;
+                        for (const QChar c : s) {
+                            const char16_t u = c.unicode();
+                            if (!((u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f'))) return false;
+                        }
+                        return true;
+                    };
                     if (activeGen.capability.isEmpty() || activeGen.model.isEmpty()
                         || activeGen.featureRevision.isEmpty() || activeGen.featureRevision == QLatin1String("unknown")
-                        || !kHex64.match(activeGen.checkpointSha256).hasMatch()) {
+                        || !isLowerHex64(activeGen.checkpointSha256)) {
                         activeGen = {};
                     }
                 }

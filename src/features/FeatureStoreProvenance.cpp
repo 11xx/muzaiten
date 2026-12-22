@@ -6,10 +6,11 @@
 #include "indexer/DspVersion.h"
 #include "native/SqliteDb.h"
 
-#include <QFileInfo>
 #include <QHash>
-#include <QLockFile>
 #include <QSet>
+
+#include <filesystem>
+#include <system_error>
 
 namespace FeatureStoreProvenance {
 namespace {
@@ -95,7 +96,8 @@ bool execSql(SqliteDb &db, std::string_view sql, QString *errorOut)
 
 bool needsBackfill(const QString &featuresPath)
 {
-    if (featuresPath.isEmpty() || !QFileInfo::exists(featuresPath)) return false;
+    std::error_code ec;
+    if (featuresPath.isEmpty() || !std::filesystem::exists(SqlUtil::fsPath(featuresPath), ec)) return false;
     auto opened = openDb(featuresPath, /*readOnly=*/true);
     if (!opened) return false;
     (void)opened->exec("PRAGMA query_only=ON;");
@@ -106,14 +108,15 @@ bool needsBackfill(const QString &featuresPath)
 BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &witnesses)
 {
     BackfillResult result;
-    if (featuresPath.isEmpty() || !QFileInfo::exists(featuresPath)) return result;
+    std::error_code ec;
+    if (featuresPath.isEmpty() || !std::filesystem::exists(SqlUtil::fsPath(featuresPath), ec)) return result;
 
     const QString lockFile = FeatureStoreLock::lockPath(featuresPath);
     if (lockFile.isEmpty()) {
         result.error = QStringLiteral("Could not resolve feature store lock path");
         return result;
     }
-    QLockFile lock(lockFile);
+    FeatureStoreLock::FileLock lock(lockFile);
     if (!lock.tryLock(0)) {
         result.lockBusy = true;
         return result;
