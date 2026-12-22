@@ -11,7 +11,7 @@
 #include "runtime/LibraryWriter.h"
 #include "runtime/LocalCatalogue.h"
 #include "ui/ArtistSidebar.h"
-#include "ui/AudioAnalysisData.h"
+#include "features/AudioAnalysisData.h"
 #include "ui/AudioAnalysisDialogs.h"
 #include "ui/FileExplorerView.h"
 #include "ui/MusicExplorerView.h"

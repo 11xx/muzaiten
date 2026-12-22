@@ -5,7 +5,7 @@
 #include "features/FeatureStore.h"
 #include "indexer/DspVersion.h"
 #include "reco/GenreCuration.h"
-#include "ui/AudioAnalysisData.h"
+#include "features/AudioAnalysisData.h"
 
 #include <QDir>
 #include <QFileInfo>

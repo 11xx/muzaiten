@@ -1,5 +1,5 @@
 #include "SemanticDescendantFixture.h"
-#include "ui/SemanticStatusProcess.h"
+#include "runtime/SemanticStatusProcess.h"
 
 #include <QPointer>
 #include <QScopeGuard>

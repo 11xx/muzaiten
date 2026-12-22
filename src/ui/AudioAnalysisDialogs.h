@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ui/AudioAnalysisData.h"
+#include "features/AudioAnalysisData.h"
 
 #include <QDialog>
 

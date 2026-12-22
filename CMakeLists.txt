@@ -365,6 +365,7 @@ set(MUZAITEN_SOURCES
     src/db/SqlUtil.cpp
     src/db/WalCheckpointer.cpp
     src/features/AnalysisSource.cpp
+    src/features/AudioAnalysisData.cpp
     src/features/FeatureStore.cpp
     src/features/FeatureStoreLock.cpp
     src/features/FeatureStoreProvenance.cpp
@@ -461,7 +462,6 @@ set(MUZAITEN_SOURCES
     src/search/SearchWorker.cpp
     src/ui/AlbumGrid.cpp
     src/ui/AlbumArtView.cpp
-    src/ui/AudioAnalysisData.cpp
     src/ui/AudioAnalysisDialogs.cpp
     src/ui/ConditionEditor.cpp
     src/ui/NeighborColumnResizer.cpp
@@ -576,6 +576,7 @@ set(MUZAITEN_HEADERS
     src/db/SettingsStore.h
     src/db/Schema.h
     src/db/WalCheckpointer.h
+    src/features/AudioAnalysisData.h
     src/features/FeatureStore.h
     src/features/FeatureStoreIndexes.h
     src/features/FeatureStoreLock.h
@@ -661,7 +662,6 @@ set(MUZAITEN_HEADERS
     src/ui/AlbumGrid.h
     src/ui/AlbumGridDelegate.h
     src/ui/AlbumArtView.h
-    src/ui/AudioAnalysisData.h
     src/ui/AudioAnalysisDialogs.h
     src/ui/ConditionEditor.h
     src/ui/NeighborColumnResizer.h
@@ -805,6 +805,7 @@ set(MUZAITEN_FEATURES_SOURCES
 )
 
 set(MUZAITEN_RECO_SOURCES
+    src/features/AudioAnalysisData.cpp
     src/projections/HistoryAffinityProjection.cpp
     src/reco/AffinityPool.cpp
     src/reco/ArtistRadio.cpp
@@ -952,10 +953,6 @@ set(MUZAITEN_UI_SUPPORT_SOURCES
     src/ui/TrackMenuSections.cpp
 )
 
-set(MUZAITEN_UI_DATA_SOURCES
-    src/ui/AudioAnalysisData.cpp
-)
-
 set(MUZAITEN_UI_LIBRARY_SOURCES
     src/ui/AlbumGrid.cpp
     src/ui/AlbumGridDelegate.cpp
@@ -1040,7 +1037,6 @@ foreach(_source IN LISTS MUZAITEN_SOURCES)
     endif()
 endforeach()
 list(REMOVE_ITEM MUZAITEN_UI_SOURCES ${MUZAITEN_UI_SUPPORT_SOURCES})
-list(REMOVE_ITEM MUZAITEN_UI_SOURCES ${MUZAITEN_UI_DATA_SOURCES})
 list(REMOVE_ITEM MUZAITEN_UI_SOURCES ${MUZAITEN_UI_LIBRARY_SOURCES})
 list(REMOVE_ITEM MUZAITEN_UI_SOURCES ${MUZAITEN_UI_TABLE_SOURCES})
 list(REMOVE_ITEM MUZAITEN_UI_SOURCES ${MUZAITEN_UI_SEARCH_SOURCES})
@@ -1052,6 +1048,7 @@ if(MUZAITEN_UI_SOURCES)
 endif()
 
 set(MUZAITEN_RUNTIME_SOURCES
+    src/app/DesktopControl.cpp
     src/app/PortableIpc.cpp
     src/app/RecoveryFolder.cpp
     src/app/AppCore.cpp
@@ -1114,7 +1111,6 @@ set(MUZAITEN_ARTWORK_SOURCES
     src/scanner/ArtworkCodec.cpp
 )
 set(MUZAITEN_APPLICATION_SOURCES
-    src/app/DesktopControl.cpp
     src/app/DemoScreens.cpp
     src/app/MuzaitenApplication.cpp
 )
@@ -1140,7 +1136,6 @@ list(REMOVE_ITEM MUZAITEN_UNASSIGNED_SOURCES
     ${MUZAITEN_MPD_SOURCES}
     ${MUZAITEN_MPRIS_SOURCES}
     ${MUZAITEN_UI_SUPPORT_SOURCES}
-    ${MUZAITEN_UI_DATA_SOURCES}
     ${MUZAITEN_UI_LIBRARY_SOURCES}
     ${MUZAITEN_UI_TABLE_SOURCES}
     ${MUZAITEN_UI_SEARCH_SOURCES}
@@ -1317,7 +1312,7 @@ add_library(muzaiten_domain STATIC
 muzaiten_configure_library(muzaiten_domain)
 muzaiten_use_qt_pch(muzaiten_domain)
 target_link_libraries(muzaiten_domain PUBLIC muzaiten_musicdata muzaiten_store_paths
-    PRIVATE muzaiten_core Qt6::Sql ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB PkgConfig::FFMPEG)
+    PRIVATE muzaiten_core ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB PkgConfig::FFMPEG)
 
 function(muzaiten_require_headless target visited)
     if(target IN_LIST visited)
@@ -1453,7 +1448,6 @@ target_link_libraries(muzaiten_playlist PUBLIC
     muzaiten_search
     muzaiten_db
     Qt6::Core
-    Qt6::Network
 )
 
 add_library(muzaiten_player STATIC ${MUZAITEN_PLAYER_SOURCES})
@@ -1627,19 +1621,6 @@ target_link_libraries(muzaiten_runtime PUBLIC
     PRIVATE muzaiten_version muzaiten_lastfm_credentials PkgConfig::SECRET PkgConfig::SODIUM
             PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
 )
-
-add_library(muzaiten_ui_data STATIC ${MUZAITEN_UI_DATA_SOURCES})
-muzaiten_configure_library(muzaiten_ui_data)
-muzaiten_use_qt_pch(muzaiten_ui_data)
-target_link_libraries(muzaiten_ui_data PUBLIC
-    muzaiten_core
-    muzaiten_domain
-    muzaiten_features
-    Qt6::Core
-    Qt6::Sql
-    PRIVATE muzaiten_db muzaiten_reco
-)
-target_link_libraries(muzaiten_runtime PRIVATE muzaiten_ui_data)
 muzaiten_require_headless(muzaiten_runtime "")
 
 # Command-line client and multicall headless runtime (`muzaiten` / `muzaiten-runtime` /

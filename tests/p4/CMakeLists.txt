@@ -82,7 +82,6 @@ add_executable(test_p4_ipc_boundary test_p4_ipc_boundary.cpp)
 target_link_libraries(test_p4_ipc_boundary PRIVATE
     muzaiten_p4_harness
     testlib::ipc
-    testlib::app
     muzaiten_test_offscreen
     Qt6::Network
     Qt6::Test

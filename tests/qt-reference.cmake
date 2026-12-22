@@ -58,7 +58,6 @@ target_link_libraries(muzaiten_ui_dialogs PUBLIC
     muzaiten_ui_support
     muzaiten_ui_tables
     muzaiten_ui_search
-    muzaiten_ui_data
     Qt6::Core
     Qt6::Gui
     Qt6::Widgets
@@ -82,11 +81,9 @@ target_link_libraries(muzaiten_ui_app PUBLIC
     muzaiten_ui_search
     muzaiten_ui_scrobble
     muzaiten_ui_dialogs
-    muzaiten_ui_data
     Qt6::Core
     Qt6::DBus
     Qt6::Gui
-    Qt6::Multimedia
     Qt6::Network
     Qt6::Sql
     Qt6::Widgets
@@ -129,7 +126,6 @@ target_link_libraries(muzaiten_app PUBLIC
     Qt6::Core
     Qt6::DBus
     Qt6::Gui
-    Qt6::Multimedia
     Qt6::Network
     Qt6::Sql
     Qt6::Widgets

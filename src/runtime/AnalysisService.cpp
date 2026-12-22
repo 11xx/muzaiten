@@ -1,6 +1,6 @@
 #include "runtime/AnalysisService.h"
 #include "features/FeatureStoreLock.h"
-#include "ui/SemanticStatusProcess.h"
+#include "runtime/SemanticStatusProcess.h"
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QLockFile>

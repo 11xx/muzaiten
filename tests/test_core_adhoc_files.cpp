@@ -54,7 +54,7 @@
 #include "scanner/ArtworkCache.h"
 #include "scanner/TagReader.h"
 #include "search/SearchSource.h"
-#include "ui/AudioAnalysisData.h"
+#include "features/AudioAnalysisData.h"
 #include "ui/KeybindCatalog.h"
 #include "ui/RatingSyncController.h"
 #include "ui/ScrobblingDialog.h"

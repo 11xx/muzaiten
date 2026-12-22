@@ -18,7 +18,7 @@
 #include "extensions/ServiceRouting.h"
 #include "playback/PlaybackTypes.h"
 #include "scanner/ArtworkCache.h"
-#include "ui/AudioAnalysisData.h"
+#include "features/AudioAnalysisData.h"
 #include "ui/KeybindCatalog.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "ui/ScrobblingDialog.h"

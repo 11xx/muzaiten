@@ -573,7 +573,7 @@ add_executable(test_curation_dialog_data
     test_curation_dialog_data.cpp
 )
 target_include_directories(test_curation_dialog_data PRIVATE ../src)
-target_link_libraries(test_curation_dialog_data PRIVATE testlib::reco testlib::ui_data Qt6::Core Qt6::Sql Qt6::Test)
+target_link_libraries(test_curation_dialog_data PRIVATE testlib::reco Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_curation_dialog_data PRIVATE cxx_std_26)
 add_test(NAME test_curation_dialog_data COMMAND test_curation_dialog_data)
 set_tests_properties(test_curation_dialog_data PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

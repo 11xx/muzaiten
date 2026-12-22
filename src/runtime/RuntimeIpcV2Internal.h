@@ -40,7 +40,7 @@
 #include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionSettings.h"
 #include "features/FeatureStore.h"
-#include "ui/AudioAnalysisData.h"
+#include "features/AudioAnalysisData.h"
 #include "features/QueryEmbedding.h"
 #include "features/QueryVectorCache.h"
 #include "fs/LinkRoot.h"
