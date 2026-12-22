@@ -131,6 +131,23 @@ class CliVersionTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.accepted(), 1)
 
+    def test_numeric_arguments_reject_non_finite_values(self):
+        for args in (
+            ("rate", "nan"),
+            ("rate", "inf"),
+            ("rate", "raw", "nan"),
+            ("volume", "nan"),
+            ("volume", "inf"),
+            ("seek", "nan"),
+            ("seek", "inf"),
+            ("seek", "+1:-30"),
+            ("seek", "1:75"),
+        ):
+            with self.subTest(args=args):
+                result = self.run_binary("muzaiten", *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.accepted(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

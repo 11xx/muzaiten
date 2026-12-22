@@ -2965,20 +2965,21 @@ QJsonObject RuntimeIpcV2::handleTasteProfileExclude(const QJsonObject &args)
                 return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
             }
             auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+            QPointer<RuntimeIpcV2> self(this);
             m_core.setTrackFlagForSongAsync(
                 value, QStringLiteral("never_radio"), !remove,
-                [this, kind, value, remove, sharedReply](bool ok, const QStringList &) mutable {
-                    if (!*sharedReply) return;
+                [self, kind, value, remove, sharedReply](bool ok, const QStringList &) mutable {
+                    if (!self || !*sharedReply) return;
                     if (!ok) {
                         (*sharedReply)(makeError(QStringLiteral("Failed to update track exclusion")));
                         return;
                     }
-                    publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("exclusions")});
+                    self->publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("exclusions")});
                     (*sharedReply)({
                         {QStringLiteral("kind"), kind},
                         {QStringLiteral("value"), value},
                         {QStringLiteral("removed"), remove},
-                        {QStringLiteral("exclusions"), collectExclusionsJson()},
+                        {QStringLiteral("exclusions"), self->collectExclusionsJson()},
                     });
                 });
             return {};

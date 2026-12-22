@@ -370,16 +370,26 @@ bool parseTime(QString text, double &seconds, bool &relative)
     bool ok = false;
     if (text.contains(QLatin1Char(':'))) {
         const QStringList parts = text.split(QLatin1Char(':'));
-        if (parts.size() != 2) {
+        if (parts.size() != 2 || parts[0].startsWith(QLatin1Char('+')) || parts[0].startsWith(QLatin1Char('-'))
+            || parts[1].startsWith(QLatin1Char('+')) || parts[1].startsWith(QLatin1Char('-'))) {
             return false;
         }
         bool okMin = false;
         bool okSec = false;
-        seconds = sign * (parts[0].toDouble(&okMin) * 60.0 + parts[1].toDouble(&okSec));
-        return okMin && okSec;
+        const double mins = parts[0].toDouble(&okMin);
+        const double secs = parts[1].toDouble(&okSec);
+        if (!okMin || !okSec || !std::isfinite(mins) || !std::isfinite(secs) || mins < 0.0 || secs < 0.0 || secs >= 60.0) {
+            return false;
+        }
+        seconds = sign * (mins * 60.0 + secs);
+        return std::isfinite(seconds);
     }
-    seconds = sign * text.toDouble(&ok);
-    return ok;
+    const double raw = text.toDouble(&ok);
+    if (!ok || !std::isfinite(raw)) {
+        return false;
+    }
+    seconds = sign * raw;
+    return std::isfinite(seconds);
 }
 
 QString trackLine(const QJsonObject &track)
@@ -1559,15 +1569,20 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
     if (!QFile::exists(library.path())) {
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
-    const QString self = QCoreApplication::applicationFilePath();
+    const auto shellQuote = [](const QString &value) {
+        QString escaped = value;
+        escaped.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+        return QLatin1Char('\'') + escaped + QLatin1Char('\'');
+    };
+    const QString quotedSelf = shellQuote(QCoreApplication::applicationFilePath());
     // From the selected NUL records ({+f}), emit each path (line 1) NUL-separated
     // and pipe to `enqueue --stdin0`, so even thousands of marks fit (no ARG_MAX).
     const QString extract = QStringLiteral(
         "awk 'BEGIN{RS=\"\\0\"} NF{split($0,a,\"\\n\"); printf \"%s\\0\", a[1]}' {+f}");
     const QString queueAction = QStringLiteral("execute-silent(%1 | %2 enqueue --stdin0)+clear-selection")
-                                    .arg(extract, self);
+                                    .arg(extract, quotedSelf);
     const QString playAction = QStringLiteral("execute-silent(%1 | %2 enqueue --stdin0 --play)+clear-selection")
-                                   .arg(extract, self);
+                                   .arg(extract, quotedSelf);
 
     QStringList args{
         QStringLiteral("--read0"), QStringLiteral("--ansi"), QStringLiteral("--multi"),
@@ -3555,6 +3570,7 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
         for (size_t i = 1; i < clientArguments.size(); ++i)
             if (std::string_view(clientArguments[i]) == "--json") featureArguments.push_back(clientArguments[i]);
         int featureArgc = static_cast<int>(featureArguments.size());
+        featureArguments.push_back(nullptr);
         return runFeatures(featureArgc, featureArguments.data());
     }
     for (int i = 1; i < argc; ++i) {
@@ -4137,7 +4153,7 @@ int main(int argc, char **argv) try
         const QString value = arguments.first();
         bool ok = false;
         const double percent = value.toDouble(&ok);
-        if (!ok) {
+        if (!ok || !std::isfinite(percent)) {
             return fail(QStringLiteral("volume value \"%1\" is not a number").arg(value));
         }
         const bool relative = value.startsWith(QLatin1Char('+')) || value.startsWith(QLatin1Char('-'));
@@ -4190,7 +4206,7 @@ int main(int argc, char **argv) try
                 bool ok = false;
                 const double number = value.toDouble(&ok);
                 const double max = raw ? 100.0 : 5.0;
-                if (!ok || number < 0.0 || number > max) {
+                if (!ok || !std::isfinite(number) || number < 0.0 || number > max) {
                     return fail(QStringLiteral("rate value \"%1\" must be 0-%2").arg(value).arg(max));
                 }
                 args.insert(QStringLiteral("rating"),

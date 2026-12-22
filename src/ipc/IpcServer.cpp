@@ -69,7 +69,6 @@ QByteArray computeCanonicalPayloadHash(const QString &command, const QJsonObject
         QStringLiteral("command_id"),
         QStringLiteral("not_after_ms"),
         QStringLiteral("access_tier"),
-        QStringLiteral("tier"),
     };
     for (const QString &k : envelopeKeys) {
         stripped.remove(k);
@@ -964,6 +963,11 @@ void IpcServer::onNewConnection()
 void IpcServer::onBytesWritten(QLocalSocket *socket)
 {
     tryFlushRebaseNotice(socket);
+    const auto clientIt = m_clients.constFind(socket);
+    if (clientIt != m_clients.cend() && socket != nullptr
+        && socket->state() == QLocalSocket::ConnectedState) {
+        emit clientOutboundDrained(clientIt->connectionId);
+    }
 }
 
 void IpcServer::onClientDisconnected(QLocalSocket *socket)
@@ -1047,6 +1051,7 @@ void IpcServer::onReadyRead(QLocalSocket *socket)
     }
     if (!guard.isNull() && m_buffers.contains(socket) && m_buffers[socket].size() > m_limits.maxRequestBytes) {
         socket->write(encodeReply(errorPayload(QStringLiteral("request too large"), QStringLiteral("request-too-large"))));
+        m_buffers.remove(socket);
         socket->disconnectFromServer();
     }
 }
@@ -1146,20 +1151,22 @@ QByteArray IpcServer::replyFor(QLocalSocket *socket, const QByteArray &line)
         ctx.canonicalPayloadHash = computeCanonicalPayloadHash(command, args);
 
         // Per-request access tier downgrade (non-escalation enforced; `hello` handles
-        // persistent connection narrowing in its own handler).
-        const bool hasTierOverride = hasEnvelopeKey(request, args, QStringLiteral("access_tier"))
-            || hasEnvelopeKey(request, args, QStringLiteral("tier"));
+        // persistent connection narrowing in its own handler). Only inspect top-level
+        // request envelope keys so command arguments named "tier" (such as artwork
+        // pixel tier in debug-telemetry-explain-artwork) are never intercepted.
+        const bool hasAccessTier = request.contains(QStringLiteral("access_tier"));
+        const bool hasTierOverride = hasAccessTier || request.contains(QStringLiteral("tier"));
         if (hasTierOverride && command != QLatin1String("hello")) {
-            const QString tierText = hasEnvelopeKey(request, args, QStringLiteral("access_tier"))
-                ? envelopeValue(request, args, QStringLiteral("access_tier")).toString()
-                : envelopeValue(request, args, QStringLiteral("tier")).toString();
+            const QString tierText = hasAccessTier
+                ? request.value(QStringLiteral("access_tier")).toString()
+                : request.value(QStringLiteral("tier")).toString();
             const auto parsedTier = muzaiten::parseAccessTier(tierText);
             if (!parsedTier.has_value()) {
                 return encodeCurrent(errorPayload(QStringLiteral("Unknown access tier"), QStringLiteral("invalid-tier")));
             }
             std::optional<bool> interactiveOpt;
-            if (hasEnvelopeKey(request, args, QStringLiteral("interactive"))) {
-                interactiveOpt = envelopeValue(request, args, QStringLiteral("interactive")).toBool();
+            if (request.contains(QStringLiteral("interactive"))) {
+                interactiveOpt = request.value(QStringLiteral("interactive")).toBool();
             }
             const auto requestedCaps = muzaiten::ipc::ClientCapabilities::forTier(*parsedTier, interactiveOpt);
             if (!ctx.capabilities.canNarrowTo(requestedCaps)) {

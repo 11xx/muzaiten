@@ -815,9 +815,10 @@ QJsonObject RuntimeIpcV2::handleScrobblerAdd(const QJsonObject &args)
     }
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finishStore = [this, id, dest, sharedReply](ScrobbleSessions::Result result) mutable {
-        if (!*sharedReply) return;
-        publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("destinations"), QStringLiteral("credentials")}, {
+    QPointer<RuntimeIpcV2> self(this);
+    auto finishStore = [self, id, dest, sharedReply](ScrobbleSessions::Result result) mutable {
+        if (!self || !*sharedReply) return;
+        self->publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("destinations"), QStringLiteral("credentials")}, {
             {QStringLiteral("id"), id},
         });
         if (result != ScrobbleSessions::Result::Ok) {
@@ -826,19 +827,20 @@ QJsonObject RuntimeIpcV2::handleScrobblerAdd(const QJsonObject &args)
         }
         (*sharedReply)({
             {QStringLiteral("id"), id},
-            {QStringLiteral("destination"), serializeScrobbleDestination(dest, 0, 0, m_core.scrobbleOffline())},
+            {QStringLiteral("destination"), self->serializeScrobbleDestination(dest, 0, 0, self->m_core.scrobbleOffline())},
         });
     };
 
     m_core.storeScrobbleCredential(
         id, chosenBackend, secretVal,
-        [this, id, explicitBackend, chosenBackend, secretVal, finishStore = std::move(finishStore)](ScrobbleSessions::Result result) mutable {
+        [self, id, explicitBackend, chosenBackend, secretVal, finishStore = std::move(finishStore)](ScrobbleSessions::Result result) mutable {
+            if (!self) return;
             if (result != ScrobbleSessions::Result::Ok && !explicitBackend
                 && chosenBackend != ExtensionSecretBackend::SessionMemory) {
-                const ExtensionSecretBackend fallback = m_core.scrobbleSecrets().vaultState().unlocked
+                const ExtensionSecretBackend fallback = self->m_core.scrobbleSecrets().vaultState().unlocked
                     ? ExtensionSecretBackend::Passphrase
                     : ExtensionSecretBackend::SessionMemory;
-                m_core.storeScrobbleCredential(id, fallback, std::move(secretVal), std::move(finishStore));
+                self->m_core.storeScrobbleCredential(id, fallback, std::move(secretVal), std::move(finishStore));
                 return;
             }
             finishStore(result);
@@ -973,12 +975,14 @@ QJsonObject RuntimeIpcV2::handleScrobblerCredentialsSet(const QJsonObject &args)
                 if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
                 return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
             }
-            m_core.disconnectScrobbleCredential(id, [this, id, reply = std::move(reply)](ScrobbleSessions::Result result) mutable {
+            QPointer<RuntimeIpcV2> self(this);
+            m_core.disconnectScrobbleCredential(id, [self, id, reply = std::move(reply)](ScrobbleSessions::Result result) mutable {
+                if (!self) return;
                 if (result != ScrobbleSessions::Result::Ok) {
                     reply(makeError(scrobbleStorageOutcomeText(result)));
                     return;
                 }
-                publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, {{QStringLiteral("id"), id}});
+                self->publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, {{QStringLiteral("id"), id}});
                 reply({{QStringLiteral("id"), id}, {QStringLiteral("token_set"), false}});
             });
             return {};
@@ -1040,14 +1044,16 @@ QJsonObject RuntimeIpcV2::handleScrobblerCredentialsSet(const QJsonObject &args)
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
-        m_core.disconnectScrobbleCredential(id, [this, id, reply = std::move(reply)](ScrobbleSessions::Result result) mutable {
+        QPointer<RuntimeIpcV2> self(this);
+        m_core.disconnectScrobbleCredential(id, [self, id, reply = std::move(reply)](ScrobbleSessions::Result result) mutable {
+            if (!self) return;
             if (result != ScrobbleSessions::Result::Ok) {
                 reply(makeError(scrobbleStorageOutcomeText(result)));
                 return;
             }
-            m_scrobbleLastErrors.remove(id);
-            m_scrobbleLastTestStatus.remove(id);
-            publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, {{QStringLiteral("id"), id}});
+            self->m_scrobbleLastErrors.remove(id);
+            self->m_scrobbleLastTestStatus.remove(id);
+            self->publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, {{QStringLiteral("id"), id}});
             reply({{QStringLiteral("id"), id}, {QStringLiteral("token_set"), false}});
         });
         return {};
@@ -1099,15 +1105,16 @@ QJsonObject RuntimeIpcV2::handleScrobblerCredentialsSet(const QJsonObject &args)
     }
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finishStore = [this, id, sharedReply](ExtensionSecretBackend usedBackend, ScrobbleSessions::Result result) mutable {
-        if (!*sharedReply) return;
+    QPointer<RuntimeIpcV2> self(this);
+    auto finishStore = [self, id, sharedReply](ExtensionSecretBackend usedBackend, ScrobbleSessions::Result result) mutable {
+        if (!self || !*sharedReply) return;
         if (result != ScrobbleSessions::Result::Ok) {
             (*sharedReply)(makeError(scrobbleStorageOutcomeText(result), QStringLiteral("credential-storage-error")));
             return;
         }
-        m_scrobbleLastErrors.remove(id);
-        m_scrobbleLastTestStatus.remove(id);
-        publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, {{QStringLiteral("id"), id}});
+        self->m_scrobbleLastErrors.remove(id);
+        self->m_scrobbleLastTestStatus.remove(id);
+        self->publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, {{QStringLiteral("id"), id}});
         (*sharedReply)({
             {QStringLiteral("id"), id},
             {QStringLiteral("token_set"), true},
@@ -1117,13 +1124,14 @@ QJsonObject RuntimeIpcV2::handleScrobblerCredentialsSet(const QJsonObject &args)
 
     m_core.storeScrobbleCredential(
         id, chosenBackend, secretVal,
-        [this, id, explicitBackend, chosenBackend, secretVal, finishStore = std::move(finishStore)](ScrobbleSessions::Result result) mutable {
+        [self, id, explicitBackend, chosenBackend, secretVal, finishStore = std::move(finishStore)](ScrobbleSessions::Result result) mutable {
+            if (!self) return;
             if (result != ScrobbleSessions::Result::Ok && !explicitBackend
                 && chosenBackend != ExtensionSecretBackend::SessionMemory) {
-                const ExtensionSecretBackend fallback = m_core.scrobbleSecrets().vaultState().unlocked
+                const ExtensionSecretBackend fallback = self->m_core.scrobbleSecrets().vaultState().unlocked
                     ? ExtensionSecretBackend::Passphrase
                     : ExtensionSecretBackend::SessionMemory;
-                m_core.storeScrobbleCredential(id, fallback, std::move(secretVal),
+                self->m_core.storeScrobbleCredential(id, fallback, std::move(secretVal),
                     [fallback, finishStore = std::move(finishStore)](ScrobbleSessions::Result fallbackResult) mutable {
                         finishStore(fallback, fallbackResult);
                     });
@@ -1162,23 +1170,25 @@ QJsonObject RuntimeIpcV2::handleScrobblerTest(const QJsonObject &args)
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
-        m_core.scrobbleCredentialStatus(id, [this, id, reply = std::move(reply)](ScrobbleSessions::Status st) mutable {
+        QPointer<RuntimeIpcV2> self(this);
+        m_core.scrobbleCredentialStatus(id, [self, id, reply = std::move(reply)](ScrobbleSessions::Status st) mutable {
+            if (!self) return;
             const bool ok = st.result == ScrobbleSessions::Result::Ok;
             const QString username = !st.account.trimmed().isEmpty()
                 ? st.account.trimmed()
-                : m_core.scrobbleSettings().setting(QStringLiteral("lastfm.username")).trimmed();
+                : self->m_core.scrobbleSettings().setting(QStringLiteral("lastfm.username")).trimmed();
             QString msg;
             if (ok) {
                 msg = username.isEmpty()
                     ? QStringLiteral("Last.fm credentials are configured.")
                     : QStringLiteral("Connected as %1").arg(username);
-                m_scrobbleLastErrors.remove(id);
-                m_scrobbleLastTestStatus.insert(id, msg);
+                self->m_scrobbleLastErrors.remove(id);
+                self->m_scrobbleLastTestStatus.insert(id, msg);
             } else {
                 msg = QStringLiteral("Last.fm is not authenticated. Sign in with Last.fm first.");
-                m_scrobbleLastErrors.insert(id, msg);
+                self->m_scrobbleLastErrors.insert(id, msg);
             }
-            publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("test")}, {{QStringLiteral("id"), id}});
+            self->publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("test")}, {{QStringLiteral("id"), id}});
             reply({
                 {QStringLiteral("id"), id},
                 {QStringLiteral("passed"), ok},
@@ -1228,13 +1238,16 @@ QJsonObject RuntimeIpcV2::handleScrobblerTest(const QJsonObject &args)
     auto conn = std::make_shared<QMetaObject::Connection>();
     auto timer = new QTimer(this);
     timer->setSingleShot(true);
+    QPointer<QTimer> timerPtr(timer);
     auto doneFlag = std::make_shared<bool>(false);
 
-    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([conn, timer, doneFlag] {
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([conn, timerPtr, doneFlag] {
         *doneFlag = true;
         QObject::disconnect(*conn);
-        timer->stop();
-        timer->deleteLater();
+        if (timerPtr) {
+            timerPtr->stop();
+            timerPtr->deleteLater();
+        }
     }) : IpcServer::Reply{};
     if (!reply) {
         timer->deleteLater();
@@ -1349,17 +1362,29 @@ QJsonObject RuntimeIpcV2::handleScrobblerLastFmAuthBegin(const QJsonObject &args
         backend = ExtensionSecretBackend::SessionMemory;
     }
 
+    if (m_supersedeLastFmAuth) {
+        auto supersede = std::exchange(m_supersedeLastFmAuth, {});
+        supersede();
+    }
+
     auto urlConn = std::make_shared<QMetaObject::Connection>();
     auto failConn = std::make_shared<QMetaObject::Connection>();
     auto timer = new QTimer(this);
     timer->setSingleShot(true);
+    QPointer<QTimer> timerPtr(timer);
     auto doneFlag = std::make_shared<bool>(false);
 
-    auto cleanup = [urlConn, failConn, timer] {
+    QPointer<RuntimeIpcV2> self(this);
+    auto cleanup = [self, urlConn, failConn, timerPtr] {
         QObject::disconnect(*urlConn);
         QObject::disconnect(*failConn);
-        timer->stop();
-        timer->deleteLater();
+        if (timerPtr) {
+            timerPtr->stop();
+            timerPtr->deleteLater();
+        }
+        if (self) {
+            self->m_supersedeLastFmAuth = {};
+        }
     };
 
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferAuthUrlReply([doneFlag, cleanup] {
@@ -1372,6 +1397,20 @@ QJsonObject RuntimeIpcV2::handleScrobblerLastFmAuthBegin(const QJsonObject &args
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+
+    m_supersedeLastFmAuth = [doneFlag, cleanup, sharedReply]() mutable {
+        if (*doneFlag) return;
+        *doneFlag = true;
+        cleanup();
+        if (*sharedReply) {
+            const QString msg = QStringLiteral("Superseded by a newer Last.fm authentication request.");
+            (*sharedReply)({
+                {QStringLiteral("error"), msg},
+                {QStringLiteral("code"), QStringLiteral("superseded")},
+                {QStringLiteral("message"), msg},
+            });
+        }
+    };
 
     *urlConn = connect(&m_core, &AppCore::lastFmAuthenticationUrlReady, this,
                        [doneFlag, cleanup, sharedReply](const QUrl &url) mutable {

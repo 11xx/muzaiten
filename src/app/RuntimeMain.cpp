@@ -187,6 +187,9 @@ int runMuzaitenRuntime(int argc, char *argv[])
     const bool verbose = parser.isSet(verboseOption) || qEnvironmentVariableIsSet("MUZAITEN_VERBOSE");
     configureLogging(verbose);
     app.setProperty("muzaiten.verbose", verbose);
+    if (parser.isSet(debugTelemetryOption)) {
+        app.setProperty("muzaiten.debugTelemetry", true);
+    }
 
     const bool checkStorage = parser.isSet(checkStorageOption);
     const bool startupProbe = parser.isSet(startupProbeOption);

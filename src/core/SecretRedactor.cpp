@@ -396,20 +396,24 @@ QString SecretRedactor::redactString(QString text) const
     }
     const QString placeholder = QStringLiteral("[redacted]");
     {
-        std::scoped_lock lock(m_mutex);
-        for (auto it = m_secrets.constBegin(); it != m_secrets.constEnd(); ++it) {
-            const RegisteredSecret &entry = it.value();
-            if (!entry.utf8.isEmpty() && text.contains(entry.utf8)) {
-                text.replace(entry.utf8, placeholder);
+        QVector<QString> tokens;
+        {
+            std::scoped_lock lock(m_mutex);
+            tokens.reserve(m_secrets.size() * 4);
+            for (auto it = m_secrets.constBegin(); it != m_secrets.constEnd(); ++it) {
+                const RegisteredSecret &entry = it.value();
+                if (!entry.utf8.isEmpty()) tokens.push_back(entry.utf8);
+                if (!entry.percentEncoded.isEmpty()) tokens.push_back(entry.percentEncoded);
+                if (!entry.base64.isEmpty()) tokens.push_back(entry.base64);
+                if (!entry.base64Url.isEmpty()) tokens.push_back(entry.base64Url);
             }
-            if (!entry.percentEncoded.isEmpty() && text.contains(entry.percentEncoded)) {
-                text.replace(entry.percentEncoded, placeholder);
-            }
-            if (!entry.base64.isEmpty() && text.contains(entry.base64)) {
-                text.replace(entry.base64, placeholder);
-            }
-            if (!entry.base64Url.isEmpty() && text.contains(entry.base64Url)) {
-                text.replace(entry.base64Url, placeholder);
+        }
+        std::sort(tokens.begin(), tokens.end(), [](const QString &a, const QString &b) {
+            return a.size() > b.size();
+        });
+        for (const QString &token : tokens) {
+            if (text.contains(token)) {
+                text.replace(token, placeholder);
             }
         }
     }

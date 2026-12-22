@@ -241,14 +241,14 @@ void AnalysisService::finishAnalysis(int exitCode, QProcess::ExitStatus exitStat
     emit statusChanged(status()); emit finished(m_result,error,canceled);
     if (restart) start(m_binary,m_power);
 }
-void AnalysisService::requestSemanticStatus(const QString &binary, quint64 generation)
+bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 generation)
 {
-    if (m_stopping || generation <= m_semanticGeneration) return;
+    if (m_stopping || generation <= m_semanticGeneration) return false;
     cancelSemanticStatus();
     m_semanticGeneration = generation;
     if (binary.isEmpty()) {
         emit semanticStatusFinished(generation, {}, QStringLiteral("muzaiten was not found"));
-        return;
+        return true;
     }
     auto *process = new SemanticStatusProcess(this);
     process->setObjectName(QStringLiteral("semantic.status.process"));
@@ -308,6 +308,7 @@ void AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
     process->setArguments({QStringLiteral("features"), QStringLiteral("status"), QStringLiteral("--semantic-only"), QStringLiteral("--state"), m_settings.path(), QStringLiteral("--json")});
     timeout->start();
     process->start();
+    return true;
 }
 
 bool AnalysisService::semanticStatusRunning(quint64 generation) const

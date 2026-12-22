@@ -4,6 +4,7 @@
 
 #include <QString>
 
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -67,8 +68,8 @@ public:
     static std::optional<std::string> normalizeMusicBrainzRecordingKey(std::string_view input);
 
 private:
-    qint64 m_lastMbRequestMs = 0;
-    qint64 m_lastAcoustIdRequestMs = 0;
+    std::chrono::steady_clock::time_point m_lastMbRequest{};
+    std::chrono::steady_clock::time_point m_lastAcoustIdRequest{};
 };
 
 } // namespace muzaiten::authority

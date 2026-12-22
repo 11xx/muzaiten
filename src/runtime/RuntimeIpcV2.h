@@ -298,6 +298,7 @@ private:
         QStringList rank;
         quint64 lastTurn = 0;
         QVector<QJsonObject> readyQueue;
+        bool readyQueueBackpressured = false;
     };
 
     struct ClientTelemetryRowState {
@@ -459,6 +460,8 @@ private:
     QJsonObject serializeCatalogueResult(const QUuid &routeId, quint64 serial,
                                          const ExtensionCatalogue::Result &res) const;
     void onClientDisconnected(quint64 clientId);
+    void onClientOutboundDrained(quint64 clientId);
+    static bool pathOverlapsProfile(const QString &candidatePath, const AppPaths::Profile &profile);
     void closeAllCatalogueRoutes();
     void cancelClientSignIns(quint64 clientId);
     void cancelAllSignIns();
@@ -773,6 +776,7 @@ private:
     QHash<quint64, ClientTelemetryState> m_clientTelemetryStates;
     QTimer *m_artworkSyncDwellTimer = nullptr;
     QTimer *m_artworkReadyCoalesceTimer = nullptr;
+    bool m_flushingArtworkReadyQueues = false;
     std::optional<muzaiten::domain::CoreStore> m_artworkSyncCoreReader;
     QString m_artworkSyncCoreFilePath;
     std::string m_artworkSyncCoreGeneration;
@@ -831,6 +835,7 @@ private:
     QHash<QString, QString> m_scrobbleHealth;
     QHash<QString, QString> m_scrobbleLastTestStatus;
     quint64 m_nextScrobbleTestId = 1;
+    std::function<void()> m_supersedeLastFmAuth;
 
     // Semantic label for the active stop-after mode ("off", "current", "count",
     // "album", "end", "minutes").

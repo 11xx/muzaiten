@@ -47,17 +47,17 @@ bool isValidUuid(const QString &value)
     return shape.match(value).hasMatch() && value != u"00000000-0000-0000-0000-000000000000"_s;
 }
 
-void throttle(qint64 &lastRequestMs, int minIntervalMs)
+void throttle(std::chrono::steady_clock::time_point &lastRequest, int minIntervalMs)
 {
     if (minIntervalMs <= 0) return;
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    if (lastRequestMs > 0) {
-        const qint64 elapsed = now - lastRequestMs;
-        if (elapsed < minIntervalMs) {
-            QThread::msleep(static_cast<unsigned long>(minIntervalMs - elapsed));
+    const auto now = std::chrono::steady_clock::now();
+    if (lastRequest != std::chrono::steady_clock::time_point{}) {
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastRequest).count();
+        if (elapsedMs >= 0 && elapsedMs < minIntervalMs) {
+            QThread::msleep(static_cast<unsigned long>(minIntervalMs - elapsedMs));
         }
     }
-    lastRequestMs = QDateTime::currentMSecsSinceEpoch();
+    lastRequest = std::chrono::steady_clock::now();
 }
 
 struct HttpResponse {
@@ -71,16 +71,30 @@ struct HttpResponse {
 HttpResponse sendSyncRequest(QNetworkAccessManager &nam, const QNetworkRequest &request,
     const QByteArray *postBody, int timeoutMs)
 {
+    constexpr qsizetype kMaxResponseBytes = 16 * 1024 * 1024;
     HttpResponse out;
     QNetworkReply *reply = postBody != nullptr ? nam.post(request, *postBody) : nam.get(request);
     QEventLoop loop;
     QTimer timer;
     timer.setSingleShot(true);
     bool timedOut = false;
+    bool oversized = false;
     QObject::connect(&timer, &QTimer::timeout, &loop, [&] {
         timedOut = true;
         reply->abort();
         loop.quit();
+    });
+    QObject::connect(reply, &QNetworkReply::readyRead, &loop, [&] {
+        if (oversized) return;
+        const QByteArray chunk = reply->read(kMaxResponseBytes - out.body.size() + 1);
+        if (out.body.size() + chunk.size() > kMaxResponseBytes) {
+            oversized = true;
+            out.body.clear();
+            reply->abort();
+            loop.quit();
+            return;
+        }
+        out.body.append(chunk);
     });
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     timer.start(std::max(1000, timeoutMs));
@@ -88,7 +102,15 @@ HttpResponse sendSyncRequest(QNetworkAccessManager &nam, const QNetworkRequest &
     timer.stop();
 
     out.statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    out.body = reply->readAll();
+    if (!oversized && reply->bytesAvailable() > 0) {
+        const QByteArray tail = reply->read(kMaxResponseBytes - out.body.size() + 1);
+        if (out.body.size() + tail.size() > kMaxResponseBytes) {
+            oversized = true;
+            out.body.clear();
+        } else {
+            out.body.append(tail);
+        }
+    }
     const QByteArray etagHeader = reply->rawHeader("ETag");
     if (!etagHeader.isEmpty()) {
         out.etag = QString::fromUtf8(etagHeader).trimmed();
@@ -97,11 +119,13 @@ HttpResponse sendSyncRequest(QNetworkAccessManager &nam, const QNetworkRequest &
     if (!retryHeader.isEmpty()) {
         bool ok = false;
         const double seconds = QString::fromLatin1(retryHeader).trimmed().toDouble(&ok);
-        if (ok && seconds >= 0.0) {
-            out.retryAfterMs = static_cast<int>(std::llround(seconds * 1000.0));
+        if (ok && std::isfinite(seconds) && seconds >= 0.0) {
+            out.retryAfterMs = static_cast<int>(std::llround(std::min(seconds, 60.0) * 1000.0));
         }
     }
-    if (timedOut) {
+    if (oversized) {
+        out.networkError = QStringLiteral("HTTP response exceeded maximum size limit");
+    } else if (timedOut) {
         out.networkError = QStringLiteral("HTTP request timed out");
     } else if (reply->error() != QNetworkReply::NoError && out.statusCode == 0) {
         out.networkError = reply->errorString();
@@ -229,8 +253,9 @@ MusicBrainzResolution AuthorityClient::resolveMusicBrainzRecording(
     const QString ua = config.userAgent.isEmpty() ? defaultUserAgent() : config.userAgent;
 
     const int attempts = std::max(1, config.maxRetries + 1);
+    bool repairedCacheMiss = false;
     for (int attempt = 0; attempt < attempts; ++attempt) {
-        throttle(m_lastMbRequestMs, config.minIntervalMs);
+        throttle(m_lastMbRequest, config.minIntervalMs);
 
         QNetworkRequest request(url);
         request.setHeader(QNetworkRequest::UserAgentHeader, ua);
@@ -249,8 +274,12 @@ MusicBrainzResolution AuthorityClient::resolveMusicBrainzRecording(
                 result.fromCache = true;
                 return result;
             }
-            // Corrupt or missing cached body: drop ETag and retry unconditionally.
+            // Corrupt or missing cached body: drop ETag and retry once without burning retry budget.
             cachedEtag.clear();
+            if (!repairedCacheMiss) {
+                repairedCacheMiss = true;
+                --attempt;
+            }
             continue;
         }
 
@@ -316,7 +345,7 @@ std::expected<AcoustIdLookupResult, QString> AuthorityClient::lookupAcoustId(
     }
     const qint64 durationSec = std::max<qint64>(1, static_cast<qint64>(std::llround(static_cast<double>(durationMs) / 1000.0)));
 
-    throttle(m_lastAcoustIdRequestMs, config.minIntervalMs);
+    throttle(m_lastAcoustIdRequest, config.minIntervalMs);
 
     QUrlQuery form;
     form.addQueryItem(u"client"_s, config.apiKey.trimmed());

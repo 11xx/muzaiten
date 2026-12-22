@@ -52,5 +52,5 @@ bool StreamRepresentation::acceptsContinuation(qint64 start, int status, const Q
     qint64 first = 0, last = 0, total = 0;
     if (!parseContentRange(contentRange, first, last, total)) return false;
     if (first != start || total != contentLength) return false;
-    return !etag.isEmpty() ? responseEtag == etag : responseIdentity == identity;
+    return !etag.isEmpty() ? responseEtag == etag : (!identity.isEmpty() && responseIdentity == identity);
 }

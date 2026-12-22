@@ -43,6 +43,7 @@ public:
     // MPRIS LoopStatus: "None" / "Track" / "Playlist".
     QString loopStatus() const;
     bool shuffle() const;
+    QString currentTrackObjectPath() const;
 
     void setTrack(const Track &track, MetadataBlob::FullMetadata metadata = {});
     void setPlaybackState(PlaybackBackend::State state);

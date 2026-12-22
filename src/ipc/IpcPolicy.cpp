@@ -124,8 +124,26 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         || command == QLatin1String("ipc-diagnostics")
         || command == QLatin1String("extensions-log")
         || command == QLatin1String("extensions-status")
-        || command == QLatin1String("extensions-list")) {
+        || command == QLatin1String("extensions-list")
+        || command == QLatin1String("debug-telemetry-status")
+        || command == QLatin1String("debug-telemetry-explain-artwork")) {
         return CommandCategory::DiagnosticRead;
+    }
+
+    if (command == QLatin1String("files-list")) {
+        const QString mode = args.value(QStringLiteral("mode")).toString().trimmed().toLower();
+        if (mode == QLatin1String("system")) {
+            return CommandCategory::Administrative;
+        }
+        return CommandCategory::SemanticRead;
+    }
+
+    if (command == QLatin1String("library-scan-start")) {
+        const QString root = args.value(QStringLiteral("root")).toString().trimmed();
+        if (!root.isEmpty()) {
+            return CommandCategory::Administrative;
+        }
+        return CommandCategory::SemanticWrite;
     }
 
     if (command == QLatin1String("scrobble-backfill")) {
@@ -165,7 +183,6 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("queue-snapshots-list"),
         QStringLiteral("queue-snapshot-tracks"),
         QStringLiteral("files-roots"),
-        QStringLiteral("files-list"),
         QStringLiteral("history-list"),
         QStringLiteral("history-stats"),
         QStringLiteral("scrobblers-status"),
@@ -233,7 +250,6 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("queue-replace"),
         QStringLiteral("queue-undo"),
         QStringLiteral("queue-redo"),
-        QStringLiteral("library-scan-start"),
         QStringLiteral("library-scan-cancel"),
         QStringLiteral("library-scan-resume"),
         QStringLiteral("library-scan-discard"),
@@ -261,7 +277,6 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("queue-snapshot-merge"),
         QStringLiteral("queue-snapshot-save-as"),
         QStringLiteral("queue-snapshots-remove"),
-        QStringLiteral("files-import-directory"),
         QStringLiteral("scrobblers-set-offline"),
         QStringLiteral("history-scrobble-selected"),
         QStringLiteral("history-forget-behavior"),
@@ -320,6 +335,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         || command == QLatin1String("library-roots-add")
         || command == QLatin1String("library-roots-remove")
         || command == QLatin1String("library-link-roots-apply")
+        || command == QLatin1String("files-import-directory")
         || command == QLatin1String("audio-profile-set")
         || command == QLatin1String("audio-device-takeover")
         || command == QLatin1String("audio-device-release")

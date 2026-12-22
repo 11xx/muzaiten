@@ -217,48 +217,47 @@ int runFingerprint(QStringList arguments, bool json)
             }
             auto submitNext = std::make_shared<std::function<void()>>();
             *submitNext = [&, submitNext]() {
-                if (nextIndex >= work.size()) {
-                    owner.close([&] { loop.quit(); });
-                    return;
-                }
-                const std::size_t current = nextIndex++;
-                auto &entry = work[current];
-                const auto fileId = QString::fromStdString(entry.candidate.fileId);
-                const auto qtPath = QFile::decodeName(entry.candidate.nativePath.c_str());
-                const bool fromFeatures = entry.fromFeatures;
-                CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(entry.command), std::nullopt};
-                const auto req = owner.submit(&loop, std::move(coreCmd),
-                    [&, fileId, qtPath, fromFeatures, submitNext](CoreResult<CoreCommandOutcome> res) {
-                        if (!res) {
-                            ++failed;
-                            itemResults.append(QJsonObject{
-                                {QStringLiteral("file"), fileId},
-                                {QStringLiteral("path"), qtPath},
-                                {QStringLiteral("status"), QStringLiteral("failed")},
-                                {QStringLiteral("error"), QString::fromStdString(res.error().detail)},
-                            });
-                        } else {
-                            if (res->changed) {
-                                ++admitted;
+                while (nextIndex < work.size()) {
+                    const std::size_t current = nextIndex++;
+                    auto &entry = work[current];
+                    const auto fileId = QString::fromStdString(entry.candidate.fileId);
+                    const auto qtPath = QFile::decodeName(entry.candidate.nativePath.c_str());
+                    const bool fromFeatures = entry.fromFeatures;
+                    CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(entry.command), std::nullopt};
+                    const auto req = owner.submit(&loop, std::move(coreCmd),
+                        [&, fileId, qtPath, fromFeatures, submitNext](CoreResult<CoreCommandOutcome> res) {
+                            if (!res) {
+                                ++failed;
+                                itemResults.append(QJsonObject{
+                                    {QStringLiteral("file"), fileId},
+                                    {QStringLiteral("path"), qtPath},
+                                    {QStringLiteral("status"), QStringLiteral("failed")},
+                                    {QStringLiteral("error"), QString::fromStdString(res.error().detail)},
+                                });
                             } else {
-                                ++unchanged;
+                                if (res->changed) {
+                                    ++admitted;
+                                } else {
+                                    ++unchanged;
+                                }
+                                if (fromFeatures) {
+                                    ++importedFromFeatures;
+                                } else {
+                                    ++decoded;
+                                }
+                                itemResults.append(QJsonObject{
+                                    {QStringLiteral("file"), fileId},
+                                    {QStringLiteral("path"), qtPath},
+                                    {QStringLiteral("status"), res->changed ? QStringLiteral("admitted") : QStringLiteral("unchanged")},
+                                    {QStringLiteral("source"), fromFeatures ? QStringLiteral("features_store") : QStringLiteral("decoded")},
+                                    {QStringLiteral("evidence"), res->evidenceId ? QString::fromStdString(*res->evidenceId) : QString()},
+                                });
                             }
-                            if (fromFeatures) {
-                                ++importedFromFeatures;
-                            } else {
-                                ++decoded;
-                            }
-                            itemResults.append(QJsonObject{
-                                {QStringLiteral("file"), fileId},
-                                {QStringLiteral("path"), qtPath},
-                                {QStringLiteral("status"), res->changed ? QStringLiteral("admitted") : QStringLiteral("unchanged")},
-                                {QStringLiteral("source"), fromFeatures ? QStringLiteral("features_store") : QStringLiteral("decoded")},
-                                {QStringLiteral("evidence"), res->evidenceId ? QString::fromStdString(*res->evidenceId) : QString()},
-                            });
-                        }
-                        (*submitNext)();
-                    });
-                if (!req) {
+                            (*submitNext)();
+                        });
+                    if (req) {
+                        return;
+                    }
                     ++failed;
                     itemResults.append(QJsonObject{
                         {QStringLiteral("file"), fileId},
@@ -266,8 +265,9 @@ int runFingerprint(QStringList arguments, bool json)
                         {QStringLiteral("status"), QStringLiteral("failed")},
                         {QStringLiteral("error"), QString::fromStdString(req.error().detail)},
                     });
-                    (*submitNext)();
                 }
+                *submitNext = {};
+                owner.close([&] { loop.quit(); });
             };
             (*submitNext)();
         });
@@ -413,51 +413,50 @@ int runMatch(QStringList arguments, bool json)
             }
             auto submitNext = std::make_shared<std::function<void()>>();
             *submitNext = [&, submitNext]() {
-                if (nextIndex >= proposals.size()) {
-                    owner.close([&] { loop.quit(); });
-                    return;
-                }
-                const std::size_t current = nextIndex++;
-                const auto &entry = proposals[current];
-                const auto subjFile = QString::fromStdString(entry.cmd.subjectFile);
-                const auto otherFile = QString::fromStdString(entry.cmd.otherFile);
-                const auto score = entry.cmd.score;
-                const auto overlapMs = entry.cmd.overlapMs;
-                const auto offsetMs = entry.cmd.offsetMs;
-                CoreCommand coreCmd{TypeId::mint("cmd").format(), entry.cmd, std::nullopt};
-                const auto req = owner.submit(&loop, std::move(coreCmd),
-                    [&, subjFile, otherFile, score, overlapMs, offsetMs, submitNext](CoreResult<CoreCommandOutcome> res) {
-                        if (!res || !res->audioMatch) {
-                            ++failed;
-                            matchArray.append(QJsonObject{
-                                {QStringLiteral("subject_file"), subjFile},
-                                {QStringLiteral("other_file"), otherFile},
-                                {QStringLiteral("status"), QStringLiteral("failed")},
-                                {QStringLiteral("error"), res ? QStringLiteral("Missing audio match receipt")
-                                                              : QString::fromStdString(res.error().detail)},
-                            });
-                        } else {
-                            const auto &out = *res->audioMatch;
-                            if (out.disposition == "auto-accepted") ++autoAccepted;
-                            else if (out.disposition == "candidate") ++candidates;
-                            else if (out.disposition == "already-unified") ++alreadyUnified;
-                            else if (out.disposition == "blocked") ++blocked;
-                            matchArray.append(QJsonObject{
-                                {QStringLiteral("subject_file"), subjFile},
-                                {QStringLiteral("other_file"), otherFile},
-                                {QStringLiteral("recording_from"), QString::fromStdString(out.recordingFrom)},
-                                {QStringLiteral("recording_to"), QString::fromStdString(out.recordingTo)},
-                                {QStringLiteral("evidence"), QString::fromStdString(out.evidenceId)},
-                                {QStringLiteral("link"), out.linkId ? QString::fromStdString(*out.linkId) : QString()},
-                                {QStringLiteral("disposition"), QString::fromStdString(out.disposition)},
-                                {QStringLiteral("score"), static_cast<qint64>(score)},
-                                {QStringLiteral("overlap_ms"), static_cast<qint64>(overlapMs)},
-                                {QStringLiteral("offset_ms"), static_cast<qint64>(offsetMs)},
-                            });
-                        }
-                        (*submitNext)();
-                    });
-                if (!req) {
+                while (nextIndex < proposals.size()) {
+                    const std::size_t current = nextIndex++;
+                    const auto &entry = proposals[current];
+                    const auto subjFile = QString::fromStdString(entry.cmd.subjectFile);
+                    const auto otherFile = QString::fromStdString(entry.cmd.otherFile);
+                    const auto score = entry.cmd.score;
+                    const auto overlapMs = entry.cmd.overlapMs;
+                    const auto offsetMs = entry.cmd.offsetMs;
+                    CoreCommand coreCmd{TypeId::mint("cmd").format(), entry.cmd, std::nullopt};
+                    const auto req = owner.submit(&loop, std::move(coreCmd),
+                        [&, subjFile, otherFile, score, overlapMs, offsetMs, submitNext](CoreResult<CoreCommandOutcome> res) {
+                            if (!res || !res->audioMatch) {
+                                ++failed;
+                                matchArray.append(QJsonObject{
+                                    {QStringLiteral("subject_file"), subjFile},
+                                    {QStringLiteral("other_file"), otherFile},
+                                    {QStringLiteral("status"), QStringLiteral("failed")},
+                                    {QStringLiteral("error"), res ? QStringLiteral("Missing audio match receipt")
+                                                                  : QString::fromStdString(res.error().detail)},
+                                });
+                            } else {
+                                const auto &out = *res->audioMatch;
+                                if (out.disposition == "auto-accepted") ++autoAccepted;
+                                else if (out.disposition == "candidate") ++candidates;
+                                else if (out.disposition == "already-unified") ++alreadyUnified;
+                                else if (out.disposition == "blocked") ++blocked;
+                                matchArray.append(QJsonObject{
+                                    {QStringLiteral("subject_file"), subjFile},
+                                    {QStringLiteral("other_file"), otherFile},
+                                    {QStringLiteral("recording_from"), QString::fromStdString(out.recordingFrom)},
+                                    {QStringLiteral("recording_to"), QString::fromStdString(out.recordingTo)},
+                                    {QStringLiteral("evidence"), QString::fromStdString(out.evidenceId)},
+                                    {QStringLiteral("link"), out.linkId ? QString::fromStdString(*out.linkId) : QString()},
+                                    {QStringLiteral("disposition"), QString::fromStdString(out.disposition)},
+                                    {QStringLiteral("score"), static_cast<qint64>(score)},
+                                    {QStringLiteral("overlap_ms"), static_cast<qint64>(overlapMs)},
+                                    {QStringLiteral("offset_ms"), static_cast<qint64>(offsetMs)},
+                                });
+                            }
+                            (*submitNext)();
+                        });
+                    if (req) {
+                        return;
+                    }
                     ++failed;
                     matchArray.append(QJsonObject{
                         {QStringLiteral("subject_file"), subjFile},
@@ -465,8 +464,9 @@ int runMatch(QStringList arguments, bool json)
                         {QStringLiteral("status"), QStringLiteral("failed")},
                         {QStringLiteral("error"), QString::fromStdString(req.error().detail)},
                     });
-                    (*submitNext)();
                 }
+                *submitNext = {};
+                owner.close([&] { loop.quit(); });
             };
             (*submitNext)();
         });

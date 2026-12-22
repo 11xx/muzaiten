@@ -190,6 +190,7 @@ public:
 
 signals:
     void clientDisconnected(quint64 clientId);
+    void clientOutboundDrained(quint64 clientId);
 
 private:
     struct ReplyOrder {

@@ -279,7 +279,8 @@ private slots:
         runtime.client().post([](AppCore &value) { value.analysisService()->start(AppCore::featuresBinary()); });
         QVERIFY(runtime.drain());
         settle(runtime);
-        QVERIFY(!core.analysisService()->status().running);
+        QVERIFY(core.analysisService()->status().running);
+        QCOMPARE(core.analysisService()->status().phase, QStringLiteral("waiting"));
         QCOMPARE(helper.count(QStringLiteral("refresh")), 0);
 
         QVERIFY(helper.release(QStringLiteral("indexes")));

@@ -1099,6 +1099,8 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
 
 QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
 {
+    constexpr qsizetype kMaxCatalogueRoutesPerClient = 64;
+    constexpr qsizetype kMaxTotalCatalogueRoutes = 256;
     if (m_core.m_extensions == nullptr) return makeError(QStringLiteral("Extensions host is unavailable"));
     const QString extensionId = args.value(QStringLiteral("extension_id")).toString().trimmed();
     const QString destination = args.value(QStringLiteral("destination")).toString().trimmed();
@@ -1106,10 +1108,18 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
         return makeError(QStringLiteral("extension-catalogue-open requires \"extension_id\" and \"destination\""),
                          QStringLiteral("invalid-request"));
     }
+    const quint64 clientId = m_core.m_ipc ? m_core.m_ipc->currentIpcClientId() : 0;
+    qsizetype clientRoutes = 0;
+    for (auto it = m_catalogueRoutes.cbegin(); it != m_catalogueRoutes.cend(); ++it) {
+        if (it->clientId == clientId) ++clientRoutes;
+    }
+    if (clientRoutes >= kMaxCatalogueRoutesPerClient || m_catalogueRoutes.size() >= kMaxTotalCatalogueRoutes) {
+        return makeError(QStringLiteral("Too many open catalogue routes"), QStringLiteral("limit-exceeded"));
+    }
     const QUuid routeId = QUuid::createUuid();
     CatalogueRouteState state;
     state.routeId = routeId;
-    state.clientId = m_core.m_ipc ? m_core.m_ipc->currentIpcClientId() : 0;
+    state.clientId = clientId;
     state.extensionId = extensionId;
     state.destination = destination;
     state.nextSerial = 1;
@@ -1289,6 +1299,15 @@ QJsonObject RuntimeIpcV2::handleTrackEntityDetail(const QJsonObject &args)
     if (!session || !kind)
         return makeError(QStringLiteral("Track entity link is no longer available"), QStringLiteral("stale_navigation"));
 
+    const quint64 clientId = m_core.m_ipc ? m_core.m_ipc->currentIpcClientId() : 0;
+    qsizetype clientRoutes = 0;
+    for (auto it = m_catalogueRoutes.cbegin(); it != m_catalogueRoutes.cend(); ++it) {
+        if (it->clientId == clientId) ++clientRoutes;
+    }
+    if (clientRoutes >= 64 || m_catalogueRoutes.size() >= 256) {
+        return makeError(QStringLiteral("Too many open catalogue routes"), QStringLiteral("limit-exceeded"));
+    }
+
     const auto routeId = QUuid::createUuid();
     const QString destination = target.value(QStringLiteral("destination")).toString();
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -1348,11 +1367,11 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueClose(const QJsonObject &args)
         return makeError(QStringLiteral("extension-catalogue-close requires \"route_id\""), QStringLiteral("invalid-request"));
     }
     const bool detailOnly = args.value(QStringLiteral("detail_only")).toBool(false);
-    if (auto it = m_catalogueRoutes.find(routeId); it != m_catalogueRoutes.end()) {
-        if (!m_core.m_ipc || it->clientId != m_core.m_ipc->currentIpcClientId())
-            return makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
-        it->supersede(detailOnly);
+    auto it = m_catalogueRoutes.find(routeId);
+    if (it == m_catalogueRoutes.end() || !m_core.m_ipc || it->clientId != m_core.m_ipc->currentIpcClientId()) {
+        return makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
     }
+    it->supersede(detailOnly);
     if (detailOnly) {
         m_core.m_extensions->closeCatalogueDetail(routeId);
     } else {

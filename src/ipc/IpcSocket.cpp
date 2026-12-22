@@ -28,7 +28,7 @@ QString runtimeSocketBase()
     if (!runtime.isEmpty()) {
         return QDir::cleanPath(runtime);
     }
-    return QDir::cleanPath(QDir::tempPath());
+    return {};
 }
 
 QString fallbackSocketPath(const QString &stateDir, const char *leafName)
@@ -62,19 +62,25 @@ QString serverPath(const QString &stateDir)
     const QString hash = QString::fromLatin1(
         QCryptographicHash::hash(identity, QCryptographicHash::Sha1).toHex().left(8));
 
-    const QString natural = QDir(runtimeSocketBase()).filePath(QStringLiteral("muzaiten-%1.sock").arg(hash));
-    if (QFile::encodeName(natural).size() <= kMaxAutoSocketPathBytes) {
-        return natural;
+    const QString base = runtimeSocketBase();
+    if (!base.isEmpty()) {
+        const QString natural = QDir(base).filePath(QStringLiteral("muzaiten-%1.sock").arg(hash));
+        if (QFile::encodeName(natural).size() <= kMaxAutoSocketPathBytes) {
+            return natural;
+        }
     }
     return fallbackSocketPath(stateDir, "r.sock");
 }
 
 QString controlPath(const QString &stateDir)
 {
-    const QString natural = QDir(runtimeSocketBase()).filePath(
-        QStringLiteral("mzt-ctl-") + profileId(stateDir).left(24));
-    if (QFile::encodeName(natural).size() <= kMaxAutoSocketPathBytes) {
-        return natural;
+    const QString base = runtimeSocketBase();
+    if (!base.isEmpty()) {
+        const QString natural = QDir(base).filePath(
+            QStringLiteral("mzt-ctl-") + profileId(stateDir).left(24));
+        if (QFile::encodeName(natural).size() <= kMaxAutoSocketPathBytes) {
+            return natural;
+        }
     }
     return fallbackSocketPath(stateDir, "c.sock");
 }

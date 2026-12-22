@@ -87,9 +87,13 @@ void ArtworkTelemetry::configureFromEnvironment(const QString &stateDir)
         envEnabled = true;
     }
     if (!envEnabled && QCoreApplication::instance() != nullptr) {
-        const QStringList args = QCoreApplication::arguments();
-        if (args.contains(QStringLiteral("--debug-telemetry"))) {
+        if (QCoreApplication::instance()->property("muzaiten.debugTelemetry").toBool()) {
             envEnabled = true;
+        } else {
+            const QStringList args = QCoreApplication::arguments();
+            if (args.contains(QStringLiteral("--debug-telemetry"))) {
+                envEnabled = true;
+            }
         }
     }
     if (envEnabled) {

@@ -39,16 +39,25 @@ int printResult(QJsonObject result, bool json)
 
 QJsonObject request(QLocalSocket &socket, const char *verb, const QJsonObject &args)
 {
+    constexpr qsizetype kMaxPortableReplyBytes = 4 * 1024 * 1024;
     const QJsonObject payload{{QStringLiteral("command"), QString::fromLatin1(verb)}, {QStringLiteral("args"), args}};
     socket.write(QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n');
-    while (!socket.canReadLine()) {
+    socket.flush();
+    QByteArray buffer;
+    while (true) {
+        buffer.append(socket.readAll());
+        const qsizetype newline = buffer.indexOf('\n');
+        if (newline >= 0) {
+            auto result = QJsonDocument::fromJson(buffer.left(newline)).object();
+            if (result.isEmpty())
+                return IpcSocket::portableError({CoreErrorCode::Storage, "Invalid portable transfer reply"});
+            return result;
+        }
+        if (buffer.size() > kMaxPortableReplyBytes)
+            return IpcSocket::portableError({CoreErrorCode::Storage, "Portable transfer reply exceeded size limit"});
         if (!socket.waitForReadyRead(300000))
             return IpcSocket::portableError({CoreErrorCode::Storage, "No portable transfer reply from muzaiten"});
     }
-    auto result = QJsonDocument::fromJson(socket.readLine(65536)).object();
-    if (result.isEmpty())
-        return IpcSocket::portableError({CoreErrorCode::Storage, "Invalid portable transfer reply"});
-    return result;
 }
 
 QJsonObject offline(const HistoryPath &selected, ImportPortable input)

@@ -963,6 +963,7 @@ private slots:
     void remotePlaylistCreateSyncCoreIndependentAndQueueDecoupling();
     void accountAvatarProtocolCachingAndRetirement();
     void adminReadOnlyCommandsEmitNoDeltaOrWatermark();
+    void auditHardeningPolicyTierRoutesArtworkBackpressureAndDeferredRadio();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -16535,6 +16536,258 @@ void RuntimeIpcV2Test::adminReadOnlyCommandsEmitNoDeltaOrWatermark()
 
     admin.close();
     fx.stop();
+}
+
+void RuntimeIpcV2Test::auditHardeningPolicyTierRoutesArtworkBackpressureAndDeferredRadio()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    fx.selectEndpoint();
+
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorXdg = qgetenv("XDG_RUNTIME_DIR");
+    const auto restoreEnv = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorXdg.isNull()) qunsetenv("XDG_RUNTIME_DIR");
+        else qputenv("XDG_RUNTIME_DIR", priorXdg);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("XDG_RUNTIME_DIR", QFile::encodeName(fx.runDir));
+
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+
+    AppCore *coreApp = runtime.inlineRuntime();
+    QVERIFY(coreApp != nullptr);
+    RuntimeIpcV2 *ipc = coreApp->m_runtimeIpcV2;
+    QVERIFY(ipc != nullptr);
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(u"hello"_s, {
+        {u"client_id"_s, u"audit-admin"_s},
+        {u"actor_id"_s, u"audit-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+
+    JsonIpcClient diag;
+    QVERIFY(diag.connectTo(fx.socketPath));
+    QVERIFY(diag.request(u"hello"_s, {
+        {u"client_id"_s, u"audit-diag"_s},
+        {u"actor_id"_s, u"audit-diag"_s},
+        {u"access_tier"_s, u"diagnostic"_s},
+    }).value(u"ok"_s).toBool());
+
+    JsonIpcClient semantic;
+    QVERIFY(semantic.connectTo(fx.socketPath));
+    QVERIFY(semantic.request(u"hello"_s, {
+        {u"client_id"_s, u"audit-sem"_s},
+        {u"actor_id"_s, u"audit-sem"_s},
+        {u"access_tier"_s, u"semantic"_s},
+    }).value(u"ok"_s).toBool());
+
+    // 1. Integer args.tier in debug-telemetry-explain-artwork works and Diagnostic tier can read telemetry.
+    const QJsonObject diagStatus = diag.request(u"debug-telemetry-status"_s);
+    QVERIFY2(diagStatus.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(diagStatus).toJson(QJsonDocument::Compact)));
+    const QJsonObject diagExplain = diag.request(u"debug-telemetry-explain-artwork"_s, {
+        {u"view"_s, u"queue"_s},
+        {u"tier"_s, 512},
+    });
+    QVERIFY2(diagExplain.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(diagExplain).toJson(QJsonDocument::Compact)));
+
+    // 2. Access-tier policy boundaries for host filesystem inspection and arbitrary path scans.
+    const QJsonObject diagLibFiles = diag.request(u"files-list"_s, {
+        {u"mode"_s, u"library"_s},
+        {u"directory"_s, fx.album1Dir},
+    });
+    QVERIFY(diagLibFiles.value(u"ok"_s).toBool());
+
+    const QJsonObject diagSysFiles = diag.request(u"files-list"_s, {
+        {u"mode"_s, u"system"_s},
+        {u"directory"_s, fx.album1Dir},
+    });
+    QVERIFY(!diagSysFiles.value(u"ok"_s).toBool());
+    QCOMPARE(diagSysFiles.value(u"code"_s).toString(), u"unauthorized-tier"_s);
+
+    const QJsonObject semSysFiles = semantic.request(u"files-list"_s, {
+        {u"mode"_s, u"system"_s},
+        {u"directory"_s, fx.album1Dir},
+    });
+    QVERIFY(!semSysFiles.value(u"ok"_s).toBool());
+    QCOMPARE(semSysFiles.value(u"code"_s).toString(), u"unauthorized-tier"_s);
+
+    const QJsonObject semRootScan = semantic.request(u"library-scan-start"_s, {
+        {u"root"_s, fx.album1Dir},
+    });
+    QVERIFY(!semRootScan.value(u"ok"_s).toBool());
+    QCOMPARE(semRootScan.value(u"code"_s).toString(), u"unauthorized-tier"_s);
+
+    const QJsonObject semImportDir = semantic.request(u"files-import-directory"_s, {
+        {u"directory"_s, fx.album1Dir},
+    });
+    QVERIFY(!semImportDir.value(u"ok"_s).toBool());
+    QCOMPARE(semImportDir.value(u"code"_s).toString(), u"unauthorized-tier"_s);
+
+    // 3. playlist-export blocks paths inside profile storage and symlink targets.
+    const QJsonObject createdPl = admin.request(u"playlist-create"_s, {
+        {u"name"_s, u"Audit Export Test"_s},
+    });
+    QVERIFY2(createdPl.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(createdPl).toJson(QJsonDocument::Compact)));
+    const qint64 plId = createdPl.value(u"id"_s).toInteger(0);
+    QVERIFY(plId > 0);
+
+    const QString insideProfile = QDir(fx.dataDir).filePath(u"escaped.csv"_s);
+    const QJsonObject expProfile = admin.request(u"playlist-export"_s, {
+        {u"id"_s, plId},
+        {u"path"_s, insideProfile},
+        {u"format"_s, u"csv"_s},
+    });
+    QVERIFY(!expProfile.value(u"ok"_s).toBool());
+    QCOMPARE(expProfile.value(u"code"_s).toString(), u"invalid-request"_s);
+    QVERIFY(!QFileInfo::exists(insideProfile));
+
+    const QString realTarget = QDir(fx.tempDir.path()).filePath(u"real-target.csv"_s);
+    const QString symlinkDest = QDir(fx.tempDir.path()).filePath(u"link-export.csv"_s);
+    QCOMPARE(::symlink(QFile::encodeName(realTarget).constData(),
+                       QFile::encodeName(symlinkDest).constData()), 0);
+    const QJsonObject expSymlink = admin.request(u"playlist-export"_s, {
+        {u"id"_s, plId},
+        {u"path"_s, symlinkDest},
+        {u"format"_s, u"csv"_s},
+    });
+    QVERIFY(!expSymlink.value(u"ok"_s).toBool());
+    QCOMPARE(expSymlink.value(u"code"_s).toString(), u"invalid-request"_s);
+    QVERIFY(!QFileInfo::exists(realTarget));
+
+    // 4. extension-catalogue-close refuses unknown/unowned route UUIDs and open enforces per-client cap.
+    const QJsonObject closeUnknown = admin.request(u"extension-catalogue-close"_s, {
+        {u"route_id"_s, QUuid::createUuid().toString(QUuid::WithoutBraces)},
+    });
+    QVERIFY(!closeUnknown.value(u"ok"_s).toBool());
+    QCOMPARE(closeUnknown.value(u"code"_s).toString(), u"not-found"_s);
+
+    // Determine admin's IPC connectionId via a quick artwork-sync call.
+    const QJsonObject syncInit = admin.request(u"artwork-sync"_s, {
+        {u"generation"_s, 1},
+        {u"items"_s, QJsonArray{}},
+    });
+    QVERIFY(syncInit.value(u"ok"_s).toBool());
+    QCOMPARE(ipc->m_artworkSyncClients.size(), 1);
+    const quint64 adminConnId = ipc->m_artworkSyncClients.cbegin().key();
+    QVERIFY(adminConnId != 0);
+
+    QVector<QUuid> syntheticRoutes;
+    for (int i = 0; i < 64; ++i) {
+        const QUuid rid = QUuid::createUuid();
+        RuntimeIpcV2::CatalogueRouteState st;
+        st.routeId = rid;
+        st.clientId = adminConnId;
+        st.extensionId = u"synthetic.ext"_s;
+        st.destination = u"home"_s;
+        ipc->m_catalogueRoutes.insert(rid, std::move(st));
+        syntheticRoutes.push_back(rid);
+    }
+    const QJsonObject openOverCap = admin.request(u"extension-catalogue-open"_s, {
+        {u"extension_id"_s, u"synthetic.ext"_s},
+        {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(!openOverCap.value(u"ok"_s).toBool());
+    QCOMPARE(openOverCap.value(u"code"_s).toString(), u"limit-exceeded"_s);
+    for (const QUuid &rid : syntheticRoutes) {
+        ipc->m_catalogueRoutes.remove(rid);
+    }
+
+    // 5. artwork-ready backpressure retention: failed sendEventToClient retains readyQueue until drained.
+    {
+        auto &syncState = ipc->m_artworkSyncClients[adminConnId];
+        RuntimeIpcV2::DesiredArtworkEntry entry;
+        entry.item.key = u"bp-art-key"_s;
+        entry.item.generation = 1;
+        entry.item.source = u"local"_s;
+        entry.completed = true;
+        syncState.desired.insert(entry.item.key, entry);
+
+        QJsonObject oversizedItem{
+            {u"key"_s, u"bp-art-key"_s},
+            {u"status"_s, u"ready"_s},
+            {u"path"_s, QString(1400, QLatin1Char('a'))},
+        };
+        ipc->enqueueArtworkReadyItem(adminConnId, oversizedItem);
+        if (ipc->m_artworkReadyCoalesceTimer) ipc->m_artworkReadyCoalesceTimer->stop();
+
+        const auto savedLimits = coreApp->m_ipc->limits();
+        auto tightLimits = savedLimits;
+        tightLimits.maxOutboundBytes = 1024;
+        coreApp->m_ipc->setLimits(tightLimits);
+
+        ipc->flushArtworkReadyQueues();
+        QCOMPARE(syncState.readyQueue.size(), 1);
+
+        coreApp->m_ipc->setLimits(savedLimits);
+        ipc->onClientOutboundDrained(adminConnId);
+        QCOMPARE(syncState.readyQueue.size(), 0);
+
+        const auto received = admin.waitForEvent([](const QJsonObject &ev) {
+            if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+            const auto items = ev.value(u"items"_s).toArray();
+            return !items.isEmpty() && items.at(0).toObject().value(u"key"_s).toString() == u"bp-art-key"_s;
+        }, 3000);
+        QVERIFY(received);
+    }
+
+    // 6. DeferredRadioReply: refused/unavailable radio start does not poison dedup with "started".
+    QVERIFY(admin.request(u"subscribe"_s).value(u"ok"_s).toBool());
+    (void)admin.waitForEvent([](const QJsonObject &) { return false; }, 100);
+    admin.clearEvents();
+
+    const QJsonObject miss1 = admin.request(u"start-artist-radio"_s, {
+        {u"artist"_s, u"No Such Artist Anywhere"_s},
+        {u"command_id"_s, 9001},
+    });
+    QVERIFY2(miss1.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(miss1).toJson(QJsonDocument::Compact)));
+    QCOMPARE(miss1.value(u"radio"_s).toString(), u"unknown-artist"_s);
+    QCOMPARE(miss1.value(u"deduplicated"_s).toBool(true), false);
+
+    const QJsonObject missReplay = admin.request(u"start-artist-radio"_s, {
+        {u"artist"_s, u"No Such Artist Anywhere"_s},
+        {u"command_id"_s, 9001},
+    });
+    QVERIFY(missReplay.value(u"ok"_s).toBool());
+    QCOMPARE(missReplay.value(u"radio"_s).toString(), u"unknown-artist"_s);
+    QCOMPARE(missReplay.value(u"deduplicated"_s).toBool(false), true);
+
+    // Async deferred start: emits executed milestone only upon completion, not prematurely.
+    admin.clearEvents();
+    const QJsonObject startedRep = admin.request(u"start-artist-radio"_s, {
+        {u"artist"_s, u"Artist Alpha"_s},
+        {u"command_id"_s, 9002},
+    });
+    QVERIFY2(startedRep.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(startedRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(startedRep.value(u"radio"_s).toString(), u"started"_s);
+    QCOMPARE(startedRep.value(u"command_id"_s).toInteger(-1), 9002);
+
+    const auto execMilestone = admin.waitForEvent([](const QJsonObject &ev) {
+        return ev.value(u"type"_s).toString() == u"milestone"_s
+            && ev.value(u"stage"_s).toString() == u"executed"_s
+            && ev.value(u"command_id"_s).toInteger(-1) == 9002;
+    }, 3000);
+    QVERIFY(execMilestone);
+
+    admin.close();
+    diag.close();
+    semantic.close();
+    bool stopped = false;
+    QObject::connect(&runtime, &RuntimeHost::stopped, [&stopped](bool) { stopped = true; });
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(stopped, 10000);
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

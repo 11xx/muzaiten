@@ -998,7 +998,7 @@ bool RuntimeIpcV2::checkArtworkRequest(PendingExtensionArtworkRequest &req)
             });
         }
         if (!live) {
-            req.reply(buildArtworkMissReply(QStringLiteral("superseded"), false, {}));
+            if (req.reply) req.reply(buildArtworkMissReply(QStringLiteral("superseded"), false, {}));
             return false;
         }
     }
@@ -1456,6 +1456,16 @@ void RuntimeIpcV2::enqueueArtworkReadyItem(quint64 clientId, QJsonObject item)
         }
     }
     if (!replaced) {
+        constexpr qsizetype kMaxArtworkReadyQueue = 4096;
+        while (clientIt->readyQueue.size() >= kMaxArtworkReadyQueue) {
+            const QString evictedKey = clientIt->readyQueue.front().value(QStringLiteral("key")).toString();
+            clientIt->readyQueue.removeFirst();
+            if (!evictedKey.isEmpty()) {
+                if (auto desiredIt = clientIt->desired.find(evictedKey); desiredIt != clientIt->desired.end()) {
+                    desiredIt->completed = false;
+                }
+            }
+        }
         clientIt->readyQueue.push_back(std::move(item));
     }
 
@@ -1466,19 +1476,36 @@ void RuntimeIpcV2::enqueueArtworkReadyItem(quint64 clientId, QJsonObject item)
         connect(m_artworkReadyCoalesceTimer, &QTimer::timeout, this, &RuntimeIpcV2::flushArtworkReadyQueues);
     }
     if (!m_artworkReadyCoalesceTimer->isActive()) {
-        m_artworkReadyCoalesceTimer->start();
+        m_artworkReadyCoalesceTimer->start(kArtworkReadyCoalesceMs);
+    }
+}
+
+void RuntimeIpcV2::onClientOutboundDrained(quint64 clientId)
+{
+    if (m_shuttingDown || m_flushingArtworkReadyQueues || clientId == 0) return;
+    const auto it = m_artworkSyncClients.constFind(clientId);
+    if (it != m_artworkSyncClients.cend() && it->readyQueueBackpressured && !it->readyQueue.isEmpty()) {
+        flushArtworkReadyQueues();
     }
 }
 
 void RuntimeIpcV2::flushArtworkReadyQueues()
 {
-    if (m_shuttingDown || m_core.m_ipc == nullptr) return;
+    if (m_shuttingDown || m_core.m_ipc == nullptr || m_flushingArtworkReadyQueues) return;
+    m_flushingArtworkReadyQueues = true;
+    const auto resetFlushing = qScopeGuard([this] { m_flushingArtworkReadyQueues = false; });
+    bool anyPending = false;
     for (auto it = m_artworkSyncClients.begin(); it != m_artworkSyncClients.end(); ++it) {
         auto &queue = it->readyQueue;
-        if (queue.isEmpty()) continue;
+        if (queue.isEmpty()) {
+            it->readyQueueBackpressured = false;
+            continue;
+        }
+        it->readyQueueBackpressured = false;
         qsizetype offset = 0;
         while (offset < queue.size()) {
             QJsonArray batch;
+            QVector<muzaiten::runtime::ArtworkTelemetryEvent> deliveryEvents;
             const qsizetype end = std::min(queue.size(), offset + kArtworkReadyMaxBatch);
             for (qsizetype i = offset; i < end; ++i) {
                 auto result = queue.at(i);
@@ -1504,7 +1531,7 @@ void RuntimeIpcV2::flushArtworkReadyQueues()
                             timing.waitUs = entry->admissionUs - entry->demandUs;
                             timing.dispatchUs = entry->dispatchUs - entry->admissionUs;
                             timing.readyUs = now - entry->dispatchUs;
-                            m_telemetry.emitEvent(std::move(timing));
+                            deliveryEvents.push_back(std::move(timing));
                         }
                     }
                 } else if (result.value(QStringLiteral("status")) != QLatin1String("superseded")) {
@@ -1512,9 +1539,25 @@ void RuntimeIpcV2::flushArtworkReadyQueues()
                 }
                 batch.append(result);
             }
+            if (batch.isEmpty()) {
+                offset = end;
+                continue;
+            }
+            const bool sent = m_core.m_ipc->sendEventToClient(it.key(), {
+                {QStringLiteral("type"), QStringLiteral("artwork-ready")},
+                {QStringLiteral("items"), batch},
+            });
+            if (!sent) {
+                // Keep unsent items queued and retry once outbound socket space drains.
+                it->readyQueueBackpressured = true;
+                anyPending = true;
+                break;
+            }
             offset = end;
-            if (batch.isEmpty()) continue;
             if (m_telemetry.enabled()) {
+                for (auto &timing : deliveryEvents) {
+                    m_telemetry.emitEvent(std::move(timing));
+                }
                 muzaiten::runtime::ArtworkTelemetryEvent ev;
                 ev.event = QStringLiteral("ready_flush");
                 ev.subjectKey = batch.size() == 1
@@ -1526,12 +1569,22 @@ void RuntimeIpcV2::flushArtworkReadyQueues()
                 ev.clientId = static_cast<qint64>(it.key());
                 m_telemetry.emitEvent(std::move(ev));
             }
-            m_core.m_ipc->sendEventToClient(it.key(), {
-                {QStringLiteral("type"), QStringLiteral("artwork-ready")},
-                {QStringLiteral("items"), batch},
-            });
         }
-        queue.clear();
+        if (offset >= queue.size()) {
+            queue.clear();
+        } else if (offset > 0) {
+            queue.erase(queue.begin(), queue.begin() + offset);
+        }
+    }
+    if (anyPending) {
+        if (m_artworkReadyCoalesceTimer == nullptr) {
+            m_artworkReadyCoalesceTimer = new QTimer(this);
+            m_artworkReadyCoalesceTimer->setSingleShot(true);
+            connect(m_artworkReadyCoalesceTimer, &QTimer::timeout, this, &RuntimeIpcV2::flushArtworkReadyQueues);
+        }
+        if (!m_artworkReadyCoalesceTimer->isActive()) {
+            m_artworkReadyCoalesceTimer->start(50);
+        }
     }
 }
 
@@ -4334,6 +4387,10 @@ void RuntimeIpcV2::artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard)
             if (!result.ok || result.sha256Hex != job.expectedSha256Hex
                 || result.placeholder.empty() || result.palette.empty()) {
                 signer->shutdown();
+                {
+                    std::scoped_lock lock(m_artworkSignMutex);
+                    if (m_artworkSigner == signer) m_artworkSigner.reset();
+                }
                 signer.reset();
                 postReleaseKey(job.dedupKey, false);
                 continue;

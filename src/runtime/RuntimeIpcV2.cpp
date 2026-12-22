@@ -195,23 +195,6 @@ qint64 checkpointDirSizeBytes(const QString &dirPath)
     return total;
 }
 
-bool pathOverlapsProfile(const std::filesystem::path &candidate, const AppPaths::Profile &profile)
-{
-    try {
-        const auto resolved = StorePaths::resolvedPath(QFile::decodeName(candidate.c_str()));
-        for (const auto &path : {profile.root, profile.data, profile.state, profile.cache, profile.config}) {
-            if (path.isEmpty()) continue;
-            const auto storage = StorePaths::resolvedPath(path);
-            if (StorePaths::within(resolved, storage) || StorePaths::within(storage, resolved)) {
-                return true;
-            }
-        }
-    } catch (const StorePaths::Refusal &) {
-        return true;
-    }
-    return false;
-}
-
 QJsonArray utf8HighlightSpans(const QString &text, const QVector<int> &utf16Positions)
 {
     QJsonArray out;
@@ -817,6 +800,23 @@ void RuntimeIpcV2::addQueueTrackIndicators(QJsonObject &json, const Track &track
     json.insert(QStringLiteral("route_issue"), issue);
 }
 
+bool RuntimeIpcV2::pathOverlapsProfile(const QString &candidatePath, const AppPaths::Profile &profile)
+{
+    try {
+        const auto resolved = StorePaths::resolvedPath(candidatePath);
+        for (const auto &path : {profile.root, profile.data, profile.state, profile.cache, profile.config}) {
+            if (path.isEmpty()) continue;
+            const auto storage = StorePaths::resolvedPath(path);
+            if (StorePaths::within(resolved, storage) || StorePaths::within(storage, resolved)) {
+                return true;
+            }
+        }
+    } catch (const StorePaths::Refusal &) {
+        return true;
+    }
+    return false;
+}
+
 void RuntimeIpcV2::wireSignals()
 {
     if (m_signalsWired) return;
@@ -824,6 +824,7 @@ void RuntimeIpcV2::wireSignals()
 
     if (m_core.m_ipc != nullptr) {
         connect(m_core.m_ipc, &IpcServer::clientDisconnected, this, &RuntimeIpcV2::onClientDisconnected);
+        connect(m_core.m_ipc, &IpcServer::clientOutboundDrained, this, &RuntimeIpcV2::onClientOutboundDrained);
     }
     if (m_core.m_scanService != nullptr) {
         connect(m_core.m_scanService, &ScanService::busyChanged, this, [this](bool busy) {
@@ -1495,10 +1496,15 @@ muzaiten::artwork::ArtworkStore *RuntimeIpcV2::ensureArtworkStore()
         cfg.fixedBudgetBytes = std::max<qint64>(
             0, m_core.m_state->setting(QStringLiteral("artwork.cacheBudgetBytes")).toLongLong());
     }
-    cfg.onLocalChange = [this] {
-        QMetaObject::invokeMethod(this, [this] {
-            if (m_localArtworkNotifier)
-                QTimer::singleShot(100, m_localArtworkNotifier.get(), [this] { deliverLocalArtworkChanges(); });
+    QPointer<RuntimeIpcV2> self(this);
+    cfg.onLocalChange = [self] {
+        if (!self) return;
+        QMetaObject::invokeMethod(self.data(), [self] {
+            if (self && self->m_localArtworkNotifier) {
+                QTimer::singleShot(100, self->m_localArtworkNotifier.get(), [self] {
+                    if (self) self->deliverLocalArtworkChanges();
+                });
+            }
         }, Qt::QueuedConnection);
     };
     m_artworkStore = std::make_unique<muzaiten::artwork::ArtworkStore>(std::move(cfg));
@@ -3073,9 +3079,11 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
     const bool libraryEnabled = args.value(QStringLiteral("library_enabled")).toBool(true);
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    m_core.beginLibraryRootsUpdate([this, targetId, cleaned, explicitName, hasScanEnabled, hasLibraryEnabled,
+    QPointer<RuntimeIpcV2> self(this);
+    m_core.beginLibraryRootsUpdate([self, targetId, cleaned, explicitName, hasScanEnabled, hasLibraryEnabled,
                                     scanEnabled, libraryEnabled, sharedReply]() mutable {
-        const QVector<ScanRoot> existing = m_core.m_database->scanRoots();
+        if (!self) return;
+        const QVector<ScanRoot> existing = self->m_core.m_database->scanRoots();
         ScanRoot target;
         bool found = false;
         for (const ScanRoot &r : existing) {
@@ -3093,7 +3101,7 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
         }
         if (!found) {
             if (targetId > 0) {
-                m_core.endLibraryRootsUpdate(std::nullopt);
+                self->m_core.endLibraryRootsUpdate(std::nullopt);
                 if (*sharedReply) {
                     (*sharedReply)(makeError(QStringLiteral("Source directory not found"),
                                              QStringLiteral("not-found")));
@@ -3111,17 +3119,17 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
             if (hasScanEnabled) target.scanEnabled = scanEnabled;
             if (hasLibraryEnabled) target.libraryEnabled = libraryEnabled;
         }
-        if (!m_core.m_database->saveScanRoot(target)) {
-            const QString err = m_core.m_database->lastError();
-            m_core.endLibraryRootsUpdate(std::nullopt);
+        if (!self->m_core.m_database->saveScanRoot(target)) {
+            const QString err = self->m_core.m_database->lastError();
+            self->m_core.endLibraryRootsUpdate(std::nullopt);
             if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Failed to save source directory") : err));
             return;
         }
-        const QVector<ScanRoot> updated = m_core.m_database->scanRoots();
-        m_core.endLibraryRootsUpdate(updated);
-        notifyLibraryChanged();
+        const QVector<ScanRoot> updated = self->m_core.m_database->scanRoots();
+        self->m_core.endLibraryRootsUpdate(updated);
+        self->notifyLibraryChanged();
         if (*sharedReply) {
-            replyWithLibraryRoots(std::move(*sharedReply));
+            self->replyWithLibraryRoots(std::move(*sharedReply));
         }
     });
     return {};
@@ -3158,18 +3166,20 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsRemove(const QJsonObject &args)
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    m_core.beginLibraryRootsUpdate([this, foundId, sharedReply]() mutable {
-        if (!m_core.m_database->removeScanRoot(foundId)) {
-            const QString err = m_core.m_database->lastError();
-            m_core.endLibraryRootsUpdate(std::nullopt);
+    QPointer<RuntimeIpcV2> self(this);
+    m_core.beginLibraryRootsUpdate([self, foundId, sharedReply]() mutable {
+        if (!self) return;
+        if (!self->m_core.m_database->removeScanRoot(foundId)) {
+            const QString err = self->m_core.m_database->lastError();
+            self->m_core.endLibraryRootsUpdate(std::nullopt);
             if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Failed to remove source directory") : err));
             return;
         }
-        const QVector<ScanRoot> updated = m_core.m_database->scanRoots();
-        m_core.endLibraryRootsUpdate(updated);
-        notifyLibraryChanged();
+        const QVector<ScanRoot> updated = self->m_core.m_database->scanRoots();
+        self->m_core.endLibraryRootsUpdate(updated);
+        self->notifyLibraryChanged();
         if (*sharedReply) {
-            replyWithLibraryRoots(std::move(*sharedReply));
+            self->replyWithLibraryRoots(std::move(*sharedReply));
         }
     });
     return {};
@@ -3617,23 +3627,26 @@ QJsonObject RuntimeIpcV2::handleLibraryScanDiscard()
     if (!reply) {
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
         // Direct non-IPC call fallback (e.g. unit test calling dispatch directly).
-        std::optional<QJsonObject> syncResult;
-        m_core.m_scanService->discardPendingFill([this, &syncResult](bool ok, const QString &error) {
-            syncResult = ok
-                ? QJsonObject{{QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()}}
+        auto syncResult = std::make_shared<std::optional<QJsonObject>>();
+        QPointer<RuntimeIpcV2> self(this);
+        m_core.m_scanService->discardPendingFill([self, syncResult](bool ok, const QString &error) {
+            if (!self) return;
+            *syncResult = ok
+                ? QJsonObject{{QStringLiteral("active_jobs"), self->m_core.ipcActiveJobsJson()}}
                 : makeError(error.isEmpty() ? QStringLiteral("Could not discard pending metadata fill") : error);
         });
-        return syncResult.value_or(QJsonObject{{QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()}});
+        return syncResult->value_or(QJsonObject{{QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()}});
     }
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    m_core.m_scanService->discardPendingFill([this, sharedReply](bool ok, const QString &error) {
-        if (!*sharedReply) return;
+    QPointer<RuntimeIpcV2> self(this);
+    m_core.m_scanService->discardPendingFill([self, sharedReply](bool ok, const QString &error) {
+        if (!self || !*sharedReply) return;
         if (!ok) {
             (*sharedReply)(makeError(error.isEmpty() ? QStringLiteral("Could not discard pending metadata fill") : error));
             return;
         }
         (*sharedReply)({
-            {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
+            {QStringLiteral("active_jobs"), self->m_core.ipcActiveJobsJson()},
         });
     });
     return {};
@@ -4148,25 +4161,40 @@ QJsonObject RuntimeIpcV2::handleSemanticProvider(const QJsonObject &args, bool d
     if (service->semanticStatusRunning()) {
         return makeError(QStringLiteral("The semantic provider is already being checked"), QStringLiteral("busy"));
     }
-    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    const quint64 expected = std::max(m_semanticStatusSerial + 1, service->nextSemanticStatusGeneration());
+    m_semanticStatusSerial = expected;
+    auto *ctx = new QObject(this);
+    QPointer<QObject> ctxPtr(ctx);
+    QPointer<AnalysisService> servicePtr(service);
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([ctxPtr, servicePtr, expected]() {
+        if (ctxPtr) ctxPtr->deleteLater();
+        if (servicePtr) servicePtr->cancelSemanticStatus(expected);
+    }) : IpcServer::Reply{};
     if (!reply) {
+        ctx->deleteLater();
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
     auto send = std::make_shared<IpcServer::Reply>(std::move(reply));
-    const quint64 expected = ++m_semanticStatusSerial;
-    auto *ctx = new QObject(this);
+    QPointer<RuntimeIpcV2> self(this);
     connect(service, &AnalysisService::semanticStatusFinished, ctx,
-        [this, ctx, send, expected](quint64 serial, QJsonObject result, const QString &error) {
+        [self, ctxPtr, send, expected](quint64 serial, QJsonObject result, const QString &error) {
             if (serial != expected) return;
-            ctx->deleteLater();
-            if (!*send) return;
+            if (ctxPtr) ctxPtr->deleteLater();
+            if (!self || !*send) return;
             if (!error.isEmpty()) return (*send)(makeError(error, QStringLiteral("semantic-provider-error")));
-            result.insert(QStringLiteral("model_running"), m_core.m_analysisService->modelRunning());
-            result.insert(QStringLiteral("model_notice"), m_semanticModelNotice);
+            result.insert(QStringLiteral("model_running"),
+                          self->m_core.m_analysisService != nullptr && self->m_core.m_analysisService->modelRunning());
+            result.insert(QStringLiteral("model_notice"), self->m_semanticModelNotice);
             (*send)(result);
         });
-    service->requestSemanticStatus(binary, expected);
+    if (!service->requestSemanticStatus(binary, expected)) {
+        if (ctxPtr) ctxPtr->deleteLater();
+        if (*send) {
+            (*send)(makeError(QStringLiteral("The audio analysis helper is shutting down"),
+                              QStringLiteral("unavailable")));
+        }
+    }
     return {};
 }
 
@@ -4796,7 +4824,7 @@ QJsonObject RuntimeIpcV2::handleCheckpointRestore(const QJsonObject &args)
     const AppPaths::Profile activeProfile = m_core.m_stores.profile();
     if (!destination.isEmpty()) {
         const std::filesystem::path destFs(QFile::encodeName(destination).constData());
-        if (pathOverlapsProfile(destFs, activeProfile)) {
+        if (pathOverlapsProfile(QFile::decodeName(destFs.c_str()), activeProfile)) {
             return makeError(QStringLiteral("Restore destination cannot overlap the active runtime profile directory"),
                              QStringLiteral("invalid-request"));
         }
@@ -4931,7 +4959,7 @@ QJsonObject RuntimeIpcV2::handleRecoveryFolderSet(const QJsonObject &args)
                              QStringLiteral("invalid-request"));
         }
         const std::filesystem::path fsPath(QFile::encodeName(cleaned).constData());
-        if (pathOverlapsProfile(fsPath, m_core.m_stores.profile())) {
+        if (pathOverlapsProfile(QFile::decodeName(fsPath.c_str()), m_core.m_stores.profile())) {
             return makeError(QStringLiteral("Choose a recovery folder outside application data, cache, state, and configuration."),
                              QStringLiteral("invalid-request"));
         }

@@ -6,6 +6,9 @@
 #include <QObject>
 #include <QSet>
 #include <QStringList>
+#include <atomic>
+#include <memory>
+#include <mutex>
 
 class QThread;
 class MpdImportWorker;
@@ -47,6 +50,8 @@ signals:
     void notice(QString message, int timeoutMs);
     void stopped();
 private:
+    struct MpdWriterReply;
+    void wakeActiveMpdReply();
     void startDropWorker();
     void finishDrops(bool interrupted);
     void maybeStopped();
@@ -55,6 +60,9 @@ private:
     const bool m_selectedMpd;
     QThread *m_mpdThread = nullptr;
     MpdImportWorker *m_mpdWorker = nullptr;
+    std::mutex m_mpdReplyMutex;
+    std::weak_ptr<MpdWriterReply> m_activeMpdReply;
+    std::atomic_bool m_mpdStopping{false};
     QThread *m_dropThread = nullptr;
     PlaylistDropImportWorker *m_dropWorker = nullptr;
     QStringList m_pendingFiles;

@@ -597,11 +597,14 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     m_scrobbleBackfillThread = new QThread(this);
     m_scrobbleBackfill = new ScrobbleBackfill;
     if (m_selectedHistory) {
+        QPointer<AppCore> self(this);
         m_scrobbleBackfill->selectHistory(m_deliveryPath,
-            [this, worker = QPointer(m_scrobbleBackfill)](QString account, auto rows, auto reply) {
-                QMetaObject::invokeMethod(this, [this, worker, account = std::move(account), rows = std::move(rows),
+            [self, worker = QPointer(m_scrobbleBackfill)](QString account, auto rows, auto reply) {
+                if (!self) return;
+                QMetaObject::invokeMethod(self.data(), [self, worker, account = std::move(account), rows = std::move(rows),
                     reply = std::move(reply)]() mutable {
-                    publishBackfillPage(account, std::move(rows),
+                    if (!self) return;
+                    self->publishBackfillPage(account, std::move(rows),
                         [worker, reply = std::move(reply)](int count, QString error) {
                             if (worker) QMetaObject::invokeMethod(worker, [reply, count, error = std::move(error)] {
                                 reply(count, error);
@@ -963,11 +966,22 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
         thread->quit();
     }
     if (m_featureIndexProcess != nullptr) {
-        ++drain->pending;
-        connect(m_featureIndexProcess, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-                this, arrived, Qt::SingleShotConnection);
-        if (m_featureIndexProcess->state() == QProcess::NotRunning) arrived();
-        else m_featureIndexProcess->kill();
+        if (m_featureIndexProcess->state() != QProcess::NotRunning) {
+            ++drain->pending;
+            auto finishedOnce = std::make_shared<bool>(false);
+            auto completeIndexDrain = [finishedOnce, arrived] {
+                if (std::exchange(*finishedOnce, true)) return;
+                arrived();
+            };
+            connect(m_featureIndexProcess, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                    this, [completeIndexDrain](int, QProcess::ExitStatus) { completeIndexDrain(); },
+                    Qt::SingleShotConnection);
+            connect(m_featureIndexProcess, &QProcess::errorOccurred,
+                    this, [completeIndexDrain](QProcess::ProcessError error) {
+                        if (error == QProcess::FailedToStart) completeIndexDrain();
+                    }, Qt::SingleShotConnection);
+            m_featureIndexProcess->kill();
+        }
     }
     arrived();
 }
@@ -1274,7 +1288,8 @@ void AppCore::initializeScrobbleDelivery()
                 }
             } else {
                 m_scrobbleSettingsPath = QDir(bridge->data).filePath(QStringLiteral("library.sqlite"));
-                m_operationalScrobbles = std::make_unique<Database>(QStringLiteral("shared-scrobble-routes"));
+                m_operationalScrobbles = std::make_unique<Database>(
+                    QStringLiteral("shared-scrobble-routes-%1").arg(QUuid::createUuid().toString(QUuid::Id128)));
                 if (!m_operationalScrobbles->open(m_scrobbleSettingsPath))
                     StartupStorage::fail(QStringLiteral("scrobble routes"),
                         m_scrobbleSettingsPath, m_operationalScrobbles->lastError());
@@ -2666,33 +2681,45 @@ void AppCore::pumpRatingContextRecords()
 
     m_ratingContextInFlight = true;
     auto submitBatch = std::make_shared<std::function<void()>>();
-    *submitBatch = [this, batch, submitBatch]() {
-        if (!m_catalogueOwner) {
-            m_ratingContextInFlight = false;
-            m_pendingRatingContextRecords.clear();
-            historyFailed(QStringLiteral("Generation owner is unavailable"));
-            pumpRatingContextRecords();
+    QPointer<AppCore> self(this);
+    *submitBatch = [self, batch, submitBatch]() {
+        if (!self) {
+            *submitBatch = {};
+            return;
+        }
+        if (!self->m_catalogueOwner) {
+            *submitBatch = {};
+            self->m_ratingContextInFlight = false;
+            self->m_pendingRatingContextRecords.clear();
+            self->historyFailed(QStringLiteral("Generation owner is unavailable"));
+            self->pumpRatingContextRecords();
             return;
         }
         AdmitCatalogue commandBody;
         commandBody.records = batch->records;
         const auto id = TypeId::mint("evidence").format();
-        auto sent = m_catalogueOwner->submit(this, CoreCommand{id, std::move(commandBody), {}},
-            [this](CoreResult<CoreCommandOutcome> result) {
-                m_ratingContextInFlight = false;
-                if (!result) historyFailed(QString::fromStdString(result.error().detail));
-                pumpRatingContextRecords();
+        auto sent = self->m_catalogueOwner->submit(self.data(), CoreCommand{id, std::move(commandBody), {}},
+            [self](CoreResult<CoreCommandOutcome> result) {
+                if (!self) return;
+                self->m_ratingContextInFlight = false;
+                if (!result) self->historyFailed(QString::fromStdString(result.error().detail));
+                self->pumpRatingContextRecords();
             });
         if (!sent) {
             if (sent.error().code == CoreErrorCode::Busy && batch->busyRetries < 100) {
                 ++batch->busyRetries;
-                QTimer::singleShot(10, this, [submitBatch] { (*submitBatch)(); });
+                QTimer::singleShot(10, self.data(), [submitBatch] {
+                    if (*submitBatch) (*submitBatch)();
+                });
                 return;
             }
-            m_ratingContextInFlight = false;
-            historyFailed(QString::fromStdString(sent.error().detail));
-            pumpRatingContextRecords();
+            *submitBatch = {};
+            self->m_ratingContextInFlight = false;
+            self->historyFailed(QString::fromStdString(sent.error().detail));
+            self->pumpRatingContextRecords();
+            return;
         }
+        *submitBatch = {};
     };
     (*submitBatch)();
 }

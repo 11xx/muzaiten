@@ -79,6 +79,8 @@ private slots:
     void profileLockCoordinatesWithRuntimeListener();
     void desktopRemoteLockCoexistsWithProfileLockAndBlocksSecondDesktop();
     void socketPathsHandleShortLongAndOverlongCleanly();
+    void argsTierDoesNotCollideWithEnvelopeTierAndHashesDistinctly();
+    void unsetXdgRuntimeDirUsesPrivateFallbackDirectory();
 
 private:
     QJsonObject roundTrip(const QByteArray &line);
@@ -881,6 +883,60 @@ void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
         QCOMPARE(errorSpy.count(), 1);
         QVERIFY(errorSpy.first().first().toString().contains(QStringLiteral("107")));
     }
+}
+
+void IpcServerTest::argsTierDoesNotCollideWithEnvelopeTierAndHashesDistinctly()
+{
+    QByteArray hash256;
+    QByteArray hash512;
+    m_server->setHandler([this, &hash256, &hash512](const QString &command, const QJsonObject &args) -> QJsonObject {
+        if (command == QLatin1String("explain")) {
+            const int tier = args.value(QStringLiteral("tier")).toInt(-1);
+            if (const auto *req = m_server->currentRequest()) {
+                if (tier == 256) hash256 = req->canonicalPayloadHash;
+                if (tier == 512) hash512 = req->canonicalPayloadHash;
+            }
+            return {{QStringLiteral("received_tier"), tier}};
+        }
+        return {{QStringLiteral("cmd"), command}};
+    });
+
+    const QJsonObject rep256 = roundTrip("{\"command\":\"explain\",\"args\":{\"tier\":256}}\n");
+    QVERIFY2(rep256.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(rep256).toJson(QJsonDocument::Compact)));
+    QCOMPARE(rep256.value(QStringLiteral("received_tier")).toInt(), 256);
+
+    const QJsonObject rep512 = roundTrip("{\"command\":\"explain\",\"args\":{\"tier\":512}}\n");
+    QVERIFY2(rep512.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(rep512).toJson(QJsonDocument::Compact)));
+    QCOMPARE(rep512.value(QStringLiteral("received_tier")).toInt(), 512);
+    QVERIFY(!hash256.isEmpty());
+    QVERIFY(!hash512.isEmpty());
+    QVERIFY(hash256 != hash512);
+
+    // Top-level "tier" envelope still validates and rejects unknown access tiers.
+    const QJsonObject badTopTier = roundTrip("{\"command\":\"explain\",\"tier\":\"bogus\",\"args\":{\"tier\":512}}\n");
+    QVERIFY(!badTopTier.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(badTopTier.value(QStringLiteral("code")).toString(), QStringLiteral("invalid-tier"));
+}
+
+void IpcServerTest::unsetXdgRuntimeDirUsesPrivateFallbackDirectory()
+{
+    const QString prevRuntime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    const auto restoreEnv = qScopeGuard([&] {
+        if (prevRuntime.isEmpty()) qunsetenv("XDG_RUNTIME_DIR");
+        else qputenv("XDG_RUNTIME_DIR", prevRuntime.toUtf8());
+    });
+    qunsetenv("XDG_RUNTIME_DIR");
+
+    QTemporaryDir stateRoot;
+    QVERIFY(stateRoot.isValid());
+    const QString stateDir = stateRoot.filePath(QStringLiteral("state"));
+    const QString expectedPrefix = QStringLiteral("/tmp/mzt-%1-%2")
+        .arg(QString::number(static_cast<qulonglong>(::geteuid())),
+             IpcSocket::profileId(stateDir).left(16));
+    QCOMPARE(IpcSocket::serverPath(stateDir), expectedPrefix + QStringLiteral("/r.sock"));
+    QCOMPARE(IpcSocket::controlPath(stateDir), expectedPrefix + QStringLiteral("/c.sock"));
 }
 
 QTEST_GUILESS_MAIN(IpcServerTest)

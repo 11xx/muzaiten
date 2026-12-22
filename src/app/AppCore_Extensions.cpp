@@ -1,4 +1,5 @@
 #include "app/AppCoreInternal.h"
+#include <QSaveFile>
 
 namespace muzaiten::app_core_detail {
 
@@ -1006,7 +1007,10 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
             auto pump = std::make_shared<std::function<void(std::size_t, int)>>();
             *pump = [this, life, corePath, prepared, isCancelled, applyPersonalRating,
                      finishHolder, pump](std::size_t index, int busyRetries) mutable {
-                if (!life) return;
+                if (!life) {
+                    *pump = {};
+                    return;
+                }
                 if (m_shutdownStarted || !m_catalogueOwner || isCancelled()) {
                     (*finishHolder)({{}, QStringLiteral("Ad-hoc file admission cancelled")});
                     *pump = {};
@@ -1046,7 +1050,10 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
                 CoreCommand cmd{QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(), *item.command, {}};
                 const auto sent = m_catalogueOwner->submit(this, std::move(cmd),
                     [life, prepared, index, pump](CoreResult<CoreCommandOutcome> outcome) {
-                        if (!life) return;
+                        if (!life) {
+                            *pump = {};
+                            return;
+                        }
                         auto &slot = (*prepared)[index];
                         if (!outcome || !outcome->adHocFile) {
                             slot.error = !outcome
@@ -1074,7 +1081,11 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
                 if (!sent) {
                     if (sent.error().code == CoreErrorCode::Busy && busyRetries < 40) {
                         QTimer::singleShot(15, this, [life, index, busyRetries, pump] {
-                            if (life && *pump) (*pump)(index, busyRetries + 1);
+                            if (!life) {
+                                *pump = {};
+                                return;
+                            }
+                            if (*pump) (*pump)(index, busyRetries + 1);
                         });
                         return;
                     }
@@ -1416,13 +1427,18 @@ void AppCore::saveExtensionMetadataCache(bool force)
     root.insert(QStringLiteral("albums"), albumsObj);
 
     const QString target = QDir(cacheDir).filePath(QStringLiteral("extension-metadata-v1.json"));
-    const QString tmp = target + QStringLiteral(".tmp");
-    QFile file(tmp);
-    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
-        file.close();
-        QFile::remove(target);
-        QFile::rename(tmp, target);
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    QSaveFile file(target);
+    file.setDirectWriteFallback(false);
+    if (file.open(QIODevice::WriteOnly)) {
+        file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        if (file.write(payload) == payload.size()) {
+            if (!file.commit()) {
+                file.cancelWriting();
+            }
+        } else {
+            file.cancelWriting();
+        }
     }
 }
 

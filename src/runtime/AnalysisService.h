@@ -34,7 +34,8 @@ public:
     void cancel();
     void restartWithPower(int power);
     void setIndexMaintenanceRunning(bool running);
-    void requestSemanticStatus(const QString &binary, quint64 generation);
+    quint64 nextSemanticStatusGeneration() const { return m_semanticGeneration + 1; }
+    bool requestSemanticStatus(const QString &binary, quint64 generation);
     bool semanticStatusRunning(quint64 generation = 0) const;
     void cancelSemanticStatus(quint64 generation = 0);
     void downloadSemanticModel(const QString &binary, const QString &components);

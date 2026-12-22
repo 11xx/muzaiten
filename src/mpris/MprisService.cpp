@@ -252,7 +252,7 @@ public:
             emit m_service->repeatModeRequested(RepeatMode::One);
         } else if (status == QStringLiteral("Playlist")) {
             emit m_service->repeatModeRequested(RepeatMode::All);
-        } else {
+        } else if (status == QStringLiteral("None")) {
             emit m_service->repeatModeRequested(RepeatMode::Off);
         }
     }
@@ -262,7 +262,13 @@ public:
     void SetShuffle(bool on) { emit m_service->shuffleModeRequested(on ? ShuffleMode::Queue : ShuffleMode::Off); }
     QVariantMap Metadata() const { return m_service->metadata(); }
     double Volume() const { return m_service->volume(); }
-    void SetVolume(double volume) { emit m_service->volumeRequested(std::clamp(volume, 0.0, 1.0)); }
+    void SetVolume(double volume)
+    {
+        if (!std::isfinite(volume)) {
+            return;
+        }
+        emit m_service->volumeRequested(std::clamp(volume, 0.0, 1.0));
+    }
     qlonglong Position() const { return m_service->positionUsec(); }
     double MinimumRate() const { return 1.0; }
     double MaximumRate() const { return 1.0; }
@@ -282,11 +288,34 @@ public slots:
     void Play() { emit m_service->playRequested(); }
     void Seek(qlonglong offsetUsec)
     {
+        if (!m_service->canSeek()) {
+            return;
+        }
+        const qlonglong current = m_service->positionUsec();
+        const qlonglong duration = m_service->durationUsec();
+        qlonglong target = 0;
+        if (offsetUsec > 0 && current > std::numeric_limits<qlonglong>::max() - offsetUsec) {
+            target = duration > 0 ? duration : std::numeric_limits<qlonglong>::max();
+        } else if (offsetUsec < 0 && current < std::numeric_limits<qlonglong>::min() - offsetUsec) {
+            target = 0;
+        } else {
+            target = std::max<qlonglong>(0, current + offsetUsec);
+            if (duration > 0 && target > duration) {
+                target = duration;
+            }
+        }
         emit m_service->relativeSeekRequested(offsetUsec / 1000);
-        emit Seeked(std::max<qlonglong>(0, m_service->positionUsec() + offsetUsec));
+        emit Seeked(target);
     }
-    void SetPosition(const QDBusObjectPath &, qlonglong positionUsec)
+    void SetPosition(const QDBusObjectPath &trackId, qlonglong positionUsec)
     {
+        if (!m_service->canSeek() || trackId.path() != m_service->currentTrackObjectPath()) {
+            return;
+        }
+        const qlonglong duration = m_service->durationUsec();
+        if (positionUsec < 0 || (duration > 0 && positionUsec > duration)) {
+            return;
+        }
         emit m_service->seekRequested(positionUsec / 1000);
         emit Seeked(positionUsec);
     }
@@ -517,6 +546,9 @@ void MprisService::setDurationMs(qint64 durationMs)
 
 void MprisService::setVolume(double volume0To1)
 {
+    if (!std::isfinite(volume0To1)) {
+        return;
+    }
     const double volume = std::clamp(volume0To1, 0.0, 1.0);
     if (qFuzzyCompare(m_volume, volume)) {
         return;
@@ -556,6 +588,11 @@ QString MprisService::loopStatus() const
 bool MprisService::shuffle() const
 {
     return m_shuffleMode != ShuffleMode::Off;
+}
+
+QString MprisService::currentTrackObjectPath() const
+{
+    return trackObjectPath(m_track);
 }
 
 void MprisService::setRepeatMode(RepeatMode mode)
@@ -653,6 +690,8 @@ void MprisService::setArtworkUrl(const QUrl &url)
     QVariantMap changed;
     changed.insert(QStringLiteral("Metadata"), buildMetadata(m_track));
     emitPropertiesChanged(QString::fromLatin1(playerInterface), changed);
+    emitPropertiesChanged(QString::fromLatin1(muzaitenPlayerInterface),
+                          {{QStringLiteral("CurrentTrackJson"), currentTrackJson()}});
 }
 
 QString MprisService::currentTrackJson(PlaybackBackend::State state) const

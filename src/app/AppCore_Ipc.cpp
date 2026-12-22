@@ -41,7 +41,8 @@ class DeferredRadioReply {
 public:
     DeferredRadioReply(QObject *owner, IpcServer *ipc, QString key, QString unavailable,
                        std::function<void(quint64)> cancelPreparation,
-                       int deadlineMs = kDefaultDeferredRadioTimeoutMs)
+                       int deadlineMs = kDefaultDeferredRadioTimeoutMs,
+                       std::function<QJsonObject(QJsonObject)> finalizeReply = {})
         : m_key(std::move(key))
         , m_deadlineMs(deadlineMs > 0 ? std::min(deadlineMs, kMaxDeferredRadioTimeoutMs)
                                       : kDefaultDeferredRadioTimeoutMs)
@@ -56,6 +57,7 @@ public:
         state->key = m_key;
         state->unavailable = std::move(unavailable);
         state->cancelPreparation = std::move(cancelPreparation);
+        state->finalizeReply = std::move(finalizeReply);
         state->deadline = QDeadlineTimer(m_deadlineMs, Qt::PreciseTimer);
         state->reply = ipc->deferReply([state]() {
             state->disconnected = true;
@@ -104,7 +106,7 @@ public:
             } else if (outcome == AppCore::RadioStartOutcome::Canceled) {
                 word = QStringLiteral("canceled");
             }
-            state->reply(QJsonObject{{state->key, word}});
+            state->deliver(QJsonObject{{state->key, word}});
         };
         return hooks;
     }
@@ -131,6 +133,7 @@ public:
                 const qint64 remaining = m_state->deadline.remainingTime();
                 timer->start(static_cast<int>(std::clamp<qint64>(remaining, 0, kMaxDeferredRadioTimeoutMs)));
             }
+            return {};
         }
         return QJsonObject{{m_key, QStringLiteral("started")}};
     }
@@ -138,10 +141,13 @@ public:
     QJsonObject refused(const QString &word) const
     {
         const QJsonObject payload{{m_key, word}};
-        if (m_state && !m_state->replied) {
-            m_state->stopTimer();
-            m_state->replied = true;
-            m_state->reply(payload);
+        if (m_state) {
+            if (!m_state->replied) {
+                m_state->stopTimer();
+                m_state->replied = true;
+                m_state->deliver(payload);
+            }
+            return {};
         }
         return payload;
     }
@@ -155,6 +161,7 @@ private:
         QPointer<QTimer> timer;
         QDeadlineTimer deadline;
         std::function<void(quint64)> cancelPreparation;
+        std::function<QJsonObject(QJsonObject)> finalizeReply;
         QString key;
         QString unavailable;
         quint64 preparationId = 0;
@@ -162,6 +169,14 @@ private:
         bool disconnected = false;
         bool timedOut = false;
         bool replied = false;
+
+        void deliver(QJsonObject payload)
+        {
+            if (finalizeReply) {
+                payload = finalizeReply(std::move(payload));
+            }
+            reply(payload);
+        }
 
         bool commit()
         {
@@ -199,8 +214,8 @@ private:
                 if (cancelPreparation && preparationId != 0) {
                     cancelPreparation(preparationId);
                 }
-                reply(QJsonObject{{QStringLiteral("error"),
-                                  QStringLiteral("radio start timed out")}});
+                deliver(QJsonObject{{QStringLiteral("error"),
+                                    QStringLiteral("radio start timed out")}});
             }
             return true;
         }
@@ -1635,16 +1650,151 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
 
     const quint64 atEpoch = m_ipcEffectWatermark;
     const quint64 queueRevBefore = m_player ? m_player->queueRevision() : 0;
+    const bool isMutating = !isAdminRead && (category == muzaiten::ipc::CommandCategory::SemanticWrite
+        || category == muzaiten::ipc::CommandCategory::PrivilegedPrompt
+        || category == muzaiten::ipc::CommandCategory::Administrative);
+
+    auto finalizeReply = [self = QPointer<AppCore>(this), command, effectiveActor, effectiveCommandId,
+                          hasCommandId, isMutating, useDedup, dedupKey, payloadHash, atEpoch,
+                          queueRevBefore](QJsonObject reply, bool synchronous) -> QJsonObject {
+        if (!self) return reply;
+        const QString mintedPlayInstance = synchronous
+            ? std::exchange(self->m_ipcMintedPlayInstanceId, {})
+            : QString{};
+        const auto deferredMilestones = synchronous
+            ? std::exchange(self->m_ipcDeferredMilestones, {})
+            : decltype(self->m_ipcDeferredMilestones){};
+        const bool succeeded = !reply.contains(QStringLiteral("error"));
+        const quint64 queueRevAfter = self->m_player ? self->m_player->queueRevision() : 0;
+        const bool queueChanged = queueRevAfter != queueRevBefore
+            || command.startsWith(QLatin1String("queue-"))
+            || command == QLatin1String("enqueue")
+            || command == QLatin1String("play-file");
+
+        if (succeeded && (isMutating || queueRevAfter != queueRevBefore || !mintedPlayInstance.isEmpty())) {
+            ++self->m_ipcEffectWatermark;
+            const bool extensionDomain = command.startsWith(QLatin1String("extensions-"))
+                || command.startsWith(QLatin1String("extension-"));
+            const bool scrobbleDomain = command.startsWith(QLatin1String("scrobbler-"))
+                || command.startsWith(QLatin1String("scrobblers-"));
+            const bool radioDomain = command.startsWith(QLatin1String("radio-"))
+                || command.startsWith(QLatin1String("taste-profile-"))
+                || command == QLatin1String("start-artist-radio")
+                || command == QLatin1String("start-taste-radio")
+                || command == QLatin1String("start-mix");
+            const bool libraryDomain = command.startsWith(QLatin1String("library-"))
+                || command.startsWith(QLatin1String("genre-curation-"))
+                || command.startsWith(QLatin1String("analysis-"))
+                || command == QLatin1String("recovery-folder-set");
+            const bool playlistDomain = command.startsWith(QLatin1String("playlist-"));
+            const QString deltaDomain = queueChanged
+                ? QStringLiteral("queue")
+                : (extensionDomain ? QStringLiteral("extensions")
+                    : (scrobbleDomain ? QStringLiteral("scrobble")
+                        : (radioDomain ? QStringLiteral("radio")
+                            : (playlistDomain ? QStringLiteral("playlists")
+                                : (libraryDomain ? QStringLiteral("library")
+                                    : QStringLiteral("playback"))))));
+            QStringList changedKeys{command};
+            if (queueChanged) changedKeys.append(QStringLiteral("queue"));
+            if (!mintedPlayInstance.isEmpty()) changedKeys.append(QStringLiteral("play_instance"));
+            // I10: Covering state delta MUST hit subscribed channels ahead of Executed/later milestones.
+            self->publishIpcCoveringDelta(deltaDomain, changedKeys, effectiveActor, effectiveCommandId);
+            self->publishIpcMilestone(QStringLiteral("executed"), effectiveCommandId, effectiveActor,
+                                      self->m_ipcEffectWatermark, mintedPlayInstance);
+            for (const auto &ms : deferredMilestones) {
+                self->publishIpcMilestone(ms.stage, ms.commandId, ms.actorId, self->m_ipcEffectWatermark,
+                                          ms.playInstanceId, ms.supersededBy, ms.supersededByCommandId,
+                                          ms.reportingSessionId, ms.errorCode, ms.errorMessage);
+            }
+            if (reply.contains(QStringLiteral("status")) && reply.value(QStringLiteral("status")).isObject()) {
+                QJsonObject st = reply.value(QStringLiteral("status")).toObject();
+                st.insert(QStringLiteral("effect_watermark"), static_cast<qint64>(self->m_ipcEffectWatermark));
+                reply.insert(QStringLiteral("status"), st);
+            }
+        }
+
+        if (isMutating || hasCommandId) {
+            if (!reply.contains(QStringLiteral("at_epoch"))) {
+                reply.insert(QStringLiteral("at_epoch"), static_cast<qint64>(atEpoch));
+            }
+            if (!reply.contains(QStringLiteral("effect_watermark"))) {
+                reply.insert(QStringLiteral("effect_watermark"), static_cast<qint64>(self->m_ipcEffectWatermark));
+            }
+            if (!reply.contains(QStringLiteral("incarnation"))) {
+                reply.insert(QStringLiteral("incarnation"), static_cast<qint64>(self->m_ipcIncarnation));
+            }
+            if (!reply.contains(QStringLiteral("actor_id"))) {
+                reply.insert(QStringLiteral("actor_id"), effectiveActor);
+            }
+            if (hasCommandId) {
+                reply.insert(QStringLiteral("command_id"), static_cast<qint64>(effectiveCommandId));
+                reply.insert(QStringLiteral("deduplicated"), false);
+            }
+            if (!mintedPlayInstance.isEmpty() && !reply.contains(QStringLiteral("play_instance_id"))) {
+                reply.insert(QStringLiteral("play_instance_id"), mintedPlayInstance);
+            }
+        }
+
+        if (useDedup) {
+            const qint64 finishNowMs = self->ipcNowMs();
+            const qsizetype entryBytes = QJsonDocument(reply).toJson(QJsonDocument::Compact).size()
+                + payloadHash.size() + static_cast<qsizetype>(sizeof(IpcDedupEntry));
+            auto windowIt = self->m_ipcDedupWindows.find(dedupKey);
+            if (windowIt == self->m_ipcDedupWindows.end()) {
+                while (static_cast<int>(self->m_ipcDedupWindows.size()) >= self->m_ipcDedupMaxActors
+                       && !self->m_ipcDedupActorLru.empty()) {
+                    self->evictOldestIpcDedupActor();
+                }
+                self->m_ipcDedupActorLru.push_front(dedupKey);
+                IpcActorDedupWindow newWindow;
+                newWindow.lastAccessMs = finishNowMs;
+                newWindow.lruIt = self->m_ipcDedupActorLru.begin();
+                windowIt = self->m_ipcDedupWindows.insert(dedupKey, std::move(newWindow));
+            } else {
+                self->m_ipcDedupActorLru.splice(self->m_ipcDedupActorLru.begin(), self->m_ipcDedupActorLru,
+                                                windowIt->lruIt);
+                windowIt->lastAccessMs = finishNowMs;
+            }
+            if (entryBytes <= self->m_ipcDedupMaxTotalBytes) {
+                if (windowIt->entries.contains(effectiveCommandId)) {
+                    self->evictIpcDedupEntry(dedupKey, effectiveCommandId, /*updateFloor=*/false);
+                }
+                self->enforceIpcDedupBounds(entryBytes);
+                windowIt = self->m_ipcDedupWindows.find(dedupKey);
+                if (windowIt != self->m_ipcDedupWindows.end()) {
+                    self->m_ipcDedupGlobalEntries.push_back({dedupKey, effectiveCommandId, finishNowMs});
+                    const auto globalIt = std::prev(self->m_ipcDedupGlobalEntries.end());
+                    windowIt->entries.insert(effectiveCommandId,
+                                             {effectiveCommandId, payloadHash, finishNowMs, entryBytes, reply, globalIt});
+                    windowIt->order.push_back(effectiveCommandId);
+                    windowIt->totalBytes += entryBytes;
+                    self->m_ipcDedupTotalBytes += entryBytes;
+                    const int cap = std::max(1, self->m_ipcDedupMaxEntries);
+                    while (windowIt->entries.size() > cap && !windowIt->order.empty()) {
+                        const quint64 oldestId = windowIt->order.front();
+                        windowIt->order.pop_front();
+                        self->evictIpcDedupEntry(dedupKey, oldestId, /*updateFloor=*/true);
+                    }
+                }
+            }
+        }
+        return reply;
+    };
 
     m_inIpcCommand = true;
     m_ipcActiveCommandId = effectiveCommandId;
     m_ipcActiveActorId = effectiveActor;
     m_ipcMintedPlayInstanceId.clear();
     m_ipcDeferredMilestones.clear();
+    m_ipcDeferredFinalizer = [finalizeReply](QJsonObject payload) mutable {
+        return finalizeReply(std::move(payload), /*synchronous=*/false);
+    };
     const auto finishIpcScope = qScopeGuard([this] {
         m_inIpcCommand = false;
         m_ipcActiveCommandId = 0;
         m_ipcActiveActorId.clear();
+        m_ipcDeferredFinalizer = {};
     });
 
     QJsonObject reply = dispatchIpcCommand(command, args, effectiveActor, effectiveCommandId);
@@ -1657,121 +1807,7 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         return {};
     }
 
-    const QString mintedPlayInstance = std::exchange(m_ipcMintedPlayInstanceId, {});
-    const auto deferredMilestones = std::exchange(m_ipcDeferredMilestones, {});
-    const bool succeeded = !reply.contains(QStringLiteral("error"));
-    const quint64 queueRevAfter = m_player ? m_player->queueRevision() : 0;
-    const bool isMutating = !isAdminRead && (category == muzaiten::ipc::CommandCategory::SemanticWrite
-        || category == muzaiten::ipc::CommandCategory::PrivilegedPrompt
-        || category == muzaiten::ipc::CommandCategory::Administrative);
-
-    if (succeeded && (isMutating || queueRevAfter != queueRevBefore || !mintedPlayInstance.isEmpty())) {
-        ++m_ipcEffectWatermark;
-        const bool queueChanged = queueRevAfter != queueRevBefore
-            || command.startsWith(QLatin1String("queue-"))
-            || command == QLatin1String("enqueue")
-            || command == QLatin1String("play-file");
-        const bool extensionDomain = command.startsWith(QLatin1String("extensions-"))
-            || command.startsWith(QLatin1String("extension-"));
-        const bool scrobbleDomain = command.startsWith(QLatin1String("scrobbler-"))
-            || command.startsWith(QLatin1String("scrobblers-"));
-        const bool radioDomain = command.startsWith(QLatin1String("radio-"))
-            || command.startsWith(QLatin1String("taste-profile-"));
-        const bool libraryDomain = command.startsWith(QLatin1String("library-"))
-            || command.startsWith(QLatin1String("genre-curation-"))
-            || command.startsWith(QLatin1String("analysis-"))
-            || command == QLatin1String("recovery-folder-set");
-        const bool playlistDomain = command.startsWith(QLatin1String("playlist-"));
-        const QString deltaDomain = queueChanged
-            ? QStringLiteral("queue")
-            : (extensionDomain ? QStringLiteral("extensions")
-                : (scrobbleDomain ? QStringLiteral("scrobble")
-                    : (radioDomain ? QStringLiteral("radio")
-                        : (playlistDomain ? QStringLiteral("playlists")
-                            : (libraryDomain ? QStringLiteral("library")
-                                : QStringLiteral("playback"))))));
-        QStringList changedKeys{command};
-        if (queueChanged) changedKeys.append(QStringLiteral("queue"));
-        if (!mintedPlayInstance.isEmpty()) changedKeys.append(QStringLiteral("play_instance"));
-        // I10: Covering state delta MUST hit subscribed channels ahead of Executed/later milestones.
-        publishIpcCoveringDelta(deltaDomain, changedKeys, effectiveActor, effectiveCommandId);
-        publishIpcMilestone(QStringLiteral("executed"), effectiveCommandId, effectiveActor,
-                            m_ipcEffectWatermark, mintedPlayInstance);
-        for (const auto &ms : deferredMilestones) {
-            publishIpcMilestone(ms.stage, ms.commandId, ms.actorId, m_ipcEffectWatermark,
-                                ms.playInstanceId, ms.supersededBy, ms.supersededByCommandId,
-                                ms.reportingSessionId, ms.errorCode, ms.errorMessage);
-        }
-        if (reply.contains(QStringLiteral("status")) && reply.value(QStringLiteral("status")).isObject()) {
-            QJsonObject st = reply.value(QStringLiteral("status")).toObject();
-            st.insert(QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark));
-            reply.insert(QStringLiteral("status"), st);
-        }
-    }
-
-    if (isMutating || hasCommandId) {
-        if (!reply.contains(QStringLiteral("at_epoch"))) {
-            reply.insert(QStringLiteral("at_epoch"), static_cast<qint64>(atEpoch));
-        }
-        if (!reply.contains(QStringLiteral("effect_watermark"))) {
-            reply.insert(QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark));
-        }
-        if (!reply.contains(QStringLiteral("incarnation"))) {
-            reply.insert(QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation));
-        }
-        if (!reply.contains(QStringLiteral("actor_id"))) {
-            reply.insert(QStringLiteral("actor_id"), effectiveActor);
-        }
-        if (hasCommandId) {
-            reply.insert(QStringLiteral("command_id"), static_cast<qint64>(effectiveCommandId));
-            reply.insert(QStringLiteral("deduplicated"), false);
-        }
-        if (!mintedPlayInstance.isEmpty() && !reply.contains(QStringLiteral("play_instance_id"))) {
-            reply.insert(QStringLiteral("play_instance_id"), mintedPlayInstance);
-        }
-    }
-
-    if (useDedup) {
-        const qsizetype entryBytes = QJsonDocument(reply).toJson(QJsonDocument::Compact).size()
-            + payloadHash.size() + static_cast<qsizetype>(sizeof(IpcDedupEntry));
-        auto windowIt = m_ipcDedupWindows.find(dedupKey);
-        if (windowIt == m_ipcDedupWindows.end()) {
-            while (static_cast<int>(m_ipcDedupWindows.size()) >= m_ipcDedupMaxActors && !m_ipcDedupActorLru.empty()) {
-                evictOldestIpcDedupActor();
-            }
-            m_ipcDedupActorLru.push_front(dedupKey);
-            IpcActorDedupWindow newWindow;
-            newWindow.lastAccessMs = nowMs;
-            newWindow.lruIt = m_ipcDedupActorLru.begin();
-            windowIt = m_ipcDedupWindows.insert(dedupKey, std::move(newWindow));
-        } else {
-            m_ipcDedupActorLru.splice(m_ipcDedupActorLru.begin(), m_ipcDedupActorLru, windowIt->lruIt);
-            windowIt->lastAccessMs = nowMs;
-        }
-        if (entryBytes <= m_ipcDedupMaxTotalBytes) {
-            if (windowIt->entries.contains(effectiveCommandId)) {
-                evictIpcDedupEntry(dedupKey, effectiveCommandId, /*updateFloor=*/false);
-            }
-            enforceIpcDedupBounds(entryBytes);
-            windowIt = m_ipcDedupWindows.find(dedupKey);
-            if (windowIt != m_ipcDedupWindows.end()) {
-                m_ipcDedupGlobalEntries.push_back({dedupKey, effectiveCommandId, nowMs});
-                const auto globalIt = std::prev(m_ipcDedupGlobalEntries.end());
-                windowIt->entries.insert(effectiveCommandId,
-                                         {effectiveCommandId, payloadHash, nowMs, entryBytes, reply, globalIt});
-                windowIt->order.push_back(effectiveCommandId);
-                windowIt->totalBytes += entryBytes;
-                m_ipcDedupTotalBytes += entryBytes;
-                const int cap = std::max(1, m_ipcDedupMaxEntries);
-                while (windowIt->entries.size() > cap && !windowIt->order.empty()) {
-                    const quint64 oldestId = windowIt->order.front();
-                    windowIt->order.pop_front();
-                    evictIpcDedupEntry(dedupKey, oldestId, /*updateFloor=*/true);
-                }
-            }
-        }
-    }
-    return reply;
+    return finalizeReply(std::move(reply), /*synchronous=*/true);
 }
 
 QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObject &args,
@@ -3107,7 +3143,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         }
         const QString unavailable = QStringLiteral("unavailable-taste-seed");
         DeferredRadioReply reply(this, m_ipc, QStringLiteral("radio"), unavailable,
-                                 cancelDeferredRadio, timeoutMs);
+                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer);
         if (reply.refusedDeferral()) {
             return error(QStringLiteral("Too many pending deferred replies on this connection"),
                          QStringLiteral("client-backpressure"));
@@ -3150,7 +3186,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             return error(timeoutError);
         }
         DeferredRadioReply reply(this, m_ipc, QStringLiteral("radio"), QStringLiteral("unknown-artist"),
-                                 cancelDeferredRadio, timeoutMs);
+                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer);
         if (reply.refusedDeferral()) {
             return error(QStringLiteral("Too many pending deferred replies on this connection"),
                          QStringLiteral("client-backpressure"));
@@ -3170,7 +3206,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             return error(timeoutError);
         }
         DeferredRadioReply reply(this, m_ipc, QStringLiteral("mix"), QStringLiteral("empty-pool"),
-                                 cancelDeferredRadio, timeoutMs);
+                                 cancelDeferredRadio, timeoutMs, m_ipcDeferredFinalizer);
         if (reply.refusedDeferral()) {
             return error(QStringLiteral("Too many pending deferred replies on this connection"),
                          QStringLiteral("client-backpressure"));

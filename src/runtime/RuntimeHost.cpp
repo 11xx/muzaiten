@@ -300,6 +300,34 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
             : command.envelope.payloadHash;
 
         std::scoped_lock lock(hostState.policyMutex);
+        if (!hostState.dedupWindows.contains(dedupKey) && hostState.dedupWindows.size() >= 1024) {
+            for (auto it = hostState.dedupWindows.begin(); it != hostState.dedupWindows.end(); ) {
+                auto &w = it.value();
+                while (!w.order.empty()) {
+                    const quint64 oldestId = w.order.front();
+                    const auto eIt = w.entries.find(oldestId);
+                    if (eIt == w.entries.end()) {
+                        w.order.pop_front();
+                        continue;
+                    }
+                    if (dedupWindowMs >= 0 && nowMs - eIt->recordedAtMs > dedupWindowMs) {
+                        w.evictedFloorId = std::max(w.evictedFloorId, oldestId);
+                        w.entries.erase(eIt);
+                        w.order.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if (w.entries.isEmpty()) {
+                    it = hostState.dedupWindows.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            while (hostState.dedupWindows.size() >= 1024) {
+                hostState.dedupWindows.erase(hostState.dedupWindows.begin());
+            }
+        }
         auto &window = hostState.dedupWindows[dedupKey];
         while (!window.order.empty()) {
             const quint64 oldestId = window.order.front();
@@ -349,6 +377,34 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     auto recordDedup = [&](const ExecutionOutcome &finalOutcome) {
         if (!hasCommandId) return;
         std::scoped_lock lock(hostState.policyMutex);
+        if (!hostState.dedupWindows.contains(dedupKey) && hostState.dedupWindows.size() >= 1024) {
+            for (auto it = hostState.dedupWindows.begin(); it != hostState.dedupWindows.end(); ) {
+                auto &w = it.value();
+                while (!w.order.empty()) {
+                    const quint64 oldestId = w.order.front();
+                    const auto eIt = w.entries.find(oldestId);
+                    if (eIt == w.entries.end()) {
+                        w.order.pop_front();
+                        continue;
+                    }
+                    if (dedupWindowMs >= 0 && nowMs - eIt->recordedAtMs > dedupWindowMs) {
+                        w.evictedFloorId = std::max(w.evictedFloorId, oldestId);
+                        w.entries.erase(eIt);
+                        w.order.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if (w.entries.isEmpty()) {
+                    it = hostState.dedupWindows.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            while (hostState.dedupWindows.size() >= 1024) {
+                hostState.dedupWindows.erase(hostState.dedupWindows.begin());
+            }
+        }
         auto &window = hostState.dedupWindows[dedupKey];
         window.entries.insert(command.envelope.commandId,
                               {command.envelope.commandId, payloadHash, nowMs, finalOutcome.reply,
@@ -1088,7 +1144,14 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             }, Qt::QueuedConnection);
             QObject::connect(core.player(), &PlayerCore::playInstanceChanged, dispatcher,
                 [state](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const QString &) {
-                    if (!state->inExecuteCommand || playInstanceId.isEmpty()) return;
+                    if (playInstanceId.isEmpty()) return;
+                    if (piState == muzaiten::PlayInstanceState::Ended
+                        || piState == muzaiten::PlayInstanceState::Refused
+                        || piState == muzaiten::PlayInstanceState::None) {
+                        state->trackedPlayInstances.remove(playInstanceId);
+                        return;
+                    }
+                    if (!state->inExecuteCommand) return;
                     if ((piState == muzaiten::PlayInstanceState::Pending
                          || piState == muzaiten::PlayInstanceState::Audible)
                         && state->activeMintedPlayInstanceId.isEmpty()) {

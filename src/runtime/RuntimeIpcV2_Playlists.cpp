@@ -3674,6 +3674,17 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 reply(makeError(QStringLiteral("Choose an absolute path and CSV or M3U8"), QStringLiteral("invalid-request")));
                 return;
             }
+            if (RuntimeIpcV2::pathOverlapsProfile(path, m_core.m_stores.profile())) {
+                reply(makeError(QStringLiteral("Refusing to export playlist inside profile storage"),
+                                QStringLiteral("invalid-request")));
+                return;
+            }
+            const QFileInfo targetInfo(path);
+            if (targetInfo.isSymLink() || targetInfo.isDir()) {
+                reply(makeError(QStringLiteral("Refusing to overwrite a directory or symbolic link"),
+                                QStringLiteral("invalid-request")));
+                return;
+            }
             const auto encoding = format == QLatin1String("csv") ? PlaylistExport::Format::Csv : PlaylistExport::Format::M3u8;
             auto *watcher = new QFutureWatcher<QString>(this);
             connect(watcher, &QFutureWatcher<QString>::finished, this, [watcher, reply] {

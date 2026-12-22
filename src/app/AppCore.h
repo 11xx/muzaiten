@@ -1040,6 +1040,7 @@ private:
     quint64           m_ipcActiveCommandId = 0;
     QString           m_ipcActiveActorId;
     QString           m_ipcMintedPlayInstanceId;
+    std::function<QJsonObject(QJsonObject)> m_ipcDeferredFinalizer;
     struct IpcDedupGlobalRef {
         QString dedupKey;
         quint64 commandId = 0;
