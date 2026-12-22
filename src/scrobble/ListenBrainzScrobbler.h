@@ -33,6 +33,11 @@ class ListenBrainzScrobbler final : public QObject {
     Q_OBJECT
 
 public:
+    // Internal ListenBrainz submission payload schema version reported in
+    // additional_info.submission_client_version. Bump only when the submitted
+    // payload structure changes rather than on application releases.
+    static constexpr int kPayloadSchemaVersion = 1;
+
     explicit ListenBrainzScrobbler(QObject *parent = nullptr);
     ~ListenBrainzScrobbler() override;
 

@@ -1,6 +1,5 @@
 #include "scrobble/ListenBrainzScrobbler.h"
 
-#include "core/Version.h"
 #include "scrobble/ListenBrainzUrl.h"
 
 #include <QCryptographicHash>
@@ -767,7 +766,7 @@ QJsonObject ListenBrainzScrobbler::additionalInfoObject(const Track &track) cons
     }
     additionalInfo.insert(QStringLiteral("media_player"), QStringLiteral("muzaiten"));
     additionalInfo.insert(QStringLiteral("submission_client"), QStringLiteral("muzaiten"));
-    additionalInfo.insert(QStringLiteral("submission_client_version"), QString::fromLatin1(muzaiten::buildVersion));
+    additionalInfo.insert(QStringLiteral("submission_client_version"), QString::number(kPayloadSchemaVersion));
     return additionalInfo;
 }
 

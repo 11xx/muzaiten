@@ -136,6 +136,7 @@ private slots:
     void linearizedPermitRevocationAtDispatchBoundaryCoversBacklogNowPlayingAndValidateToken();
     void bridgedEpochDriftDoesNotRepostFreshNativeListensAcrossBothScrobblers();
     void coherentBacklogReadNeverSendsFreshObligationUnderStaleEpoch();
+    void listenBrainzSubmissionClientVersionUsesSchemaInteger();
 };
 
 void ListenBrainzMultiDestinationTest::aRejectedTokenDisablesOnlyItsOwnDestination()
@@ -2736,6 +2737,44 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
+}
+
+void ListenBrainzMultiDestinationTest::listenBrainzSubmissionClientVersionUsesSchemaInteger()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
+    const QString dst = ListenHistoryStore::ListenBrainz;
+
+    ListenHistoryStore store(historyFile.path());
+    QVERIFY(store.isOpen());
+    QVERIFY(store.recordListen(makeTrack(QStringLiteral("SchemaVersionCheck")), 1700001801, {dst}) > 0);
+
+    HoldingHttpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+    const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+
+    ListenBrainzScrobbler lb;
+    lb.configure(dst, QStringLiteral("LB"), apiRoot, true, true, QStringLiteral("tok"), historyFile);
+
+    QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+    const QJsonDocument doc = QJsonDocument::fromJson(server.bodies.first());
+    QVERIFY(doc.isObject());
+    const QJsonArray payload = doc.object().value(QStringLiteral("payload")).toArray();
+    QCOMPARE(payload.size(), 1);
+    const QJsonObject additionalInfo =
+        payload.first().toObject().value(QStringLiteral("track_metadata")).toObject()
+            .value(QStringLiteral("additional_info")).toObject();
+    QCOMPARE(additionalInfo.value(QStringLiteral("media_player")).toString(), QStringLiteral("muzaiten"));
+    QCOMPARE(additionalInfo.value(QStringLiteral("submission_client")).toString(), QStringLiteral("muzaiten"));
+    const QString version = additionalInfo.value(QStringLiteral("submission_client_version")).toString();
+    QCOMPARE(version, QString::number(ListenBrainzScrobbler::kPayloadSchemaVersion));
+    QCOMPARE(version, QStringLiteral("1"));
+    QVERIFY(!version.contains(QLatin1Char('.')));
+
+    server.releaseOne(200, "application/json", QByteArrayLiteral(R"({"status":"ok"})"));
+    QTRY_COMPARE_WITH_TIMEOUT(store.pendingCount(dst), 0, 10000);
 }
 
 QTEST_MAIN(ListenBrainzMultiDestinationTest)
