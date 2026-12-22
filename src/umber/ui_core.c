@@ -3005,6 +3005,7 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     ui->drag_col_reorder_vis = -1;
     ui->drag_tab_view = -1;
     ui->ctx_menu.hover_idx = -1;
+    ui->ctx_menu.open_submenu_parent = -1;
     ui->last_nonzero_volume = 76.0;
     ui->sidebar_tab = MZT_SIDEBAR_ARTISTS;
     ui->menu_show_guessed_meta = false;
@@ -3851,6 +3852,10 @@ void mzt_popup_scroll_reset(mzt_ui *ui, mzt_popup_scroll_id id) {
 const mzt_popup_rect *mzt_popup_scroll_viewport(const mzt_ui *ui, mzt_popup_scroll_id id) {
     const mzt_popup_scroll *scroll = &ui->popup_scroll[id];
     switch (id) {
+    case MZT_POPUP_SCROLL_CONTEXT_SUB: {
+        const mzt_ctx_submenu *sub = mzt_ctx_active_submenu_const(ui, NULL);
+        return (sub != NULL && sub->rect.visible) ? &sub->rect : NULL;
+    }
     case MZT_POPUP_SCROLL_CONTEXT:
         return ui->ctx_menu.open ? &ui->ctx_menu.rect : NULL;
     case MZT_POPUP_SCROLL_HISTORY_DEST:
@@ -4123,7 +4128,17 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
         if (vp == NULL || !vp->visible) {
             mzt_popup_scroll_reset(ui, (mzt_popup_scroll_id)i);
         } else if (mzt_smooth_tick(&scroll->smooth, &scroll->y, scroll->max, now_ms)) {
-            if (i == MZT_POPUP_SCROLL_CONTEXT) mzt_ctx_menu_update_hover(ui, ui->mouse_x, ui->mouse_y);
+            if (i == MZT_POPUP_SCROLL_CONTEXT || i == MZT_POPUP_SCROLL_CONTEXT_SUB) {
+                mzt_ctx_menu_update_hover(ui, ui->mouse_x, ui->mouse_y);
+            }
+            dirty = true;
+        }
+    }
+    if (ui->ctx_menu.open && ui->ctx_menu.sub_grace_until_ms > 0.0 &&
+        now_ms >= ui->ctx_menu.sub_grace_until_ms) {
+        ui->ctx_menu.sub_grace_until_ms = 0.0;
+        if (!ui->context_keyboard) {
+            mzt_ctx_menu_update_hover(ui, ui->mouse_x, ui->mouse_y);
             dirty = true;
         }
     }
@@ -4287,14 +4302,66 @@ bool mzt_ui_take_now_playing_request(mzt_ui *ui) {
     return true;
 }
 
+void mzt_ctx_sub_close(mzt_ui *ui) {
+    if (ui == NULL) return;
+    mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_CONTEXT_SUB);
+    if (ui->ctx_menu.open_submenu_parent >= 0 &&
+        ui->ctx_menu.open_submenu_parent < ui->ctx_menu.count) {
+        int sidx = ui->ctx_menu.items[ui->ctx_menu.open_submenu_parent].submenu_idx;
+        if (sidx >= 0 && sidx < ui->ctx_menu.submenu_count) {
+            ui->ctx_menu.submenus[sidx].hover_idx = -1;
+            ui->ctx_menu.submenus[sidx].rect.visible = false;
+        }
+    }
+    ui->ctx_menu.open_submenu_parent = -1;
+    ui->ctx_menu.focus_in_submenu = false;
+    ui->ctx_menu.sub_grace_until_ms = 0.0;
+}
+
+mzt_ctx_submenu *mzt_ctx_active_submenu(mzt_ui *ui, int *out_sub_idx) {
+    if (out_sub_idx != NULL) *out_sub_idx = -1;
+    if (ui == NULL || !ui->ctx_menu.open) return NULL;
+    int pi = ui->ctx_menu.open_submenu_parent;
+    if (pi < 0 || pi >= ui->ctx_menu.count) return NULL;
+    const mzt_ctx_item *pit = &ui->ctx_menu.items[pi];
+    if (!pit->has_submenu || pit->disabled) return NULL;
+    int sidx = pit->submenu_idx;
+    if (sidx < 0 || sidx >= ui->ctx_menu.submenu_count) return NULL;
+    if (out_sub_idx != NULL) *out_sub_idx = sidx;
+    return &ui->ctx_menu.submenus[sidx];
+}
+
+const mzt_ctx_submenu *mzt_ctx_active_submenu_const(const mzt_ui *ui, int *out_sub_idx) {
+    if (out_sub_idx != NULL) *out_sub_idx = -1;
+    if (ui == NULL || !ui->ctx_menu.open) return NULL;
+    int pi = ui->ctx_menu.open_submenu_parent;
+    if (pi < 0 || pi >= ui->ctx_menu.count) return NULL;
+    const mzt_ctx_item *pit = &ui->ctx_menu.items[pi];
+    if (!pit->has_submenu || pit->disabled) return NULL;
+    int sidx = pit->submenu_idx;
+    if (sidx < 0 || sidx >= ui->ctx_menu.submenu_count) return NULL;
+    if (out_sub_idx != NULL) *out_sub_idx = sidx;
+    return &ui->ctx_menu.submenus[sidx];
+}
+
 void mzt_ctx_menu_close(mzt_ui *ui) {
     if (ui == NULL) return;
+    mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_CONTEXT_SUB);
     mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_CONTEXT);
     ui->context_keyboard = false;
     ui->ctx_menu.open = false;
     ui->ctx_menu.count = 0;
     ui->ctx_menu.hover_idx = -1;
+    ui->ctx_menu.submenu_count = 0;
+    ui->ctx_menu.open_submenu_parent = -1;
+    ui->ctx_menu.focus_in_submenu = false;
+    ui->ctx_menu.sub_grace_until_ms = 0.0;
     ui->ctx_menu.rect.visible = false;
+    for (int i = 0; i < MZT_CTX_MAX_SUBMENUS; ++i) {
+        ui->ctx_menu.submenus[i].count = 0;
+        ui->ctx_menu.submenus[i].hover_idx = -1;
+        ui->ctx_menu.submenus[i].rect.visible = false;
+    }
 }
 
 static void init_context_menu(mzt_ui *ui, float ax, float ay) {
@@ -4303,8 +4370,12 @@ static void init_context_menu(mzt_ui *ui, float ax, float ay) {
     ui->ctx_menu.anchor_x = ax;
     ui->ctx_menu.anchor_y = ay;
     ui->ctx_menu.hover_idx = -1;
+    ui->ctx_menu.open_submenu_parent = -1;
     ui->ctx_menu.target_row = -1;
     ui->ctx_menu.target_playlist_idx = -1;
+    for (int i = 0; i < MZT_CTX_MAX_SUBMENUS; ++i) {
+        ui->ctx_menu.submenus[i].hover_idx = -1;
+    }
 }
 
 void mzt_ctx_menu_begin(mzt_ui *ui, float ax, float ay) {
@@ -4327,6 +4398,7 @@ void mzt_ctx_menu_add_item(mzt_ui *ui, const char *label, const char *shortcut,
     if (ui == NULL || ui->ctx_menu.count >= MZT_CTX_MAX_ITEMS || label == NULL) return;
     mzt_ctx_item *it = &ui->ctx_menu.items[ui->ctx_menu.count++];
     memset(it, 0, sizeof(*it));
+    it->submenu_idx = -1;
     cat_copy(it->label, sizeof(it->label), label);
     if (shortcut != NULL) cat_copy(it->shortcut, sizeof(it->shortcut), shortcut);
     it->action_id = action_id;
@@ -4339,6 +4411,7 @@ void mzt_ctx_menu_add_check(mzt_ui *ui, const char *label, bool checked,
     if (ui == NULL || ui->ctx_menu.count >= MZT_CTX_MAX_ITEMS || label == NULL) return;
     mzt_ctx_item *it = &ui->ctx_menu.items[ui->ctx_menu.count++];
     memset(it, 0, sizeof(*it));
+    it->submenu_idx = -1;
     cat_copy(it->label, sizeof(it->label), label);
     it->is_check = true;
     it->checked = checked;
@@ -4351,6 +4424,7 @@ void mzt_ctx_menu_add_header(mzt_ui *ui, const char *label) {
     if (ui == NULL || ui->ctx_menu.count >= MZT_CTX_MAX_ITEMS || label == NULL) return;
     mzt_ctx_item *it = &ui->ctx_menu.items[ui->ctx_menu.count++];
     memset(it, 0, sizeof(*it));
+    it->submenu_idx = -1;
     cat_copy(it->label, sizeof(it->label), label);
     it->is_header = true;
     it->disabled = true;
@@ -4361,20 +4435,149 @@ void mzt_ctx_menu_add_sep(mzt_ui *ui) {
     if (ui->ctx_menu.count == 0 || ui->ctx_menu.items[ui->ctx_menu.count - 1].is_sep) return;
     mzt_ctx_item *it = &ui->ctx_menu.items[ui->ctx_menu.count++];
     memset(it, 0, sizeof(*it));
+    it->submenu_idx = -1;
     it->is_sep = true;
+}
+
+int mzt_ctx_add_submenu(mzt_ui *ui, const char *label) {
+    if (ui == NULL || label == NULL ||
+        ui->ctx_menu.count >= MZT_CTX_MAX_ITEMS ||
+        ui->ctx_menu.submenu_count >= MZT_CTX_MAX_SUBMENUS) {
+        return -1;
+    }
+    int sidx = ui->ctx_menu.submenu_count++;
+    mzt_ctx_submenu *sub = &ui->ctx_menu.submenus[sidx];
+    memset(sub, 0, sizeof(*sub));
+    sub->hover_idx = -1;
+    mzt_ctx_item *it = &ui->ctx_menu.items[ui->ctx_menu.count++];
+    memset(it, 0, sizeof(*it));
+    cat_copy(it->label, sizeof(it->label), label);
+    it->has_submenu = true;
+    it->submenu_idx = sidx;
+    return sidx;
+}
+
+void mzt_ctx_sub_add_item(mzt_ui *ui, int sub_idx, const char *label, const char *shortcut,
+                          int action_id, int arg_int, const char *arg_str) {
+    if (ui == NULL || label == NULL || sub_idx < 0 || sub_idx >= ui->ctx_menu.submenu_count) return;
+    mzt_ctx_submenu *sub = &ui->ctx_menu.submenus[sub_idx];
+    if (sub->count >= MZT_CTX_SUB_MAX_ITEMS) return;
+    mzt_ctx_item *it = &sub->items[sub->count++];
+    memset(it, 0, sizeof(*it));
+    it->submenu_idx = -1;
+    cat_copy(it->label, sizeof(it->label), label);
+    if (shortcut != NULL) cat_copy(it->shortcut, sizeof(it->shortcut), shortcut);
+    it->action_id = action_id;
+    it->arg_int = arg_int;
+    if (arg_str != NULL) cat_copy(it->arg_str, sizeof(it->arg_str), arg_str);
+}
+
+void mzt_ctx_sub_add_check(mzt_ui *ui, int sub_idx, const char *label, bool checked,
+                           int action_id, int arg_int, const char *arg_str) {
+    if (ui == NULL || label == NULL || sub_idx < 0 || sub_idx >= ui->ctx_menu.submenu_count) return;
+    mzt_ctx_submenu *sub = &ui->ctx_menu.submenus[sub_idx];
+    if (sub->count >= MZT_CTX_SUB_MAX_ITEMS) return;
+    mzt_ctx_item *it = &sub->items[sub->count++];
+    memset(it, 0, sizeof(*it));
+    it->submenu_idx = -1;
+    cat_copy(it->label, sizeof(it->label), label);
+    it->is_check = true;
+    it->checked = checked;
+    it->action_id = action_id;
+    it->arg_int = arg_int;
+    if (arg_str != NULL) cat_copy(it->arg_str, sizeof(it->arg_str), arg_str);
+}
+
+void mzt_ctx_sub_add_header(mzt_ui *ui, int sub_idx, const char *label) {
+    if (ui == NULL || label == NULL || sub_idx < 0 || sub_idx >= ui->ctx_menu.submenu_count) return;
+    mzt_ctx_submenu *sub = &ui->ctx_menu.submenus[sub_idx];
+    if (sub->count >= MZT_CTX_SUB_MAX_ITEMS) return;
+    mzt_ctx_item *it = &sub->items[sub->count++];
+    memset(it, 0, sizeof(*it));
+    it->submenu_idx = -1;
+    cat_copy(it->label, sizeof(it->label), label);
+    it->is_header = true;
+    it->disabled = true;
+}
+
+void mzt_ctx_sub_add_sep(mzt_ui *ui, int sub_idx) {
+    if (ui == NULL || sub_idx < 0 || sub_idx >= ui->ctx_menu.submenu_count) return;
+    mzt_ctx_submenu *sub = &ui->ctx_menu.submenus[sub_idx];
+    if (sub->count >= MZT_CTX_SUB_MAX_ITEMS) return;
+    if (sub->count == 0 || sub->items[sub->count - 1].is_sep) return;
+    mzt_ctx_item *it = &sub->items[sub->count++];
+    memset(it, 0, sizeof(*it));
+    it->submenu_idx = -1;
+    it->is_sep = true;
+}
+
+static bool ctx_in_submenu_corridor(const mzt_ctx_menu *ctx, const mzt_ctx_submenu *sub,
+                                    float mx, float my, double now_ms) {
+    if (ctx == NULL || sub == NULL || !sub->rect.visible) return false;
+    if (now_ms >= ctx->sub_grace_until_ms) return false;
+    float ox = ctx->sub_grace_origin_x;
+    float oy = ctx->sub_grace_origin_y;
+    float edge_x = sub->flipped_left ? (sub->rect.x + sub->rect.w) : sub->rect.x;
+    if (!sub->flipped_left) {
+        if (edge_x <= ox + 1.0f || mx <= ox + 1.0f || mx > edge_x + 4.0f) return false;
+    } else {
+        if (edge_x >= ox - 1.0f || mx >= ox - 1.0f || mx < edge_x - 4.0f) return false;
+    }
+    float t = (mx - ox) / (edge_x - ox);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float y_top = oy + t * (sub->rect.y - oy) - 4.0f;
+    float y_bot = oy + t * (sub->rect.y + sub->rect.h - oy) + 4.0f;
+    if (y_top > y_bot) {
+        float tmp = y_top;
+        y_top = y_bot;
+        y_bot = tmp;
+    }
+    return my >= y_top && my <= y_bot;
 }
 
 void mzt_ctx_menu_update_hover(mzt_ui *ui, float mx, float my) {
     if (ui == NULL || !ui->ctx_menu.open || !ui->ctx_menu.rect.visible) return;
-    if (!mzt_point_in_popup(mx, my, &ui->ctx_menu.rect)) {
-        ui->ctx_menu.hover_idx = -1;
+    mzt_ctx_menu *ctx = &ui->ctx_menu;
+    double now_ms = mzt_now_ms();
+    mzt_ctx_submenu *active_sub = mzt_ctx_active_submenu(ui, NULL);
+
+    /* 1. Pointer inside the currently open child submenu takes priority. */
+    if (active_sub != NULL && active_sub->rect.visible &&
+        mzt_point_in_popup(mx, my, &active_sub->rect)) {
+        ctx->sub_grace_until_ms = 0.0;
+        ctx->hover_idx = ctx->open_submenu_parent;
+        ctx->focus_in_submenu = false;
+        float sx = active_sub->rect.x;
+        float sw = active_sub->rect.w;
+        float cy = active_sub->rect.y + 4.0f - (float)ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT_SUB].y;
+        for (int i = 0; i < active_sub->count; ++i) {
+            const mzt_ctx_item *it = &active_sub->items[i];
+            if (it->is_sep) { cy += 9.0f; continue; }
+            if (it->is_header) { cy += 20.0f; continue; }
+            gishur_box ib = {sx + 4.0f, cy, sw - 8.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+            if (mzt_point_in_box(mx, my, &ib)) {
+                if (!it->disabled) active_sub->hover_idx = i;
+                return;
+            }
+            cy += 24.0f;
+        }
         return;
     }
-    float px = ui->ctx_menu.rect.x;
-    float max_w = ui->ctx_menu.rect.w;
-    float cy = ui->ctx_menu.rect.y + 4.0f - (float)ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT].y;
-    for (int i = 0; i < ui->ctx_menu.count; ++i) {
-        const mzt_ctx_item *it = &ui->ctx_menu.items[i];
+
+    /* 2. Pointer outside parent menu rect clears hover. */
+    if (!mzt_point_in_popup(mx, my, &ctx->rect)) {
+        ctx->hover_idx = -1;
+        if (active_sub != NULL) active_sub->hover_idx = -1;
+        return;
+    }
+
+    /* 3. Pointer inside parent menu rect. */
+    float px = ctx->rect.x;
+    float max_w = ctx->rect.w;
+    float cy = ctx->rect.y + 4.0f - (float)ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT].y;
+    for (int i = 0; i < ctx->count; ++i) {
+        const mzt_ctx_item *it = &ctx->items[i];
         if (it->is_sep) {
             cy += 9.0f;
             continue;
@@ -4385,8 +4588,31 @@ void mzt_ctx_menu_update_hover(mzt_ui *ui, float mx, float my) {
         }
         gishur_box ib = {px + 4.0f, cy, max_w - 8.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
         if (mzt_point_in_box(mx, my, &ib)) {
-            if (!it->disabled) {
-                ui->ctx_menu.hover_idx = i;
+            if (it->disabled) return;
+            if (i == ctx->open_submenu_parent) {
+                ctx->hover_idx = i;
+                ctx->focus_in_submenu = false;
+                if (active_sub != NULL) active_sub->hover_idx = -1;
+                ctx->sub_grace_origin_x = mx;
+                ctx->sub_grace_origin_y = my;
+                ctx->sub_grace_until_ms = now_ms + 260.0;
+                return;
+            }
+            if (active_sub != NULL && ctx_in_submenu_corridor(ctx, active_sub, mx, my, now_ms)) {
+                return;
+            }
+            ctx->hover_idx = i;
+            ctx->focus_in_submenu = false;
+            if (it->has_submenu) {
+                if (ctx->open_submenu_parent != i) {
+                    mzt_ctx_sub_close(ui);
+                    ctx->open_submenu_parent = i;
+                }
+                ctx->sub_grace_origin_x = mx;
+                ctx->sub_grace_origin_y = my;
+                ctx->sub_grace_until_ms = now_ms + 260.0;
+            } else {
+                mzt_ctx_sub_close(ui);
             }
             return;
         }

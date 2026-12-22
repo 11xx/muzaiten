@@ -1212,14 +1212,16 @@ static void menus(mzt_access *a, const char *root, uint64_t owner) {
                 label = e->label;
             }
         } else if (owner == MZT_OVERLAY_CONTEXT) {
-            if (i >= u->ctx_menu.count) return;
+            if (i >= u->ctx_menu.count) break;
             const mzt_ctx_item *e = &u->ctx_menu.items[i];
             if (e->is_sep || e->is_header) { y += e->is_sep ? 9 : 20; continue; }
-            focus = u->context_keyboard && u->ctx_menu.hover_idx == i;
-            id = format(a, "menu/context[%d,%d]", e->action_id, e->arg_int);
+            focus = u->context_keyboard && !u->ctx_menu.focus_in_submenu && u->ctx_menu.hover_idx == i;
+            id = e->has_submenu ? format(a, "menu/context-sub[%d]", e->submenu_idx)
+                                : format(a, "menu/context[%d,%d]", e->action_id, e->arg_int);
             label = e->label;
             if (e->disabled) flags = 0;
             if (e->is_check) flags |= CHECKED(e->checked);
+            if (e->has_submenu && u->ctx_menu.open_submenu_parent == i) flags |= SELECTED(true);
         } else if (owner == MZT_OVERLAY_COMPACT_MENU) {
             if (i >= 10) return;
             label = MZT_MENU_ITEMS[i];
@@ -1315,6 +1317,30 @@ static void menus(mzt_access *a, const char *root, uint64_t owner) {
         }
         node(a, p, line(vp, y, height), id, "menuitem", label, "", flags | (focus ? FOCUSED : 0), ACT);
         y += height;
+    }
+    if (owner == MZT_OVERLAY_CONTEXT && p) {
+        int sub_idx = -1;
+        const mzt_ctx_submenu *sub = mzt_ctx_active_submenu_const(u, &sub_idx);
+        if (sub != NULL && sub->rect.visible && sub->count > 0) {
+            const char *sub_name = (u->ctx_menu.open_submenu_parent >= 0 &&
+                                    u->ctx_menu.open_submenu_parent < u->ctx_menu.count)
+                ? u->ctx_menu.items[u->ctx_menu.open_submenu_parent].label : "Submenu";
+            gishur_box svp = popup(sub->rect);
+            const char *sp = node(a, root, svp, format(a, "menu/popup[%" PRIu64 ",sub,%d]", owner, sub_idx),
+                                  "menu", sub_name, "", ENABLED | MODAL, SCROLL);
+            float sy = svp.y + 4.0f - (float)u->popup_scroll[MZT_POPUP_SCROLL_CONTEXT_SUB].y;
+            for (int j = 0; sp && j < sub->count && sy < svp.y + svp.height; ++j) {
+                const mzt_ctx_item *ce = &sub->items[j];
+                if (ce->is_sep || ce->is_header) { sy += ce->is_sep ? 9.0f : 20.0f; continue; }
+                bool cfocus = u->context_keyboard && u->ctx_menu.focus_in_submenu && sub->hover_idx == j;
+                uint32_t cflags = ce->disabled ? 0U : ENABLED;
+                if (ce->is_check) cflags |= CHECKED(ce->checked);
+                const char *cid = format(a, "menu/context[%d,%d]", ce->action_id, ce->arg_int);
+                node(a, sp, line(svp, sy, 24.0f), cid, "menuitem", ce->label, "",
+                     cflags | (cfocus ? FOCUSED : 0), ACT);
+                sy += 24.0f;
+            }
+        }
     }
 }
 

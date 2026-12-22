@@ -4347,6 +4347,9 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
 static void emit_context_menu(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) {
     const char *hints[MZT_CTX_MAX_ITEMS] = {0};
     ui->ctx_menu.rect.visible = false;
+    for (int s = 0; s < MZT_CTX_MAX_SUBMENUS; ++s) {
+        ui->ctx_menu.submenus[s].rect.visible = false;
+    }
     if (!ui->ctx_menu.open || ui->ctx_menu.count <= 0) return;
 
     const mzt_theme *th = ui->theme;
@@ -4364,8 +4367,9 @@ static void emit_context_menu(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
             total_h += 20.0f;
         } else {
             float lw = mzt_measure_text_w(ui, it->label, STYLE_SMALL_MEDIUM);
-            hints[i] = mzt_context_key_hint(ui, ipc, it);
-            float sw = hints[i] ? (mzt_measure_text_w(ui, hints[i], STYLE_CAPTION) + 22.0f) : 14.0f;
+            hints[i] = it->has_submenu ? NULL : mzt_context_key_hint(ui, ipc, it);
+            float sw = it->has_submenu ? 24.0f
+                : (hints[i] ? (mzt_measure_text_w(ui, hints[i], STYLE_CAPTION) + 22.0f) : 14.0f);
             float need = 32.0f + lw + sw + 14.0f;
             if (need > max_w) max_w = need;
             total_h += 24.0f;
@@ -4403,11 +4407,15 @@ static void emit_context_menu(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
     mzt_emit_fill(ui, ID_ROOT, &pb, 6.0f, th->popup_bg, 0U);
     mzt_emit_border(ui, ID_ROOT, &pb, 6.0f, 1.0f, th->border_subtle, 0U);
     uint16_t pclip = mzt_push_clip(ui, &pb);
-    if (ui->context_keyboard && ui->ctx_menu.hover_idx >= 0) {
+    if (ui->context_keyboard && !ui->ctx_menu.focus_in_submenu && ui->ctx_menu.hover_idx >= 0) {
         mzt_popup_scroll *scroll = &ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT];
         scroll->y = mzt_menu_reveal(scroll->y, selected_y, 24.0, total_h);
     }
     float content_y = py - popup_scroll_offset(ui, MZT_POPUP_SCROLL_CONTEXT, content_h, total_h);
+
+    mzt_ctx_submenu *active_sub = mzt_ctx_active_submenu(ui, NULL);
+    bool child_active = active_sub != NULL && (ui->ctx_menu.focus_in_submenu || active_sub->hover_idx >= 0);
+    float open_sub_row_y = py + 4.0f;
 
     float cy = content_y + 4.0f;
     for (int i = 0; i < ui->ctx_menu.count; ++i) {
@@ -4423,10 +4431,16 @@ static void emit_context_menu(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
             cy += 20.0f;
             continue;
         }
+        if (i == ui->ctx_menu.open_submenu_parent) {
+            open_sub_row_y = cy;
+        }
         gishur_box ib = {px + 4.0f, cy, max_w - 8.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        bool hov = !it->disabled && (ui->ctx_menu.hover_idx == i);
+        bool is_open_parent = it->has_submenu && (ui->ctx_menu.open_submenu_parent == i);
+        bool hov = !it->disabled && (ui->ctx_menu.hover_idx == i) && !(is_open_parent && child_active);
         if (hov) {
             mzt_emit_fill(ui, ID_ROOT, &ib, 4.0f, th->accent, pclip);
+        } else if (is_open_parent && !it->disabled) {
+            mzt_emit_fill(ui, ID_ROOT, &ib, 4.0f, th->row_selected, pclip);
         }
         uint32_t fg = it->disabled ? th->text_muted : (hov ? th->text_on_accent : th->text_primary);
         uint32_t fg_hint = hov ? MZT_RGBA(255, 255, 255, 200) : th->text_muted;
@@ -4445,16 +4459,124 @@ static void emit_context_menu(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
             }
         }
 
-        float right_reserve = hints[i] ? mzt_measure_text_w(ui, hints[i], STYLE_CAPTION) + 16.0f : 8.0f;
+        float right_reserve = it->has_submenu ? 22.0f
+            : (hints[i] ? mzt_measure_text_w(ui, hints[i], STYLE_CAPTION) + 16.0f : 8.0f);
         gishur_box lb = {ib.x + 26.0f, ib.y, ib.width - 26.0f - right_reserve, ib.height,
                          gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, ID_ROOT, &lb, it->label, STYLE_SMALL_MEDIUM, fg, false, false, pclip);
-        if (hints[i]) {
+        if (it->has_submenu) {
+            mzt_emit_image_xywh(ui, ID_ROOT, MZT_IMG_CHEVRON_RIGHT,
+                                ib.x + ib.width - 16.0f, floorf(ib.y + (ib.height - 12.0f) * 0.5f),
+                                12.0f, 12.0f, 0.0f, fg_hint, pclip);
+        } else if (hints[i]) {
             gishur_box sb = {ib.x + ib.width - right_reserve, ib.y, right_reserve - 6.0f, ib.height,
                              gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, ID_ROOT, &sb, hints[i], STYLE_CAPTION, fg_hint, false, true, pclip);
         }
         cy += 24.0f;
+    }
+
+    /* Cascading child submenu */
+    if (active_sub != NULL && active_sub->count > 0) {
+        const char *sub_hints[MZT_CTX_SUB_MAX_ITEMS] = {0};
+        float sub_w = 168.0f;
+        float sub_h = 8.0f;
+        float sub_sel_y = 0.0f;
+        for (int i = 0; i < active_sub->count; ++i) {
+            if (active_sub->hover_idx == i) sub_sel_y = sub_h - 8.0f;
+            const mzt_ctx_item *sit = &active_sub->items[i];
+            if (sit->is_sep) {
+                sub_h += 9.0f;
+            } else if (sit->is_header) {
+                float lw = mzt_measure_text_w(ui, sit->label, STYLE_CAPTION_BOLD) + 28.0f;
+                if (lw > sub_w) sub_w = lw;
+                sub_h += 20.0f;
+            } else {
+                float lw = mzt_measure_text_w(ui, sit->label, STYLE_SMALL_MEDIUM);
+                sub_hints[i] = sit->shortcut[0] ? sit->shortcut : mzt_context_key_hint(ui, ipc, sit);
+                float sw = sub_hints[i] ? (mzt_measure_text_w(ui, sub_hints[i], STYLE_CAPTION) + 22.0f) : 14.0f;
+                float need = 32.0f + lw + sw + 14.0f;
+                if (need > sub_w) sub_w = need;
+                sub_h += 24.0f;
+            }
+        }
+        float sub_content_h = sub_h;
+        if (sub_w > vw - 16.0f) sub_w = vw - 16.0f;
+        float sx = px + max_w - 2.0f;
+        bool flipped_left = false;
+        if (sx + sub_w > vw - 4.0f) {
+            float left_x = px - sub_w + 2.0f;
+            if (left_x >= 4.0f || px > vw - (px + max_w)) {
+                sx = left_x;
+                flipped_left = true;
+            }
+        }
+        if (sx < 4.0f) sx = 4.0f;
+        if (sx + sub_w > vw - 4.0f) sx = fmaxf(4.0f, vw - sub_w - 4.0f);
+
+        sub_h = fminf(sub_h, fmaxf(1.0f, vh - 8.0f));
+        float sy = open_sub_row_y - 4.0f;
+        if (sy + sub_h > vh - 4.0f) sy = vh - sub_h - 4.0f;
+        if (sy < 4.0f) sy = 4.0f;
+
+        active_sub->flipped_left = flipped_left;
+        active_sub->rect = (mzt_popup_rect){sx, sy, sub_w, sub_h, true};
+        gishur_box sb_box = {sx, sy, sub_w, sub_h, gishur_attach_idx_invalid(), 0U};
+
+        mzt_emit_shadow(ui, ID_ROOT, &sb_box, 6.0f, 16.0f, 4.0f, th->shadow_soft, 0U);
+        mzt_emit_fill(ui, ID_ROOT, &sb_box, 6.0f, th->popup_bg, 0U);
+        mzt_emit_border(ui, ID_ROOT, &sb_box, 6.0f, 1.0f, th->border_subtle, 0U);
+        uint16_t sclip = mzt_push_clip(ui, &sb_box);
+        if (ui->context_keyboard && ui->ctx_menu.focus_in_submenu && active_sub->hover_idx >= 0) {
+            mzt_popup_scroll *sscroll = &ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT_SUB];
+            sscroll->y = mzt_menu_reveal(sscroll->y, sub_sel_y, 24.0, sub_h);
+        }
+        float sub_content_y = sy - popup_scroll_offset(ui, MZT_POPUP_SCROLL_CONTEXT_SUB, sub_content_h, sub_h);
+        float scy = sub_content_y + 4.0f;
+        for (int i = 0; i < active_sub->count; ++i) {
+            const mzt_ctx_item *sit = &active_sub->items[i];
+            if (sit->is_sep) {
+                mzt_emit_fill_xywh(ui, ID_ROOT, sx + 6.0f, scy + 4.0f, sub_w - 12.0f, 1.0f, 0.0f, th->hairline_dark, sclip);
+                scy += 9.0f;
+                continue;
+            }
+            if (sit->is_header) {
+                gishur_box hb = {sx + 12.0f, scy, sub_w - 24.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_ROOT, &hb, sit->label, STYLE_CAPTION_BOLD, th->text_muted, false, false, sclip);
+                scy += 20.0f;
+                continue;
+            }
+            gishur_box ib = {sx + 4.0f, scy, sub_w - 8.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+            bool shov = !sit->disabled && (active_sub->hover_idx == i);
+            if (shov) {
+                mzt_emit_fill(ui, ID_ROOT, &ib, 4.0f, th->accent, sclip);
+            }
+            uint32_t fg = sit->disabled ? th->text_muted : (shov ? th->text_on_accent : th->text_primary);
+            uint32_t fg_hint = shov ? MZT_RGBA(255, 255, 255, 200) : th->text_muted;
+            if (sit->is_check) {
+                float csz = 13.0f;
+                float cx = ib.x + 6.0f;
+                float cby = floorf(ib.y + (ib.height - csz) * 0.5f);
+                mzt_emit_fill_xywh(ui, ID_ROOT, cx, cby, csz, csz, 3.0f,
+                                   sit->checked ? (shov ? th->text_on_accent : th->accent) : th->input_bg, sclip);
+                mzt_emit_border_xywh(ui, ID_ROOT, cx, cby, csz, csz, 3.0f, 1.0f,
+                                     sit->checked ? (shov ? th->text_on_accent : th->accent) : th->btn_border, sclip);
+                if (sit->checked) {
+                    mzt_emit_image_xywh(ui, ID_ROOT, MZT_IMG_CHECK, cx + 1.0f, cby + 1.0f,
+                                        11.0f, 11.0f, 0.0f, shov ? th->accent : th->text_on_accent, sclip);
+                }
+            }
+            float right_reserve = sub_hints[i] ? mzt_measure_text_w(ui, sub_hints[i], STYLE_CAPTION) + 16.0f : 8.0f;
+            gishur_box lb = {ib.x + 26.0f, ib.y, ib.width - 26.0f - right_reserve, ib.height,
+                             gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, ID_ROOT, &lb, sit->label, STYLE_SMALL_MEDIUM, fg, false, false, sclip);
+            if (sub_hints[i]) {
+                gishur_box shb = {ib.x + ib.width - right_reserve, ib.y, right_reserve - 6.0f, ib.height,
+                                  gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_ROOT, &shb, sub_hints[i], STYLE_CAPTION, fg_hint, false, true, sclip);
+            }
+            scy += 24.0f;
+        }
     }
 }
 

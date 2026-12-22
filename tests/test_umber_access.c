@@ -498,6 +498,497 @@ static void extensions_chrome_access(void) {
     ui->system_reduced_motion = false;
 }
 
+static int ctx_find_label(const char *label) {
+    for (int i = 0; i < ui->ctx_menu.count; ++i) {
+        if (!ui->ctx_menu.items[i].is_sep && !ui->ctx_menu.items[i].is_header &&
+            strcmp(ui->ctx_menu.items[i].label, label) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int ctx_sub_find_label(int sub_idx, const char *label) {
+    assert(sub_idx >= 0 && sub_idx < ui->ctx_menu.submenu_count);
+    const mzt_ctx_submenu *sub = &ui->ctx_menu.submenus[sub_idx];
+    for (int i = 0; i < sub->count; ++i) {
+        if (!sub->items[i].is_sep && !sub->items[i].is_header &&
+            strcmp(sub->items[i].label, label) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void assert_full_rating_submenu(int parent_idx, bool expect_review_files) {
+    assert(parent_idx >= 0 && parent_idx < ui->ctx_menu.count);
+    assert(ui->ctx_menu.items[parent_idx].has_submenu);
+    int sub = ui->ctx_menu.items[parent_idx].submenu_idx;
+    assert(ctx_sub_find_label(sub, "Clear rating") >= 0);
+    assert(ctx_sub_find_label(sub, "1 star") >= 0);
+    assert(ctx_sub_find_label(sub, "2 stars") >= 0);
+    assert(ctx_sub_find_label(sub, "3 stars") >= 0);
+    assert(ctx_sub_find_label(sub, "4 stars") >= 0);
+    assert(ctx_sub_find_label(sub, "5 stars") >= 0);
+    assert(ctx_sub_find_label(sub, "Like") >= 0);
+    assert(ctx_sub_find_label(sub, "Dislike") >= 0);
+    assert(ctx_sub_find_label(sub, "Clear preference") >= 0);
+    if (expect_review_files) {
+        assert(ctx_sub_find_label(sub, "Review file ratings...") >= 0);
+    }
+}
+
+static void submenus_and_context_menus(mzt_ipc *ipc) {
+    SDL_Event ev;
+    gishur_box b = {0};
+
+    /* 1. Cascading submenu engine: hover open, safe corridor, sibling close,
+     * viewport flip, keyboard navigation, click handling, and accessibility. */
+    mzt_ctx_menu_begin(ui, 100.0f, 100.0f);
+    mzt_ctx_menu_add_item(ui, "Play", NULL, 10, 0, NULL);
+    int rsub = mzt_ctx_add_submenu(ui, "Rating");
+    assert(rsub == 0);
+    mzt_ctx_sub_add_item(ui, rsub, "Clear rating", NULL, 20, 0, NULL);
+    mzt_ctx_sub_add_item(ui, rsub, "1 star", NULL, 21, 20, NULL);
+    mzt_ctx_sub_add_item(ui, rsub, "5 stars", NULL, 21, 100, NULL);
+    mzt_ctx_menu_add_item(ui, "Properties...", NULL, 30, 0, NULL);
+    build_sized(800, 600);
+    assert(ui->ctx_menu.rect.visible);
+    assert(ui->ctx_menu.open_submenu_parent == -1);
+    assert(get("menu/context-sub[0]") != NULL);
+    assert(find("menu/context[21,100]") == NULL);
+
+    /* Hovering the submenu trigger opens its child submenu on the right. */
+    float p_cx = ui->ctx_menu.rect.x + 24.0f;
+    float row1_y = ui->ctx_menu.rect.y + 4.0f + 24.0f + 12.0f;
+    float row2_y = ui->ctx_menu.rect.y + 4.0f + 48.0f + 12.0f;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_EVENT_MOUSE_MOTION;
+    ev.motion.x = p_cx;
+    ev.motion.y = row1_y;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(ui->ctx_menu.open_submenu_parent == 1);
+    build_sized(800, 600);
+    const mzt_ctx_submenu *sub = &ui->ctx_menu.submenus[rsub];
+    assert(sub->rect.visible && !sub->flipped_left);
+    assert(sub->rect.x >= ui->ctx_menu.rect.x + ui->ctx_menu.rect.w - 3.0f);
+    assert(get("menu/context[21,100]") != NULL);
+
+    /* Diagonal movement toward the open child stays in the safe corridor. */
+    ev.motion.x = ui->ctx_menu.rect.x + ui->ctx_menu.rect.w * 0.65f;
+    ev.motion.y = row2_y;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(ui->ctx_menu.open_submenu_parent == 1);
+
+    /* Moving into the child submenu highlights the child item and keeps it open. */
+    ev.motion.x = sub->rect.x + 20.0f;
+    ev.motion.y = sub->rect.y + 4.0f + 48.0f + 12.0f;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(ui->ctx_menu.open_submenu_parent == 1 && sub->hover_idx == 2);
+
+    /* Moving straight back onto a non-submenu sibling row closes the child submenu. */
+    ev.motion.x = p_cx;
+    ev.motion.y = row2_y;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(ui->ctx_menu.open_submenu_parent == -1 && ui->ctx_menu.hover_idx == 2);
+
+    /* Clicking the submenu trigger opens/keeps open the submenu without closing the menu. */
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    ev.button.button = SDL_BUTTON_LEFT;
+    ev.button.down = true;
+    ev.button.clicks = 1;
+    ev.button.x = p_cx;
+    ev.button.y = row1_y;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(ui->ctx_menu.open && ui->ctx_menu.open_submenu_parent == 1);
+
+    /* Clicking outside both parent and child closes the whole menu. */
+    ev.button.x = 8.0f;
+    ev.button.y = 8.0f;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(!ui->ctx_menu.open);
+
+    /* Near the right edge of the viewport, the cascading submenu flips left. */
+    mzt_ctx_menu_begin(ui, 760.0f, 100.0f);
+    mzt_ctx_menu_add_item(ui, "Play", NULL, 10, 0, NULL);
+    rsub = mzt_ctx_add_submenu(ui, "Rating");
+    mzt_ctx_sub_add_item(ui, rsub, "Clear rating", NULL, 20, 0, NULL);
+    mzt_ctx_sub_add_item(ui, rsub, "1 star", NULL, 21, 20, NULL);
+    mzt_ctx_sub_add_item(ui, rsub, "5 stars", NULL, 21, 100, NULL);
+    mzt_ctx_menu_add_item(ui, "Properties...", NULL, 30, 0, NULL);
+    ui->ctx_menu.open_submenu_parent = 1;
+    build_sized(800, 600);
+    sub = &ui->ctx_menu.submenus[rsub];
+    assert(sub->rect.visible && sub->flipped_left);
+    assert(sub->rect.x >= 4.0f && sub->rect.x + sub->rect.w <= ui->ctx_menu.rect.x + 3.0f);
+
+    /* Keyboard navigation: Right/Enter opens and focuses child, Up/Down moves in active level,
+     * Left returns to parent, Escape closes child first then whole menu. */
+    mzt_ctx_sub_close(ui);
+    ui->ctx_menu.hover_idx = 0;
+    ui->context_keyboard = true;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_EVENT_KEY_DOWN;
+    ev.key.down = true;
+    ev.key.key = SDLK_DOWN;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(ui->ctx_menu.hover_idx == 1 && ui->ctx_menu.open_submenu_parent == -1);
+
+    ev.key.key = SDLK_RIGHT;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(ui->ctx_menu.open_submenu_parent == 1 && ui->ctx_menu.focus_in_submenu && sub->hover_idx == 0);
+    build_sized(800, 600);
+    assert(get("menu/context[20,0]")->flags & USH_ACCESS_FOCUSED);
+    assert(!(get("menu/context-sub[0]")->flags & USH_ACCESS_FOCUSED));
+
+    ev.key.key = SDLK_DOWN;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(ui->ctx_menu.focus_in_submenu && sub->hover_idx == 1);
+
+    ev.key.key = SDLK_LEFT;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(ui->ctx_menu.open && ui->ctx_menu.open_submenu_parent == -1 &&
+           !ui->ctx_menu.focus_in_submenu && ui->ctx_menu.hover_idx == 1);
+
+    ev.key.key = SDLK_RETURN;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(ui->ctx_menu.open && ui->ctx_menu.open_submenu_parent == 1 &&
+           ui->ctx_menu.focus_in_submenu && sub->hover_idx == 0);
+
+    ev.key.key = SDLK_ESCAPE;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(ui->ctx_menu.open && ui->ctx_menu.open_submenu_parent == -1 && ui->ctx_menu.hover_idx == 1);
+
+    ev.key.key = SDLK_ESCAPE;
+    assert(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+    assert(!ui->ctx_menu.open);
+
+    /* 2. Pin #21: Main Queue has Play Next, Rating submenu, and Properties... */
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    build_sized(1280, 800);
+    assert(mzt_ui_find_node_box(ui, ID_ROW_BASE + 16U, &b));
+    assert(mzt_ui_open_context_menu_at(ui, b.x + 20.0f, b.y + b.height * 0.5f, state));
+    assert(ui->ctx_menu.open && !ui->ctx_menu.rs_queue);
+    assert(ctx_find_label("Play") == 0);
+    int q_pn = ctx_find_label("Play Next");
+    int q_props = ctx_find_label("Properties...");
+    int q_rate = ctx_find_label("Rating");
+    assert(q_pn == 1 && q_props > q_pn);
+    assert_full_rating_submenu(q_rate, false);
+    assert(mzt_ui_invoke_ctx_action(ui, q_props, ipc, NULL));
+    assert(!ui->ctx_menu.open && ui->dlg.active == MZT_DLG_TRACK_PROPERTIES);
+    mzt_dialogs_close(ui, NULL);
+
+    /* Clicking a child item in a real Rating submenu executes the rating action and closes the menu. */
+    assert(mzt_ui_open_context_menu_at(ui, b.x + 20.0f, b.y + b.height * 0.5f, state));
+    q_rate = ctx_find_label("Rating");
+    assert(mzt_ui_invoke_ctx_action(ui, q_rate, ipc, NULL));
+    assert(ui->ctx_menu.open && ui->ctx_menu.open_submenu_parent == q_rate);
+    build_sized(1280, 800);
+    int q_sub = ui->ctx_menu.items[q_rate].submenu_idx;
+    int star5 = ctx_sub_find_label(q_sub, "5 stars");
+    assert(star5 >= 0);
+    assert(mzt_ui_invoke_ctx_sub_action(ui, q_sub, star5, ipc, NULL));
+    assert(!ui->ctx_menu.open);
+
+    /* 3. Pin #22: Play (replace queue) positioned right above Start Radio (NOT position #2). */
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    ui->library_music_explorer = false;
+    build_sized(1280, 800);
+    /* Library Albums */
+    assert(mzt_ui_find_node_box(ui, ID_ALBUM_TILE_BASE, &b));
+    assert(mzt_ui_open_context_menu_at(ui, b.x + 20.0f, b.y + 20.0f, state));
+    int alb_play = ctx_find_label("Play Album");
+    int alb_pn = ctx_find_label("Play Next");
+    int alb_aq = ctx_find_label("Add to Queue");
+    int alb_rep = ctx_find_label("Play Album (replace queue)");
+    int alb_rad = ctx_find_label("Start Radio from Album");
+    assert(alb_play == 0 && alb_pn == 1 && alb_aq == 2);
+    assert(alb_rep > 2 && ui->ctx_menu.items[alb_rep - 1].is_sep && alb_rep + 1 == alb_rad);
+    mzt_ctx_menu_close(ui);
+
+    /* Library Tracks */
+    assert(mzt_ui_find_node_box(ui, ID_ROW_BASE, &b));
+    assert(mzt_ui_open_context_menu_at(ui, b.x + 20.0f, b.y + b.height * 0.5f, state));
+    int trk_play = ctx_find_label("Play");
+    int trk_pn = ctx_find_label("Play Next");
+    int trk_aq = ctx_find_label("Add to Queue");
+    int trk_rep = ctx_find_label("Play (replace queue)");
+    int trk_rad = ctx_find_label("Start Radio");
+    assert(trk_play == 0 && trk_pn == 1 && trk_aq == 2);
+    assert(trk_rep > 2 && ui->ctx_menu.items[trk_rep - 1].is_sep && trk_rep + 1 == trk_rad);
+    assert_full_rating_submenu(ctx_find_label("Rating"), false);
+    mzt_ctx_menu_close(ui);
+
+    /* Playlists sidebar */
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    char saved_qplay_coll[24];
+    memcpy(saved_qplay_coll, state->queue_play_collections, sizeof(saved_qplay_coll));
+    snprintf(state->queue_play_collections, sizeof(state->queue_play_collections), "append");
+    build_sized(1280, 800);
+    assert(mzt_ui_find_node_box(ui, ID_PL_SB_ROW_BASE, &b));
+    assert(mzt_ui_open_context_menu_at(ui, b.x + 20.0f, b.y + b.height * 0.5f, state));
+    int pl_play = ctx_find_label("Play");
+    int pl_pn = ctx_find_label("Play Next");
+    int pl_aq = ctx_find_label("Add to Queue");
+    int pl_rep = ctx_find_label("Play (replace queue)");
+    assert(pl_play == 0 && pl_pn == 1 && pl_aq == 2);
+    assert(pl_rep > 2 && ui->ctx_menu.items[pl_rep - 1].is_sep);
+    mzt_ctx_menu_close(ui);
+    memcpy(state->queue_play_collections, saved_qplay_coll, sizeof(saved_qplay_coll));
+
+    /* 4. Extensions: Play (replace queue) above Start Radio + duplicate collection action suppression. */
+    {
+        mzt_ext_item ext_items[2];
+        memset(ext_items, 0, sizeof(ext_items));
+        snprintf(ext_items[0].kind, sizeof(ext_items[0].kind), "album");
+        snprintf(ext_items[0].title, sizeof(ext_items[0].title), "Sample Collection");
+        snprintf(ext_items[0].artist_key, sizeof(ext_items[0].artist_key), "artist-1");
+        snprintf(ext_items[0].release_key, sizeof(ext_items[0].release_key), "release-1");
+        snprintf(ext_items[1].kind, sizeof(ext_items[1].kind), "track");
+        snprintf(ext_items[1].title, sizeof(ext_items[1].title), "Sample Track");
+        snprintf(ext_items[1].delivering_key, sizeof(ext_items[1].delivering_key), "track-1");
+        ext_items[1].playable = true;
+        ext_items[1].deliverable = true;
+
+        mzt_ext_action_def ext_defs[6];
+        memset(ext_defs, 0, sizeof(ext_defs));
+        snprintf(ext_defs[0].id, sizeof(ext_defs[0].id), "play-collection");
+        snprintf(ext_defs[0].label, sizeof(ext_defs[0].label), "Play collection now");
+        snprintf(ext_defs[0].placement, sizeof(ext_defs[0].placement), "catalogue-item");
+        snprintf(ext_defs[1].id, sizeof(ext_defs[1].id), "play-collection-next");
+        snprintf(ext_defs[1].label, sizeof(ext_defs[1].label), "Play collection next");
+        snprintf(ext_defs[1].placement, sizeof(ext_defs[1].placement), "catalogue-item");
+        snprintf(ext_defs[2].id, sizeof(ext_defs[2].id), "enqueue-collection");
+        snprintf(ext_defs[2].label, sizeof(ext_defs[2].label), "Enqueue collection");
+        snprintf(ext_defs[2].placement, sizeof(ext_defs[2].placement), "catalogue-item");
+        snprintf(ext_defs[3].id, sizeof(ext_defs[3].id), "start-radio");
+        snprintf(ext_defs[3].label, sizeof(ext_defs[3].label), "Start collection radio");
+        snprintf(ext_defs[3].placement, sizeof(ext_defs[3].placement), "catalogue-item");
+        snprintf(ext_defs[4].id, sizeof(ext_defs[4].id), "library-add");
+        snprintf(ext_defs[4].label, sizeof(ext_defs[4].label), "Add to library");
+        snprintf(ext_defs[4].placement, sizeof(ext_defs[4].placement), "catalogue-item");
+        snprintf(ext_defs[5].id, sizeof(ext_defs[5].id), "open-in-browser");
+        snprintf(ext_defs[5].label, sizeof(ext_defs[5].label), "Open in browser");
+        snprintf(ext_defs[5].placement, sizeof(ext_defs[5].placement), "item");
+
+        mzt_ext_info ext_info;
+        memset(&ext_info, 0, sizeof(ext_info));
+        snprintf(ext_info.id, sizeof(ext_info.id), "org.example.catalogue");
+        snprintf(ext_info.name, sizeof(ext_info.name), "Example Catalogue");
+        ext_info.enabled = true;
+        ext_info.has_can_invoke_actions = true;
+        ext_info.can_invoke_actions = true;
+        ext_info.has_catalogue = true;
+        ext_info.actions = ext_defs;
+        ext_info.action_count = 6;
+
+        mzt_ext_comp_action comp_acts[2];
+        memset(comp_acts, 0, sizeof(comp_acts));
+        snprintf(comp_acts[0].label, sizeof(comp_acts[0].label), "Play collection now");
+        snprintf(comp_acts[0].action, sizeof(comp_acts[0].action), "invoke");
+        snprintf(comp_acts[0].target, sizeof(comp_acts[0].target), "play-collection");
+        comp_acts[0].action_row = 0;
+        snprintf(comp_acts[1].label, sizeof(comp_acts[1].label), "Save local copy");
+        snprintf(comp_acts[1].action, sizeof(comp_acts[1].action), "invoke");
+        snprintf(comp_acts[1].target, sizeof(comp_acts[1].target), "save-local-copy");
+        comp_acts[1].action_row = 0;
+
+        mzt_ipc_state ext_st = *state;
+        snprintf(ext_st.queue_play_items, sizeof(ext_st.queue_play_items), "append");
+        snprintf(ext_st.queue_play_collections, sizeof(ext_st.queue_play_collections), "replace");
+        snprintf(ext_st.ext_active_id, sizeof(ext_st.ext_active_id), "org.example.catalogue");
+        ext_st.extensions = &ext_info;
+        ext_st.extension_count = 1U;
+        ext_st.ext_items = ext_items;
+        ext_st.ext_item_count = 2U;
+        ext_st.ext_actions = comp_acts;
+        ext_st.ext_action_count = 2U;
+
+        mzt_open_ext_item_ctx_menu(ui, 120.0f, 120.0f, &ext_st, 0);
+        int ext_play = ctx_find_label("Play");
+        int ext_pn = ctx_find_label("Play Next");
+        int ext_aq = ctx_find_label("Add to Queue");
+        int ext_rep = ctx_find_label("Play (replace queue)");
+        int ext_rad = ctx_find_label("Start Radio");
+        assert(ext_play == 0 && ext_pn == 1 && ext_aq == 2);
+        assert(ext_rep > 2 && ui->ctx_menu.items[ext_rep - 1].is_sep && ext_rep + 1 == ext_rad);
+        assert(ctx_find_label("Play collection now") < 0);
+        assert(ctx_find_label("Play collection next") < 0);
+        assert(ctx_find_label("Enqueue collection") < 0);
+        assert(ctx_find_label("Start collection radio") < 0);
+        assert(ctx_find_label("Save local copy") >= 0);
+        assert(ctx_find_label("Add to library") >= 0);
+        assert(ctx_find_label("Open in browser") >= 0);
+        mzt_ctx_menu_close(ui);
+
+        mzt_open_ext_item_ctx_menu(ui, 120.0f, 120.0f, &ext_st, 1);
+        assert_full_rating_submenu(ctx_find_label("Rating"), false);
+        mzt_ctx_menu_close(ui);
+    }
+
+    /* 5. Files view: unified Rating submenu with full star ratings and no flat 3/4/5 items. */
+    {
+        mzt_conn_state saved_conn = state->conn;
+        int saved_proto = state->protocol_version;
+        bool saved_loaded = state->files_loaded;
+        uint64_t saved_rev = state->files_revision;
+        mzt_file_entry *saved_entries = state->files_entries;
+        size_t saved_count = state->files_entry_count;
+        char saved_mode[16];
+        char saved_dir[512];
+        memcpy(saved_mode, state->files_mode, sizeof(saved_mode));
+        memcpy(saved_dir, state->files_directory, sizeof(saved_dir));
+
+        mzt_file_entry mock_audio;
+        memset(&mock_audio, 0, sizeof(mock_audio));
+        snprintf(mock_audio.name, sizeof(mock_audio.name), "01 - Sample.flac");
+        snprintf(mock_audio.full_path, sizeof(mock_audio.full_path), "/tmp/nonexistent-sample.flac");
+        mock_audio.is_audio = true;
+
+        state->conn = MZT_CONN_CONNECTED;
+        state->protocol_version = 2;
+        state->files_loaded = true;
+        state->files_revision = 88U;
+        snprintf(state->files_mode, sizeof(state->files_mode), "library");
+        snprintf(state->files_directory, sizeof(state->files_directory), "Library/music");
+        state->files_entries = &mock_audio;
+        state->files_entry_count = 1U;
+        ui->files_freeroam = false;
+        snprintf(ui->files_current_path, sizeof(ui->files_current_path), "Library/music");
+        mzt_ui_set_view(ui, MZT_VIEW_FILES);
+        build_sized(1280, 800);
+        assert(mzt_ui_find_node_box(ui, ID_ROW_BASE, &b));
+        assert(mzt_ui_open_context_menu_at(ui, b.x + 20.0f, b.y + b.height * 0.5f, state));
+        assert(ctx_find_label("Play") == 0);
+        assert(ctx_find_label("Play Next") == 1);
+        assert(ctx_find_label("Add to Queue") == 2);
+        int f_rep = ctx_find_label("Play (replace queue)");
+        int f_rad = ctx_find_label("Start Radio");
+        assert(f_rep > 2 && ui->ctx_menu.items[f_rep - 1].is_sep && f_rep + 1 == f_rad);
+        assert(ctx_find_label("3 stars") < 0 && ctx_find_label("4 stars") < 0 && ctx_find_label("5 stars") < 0);
+        assert_full_rating_submenu(ctx_find_label("Rating"), true);
+        assert(ctx_find_label("Properties...") >= 0);
+        mzt_ctx_menu_close(ui);
+
+        state->conn = saved_conn;
+        state->protocol_version = saved_proto;
+        state->files_loaded = saved_loaded;
+        state->files_revision = saved_rev;
+        state->files_entries = saved_entries;
+        state->files_entry_count = saved_count;
+        memcpy(state->files_mode, saved_mode, sizeof(saved_mode));
+        memcpy(state->files_directory, saved_dir, sizeof(saved_dir));
+    }
+
+    /* 6. History row context menu (demo and live). */
+    mzt_ui_set_view(ui, MZT_VIEW_HISTORY);
+    ui->history_subtab = 0;
+    build_sized(1280, 800);
+    const gishur_box hvp = ui->history_view.tabs[0].viewport;
+    assert(hvp.height > 20.0f);
+    assert(mzt_ui_open_context_menu_at(ui, hvp.x + 24.0f, hvp.y + 10.0f, state));
+    assert(ctx_find_label("Play") == 0);
+    assert(ctx_find_label("Play Next") == 1);
+    assert(ctx_find_label("Add to Queue") == 2);
+    assert(ctx_find_label("Add to Playlist...") >= 0);
+    int h_rep = ctx_find_label("Play (replace queue)");
+    int h_rad = ctx_find_label("Start Radio");
+    assert(h_rep > 2 && ui->ctx_menu.items[h_rep - 1].is_sep && h_rep + 1 == h_rad);
+    int h_art = ctx_find_label("Go to artist");
+    int h_alb = ctx_find_label("Go to album");
+    assert(h_art >= 0 && h_alb == h_art + 1);
+    assert_full_rating_submenu(ctx_find_label("Rating"), false);
+    assert(ctx_find_label("Properties...") >= 0);
+    assert(mzt_ui_invoke_ctx_action(ui, h_art, ipc, NULL));
+    assert(!ui->ctx_menu.open && ui->view == MZT_VIEW_LIBRARY && ui->selected_facet[0] != '\0');
+
+    /* Live History row with real local file includes Show in File Manager and dispatches Properties... */
+    {
+        char probe_path[512];
+        const char *state_root = getenv("MUZAITEN_STATE_ROOT");
+        int pn = snprintf(probe_path, sizeof(probe_path), "%.480s/history-ctx-probe.flac", state_root);
+        assert(pn > 0 && (size_t)pn < sizeof(probe_path));
+        FILE *fp = fopen(probe_path, "wb");
+        assert(fp != NULL);
+        fputs("mock", fp);
+        fclose(fp);
+
+        mzt_conn_state saved_conn = state->conn;
+        bool saved_hloaded = state->history_loaded;
+        mzt_read_state saved_hread = state->history_read;
+        mzt_history_row *saved_hrows = state->history_rows;
+        size_t saved_hcount = state->history_count;
+        uint64_t saved_hqserial = state->history_query_serial;
+        bool saved_hdirty = ui->live_history_dirty;
+        int saved_hsurf = ui->live_history_surface;
+        int saved_hsub = ui->live_history_subtab;
+        uint64_t saved_hconn = ui->live_history_connection;
+        uint64_t saved_hpush = ui->live_seen_scrobble_rev;
+        uint64_t saved_hdrawn = ui->history_view.drawn_query_serial;
+
+        mzt_history_row hrow;
+        memset(&hrow, 0, sizeof(hrow));
+        hrow.id = 1;
+        snprintf(hrow.listen_id, sizeof(hrow.listen_id), "listen-1");
+        hrow.time_known = true;
+        hrow.listened_at_secs = 1765210000;
+        hrow.locally_recorded = true;
+        snprintf(hrow.track.title, sizeof(hrow.track.title), "History Track");
+        snprintf(hrow.track.artist, sizeof(hrow.track.artist), "History Artist");
+        snprintf(hrow.track.album, sizeof(hrow.track.album), "History Album");
+        snprintf(hrow.track.path, sizeof(hrow.track.path), "%s", probe_path);
+
+        state->conn = MZT_CONN_CONNECTED;
+        state->history_loaded = true;
+        state->history_read = MZT_READ_READY;
+        state->history_rows = &hrow;
+        state->history_count = 1U;
+        state->history_query_serial = 7U;
+        ui->live_history_dirty = false;
+        ui->live_history_surface = 1;
+        ui->live_history_subtab = 0;
+        ui->live_history_connection = state->connection_generation;
+        ui->live_seen_scrobble_rev = state->scrobble_push_rev;
+        ui->history_view.drawn_query_serial = 7U;
+        mzt_ui_set_view(ui, MZT_VIEW_HISTORY);
+        ui->history_subtab = 0;
+        build_sized(1280, 800);
+        const mzt_hist_hit *row_hit = NULL;
+        for (int i = 0; i < ui->hist_hit_count; ++i) {
+            if (ui->hist_hits[i].kind == MZT_HHIT_ROW && ui->hist_hits[i].index == 0) {
+                row_hit = &ui->hist_hits[i];
+                break;
+            }
+        }
+        assert(row_hit != NULL);
+        assert(mzt_ui_open_context_menu_at(ui, row_hit->rect.x + 20.0f,
+                                           row_hit->rect.y + row_hit->rect.height * 0.5f, state));
+        assert(ctx_find_label("Show in File Manager") >= 0);
+        assert(ctx_find_label("Browse in Muzaiten Files") >= 0);
+        int h_props = ctx_find_label("Properties...");
+        assert(h_props >= 0);
+        assert(mzt_ui_invoke_ctx_action(ui, h_props, ipc, NULL));
+        assert(!ui->ctx_menu.open && ui->dlg.active == MZT_DLG_TRACK_PROPERTIES);
+        mzt_dialogs_close(ui, NULL);
+
+        remove(probe_path);
+        state->conn = saved_conn;
+        state->history_loaded = saved_hloaded;
+        state->history_read = saved_hread;
+        state->history_rows = saved_hrows;
+        state->history_count = saved_hcount;
+        state->history_query_serial = saved_hqserial;
+        ui->live_history_dirty = saved_hdirty;
+        ui->live_history_surface = saved_hsurf;
+        ui->live_history_subtab = saved_hsub;
+        ui->live_history_connection = saved_hconn;
+        ui->live_seen_scrobble_rev = saved_hpush;
+        ui->history_view.drawn_query_serial = saved_hdrawn;
+    }
+}
+
 int main(void) {
     assert(getenv("MUZAITEN_STATE_ROOT"));
     mzt_paths paths;
@@ -523,6 +1014,7 @@ int main(void) {
     scrobbler_threshold();
     playerbar_and_files_search(ipc);
     extensions_chrome_access();
+    submenus_and_context_menus(ipc);
     for (int i = MZT_VIEW_QUEUE; i <= MZT_VIEW_DIAGNOSTICS; ++i) {
         mzt_ui_set_view(ui, (mzt_view)i);
         build(800);

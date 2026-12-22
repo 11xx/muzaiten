@@ -218,6 +218,8 @@ typedef struct mzt_pl_sb_entry {
 
 enum {
     MZT_CTX_MAX_ITEMS = 48,
+    MZT_CTX_MAX_SUBMENUS = 8,
+    MZT_CTX_SUB_MAX_ITEMS = 24,
 };
 
 typedef struct mzt_ctx_item {
@@ -228,10 +230,20 @@ typedef struct mzt_ctx_item {
     bool is_check;
     bool checked;
     bool disabled;
+    bool has_submenu;
+    int submenu_idx;
     int action_id;
     int arg_int;
     char arg_str[256];
 } mzt_ctx_item;
+
+typedef struct mzt_ctx_submenu {
+    int count;
+    int hover_idx;
+    mzt_ctx_item items[MZT_CTX_SUB_MAX_ITEMS];
+    mzt_popup_rect rect;
+    bool flipped_left;
+} mzt_ctx_submenu;
 
 typedef struct mzt_files_visit {
     char directory[PATH_MAX];
@@ -322,6 +334,7 @@ typedef struct mzt_ext_vis_art {
 } mzt_ext_vis_art;
 
 typedef enum mzt_popup_scroll_id {
+    MZT_POPUP_SCROLL_CONTEXT_SUB,
     MZT_POPUP_SCROLL_CONTEXT,
     MZT_POPUP_SCROLL_HISTORY_DEST,
     MZT_POPUP_SCROLL_MENU,
@@ -466,6 +479,13 @@ typedef struct mzt_ctx_menu {
     int count;
     int hover_idx;
     mzt_ctx_item items[MZT_CTX_MAX_ITEMS];
+    int submenu_count;
+    int open_submenu_parent;
+    bool focus_in_submenu;
+    float sub_grace_origin_x;
+    float sub_grace_origin_y;
+    double sub_grace_until_ms;
+    mzt_ctx_submenu submenus[MZT_CTX_MAX_SUBMENUS];
     char target_path[512];
     char target_conn_id[128];
     char target_title[192];
@@ -2517,12 +2537,23 @@ void mzt_ctx_menu_add_check(mzt_ui *ui, const char *label, bool checked,
                             int action_id, int arg_int, const char *arg_str);
 void mzt_ctx_menu_add_header(mzt_ui *ui, const char *label);
 void mzt_ctx_menu_add_sep(mzt_ui *ui);
+int mzt_ctx_add_submenu(mzt_ui *ui, const char *label);
+void mzt_ctx_sub_add_item(mzt_ui *ui, int sub_idx, const char *label, const char *shortcut,
+                          int action_id, int arg_int, const char *arg_str);
+void mzt_ctx_sub_add_check(mzt_ui *ui, int sub_idx, const char *label, bool checked,
+                           int action_id, int arg_int, const char *arg_str);
+void mzt_ctx_sub_add_header(mzt_ui *ui, int sub_idx, const char *label);
+void mzt_ctx_sub_add_sep(mzt_ui *ui, int sub_idx);
+void mzt_ctx_sub_close(mzt_ui *ui);
+mzt_ctx_submenu *mzt_ctx_active_submenu(mzt_ui *ui, int *out_sub_idx);
+const mzt_ctx_submenu *mzt_ctx_active_submenu_const(const mzt_ui *ui, int *out_sub_idx);
 void mzt_open_ext_item_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st, int item_idx);
 void mzt_ctx_menu_update_hover(mzt_ui *ui, float mx, float my);
 const char *mzt_menu_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_menu_entry *e);
 const char *mzt_context_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_ctx_item *it);
 bool mzt_reference_key_visible(const mzt_ui *ui, int tab, const char *key);
 bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window *win);
+bool mzt_ui_invoke_ctx_sub_action(mzt_ui *ui, int sub_idx, int item_idx, mzt_ipc *ipc, SDL_Window *win);
 bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st);
 bool mzt_rs_queue_focused(const mzt_ui *ui);
 void mzt_queue_page_sync(mzt_ui *ui, mzt_ipc *ipc);

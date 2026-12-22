@@ -392,13 +392,13 @@ static void test_large_queue_edits(void) {
     mzt_json_free(mv);
     free(w);
 
-    /* D2b: Move after playing (off-screen current_index 580) via context menu resolves anchor 580. */
+    /* D2b: Play Next (move after playing, off-screen current_index 580) via context menu resolves anchor 580. */
     rev = 33ULL;
     load_large_queue_slice(rev, total, 580);
     mzt_sel_set_single(ui, 0);
     CHECK(mzt_ui_find_node_box(ui, ID_ROW_BASE, &row0_box));
     CHECK(mzt_ui_open_context_menu_at(ui, row0_box.x + 16.0f, row0_box.y + row0_box.height * 0.5f, st));
-    int ap_idx = find_ctx_label("Move after playing");
+    int ap_idx = find_ctx_label("Play Next");
     CHECK(ap_idx >= 0 && mzt_ui_invoke_ctx_action(ui, ap_idx, ipc, NULL));
     w = drain_wire_alloc();
     CHECK(find_wire_command(w, "queue-move") == NULL && ui->queue_action != NULL);
