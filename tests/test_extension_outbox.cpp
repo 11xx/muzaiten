@@ -1,3 +1,4 @@
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
@@ -15,6 +16,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
@@ -56,7 +58,7 @@ public:
         awaitCallback([&] { return result->done; });
         return result;
     }
-    std::shared_ptr<Completion> append(const QString &extension, const QJsonObject &event)
+    std::shared_ptr<Completion> append(const QString &extension, const muzaiten::native::Json &event)
     {
         auto result = std::make_shared<Completion>();
         outbox->append(extension, event, [result](bool ok, QString error) {
@@ -112,14 +114,18 @@ public:
         return completed;
     }
 };
-QJsonObject sessionEvent(const QString &session, int sequence, const QString &kind = QStringLiteral("ended"))
+muzaiten::native::Json sessionEvent(const QString &session, int sequence, const QString &kind = QStringLiteral("ended"))
 {
-    return {{QStringLiteral("session"), session}, {QStringLiteral("event_seq"), sequence},
-            {QStringLiteral("kind"), kind}, {QStringLiteral("item"), QStringLiteral("fixture")},
-            {QStringLiteral("at_ms"), QDateTime::currentMSecsSinceEpoch()},
-            {QStringLiteral("audible_ms"), 12345},
-            {QStringLiteral("accounting_method"), QStringLiteral("estimated-rendered-progress")},
-            {QStringLiteral("report_context"), QJsonObject{{QStringLiteral("stream_id"), QStringLiteral("durable-correlation")}}}};
+    return muzaiten::native::Json{
+        {"session", muzaiten::jsonqt::jstr(session)},
+        {"event_seq", sequence},
+        {"kind", muzaiten::jsonqt::jstr(kind)},
+        {"item", "fixture"},
+        {"at_ms", static_cast<int64_t>(QDateTime::currentMSecsSinceEpoch())},
+        {"audible_ms", 12345},
+        {"accounting_method", "estimated-rendered-progress"},
+        {"report_context", muzaiten::native::Json{{"stream_id", "durable-correlation"}}},
+    };
 }
 struct Connection {
     QString path;
@@ -302,7 +308,7 @@ PlaybackSessionEvent makePlaybackEvent(const QString &extensionId, const QString
     event.positionMs = positionMs;
     event.audibleMs = audibleMs;
     event.endReason = reason;
-    event.reportContext = {{QStringLiteral("stream_id"), QStringLiteral("retry-correlation")}};
+    event.reportContext = muzaiten::native::Json{{"stream_id", "retry-correlation"}};
     return event;
 }
 }
@@ -339,7 +345,7 @@ void ExtensionOutboxTest::reportDecisionsAreAtomicScopedAndDurable()
     QVERIFY(box.append(id, first)->ok);
     QVERIFY(box.append("example.b", first)->ok);
     auto bound = sessionEvent("bound", 1);
-    bound.insert("connection", "retired");
+    bound["connection"] = "retired";
     QVERIFY(box.append(id, bound)->ok);
     const auto snapshot = box.backlogs()->values;
     QCOMPARE(snapshot.size(), 2);
@@ -357,7 +363,7 @@ void ExtensionOutboxTest::reportDecisionsAreAtomicScopedAndDurable()
     QCOMPARE(hidden.visible, 0);
     QCOMPARE(hidden.oldestVisibleMs, 0);
     auto second = sessionEvent("second", 1);
-    second.insert("at_ms", hidden.oldestMs + 1000);
+    second["at_ms"] = static_cast<int64_t>(hidden.oldestMs + 1000);
     QVERIFY(reopened.append(id, second)->ok);
     QVERIFY(!reopened.manage(hidden, ExtensionReportAction::Discard));
     const auto fresh = reopened.backlogs()->values[0].groups[0];
@@ -448,7 +454,7 @@ void ExtensionOutboxTest::duplicateKeysCannotDuplicateOrRewriteFacts()
     QVERIFY(box.append(QStringLiteral("example.a"), original)->ok);
     QVERIFY(box.append(QStringLiteral("example.a"), original)->ok);
     auto conflicting = original;
-    conflicting.insert(QStringLiteral("audible_ms"), 99999);
+    conflicting["audible_ms"] = 99999;
     const auto rejected = box.append(QStringLiteral("example.a"), conflicting);
     QVERIFY(rejected->done && !rejected->ok);
     QVERIFY(!rejected->error.isEmpty());
@@ -483,12 +489,12 @@ void ExtensionOutboxTest::recoveryEndsOpenSessionOnceWithCheckpointedProgress()
     QCOMPARE(after->events.first().sequence, before->events.first().sequence);
     QCOMPARE(after->events.at(1).sequence, before->events.at(1).sequence);
     const auto terminal = after->events.last().data;
-    QCOMPARE(terminal.value(QStringLiteral("event_seq")).toInteger(), qint64(3));
-    QCOMPARE(terminal.value(QStringLiteral("kind")).toString(), QStringLiteral("ended"));
-    QCOMPARE(terminal.value(QStringLiteral("reason")).toString(), QStringLiteral("interrupted"));
-    QVERIFY(terminal.value(QStringLiteral("recovered")).toBool());
-    QCOMPARE(terminal.value(QStringLiteral("audible_ms")), progress.value(QStringLiteral("audible_ms")));
-    QCOMPARE(terminal.value(QStringLiteral("report_context")), progress.value(QStringLiteral("report_context")));
+    QCOMPARE(muzaiten::jsonqt::int64Field(terminal, "event_seq"), qint64(3));
+    QCOMPARE(muzaiten::jsonqt::qstr(terminal, "kind"), QStringLiteral("ended"));
+    QCOMPARE(muzaiten::jsonqt::qstr(terminal, "reason"), QStringLiteral("interrupted"));
+    QVERIFY(muzaiten::jsonqt::boolField(terminal, "recovered"));
+    QCOMPARE(muzaiten::jsonqt::fieldValue(terminal, "audible_ms"), muzaiten::jsonqt::fieldValue(progress, "audible_ms"));
+    QCOMPARE(muzaiten::jsonqt::fieldValue(terminal, "report_context"), muzaiten::jsonqt::fieldValue(progress, "report_context"));
     QVERIFY(recovered.close());
     Box again(path);
     QVERIFY(again.initialize()->ok);
@@ -518,11 +524,11 @@ void ExtensionOutboxTest::recoveryStripsStartedAndSeekedOnlyFields()
         started.prospectiveStart = true;
         started.error = QStringLiteral("transient-error");
         started.listenId = QStringLiteral("listen-started");
-        const QJsonObject startedJson = started.toJson();
-        QVERIFY(startedJson.contains(QStringLiteral("user_initiated")));
-        QVERIFY(startedJson.contains(QStringLiteral("gapless_from")));
-        QVERIFY(startedJson.contains(QStringLiteral("prospective")));
-        QVERIFY(startedJson.contains(QStringLiteral("error")));
+        const muzaiten::native::Json startedJson = started.toJson();
+        QVERIFY(startedJson.contains("user_initiated"));
+        QVERIFY(startedJson.contains("gapless_from"));
+        QVERIFY(startedJson.contains("prospective"));
+        QVERIFY(startedJson.contains("error"));
         QVERIFY(first.append(extId, startedJson)->ok);
 
         PlaybackSessionEvent seekStart = makePlaybackEvent(
@@ -536,8 +542,8 @@ void ExtensionOutboxTest::recoveryStripsStartedAndSeekedOnlyFields()
             baseMs + 200, 45000, 3200);
         seeked.seekFromMs = 3200;
         seeked.listenId = QStringLiteral("listen-seeked");
-        const QJsonObject seekedJson = seeked.toJson();
-        QVERIFY(seekedJson.contains(QStringLiteral("from_ms")));
+        const muzaiten::native::Json seekedJson = seeked.toJson();
+        QVERIFY(seekedJson.contains("from_ms"));
         QVERIFY(first.append(extId, seekedJson)->ok);
         QVERIFY(first.close());
     }
@@ -547,38 +553,38 @@ void ExtensionOutboxTest::recoveryStripsStartedAndSeekedOnlyFields()
     const auto after = recovered.pending(extId);
     QVERIFY(after->done && after->error.isEmpty());
 
-    QJsonObject endedAfterStarted;
-    QJsonObject endedAfterSeeked;
+    muzaiten::native::Json endedAfterStarted = muzaiten::native::Json::object();
+    muzaiten::native::Json endedAfterSeeked = muzaiten::native::Json::object();
     for (const auto &ev : after->events) {
-        if (ev.data.value(QStringLiteral("kind")).toString() != QStringLiteral("ended")) continue;
-        const QString sess = ev.data.value(QStringLiteral("session")).toString();
+        if (muzaiten::jsonqt::qstr(ev.data, "kind") != QStringLiteral("ended")) continue;
+        const QString sess = muzaiten::jsonqt::qstr(ev.data, "session");
         if (sess == QStringLiteral("after-started")) endedAfterStarted = ev.data;
         if (sess == QStringLiteral("after-seeked")) endedAfterSeeked = ev.data;
     }
 
-    QVERIFY(!endedAfterStarted.isEmpty());
-    QCOMPARE(endedAfterStarted.value(QStringLiteral("event_seq")).toInteger(), qint64(2));
-    QCOMPARE(endedAfterStarted.value(QStringLiteral("reason")).toString(), QStringLiteral("interrupted"));
-    QVERIFY(endedAfterStarted.value(QStringLiteral("recovered")).toBool());
-    QCOMPARE(endedAfterStarted.value(QStringLiteral("listen_id")).toString(), QStringLiteral("listen-started"));
-    QVERIFY(!endedAfterStarted.contains(QStringLiteral("user_initiated")));
-    QVERIFY(!endedAfterStarted.contains(QStringLiteral("gapless_from")));
-    QVERIFY(!endedAfterStarted.contains(QStringLiteral("prospective")));
-    QVERIFY(!endedAfterStarted.contains(QStringLiteral("error")));
-    QVERIFY(!endedAfterStarted.contains(QStringLiteral("from_ms")));
+    QVERIFY(!endedAfterStarted.empty());
+    QCOMPARE(muzaiten::jsonqt::int64Field(endedAfterStarted, "event_seq"), qint64(2));
+    QCOMPARE(muzaiten::jsonqt::qstr(endedAfterStarted, "reason"), QStringLiteral("interrupted"));
+    QVERIFY(muzaiten::jsonqt::boolField(endedAfterStarted, "recovered"));
+    QCOMPARE(muzaiten::jsonqt::qstr(endedAfterStarted, "listen_id"), QStringLiteral("listen-started"));
+    QVERIFY(!endedAfterStarted.contains("user_initiated"));
+    QVERIFY(!endedAfterStarted.contains("gapless_from"));
+    QVERIFY(!endedAfterStarted.contains("prospective"));
+    QVERIFY(!endedAfterStarted.contains("error"));
+    QVERIFY(!endedAfterStarted.contains("from_ms"));
 
-    QVERIFY(!endedAfterSeeked.isEmpty());
-    QCOMPARE(endedAfterSeeked.value(QStringLiteral("event_seq")).toInteger(), qint64(3));
-    QCOMPARE(endedAfterSeeked.value(QStringLiteral("reason")).toString(), QStringLiteral("interrupted"));
-    QVERIFY(endedAfterSeeked.value(QStringLiteral("recovered")).toBool());
-    QCOMPARE(endedAfterSeeked.value(QStringLiteral("position_ms")).toInteger(), qint64(45000));
-    QCOMPARE(endedAfterSeeked.value(QStringLiteral("audible_ms")).toInteger(), qint64(3200));
-    QCOMPARE(endedAfterSeeked.value(QStringLiteral("listen_id")).toString(), QStringLiteral("listen-seeked"));
-    QVERIFY(!endedAfterSeeked.contains(QStringLiteral("from_ms")));
-    QVERIFY(!endedAfterSeeked.contains(QStringLiteral("user_initiated")));
-    QVERIFY(!endedAfterSeeked.contains(QStringLiteral("gapless_from")));
-    QVERIFY(!endedAfterSeeked.contains(QStringLiteral("prospective")));
-    QVERIFY(!endedAfterSeeked.contains(QStringLiteral("error")));
+    QVERIFY(!endedAfterSeeked.empty());
+    QCOMPARE(muzaiten::jsonqt::int64Field(endedAfterSeeked, "event_seq"), qint64(3));
+    QCOMPARE(muzaiten::jsonqt::qstr(endedAfterSeeked, "reason"), QStringLiteral("interrupted"));
+    QVERIFY(muzaiten::jsonqt::boolField(endedAfterSeeked, "recovered"));
+    QCOMPARE(muzaiten::jsonqt::int64Field(endedAfterSeeked, "position_ms"), qint64(45000));
+    QCOMPARE(muzaiten::jsonqt::int64Field(endedAfterSeeked, "audible_ms"), qint64(3200));
+    QCOMPARE(muzaiten::jsonqt::qstr(endedAfterSeeked, "listen_id"), QStringLiteral("listen-seeked"));
+    QVERIFY(!endedAfterSeeked.contains("from_ms"));
+    QVERIFY(!endedAfterSeeked.contains("user_initiated"));
+    QVERIFY(!endedAfterSeeked.contains("gapless_from"));
+    QVERIFY(!endedAfterSeeked.contains("prospective"));
+    QVERIFY(!endedAfterSeeked.contains("error"));
 }
 
 // Claim: the 256-event bound limits a delivery page, never durable retention.
@@ -776,11 +782,11 @@ void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecovery
     QCOMPARE(pending->events.first().sequence, qint64(8));
     QCOMPARE(pending->events.last().sequence, qint64(101));
     const auto terminal = pending->events.last().data;
-    QCOMPARE(terminal.value(QStringLiteral("event_seq")).toInt(), 5);
-    QCOMPARE(terminal.value(QStringLiteral("reason")).toString(), QStringLiteral("interrupted"));
-    QCOMPARE(terminal.value(QStringLiteral("audible_ms")).toInt(), 444);
-    QVERIFY(terminal.value(QStringLiteral("recovered")).toBool());
-    QVERIFY(!terminal.contains(QStringLiteral("connection")));
+    QCOMPARE(muzaiten::jsonqt::intField(terminal, "event_seq"), 5);
+    QCOMPARE(muzaiten::jsonqt::qstr(terminal, "reason"), QStringLiteral("interrupted"));
+    QCOMPARE(muzaiten::jsonqt::intField(terminal, "audible_ms"), 444);
+    QVERIFY(muzaiten::jsonqt::boolField(terminal, "recovered"));
+    QVERIFY(!terminal.contains("connection"));
     {
         Connection inspect(path);
         QVERIFY(inspect.open());
@@ -821,7 +827,7 @@ void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecovery
             QVERIFY(sql.has_value());
             auto r = sql->step();
             QVERIFY(r.has_value() && *r);
-            QCOMPARE(QJsonDocument::fromJson(SqlUtil::columnBytes(*sql, 0)).object(), terminal);
+            QCOMPARE(muzaiten::jsonqt::parseJsonObject(SqlUtil::columnBytes(*sql, 0)).value_or(muzaiten::native::Json::object()), terminal);
             QVERIFY(sql->columnInt(1) != 0);
         }
         {
@@ -949,7 +955,7 @@ void ExtensionOutboxTest::faultyMigrationDroppingUnackedRowsFailsAndRollsBack()
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const auto path = directory.filePath(QStringLiteral("extensions.sqlite"));
-    const auto unacked = QJsonDocument(sessionEvent(QStringLiteral("keep-me"), 1, QStringLiteral("ended"))).toJson(QJsonDocument::Compact);
+    const auto unacked = muzaiten::jsonqt::toJsonBytes(sessionEvent(QStringLiteral("keep-me"), 1, QStringLiteral("ended")));
     {
         Connection v1(path);
         QVERIFY(v1.open());
@@ -1328,11 +1334,11 @@ void ExtensionOutboxTest::unrecoveredEndedAppendKeepsSessionOpenForRestartRecove
     QVERIFY(pending->error.isEmpty());
     QCOMPARE(pending->events.size(), 1);
     const auto &terminal = pending->events.first().data;
-    QCOMPARE(terminal.value(QStringLiteral("event_seq")).toInt(), 3);
-    QCOMPARE(terminal.value(QStringLiteral("kind")).toString(), QStringLiteral("ended"));
-    QCOMPARE(terminal.value(QStringLiteral("reason")).toString(), QStringLiteral("interrupted"));
-    QVERIFY(terminal.value(QStringLiteral("recovered")).toBool());
-    QCOMPARE(terminal.value(QStringLiteral("audible_ms")).toInteger(), qint64(7777));
+    QCOMPARE(muzaiten::jsonqt::intField(terminal, "event_seq"), 3);
+    QCOMPARE(muzaiten::jsonqt::qstr(terminal, "kind"), QStringLiteral("ended"));
+    QCOMPARE(muzaiten::jsonqt::qstr(terminal, "reason"), QStringLiteral("interrupted"));
+    QVERIFY(muzaiten::jsonqt::boolField(terminal, "recovered"));
+    QCOMPARE(muzaiten::jsonqt::int64Field(terminal, "audible_ms"), qint64(7777));
 }
 
 QTEST_GUILESS_MAIN(ExtensionOutboxTest)

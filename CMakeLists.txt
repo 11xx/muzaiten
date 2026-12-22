@@ -634,10 +634,6 @@ target_precompile_headers(muzaiten_qt_pch PRIVATE
     <QFile>
     <QFileInfo>
     <QHash>
-    <QJsonArray>
-    <QJsonDocument>
-    <QJsonObject>
-    <QJsonValue>
     <QList>
     <QMap>
     <QRegularExpression>
@@ -745,8 +741,8 @@ add_library(muzaiten_domain STATIC
 )
 muzaiten_configure_library(muzaiten_domain)
 muzaiten_use_qt_pch(muzaiten_domain)
-target_link_libraries(muzaiten_domain PUBLIC muzaiten_musicdata muzaiten_store_paths
-    PRIVATE muzaiten_core muzaiten_native ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB PkgConfig::FFMPEG)
+target_link_libraries(muzaiten_domain PUBLIC muzaiten_musicdata muzaiten_store_paths muzaiten_native
+    PRIVATE muzaiten_core ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB PkgConfig::FFMPEG)
 
 function(muzaiten_require_headless target visited)
     if(target IN_LIST visited)
@@ -1115,7 +1111,7 @@ muzaiten_require_headless(muzaiten_runtime "")
 add_library(muzaiten_cli STATIC src/cli/SearchCli.cpp)
 muzaiten_configure_library(muzaiten_cli)
 muzaiten_use_qt_pch(muzaiten_cli)
-target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search Qt6::Core)
+target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search muzaiten_native Qt6::Core)
 
 add_executable(muzaiten
     src/app/RuntimeMain.cpp

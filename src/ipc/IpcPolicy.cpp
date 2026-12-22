@@ -1,5 +1,7 @@
 #include "ipc/IpcPolicy.h"
 
+#include "core/JsonQt.h"
+
 #include <QSet>
 
 namespace muzaiten::ipc {
@@ -92,19 +94,19 @@ ClientAccessTier ClientCapabilities::promptAccessTier() const
     return tier;
 }
 
-QJsonObject ClientCapabilities::toJson() const
+muzaiten::native::Json ClientCapabilities::toJson() const
 {
     return {
-        {QStringLiteral("tier"), accessTierName(tier)},
-        {QStringLiteral("semantic_read"), semanticRead},
-        {QStringLiteral("semantic_write"), semanticWrite},
-        {QStringLiteral("interactive"), interactivePrompt},
-        {QStringLiteral("diagnostic"), diagnostic},
-        {QStringLiteral("administrative"), administrative},
+        {"tier", muzaiten::jsonqt::jstr(accessTierName(tier))},
+        {"semantic_read", semanticRead},
+        {"semantic_write", semanticWrite},
+        {"interactive", interactivePrompt},
+        {"diagnostic", diagnostic},
+        {"administrative", administrative},
     };
 }
 
-CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject &args)
+CommandCategory classifyRuntimeCommand(const QString &command, const muzaiten::native::Json &args)
 {
     if (command == QLatin1String("hello")
         || command == QLatin1String("subscribe")
@@ -131,7 +133,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
     }
 
     if (command == QLatin1String("files-list")) {
-        const QString mode = args.value(QStringLiteral("mode")).toString().trimmed().toLower();
+        const QString mode = muzaiten::jsonqt::qstr(args, "mode").trimmed().toLower();
         if (mode == QLatin1String("system")) {
             return CommandCategory::Administrative;
         }
@@ -139,7 +141,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
     }
 
     if (command == QLatin1String("library-scan-start")) {
-        const QString root = args.value(QStringLiteral("root")).toString().trimmed();
+        const QString root = muzaiten::jsonqt::qstr(args, "root").trimmed();
         if (!root.isEmpty()) {
             return CommandCategory::Administrative;
         }
@@ -147,7 +149,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
     }
 
     if (command == QLatin1String("scrobble-backfill")) {
-        const QString service = args.value(QStringLiteral("service")).toString().trimmed().toLower();
+        const QString service = muzaiten::jsonqt::qstr(args, "service").trimmed().toLower();
         if (service == QLatin1String("status")) {
             return CommandCategory::DiagnosticRead;
         }
@@ -380,7 +382,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
     return CommandCategory::Administrative;
 }
 
-CommandCategory classifyDesktopCommand(const QString &command, const QJsonObject &args)
+CommandCategory classifyDesktopCommand(const QString &command, const muzaiten::native::Json &args)
 {
     Q_UNUSED(args);
     if (command == QLatin1String("hello")) {
@@ -429,13 +431,13 @@ bool isCategoryAllowed(const ClientCapabilities &caps, CommandCategory category,
     return deny(QStringLiteral("Client access tier is not authorized for this command"));
 }
 
-bool isRuntimeCommandAllowed(const ClientCapabilities &caps, const QString &command, const QJsonObject &args,
+bool isRuntimeCommandAllowed(const ClientCapabilities &caps, const QString &command, const muzaiten::native::Json &args,
                              QString *denialReason)
 {
     return isCategoryAllowed(caps, classifyRuntimeCommand(command, args), denialReason);
 }
 
-bool isDesktopCommandAllowed(const ClientCapabilities &caps, const QString &command, const QJsonObject &args,
+bool isDesktopCommandAllowed(const ClientCapabilities &caps, const QString &command, const muzaiten::native::Json &args,
                              QString *denialReason)
 {
     return isCategoryAllowed(caps, classifyDesktopCommand(command, args), denialReason);

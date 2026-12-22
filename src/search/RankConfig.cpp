@@ -2,9 +2,6 @@
 
 #include "native/Json.h"
 
-#include <QJsonDocument>
-#include <QJsonObject>
-
 #include <string>
 #include <string_view>
 
@@ -136,18 +133,14 @@ RankConfig RankConfig::defaultConfig()
     return c;
 }
 
-QJsonObject RankConfig::toJson() const
+muzaiten::native::Json RankConfig::toJson() const
 {
-    const std::string dumped = muzaiten::native::dumpJson(toNativeJson(*this));
-    return QJsonDocument::fromJson(QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size()))).object();
+    return toNativeJson(*this);
 }
 
-RankConfig RankConfig::fromJson(const QJsonObject &obj)
+RankConfig RankConfig::fromJson(const muzaiten::native::Json &obj)
 {
-    const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
-    auto parsed = muzaiten::native::parseJson(
-        std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
-    return (parsed && parsed->is_object()) ? fromNativeJson(*parsed) : RankConfig{};
+    return obj.is_object() ? fromNativeJson(obj) : RankConfig{};
 }
 
 RankConfig RankConfig::fromJsonString(const QString &json)

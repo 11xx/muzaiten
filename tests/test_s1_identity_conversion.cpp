@@ -3057,11 +3057,13 @@ for raw in sys.stdin:
             (void)QTest::qWaitFor([&] { return closed; }, 5000);
         });
         QVERIFY(QTest::qWaitFor([&] {
-            return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+            return muzaiten::jsonqt::boolField(
+                host.handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_ready");
         }));
         QVERIFY2(host.setEnabled(connExtId, true), qPrintable(host.lastError()));
         QVERIFY2(host.setEnabled(connlessExtId, true), qPrintable(host.lastError()));
-        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, connExtId}}).value(u"ok"_s).toBool());
+        QVERIFY(muzaiten::jsonqt::boolField(
+            host.handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(connExtId)}}), "ok"));
         QString connA;
         QVERIFY(QTest::qWaitFor([&] { connA = host.activeConnectionId(connExtId); return !connA.isEmpty(); }));
 

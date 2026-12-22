@@ -2,6 +2,8 @@
 
 namespace muzaiten::extension_host_detail {
 using namespace Qt::StringLiterals;
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 
 ExtensionSecretBackend readSecretBackend(SettingsStore &settings)
 {
@@ -24,14 +26,14 @@ QString approvalKey(const QString &id) { return QStringLiteral("extensions/appro
 Approval readApproval(const QString &setting)
 {
     if (setting.isEmpty()) return {};
-    const auto object = QJsonDocument::fromJson(setting.toUtf8()).object();
-    if (object.isEmpty()) return {setting.toLatin1(), {}, true, true, {}};
-    Approval approval{object.value(QStringLiteral("fingerprint")).toString().toLatin1(), {},
-                      object.value(QStringLiteral("enabled")).toBool(), false,
-                      object.value(QStringLiteral("version")).toString()};
-    for (const auto &capability : object.value(QStringLiteral("approved")).toArray())
-        approval.capabilities.append(capability.toString());
-    approval.requested = object.value(u"requested"_s).toObject();
+    const auto parsed = jsonqt::parseJsonObject(setting.toUtf8());
+    if (!parsed || parsed->empty()) return {setting.toLatin1(), {}, true, true, {}};
+    const Json &object = *parsed;
+    Approval approval{jsonqt::qstr(object, "fingerprint").toLatin1(), {},
+                      jsonqt::boolField(object, "enabled", false), false,
+                      jsonqt::qstr(object, "version")};
+    approval.capabilities = jsonqt::qstrList(object, "approved");
+    approval.requested = jsonqt::fieldObject(object, "requested");
     return approval;
 }
 
@@ -45,7 +47,7 @@ QStringList grantFor(const ExtensionManifest &manifest, const Approval &approval
     return grant;
 }
 
-QJsonObject failure(const QString &error) { return {{QStringLiteral("ok"), false}, {QStringLiteral("error"), error}}; }
+Json failure(const QString &error) { return Json{{"ok", false}, {"error", jsonqt::jstr(error)}}; }
 
 QString plainText(const QString &text)
 {
@@ -113,42 +115,60 @@ std::optional<QString> secretText(QByteArrayView bytes)
     return QString(reinterpret_cast<const QChar *>(utf16->data()), static_cast<qsizetype>(utf16->size()));
 }
 
-QJsonObject requestedCapabilities(const ExtensionStatus &status)
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
+
+void copyField(Json &dst, std::string_view dstKey, const Json &src, std::string_view srcKey)
+{
+    if (const Json *val = jsonqt::findField(src, srcKey)) {
+        dst[std::string(dstKey)] = *val;
+    } else {
+        dst.erase(std::string(dstKey));
+    }
+}
+
+Json releaseRecordFor(const ExtensionReleaseStore &store, const QString &id)
+{
+    return jsonqt::fieldObject(store.records(), jsonqt::jstr(id));
+}
+
+Json requestedCapabilities(const ExtensionStatus &status)
 {
     auto required = status.capabilities;
     auto optional = status.optionalCapabilities;
     required.sort();
     optional.sort();
-    return {{u"required"_s, QJsonArray::fromStringList(required)}, {u"optional"_s, QJsonArray::fromStringList(optional)}};
+    return Json{{"required", jsonqt::toJsonStringArray(required)},
+                {"optional", jsonqt::toJsonStringArray(optional)}};
 }
 bool saveApproval(SettingsStore &settings, const QString &id, const Approval &approval)
 {
-    QJsonObject value{{QStringLiteral("fingerprint"), QString::fromLatin1(approval.fingerprint)},
-        {QStringLiteral("approved"), QJsonArray::fromStringList(approval.capabilities)},
-        {QStringLiteral("enabled"), approval.enabled}};
-    if (!approval.requested.isEmpty()) value.insert(u"requested"_s, approval.requested);
-    if (!approval.version.isEmpty()) value.insert(QStringLiteral("version"), approval.version);
-    return settings.setSetting(approvalKey(id), QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Compact)));
+    Json value = {{"fingerprint", jsonqt::jstr(approval.fingerprint)},
+                  {"approved", jsonqt::toJsonStringArray(approval.capabilities)},
+                  {"enabled", approval.enabled}};
+    if (!approval.requested.empty()) value["requested"] = approval.requested;
+    if (!approval.version.isEmpty()) value["version"] = jsonqt::jstr(approval.version);
+    return settings.setSetting(approvalKey(id), jsonqt::toJsonQString(value));
 }
-bool workCount(const QJsonValue &value, int &count)
+bool workCount(const Json *value, int &count)
 {
-    const qint64 number = value.toInteger(-1);
-    if (number < 0 || number > std::numeric_limits<int>::max()) return false;
-    count = static_cast<int>(number);
+    if (!value) return false;
+    const auto number = muzaiten::native::getInt64(*value);
+    if (!number || *number < 0 || *number > std::numeric_limits<int>::max()) return false;
+    count = static_cast<int>(*number);
     return true;
 }
-bool validReportContextValue(const QJsonValue &value, int depth = 0)
+bool validReportContextValue(const Json &value, int depth = 0)
 {
     if (depth > 8) return false;
-    if (value.isString()) return !value.toString().contains(QStringLiteral("://"), Qt::CaseInsensitive);
-    if (value.isArray()) {
-        for (const auto &item : value.toArray()) if (!validReportContextValue(item, depth + 1)) return false;
+    if (value.is_string()) return !jsonqt::qstrVal(value).contains(QStringLiteral("://"), Qt::CaseInsensitive);
+    if (value.is_array()) {
+        for (const auto &item : value) if (!validReportContextValue(item, depth + 1)) return false;
         return true;
     }
-    if (value.isObject()) {
-        const auto obj = value.toObject();
-        for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
-            const auto lower = it.key().toLower();
+    if (value.is_object()) {
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            const auto lower = QString::fromStdString(it.key()).toLower();
             if (lower == QStringLiteral("url") || lower == QStringLiteral("uri")
                 || lower == QStringLiteral("token") || lower == QStringLiteral("access_token")
                 || lower == QStringLiteral("refresh_token") || lower == QStringLiteral("authorization")
@@ -265,7 +285,7 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
       secrets({paths.profileRoot, paths.configRoot, absoluteParentDir(paths.outboxPath),
                paths.dataRoot}, absoluteParentDir(paths.outboxPath), readSecretBackend(settings)),
       mediaResolver(ExtensionMediaHooks{
-          .request = [this](QString id, QString method, QJsonObject params, auto done, quint64 attempt) {
+          .request = [this](QString id, QString method, Json params, auto done, quint64 attempt) {
               return request(id, method, params, std::move(done), attempt);
           },
           .serviceRouting = [this]() {
@@ -418,7 +438,7 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
     q->extensionsChanged.connect(alive.token(), [this] {
         post([this] {
             for (const auto &route : catalogueRoutes.keys()) advanceCatalogueRoute(route);
-            if (!releases.records().isEmpty() && q->onlineReleaseChecks()) {
+            if (!releases.records().empty() && q->onlineReleaseChecks()) {
                 for (const auto &[id, entry] : entries) {
                     if (!q->needsCompatibilityReleaseCheck(id, true) || !autoEnabled(id)) incompatibleChecked.remove(id);
                     else if (!incompatibleChecked.contains(id)) {
@@ -470,14 +490,14 @@ void ExtensionHost::Impl::dispatchAutoUpdate()
         operation = u"automatic"_s;
     }
     if (!autoEnabled(id)) return scheduleAutoUpdate();
-    q->releaseCommand(operation, {{"id", id}}, [this](const auto &) { scheduleAutoUpdate(); });
+    q->releaseCommand(operation, Json{{"id", jsonqt::jstr(id)}}, [this](const auto &) { scheduleAutoUpdate(); });
 }
 
 bool ExtensionHost::Impl::hasLocalManifestOnDisk(const QString &id) const
 {
     if (const auto it = entries.find(id); it != entries.end()) {
-        const auto record = releases.records().value(id).toObject();
-        const bool managed = !record.isEmpty() && it->second.manifest.path == releases.manifest(id, record);
+        const auto record = releaseRecordFor(releases, id);
+        const bool managed = !record.empty() && it->second.manifest.path == releases.manifest(id, record);
         if (!managed && fsPathExists(it->second.manifest.path))
             return true;
     }
@@ -498,9 +518,8 @@ bool ExtensionHost::Impl::hasLocalManifestOnDisk(const QString &id) const
         for (const auto &filePath : files) {
             const auto content = muzaiten::native::readFileText(filePath, 1024 * 1024);
             if (!content) continue;
-            const auto obj = QJsonDocument::fromJson(
-                QByteArray(content->data(), static_cast<qsizetype>(content->size()))).object();
-            if (obj.value(u"id"_s).toString() == id) return true;
+            const auto parsed = muzaiten::native::parseJson(*content);
+            if (parsed && parsed->is_object() && jsonqt::qstr(*parsed, "id") == id) return true;
         }
     }
     return false;
@@ -513,19 +532,19 @@ void ExtensionHost::Impl::resolveLaunchCompletion(const QString &id, bool ok, co
 
 void ExtensionHost::Impl::finishLaunch(const QString &id)
 {
-    auto record = releases.records().value(id).toObject();
+    auto record = releaseRecordFor(releases, id);
     if (!record.contains("probation")) {
         if (auto *e = find(id)) e->checkingLaunch = false;
         resolveLaunchCompletion(id, true, {});
         return;
     }
-    record.remove("probation");
-    record.remove("migrate_from");
-    record.remove("auto_reason");
-    record.remove("review_digest");
+    record.erase("probation");
+    record.erase("migrate_from");
+    record.erase("auto_reason");
+    record.erase("review_digest");
     if (!releases.save(id, record)) {
         q->notice(u"Could not confirm the updated extension"_s, 12000);
-        if (releases.records().value(id).toObject() != record) {
+        if (releaseRecordFor(releases, id) != record) {
             if (auto *e = find(id)) e->checkingLaunch = false;
             resolveLaunchCompletion(id, false, u"confirmation_failed"_s);
             return;
@@ -545,12 +564,12 @@ void ExtensionHost::Impl::checkLaunch(const QString &id, const muzaiten::native:
     }
     if (deadline.hasExpired()) return rollbackRelease(id, u"handshake_timeout"_s);
     entry->checkingLaunch = true;
-    const auto directory = releases.records().value(id).toObject().value("directory");
+    const auto directory = jsonqt::fieldValue(releaseRecordFor(releases, id), "directory");
     const auto remaining = std::max<qint64>(0, deadline.remainingTimeMs());
     postAfter(std::chrono::milliseconds(remaining), [this, id, directory] {
         auto *current = find(id);
         if (!shuttingDown && current && current->checkingLaunch
-            && releases.records().value(id).toObject().value("directory") == directory)
+            && jsonqt::fieldValue(releaseRecordFor(releases, id), "directory") == directory)
             rollbackRelease(id, u"handshake_timeout"_s);
     });
     const auto *row = currentConnection(*entry);
@@ -568,9 +587,9 @@ void ExtensionHost::Impl::checkLaunch(const QString &id, const muzaiten::native:
 void ExtensionHost::Impl::rollbackRelease(const QString &id, const QString &code)
 {
     auto *entry = find(id);
-    auto record = releases.records().value(id).toObject();
-    const auto probation = record.value("probation").toObject();
-    if (!entry || (probation.isEmpty() && !record.contains("restore_approval"))) {
+    auto record = releaseRecordFor(releases, id);
+    const auto probation = jsonqt::fieldObject(record, "probation");
+    if (!entry || (probation.empty() && !record.contains("restore_approval"))) {
         resolveLaunchCompletion(id, false, code);
         return;
     }
@@ -583,43 +602,43 @@ void ExtensionHost::Impl::rollbackRelease(const QString &id, const QString &code
     invalidateSignIn(*entry);
     replaceProcess(*entry, u"Restoring the previous extension release"_s);
     clearBinding(*entry);
-    const bool adoptRollback = probation.value("adopt_local").toBool()
-        || record.value("restore_adopt_local").toBool();
-    if (!probation.isEmpty()) {
+    const bool adoptRollback = jsonqt::boolField(probation, "adopt_local", false)
+        || jsonqt::boolField(record, "restore_adopt_local", false);
+    if (!probation.empty()) {
         if (adoptRollback) {
-            record.insert("failed_version", record.value("version"));
-            record.insert("rollback_reason", code);
-            record.insert("restore_approval", probation.value("approval"));
-            record.insert("restore_from", record.value("approved_files"));
-            record.insert("restore_adopt_local", true);
-            record.remove("probation");
-            record.remove("auto_reason");
-            record.remove("review_digest");
-            record.remove("migrate_from");
+            copyField(record, "failed_version", record, "version");
+            record["rollback_reason"] = jsonqt::jstr(code);
+            copyField(record, "restore_approval", probation, "approval");
+            copyField(record, "restore_from", record, "approved_files");
+            record["restore_adopt_local"] = true;
+            record.erase("probation");
+            record.erase("auto_reason");
+            record.erase("review_digest");
+            record.erase("migrate_from");
             if (!releases.save(id, record)) {
                 q->notice(u"Could not record failed extension adoption"_s, 12000);
-                if (releases.records().value(id).toObject() != record) {
+                if (releaseRecordFor(releases, id) != record) {
                     entry->updating = false;
                     resolveLaunchCompletion(id, false, code);
                     return;
                 }
             }
         } else {
-            auto previous = probation.value("record").toObject();
-            previous.insert("previous", record.value("directory"));
-            previous.insert("previous_digest", record.value("installed_digest"));
-            previous.insert("highest", record.value("highest"));
-            previous.insert("highest_digest", record.value("highest_digest"));
-            previous.insert("failed_version", record.value("version"));
-            previous.insert("rollback_reason", code);
-            previous.insert("restore_approval", probation.value("approval"));
-            previous.insert("restore_from", record.value("approved_files"));
-            previous.remove("auto_reason");
-            previous.remove("review_digest");
-            previous.remove("migrate_from");
+            auto previous = jsonqt::fieldObject(probation, "record");
+            copyField(previous, "previous", record, "directory");
+            copyField(previous, "previous_digest", record, "installed_digest");
+            copyField(previous, "highest", record, "highest");
+            copyField(previous, "highest_digest", record, "highest_digest");
+            copyField(previous, "failed_version", record, "version");
+            previous["rollback_reason"] = jsonqt::jstr(code);
+            copyField(previous, "restore_approval", probation, "approval");
+            copyField(previous, "restore_from", record, "approved_files");
+            previous.erase("auto_reason");
+            previous.erase("review_digest");
+            previous.erase("migrate_from");
             if (!releases.save(id, previous)) {
                 q->notice(u"Could not reactivate the previous extension release"_s, 12000);
-                if (releases.records().value(id).toObject() != previous) {
+                if (releaseRecordFor(releases, id) != previous) {
                     entry->updating = false;
                     resolveLaunchCompletion(id, false, code);
                     return;
@@ -628,14 +647,14 @@ void ExtensionHost::Impl::rollbackRelease(const QString &id, const QString &code
             record = std::move(previous);
         }
     }
-    const auto saved = record.value("restore_approval").toString();
+    const auto saved = jsonqt::qstr(record, "restore_approval");
     const auto approval = readApproval(saved);
     if (!adoptRollback) {
         auto previous = ExtensionManifestReader::read(releases.manifest(id, record));
         const bool incompatible = previous.status.state == ExtensionStatus::State::NeedsUpdate;
         const bool previousFilesOk = incompatible || releases.verifyManagedFiles(id, record);
         if ((!incompatible && (!previous.valid || previous.fingerprint != approval.fingerprint || !previousFilesOk))
-            || approval.fingerprint != record.value("approved_files").toString().toLatin1()) {
+            || approval.fingerprint != jsonqt::qstr(record, "approved_files").toLatin1()) {
             entry->updating = false;
             q->notice(u"Previous extension files do not match their approval"_s, 12000);
             resolveLaunchCompletion(id, false, code);
@@ -672,9 +691,9 @@ void ExtensionHost::Impl::rollbackRelease(const QString &id, const QString &code
         e->opening.reset();
         e->reopenRejected = false;
         e->allowAfterRemoval = false;
-        record.remove("restore_approval");
-        record.remove("restore_from");
-        record.remove("restore_adopt_local");
+        record.erase("restore_approval");
+        record.erase("restore_from");
+        record.erase("restore_adopt_local");
         if (!releases.save(id, record)) {
             q->notice(u"Could not confirm extension rollback"_s, 12000);
             resolveLaunchCompletion(id, false, code);
@@ -693,7 +712,7 @@ void ExtensionHost::Impl::rollbackRelease(const QString &id, const QString &code
         restored({});
         return;
     }
-    if (row->fingerprint != record.value("restore_from").toString().toLatin1()) {
+    if (row->fingerprint != jsonqt::qstr(record, "restore_from").toLatin1()) {
         entry->updating = false;
         q->notice(u"Saved connection does not match the failed release"_s, 12000);
         resolveLaunchCompletion(id, false, code);
@@ -718,14 +737,14 @@ void ExtensionHost::Impl::resumeReleaseApprovals()
     // Activation records the exact old approval before account migration. A crash can
     // leave either side committed; the migrating update accepts either connection fingerprint.
     for (const auto &[id, entry] : entries) {
-        const auto record = releases.records().value(id).toObject();
+        const auto record = releaseRecordFor(releases, id);
         if (record.contains("probation") || record.contains("restore_approval")) {
             rollbackRelease(id, u"launch_interrupted"_s);
             continue;
         }
-        const auto previous = record.value("migrate_from").toString().toLatin1();
+        const auto previous = jsonqt::qstr(record, "migrate_from").toLatin1();
         if (previous.isEmpty() || !entry.approval.enabled || previous != entry.approval.fingerprint
-            || !entry.manifest.valid || entry.manifest.fingerprint != record.value("approved_files").toString().toLatin1()
+            || !entry.manifest.valid || entry.manifest.fingerprint != jsonqt::qstr(record, "approved_files").toLatin1()
             || entry.manifest.path != releases.manifest(id, record)) continue;
         q->approveUpdate(id, {}, [this](bool ok, const QString &reason) {
             if (!ok) q->notice(reason, 12000);
@@ -915,7 +934,7 @@ void ExtensionHost::Impl::verifyApprovals()
     ++approvalRunning;
     struct ApprovalCheckInput {
         QString path;
-        QJsonObject release;
+        Json release = Json::object();
         bool checkManaged = false;
     };
     struct ApprovalCheckOutput {
@@ -925,8 +944,8 @@ void ExtensionHost::Impl::verifyApprovals()
     QMap<QString, ApprovalCheckInput> inputs;
     const auto pathsById = std::exchange(approvedPaths, {});
     for (const auto &[id, path] : pathsById.asKeyValueRange()) {
-        const auto release = releases.records().value(id).toObject();
-        const bool checkManaged = !release.isEmpty()
+        const auto release = releaseRecordFor(releases, id);
+        const bool checkManaged = !release.empty()
             && path == releases.manifest(id, release)
             && !release.contains("probation") && !release.contains("restore_approval");
         inputs.insert(id, ApprovalCheckInput{path, release, checkManaged});
@@ -963,7 +982,7 @@ void ExtensionHost::Impl::verifyApprovals()
                 }
                 entry.manifest = std::move(manifest);
                 if (entry.manifest.valid && entry.approval.fingerprint == entry.manifest.fingerprint
-                    && entry.approval.requested.isEmpty()) {
+                    && entry.approval.requested.empty()) {
                     auto enriched = entry.approval;
                     enriched.requested = requestedCapabilities(entry.manifest.status);
                     enriched.version = entry.manifest.status.version;
@@ -1204,14 +1223,14 @@ void ExtensionHost::Impl::replaceProcess(Entry &entry, const QString &failMessag
     }
 }
 
-QJsonObject ExtensionHost::Impl::effectiveSettingsFor(const Entry &entry) const
+Json ExtensionHost::Impl::effectiveSettingsFor(const Entry &entry) const
 {
-    if (entry.manifest.status.settings.isEmpty()) return {};
-    const QJsonObject stored = ExtensionSettings::loadStoredValues(settingsRoot, entry.manifest.status.id);
+    if (entry.manifest.status.settings.isEmpty()) return Json::object();
+    const Json stored = ExtensionSettings::loadStoredValues(settingsRoot, entry.manifest.status.id);
     return ExtensionSettings::effectiveValues(entry.manifest.status.settings, stored);
 }
 
-bool ExtensionHost::Impl::restartRequiredFor(const Entry &entry, const QJsonObject &effective) const
+bool ExtensionHost::Impl::restartRequiredFor(const Entry &entry, const Json &effective) const
 {
     return entry.process && entry.process->running() && !entry.process->stopping()
         && entry.deliveredSettings.has_value() && *entry.deliveredSettings != effective;
@@ -1242,7 +1261,7 @@ void ExtensionHost::Impl::flushPendingScoped(Entry &entry)
             });
             continue;
         }
-        for (auto it = context.begin(); it != context.end(); ++it) req.params.insert(it.key(), it.value());
+        for (auto it = context.begin(); it != context.end(); ++it) req.params[it.key()] = it.value();
         entry.idleSince = wallNowMs;
         const auto reqId = req.id;
         const int timeoutMs = static_cast<int>(std::min<qint64>(remaining, std::numeric_limits<int>::max()));
@@ -1287,11 +1306,11 @@ void ExtensionHost::Impl::appendReport(const PlaybackSessionEvent &event, MediaR
         return;
     }
     auto data = event.toJson();
-    data.insert(u"item"_s, ref->item);
-    data.remove(u"track_path"_s);
-    data.remove(u"media_uri"_s);
-    if (data.contains(u"error"_s)) data.insert(u"error"_s, sanitizeReportErrorCode(event.error));
-    if (QJsonDocument(event.reportContext).toJson(QJsonDocument::Compact).size() > 4096
+    data["item"] = jsonqt::jstr(ref->item);
+    data.erase("track_path");
+    data.erase("media_uri");
+    if (data.contains("error")) data["error"] = jsonqt::jstr(sanitizeReportErrorCode(event.error));
+    if (muzaiten::native::dumpJson(event.reportContext).size() > 4096
         || !validReportContextValue(event.reportContext)) {
         problem = u"Extension report context is invalid or exceeds its limit"_s;
         storageFailure(problem);
@@ -1299,7 +1318,7 @@ void ExtensionHost::Impl::appendReport(const PlaybackSessionEvent &event, MediaR
         return;
     }
     if (!done) {
-        entry->pendingReportAppends.append({std::move(data)});
+        entry->pendingReportAppends.append(Entry::PendingReportAppend{std::move(data)});
         if (!shuttingDown) entry->shutdownReportAppendFailed = false;
         syncMaintenanceTimer();
         if (!entry->reportAppendInFlight
@@ -1351,7 +1370,7 @@ void ExtensionHost::Impl::dispatchNextReportAppend(const QString &id)
     if (shuttingDown && entry->shutdownReportAppendFailed)
         return;
     entry->reportAppendInFlight = true;
-    const QJsonObject data = entry->pendingReportAppends.front().data;
+    const Json data = entry->pendingReportAppends.front().data;
     outbox.append(id, data, [this, id](bool ok, QString appendError) mutable {
         auto *current = find(id);
         if (!current) {
@@ -1522,7 +1541,7 @@ void ExtensionHost::Impl::recordCredentials(const ExtensionStoredConnection &row
 }
 
 void ExtensionHost::Impl::requestSecret(Entry &entry, quint64 generation, ExtensionSecrets::Operation operation,
-                   const QJsonObject &params, const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
+                   const Json &params, const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
                    ExtensionProcess::IncomingReply reply)
 {
     if (!entry.manifest.status.granted.contains(ExtensionSecrets::capability)) {
@@ -1534,9 +1553,9 @@ void ExtensionHost::Impl::requestSecret(Entry &entry, quint64 generation, Extens
         reply({}, QStringLiteral("stale_connection"));
         return;
     }
-    const auto slot = params.value(QStringLiteral("slot")).toString();
+    const auto slot = jsonqt::qstr(params, "slot");
     const bool put = operation == ExtensionSecrets::Operation::Put;
-    if (params.size() != (put ? 4 : 3) || !entry.manifest.secretSlots.contains(slot)) {
+    if (!params.is_object() || params.size() != (put ? 4u : 3u) || !entry.manifest.secretSlots.contains(slot)) {
         reply({}, QStringLiteral("invalid_secret_request"));
         return;
     }
@@ -1557,11 +1576,14 @@ void ExtensionHost::Impl::requestSecret(Entry &entry, quint64 generation, Extens
     }
     QByteArray value;
     if (put) {
-        QString text = params.value(QStringLiteral("value")).toString();
-        value = text.toUtf8();
-        const bool validSecret = !value.isEmpty() && value.size() <= ExtensionSecrets::maxValueBytes
-            && secretText(value) == text;
-        ExtensionSecrets::wipe(text);
+        const Json *rawValue = jsonqt::findField(params, "value");
+        const bool isStr = rawValue != nullptr && rawValue->is_string();
+        if (isStr) {
+            const auto &s = rawValue->get_ref<const std::string &>();
+            value = QByteArray(s.data(), static_cast<qsizetype>(s.size()));
+        }
+        const bool validSecret = isStr && !value.isEmpty() && value.size() <= ExtensionSecrets::maxValueBytes
+            && secretText(value).has_value();
         if (!validSecret) {
             ExtensionSecrets::wipe(value);
             reply({}, QStringLiteral("invalid_secret_request"));
@@ -1601,15 +1623,14 @@ void ExtensionHost::Impl::requestSecret(Entry &entry, quint64 generation, Extens
             }
             auto response = ref.toJson();
             if (operation == ExtensionSecrets::Operation::Get) {
-                const auto text = secretText(bytes);
-                if (!text) { reply({}, QStringLiteral("storage_unavailable")); return; }
-                response.insert(QStringLiteral("value"), *text);
+                if (!secretText(bytes).has_value()) { reply({}, QStringLiteral("storage_unavailable")); return; }
+                response["value"] = std::string(bytes.data(), static_cast<std::size_t>(bytes.size()));
             }
             reply(std::move(response), {});
         });
 }
 
-void ExtensionHost::Impl::requested(const QString &id, quint64 generation, const QString &method, const QJsonObject &params,
+void ExtensionHost::Impl::requested(const QString &id, quint64 generation, const QString &method, const Json &params,
                const std::shared_ptr<ExtensionProcess::Incoming> &incoming, ExtensionProcess::IncomingReply reply)
 {
     auto *entry = find(id);
@@ -1650,14 +1671,14 @@ void ExtensionHost::Impl::requested(const QString &id, quint64 generation, const
     }
     if (!initialized || !backlogsLoaded) { rejectOpen(QStringLiteral("storage_unavailable")); return; }
     if (entry->opening || entry->removing || entry->updating) { rejectOpen(QStringLiteral("connection_busy")); return; }
-    const auto account = params.value(QStringLiteral("account")).toString();
-    const auto name = params.value(QStringLiteral("name")).toString();
+    const auto account = jsonqt::qstr(params, "account");
+    const auto name = jsonqt::qstr(params, "name");
     if (account.isEmpty() || account == ExtensionCatalogue::extensionOwnerAccountToken
         || account.toUtf8().size() > 512 || account.contains(QChar::Null)
         || name.isEmpty() || name.size() > 80 || name.contains(QChar::Null)) {
         rejectOpen(QStringLiteral("invalid_connection")); return;
     }
-    if ((params.contains(QStringLiteral("connection")) || params.contains(QStringLiteral("generation")))
+    if ((jsonqt::hasField(params, "connection") || jsonqt::hasField(params, "generation"))
         && (!entry->binding || ExtensionConnectionRef::read(params) != entry->binding)) {
         rejectOpen(QStringLiteral("stale_connection")); return;
     }
@@ -1735,38 +1756,38 @@ void ExtensionHost::Impl::requested(const QString &id, quint64 generation, const
     });
 }
 
-void ExtensionHost::Impl::notified(const QString &id, quint64 generation, const QString &name, const QJsonObject &data)
+void ExtensionHost::Impl::notified(const QString &id, quint64 generation, const QString &name, const Json &data)
 {
     auto *entry = find(id);
-    if (!entry || !live(*entry, generation) || shuttingDown) return;
+    if (!entry || !live(*entry, generation) || shuttingDown || !data.is_object()) return;
     auto &status = entry->manifest.status;
     const auto ref = ExtensionConnectionRef::read(data);
-    const bool scoped = data.contains(QStringLiteral("connection")) || data.contains(QStringLiteral("generation"));
+    const bool scoped = data.contains("connection") || data.contains("generation");
     if (scoped && (!ref || ref != entry->binding || entry->removing)) return;
     if (name == QStringLiteral("status")) {
         if (entry->binding && !entry->removing) {
-            if (data.contains(QStringLiteral("account_label")))
-                entry->accountLabel = plainText(data.value(QStringLiteral("account_label")).toString()).left(120);
-            if (data.contains(QStringLiteral("account_handle")))
-                entry->accountHandle = plainText(data.value(QStringLiteral("account_handle")).toString()).left(120);
+            if (data.contains("account_label"))
+                entry->accountLabel = plainText(jsonqt::qstr(data, "account_label")).left(120);
+            if (data.contains("account_handle"))
+                entry->accountHandle = plainText(jsonqt::qstr(data, "account_handle")).left(120);
         }
-        if (data.contains(QStringLiteral("account_avatar"))) {
+        if (const Json *avatarVal = jsonqt::findField(data, "account_avatar")) {
             const auto nextAvatar = entry->binding
-                ? ExtensionArtworkDescriptor::parse(data.value(QStringLiteral("account_avatar")))
+                ? ExtensionArtworkDescriptor::parse(*avatarVal)
                 : std::nullopt;
             if (entry->accountAvatar != nextAvatar) {
                 entry->accountAvatar = nextAvatar;
                 retireUnauthorizedAccountAvatars(*entry);
             }
         }
-        const auto stateName = data.value(QStringLiteral("state")).toString();
-        if (!data.contains(QStringLiteral("capability"))) {
+        const auto stateName = jsonqt::qstr(data, "state");
+        if (!data.contains("capability")) {
             if (scoped) return;
             const bool ready = stateName == QStringLiteral("ready");
             status.state = ready ? ExtensionStatus::State::Ready : ExtensionStatus::State::NeedsAttention;
             status.message = ready ? QString() : QStringLiteral("Extension needs attention");
         } else {
-            const auto cap = data.value(QStringLiteral("capability")).toString();
+            const auto cap = jsonqt::qstr(data, "capability");
             const auto state = ExtensionReadiness::parseState(stateName);
             if (!state || !status.granted.contains(cap)) return;
             if (*state == ExtensionReadiness::State::NeedsSignIn) {
@@ -1776,7 +1797,7 @@ void ExtensionHost::Impl::notified(const QString &id, quint64 generation, const 
                     retireUnauthorizedAccountAvatars(*entry);
                 }
             }
-            auto reason = data.value(QStringLiteral("reason")).toString();
+            auto reason = jsonqt::qstr(data, "reason");
             if (reason != QStringLiteral("storage_unavailable")
                 && reason != QStringLiteral("upstream_unavailable")
                 && ExtensionProcess::publicReason(reason).isEmpty()) {
@@ -1805,23 +1826,23 @@ void ExtensionHost::Impl::notified(const QString &id, quint64 generation, const 
         if (!status.granted.contains(QStringLiteral("lease"))) return;
         if (status.granted.contains(QStringLiteral("connections")) && (!scoped || !ref || ref != entry->binding))
             return;
-        const QString leaseId = data.value(QStringLiteral("lease")).toString();
-        const QString reason = normalizeLeaseInvalidationReason(data.value(QStringLiteral("reason")).toString());
+        const QString leaseId = jsonqt::qstr(data, "lease");
+        const QString reason = normalizeLeaseInvalidationReason(jsonqt::qstr(data, "reason"));
         invalidateLeases(*entry, leaseId, reason, ref ? ref->id : QString{});
         return;
     }
     if (!ref || !status.granted.contains(QStringLiteral("work.status"))) return;
     ExtensionWorkStatus work;
     int pending = 0, unknown = 0;
-    if (!workCount(data.value(QStringLiteral("active")), work.active)
-        || !workCount(data.value(QStringLiteral("pending")), pending)) return;
+    if (!workCount(jsonqt::findField(data, "active"), work.active)
+        || !workCount(jsonqt::findField(data, "pending"), pending)) return;
     work.pending = pending;
-    if (data.contains(QStringLiteral("unknown"))) {
-        if (!workCount(data.value(QStringLiteral("unknown")), unknown) || unknown > pending) return;
+    if (const Json *unknownVal = jsonqt::findField(data, "unknown")) {
+        if (!workCount(unknownVal, unknown) || unknown > pending) return;
         work.unknown = unknown;
     }
-    const auto wake = data.value(QStringLiteral("next_wake_ms"));
-    if (!wake.isUndefined() && !wake.isNull() && !extensionPositiveInteger(wake, work.nextWakeMs)) return;
+    if (const Json *wake = jsonqt::findField(data, "next_wake_ms");
+        wake && !wake->is_null() && !extensionPositiveInteger(*wake, work.nextWakeMs)) return;
     ExtensionConnectionOperation operation;
     operation.kind = ExtensionConnectionOperation::Kind::Work;
     operation.extension = id;
@@ -2048,12 +2069,12 @@ bool ExtensionHost::Impl::dispatchArtworkClear(Entry &entry)
     const auto key = artworkClearKey(entry.manifest.status.id);
     const auto token = settings.setting(key);
     if (token.isEmpty()) return false;
-    entry.process->request(++nextRequest, u"resource.clear_cache"_s, {}, ExtensionArtwork::deadlineMs,
-        [this, key, token](Async::Result<QJsonObject> reply) {
+    entry.process->request(++nextRequest, u"resource.clear_cache"_s, Json::object(), ExtensionArtwork::deadlineMs,
+        [this, key, token](Async::Result<Json> reply) {
             // A late receipt may only retire its own request. Unsupported helpers
             // have no blob-clear contract. Transient failures retry on next launch.
             if ((reply.error.code == u"unknown_method"_s
-                 || (reply.ok() && reply.value && reply.value->value(u"cleared"_s).toBool()))
+                 || (reply.ok() && reply.value && jsonqt::boolField(*reply.value, "cleared", false)))
                 && settings.setting(key) == token)
                 settings.removeSetting(key);
         });
@@ -2066,8 +2087,8 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
     if (entry.process && entry.process->running()) return true;
     const auto reread = ExtensionManifestReader::read(entry.manifest.path);
     if (recordIncompatibility(entry, reread)) return false;
-    const auto release = releases.records().value(entry.manifest.status.id).toObject();
-    const bool managedFilesValid = release.isEmpty()
+    const auto release = releaseRecordFor(releases, entry.manifest.status.id);
+    const bool managedFilesValid = release.empty()
         || entry.manifest.path != releases.manifest(entry.manifest.status.id, release)
         || releases.verifyManagedFiles(entry.manifest.status.id, release);
     if (!managedFilesValid || !reread.valid || reread.fingerprint != entry.manifest.fingerprint
@@ -2099,13 +2120,13 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
     resetDelivery(entry);
     entry.retiredDelivery.clear();
     const auto generation = ++entry.generation;
-    const QJsonObject effectiveSettings = effectiveSettingsFor(entry);
+    const Json effectiveSettings = effectiveSettingsFor(entry);
     auto process = std::make_shared<ExtensionProcess>(entry.manifest,
         joinFsPath(paths.dataRoot, id), joinFsPath(paths.stateRoot, id), joinFsPath(paths.cacheRoot, id),
         entry.diagnostics, effectiveSettings, loop);
     entry.process = process;
     entry.deliveredSettings = entry.manifest.status.settings.isEmpty()
-        ? std::nullopt : std::optional<QJsonObject>(effectiveSettings);
+        ? std::nullopt : std::optional<Json>(effectiveSettings);
     process->speculativeLeaseCount = [this, id, generation]() -> qsizetype {
         const auto *current = find(id);
         if (!current || current->generation != generation) return 0;
@@ -2204,10 +2225,10 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
         if (shuttingDown) checkShutdown();
     };
     process->acknowledged = [this, id, generation](qint64 seq) { acknowledge(id, generation, seq); };
-    process->notified = [this, id, generation](QString name, QJsonObject data) {
+    process->notified = [this, id, generation](QString name, Json data) {
         notified(id, generation, name, data);
     };
-    process->requested = [this, id, generation](QString method, QJsonObject params, auto incoming, auto reply) {
+    process->requested = [this, id, generation](QString method, Json params, auto incoming, auto reply) {
         requested(id, generation, method, params, incoming, std::move(reply));
     };
     q->extensionsChanged();
@@ -2218,8 +2239,8 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
     return true;
 }
 
-Async::RequestId ExtensionHost::Impl::requestTrackAction(const QString &id, const QString &method, QJsonObject params,
-                                    const QString &accountPin, std::function<void(Async::Result<QJsonObject>)> done,
+Async::RequestId ExtensionHost::Impl::requestTrackAction(const QString &id, const QString &method, Json params,
+                                    const QString &accountPin, std::function<void(Async::Result<Json>)> done,
                                     bool requireAccountPin)
 {
     const auto connection = q->serviceRouting()->connectionForAccountPin(id, accountPin);
@@ -2231,12 +2252,12 @@ Async::RequestId ExtensionHost::Impl::requestTrackAction(const QString &id, cons
         });
         return requestId;
     }
-    if (!connection->isEmpty()) params.insert(u"connection"_s, *connection);
+    if (!connection->isEmpty()) params["connection"] = jsonqt::jstr(*connection);
     return request(id, method, params, std::move(done));
 }
 
-Async::RequestId ExtensionHost::Impl::request(const QString &id, const QString &method, const QJsonObject &params,
-                         std::function<void(Async::Result<QJsonObject>)> done, quint64 timingAttempt,
+Async::RequestId ExtensionHost::Impl::request(const QString &id, const QString &method, const Json &params,
+                         std::function<void(Async::Result<Json>)> done, quint64 timingAttempt,
                          Async::RequestId deferredId)
 {
     const auto requestId = deferredId ? deferredId : ++nextRequest;
@@ -2271,14 +2292,15 @@ Async::RequestId ExtensionHost::Impl::request(const QString &id, const QString &
         || method == QStringLiteral("accounts.switch");
     const bool connectionScopedMethod = connectionRequiredFeature
         || method == QStringLiteral("actions.invoke");
-    const auto expectedId = params.value(QStringLiteral("connection")).toString();
+    const auto expectedId = jsonqt::qstr(params, "connection");
     const auto expectedBinding = entry && entry->binding ? entry->binding
         : hasStoredConn ? std::optional{storedConn->status.ref} : std::nullopt;
     const bool wrongAccount = !expectedId.isEmpty() && (!usesConnections || !expectedBinding
         || expectedBinding->id != expectedId);
     const QString account = expectedBinding ? expectedBinding->id : QString{};
-    const bool speculative = media && (params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("prefetch"))
-        || params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("prepare-next")));
+    const QString purpose = jsonqt::qstr(params, "purpose");
+    const bool speculative = media && (purpose == QStringLiteral("prefetch")
+        || purpose == QStringLiteral("prepare-next"));
     if (entry && media && !wrongAccount) {
         if (const auto readiness = explicitCapabilityReadiness(*entry, QStringLiteral("media.resolve"));
             readiness && readiness->state != ExtensionReadiness::State::Ready) {
@@ -2319,7 +2341,7 @@ Async::RequestId ExtensionHost::Impl::request(const QString &id, const QString &
             entry->speculativeBlockedUntil = 0;
             entry->lastSpeculativeResolveAt = 0;
         }
-        if (params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("play"))) {
+        if (purpose == QStringLiteral("play")) {
             entry->speculativeBlockedUntil = 0;
             const auto pending = entry->speculativeResolves.values();
             for (const auto pendingId : pending) cancel(pendingId);
@@ -2328,10 +2350,10 @@ Async::RequestId ExtensionHost::Impl::request(const QString &id, const QString &
         }
         if (speculative) {
             const auto &cap = entry->manifest.status.streamingCapacity;
-            const int depth = params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("prepare-next"))
-                ? 1 : params.value(QStringLiteral("prefetch_depth")).toInt(0);
+            const int depth = purpose == QStringLiteral("prepare-next")
+                ? 1 : jsonqt::intField(params, "prefetch_depth", 0);
             const qint64 current = monotonicNow();
-            const bool prefetchOff = params.value(QStringLiteral("purpose")) == QJsonValue(ExtensionProtocol::prefetch)
+            const bool prefetchOff = purpose == ExtensionProtocol::prefetch
                 && !entry->manifest.negotiatedFeatures.contains(ExtensionProtocol::prefetch);
             const bool paused = prefetchOff || entry->speculativeBlockedUntil == -1
                 || entry->speculativeBlockedUntil > current;
@@ -2379,7 +2401,7 @@ Async::RequestId ExtensionHost::Impl::request(const QString &id, const QString &
         entry->mediaResolves.insert(requestId);
         auto original = std::move(done);
         done = [this, id, requestId, speculative, account = entry->speculativeAccount,
-                callback = std::move(original)](Async::Result<QJsonObject> result) mutable {
+                callback = std::move(original)](Async::Result<Json> result) mutable {
             if (auto *current = find(id)) {
                 current->mediaResolves.remove(requestId);
                 scheduleAutoUpdate();
@@ -2410,10 +2432,10 @@ Async::RequestId ExtensionHost::Impl::request(const QString &id, const QString &
         syncMaintenanceTimer();
         return requestId;
     }
-    auto scoped = params;
+    Json scoped = params.is_object() ? params : Json::object();
     if (entry->binding) {
         const auto context = entry->binding->toJson();
-        for (auto it = context.begin(); it != context.end(); ++it) scoped.insert(it.key(), it.value());
+        for (auto it = context.begin(); it != context.end(); ++it) scoped[it.key()] = it.value();
     }
     entry->process->request(requestId, method, scoped, requestDeadlineMs, [this, requestId, done = std::move(done)](auto result) mutable {
         requests.remove(requestId);
@@ -2501,23 +2523,37 @@ bool ExtensionHost::Impl::canRetryReport(const Entry &entry, const ExtensionRepo
 QString ExtensionHost::Impl::reportTarget(const Entry &entry, const ExtensionReportGroup &group)
 {
     const auto *row = currentConnection(entry);
-    const QJsonArray scope{entry.reportScope, group.extension, group.connection,
-        QString::number(group.lastSequence), group.count, group.visible, group.oldestMs,
-        row ? row->status.ref.toJson() : QJsonObject{}, entry.connections.size(),
-        QString::number(entry.deliveryEpoch), reportReason(entry, group)};
-    const QByteArray encoded = QJsonDocument(scope).toJson(QJsonDocument::Compact);
-    const std::string hex = muzaiten::native::sha256Hex(
-        std::string_view(encoded.constData(), static_cast<size_t>(encoded.size())));
+    const Json scope = Json::array({
+        jsonqt::jstr(entry.reportScope),
+        jsonqt::jstr(group.extension),
+        jsonqt::jstr(group.connection),
+        jsonqt::jstr(QString::number(group.lastSequence)),
+        group.count,
+        group.visible,
+        group.oldestMs,
+        row ? row->status.ref.toJson() : Json::object(),
+        static_cast<qint64>(entry.connections.size()),
+        jsonqt::jstr(QString::number(entry.deliveryEpoch)),
+        jsonqt::jstr(reportReason(entry, group)),
+    });
+    const std::string encoded = muzaiten::native::dumpJson(scope);
+    const std::string hex = muzaiten::native::sha256Hex(encoded);
     return QString::fromLatin1(hex.data(), static_cast<qsizetype>(hex.size()));
 }
 
-QJsonArray ExtensionHost::Impl::reportGroups(const Entry &entry)
+Json ExtensionHost::Impl::reportGroups(const Entry &entry)
 {
-    QJsonArray groups;
+    Json groups = Json::array();
     for (const auto &group : entry.reports) {
-        groups.append(QJsonObject{{"target", reportTarget(entry, group)}, {"count", group.count},
-            {"visible", group.visible}, {"oldest_ms", group.oldestMs}, {"connection", group.connection},
-            {"reason", reportReason(entry, group)}, {"can_retry", canRetryReport(entry, group)}});
+        groups.push_back(Json{
+            {"target", jsonqt::jstr(reportTarget(entry, group))},
+            {"count", group.count},
+            {"visible", group.visible},
+            {"oldest_ms", group.oldestMs},
+            {"connection", jsonqt::jstr(group.connection)},
+            {"reason", jsonqt::jstr(reportReason(entry, group))},
+            {"can_retry", canRetryReport(entry, group)},
+        });
     }
     return groups;
 }
@@ -2870,22 +2906,22 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
     for (const auto &[id, entry] : d->entries) {
         if (!filter.isEmpty() && id != filter) continue;
         auto status = entry.manifest.status;
-        const auto release = d->releases.records().value(id).toObject();
-        if (!release.isEmpty() && entry.manifest.path == d->releases.manifest(id, release)) {
+        const auto release = releaseRecordFor(d->releases, id);
+        if (!release.empty() && entry.manifest.path == d->releases.manifest(id, release)) {
             status.releaseSource = u"managed"_s;
-            const auto trust = release.value("trust").toString();
+            const auto trust = jsonqt::qstr(release, "trust");
             if (trust == u"first-party" || trust == u"third-party") status.releaseTrust = trust;
-            status.publisherFingerprint = release.value("fingerprint").toString();
-            status.autoUpdateEligible = !status.publisherFingerprint.isEmpty() && !release.value("repository").toString().isEmpty()
+            status.publisherFingerprint = jsonqt::qstr(release, "fingerprint");
+            status.autoUpdateEligible = !status.publisherFingerprint.isEmpty() && !jsonqt::qstr(release, "repository").isEmpty()
                 && (trust == u"first-party" || trust == u"third-party");
             status.autoUpdate = status.autoUpdateEligible && d->autoEnabled(id);
-            status.autoUpdateReason = release.value("auto_reason").toString();
-            status.reviewDigest = release.value("review_digest").toString();
-            status.failedVersion = release.value("failed_version").toString();
-            status.rollbackReason = release.value("rollback_reason").toString();
-            const auto available = release.value("available").toObject();
-            status.remoteVersion = available.value("version").toString();
-            status.releaseHold = available.value("hold").toString();
+            status.autoUpdateReason = jsonqt::qstr(release, "auto_reason");
+            status.reviewDigest = jsonqt::qstr(release, "review_digest");
+            status.failedVersion = jsonqt::qstr(release, "failed_version");
+            status.rollbackReason = jsonqt::qstr(release, "rollback_reason");
+            const auto available = jsonqt::fieldObject(release, "available");
+            status.remoteVersion = jsonqt::qstr(available, "version");
+            status.releaseHold = jsonqt::qstr(available, "hold");
         }
         if ((status.state == ExtensionStatus::State::Ready || status.state == ExtensionStatus::State::NeedsAttention
              || status.state == ExtensionStatus::State::Stopped) && (!entry.accountErrors.isEmpty()
@@ -2914,7 +2950,7 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
             status.lastError = disk.status.lastError;
             status.missingRequirements = disk.status.missingRequirements;
             status.signInAvailable = false;
-        } else if (inspectFiles && !release.isEmpty() && disk.valid
+        } else if (inspectFiles && !release.empty() && disk.valid
                    && entry.manifest.path == d->releases.manifest(id, release)
                    && !release.contains("probation") && !release.contains("restore_approval")
                    && !d->releases.verifyManagedFiles(id, release)) {
@@ -2943,13 +2979,13 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
             status.capabilities = disk.status.capabilities;
             status.availableOptional = disk.status.availableOptional;
             status.optionalCapabilities = disk.status.optionalCapabilities;
-            if (!entry.approval.requested.isEmpty())
+            if (!entry.approval.requested.empty())
                 status.capabilitiesChanged = requestedCapabilities(status) != entry.approval.requested;
             for (const auto &cap : status.availableOptional) {
                 if (entry.approval.capabilities.contains(cap)) status.previousOptionalGrants.append(cap);
             }
             auto previous = entry.approval.capabilities;
-            for (const auto &value : entry.approval.requested.value(u"optional"_s).toArray()) previous.append(value.toString());
+            previous.append(jsonqt::qstrList(entry.approval.requested, "optional"));
             for (const auto &cap : status.capabilities) {
                 if (!entry.approval.capabilities.contains(cap) && !status.addedCapabilities.contains(cap))
                     status.addedCapabilities.append(cap);
@@ -3005,7 +3041,7 @@ ExtensionHost::ExtensionSettingsResult ExtensionHost::extensionSettings(const QS
         }
         return {false, QStringLiteral("invalid-manifest"), QStringLiteral("Extension manifest is invalid"), {}};
     }
-    const QJsonObject effective = d->effectiveSettingsFor(*entry);
+    const Json effective = d->effectiveSettingsFor(*entry);
     return {
         true,
         {},
@@ -3018,7 +3054,7 @@ ExtensionHost::ExtensionSettingsResult ExtensionHost::extensionSettings(const QS
         },
     };
 }
-ExtensionHost::ExtensionSettingsResult ExtensionHost::setExtensionSettings(const QString &id, const QJsonObject &values)
+ExtensionHost::ExtensionSettingsResult ExtensionHost::setExtensionSettings(const QString &id, const Json &values)
 {
     if (d->shuttingDown) {
         return {false, QStringLiteral("unavailable"), QStringLiteral("Extension host is shutting down"), {}};
@@ -3041,11 +3077,11 @@ ExtensionHost::ExtensionSettingsResult ExtensionHost::setExtensionSettings(const
     if (!validated) {
         return {false, QStringLiteral("invalid-request"), validated.error(), {}};
     }
-    const QJsonObject existingStored = ExtensionSettings::loadStoredValues(d->settingsRoot, id);
-    const QJsonObject beforeEffective = ExtensionSettings::effectiveValues(entry->manifest.status.settings, existingStored);
-    QJsonObject afterEffective = beforeEffective;
-    if (!validated->isEmpty()) {
-        const QJsonObject merged = ExtensionSettings::mergeStoredValues(entry->manifest.status.settings, existingStored, *validated);
+    const Json existingStored = ExtensionSettings::loadStoredValues(d->settingsRoot, id);
+    const Json beforeEffective = ExtensionSettings::effectiveValues(entry->manifest.status.settings, existingStored);
+    Json afterEffective = beforeEffective;
+    if (!validated->empty()) {
+        const Json merged = ExtensionSettings::mergeStoredValues(entry->manifest.status.settings, existingStored, *validated);
         QString saveError;
         if (!ExtensionSettings::saveStoredValues(d->settingsRoot, id, merged, &saveError)) {
             return {false, QStringLiteral("storage-error"),
@@ -3087,13 +3123,13 @@ ExtensionHost::ExtensionSettingsResult ExtensionHost::resetExtensionSettings(con
         }
         return {false, QStringLiteral("invalid-manifest"), QStringLiteral("Extension manifest is invalid"), {}};
     }
-    const QJsonObject beforeEffective = d->effectiveSettingsFor(*entry);
+    const Json beforeEffective = d->effectiveSettingsFor(*entry);
     QString resetError;
     if (!ExtensionSettings::resetStoredValues(d->settingsRoot, id, &resetError)) {
         return {false, QStringLiteral("storage-error"),
                 resetError.isEmpty() ? QStringLiteral("Cannot reset extension settings") : resetError, {}};
     }
-    const QJsonObject afterEffective = ExtensionSettings::effectiveValues(entry->manifest.status.settings, {});
+    const Json afterEffective = ExtensionSettings::effectiveValues(entry->manifest.status.settings, Json::object());
     if (beforeEffective != afterEffective) {
         extensionSettingsChanged(id);
     }
@@ -3204,9 +3240,9 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
     if (enabled) {
         auto current = ExtensionManifestReader::read(entry->manifest.path);
         if (d->recordIncompatibility(*entry, current)) { d->error = current.status.compatibilityMessage(); return false; }
-        const auto release = d->releases.records().value(id).toObject();
-        if (!release.isEmpty() && entry->manifest.path == d->releases.manifest(id, release)
-            && (release.value("approved_files").toString().toLatin1() != current.fingerprint
+        const auto release = releaseRecordFor(d->releases, id);
+        if (!release.empty() && entry->manifest.path == d->releases.manifest(id, release)
+            && (jsonqt::qstr(release, "approved_files").toLatin1() != current.fingerprint
                 || !d->releases.verifyManagedFiles(id, release))) {
             d->error = u"Managed files changed. Install a verified release again."_s;
             return false;
@@ -3343,7 +3379,7 @@ bool ExtensionHost::onlineReleaseChecks() const
     return d->settings.setting(u"extensions/online-release-checks"_s) == u"1";
 }
 
-QJsonObject ExtensionHost::setAutoUpdate(const QString &id, bool enabled)
+Json ExtensionHost::setAutoUpdate(const QString &id, bool enabled)
 {
     const auto statuses = extensionStatuses(id, false);
     if (id.isEmpty() || statuses.size() != 1) return failure(u"Unknown extension"_s);
@@ -3358,7 +3394,7 @@ QJsonObject ExtensionHost::setAutoUpdate(const QString &id, bool enabled)
         d->pendingUpdates.remove(id);
     }
     extensionsChanged();
-    return {{"ok", true}, {"id", id}, {"auto_update", enabled}};
+    return Json{{"ok", true}, {"id", jsonqt::jstr(id)}, {"auto_update", enabled}};
 }
 
 bool ExtensionHost::setOnlineReleaseChecks(bool enabled)
@@ -3377,27 +3413,28 @@ bool ExtensionHost::setOnlineReleaseChecks(bool enabled)
     return true;
 }
 
-void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, std::function<void(QJsonObject)> done)
+void ExtensionHost::releaseCommand(const QString &operation, Json args, std::function<void(Json)> done)
 {
     const bool remote = operation != u"install";
-    if ((args.contains(u"adopt_local"_s) && !args.value(u"adopt_local"_s).isBool())
-        || (args.contains(u"allow_offline_activation"_s) && !args.value(u"allow_offline_activation"_s).isBool()))
+    const Json *adoptVal = jsonqt::findField(args, "adopt_local");
+    const Json *offlineVal = jsonqt::findField(args, "allow_offline_activation");
+    if ((adoptVal && !adoptVal->is_boolean()) || (offlineVal && !offlineVal->is_boolean()))
         return done(failure(u"Invalid extension release option"_s));
-    const bool adoptLocal = args.value(u"adopt_local"_s).toBool();
-    const bool allowOfflineActivation = operation != u"automatic"_s && args.value(u"allow_offline_activation"_s).toBool();
+    const bool adoptLocal = jsonqt::boolField(args, "adopt_local", false);
+    const bool allowOfflineActivation = operation != u"automatic"_s && jsonqt::boolField(args, "allow_offline_activation", false);
     if (adoptLocal && remote)
         return done(failure(u"--adopt-local is only supported for local installs"_s));
     if (remote && !onlineReleaseChecks()) return done(failure(u"Online extension checks are off"_s));
     if (d->releaseBusy || d->shuttingDown) return done(failure(u"Extension release manager is busy"_s));
     if (operation != u"check" && (!d->initialized || !d->backlogsLoaded))
         return done(failure(u"Extension report storage is not ready"_s));
-    if (operation == u"download" && args.value("id").toString().isEmpty())
+    if (operation == u"download" && jsonqt::qstr(args, "id").isEmpty())
         return done(failure(u"Select an extension to update"_s));
     QStringList ids, local;
-    const auto selected = args.value("id").toString();
+    const auto selected = jsonqt::qstr(args, "id");
     for (const auto &[id, entry] : d->entries) {
-        const auto record = d->releases.records().value(id).toObject();
-        const bool managed = !record.isEmpty() && (entry.manifest.valid || entry.manifest.status.state == ExtensionStatus::State::NeedsUpdate)
+        const auto record = releaseRecordFor(d->releases, id);
+        const bool managed = !record.empty() && (entry.manifest.valid || entry.manifest.status.state == ExtensionStatus::State::NeedsUpdate)
             && entry.manifest.path == d->releases.manifest(id, record);
         if (!managed) {
             if (!adoptLocal || fsPathExists(entry.manifest.path))
@@ -3408,7 +3445,7 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
             if (id == selected) return done(failure(u"Extension activation in progress"_s));
             continue;
         }
-        if (!managed || record.value("trust").toString() == u"unsigned" || record.value("repository").toString().isEmpty()) {
+        if (!managed || jsonqt::qstr(record, "trust") == u"unsigned" || jsonqt::qstr(record, "repository").isEmpty()) {
             if (id == selected) return done(failure(managed ? u"Release needs a signed update channel"_s : u"Extension is locally managed"_s));
             continue;
         }
@@ -3432,24 +3469,24 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
             d->pendingChecks.remove(id);
             if (needsCompatibilityReleaseCheck(id, d->autoEnabled(id))) d->incompatibleChecked.insert(id);
         }
-        auto choices = args;
-        choices.insert("id", id);
+        Json choices = args.is_object() ? args : Json::object();
+        choices["id"] = jsonqt::jstr(id);
         const auto continuation = weak.lock();
         const bool automatic = operation == u"automatic";
         d->releases.prepare(d->alive.token(), automatic ? u"download"_s : operation, choices, local,
-            [this, id, choices, automatic, operation, adoptLocal, allowOfflineActivation, continuation, &errors, done](QJsonObject result) {
+            [this, id, choices, automatic, operation, adoptLocal, allowOfflineActivation, continuation, &errors, done](Json result) {
                 const auto failed = [&](QString message) {
                     errors.append(std::move(message));
                     (*continuation)();
                 };
-                const auto staged = result.value("record").toObject();
-                const auto ext = result.value("id").toString();
+                const auto staged = jsonqt::fieldObject(result, "record");
+                const auto ext = jsonqt::qstr(result, "id");
                 const auto path = d->releases.manifest(ext, staged);
                 const auto cleanupStaged = [this, ext, staged, path] {
                     if (path.isEmpty()) return;
-                    const auto active = d->releases.records().value(ext).toObject();
-                    if (active.value("directory") != staged.value("directory")
-                        && active.value("previous") != staged.value("directory")) {
+                    const auto active = releaseRecordFor(d->releases, ext);
+                    if (jsonqt::fieldValue(active, "directory") != jsonqt::fieldValue(staged, "directory")
+                        && jsonqt::fieldValue(active, "previous") != jsonqt::fieldValue(staged, "directory")) {
                         std::error_code rmEc;
                         std::filesystem::remove_all(std::filesystem::path(path.toStdString()).parent_path(), rmEc);
                     }
@@ -3458,39 +3495,39 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                 if (d->shuttingDown || (operation != u"install" && !onlineReleaseChecks())
                     || (automatic && !d->autoEnabled(id)))
                     return failed(u"Release operation canceled"_s);
-                if (result.contains("error")) {
-                    const auto reason = result.value("error").toString();
+                if (jsonqt::hasField(result, "error")) {
+                    const auto reason = jsonqt::qstr(result, "error");
                     if (operation != u"install" && d->autoEnabled(id)) {
-                        auto prior = d->releases.records().value(id).toObject();
-                        prior.remove("review_digest");
-                        prior.insert("auto_reason", reason.left(512));
+                        auto prior = releaseRecordFor(d->releases, id);
+                        prior.erase("review_digest");
+                        prior["auto_reason"] = jsonqt::jstr(reason.left(512));
                         d->releases.save(id, prior);
                         extensionsChanged();
                     }
                     return failed(reason);
                 }
-                auto record = d->releases.records().value(ext).toObject();
-                if (result.contains("observed")) {
-                    const auto observed = result.value("observed").toObject();
-                    for (auto it = observed.begin(); it != observed.end(); ++it) record.insert(it.key(), it.value());
-                    record.remove("auto_reason");
-                    record.remove("review_digest");
-                    const auto available = record.value("available").toObject();
-                    const auto version = available.value("version").toString();
+                auto record = releaseRecordFor(d->releases, ext);
+                if (jsonqt::hasField(result, "observed")) {
+                    const auto observed = jsonqt::fieldObject(result, "observed");
+                    for (auto it = observed.begin(); it != observed.end(); ++it) record[it.key()] = it.value();
+                    record.erase("auto_reason");
+                    record.erase("review_digest");
+                    const auto available = jsonqt::fieldObject(record, "available");
+                    const auto version = jsonqt::qstr(available, "version");
                     if (operation == u"check" && d->autoEnabled(ext) && !version.isEmpty()
-                        && available.value("hold").toString().isEmpty() && version != record.value("failed_version").toString()) {
+                        && jsonqt::qstr(available, "hold").isEmpty() && version != jsonqt::qstr(record, "failed_version")) {
                         d->pendingUpdates.insert(ext);
                         if (auto *e = d->find(ext); e && d->mediaBusy(*e))
-                            record.insert("auto_reason", u"Deferred until playback is idle"_s);
+                            record["auto_reason"] = "Deferred until playback is idle";
                     } else d->pendingUpdates.remove(ext);
                     if (!d->releases.save(ext, record)) return failed(u"Could not save the release observation"_s);
                     extensionsChanged();
-                    if (result.contains("hold")) return failed(result.value("hold").toString());
+                    if (jsonqt::hasField(result, "hold")) return failed(jsonqt::qstr(result, "hold"));
                     return (*continuation)();
                 }
                 const auto prior = record;
-                if ((automatic && staged.value("installed_digest") != prior.value("highest_digest"))
-                    || (choices.contains("expected_digest") && staged.value("installed_digest") != choices.value("expected_digest")))
+                if ((automatic && jsonqt::fieldValue(staged, "installed_digest") != jsonqt::fieldValue(prior, "highest_digest"))
+                    || (choices.contains("expected_digest") && jsonqt::fieldValue(staged, "installed_digest") != jsonqt::fieldValue(choices, "expected_digest")))
                     return failed(u"Release changed. Check for updates again."_s);
                 auto *entry = d->find(ext);
                 if (prior.contains("probation") || prior.contains("restore_approval"))
@@ -3500,7 +3537,7 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                 record = staged;
                 auto manifest = ExtensionManifestReader::read(path);
                 if (adoptLocal) {
-                    if (!prior.isEmpty())
+                    if (!prior.empty())
                         return failed(u"Extension is already managed"_s);
                     if (d->hasLocalManifestOnDisk(ext))
                         return failed(u"Remove the local extension manifest before adopting a managed release"_s);
@@ -3509,11 +3546,12 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                 } else if (automatic) {
                     QString hold, reviewDigest;
                     if (!entry || !entry->approval.enabled || entry->approval.fingerprint.isEmpty()
-                        || entry->approval.fingerprint != prior.value("approved_files").toString().toLatin1())
+                        || entry->approval.fingerprint != jsonqt::qstr(prior, "approved_files").toLatin1())
                         hold = u"Explicit extension approval required"_s;
-                    else if (prior.value("fingerprint") != record.value("fingerprint") || prior.value("trust") != record.value("trust"))
+                    else if (jsonqt::fieldValue(prior, "fingerprint") != jsonqt::fieldValue(record, "fingerprint")
+                             || jsonqt::fieldValue(prior, "trust") != jsonqt::fieldValue(record, "trust"))
                         hold = u"Publisher key changed. Confirm the new fingerprint explicitly."_s;
-                    else if (prior.value("failed_version") == record.value("version"))
+                    else if (jsonqt::fieldValue(prior, "failed_version") == jsonqt::fieldValue(record, "version"))
                         hold = u"Previous automatic activation failed"_s;
                     else if (manifest.status.state == ExtensionStatus::State::NeedsUpdate)
                         hold = manifest.status.compatibilityMessage();
@@ -3523,7 +3561,7 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                         for (const auto &granted : entry->approval.capabilities) added.removeAll(granted);
                         if (!added.isEmpty()) {
                             hold = u"Approve new capabilities: "_s + added.join(u", "_s);
-                            reviewDigest = record.value("installed_digest").toString();
+                            reviewDigest = jsonqt::qstr(record, "installed_digest");
                         } else if (d->mediaBusy(*entry) || entry->opening || entry->removing || entry->updating) {
                             d->pendingUpdates.insert(ext);
                             hold = u"Deferred until the extension is idle"_s;
@@ -3531,25 +3569,26 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                     }
                     if (!hold.isEmpty()) {
                         auto observation = prior;
-                        observation.insert("auto_reason", hold);
-                        if (!reviewDigest.isEmpty()) observation.insert("review_digest", reviewDigest);
+                        observation["auto_reason"] = jsonqt::jstr(hold);
+                        if (!reviewDigest.isEmpty()) observation["review_digest"] = jsonqt::jstr(reviewDigest);
                         if (!d->releases.save(ext, observation)) return failed(u"Could not save the automatic update hold"_s);
                         extensionsChanged();
                         return (*continuation)();
                     }
                 }
                 if (path.isEmpty() || !manifest.valid || manifest.status.id != ext
-                    || manifest.status.version != record.value("version").toString())
+                    || manifest.status.version != jsonqt::qstr(record, "version"))
                     return failed(u"Invalid staged extension manifest"_s);
-                if (!adoptLocal && (!entry || (prior.isEmpty() && entry->manifest.path.isEmpty()))
+                if (!adoptLocal && (!entry || (prior.empty() && entry->manifest.path.isEmpty()))
                     && !d->settings.setting(approvalKey(ext)).isEmpty())
                     return failed(u"Extension ID already has a locally managed approval. Remove the local manifest and pass --adopt-local to migrate."_s);
                 if (entry && (entry->updating || entry->opening || entry->removing))
                     return failed(u"Extension approval or connection is changing"_s);
-                record.insert("approved_files", QString::fromLatin1(manifest.fingerprint));
-                const auto trust = record.value("trust").toString();
-                QJsonObject receipt{{"ok", true}, {"accepted", true}, {"id", ext}, {"source", "managed"},
-                    {"version", record.value("version")}, {"trust", trust == u"unsigned" ? u"Unverified"_s : trust}};
+                record["approved_files"] = jsonqt::jstr(manifest.fingerprint);
+                const auto trust = jsonqt::qstr(record, "trust");
+                Json receipt = {{"ok", true}, {"accepted", true}, {"id", jsonqt::jstr(ext)}, {"source", "managed"},
+                    {"version", jsonqt::fieldValue(record, "version")},
+                    {"trust", jsonqt::jstr(trust == u"unsigned" ? u"Unverified"_s : trust)}};
 
                 bool shouldActivate = false;
                 bool adoptingEnabled = false;
@@ -3568,8 +3607,8 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                     }
                     if (!adoptedApproval.enabled || adoptedApproval.fingerprint.isEmpty() || !added.isEmpty()) {
                         if (!added.isEmpty()) {
-                            record.insert("auto_reason", u"Approve new capabilities: "_s + added.join(u", "_s));
-                            record.insert("review_digest", record.value("installed_digest"));
+                            record["auto_reason"] = jsonqt::jstr(u"Approve new capabilities: "_s + added.join(u", "_s));
+                            copyField(record, "review_digest", record, "installed_digest");
                         }
                         if (!d->releases.save(ext, record))
                             return failed(u"Could not activate the verified release"_s);
@@ -3585,8 +3624,8 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                         if (!added.isEmpty()) {
                             entry->manifest.status.state = ExtensionStatus::State::NeedsApproval;
                             entry->manifest.status.message = u"Approve new capabilities: "_s + added.join(u", "_s);
-                            receipt.insert(u"review_required"_s, true);
-                            receipt.insert(u"added_capabilities"_s, QJsonArray::fromStringList(added));
+                            receipt["review_required"] = true;
+                            receipt["added_capabilities"] = jsonqt::toJsonStringArray(added);
                         } else {
                             entry->manifest.status.state = ExtensionStatus::State::Disabled;
                         }
@@ -3599,8 +3638,8 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                     shouldActivate = true;
                     adoptingEnabled = true;
                 } else if (entry && entry->approval.enabled && !entry->approval.fingerprint.isEmpty()
-                           && !prior.isEmpty()
-                           && entry->approval.fingerprint == prior.value("approved_files").toString().toLatin1()) {
+                           && !prior.empty()
+                           && entry->approval.fingerprint == jsonqt::qstr(prior, "approved_files").toLatin1()) {
                     shouldActivate = true;
                     priorApprovalRaw = d->settings.setting(approvalKey(ext));
                 }
@@ -3637,7 +3676,7 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                         (*continuation)();
                         return;
                     }
-                    if (d->releases.records().value(ext).toObject() != prior) {
+                    if (releaseRecordFor(d->releases, ext) != prior) {
                         cleanupStaged();
                         errors.append(u"Extension release changed during activation check"_s);
                         (*continuation)();
@@ -3650,7 +3689,7 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                         if (currentEntry) {
                             d->pendingUpdates.insert(ext);
                             auto observation = prior;
-                            observation.insert("auto_reason", u"Deferred until the extension is idle"_s);
+                            observation["auto_reason"] = "Deferred until the extension is idle";
                             d->releases.save(ext, observation);
                             extensionsChanged();
                         }
@@ -3664,16 +3703,16 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                         return;
                     }
                     if (adoptingEnabled) {
-                        record.insert("probation", QJsonObject{{"adopt_local", true}, {"approval", priorApprovalRaw}});
-                        record.insert("migrate_from", QString::fromLatin1(adoptedApproval.fingerprint));
+                        record["probation"] = Json{{"adopt_local", true}, {"approval", jsonqt::jstr(priorApprovalRaw)}};
+                        record["migrate_from"] = jsonqt::jstr(adoptedApproval.fingerprint);
                     } else {
-                        record.insert("probation", QJsonObject{{"record", prior}, {"approval", priorApprovalRaw}});
+                        record["probation"] = Json{{"record", prior}, {"approval", jsonqt::jstr(priorApprovalRaw)}};
                         if (currentEntry && currentEntry->approval.enabled && !currentEntry->approval.fingerprint.isEmpty())
-                            record.insert("migrate_from", QString::fromLatin1(currentEntry->approval.fingerprint));
+                            record["migrate_from"] = jsonqt::jstr(currentEntry->approval.fingerprint);
                     }
                     const muzaiten::native::Deadline launchDeadline(d->timing.launchProbationMs);
                     if (!d->releases.save(ext, record)) {
-                        if (d->releases.records().value(ext).toObject() == record)
+                        if (releaseRecordFor(d->releases, ext) == record)
                             d->rollbackRelease(ext, u"activation_failed"_s);
                         else
                             cleanupStaged();
@@ -3755,14 +3794,15 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                         if (checkResult.outcome == ExtensionActivationCheckResult::Outcome::Deferred
                             && !allowOfflineActivation) {
                             cleanupStaged();
-                            if (!prior.isEmpty()) {
+                            if (!prior.empty()) {
                                 auto deferred = prior;
-                                deferred.insert("highest", staged.value("highest"));
-                                deferred.insert("highest_digest", staged.value("highest_digest"));
-                                deferred.insert("available", QJsonObject{
-                                    {"version", staged.value("version")}, {"hold", QString()}});
-                                deferred.insert("auto_reason", deferredSelfCheckReasonText(checkResult.reason));
-                                deferred.remove("review_digest");
+                                copyField(deferred, "highest", staged, "highest");
+                                copyField(deferred, "highest_digest", staged, "highest_digest");
+                                Json avail = {{"hold", ""}};
+                                copyField(avail, "version", staged, "version");
+                                deferred["available"] = std::move(avail);
+                                deferred["auto_reason"] = jsonqt::jstr(deferredSelfCheckReasonText(checkResult.reason));
+                                deferred.erase("review_digest");
                                 d->releases.save(ext, deferred);
                                 extensionsChanged();
                             }
@@ -3777,16 +3817,16 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                             cleanupStaged();
                             const QString rollbackCode = checkResult.rollbackReason.isEmpty()
                                 ? u"self_check_failed"_s : checkResult.rollbackReason;
-                            if (!prior.isEmpty()) {
+                            if (!prior.empty()) {
                                 auto rejected = prior;
-                                rejected.insert("highest", staged.value("highest"));
-                                rejected.insert("highest_digest", staged.value("highest_digest"));
-                                rejected.insert("failed_version", staged.value("version"));
-                                rejected.insert("rollback_reason", rollbackCode);
-                                rejected.insert("available", QJsonObject{});
-                                rejected.remove("auto_reason");
-                                rejected.remove("review_digest");
-                                rejected.remove("migrate_from");
+                                copyField(rejected, "highest", staged, "highest");
+                                copyField(rejected, "highest_digest", staged, "highest_digest");
+                                copyField(rejected, "failed_version", staged, "version");
+                                rejected["rollback_reason"] = jsonqt::jstr(rollbackCode);
+                                rejected["available"] = Json::object();
+                                rejected.erase("auto_reason");
+                                rejected.erase("review_digest");
+                                rejected.erase("migrate_from");
                                 d->releases.save(ext, rejected);
                                 extensionsChanged();
                             }
@@ -3822,9 +3862,9 @@ void ExtensionHost::approveUpdateInternal(const QString &id, const QStringList &
 
     auto current = ExtensionManifestReader::read(entry->manifest.path);
     if (d->recordIncompatibility(*entry, current)) { finish(false, current.status.compatibilityMessage()); return; }
-    const auto release = d->releases.records().value(id).toObject();
-    if (!release.isEmpty() && entry->manifest.path == d->releases.manifest(id, release)
-        && (release.value("approved_files").toString().toLatin1() != current.fingerprint
+    const auto release = releaseRecordFor(d->releases, id);
+    if (!release.empty() && entry->manifest.path == d->releases.manifest(id, release)
+        && (jsonqt::qstr(release, "approved_files").toLatin1() != current.fingerprint
             || !d->releases.verifyManagedFiles(id, release))) {
         finish(false, u"Managed files changed. Install a verified release again."_s);
         return;
@@ -3868,11 +3908,12 @@ void ExtensionHost::approveUpdateInternal(const QString &id, const QStringList &
         for (const auto &cap : current.status.availableOptional)
             if (approval.capabilities.contains(cap)) retained.append(cap);
         const bool ok = setEnabledForFingerprint(id, true, false, retained, current.fingerprint, deferStart);
-        if (ok && !release.isEmpty() && release.value("review_digest") == release.value("installed_digest")
+        if (ok && !release.empty()
+            && jsonqt::fieldValue(release, "review_digest") == jsonqt::fieldValue(release, "installed_digest")
             && !release.contains("probation")) {
             auto cleaned = release;
-            cleaned.remove("review_digest");
-            cleaned.remove("auto_reason");
+            cleaned.erase("review_digest");
+            cleaned.erase("auto_reason");
             d->releases.save(id, cleaned);
             extensionsChanged();
         }
@@ -3933,11 +3974,12 @@ void ExtensionHost::approveUpdateInternal(const QString &id, const QStringList &
             d->mediaResolver.notifySourceReadinessChanged(id, {}, true, {}, {});
             e->enabled = true;
             e->manifest.status.state = ExtensionStatus::State::Stopped;
-            auto activeRelease = d->releases.records().value(id).toObject();
-            if (!activeRelease.isEmpty() && activeRelease.value("review_digest") == activeRelease.value("installed_digest")
+            auto activeRelease = releaseRecordFor(d->releases, id);
+            if (!activeRelease.empty()
+                && jsonqt::fieldValue(activeRelease, "review_digest") == jsonqt::fieldValue(activeRelease, "installed_digest")
                 && !activeRelease.contains("probation")) {
-                activeRelease.remove("review_digest");
-                activeRelease.remove("auto_reason");
+                activeRelease.erase("review_digest");
+                activeRelease.erase("auto_reason");
                 d->releases.save(id, activeRelease);
             }
             const auto *migrated = Impl::currentConnection(*e);
@@ -3956,29 +3998,28 @@ void ExtensionHost::approveUpdateInternal(const QString &id, const QStringList &
 Async::RequestId ExtensionHost::listAccounts(const QString &id,
                                              std::function<void(Async::Result<QVector<ExtensionAccountEntry>>)> done)
 {
-    return d->request(id, QStringLiteral("accounts.list"), {},
-        [this, id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+    return d->request(id, QStringLiteral("accounts.list"), Json::object(),
+        [this, id, done = std::move(done)](Async::Result<Json> reply) mutable {
             Async::Result<QVector<ExtensionAccountEntry>> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
                 QVector<ExtensionAccountEntry> accounts;
                 QHash<QString, ExtensionArtworkDescriptor> listedAvatars;
                 const auto topActiveAvatar = ExtensionArtworkDescriptor::parse(
-                    reply.value->value(QStringLiteral("active_avatar")));
+                    jsonqt::fieldValue(*reply.value, "active_avatar"));
                 if (topActiveAvatar) listedAvatars.insert(topActiveAvatar->ref, *topActiveAvatar);
                 std::optional<ExtensionArtworkDescriptor> activeRowAvatar;
                 QString activeLabel, activeHandle;
                 bool hasActiveRow = false;
-                const auto raw = reply.value->value(QStringLiteral("accounts")).toArray();
-                for (const auto &val : raw) {
-                    const auto obj = val.toObject();
+                for (const auto &obj : jsonqt::fieldArray(*reply.value, "accounts")) {
+                    if (!obj.is_object()) continue;
                     ExtensionAccountEntry entry;
-                    entry.id = obj.value(QStringLiteral("id")).toString();
-                    entry.label = plainText(obj.value(QStringLiteral("label")).toString()).left(120);
-                    entry.handle = plainText(obj.value(QStringLiteral("handle")).toString()).left(120);
-                    entry.active = obj.value(QStringLiteral("active")).toBool();
-                    entry.isBrand = obj.value(QStringLiteral("is_brand")).toBool();
-                    entry.avatar = ExtensionArtworkDescriptor::parse(obj.value(QStringLiteral("avatar")));
+                    entry.id = jsonqt::qstr(obj, "id");
+                    entry.label = plainText(jsonqt::qstr(obj, "label")).left(120);
+                    entry.handle = plainText(jsonqt::qstr(obj, "handle")).left(120);
+                    entry.active = jsonqt::boolField(obj, "active", false);
+                    entry.isBrand = jsonqt::boolField(obj, "is_brand", false);
+                    entry.avatar = ExtensionArtworkDescriptor::parse(jsonqt::fieldValue(obj, "avatar"));
                     if (!entry.label.isEmpty() || !entry.id.isEmpty()) {
                         if (entry.avatar) listedAvatars.insert(entry.avatar->ref, *entry.avatar);
                         if (entry.active) {
@@ -4018,7 +4059,7 @@ Async::RequestId ExtensionHost::listAccounts(const QString &id,
 
 Async::RequestId ExtensionHost::switchAccount(const QString &id, const QString &accountId,
                                               const QString &label, const QString &handle,
-                                              std::function<void(Async::Result<QJsonObject>)> done)
+                                              std::function<void(Async::Result<Json>)> done)
 {
     if (accountId == ExtensionCatalogue::extensionOwnerAccountToken) {
         if (done) {
@@ -4029,19 +4070,19 @@ Async::RequestId ExtensionHost::switchAccount(const QString &id, const QString &
         }
         return 0;
     }
-    QJsonObject params{{QStringLiteral("account_id"), accountId}};
-    if (!label.isEmpty()) params.insert(QStringLiteral("label"), label);
-    if (!handle.isEmpty()) params.insert(QStringLiteral("handle"), handle);
+    Json params = {{"account_id", jsonqt::jstr(accountId)}};
+    if (!label.isEmpty()) params["label"] = jsonqt::jstr(label);
+    if (!handle.isEmpty()) params["handle"] = jsonqt::jstr(handle);
     return d->request(id, QStringLiteral("accounts.switch"), params,
-        [this, id, label, handle, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [this, id, label, handle, done = std::move(done)](Async::Result<Json> reply) mutable {
             if (reply.ok()) {
                 if (auto *e = d->find(id)) {
                     const auto echoed = ExtensionConnectionRef::read(*reply.value);
                     if (!echoed || e->binding == echoed) {
-                        const QString nextLabel = plainText(reply.value->value(QStringLiteral("account_label")).toString()).left(120);
-                        const QString nextHandle = plainText(reply.value->value(QStringLiteral("account_handle")).toString()).left(120);
+                        const QString nextLabel = plainText(jsonqt::qstr(*reply.value, "account_label")).left(120);
+                        const QString nextHandle = plainText(jsonqt::qstr(*reply.value, "account_handle")).left(120);
                         const auto nextAvatar = e->binding
-                            ? ExtensionArtworkDescriptor::parse(reply.value->value(QStringLiteral("account_avatar")))
+                            ? ExtensionArtworkDescriptor::parse(jsonqt::fieldValue(*reply.value, "account_avatar"))
                             : std::nullopt;
                         e->accountLabel = nextLabel.isEmpty() ? label : nextLabel;
                         e->accountHandle = nextHandle.isEmpty() ? handle : nextHandle;
@@ -4256,11 +4297,11 @@ ExtensionProcess *ExtensionHost::processForTest(const QString &id) const
     return entry ? entry->process.get() : nullptr;
 }
 
-void ExtensionHost::manageReports(const QJsonObject &args, std::function<void(QJsonObject)> done)
+void ExtensionHost::manageReports(const Json &args, std::function<void(Json)> done)
 {
-    const auto id = args.value("id").toString();
-    const auto target = args.value("target").toString();
-    const auto verb = args.value("action").toString();
+    const auto id = jsonqt::qstr(args, "id");
+    const auto target = jsonqt::qstr(args, "target");
+    const auto verb = jsonqt::qstr(args, "action");
     const auto invalid = u"Reports changed or are unavailable. Review the reports again."_s;
     auto *entry = d->find(id);
     if (!entry || target.isEmpty() || !isStorageHealthy() || d->shuttingDown || entry->managingReports
@@ -4271,11 +4312,11 @@ void ExtensionHost::manageReports(const QJsonObject &args, std::function<void(QJ
     });
     if (match == entry->reports.end()) return done(failure(invalid));
     ExtensionReportAction action;
-    if (verb == u"discard" && args.size() == 4 && args.value("confirmed").toBool()) {
+    if (verb == u"discard" && args.is_object() && args.size() == 4 && jsonqt::boolField(args, "confirmed", false)) {
         action = ExtensionReportAction::Discard;
-    } else if (verb == u"hide" && args.size() == 3 && match->visible) {
+    } else if (verb == u"hide" && args.is_object() && args.size() == 3 && match->visible) {
         action = ExtensionReportAction::Hide;
-    } else if (verb == u"retry" && args.size() == 3 && Impl::canRetryReport(*entry, *match)
+    } else if (verb == u"retry" && args.is_object() && args.size() == 3 && Impl::canRetryReport(*entry, *match)
                && d->eligible(*entry)) {
         action = ExtensionReportAction::ValidateRetry;
     } else {
@@ -4299,57 +4340,57 @@ void ExtensionHost::manageReports(const QJsonObject &args, std::function<void(QJ
             } else if (action == ExtensionReportAction::Discard && current) {
                 Impl::retireReportGroup(*current, group, false);
             }
-            done({{"ok", true}, {"accepted", true},
-                  {"count", action == ExtensionReportAction::Hide ? group.visible : group.count}});
+            done(Json{{"ok", true}, {"accepted", true},
+                      {"count", action == ExtensionReportAction::Hide ? group.visible : group.count}});
         });
 }
 
-QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &args)
+Json ExtensionHost::handleIpc(const QString &command, const Json &args)
 {
     if (command == QStringLiteral("extensions-log")) {
-        const QString id = args.value(QStringLiteral("id")).toString();
+        const QString id = jsonqt::qstr(args, "id");
         const auto *entry = d->find(id);
         if (!entry) return failure(QStringLiteral("Unknown extension"));
-        return muzaiten::SecretRedactor::global().redactJson({
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("id"), id},
-            {QStringLiteral("lines"), QJsonArray::fromStringList(entry->diagnostics->entries())},
+        return muzaiten::SecretRedactor::global().redactJson(Json{
+            {"ok", true},
+            {"id", jsonqt::jstr(id)},
+            {"lines", jsonqt::toJsonStringArray(entry->diagnostics->entries())},
         });
     }
     if (command == QStringLiteral("extensions-list") || command == QStringLiteral("extensions-status")) {
-        QJsonArray values;
-        const QString id = args.value(QStringLiteral("id")).toString();
+        Json values = Json::array();
+        const QString id = jsonqt::qstr(args, "id");
         for (const auto &status : extensionStatuses(id, command == u"extensions-status"_s)) {
             auto value = extensionStatusJson(status);
-            if (const auto *entry = d->find(status.id)) value.insert("report_groups", Impl::reportGroups(*entry));
-            values.append(value);
+            if (const auto *entry = d->find(status.id)) value["report_groups"] = Impl::reportGroups(*entry);
+            values.push_back(std::move(value));
         }
-        return muzaiten::SecretRedactor::global().redactJson({
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("extensions"), values},
-            {QStringLiteral("secret_storage"), secretStatus().toJson()},
-            {QStringLiteral("online_checks"), onlineReleaseChecks()},
-            {QStringLiteral("storage_ready"), d->initialized && d->backlogsLoaded},
-            {QStringLiteral("storage_error"), d->storageError},
+        return muzaiten::SecretRedactor::global().redactJson(Json{
+            {"ok", true},
+            {"extensions", std::move(values)},
+            {"secret_storage", secretStatus().toJson()},
+            {"online_checks", onlineReleaseChecks()},
+            {"storage_ready", d->initialized && d->backlogsLoaded},
+            {"storage_error", jsonqt::jstr(d->storageError)},
         });
     }
-    const QString id = args.value(QStringLiteral("id")).toString();
+    const QString id = jsonqt::qstr(args, "id");
     if (command == QStringLiteral("extensions-enable") || command == QStringLiteral("extensions-disable")) {
         const bool enable = command == QStringLiteral("extensions-enable");
         QStringList grants;
-        if (args.contains(QStringLiteral("grants"))) {
-            const auto value = args.value(QStringLiteral("grants"));
-            if (!enable || !value.isArray() || value.toArray().size() > 64)
+        if (const Json *value = jsonqt::findField(args, "grants")) {
+            if (!enable || !value->is_array() || value->size() > 64)
                 return failure(QStringLiteral("Extension grants must be a list of optional capabilities"));
-            for (const auto &grant : value.toArray()) {
-                if (!grant.isString() || grant.toString().isEmpty())
+            for (const auto &grant : *value) {
+                const QString g = jsonqt::qstrVal(grant);
+                if (!grant.is_string() || g.isEmpty())
                     return failure(QStringLiteral("Invalid optional extension capability"));
-                grants.append(grant.toString());
+                grants.append(g);
             }
         }
-        if (!setEnabled(id, enable, args.value(QStringLiteral("acknowledge_backlog")).toBool(), grants))
+        if (!setEnabled(id, enable, jsonqt::boolField(args, "acknowledge_backlog", false), grants))
             return failure(lastError());
-        return {{QStringLiteral("ok"), true}, {QStringLiteral("accepted"), true}};
+        return Json{{"ok", true}, {"accepted", true}};
     }
     if (command == QStringLiteral("extensions-connect")) {
         auto *entry = d->find(id);
@@ -4366,28 +4407,28 @@ QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &
         entry->reopenOnly.reset();
         entry->reopenRejected = false;
         if (!d->start(*entry)) { entry->allowAfterRemoval = false; return failure(QStringLiteral("Extension could not start")); }
-        return {{QStringLiteral("ok"), true}, {QStringLiteral("accepted"), true}};
+        return Json{{"ok", true}, {"accepted", true}};
     }
     if (command == QStringLiteral("extensions-remove-connection")) {
         auto *entry = d->find(id);
         const auto ref = ExtensionConnectionRef::read(args);
         if (!entry || !ref || !d->removeConnection(*entry, *ref))
             return failure(QStringLiteral("Extension connection is stale or unavailable"));
-        return {{QStringLiteral("ok"), true}, {QStringLiteral("accepted"), true}};
+        return Json{{"ok", true}, {"accepted", true}};
     }
     if (command == QStringLiteral("extensions-invoke")) {
         const auto *entry = d->find(id);
-        const QString action = args.value(QStringLiteral("action")).toString();
+        const QString action = jsonqt::qstr(args, "action");
         if (!entry || !entry->enabled || entry->blocked || !entry->manifest.status.granted.contains(QStringLiteral("actions"))) return failure(QStringLiteral("Extension is disabled or unavailable"));
         if (std::none_of(entry->manifest.status.actions.cbegin(), entry->manifest.status.actions.cend(), [&](const auto &a) { return a.id == action; }))
             return failure(QStringLiteral("Unknown extension action"));
-        if (args.contains(QStringLiteral("input")) && !args.value(QStringLiteral("input")).isObject())
+        if (const Json *inputVal = jsonqt::findField(args, "input"); inputVal && !inputVal->is_object())
             return failure(QStringLiteral("Extension input must be an object"));
-        const auto request = invokeAction(id, action, args.value(QStringLiteral("input")).toObject(), [this](auto result) {
+        const auto request = invokeAction(id, action, jsonqt::fieldObject(args, "input"), [this](auto result) {
             if (result.ok()) actionReady(std::move(*result.value));
             else notice(result.error.message, 10000);
         });
-        return {{QStringLiteral("ok"), true}, {QStringLiteral("accepted"), true}, {QStringLiteral("request"), static_cast<qint64>(request)}};
+        return Json{{"ok", true}, {"accepted", true}, {"request", static_cast<qint64>(request)}};
     }
     return failure(QStringLiteral("Unknown extension command"));
 }

@@ -2,8 +2,8 @@
 
 #include "extensions/ExtensionTypes.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 
-#include <QJsonObject>
 #include <QString>
 #include <QVector>
 #include <functional>
@@ -29,7 +29,7 @@ struct ExtensionBacklog {
 };
 struct ExtensionOutboxEvent {
     qint64 sequence = 0;
-    QJsonObject data;
+    muzaiten::native::Json data = muzaiten::native::Json::object();
     QString connectionId;
     qint64 connectionGeneration = 0;
     QString occurrenceId;
@@ -90,7 +90,7 @@ public:
     // verification so negative controls can verify faulty migrations fail and roll back.
     void setMigrationTestHook(MigrationHook hook);
     void initialize(Completion done);
-    void append(QString extension, QJsonObject data, Completion done);
+    void append(QString extension, muzaiten::native::Json data, Completion done);
     void pending(QString extension, qint64 after, int limit,
                  std::function<void(QVector<ExtensionOutboxEvent>, QString)> done);
     void pendingForConnection(QString extension, QString connectionId, bool allowLegacy, qint64 after, int limit,

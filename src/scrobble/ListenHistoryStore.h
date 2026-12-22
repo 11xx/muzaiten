@@ -1,11 +1,11 @@
 #pragma once
 
 #include "core/Track.h"
+#include "native/Json.h"
 #include "native/SqliteDb.h"
 
 #include <QByteArray>
 #include <QHash>
-#include <QJsonObject>
 #include <QList>
 #include <QSet>
 #include <QString>
@@ -63,8 +63,8 @@ struct ScrobblePendingAck {
 // SQLite WAL + busy_timeout arbitrate concurrent access.
 class ListenHistoryStore final {
 public:
-    static QJsonObject trackSnapshot(const Track &track);
-    static Track trackFromSnapshot(const QJsonObject &snapshot);
+    static muzaiten::native::Json trackSnapshot(const Track &track);
+    static Track trackFromSnapshot(const muzaiten::native::Json &snapshot);
 
     static constexpr int currentSchemaVersion = 9;
     struct Listen {

@@ -22,11 +22,13 @@ private slots:
 void RuntimeValuesTest::timingKeepsHelperRunsAndAttemptsSeparate()
 {
     using namespace Qt::StringLiterals;
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
     TimingHistory history;
-    const QJsonObject first{{u"correlation"_s, u"1"_s}, {u"stage"_s, u"resolve.first"_s}};
-    const QJsonObject second{{u"correlation"_s, u"1"_s}, {u"stage"_s, u"resolve.second"_s}};
+    const Json first{{"correlation", "1"}, {"stage", "resolve.first"}};
+    const Json second{{"correlation", "1"}, {"stage", "resolve.second"}};
     const auto lease = QByteArrayLiteral("lease-1234567890abcdef");
-    const QJsonObject gateway{{u"correlation"_s, QString::fromLatin1(lease)}, {u"stage"_s, u"gateway.open"_s}};
+    const Json gateway{{"correlation", std::string(lease.constData(), static_cast<size_t>(lease.size()))}, {"stage", "gateway.open"}};
     history.host(1, 1000, "attempt-1", "play-request", true);
     history.bind(1, 10, "1");
     history.host(2, 2000, "attempt-2", "play-request", true);
@@ -35,18 +37,18 @@ void RuntimeValuesTest::timingKeepsHelperRunsAndAttemptsSeparate()
     history.helper(20, second);
     history.helper(10, gateway);
     history.bind(1, 10, lease);
-    const auto plays = history.playback({}, false).value(u"plays"_s).toArray();
-    QCOMPARE(plays.size(), 2);
-    const auto rows = plays[0].toObject().value(u"rows"_s).toArray();
-    QCOMPARE(rows.size(), 3);
-    QCOMPARE(rows[1].toObject(), first);
-    QCOMPARE(rows[2].toObject(), gateway);
-    QCOMPARE(plays[1].toObject().value(u"rows"_s).toArray().last().toObject(), second);
+    const auto plays = jsonqt::fieldArray(history.playback({}, false), "plays");
+    QCOMPARE(static_cast<int>(plays.size()), 2);
+    const auto rows = jsonqt::fieldArray(plays[0], "rows");
+    QCOMPARE(static_cast<int>(rows.size()), 3);
+    QCOMPARE(rows[1], first);
+    QCOMPARE(rows[2], gateway);
+    QCOMPARE(jsonqt::fieldArray(plays[1], "rows").back(), second);
     for (quint64 id = 3; id <= 17; ++id)
         history.host(id, 3000, "attempt-" + QByteArray::number(id), "play-request", true);
-    QVERIFY(history.playback(u"attempt-1"_s, false).value(u"plays"_s).toArray().isEmpty());
-    QCOMPARE(history.playback({}, false).value(u"plays"_s).toArray().size(), 16);
-    QCOMPARE(history.playback({}, true).value(u"plays"_s).toArray().first().toObject().value(u"correlation"_s), u"attempt-17"_s);
+    QVERIFY(jsonqt::fieldArray(history.playback(u"attempt-1"_s, false), "plays").empty());
+    QCOMPARE(static_cast<int>(jsonqt::fieldArray(history.playback({}, false), "plays").size()), 16);
+    QCOMPARE(jsonqt::qstr(jsonqt::fieldArray(history.playback({}, true), "plays").front(), "correlation"), u"attempt-17"_s);
 }
 
 void RuntimeValuesTest::mediaIdentityPreservesOpaqueItem()
@@ -76,7 +78,7 @@ void RuntimeValuesTest::seekingNeverCountsAsRenderedProgress()
     muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track track;
     track.path = MediaRef{QStringLiteral("example.provider"), QStringLiteral("track")}.toUri();
-    tracker.stage(track, {{QStringLiteral("correlation"), QStringLiteral("one")}}, true);
+    tracker.stage(track, muzaiten::native::Json{{"correlation", "one"}}, true);
     tracker.stateChanged(PlaybackBackend::State::Playing);
     tracker.sample(0);
     tracker.sample(10);
@@ -102,7 +104,7 @@ void RuntimeValuesTest::realPlaybackAccumulatesRenderedProgress()
     muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track track;
     track.path = QStringLiteral("playing.flac");
-    tracker.stage(track, QJsonObject{}, true);
+    tracker.stage(track, muzaiten::native::Json::object(), true);
     tracker.stateChanged(PlaybackBackend::State::Playing);
     tracker.sample(0);
     QTest::qWait(200);
@@ -121,7 +123,7 @@ void RuntimeValuesTest::gaplessPairsNaturalEndWithNextSession()
     muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track first;
     first.path = QStringLiteral("first.flac");
-    tracker.stage(first, QJsonObject{}, false);
+    tracker.stage(first, muzaiten::native::Json::object(), false);
     tracker.stateChanged(PlaybackBackend::State::Playing);
     tracker.sample(0);
     tracker.sample(10);
@@ -129,7 +131,7 @@ void RuntimeValuesTest::gaplessPairsNaturalEndWithNextSession()
     const auto outgoing = qvariant_cast<PlaybackSessionEvent>(events.first().at(0));
     Track second;
     second.path = QStringLiteral("second.flac");
-    tracker.gapless(second, QJsonObject{});
+    tracker.gapless(second, muzaiten::native::Json::object());
     QCOMPARE(events.count(), 3);
     const auto ended = qvariant_cast<PlaybackSessionEvent>(events.at(1).at(0));
     const auto started = qvariant_cast<PlaybackSessionEvent>(events.at(2).at(0));
@@ -147,7 +149,7 @@ void RuntimeValuesTest::pausedPrerollIsNotAStartedPlay()
     muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track track;
     track.path = QStringLiteral("paused.flac");
-    tracker.stage(track, QJsonObject{}, false);
+    tracker.stage(track, muzaiten::native::Json::object(), false);
     tracker.stateChanged(PlaybackBackend::State::Paused);
     tracker.sample(0);
     tracker.end(PlaybackSessionEvent::EndReason::Stopped);

@@ -1,5 +1,8 @@
 #include "runtime/RuntimeIpcV2Internal.h"
 
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
+
 namespace {
 
 using muzaiten::runtime_ipc_detail::absoluteFilePathQ;
@@ -185,19 +188,19 @@ QString playlistItemStatusName(PlaylistItemStatus status)
     return QStringLiteral("matched");
 }
 
-QJsonObject playlistSummaryToJson(const Playlist &pl, qint64 totalDurationMs, bool isCore)
+Json playlistSummaryToJson(const Playlist &pl, qint64 totalDurationMs, bool isCore)
 {
-    QJsonObject obj{
-        {QStringLiteral("id"), pl.id},
-        {QStringLiteral("name"), pl.name},
-        {QStringLiteral("comment"), pl.comment},
-        {QStringLiteral("track_count"), pl.itemCount},
-        {QStringLiteral("total_duration_ms"), totalDurationMs},
-        {QStringLiteral("created_at"), pl.createdAt},
-        {QStringLiteral("updated_at"), pl.updatedAt},
-        {QStringLiteral("is_core"), isCore},
+    Json obj{
+        {"id", pl.id},
+        {"name", jsonqt::jstr(pl.name)},
+        {"comment", jsonqt::jstr(pl.comment)},
+        {"track_count", pl.itemCount},
+        {"total_duration_ms", totalDurationMs},
+        {"created_at", pl.createdAt},
+        {"updated_at", pl.updatedAt},
+        {"is_core", isCore},
     };
-    if (!pl.coreId.isEmpty()) obj.insert(QStringLiteral("core_id"), pl.coreId);
+    if (!pl.coreId.isEmpty()) obj["core_id"] = jsonqt::jstr(pl.coreId);
     return obj;
 }
 
@@ -227,26 +230,26 @@ PlaylistItem playlistItemFromTrack(const Track &track)
     return item;
 }
 
-QJsonArray playlistCandidates(const QStringList &paths, const QHash<QString, Search::SearchRecord> &records = {})
+Json playlistCandidates(const QStringList &paths, const QHash<QString, Search::SearchRecord> &records = {})
 {
-    QJsonArray candidates;
+    Json candidates = Json::array();
     for (const QString &path : paths) {
-        QJsonObject candidate{{QStringLiteral("path"), path}};
+        Json candidate{{"path", jsonqt::jstr(path)}};
         if (const auto it = records.constFind(path); it != records.cend()) {
-            candidate.insert(QStringLiteral("title"), it->title);
-            candidate.insert(QStringLiteral("artist"), it->artistName);
-            candidate.insert(QStringLiteral("album"), it->albumTitle);
-            candidate.insert(QStringLiteral("label"), it->artistName.isEmpty()
+            candidate["title"] = jsonqt::jstr(it->title);
+            candidate["artist"] = jsonqt::jstr(it->artistName);
+            candidate["album"] = jsonqt::jstr(it->albumTitle);
+            candidate["label"] = jsonqt::jstr(it->artistName.isEmpty()
                 ? it->title : QStringLiteral("%1 - %2").arg(it->artistName, it->title));
         } else {
-            candidate.insert(QStringLiteral("label"), fileNameQ(path));
+            candidate["label"] = jsonqt::jstr(fileNameQ(path));
         }
-        candidates.append(candidate);
+        candidates.push_back(std::move(candidate));
     }
     return candidates;
 }
 
-QJsonObject playlistTrackJson(const PlaylistItem &item, const QJsonObject &track)
+Json playlistTrackJson(const PlaylistItem &item, const Json &track)
 {
     QString kind;
     switch (item.routeIssue.kind) {
@@ -257,31 +260,31 @@ QJsonObject playlistTrackJson(const PlaylistItem &item, const QJsonObject &track
     case ListingRouteFailure::Kind::ChooseAccount: kind = QStringLiteral("choose_account"); break;
     case ListingRouteFailure::Kind::NoProvider: kind = QStringLiteral("no_provider"); break;
     }
-    QJsonObject route;
+    Json route = Json::object();
     if (!kind.isEmpty())
-        route = {{QStringLiteral("kind"), kind}, {QStringLiteral("message"), item.routeIssue.message}};
-    QJsonObject trackObj = track;
-    if (!item.recordingId.isEmpty() && trackObj.value(QStringLiteral("recording_id")).toString().isEmpty()) {
-        trackObj.insert(QStringLiteral("recording_id"), item.recordingId);
+        route = Json{{"kind", jsonqt::jstr(kind)}, {"message", jsonqt::jstr(item.routeIssue.message)}};
+    Json trackObj = track.is_object() ? track : Json::object();
+    if (!item.recordingId.isEmpty() && jsonqt::qstr(trackObj, "recording_id").isEmpty()) {
+        trackObj["recording_id"] = jsonqt::jstr(item.recordingId);
     }
     const QString releaseId = item.localCatalogue ? item.localCatalogue->release : QString{};
-    if (!releaseId.isEmpty() && trackObj.value(QStringLiteral("release_id")).toString().isEmpty()) {
-        trackObj.insert(QStringLiteral("release_id"), releaseId);
+    if (!releaseId.isEmpty() && jsonqt::qstr(trackObj, "release_id").isEmpty()) {
+        trackObj["release_id"] = jsonqt::jstr(releaseId);
     }
-    QJsonObject out{
-        {QStringLiteral("item_id"), item.id},
-        {QStringLiteral("occurrence_id"), item.occurrenceId},
-        {QStringLiteral("ordinal"), item.ordinal},
-        {QStringLiteral("added_at"), item.addedAt},
-        {QStringLiteral("status"), playlistItemStatusName(item.status)},
-        {QStringLiteral("source_text"), item.sourceText},
-        {QStringLiteral("comment"), item.comment},
-        {QStringLiteral("recording_id"), item.recordingId},
-        {QStringLiteral("candidates"), playlistCandidates(item.candidatePaths)},
-        {QStringLiteral("route_issue"), route},
-        {QStringLiteral("track"), trackObj},
+    Json out{
+        {"item_id", item.id},
+        {"occurrence_id", jsonqt::jstr(item.occurrenceId)},
+        {"ordinal", item.ordinal},
+        {"added_at", item.addedAt},
+        {"status", jsonqt::jstr(playlistItemStatusName(item.status))},
+        {"source_text", jsonqt::jstr(item.sourceText)},
+        {"comment", jsonqt::jstr(item.comment)},
+        {"recording_id", jsonqt::jstr(item.recordingId)},
+        {"candidates", playlistCandidates(item.candidatePaths)},
+        {"route_issue", std::move(route)},
+        {"track", std::move(trackObj)},
     };
-    if (!releaseId.isEmpty()) out.insert(QStringLiteral("release_id"), releaseId);
+    if (!releaseId.isEmpty()) out["release_id"] = jsonqt::jstr(releaseId);
     return out;
 }
 
@@ -342,28 +345,28 @@ QueueSession::PlaylistLinks projectPlaylistRows(QVector<Track> &tracks,
     return projected;
 }
 
-QJsonObject diffTrackSummaryJson(const Track &track, const QString &op = {})
+Json diffTrackSummaryJson(const Track &track, const QString &op = {})
 {
     const QString path = TrackJson::publicPath(track.path);
     const QString title = track.title.isEmpty() && !path.isEmpty()
         ? (track.filename.isEmpty() ? completeBaseNameQ(path) : track.filename)
         : track.title;
     const QString artist = track.artistName.isEmpty() ? track.albumArtistName : track.artistName;
-    QJsonObject obj{
-        {QStringLiteral("title"), title},
-        {QStringLiteral("artist"), artist},
-        {QStringLiteral("album"), track.albumTitle},
-        {QStringLiteral("path"), path},
+    Json obj{
+        {"title", jsonqt::jstr(title)},
+        {"artist", jsonqt::jstr(artist)},
+        {"album", jsonqt::jstr(track.albumTitle)},
+        {"path", jsonqt::jstr(path)},
     };
     if (!op.isEmpty()) {
-        obj.insert(QStringLiteral("op"), op);
+        obj["op"] = jsonqt::jstr(op);
     }
     return obj;
 }
 
-QJsonObject buildQueuePlaylistDiffReply(qint64 playlistId, const QString &coreId, const QString &playlistName,
-                                        const QVector<Track> &liveQueue,
-                                        const QueuePlaylistDiffResult &diff)
+Json buildQueuePlaylistDiffReply(qint64 playlistId, const QString &coreId, const QString &playlistName,
+                                 const QVector<Track> &liveQueue,
+                                 const QueuePlaylistDiffResult &diff)
 {
     const auto &liveToBase = diff.liveToBase;
 
@@ -371,79 +374,79 @@ QJsonObject buildQueuePlaylistDiffReply(qint64 playlistId, const QString &coreId
     QHash<int, const QueuePlaylistDiffHunk *> movedByLive;
     QHash<int, const QueuePlaylistDiffHunk *> addedByLive;
     QVector<int> removedBases;
-    QJsonArray addedArr;
-    QJsonArray removedArr;
+    Json addedArr = Json::array();
+    Json removedArr = Json::array();
 
     for (const QueuePlaylistDiffHunk &hunk : diff.hunks) {
         switch (hunk.kind) {
         case QueuePlaylistDiffHunk::Kind::Removed:
             removedByBase.insert(hunk.baseIndex, &hunk);
             removedBases.push_back(hunk.baseIndex);
-            removedArr.append(diffTrackSummaryJson(hunk.track));
+            removedArr.push_back(diffTrackSummaryJson(hunk.track));
             break;
         case QueuePlaylistDiffHunk::Kind::Moved:
             movedByLive.insert(hunk.liveIndex, &hunk);
             break;
         case QueuePlaylistDiffHunk::Kind::Added:
             addedByLive.insert(hunk.liveIndex, &hunk);
-            addedArr.append(diffTrackSummaryJson(hunk.track));
+            addedArr.push_back(diffTrackSummaryJson(hunk.track));
             break;
         }
     }
     std::sort(removedBases.begin(), removedBases.end());
 
     const auto entryFor = [](const QueuePlaylistDiffHunk &hunk, const QString &kind) {
-        auto json = diffTrackSummaryJson(hunk.track, kind);
-        json.insert(QStringLiteral("hunk_id"), hunk.id);
-        json.insert(QStringLiteral("old_index"), hunk.baseIndex);
-        json.insert(QStringLiteral("new_index"), hunk.liveIndex);
-        json.insert(QStringLiteral("ephemeral"), hunk.ephemeralDetour);
+        Json json = diffTrackSummaryJson(hunk.track, kind);
+        json["hunk_id"] = hunk.id;
+        json["old_index"] = hunk.baseIndex;
+        json["new_index"] = hunk.liveIndex;
+        json["ephemeral"] = hunk.ephemeralDetour;
         return json;
     };
-    QJsonArray entriesArr;
+    Json entriesArr = Json::array();
     int nextRemovedPos = 0;
     for (int j = 0; j < static_cast<int>(liveQueue.size()); ++j) {
         if (const auto *added = addedByLive.value(j, nullptr)) {
-            entriesArr.append(entryFor(*added, QStringLiteral("add")));
+            entriesArr.push_back(entryFor(*added, QStringLiteral("add")));
         } else if (const auto *moved = movedByLive.value(j, nullptr)) {
-            entriesArr.append(entryFor(*moved, QStringLiteral("move")));
+            entriesArr.push_back(entryFor(*moved, QStringLiteral("move")));
         } else if (liveToBase.at(j) >= 0) {
             const int baseIdx = liveToBase.at(j);
             while (nextRemovedPos < removedBases.size() && removedBases.at(nextRemovedPos) < baseIdx) {
                 const int remBase = removedBases.at(nextRemovedPos++);
                 if (const auto *rem = removedByBase.value(remBase, nullptr)) {
-                    entriesArr.append(entryFor(*rem, QStringLiteral("remove")));
+                    entriesArr.push_back(entryFor(*rem, QStringLiteral("remove")));
                 }
             }
-            entriesArr.append(diffTrackSummaryJson(liveQueue.at(j), QStringLiteral("keep")));
+            entriesArr.push_back(diffTrackSummaryJson(liveQueue.at(j), QStringLiteral("keep")));
         }
     }
     while (nextRemovedPos < removedBases.size()) {
         const int remBase = removedBases.at(nextRemovedPos++);
         if (const auto *rem = removedByBase.value(remBase, nullptr)) {
-            entriesArr.append(entryFor(*rem, QStringLiteral("remove")));
+            entriesArr.push_back(entryFor(*rem, QStringLiteral("remove")));
         }
     }
 
     const bool hasDiff = diff.hasSubstantiveChanges();
     const QString summary = hasDiff ? diff.compactSummary() : QStringLiteral("In sync");
 
-    QJsonObject out{
-        {QStringLiteral("playlist_id"), playlistId},
-        {QStringLiteral("playlist_name"), playlistName},
-        {QStringLiteral("has_diff"), hasDiff},
-        {QStringLiteral("added_count"), diff.addedCount},
-        {QStringLiteral("removed_count"), diff.removedCount},
-        {QStringLiteral("moved_count"), diff.movedCount},
-        {QStringLiteral("ephemeral_count"), diff.ephemeralCount},
-        {QStringLiteral("reordered"), diff.movedCount > 0},
-        {QStringLiteral("summary"), summary},
-        {QStringLiteral("added"), addedArr},
-        {QStringLiteral("removed"), removedArr},
-        {QStringLiteral("entries"), entriesArr},
+    Json out{
+        {"playlist_id", playlistId},
+        {"playlist_name", jsonqt::jstr(playlistName)},
+        {"has_diff", hasDiff},
+        {"added_count", diff.addedCount},
+        {"removed_count", diff.removedCount},
+        {"moved_count", diff.movedCount},
+        {"ephemeral_count", diff.ephemeralCount},
+        {"reordered", diff.movedCount > 0},
+        {"summary", jsonqt::jstr(summary)},
+        {"added", std::move(addedArr)},
+        {"removed", std::move(removedArr)},
+        {"entries", std::move(entriesArr)},
     };
     if (!coreId.isEmpty()) {
-        out.insert(QStringLiteral("core_id"), coreId);
+        out["core_id"] = jsonqt::jstr(coreId);
     }
     return out;
 }
@@ -487,14 +490,14 @@ std::optional<PlaylistAccount> playlistAccount(ExtensionHost *host, const QStrin
     return {};
 }
 
-QJsonObject playlistDestination(const PlaylistAccount &account, const ExtensionStatus &status)
+Json playlistDestination(const PlaylistAccount &account, const ExtensionStatus &status)
 {
     QString label = status.name;
     for (const auto &conn : status.connections) {
         if (conn.ref == account.connection && !conn.accountLabel.isEmpty())
             label += u" (%1)"_s.arg(conn.accountLabel);
     }
-    return {{u"extension"_s, account.extension}, {u"connection"_s, account.connection.id}, {u"label"_s, label}};
+    return Json{{"extension", jsonqt::jstr(account.extension)}, {"connection", jsonqt::jstr(account.connection.id)}, {"label", jsonqt::jstr(label)}};
 }
 
 struct PlaylistRead : std::enable_shared_from_this<PlaylistRead> {
@@ -574,7 +577,7 @@ qsizetype playlistReplyByteBudget(qsizetype hardCap) noexcept
 struct PlaylistPageEnvelope {
     qsizetype byteBudget = 0;
     bool hasRequestId = false;
-    QJsonValue requestId;
+    Json requestId;
 };
 
 PlaylistPageEnvelope capturePlaylistPageEnvelope(const IpcServer *ipc)
@@ -592,58 +595,59 @@ PlaylistPageEnvelope capturePlaylistPageEnvelope(const IpcServer *ipc)
     return env;
 }
 
-qsizetype playlistBaseReplyEncodedBytes(QJsonObject baseReply, const PlaylistPageEnvelope &env)
+qsizetype playlistBaseReplyEncodedBytes(Json baseReply, const PlaylistPageEnvelope &env)
 {
-    baseReply.insert(QStringLiteral("ok"), true);
+    baseReply["ok"] = true;
     if (env.hasRequestId) {
-        baseReply.insert(QStringLiteral("request_id"), env.requestId);
+        baseReply["request_id"] = env.requestId;
     }
-    return QJsonDocument(baseReply).toJson(QJsonDocument::Compact).size() + 1;
+    return static_cast<qsizetype>(muzaiten::native::dumpJsonSafe(baseReply).size()) + 1;
 }
 
 template <typename BuildFn>
-void fillBoundedPlaylistReplyArray(QJsonObject &baseReply, const QString &arrayKey,
+void fillBoundedPlaylistReplyArray(Json &baseReply, std::string_view arrayKey,
                                    int total, int start, int maxEnd,
                                    const PlaylistPageEnvelope &env, BuildFn &&buildElement)
 {
     // Measure exact compact UTF-8 JSON bytes (including JSON escapes and framing)
     // against the active IPC cap while always admitting one entry for progress.
-    baseReply.insert(QStringLiteral("has_more"), false);
-    baseReply.insert(arrayKey, QJsonArray{});
+    const std::string key(arrayKey);
+    baseReply["has_more"] = false;
+    baseReply[key] = Json::array();
     qsizetype usedBytes = playlistBaseReplyEncodedBytes(baseReply, env);
 
-    QJsonArray arr;
+    Json arr = Json::array();
     for (int i = start; i < maxEnd; ++i) {
-        QJsonObject elem = buildElement(i);
-        const qsizetype elemBytes = QJsonDocument(elem).toJson(QJsonDocument::Compact).size();
-        const qsizetype delta = elemBytes + (arr.isEmpty() ? 0 : 1);
-        if (!arr.isEmpty() && usedBytes + delta > env.byteBudget) {
+        Json elem = buildElement(i);
+        const qsizetype elemBytes = static_cast<qsizetype>(muzaiten::native::dumpJsonSafe(elem).size());
+        const qsizetype delta = elemBytes + (arr.empty() ? 0 : 1);
+        if (!arr.empty() && usedBytes + delta > env.byteBudget) {
             break;
         }
-        arr.append(std::move(elem));
+        arr.push_back(std::move(elem));
         usedBytes += delta;
     }
 
     const int actualEnd = start + static_cast<int>(arr.size());
-    baseReply.insert(QStringLiteral("has_more"), actualEnd < total);
-    baseReply.insert(arrayKey, std::move(arr));
+    baseReply["has_more"] = actualEnd < total;
+    baseReply[key] = std::move(arr);
 }
 
 
 } // namespace
 
-QJsonObject RuntimeIpcV2::handleObservedDiff(const QJsonObject &args, const QString &actor)
+Json RuntimeIpcV2::handleObservedDiff(const Json &args, const QString &actor)
 {
     if (!m_core.m_queueSession) return makeError(QStringLiteral("Queue is unavailable"));
-    const QJsonObject effective = enrichObservedAddArgs(args);
+    const Json effective = enrichObservedAddArgs(args);
     return m_core.m_queueSession->observedDiff(ObservedPlaylists(m_core.m_stores.profile()), effective, actor);
 }
 
-QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const QString &actor, bool edit)
+Json RuntimeIpcV2::handleQueuePlaylistDiff(const Json &args, const QString &actor, bool edit)
 {
-    qint64 playlistId = args.value(QStringLiteral("playlist_id")).toInteger(0);
-    QString coreId = args.value(QStringLiteral("core_id")).toString().trimmed();
-    const bool includeEphemeral = args.value(QStringLiteral("include_ephemeral")).toBool(false);
+    qint64 playlistId = jsonqt::int64Field(args, "playlist_id", 0);
+    QString coreId = jsonqt::qstr(args, "core_id").trimmed();
+    const bool includeEphemeral = jsonqt::boolField(args, "include_ephemeral", false);
 
     const bool hasLinked = m_core.m_queueSession != nullptr
         && m_core.m_queueSession->sourceKind() == QLatin1String("playlist");
@@ -652,11 +656,10 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
         coreId = m_core.m_queueSession->sourcePlaylistCoreId();
     }
     if (playlistId <= 0 && coreId.isEmpty()) {
-        return {
-            {QStringLiteral("error"), QStringLiteral("no-linked-playlist")},
-            {QStringLiteral("code"), QStringLiteral("no-linked-playlist")},
-            {QStringLiteral("message"),
-             QStringLiteral("Queue is not linked to a playlist and no playlist_id was provided")},
+        return Json{
+            {"error", "no-linked-playlist"},
+            {"code", "no-linked-playlist"},
+            {"message", "Queue is not linked to a playlist and no playlist_id was provided"},
         };
     }
 
@@ -676,27 +679,27 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
 
     const quint64 queueRevision = m_core.m_player ? m_core.m_player->queueRevision() : 0;
     const Async::Revision playlistRevision = hasLinked ? m_core.m_queueSession->playlistRevision() : 0;
-    const auto action = args.value(QStringLiteral("action")).toString();
-    const auto token = args.value(QStringLiteral("diff_token")).toString();
-    const auto selected = args.value(QStringLiteral("hunk_ids")).toArray();
-    const auto name = args.value(QStringLiteral("name")).toString().trimmed();
+    const QString action = jsonqt::qstr(args, "action");
+    const QString token = jsonqt::qstr(args, "diff_token");
+    const Json selected = jsonqt::fieldArray(args, "hunk_ids");
+    const QString name = jsonqt::qstr(args, "name").trimmed();
     if (edit && (!isLinkedTarget || token.isEmpty()
         || (action != QLatin1String("apply") && action != QLatin1String("revert") && action != QLatin1String("fork")
             && action != QLatin1String("reset"))
-        || ((action == QLatin1String("apply") || action == QLatin1String("revert")) && selected.isEmpty())
+        || ((action == QLatin1String("apply") || action == QLatin1String("revert")) && selected.empty())
         || (action == QLatin1String("fork") && name.isEmpty()))) {
         return makeError(QStringLiteral("Choose a linked playlist diff and a valid action"), QStringLiteral("invalid-request"));
     }
-    const bool argsRemote = args.value(QStringLiteral("remote_options")).toBool();
+    const bool argsRemote = jsonqt::boolField(args, "remote_options", false);
     const auto complete = [this, liveQueue, ephemeralIds, playNextBegin, playNextEnd, includeEphemeral, argsRemote,
                            queueRevision, playlistRevision, isLinkedTarget, edit, action, token, selected, name, actor]
-        (const Playlist &pl, QVector<Track> baseTracks) -> QJsonObject {
-        QJsonArray basis{pl.id, pl.coreId, static_cast<qint64>(queueRevision), static_cast<qint64>(playlistRevision),
-                         includeEphemeral, playNextBegin, playNextEnd};
+        (const Playlist &pl, QVector<Track> baseTracks) -> Json {
+        Json basis = Json::array({pl.id, jsonqt::jstr(pl.coreId), static_cast<qint64>(queueRevision),
+                                  static_cast<qint64>(playlistRevision), includeEphemeral, playNextBegin, playNextEnd});
         for (const auto &track : baseTracks) {
-            basis.append(QJsonArray{track.queueOccurrenceId, queuePlaylistCanonicalKey(track)});
+            basis.push_back(Json::array({jsonqt::jstr(track.queueOccurrenceId), jsonqt::jstr(queuePlaylistCanonicalKey(track))}));
         }
-        const auto diffToken = sha256HexQ(QJsonDocument(basis).toJson(QJsonDocument::Compact));
+        const auto diffToken = sha256HexQ(muzaiten::native::dumpJsonSafe(basis));
         auto *session = m_core.m_queueSession;
         const bool linked = isLinkedTarget && session && pl.coreId == session->sourcePlaylistCoreId()
             && (!pl.coreId.isEmpty() || !session->playlistLinks().isEmpty());
@@ -705,10 +708,10 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
         const auto diff = computeQueuePlaylistDiff(baseTracks, liveQueue, ephemeralIds, playNextBegin,
                                                   playNextEnd, includeEphemeral, linked);
         if (!edit) {
-            auto out = buildQueuePlaylistDiffReply(pl.id, pl.coreId, pl.name, liveQueue, diff);
+            Json out = buildQueuePlaylistDiffReply(pl.id, pl.coreId, pl.name, liveQueue, diff);
             if (isLinkedTarget) {
-                out.insert(QStringLiteral("diff_token"), diffToken);
-                if (argsRemote) out.insert(QStringLiteral("can_push_remote"), !queueRemoteDestinations(liveQueue).isEmpty());
+                out["diff_token"] = jsonqt::jstr(diffToken);
+                if (argsRemote) out["can_push_remote"] = !queueRemoteDestinations(liveQueue).empty();
             }
             return out;
         }
@@ -724,18 +727,18 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
             if (!session->forkQueueAsNewPlaylist(name, liveQueue)) {
                 return makeError(QStringLiteral("Could not fork the queue"), QStringLiteral("playlist-error"));
             }
-            return {{QStringLiteral("accepted"), true}};
+            return Json{{"accepted", true}};
         }
         QSet<int> hunks, valid;
         for (const auto &hunk : diff.hunks) {
             if (includeEphemeral || !hunk.ephemeralDetour) valid.insert(hunk.id);
         }
         for (const auto &id : selected) {
-            if (!id.isDouble() || !valid.contains(id.toInt(-1))) {
+            if (!id.is_number() || !valid.contains(jsonqt::intVal(id, -1))) {
                 return makeError(QStringLiteral("A selected change is no longer in the diff"),
                                  QStringLiteral("stale-precondition"));
             }
-            hunks.insert(id.toInt());
+            hunks.insert(jsonqt::intVal(id));
         }
         if (linked && session->playlistLinks().isEmpty() && !baseTracks.isEmpty() && !liveQueue.isEmpty())
             return makeError(QStringLiteral("Reopen the playlist to identify its queue rows"), QStringLiteral("stale-precondition"));
@@ -762,13 +765,13 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
             player->prepareNext();
             session->scheduleQueueStateSave();
         }
-        return {{QStringLiteral("applied"), true}, {QStringLiteral("status"), m_core.ipcStatus()}};
+        return Json{{"applied", true}, {"status", m_core.ipcStatus()}};
     };
 
     if (m_core.m_selectedHistory) {
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
-            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
@@ -808,7 +811,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
                 }
                 reply(complete(*found, baseTracks));
             });
-        return {};
+        return Json::object();
     }
 
     if (m_core.m_playlistDb == nullptr) {
@@ -856,30 +859,31 @@ struct RuntimeIpcV2::RemoteReview {
     PlaylistAccount account;
     bool includeRecommendations = false;
     QString desiredTitle, desiredDescription;
-    QJsonArray explicitItems;
+    Json explicitItems = Json::array();
     bool hasExplicitItems = false;
-    QJsonObject preview;
-    QJsonObject basis, projection;
+    Json preview = Json::object();
+    Json basis = Json::object();
+    Json projection = Json::object();
     QVector<RemotePlaylist::Row> rows;
     int skipped = 0;
     ExtensionPlaylistDetail before;
     RemotePlaylist::Plan plan;
 };
 
-QJsonArray RuntimeIpcV2::writableRemoteDestinations() const
+Json RuntimeIpcV2::writableRemoteDestinations() const
 {
-    QJsonArray result;
+    Json result = Json::array();
     if (!m_core.m_extensions) return result;
     const auto routing = m_core.m_extensions->serviceRouting();
     for (const auto &status : m_core.m_extensions->extensions()) {
-        if (const auto account = playlistAccount(status, *routing)) result.append(playlistDestination(*account, status));
+        if (const auto account = playlistAccount(status, *routing)) result.push_back(playlistDestination(*account, status));
     }
     return result;
 }
 
-QJsonArray RuntimeIpcV2::queueRemoteDestinations(const QVector<Track> &tracks) const
+Json RuntimeIpcV2::queueRemoteDestinations(const QVector<Track> &tracks) const
 {
-    QJsonArray result;
+    Json result = Json::array();
     if (!m_core.m_extensions) return result;
     const auto routing = m_core.m_extensions->serviceRouting();
     QSet<QString> eligible;
@@ -890,12 +894,12 @@ QJsonArray RuntimeIpcV2::queueRemoteDestinations(const QVector<Track> &tracks) c
     }
     for (const auto &status : m_core.m_extensions->extensions()) {
         if (!eligible.contains(status.id)) continue;
-        if (const auto account = playlistAccount(status, *routing)) result.append(playlistDestination(*account, status));
+        if (const auto account = playlistAccount(status, *routing)) result.push_back(playlistDestination(*account, status));
     }
     return result;
 }
 
-QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
+Json RuntimeIpcV2::handleQueuePlaylistRemote(const Json &args)
 {
     using namespace Qt::StringLiterals;
     using SourceKind = RemoteReview::SourceKind;
@@ -903,33 +907,33 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
     auto *session = m_core.m_queueSession;
     auto *player = m_core.m_player;
     if (!host || !session || !player) return makeError(u"Queue is unavailable."_s, u"not-found"_s);
-    const auto action = args.value(u"action"_s).toString(u"destinations"_s);
+    const QString action = jsonqt::qstr(args, "action", u"destinations"_s);
     const bool commit = action == u"commit";
-    const auto stale = makeError(u"The queue, playlist or account changed. Review again."_s, u"stale-precondition"_s);
-    const auto invalid = makeError(u"Choose and confirm an editable remote playlist."_s, u"invalid-request"_s);
+    const Json stale = makeError(u"The queue, playlist or account changed. Review again."_s, u"stale-precondition"_s);
+    const Json invalid = makeError(u"Choose and confirm an editable remote playlist."_s, u"invalid-request"_s);
     if (action != u"destinations" && action != u"list" && action != u"review" && !commit) return invalid;
     if (!m_remoteRequest.expired()) return makeError(u"A playlist request is in progress."_s, u"busy"_s);
 
     const auto revision = player->queueRevision();
     const auto store = ObservedPlaylists(m_core.m_stores.profile());
-    const auto observedId = args.value(u"observed_id"_s).toString();
-    const QString corePlaylistId = args.contains(u"core_playlist_id"_s)
-        ? args.value(u"core_playlist_id"_s).toString().trimmed()
-        : args.value(u"core_id"_s).toString().trimmed();
-    const qint64 legacyPlaylistId = args.value(u"playlist_id"_s).toInteger(0);
-    const bool hasCoreParam = args.contains(u"core_playlist_id"_s) || args.contains(u"core_id"_s)
-        || args.contains(u"playlist_id"_s);
+    const QString observedId = jsonqt::qstr(args, "observed_id");
+    const QString corePlaylistId = jsonqt::hasField(args, "core_playlist_id")
+        ? jsonqt::qstr(args, "core_playlist_id").trimmed()
+        : jsonqt::qstr(args, "core_id").trimmed();
+    const qint64 legacyPlaylistId = jsonqt::int64Field(args, "playlist_id", 0);
+    const bool hasCoreParam = jsonqt::hasField(args, "core_playlist_id") || jsonqt::hasField(args, "core_id")
+        || jsonqt::hasField(args, "playlist_id");
     const bool hasCoreSource = !corePlaylistId.isEmpty() || legacyPlaylistId > 0;
-    const bool hasExplicitItems = args.contains(u"items"_s);
-    const bool standaloneFlag = args.value(u"standalone"_s).toBool();
-    const auto requestedMode = args.value(u"mode"_s).toString(u"add"_s);
+    const bool hasExplicitItems = jsonqt::hasField(args, "items");
+    const bool standaloneFlag = jsonqt::boolField(args, "standalone", false);
+    const QString requestedMode = jsonqt::qstr(args, "mode", u"add"_s);
 
     if (!commit) {
-        if (observedId.isEmpty() && (args.contains(u"observed_id"_s) || args.contains(u"diff_token"_s)
-            || args.contains(u"hunk_ids"_s))) return invalid;
+        if (observedId.isEmpty() && (jsonqt::hasField(args, "observed_id") || jsonqt::hasField(args, "diff_token")
+            || jsonqt::hasField(args, "hunk_ids"))) return invalid;
         if (hasCoreParam && !hasCoreSource) return invalid;
         if (!observedId.isEmpty() && hasCoreSource) return invalid;
-        if (hasExplicitItems && (!args.value(u"items"_s).isArray() || !observedId.isEmpty() || hasCoreSource))
+        if (hasExplicitItems && (!jsonqt::fieldValue(args, "items").is_array() || !observedId.isEmpty() || hasCoreSource))
             return invalid;
         if (standaloneFlag && (!observedId.isEmpty() || hasCoreSource)) return invalid;
     }
@@ -939,26 +943,26 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
         : (hasExplicitItems || standaloneFlag) ? SourceKind::Standalone
         : SourceKind::Queue;
 
-    QJsonArray destinations;
+    Json destinations = Json::array();
     QString only;
-    QJsonObject observedSource;
+    Json observedSource = Json::object();
     bool observedIndependent = false;
     if (!commit && sourceKind == SourceKind::Observed) {
         observedSource = store.read(observedId);
-        if (observedSource.isEmpty() || observedSource.value(u"collection_kind"_s) != u"finite"_s) return stale;
-        observedIndependent = observedSource.value(u"independent"_s).toBool();
-        only = observedIndependent ? QString{} : observedSource.value(u"key"_s).toString();
+        if (!observedSource.is_object() || observedSource.empty() || jsonqt::qstr(observedSource, "collection_kind") != u"finite"_s) return stale;
+        observedIndependent = jsonqt::boolField(observedSource, "independent", false);
+        only = observedIndependent ? QString{} : jsonqt::qstr(observedSource, "key");
         if (!observedIndependent && only.isEmpty()) return stale;
         if (observedIndependent) {
             destinations = writableRemoteDestinations();
         } else {
             const auto routing = host->serviceRouting();
             for (const auto &status : host->extensions()) {
-                if (observedSource.value(u"extension"_s) != status.id) continue;
+                if (jsonqt::qstr(observedSource, "extension") != status.id) continue;
                 const auto account = playlistAccount(status, *routing);
-                if (account && observedSource.value(u"account"_s) == account->account
-                    && observedSource.value(u"service"_s) == account->service)
-                    destinations.append(playlistDestination(*account, status));
+                if (account && jsonqt::qstr(observedSource, "account") == account->account
+                    && jsonqt::qstr(observedSource, "service") == account->service)
+                    destinations.push_back(playlistDestination(*account, status));
             }
         }
     } else if (!commit && (sourceKind == SourceKind::CorePlaylist || sourceKind == SourceKind::Standalone
@@ -973,7 +977,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
             if (m_core.m_selectedHistory) {
                 auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
                 if (!reply) {
-                    if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+                    if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
                     return makeError(u"Deferred IPC reply is unavailable."_s);
                 }
                 const std::optional<QString> targetCore = corePlaylistId.isEmpty()
@@ -994,33 +998,33 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                             }
                         }
                         if (!found) return reply(makeError(u"Playlist not found"_s, u"not-found"_s));
-                        reply({{u"destinations"_s, destinations},
-                               {u"queue_revision"_s, static_cast<qint64>(revision)},
-                               {u"queue_bound"_s, false},
-                               {u"source_title"_s, found->name},
-                               {u"source_complete"_s, true}});
+                        reply(Json{{"destinations", destinations},
+                                   {"queue_revision", static_cast<qint64>(revision)},
+                                   {"queue_bound", false},
+                                   {"source_title", jsonqt::jstr(found->name)},
+                                   {"source_complete", true}});
                     });
-                return {};
+                return Json::object();
             }
             if (!m_core.m_playlistDb) return makeError(u"Playlist store is unavailable"_s);
             const Playlist pl = m_core.m_playlistDb->playlist(legacyPlaylistId);
             if (pl.id <= 0) return makeError(u"Playlist not found"_s, u"not-found"_s);
-            return {{u"destinations"_s, destinations},
-                    {u"queue_revision"_s, static_cast<qint64>(revision)},
-                    {u"queue_bound"_s, false},
-                    {u"source_title"_s, pl.name},
-                    {u"source_complete"_s, true}};
+            return Json{{"destinations", destinations},
+                        {"queue_revision", static_cast<qint64>(revision)},
+                        {"queue_bound", false},
+                        {"source_title", jsonqt::jstr(pl.name)},
+                        {"source_complete", true}};
         }
-        QJsonObject out{{u"destinations"_s, destinations},
-                        {u"queue_revision"_s, static_cast<qint64>(revision)},
-                        {u"queue_bound"_s, sourceKind == SourceKind::Queue && requestedMode != u"create"}};
+        Json out{{"destinations", destinations},
+                 {"queue_revision", static_cast<qint64>(revision)},
+                 {"queue_bound", sourceKind == SourceKind::Queue && requestedMode != u"create"}};
         if (sourceKind == SourceKind::Observed) {
-            out.insert(u"source_title"_s, observedSource.value(u"title"_s).toString());
-            out.insert(u"source_complete"_s, observedSource.value(u"complete"_s).toBool());
-            out.insert(u"source_independent"_s, observedIndependent);
-            out.insert(u"source_revision"_s, observedSource.value(u"revision"_s).toString());
+            out["source_title"] = jsonqt::jstr(jsonqt::qstr(observedSource, "title"));
+            out["source_complete"] = jsonqt::boolField(observedSource, "complete", false);
+            out["source_independent"] = observedIndependent;
+            out["source_revision"] = jsonqt::jstr(jsonqt::qstr(observedSource, "revision"));
         } else if (sourceKind == SourceKind::Standalone || requestedMode == u"create") {
-            out.insert(u"source_complete"_s, true);
+            out["source_complete"] = true;
         }
         return out;
     }
@@ -1028,23 +1032,23 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
     auto review = std::make_shared<RemoteReview>();
     if (commit) {
         if (!m_remoteReview) return stale;
-        const QString reqId = args.value(u"review_id"_s).toString();
-        const QString reqToken = args.value(u"review_token"_s).toString();
+        const QString reqId = jsonqt::qstr(args, "review_id");
+        const QString reqToken = jsonqt::qstr(args, "review_token");
         if (reqId.isEmpty() && reqToken.isEmpty()) return stale;
         if (!reqId.isEmpty() && reqId != m_remoteReview->id) return stale;
         if (!reqToken.isEmpty() && reqToken != m_remoteReview->reviewToken) return stale;
         if (!m_remoteReview->plan.confirmed(args)) return invalid;
         review = std::exchange(m_remoteReview, {});
     } else {
-        const auto extension = args.value(u"extension"_s).toString();
+        const QString extension = jsonqt::qstr(args, "extension");
         const auto account = playlistAccount(host, extension);
         const bool checkQueueRevision = sourceKind == SourceKind::Queue;
         const bool isCreate = action == u"review" && requestedMode == u"create";
-        const auto &allowedDests = isCreate ? writableRemoteDestinations() : destinations;
-        if (!account || args.value(u"connection"_s) != account->connection.id
-            || (checkQueueRevision && args.value(u"expected_queue_revision"_s).toInteger(-1) != static_cast<qint64>(revision))
-            || !std::ranges::any_of(allowedDests, [&](const QJsonValue &row) {
-                return row.toObject().value(u"extension"_s) == extension;
+        const Json allowedDests = isCreate ? writableRemoteDestinations() : destinations;
+        if (!account || jsonqt::qstr(args, "connection") != account->connection.id
+            || (checkQueueRevision && jsonqt::int64Field(args, "expected_queue_revision", -1) != static_cast<qint64>(revision))
+            || !std::ranges::any_of(allowedDests, [&](const Json &row) {
+                return jsonqt::qstr(row, "extension") == extension;
             })) return stale;
         review->sourceKind = sourceKind;
         review->observedId = observedId;
@@ -1056,12 +1060,12 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
         review->revision = revision;
         review->playlistRevision = session->playlistRevision();
         review->mode = requestedMode;
-        review->playlist = args.value(u"remote_playlist"_s).toString();
-        review->includeRecommendations = args.value(u"include_ephemeral"_s).toBool();
-        review->desiredTitle = args.value(u"title"_s).toString();
-        review->desiredDescription = args.value(u"description"_s).toString();
+        review->playlist = jsonqt::qstr(args, "remote_playlist");
+        review->includeRecommendations = jsonqt::boolField(args, "include_ephemeral", false);
+        review->desiredTitle = jsonqt::qstr(args, "title");
+        review->desiredDescription = jsonqt::qstr(args, "description");
         review->hasExplicitItems = hasExplicitItems;
-        if (hasExplicitItems) review->explicitItems = args.value(u"items"_s).toArray();
+        if (hasExplicitItems) review->explicitItems = jsonqt::fieldArray(args, "items");
         if (action == u"review") {
             if (review->mode == u"create") {
                 if (!review->playlist.trimmed().isEmpty()) return invalid;
@@ -1069,18 +1073,19 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                     || review->desiredDescription.contains(QChar::Null)) return invalid;
             } else {
                 if (review->mode == u"selected" && (observedId.isEmpty() || observedIndependent
-                    || review->includeRecommendations || args.value(u"hunk_ids"_s).toArray().isEmpty()
-                    || args.value(u"diff_token"_s).toString().isEmpty())) return invalid;
+                    || review->includeRecommendations || jsonqt::fieldArray(args, "hunk_ids").empty()
+                    || jsonqt::qstr(args, "diff_token").isEmpty())) return invalid;
                 if (review->playlist.trimmed().isEmpty() || review->playlist.contains(QChar::Null)
                     || review->playlist.toUtf8().size() > 512 || (!only.isEmpty() && only != review->playlist)) return invalid;
             }
             if (sourceKind == SourceKind::Observed) {
-                const bool hasToken = !args.value(u"diff_token"_s).toString().isEmpty();
-                const bool hasHunks = args.contains(u"hunk_ids"_s);
+                const bool hasToken = !jsonqt::qstr(args, "diff_token").isEmpty();
+                const bool hasHunks = jsonqt::hasField(args, "hunk_ids");
                 if (hasToken || hasHunks) {
-                    if (!hasToken || !args.value(u"hunk_ids"_s).isArray()) return invalid;
-                    review->preview = {{u"action"_s, u"preview"_s}, {u"id"_s, observedId},
-                        {u"diff_token"_s, args.value(u"diff_token"_s)}, {u"hunk_ids"_s, args.value(u"hunk_ids"_s)}};
+                    if (!hasToken || !jsonqt::fieldValue(args, "hunk_ids").is_array()) return invalid;
+                    review->preview = Json{{"action", "preview"}, {"id", jsonqt::jstr(observedId)},
+                        {"diff_token", jsonqt::fieldValue(args, "diff_token")},
+                        {"hunk_ids", jsonqt::fieldValue(args, "hunk_ids")}};
                 }
             }
             m_remoteReview.reset();
@@ -1100,14 +1105,16 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
     };
 
     const auto computeReviewToken = [](const RemoteReview &r) -> QString {
-        QJsonArray items;
-        for (const auto &row : r.rows) items.append(QJsonArray{row.item, row.key});
-        const QJsonArray basis{
-            r.account.extension, r.account.connection.id, r.account.account, r.account.service,
-            r.mode, r.playlist, r.before.revision, r.desiredTitle, r.desiredDescription,
-            items, r.sourceFingerprint,
-        };
-        return sha256HexQ(QJsonDocument(basis).toJson(QJsonDocument::Compact));
+        Json items = Json::array();
+        for (const auto &row : r.rows) items.push_back(Json::array({jsonqt::jstr(row.item), jsonqt::jstr(row.key)}));
+        const Json basis = Json::array({
+            jsonqt::jstr(r.account.extension), jsonqt::jstr(r.account.connection.id),
+            jsonqt::jstr(r.account.account), jsonqt::jstr(r.account.service),
+            jsonqt::jstr(r.mode), jsonqt::jstr(r.playlist), jsonqt::jstr(r.before.revision),
+            jsonqt::jstr(r.desiredTitle), jsonqt::jstr(r.desiredDescription),
+            std::move(items), jsonqt::jstr(r.sourceFingerprint),
+        });
+        return sha256HexQ(muzaiten::native::dumpJsonSafe(basis));
     };
 
     const auto resolveSource = [this, alive, self, bound, host, session, player, review, store](bool capture, std::function<void(bool)> done) {
@@ -1135,43 +1142,42 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
         if (review->sourceKind == SourceKind::Standalone) {
             QVector<RemotePlaylist::Row> rows;
             int skipped = 0;
-            QJsonArray fpBasis{u"standalone"_s};
+            Json fpBasis = Json::array({"standalone"});
             for (const auto &v : review->explicitItems) {
-                if (v.isString()) {
-                    const QString raw = v.toString().trimmed();
+                if (v.is_string()) {
+                    const QString raw = jsonqt::qstrVal(v).trimmed();
                     if (isExtensionMedia(raw)) {
                         const auto ref = MediaRef::fromUri(raw);
                         if (ref && ref->extensionId == account.extension && !ref->item.isEmpty()) {
                             rows.append({ref->item, {}, ref->item, {}});
-                            fpBasis.append(ref->item);
+                            fpBasis.push_back(jsonqt::jstr(ref->item));
                         } else {
                             ++skipped;
                         }
                     } else if (!raw.isEmpty()) {
                         rows.append({raw, {}, raw, {}});
-                        fpBasis.append(raw);
+                        fpBasis.push_back(jsonqt::jstr(raw));
                     } else {
                         ++skipped;
                     }
-                } else if (v.isObject()) {
-                    const auto obj = v.toObject();
-                    const QString item = obj.value(u"item"_s).toString().trimmed();
-                    const QString path = obj.value(u"path"_s).toString().trimmed();
-                    const QString title = obj.value(u"title"_s).toString();
+                } else if (v.is_object()) {
+                    const QString item = jsonqt::qstr(v, "item").trimmed();
+                    const QString path = jsonqt::qstr(v, "path").trimmed();
+                    const QString title = jsonqt::qstr(v, "title");
                     if (!item.isEmpty()) {
-                        const QString ext = obj.value(u"extension"_s).toString();
-                        const QString svc = obj.value(u"service"_s).toString();
+                        const QString ext = jsonqt::qstr(v, "extension");
+                        const QString svc = jsonqt::qstr(v, "service");
                         if ((!ext.isEmpty() && ext != account.extension) || (!svc.isEmpty() && svc != account.service)) {
                             ++skipped;
                         } else {
                             rows.append({item, {}, title.isEmpty() ? item : title, {}});
-                            fpBasis.append(item);
+                            fpBasis.push_back(jsonqt::jstr(item));
                         }
                     } else if (isExtensionMedia(path)) {
                         const auto ref = MediaRef::fromUri(path);
                         if (ref && ref->extensionId == account.extension && !ref->item.isEmpty()) {
                             rows.append({ref->item, {}, title.isEmpty() ? ref->item : title, {}});
-                            fpBasis.append(ref->item);
+                            fpBasis.push_back(jsonqt::jstr(ref->item));
                         } else {
                             ++skipped;
                         }
@@ -1182,8 +1188,8 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                     ++skipped;
                 }
             }
-            fpBasis.append(skipped);
-            const QString fp = sha256HexQ(QJsonDocument(fpBasis).toJson(QJsonDocument::Compact));
+            fpBasis.push_back(skipped);
+            const QString fp = sha256HexQ(muzaiten::native::dumpJsonSafe(fpBasis));
             finish(std::move(rows), skipped, {}, true, fp);
             return;
         }
@@ -1223,80 +1229,83 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
         }
 
         if (review->sourceKind == SourceKind::Observed) {
-            auto extractObserved = [&](const QJsonObject &source, const QString &tag) -> bool {
-                const bool indep = source.value(u"independent"_s).toBool();
-                const bool comp = source.value(u"complete"_s).toBool();
-                if (source.value(u"id"_s) != review->observedId || source.value(u"collection_kind"_s) != u"finite"_s)
+            auto extractObserved = [&](const Json &source, const QString &tag) -> bool {
+                const bool indep = jsonqt::boolField(source, "independent", false);
+                const bool comp = jsonqt::boolField(source, "complete", false);
+                if (jsonqt::qstr(source, "id") != review->observedId || jsonqt::qstr(source, "collection_kind") != u"finite"_s)
                     return false;
                 if (!indep) {
-                    if (source.value(u"extension"_s) != account.extension || source.value(u"account"_s) != account.account
-                        || source.value(u"service"_s) != account.service)
+                    if (jsonqt::qstr(source, "extension") != account.extension || jsonqt::qstr(source, "account") != account.account
+                        || jsonqt::qstr(source, "service") != account.service)
                         return false;
-                    if (review->mode != u"create" && source.value(u"key"_s) != review->playlist) return false;
+                    if (review->mode != u"create" && jsonqt::qstr(source, "key") != review->playlist) return false;
                 }
                 QVector<RemotePlaylist::Row> rows;
                 int skipped = 0;
-                QJsonArray fpItems;
-                for (const auto &value : source.value(u"items"_s).toArray()) {
-                    const auto row = value.toObject();
-                    const auto listing = row.value(u"listing"_s).toObject();
-                    const auto ref = listing.isEmpty() ? row.value(u"source"_s).toObject() : listing;
-                    const QString rowExt = row.value(u"source_extension"_s).toString();
-                    const QString rowAcct = row.value(u"source_account"_s).toString();
-                    const QString key = ref.value(u"key"_s).toString();
-                    const bool eligible = ref.value(u"service"_s) == account.service && !key.isEmpty()
+                Json fpItems = Json::array();
+                for (const auto &row : jsonqt::fieldArray(source, "items")) {
+                    const Json listing = jsonqt::fieldObject(row, "listing");
+                    const Json ref = listing.empty() ? jsonqt::fieldObject(row, "source") : listing;
+                    const QString rowExt = jsonqt::qstr(row, "source_extension");
+                    const QString rowAcct = jsonqt::qstr(row, "source_account");
+                    const QString key = jsonqt::qstr(ref, "key");
+                    const bool eligible = jsonqt::qstr(ref, "service") == account.service && !key.isEmpty()
                         && (rowExt.isEmpty() || rowExt == account.extension)
                         && (rowAcct.isEmpty() || rowAcct == account.account);
                     if (!eligible) {
-                        if (!indep && !row.value(u"occurrence_key"_s).toString().isEmpty()) return false;
+                        if (!indep && !jsonqt::qstr(row, "occurrence_key").isEmpty()) return false;
                         ++skipped;
                         continue;
                     }
                     const QString occKey = (indep || review->mode == u"create")
-                        ? QString{} : row.value(u"occurrence_key"_s).toString();
-                    rows.append({key, occKey, row.value(u"title"_s).toString(), {}});
-                    fpItems.append(QJsonArray{key, occKey});
+                        ? QString{} : jsonqt::qstr(row, "occurrence_key");
+                    rows.append({key, occKey, jsonqt::qstr(row, "title"), {}});
+                    fpItems.push_back(Json::array({jsonqt::jstr(key), jsonqt::jstr(occKey)}));
                 }
-                const QString title = source.value(u"title"_s).toString();
-                const QJsonArray fpBasis{tag, review->observedId, source.value(u"revision"_s),
-                                         source.value(u"diff_token"_s), title, comp, indep, fpItems, skipped};
-                const QString fp = sha256HexQ(QJsonDocument(fpBasis).toJson(QJsonDocument::Compact));
+                const QString title = jsonqt::qstr(source, "title");
+                const Json fpBasis = Json::array({jsonqt::jstr(tag), jsonqt::jstr(review->observedId),
+                                                  jsonqt::fieldValue(source, "revision"),
+                                                  jsonqt::fieldValue(source, "diff_token"),
+                                                  jsonqt::jstr(title), comp, indep, std::move(fpItems), skipped});
+                const QString fp = sha256HexQ(muzaiten::native::dumpJsonSafe(fpBasis));
                 if (capture) review->independent = indep;
                 finish(std::move(rows), skipped, title, comp, fp);
                 return true;
             };
 
-            if (!review->preview.isEmpty()) {
-                auto projection = handleObservedDiff(review->preview);
-                if (projection.contains(u"error"_s) || projection.value(u"stale"_s).toBool()) {
+            if (!review->preview.empty()) {
+                Json projection = handleObservedDiff(review->preview);
+                if (jsonqt::hasField(projection, "error") || jsonqt::boolField(projection, "stale", false)) {
                     done(false);
                     return;
                 }
                 if (review->mode == u"selected") {
-                    const auto sameSource = [&](const QJsonObject &source) {
-                        return source.value(u"complete"_s).toBool() && !source.value(u"independent"_s).toBool()
-                            && source.value(u"id"_s) == review->observedId
-                            && source.value(u"extension"_s) == account.extension && source.value(u"account"_s) == account.account
-                            && source.value(u"service"_s) == account.service && source.value(u"key"_s) == review->playlist;
+                    const auto sameSource = [&](const Json &source) {
+                        return jsonqt::boolField(source, "complete", false) && !jsonqt::boolField(source, "independent", false)
+                            && jsonqt::qstr(source, "id") == review->observedId
+                            && jsonqt::qstr(source, "extension") == account.extension
+                            && jsonqt::qstr(source, "account") == account.account
+                            && jsonqt::qstr(source, "service") == account.service
+                            && jsonqt::qstr(source, "key") == review->playlist;
                     };
-                    const auto basis = store.read(review->observedId);
-                    if (basis.isEmpty() || !sameSource(projection)
-                        || projection.value(u"diff_token"_s) != review->preview.value(u"diff_token"_s)) {
+                    const Json basis = store.read(review->observedId);
+                    if (!basis.is_object() || basis.empty() || !sameSource(projection)
+                        || jsonqt::fieldValue(projection, "diff_token") != jsonqt::fieldValue(review->preview, "diff_token")) {
                         done(false);
                         return;
                     }
-                    projection.remove(u"latest_observation"_s);
+                    projection.erase("latest_observation");
                     if (capture) {
-                        if (!sameSource(basis) || basis.value(u"collection_kind"_s) != u"finite"_s
-                            || basis.value(u"latest_observation"_s).toString().isEmpty()) {
+                        if (!sameSource(basis) || jsonqt::qstr(basis, "collection_kind") != u"finite"_s
+                            || jsonqt::qstr(basis, "latest_observation").isEmpty()) {
                             done(false);
                             return;
                         }
                         review->basis = basis;
                         review->projection = projection;
-                        review->sourceTitle = projection.value(u"title"_s).toString();
+                        review->sourceTitle = jsonqt::qstr(projection, "title");
                         review->sourceComplete = true;
-                        review->sourceFingerprint = projection.value(u"diff_token"_s).toString();
+                        review->sourceFingerprint = jsonqt::qstr(projection, "diff_token");
                     }
                     done(basis == review->basis && projection == review->projection);
                     return;
@@ -1304,8 +1313,8 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                 if (!extractObserved(projection, u"observed-draft"_s)) done(false);
                 return;
             }
-            const auto saved = store.read(review->observedId);
-            if (saved.isEmpty() || !extractObserved(saved, u"observed-head"_s)) done(false);
+            const Json saved = store.read(review->observedId);
+            if (!saved.is_object() || saved.empty() || !extractObserved(saved, u"observed-head"_s)) done(false);
             return;
         }
 
@@ -1320,10 +1329,11 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
             const auto &acct = review->account;
             QVector<RemotePlaylist::Row> rows;
             int skipped = 0;
-            QJsonArray fpBasis{pl.id, pl.coreId, pl.name};
+            Json fpBasis = Json::array({pl.id, jsonqt::jstr(pl.coreId), jsonqt::jstr(pl.name)});
             for (const auto &track : tracks) {
-                fpBasis.append(QJsonArray{track.queueOccurrenceId, track.path, track.title,
-                                          track.extensionConnectionId, track.extensionListingId});
+                fpBasis.push_back(Json::array({jsonqt::jstr(track.queueOccurrenceId), jsonqt::jstr(track.path),
+                                               jsonqt::jstr(track.title), jsonqt::jstr(track.extensionConnectionId),
+                                               jsonqt::jstr(track.extensionListingId)}));
                 if (!track.hasServiceSource()) {
                     ++skipped;
                     continue;
@@ -1338,7 +1348,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                 }
                 rows.append({ref->item, {}, track.title, {}});
             }
-            const QString fp = sha256HexQ(QJsonDocument(fpBasis).toJson(QJsonDocument::Compact));
+            const QString fp = sha256HexQ(muzaiten::native::dumpJsonSafe(fpBasis));
             if (capture) {
                 review->rows = std::move(rows);
                 review->skipped = skipped;
@@ -1426,7 +1436,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
 
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return makeError(u"Deferred IPC reply is unavailable."_s);
     }
     auto send = std::make_shared<IpcServer::Reply>(std::move(reply));
@@ -1434,7 +1444,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
     const auto &account = review->account;
 
     if (action == u"list") {
-        const auto cursor = args.value(u"cursor"_s).toString();
+        const QString cursor = jsonqt::qstr(args, "cursor");
         host->listExtensionPlaylists(account.extension, cursor, [send, bound, only, cursor, stale, review, self]
             (Async::Result<ExtensionPlaylistList> result) {
                 if (!bound() || (review->sourceKind == SourceKind::Queue
@@ -1442,11 +1452,11 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                     return (*send)(stale);
                 if (!result.ok() || !result.value) return (*send)(makeError(result.error.message, result.error.code));
                 if (!cursor.isEmpty() && result.value->nextCursor == cursor) return (*send)(stale);
-                (*send)({{u"playlists"_s, RemotePlaylist::editableTargets(*result.value, only)},
-                         {u"next_cursor"_s, result.value->nextCursor},
-                         {u"can_create"_s, true}});
+                (*send)(Json{{"playlists", RemotePlaylist::editableTargets(*result.value, only)},
+                             {"next_cursor", jsonqt::jstr(result.value->nextCursor)},
+                             {"can_create", true}});
             }, account.connection.id);
-        return {};
+        return Json::object();
     }
 
     resolveSource(!commit, [self, host, review, resolveSource, computeReviewToken, bound, send, stale, commit, store](bool ok) {
@@ -1461,12 +1471,12 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                 review->id = mintUuidString();
                 review->reviewToken = computeReviewToken(*review);
                 self->m_remoteReview = review;
-                auto out = review->plan.createPreview(review->skipped);
-                out.insert(u"review_id"_s, review->id);
-                out.insert(u"review_token"_s, review->reviewToken);
-                out.insert(u"queue_revision"_s, static_cast<qint64>(review->revision));
-                out.insert(u"queue_bound"_s, review->sourceKind == SourceKind::Queue);
-                out.insert(u"source_fingerprint"_s, review->sourceFingerprint);
+                Json out = review->plan.createPreview(review->skipped);
+                out["review_id"] = jsonqt::jstr(review->id);
+                out["review_token"] = jsonqt::jstr(review->reviewToken);
+                out["queue_revision"] = static_cast<qint64>(review->revision);
+                out["queue_bound"] = review->sourceKind == SourceKind::Queue;
+                out["source_fingerprint"] = jsonqt::jstr(review->sourceFingerprint);
                 return (*send)(out);
             }
             const auto &target = review->account;
@@ -1474,7 +1484,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                 return (*send)(stale);
             host->applyExtensionPlaylistDiff(target.extension, {}, {}, review->plan.ops,
                 [self, host, review, store, bound, send](Async::Result<ExtensionPlaylistApplyResult> applied) {
-                    auto uncertain = makeError(u"Could not verify the created playlist. Check the service before retrying."_s,
+                    Json uncertain = makeError(u"Could not verify the created playlist. Check the service before retrying."_s,
                                                u"playlist_edit_uncertain"_s);
                     if (!bound()) return (*send)(uncertain);
                     if (!applied.ok() || !applied.value) {
@@ -1490,32 +1500,40 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                         (ExtensionPlaylistDetail after, Async::Error failure) {
                             if (!bound() || !failure.isEmpty()
                                 || !RemotePlaylist::verifiedCreate(review->plan, *applied.value, after)) {
-                                auto outcome = uncertain;
-                                outcome.insert(u"remote_playlist"_s, createdId);
+                                Json outcome = uncertain;
+                                outcome["remote_playlist"] = jsonqt::jstr(createdId);
                                 return (*send)(outcome);
                             }
                             const auto &owner = review->account;
-                            const auto saved = store.preserveRemote(owner.extension, owner.account,
+                            const Json saved = store.preserveRemote(owner.extension, owner.account,
                                 owner.connection.generation, owner.service, after, nullptr, owner.connection.id);
-                            if (!saved.isEmpty()) self->notifyPlaylistsChanged();
-                            const auto summary = saved.isEmpty()
+                            const bool hasSaved = saved.is_object() && !saved.empty();
+                            if (hasSaved) self->notifyPlaylistsChanged();
+                            const auto summary = !hasSaved
                                 ? u"Created and verified on the service. Reload to save the service version."_s
                                 : u"Created playlist on the service and saved it locally."_s;
-                            (*send)({{u"verified"_s, true}, {u"create"_s, true}, {u"created"_s, true},
-                                {u"mode"_s, u"create"_s}, {u"revision"_s, after.revision}, {u"ordering"_s, after.ordering},
-                                {u"remote_playlist"_s, after.playlistId}, {u"playlist_id"_s, after.playlistId},
-                                {u"title"_s, after.title}, {u"description"_s, review->plan.description},
-                                {u"queue_revision"_s, static_cast<qint64>(review->revision)},
-                                {u"review_id"_s, review->id}, {u"review_token"_s, review->reviewToken},
-                                {u"extension"_s, owner.extension}, {u"connection"_s, owner.connection.id},
-                                {u"generation"_s, owner.connection.generation}, {u"service"_s, owner.service},
-                                {u"complete"_s, true}, {u"count"_s, after.items.size()},
-                                {u"added"_s, review->plan.added}, {u"add_count"_s, review->plan.added},
-                                {u"moved"_s, 0}, {u"readded"_s, 0}, {u"removed"_s, 0},
-                                {u"skipped"_s, review->skipped}, {u"skipped_count"_s, review->skipped},
-                                {u"observed_id"_s, saved.value(u"id"_s)},
-                                {u"verified_observation"_s, saved.value(u"revision"_s)},
-                                {u"summary"_s, summary}});
+                            Json out{{"verified", true}, {"create", true}, {"created", true},
+                                {"mode", "create"}, {"revision", jsonqt::jstr(after.revision)},
+                                {"ordering", jsonqt::jstr(after.ordering)},
+                                {"remote_playlist", jsonqt::jstr(after.playlistId)},
+                                {"playlist_id", jsonqt::jstr(after.playlistId)},
+                                {"title", jsonqt::jstr(after.title)},
+                                {"description", jsonqt::jstr(review->plan.description)},
+                                {"queue_revision", static_cast<qint64>(review->revision)},
+                                {"review_id", jsonqt::jstr(review->id)},
+                                {"review_token", jsonqt::jstr(review->reviewToken)},
+                                {"extension", jsonqt::jstr(owner.extension)},
+                                {"connection", jsonqt::jstr(owner.connection.id)},
+                                {"generation", owner.connection.generation},
+                                {"service", jsonqt::jstr(owner.service)},
+                                {"complete", true}, {"count", after.items.size()},
+                                {"added", review->plan.added}, {"add_count", review->plan.added},
+                                {"moved", 0}, {"readded", 0}, {"removed", 0},
+                                {"skipped", review->skipped}, {"skipped_count", review->skipped},
+                                {"summary", jsonqt::jstr(summary)}};
+                            if (const Json *v = jsonqt::findField(saved, "id")) out["observed_id"] = *v;
+                            if (const Json *v = jsonqt::findField(saved, "revision")) out["verified_observation"] = *v;
+                            (*send)(std::move(out));
                         });
                 }, target.connection.id, false);
             return;
@@ -1531,7 +1549,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                     if (!commit) {
                         if (review->mode == u"selected") {
                             review->plan = RemotePlaylist::planSelected(full, review->basis, review->projection,
-                                                                        review->preview.value(u"hunk_ids"_s).toArray());
+                                                                        jsonqt::fieldArray(review->preview, "hunk_ids"));
                         } else if (review->mode == u"sync") {
                             const QString desiredTitle = !review->desiredTitle.trimmed().isEmpty()
                                 ? review->desiredTitle.trimmed() : review->sourceTitle;
@@ -1548,41 +1566,41 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                             && (!review->sourceComplete || review->rows.size() != review->plan.expected.size()))
                             return (*send)(makeError(u"Some upstream entries are outside the selection. Review the full membership before reordering."_s,
                                                      u"unsafe-playlist-edit"_s));
-                        auto out = review->plan.preview(full);
+                        Json out = review->plan.preview(full);
                         if (!review->plan.ops.isEmpty()) {
                             review->id = mintUuidString();
                             review->before = std::move(full);
                             review->reviewToken = computeReviewToken(*review);
                             self->m_remoteReview = review;
                         }
-                        out.insert(u"review_id"_s, review->id);
-                        out.insert(u"review_token"_s, review->reviewToken);
-                        out.insert(u"queue_revision"_s, static_cast<qint64>(review->revision));
-                        out.insert(u"queue_bound"_s, review->sourceKind == SourceKind::Queue);
-                        out.insert(u"source_fingerprint"_s, review->sourceFingerprint);
-                        out.insert(u"skipped"_s, review->skipped);
-                        out.insert(u"skipped_count"_s, review->skipped);
+                        out["review_id"] = jsonqt::jstr(review->id);
+                        out["review_token"] = jsonqt::jstr(review->reviewToken);
+                        out["queue_revision"] = static_cast<qint64>(review->revision);
+                        out["queue_bound"] = review->sourceKind == SourceKind::Queue;
+                        out["source_fingerprint"] = jsonqt::jstr(review->sourceFingerprint);
+                        out["skipped"] = review->skipped;
+                        out["skipped_count"] = review->skipped;
                         return (*send)(out);
                     }
                     if (!RemotePlaylist::sameSnapshot(review->before, full)) return (*send)(stale);
                     const auto &target = review->account;
-                    const auto saved = store.preserveRemote(target.extension, target.account, target.connection.generation,
+                    const Json saved = store.preserveRemote(target.extension, target.account, target.connection.generation,
                                                             target.service, full);
-                    const auto recoveryId = saved.value(u"id"_s).toString();
-                    const auto recoveryRevision = saved.value(u"revision"_s).toString();
-                    if (recoveryId.isEmpty() || recoveryRevision.isEmpty() || !saved.value(u"complete"_s).toBool()
-                        || (review->mode == u"selected" && recoveryId != review->basis.value(u"id"_s).toString()))
+                    const QString recoveryId = jsonqt::qstr(saved, "id");
+                    const QString recoveryRevision = jsonqt::qstr(saved, "revision");
+                    if (recoveryId.isEmpty() || recoveryRevision.isEmpty() || !jsonqt::boolField(saved, "complete", false)
+                        || (review->mode == u"selected" && recoveryId != jsonqt::qstr(review->basis, "id")))
                         return (*send)(makeError(u"Could not save a full recovery copy. No changes sent."_s, u"recovery-failed"_s));
-                    if (review->mode == u"selected") review->basis.insert(u"latest_observation"_s, recoveryRevision);
+                    if (review->mode == u"selected") review->basis["latest_observation"] = jsonqt::jstr(recoveryRevision);
                     if (!bound() || host->activeConnectionId(target.extension) != target.connection.id)
                         return (*send)(stale);
                     host->applyExtensionPlaylistDiff(target.extension, review->playlist, full.revision, review->plan.ops,
                         [self, host, review, resolveSource, store, bound, send, recoveryId, recoveryRevision]
                         (Async::Result<ExtensionPlaylistApplyResult> applied) {
-                            auto uncertain = makeError(u"Could not verify the remote edit. Check the playlist and local recovery copy before reviewing again."_s,
+                            Json uncertain = makeError(u"Could not verify the remote edit. Check the playlist and local recovery copy before reviewing again."_s,
                                                        u"playlist_edit_uncertain"_s);
-                            uncertain.insert(u"recovery_id"_s, recoveryId);
-                            uncertain.insert(u"recovery_revision"_s, recoveryRevision);
+                            uncertain["recovery_id"] = jsonqt::jstr(recoveryId);
+                            uncertain["recovery_revision"] = jsonqt::jstr(recoveryRevision);
                             if (!bound()) return (*send)(uncertain);
                             readRemotePlaylist(host, review->account, review->playlist,
                                 [self, review, resolveSource, store, bound, send, applied = std::move(applied),
@@ -1594,14 +1612,14 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                                         || !RemotePlaylist::verified(review->before, plan, *applied.value, after)) {
                                         if (applied.error.code == u"revision_conflict")
                                             return (*send)(makeError(u"Playlist revision changed. Review again."_s, applied.error.code));
-                                        auto outcome = uncertain;
-                                        outcome.insert(u"revision"_s, after.revision);
+                                        Json outcome = uncertain;
+                                        outcome["revision"] = jsonqt::jstr(after.revision);
                                         if (RemotePlaylist::matchesEffects(review->before, plan, after))
-                                            outcome.insert(u"error"_s, u"The service now shows the requested changes, but acknowledgement failed. Do not resend."_s);
+                                            outcome["error"] = "The service now shows the requested changes, but acknowledgement failed. Do not resend.";
                                         else if (RemotePlaylist::sameSnapshot(review->before, after))
-                                            outcome.insert(u"error"_s, u"The playlist still looks unchanged. Check the service before reviewing again."_s);
+                                            outcome["error"] = "The playlist still looks unchanged. Check the service before reviewing again.";
                                         else
-                                            outcome.insert(u"error"_s, u"The playlist changed, but differs from the plan. Check the service and local recovery copy."_s);
+                                            outcome["error"] = "The playlist changed, but differs from the plan. Check the service and local recovery copy.";
                                         return (*send)(outcome);
                                     }
                                     auto finishReply = [self, review, store, send, after = std::move(after),
@@ -1611,40 +1629,44 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                                         const bool sync = appliedPlan.mode == u"sync";
                                         bool reconciled = false;
                                         if (selected && canReconcile) {
-                                            auto local = review->preview;
-                                            local.insert(u"action"_s, u"apply"_s);
-                                            const auto savedDraft = self->handleObservedDiff(local);
-                                            reconciled = !savedDraft.contains(u"error"_s) && savedDraft.contains(u"diff_token"_s);
+                                            Json local = review->preview;
+                                            local["action"] = "apply";
+                                            const Json savedDraft = self->handleObservedDiff(local);
+                                            reconciled = !jsonqt::hasField(savedDraft, "error") && jsonqt::hasField(savedDraft, "diff_token");
                                         }
                                         const auto &owner = review->account;
-                                        const auto verified = store.preserveRemote(owner.extension, owner.account,
+                                        const Json verified = store.preserveRemote(owner.extension, owner.account,
                                             owner.connection.generation, owner.service, after, nullptr, owner.connection.id);
+                                        const bool hasVerified = verified.is_object() && !verified.empty();
                                         if (sync && canReconcile && review->sourceKind == SourceKind::Observed
                                             && !review->independent && review->skipped == 0 && review->sourceComplete
-                                            && !verified.isEmpty() && verified.value(u"id"_s).toString() == review->observedId) {
-                                            const auto verifiedRev = verified.value(u"revision"_s).toString();
-                                            if (!review->preview.isEmpty()
-                                                && !review->preview.value(u"hunk_ids"_s).toArray().isEmpty()) {
-                                                auto local = review->preview;
-                                                local.insert(u"action"_s, u"apply"_s);
+                                            && hasVerified && jsonqt::qstr(verified, "id") == review->observedId) {
+                                            const QString verifiedRev = jsonqt::qstr(verified, "revision");
+                                            if (!review->preview.empty()
+                                                && !jsonqt::fieldArray(review->preview, "hunk_ids").empty()) {
+                                                Json local = review->preview;
+                                                local["action"] = "apply";
                                                 (void)self->handleObservedDiff(local);
                                             }
                                             if (!verifiedRev.isEmpty()) {
-                                                const auto fresh = self->handleObservedDiff({{u"id"_s, review->observedId}});
-                                                if (!fresh.contains(u"error"_s)
-                                                    && fresh.value(u"follow_observation"_s).toString() == verifiedRev) {
-                                                    const auto followed = self->handleObservedDiff({
-                                                        {u"action"_s, u"follow"_s},
-                                                        {u"id"_s, review->observedId},
-                                                        {u"diff_token"_s, fresh.value(u"diff_token"_s)},
-                                                        {u"observation"_s, verifiedRev},
-                                                    });
-                                                    if (!followed.contains(u"error"_s)) reconciled = true;
+                                                const Json fresh = self->handleObservedDiff(Json{{"id", jsonqt::jstr(review->observedId)}});
+                                                if (!jsonqt::hasField(fresh, "error")
+                                                    && jsonqt::qstr(fresh, "follow_observation") == verifiedRev) {
+                                                    Json followReq{
+                                                        {"action", "follow"},
+                                                        {"id", jsonqt::jstr(review->observedId)},
+                                                        {"observation", jsonqt::jstr(verifiedRev)},
+                                                    };
+                                                    if (const Json *tok = jsonqt::findField(fresh, "diff_token")) {
+                                                        followReq["diff_token"] = *tok;
+                                                    }
+                                                    const Json followed = self->handleObservedDiff(followReq);
+                                                    if (!jsonqt::hasField(followed, "error")) reconciled = true;
                                                 }
                                             }
                                         }
-                                        if (!verified.isEmpty()) self->notifyPlaylistsChanged();
-                                        const auto summary = verified.isEmpty()
+                                        if (hasVerified) self->notifyPlaylistsChanged();
+                                        const auto summary = !hasVerified
                                             ? u"Verified on the service. Reload to save the service version. Do not resend."_s
                                             : selected && !reconciled
                                             ? u"Verified on the service. The local draft needs review. Do not resend."_s
@@ -1652,20 +1674,27 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                                             : selected ? u"Verified and saved the selected changes locally."_s
                                             : sync ? u"Verified and synced playlist changes on the service."_s
                                             : u"Verified the updated playlist on the service."_s;
-                                        (*send)({{u"verified"_s, true}, {u"revision"_s, after.revision}, {u"ordering"_s, after.ordering},
-                                            {u"remote_playlist"_s, review->playlist}, {u"remote_revision"_s, review->before.revision},
-                                            {u"queue_revision"_s, static_cast<qint64>(review->revision)}, {u"review_id"_s, review->id},
-                                            {u"review_token"_s, review->reviewToken},
-                                            {u"extension"_s, review->account.extension}, {u"connection"_s, review->account.connection.id},
-                                            {u"generation"_s, review->account.connection.generation}, {u"service"_s, review->account.service},
-                                            {u"complete"_s, true}, {u"count"_s, after.items.size()},
-                                            {u"added"_s, appliedPlan.added}, {u"moved"_s, appliedPlan.moved},
-                                            {u"readded"_s, appliedPlan.readded}, {u"removed"_s, appliedPlan.removed},
-                                            {u"title"_s, after.title},
-                                            {u"recovery_id"_s, recoveryId}, {u"recovery_revision"_s, recoveryRevision},
-                                            {u"replan_required"_s, appliedPlan.switchOnly()},
-                                            {u"verified_observation"_s, verified.value(u"revision"_s)},
-                                            {u"draft_reconciled"_s, reconciled}, {u"summary"_s, summary}});
+                                        Json out{{"verified", true}, {"revision", jsonqt::jstr(after.revision)},
+                                            {"ordering", jsonqt::jstr(after.ordering)},
+                                            {"remote_playlist", jsonqt::jstr(review->playlist)},
+                                            {"remote_revision", jsonqt::jstr(review->before.revision)},
+                                            {"queue_revision", static_cast<qint64>(review->revision)},
+                                            {"review_id", jsonqt::jstr(review->id)},
+                                            {"review_token", jsonqt::jstr(review->reviewToken)},
+                                            {"extension", jsonqt::jstr(review->account.extension)},
+                                            {"connection", jsonqt::jstr(review->account.connection.id)},
+                                            {"generation", review->account.connection.generation},
+                                            {"service", jsonqt::jstr(review->account.service)},
+                                            {"complete", true}, {"count", after.items.size()},
+                                            {"added", appliedPlan.added}, {"moved", appliedPlan.moved},
+                                            {"readded", appliedPlan.readded}, {"removed", appliedPlan.removed},
+                                            {"title", jsonqt::jstr(after.title)},
+                                            {"recovery_id", jsonqt::jstr(recoveryId)},
+                                            {"recovery_revision", jsonqt::jstr(recoveryRevision)},
+                                            {"replan_required", appliedPlan.switchOnly()},
+                                            {"draft_reconciled", reconciled}, {"summary", jsonqt::jstr(summary)}};
+                                        if (const Json *v = jsonqt::findField(verified, "revision")) out["verified_observation"] = *v;
+                                        (*send)(std::move(out));
                                     };
                                     if (plan.mode == u"selected" || (plan.mode == u"sync"
                                         && review->sourceKind == SourceKind::Observed && !review->independent)) {
@@ -1678,20 +1707,20 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                 });
             });
     });
-    return {};
+    return Json::object();
 }
 
-QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const QString &effectiveActor)
+Json RuntimeIpcV2::handleQueuePlaylistSync(const Json &args, const QString &effectiveActor)
 {
-    const QString direction = args.value(QStringLiteral("direction")).toString().trimmed().toLower();
+    const QString direction = jsonqt::qstr(args, "direction").trimmed().toLower();
     if (direction != QLatin1String("queue_to_playlist") && direction != QLatin1String("playlist_to_queue")) {
         return makeError(
             QStringLiteral("queue-playlist-sync \"direction\" must be queue_to_playlist or playlist_to_queue"),
             QStringLiteral("invalid-request"));
     }
 
-    qint64 playlistId = args.value(QStringLiteral("playlist_id")).toInteger(0);
-    QString coreId = args.value(QStringLiteral("core_id")).toString().trimmed();
+    qint64 playlistId = jsonqt::int64Field(args, "playlist_id", 0);
+    QString coreId = jsonqt::qstr(args, "core_id").trimmed();
     const bool hasLinked = m_core.m_queueSession != nullptr
         && m_core.m_queueSession->sourceKind() == QLatin1String("playlist");
     if (playlistId <= 0 && coreId.isEmpty() && hasLinked) {
@@ -1699,11 +1728,10 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
         coreId = m_core.m_queueSession->sourcePlaylistCoreId();
     }
     if (playlistId <= 0 && coreId.isEmpty()) {
-        return {
-            {QStringLiteral("error"), QStringLiteral("no-linked-playlist")},
-            {QStringLiteral("code"), QStringLiteral("no-linked-playlist")},
-            {QStringLiteral("message"),
-             QStringLiteral("Queue is not linked to a playlist and no playlist_id was provided")},
+        return Json{
+            {"error", "no-linked-playlist"},
+            {"code", "no-linked-playlist"},
+            {"message", "Queue is not linked to a playlist and no playlist_id was provided"},
         };
     }
 
@@ -1714,15 +1742,15 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
             || m_core.m_player->queueRevision() != queueRevision
             || m_core.m_queueSession->playlistRevision() != playlistRevision;
     };
-    if (args.contains(QStringLiteral("expected_playlist_revision"))
-        && args.value(QStringLiteral("expected_playlist_revision")).toInteger(-1) != static_cast<qint64>(m_playlistsRevision))
+    if (jsonqt::hasField(args, "expected_playlist_revision")
+        && jsonqt::int64Field(args, "expected_playlist_revision", -1) != static_cast<qint64>(m_playlistsRevision))
         return makeError(QStringLiteral("The playlist changed"), QStringLiteral("stale-precondition"));
-    if (args.contains(QStringLiteral("expected_queue_revision"))
-        && args.value(QStringLiteral("expected_queue_revision")).toInteger(-1) != static_cast<qint64>(queueRevision))
+    if (jsonqt::hasField(args, "expected_queue_revision")
+        && jsonqt::int64Field(args, "expected_queue_revision", -1) != static_cast<qint64>(queueRevision))
         return makeError(QStringLiteral("The queue changed"), QStringLiteral("stale-precondition"));
 
     auto applyPlaylistToQueue = [this, effectiveActor, stale](const Playlist &pl, QVector<Track> tracks,
-                                                       bool deferred) -> QJsonObject {
+                                                       bool deferred) -> Json {
         if (m_core.m_queueSession == nullptr || m_core.m_player == nullptr) {
             return makeError(QStringLiteral("Queue session is unavailable"));
         }
@@ -1758,20 +1786,20 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                 {QStringLiteral("queue-playlist-sync"), QStringLiteral("queue")},
                 effectiveActor);
         }
-        QJsonObject out{
-            {QStringLiteral("playlist_id"), pl.id},
-            {QStringLiteral("direction"), QStringLiteral("playlist_to_queue")},
-            {QStringLiteral("track_count"), static_cast<int>(tracks.size())},
-            {QStringLiteral("status"), m_core.ipcStatus()},
+        Json out{
+            {"playlist_id", pl.id},
+            {"direction", "playlist_to_queue"},
+            {"track_count", static_cast<int>(tracks.size())},
+            {"status", m_core.ipcStatus()},
         };
-        if (!pl.coreId.isEmpty()) out.insert(QStringLiteral("core_id"), pl.coreId);
+        if (!pl.coreId.isEmpty()) out["core_id"] = jsonqt::jstr(pl.coreId);
         return out;
     };
 
     if (m_core.m_selectedHistory && m_core.m_catalogueOwner) {
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
-            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
@@ -1927,12 +1955,12 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                         }
                         notifyPlaylistsChanged();
                         if (*state->reply) {
-                            (*state->reply)({
-                                {QStringLiteral("playlist_id"), state->targetPlaylist.id},
-                                {QStringLiteral("core_id"), state->targetPlaylist.coreId},
-                                {QStringLiteral("direction"), QStringLiteral("queue_to_playlist")},
-                                {QStringLiteral("track_count"), static_cast<int>(state->liveTracks.size())},
-                                {QStringLiteral("status"), m_core.ipcStatus()},
+                            (*state->reply)(Json{
+                                {"playlist_id", state->targetPlaylist.id},
+                                {"core_id", jsonqt::jstr(state->targetPlaylist.coreId)},
+                                {"direction", "queue_to_playlist"},
+                                {"track_count", static_cast<int>(state->liveTracks.size())},
+                                {"status", m_core.ipcStatus()},
                             });
                         }
                     };
@@ -2046,7 +2074,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                         });
                 }
             });
-        return {};
+        return Json::object();
     }
 
     if (m_core.m_playlistDb == nullptr) {
@@ -2135,26 +2163,26 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
         }
         notifyPlaylistsChanged();
     }
-    return {
-        {QStringLiteral("playlist_id"), pl.id},
-        {QStringLiteral("direction"), QStringLiteral("queue_to_playlist")},
-        {QStringLiteral("track_count"), static_cast<int>(liveQueue.size())},
-        {QStringLiteral("status"), m_core.ipcStatus()},
+    return Json{
+        {"playlist_id", pl.id},
+        {"direction", "queue_to_playlist"},
+        {"track_count", static_cast<int>(liveQueue.size())},
+        {"status", m_core.ipcStatus()},
     };
 }
 
 
-void enrichObservedReadRecord(QJsonObject &record, const ObservedPlaylists &store,
+void enrichObservedReadRecord(Json &record, const ObservedPlaylists &store,
                               AppCore &core, const ServiceRoutingTable &routing,
                               const muzaiten::domain::HistoryPath *selectedHistory)
 {
-    const QJsonArray rawItems = record.value("items"_L1).toArray();
-    if (rawItems.isEmpty()) return;
+    const Json rawItems = jsonqt::fieldArray(record, "items");
+    if (rawItems.empty()) return;
 
     const auto receipts = store.readArtworkReceipts(rawItems);
-    const QString topExtension = record.value("extension"_L1).toString();
-    const QString topAccount = record.value("account"_L1).toString();
-    const QString topService = record.value("service"_L1).toString();
+    const QString topExtension = jsonqt::qstr(record, "extension");
+    const QString topAccount = jsonqt::qstr(record, "account");
+    const QString topService = jsonqt::qstr(record, "service");
 
     std::optional<muzaiten::domain::CoreStore> coreStore;
     bool coreOpenAttempted = false;
@@ -2179,23 +2207,23 @@ void enrichObservedReadRecord(QJsonObject &record, const ObservedPlaylists &stor
         return {};
     };
 
-    QJsonArray enriched;
-    for (qsizetype i = 0; i < rawItems.size(); ++i) {
-        QJsonObject row = rawItems.at(i).toObject();
-        const QString kind = row.value("kind"_L1).toString();
+    Json enriched = Json::array();
+    for (std::size_t i = 0; i < rawItems.size(); ++i) {
+        Json row = rawItems.at(i).is_object() ? rawItems.at(i) : Json::object();
+        const QString kind = jsonqt::qstr(row, "kind");
         const bool isTrackKind = kind.isEmpty() || kind == "track"_L1 || kind == "recording"_L1;
-        QString rowExtension = row.value("source_extension"_L1).toString();
+        QString rowExtension = jsonqt::qstr(row, "source_extension");
         if (rowExtension.isEmpty()) rowExtension = topExtension;
-        QString rowAccount = row.value("source_account"_L1).toString();
+        QString rowAccount = jsonqt::qstr(row, "source_account");
         if (rowAccount.isEmpty()) rowAccount = topAccount;
 
-        const QJsonObject source = row.value("source"_L1).toObject();
-        const QJsonObject listing = row.value("listing"_L1).toObject();
-        const QJsonObject delivery = listing.isEmpty() ? source : listing;
-        const QString sourceKey = source.value("key"_L1).toString();
-        const QString key = delivery.value("key"_L1).toString();
-        const QString topItem = row.value("item"_L1).toString();
-        const bool deliveryMatches = !listing.isEmpty() || topItem.isEmpty() || topItem == sourceKey;
+        const Json source = jsonqt::fieldObject(row, "source");
+        const Json listing = jsonqt::fieldObject(row, "listing");
+        const Json &delivery = listing.empty() ? source : listing;
+        const QString sourceKey = jsonqt::qstr(source, "key");
+        const QString key = jsonqt::qstr(delivery, "key");
+        const QString topItem = jsonqt::qstr(row, "item");
+        const bool deliveryMatches = !listing.empty() || topItem.isEmpty() || topItem == sourceKey;
         const QString mediaUri = (isTrackKind && deliveryMatches && !rowExtension.isEmpty() && !key.isEmpty()
                                   && !key.startsWith("batch:"_L1) && !sourceKey.startsWith("batch:"_L1)
                                   && !key.contains(QChar::Null))
@@ -2205,10 +2233,10 @@ void enrichObservedReadRecord(QJsonObject &record, const ObservedPlaylists &stor
         // Expose extension_connection_id only for non-public rows whose account pin matches
         // the active verified provider session.
         QString connectionId;
-        const QString scope = delivery.value("scope"_L1).toString();
+        const QString scope = jsonqt::qstr(delivery, "scope");
         if (scope != "public"_L1 && !rowExtension.isEmpty() && !rowAccount.isEmpty()) {
             const auto provider = ObservedPlayback::activeProvider(routing, rowExtension);
-            QString service = delivery.value("service"_L1).toString();
+            QString service = jsonqt::qstr(delivery, "service");
             if (service.isEmpty()) service = topService;
             if (provider && rowAccount == provider->activeAccountId
                 && !service.isEmpty() && provider->services.contains(service)) {
@@ -2237,8 +2265,8 @@ void enrichObservedReadRecord(QJsonObject &record, const ObservedPlaylists &stor
                 }
             }
         }
-        if (i < receipts.size()) {
-            const auto &receipt = receipts.at(i);
+        if (static_cast<qsizetype>(i) < receipts.size()) {
+            const auto &receipt = receipts.at(static_cast<qsizetype>(i));
             if (recordingId.isEmpty() && !receipt.recordingId.isEmpty()) recordingId = receipt.recordingId;
             if (listingId.isEmpty() && !receipt.listingId.isEmpty()) listingId = receipt.listingId;
             if (artworkSha256.isEmpty() && !receipt.sha256.isEmpty()) artworkSha256 = receipt.sha256;
@@ -2262,64 +2290,67 @@ void enrichObservedReadRecord(QJsonObject &record, const ObservedPlaylists &stor
         const QString artworkKey = RuntimeIpcV2::artworkKeyForTrack(track);
 
         if (!mediaUri.isEmpty()) {
-            row.insert("path"_L1, mediaUri);
-            row.insert("extension_id"_L1, rowExtension);
+            row["path"] = jsonqt::jstr(mediaUri);
+            row["extension_id"] = jsonqt::jstr(rowExtension);
         }
-        if (!connectionId.isEmpty()) row.insert("extension_connection_id"_L1, connectionId);
-        if (!artworkRef.isEmpty()) row.insert("extension_artwork_ref"_L1, artworkRef);
-        if (!artworkSha256.isEmpty()) row.insert("extension_artwork_sha256"_L1, artworkSha256);
-        if (!listingId.isEmpty()) row.insert("listing_id"_L1, listingId);
-        if (!recordingId.isEmpty()) row.insert("recording_id"_L1, recordingId);
-        if (!releaseId.isEmpty()) row.insert("release_id"_L1, releaseId);
-        if (!artworkKey.isEmpty()) row.insert("artwork_key"_L1, artworkKey);
-        enriched.append(std::move(row));
+        if (!connectionId.isEmpty()) row["extension_connection_id"] = jsonqt::jstr(connectionId);
+        if (!artworkRef.isEmpty()) row["extension_artwork_ref"] = jsonqt::jstr(artworkRef);
+        if (!artworkSha256.isEmpty()) row["extension_artwork_sha256"] = jsonqt::jstr(artworkSha256);
+        if (!listingId.isEmpty()) row["listing_id"] = jsonqt::jstr(listingId);
+        if (!recordingId.isEmpty()) row["recording_id"] = jsonqt::jstr(recordingId);
+        if (!releaseId.isEmpty()) row["release_id"] = jsonqt::jstr(releaseId);
+        if (!artworkKey.isEmpty()) row["artwork_key"] = jsonqt::jstr(artworkKey);
+        enriched.push_back(std::move(row));
     }
-    record.insert("items"_L1, std::move(enriched));
+    record["items"] = std::move(enriched);
 }
 
-QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const QString &actor)
+Json RuntimeIpcV2::handleObservedPlaylists(const Json &args, const QString &actor)
 {
     using namespace Qt::StringLiterals;
     const ObservedPlaylists store(m_core.m_stores.profile());
     const auto routing = m_core.serviceRouting();
-    const auto withConnection = [routing](QJsonObject record) {
-        const auto provider = ObservedPlayback::activeProvider(*routing, record.value("extension"_L1).toString());
-        if (provider && record.value("account"_L1) == provider->activeAccountId
-            && provider->services.contains(record.value("service"_L1).toString()))
-            record.insert("live_connection"_L1, provider->activeConnectionId);
+    const auto withConnection = [routing](Json record) {
+        if (!record.is_object()) record = Json::object();
+        const auto provider = ObservedPlayback::activeProvider(*routing, jsonqt::qstr(record, "extension"));
+        if (provider && jsonqt::qstr(record, "account") == provider->activeAccountId
+            && provider->services.contains(jsonqt::qstr(record, "service")))
+            record["live_connection"] = jsonqt::jstr(provider->activeConnectionId);
         return record;
     };
-    const auto action = args.value(QStringLiteral("action")).toString();
-    const auto id = args.value(QStringLiteral("id")).toString();
-    const auto revision = args.value(QStringLiteral("revision")).toString();
+    const QString action = jsonqt::qstr(args, "action");
+    const QString id = jsonqt::qstr(args, "id");
+    const QString revision = jsonqt::qstr(args, "revision");
     QString error;
-    QJsonObject result;
+    Json result = Json::object();
     if (action == QLatin1String("list")) {
-        QJsonArray playlists;
-        for (const auto &entry : store.list(&error)) playlists.append(withConnection(entry.toObject()));
-        result.insert(QStringLiteral("playlists"), playlists);
+        Json playlists = Json::array();
+        for (const auto &entry : store.list(&error)) {
+            playlists.push_back(withConnection(entry.is_object() ? entry : Json::object()));
+        }
+        result["playlists"] = std::move(playlists);
     } else if (action == QLatin1String("history") && !id.isEmpty()) {
-        result.insert(QStringLiteral("playlists"), store.history(id, &error));
+        result["playlists"] = store.history(id, &error);
     } else if (action == QLatin1String("read")) {
         if (!id.isEmpty()) result = store.read(id, revision, &error);
         else if (revision.isEmpty()) {
-            result = store.lookup(args.value(QStringLiteral("service")).toString(),
-                                  args.value(QStringLiteral("account")).toString(),
-                                  args.value(QStringLiteral("key")).toString(), &error);
+            result = store.lookup(jsonqt::qstr(args, "service"),
+                                  jsonqt::qstr(args, "account"),
+                                  jsonqt::qstr(args, "key"), &error);
         }
-        if (error.isEmpty() && !result.isEmpty()) {
-            result = withConnection(result);
+        if (error.isEmpty() && result.is_object() && !result.empty()) {
+            result = withConnection(std::move(result));
             enrichObservedReadRecord(result, store, m_core, *routing, m_core.m_selectedHistory.get());
         }
     } else if (action == QLatin1String("recover") && !id.isEmpty() && !revision.isEmpty()) {
-        const auto selected = store.read(id, revision, &error);
-        if (!selected.isEmpty()) {
-            result = store.fork(args.value(QStringLiteral("title")).toString(),
-                                selected.value(QStringLiteral("items")).toArray(), &error);
-            if (!result.isEmpty()) notifyPlaylistsChanged();
+        const Json selected = store.read(id, revision, &error);
+        if (selected.is_object() && !selected.empty()) {
+            result = store.fork(jsonqt::qstr(args, "title"),
+                                jsonqt::fieldArray(selected, "items"), &error);
+            if (result.is_object() && !result.empty()) notifyPlaylistsChanged();
         }
     } else if (action == "save"_L1) {
-        const QString routeIdStr = args.value("route_id"_L1).toString().trimmed();
+        const QString routeIdStr = jsonqt::qstr(args, "route_id").trimmed();
         const QString routeId = parseCanonicalUuid(routeIdStr);
         if (routeIdStr.isEmpty() || routeId.isEmpty())
             return makeError(u"observed-playlists save requires \"route_id\""_s, u"invalid-request"_s);
@@ -2331,90 +2362,89 @@ QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const
         const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&routeIt->lastDetailResult->content);
         if (!rootItem || rootItem->kind != ExtensionCatalogue::SubjectKind::Playlist)
             return makeError(u"Active catalogue detail is not a playlist"_s, u"invalid-request"_s);
-        if (args.contains("serial"_L1)) {
-            const auto serialVal = args.value("serial"_L1);
-            const qint64 serialInt = serialVal.toInteger(-1);
-            if (!serialVal.isDouble() || serialInt <= 0
-                || static_cast<double>(serialInt) != serialVal.toDouble()
-                || static_cast<quint64>(serialInt) != routeIt->lastDetailSerial) {
+        if (const Json *serialVal = jsonqt::findField(args, "serial")) {
+            const auto serialOpt = muzaiten::native::getInt64(*serialVal);
+            if (!serialVal->is_number() || !serialOpt || *serialOpt <= 0
+                || static_cast<quint64>(*serialOpt) != routeIt->lastDetailSerial) {
                 return makeError(u"Playlist view changed. Reload it and try again."_s, u"stale-precondition"_s);
             }
         }
         const bool isGenerated = routeIt->lastDetailResult->detailDynamic
             || routeIt->lastDetailResult->collectionKind == "generated"_L1;
         const bool isEditable = rootItem->editable.value_or(false) && !isGenerated;
-        if (args.contains("independent"_L1) && !args.value("independent"_L1).isBool())
+        if (const Json *indVal = jsonqt::findField(args, "independent"); indVal && !indVal->is_boolean())
             return makeError(u"\"independent\" must be a boolean"_s, u"invalid-request"_s);
-        const bool independent = args.contains("independent"_L1)
-            ? args.value("independent"_L1).toBool()
+        const bool independent = jsonqt::hasField(args, "independent")
+            ? jsonqt::boolField(args, "independent", false)
             : !isEditable;
-        const auto payload = muzaiten::runtime_ipc_detail::catalogueResultToJson(
+        const Json payload = muzaiten::runtime_ipc_detail::catalogueResultToJson(
             routeId, routeIt->lastDetailSerial, *routeIt->lastDetailResult);
         if (!independent) {
             result = observeCatalogueResult(payload, &error);
-            if (result.isEmpty()) {
+            if (!result.is_object() || result.empty()) {
                 return makeError(error.isEmpty() ? u"Could not save playlist"_s : error,
                                  error.contains(u"matching provider"_s) ? u"stale-precondition"_s : u"playlist-archive"_s);
             }
-            result = withConnection(result);
+            result = withConnection(std::move(result));
         } else {
-            auto observation = payload;
+            Json observation = payload;
             if (!ObservedPlayback::bindObservation(observation, *m_core.serviceRouting()))
                 return makeError(u"Open the matching provider account and refresh the playlist."_s,
                                  u"stale-precondition"_s);
-            const auto session = observation.value("session"_L1).toObject();
-            const QString extId = session.value("extension_id"_L1).toString();
-            const qint64 generation = session.value("connection_generation"_L1).toInteger();
-            const QString accountPin = observation.value("account_pin"_L1).toString();
+            const Json session = jsonqt::fieldObject(observation, "session");
+            const QString extId = jsonqt::qstr(session, "extension_id");
+            const qint64 generation = jsonqt::int64Field(session, "connection_generation", 0);
+            const QString accountPin = jsonqt::qstr(observation, "account_pin");
             const auto services = routing->declaredServices(extId);
-            auto items = observation.value("items"_L1).toArray();
-            for (qsizetype i = 0; i < items.size(); ++i) {
-                auto row = items.at(i).toObject();
-                row.insert("source_extension"_L1, extId);
-                row.insert("source_account"_L1, accountPin);
-                row.insert("source_generation"_L1, generation);
-                const auto source = row.value("source"_L1).toObject();
-                const auto listing = row.value("listing"_L1).toObject();
-                if (!services.contains(source.value("service"_L1).toString())
-                    || (!listing.isEmpty() && !services.contains(listing.value("service"_L1).toString()))) {
-                    row.insert("exclude_artwork"_L1, true);
+            Json items = jsonqt::fieldArray(observation, "items");
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                Json row = items.at(i).is_object() ? items.at(i) : Json::object();
+                row["source_extension"] = jsonqt::jstr(extId);
+                row["source_account"] = jsonqt::jstr(accountPin);
+                row["source_generation"] = generation;
+                const Json source = jsonqt::fieldObject(row, "source");
+                const Json listing = jsonqt::fieldObject(row, "listing");
+                if (!services.contains(jsonqt::qstr(source, "service"))
+                    || (!listing.empty() && !services.contains(jsonqt::qstr(listing, "service")))) {
+                    row["exclude_artwork"] = true;
                 }
-                items.replace(i, row);
+                items[i] = std::move(row);
             }
-            QString title = args.value("title"_L1).toString().trimmed();
+            QString title = jsonqt::qstr(args, "title").trimmed();
             if (title.isEmpty()) {
-                const auto rootObj = observation.value("item"_L1).toObject();
-                title = rootObj.value("title"_L1).toString().trimmed();
-                if (title.isEmpty()) title = rootObj.value("name"_L1).toString().trimmed();
-                if (title.isEmpty()) title = rootObj.value("source"_L1).toObject().value("key"_L1).toString().trimmed();
+                const Json rootObj = jsonqt::fieldObject(observation, "item");
+                title = jsonqt::qstr(rootObj, "title").trimmed();
+                if (title.isEmpty()) title = jsonqt::qstr(rootObj, "name").trimmed();
+                if (title.isEmpty()) title = jsonqt::qstr(jsonqt::fieldObject(rootObj, "source"), "key").trimmed();
             }
             result = store.fork(title, items, &error, /*captureArtwork=*/true);
-            if (!result.isEmpty()) {
+            if (result.is_object() && !result.empty()) {
                 notifyPlaylistsChanged();
-                result = withConnection(result);
+                result = withConnection(std::move(result));
             }
         }
     } else if (action == QLatin1String("export") && !id.isEmpty()) {
-        const auto file = args["file"_L1].toString();
-        if (args.contains("file"_L1) && (file.isEmpty() || revision.isEmpty()))
+        const QString file = jsonqt::qstr(args, "file");
+        if (jsonqt::hasField(args, "file") && (file.isEmpty() || revision.isEmpty()))
             return makeError(u"Choose a new .mzt file and a saved revision."_s);
-        const auto profile = args.value("profile"_L1).toString();
-        if (args.contains("profile"_L1) && profile != "private"_L1 && profile != "sharing"_L1)
+        const QString profile = jsonqt::qstr(args, "profile");
+        if (jsonqt::hasField(args, "profile") && profile != "private"_L1 && profile != "sharing"_L1)
             return makeError(u"Choose a private or sharing profile."_s);
-        if (args.contains("include_personal"_L1) && (!args.value("include_personal"_L1).isBool()
-            || profile != "sharing"_L1)) return makeError(u"Personal inclusion requires the sharing profile."_s);
+        if (const Json *incVal = jsonqt::findField(args, "include_personal");
+            incVal && (!incVal->is_boolean() || profile != "sharing"_L1))
+            return makeError(u"Personal inclusion requires the sharing profile."_s);
         result = store.exportMzt(id, revision, &error, profile == "sharing"_L1,
-                                 args.value("include_personal"_L1).toBool(), file);
+                                 jsonqt::boolField(args, "include_personal", false), file);
     } else if (action == "play"_L1 && !id.isEmpty() && !revision.isEmpty()) {
-        const auto occurrence = args["occurrence_id"_L1].toString();
-        if (args.contains("occurrence_id"_L1) && occurrence.isEmpty()) return makeError(u"Invalid saved track."_s);
+        const QString occurrence = jsonqt::qstr(args, "occurrence_id");
+        if (jsonqt::hasField(args, "occurrence_id") && occurrence.isEmpty()) return makeError(u"Invalid saved track."_s);
         if (m_core.m_shutdownStarted || !m_core.m_extensions || !m_core.m_queueSession || !m_core.m_player)
             return makeError(u"Playback is unavailable."_s);
-        const auto current = store.read(id, {}, &error);
-        if (current["revision"_L1] != revision)
+        const Json current = store.read(id, {}, &error);
+        if (jsonqt::qstr(current, "revision") != revision)
             return makeError(u"Saved playlist changed. Reload it and try again."_s, u"stale-precondition"_s);
-        const auto draft = handleObservedDiff({{"id"_L1, id}, {"action"_L1, "read"_L1}}, actor);
-        if (draft["stale"_L1].toBool(true) || draft["revision"_L1] != revision)
+        const Json draft = handleObservedDiff(Json{{"id", jsonqt::jstr(id)}, {"action", "read"}}, actor);
+        if (jsonqt::boolField(draft, "stale", true) || jsonqt::qstr(draft, "revision") != revision)
             return makeError(u"Review the existing playlist draft before playing."_s, u"stale-precondition"_s);
         const auto selection = ObservedPlayback::select(draft, revision, occurrence, *m_core.serviceRouting(),
             [this](const Track &track) {
@@ -2426,31 +2456,30 @@ QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const
         // Unavailable source rows can stay outside the projection. Never
         // silently skip a draft addition without an admitted playback route.
         const QSet<qsizetype> playable(selection->rows.cbegin(), selection->rows.cend());
-        for (const auto &value : draft["hunks"_L1].toArray()) {
-            const auto change = value.toObject();
-            if (change["kind"_L1] == "add"_L1 && !playable.contains(change["to"_L1].toInt(-1)))
+        for (const auto &change : jsonqt::fieldArray(draft, "hunks")) {
+            if (jsonqt::qstr(change, "kind") == "add"_L1 && !playable.contains(jsonqt::intField(change, "to", -1)))
                 return makeError(u"Review unavailable additions before playing this draft."_s,
                                  u"unplayable-playlist-item"_s);
         }
         if (!m_core.m_queueSession->detachObservedQueue())
             return makeError(u"Could not save the playlist draft."_s, u"playlist-error"_s);
-        auto receipt = m_core.submitQueueTracks(selection->tracks, AppCore::QueuePlacement::Replace,
+        Json receipt = m_core.submitQueueTracks(selection->tracks, AppCore::QueuePlacement::Replace,
                                                 true, selection->start, actor);
-        if (!receipt.contains("error"_L1)) {
+        if (!jsonqt::hasField(receipt, "error")) {
             m_core.m_queueSession->linkObserved(current, selection->occurrences, selection->rows, true);
-            receipt.insert("status"_L1, m_core.ipcStatus());
+            receipt["status"] = m_core.ipcStatus();
         }
         return receipt;
     } else {
         return makeError(QStringLiteral("Invalid observed playlist request"), QStringLiteral("invalid-request"));
     }
     if (!error.isEmpty()) return makeError(error, QStringLiteral("playlist-archive"));
-    if (result.isEmpty()) return makeError(QStringLiteral("Playlist revision unavailable"), QStringLiteral("not-found"));
+    if (!result.is_object() || result.empty()) return makeError(QStringLiteral("Playlist revision unavailable"), QStringLiteral("not-found"));
     return result;
 }
 
 
-QJsonObject RuntimeIpcV2::handlePlaylistsList(const QJsonObject &args)
+Json RuntimeIpcV2::handlePlaylistsList(const Json &args)
 {
     const int offset = parseClampedInt(args, QStringLiteral("offset"), 0, 0, kMaxCollectionLimit);
     const int limit = parseClampedInt(args, QStringLiteral("limit"), 0, 0, kMaxCollectionLimit);
@@ -2459,7 +2488,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistsList(const QJsonObject &args)
     if (m_core.m_selectedHistory) {
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
-            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
@@ -2474,19 +2503,19 @@ QJsonObject RuntimeIpcV2::handlePlaylistsList(const QJsonObject &args)
                 const auto &playlists = res.value->playlists;
                 const int total = static_cast<int>(playlists.size());
                 const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
-                QJsonObject out{
-                    {QStringLiteral("revision"), static_cast<qint64>(revision)},
-                    {QStringLiteral("total_count"), total},
-                    {QStringLiteral("offset"), start},
-                    {QStringLiteral("limit"), limit},
+                Json out{
+                    {"revision", static_cast<qint64>(revision)},
+                    {"total_count", total},
+                    {"offset", start},
+                    {"limit", limit},
                 };
-                fillBoundedPlaylistReplyArray(out, QStringLiteral("playlists"), total, start, maxEnd, pageEnv,
+                fillBoundedPlaylistReplyArray(out, "playlists", total, start, maxEnd, pageEnv,
                                               [&playlists](int i) {
                                                   return playlistSummaryToJson(playlists.at(i), 0, /*isCore=*/true);
                                               });
                 reply(std::move(out));
             });
-        return {};
+        return Json::object();
     }
 
     QVector<Playlist> pls;
@@ -2502,13 +2531,13 @@ QJsonObject RuntimeIpcV2::handlePlaylistsList(const QJsonObject &args)
         for (int i = start; i < maxEnd; ++i) ids.push_back(pls.at(i).id);
         itemsMap = m_core.m_playlistDb->itemsForPlaylists(ids);
     }
-    QJsonObject out{
-        {QStringLiteral("revision"), static_cast<qint64>(m_playlistsRevision)},
-        {QStringLiteral("total_count"), total},
-        {QStringLiteral("offset"), start},
-        {QStringLiteral("limit"), limit},
+    Json out{
+        {"revision", static_cast<qint64>(m_playlistsRevision)},
+        {"total_count", total},
+        {"offset", start},
+        {"limit", limit},
     };
-    fillBoundedPlaylistReplyArray(out, QStringLiteral("playlists"), total, start, maxEnd, pageEnv,
+    fillBoundedPlaylistReplyArray(out, "playlists", total, start, maxEnd, pageEnv,
                                   [&pls, &itemsMap](int i) {
                                       const Playlist &pl = pls.at(i);
                                       qint64 totalMs = 0;
@@ -2524,16 +2553,16 @@ QJsonObject RuntimeIpcV2::handlePlaylistsList(const QJsonObject &args)
 // asynchronous read. Bind the displayed playlist and its complete ordered IDs.
 static QString playlistBasis(const Playlist &playlist, const QVector<PlaylistItem> &items)
 {
-    QJsonArray order{playlist.id, playlist.coreId};
+    Json order = Json::array({playlist.id, jsonqt::jstr(playlist.coreId)});
     for (const auto &item : items)
-        order.append(playlist.coreId.isEmpty() ? QJsonValue(item.id) : QJsonValue(item.occurrenceId));
-    return sha256HexQ(QJsonDocument(order).toJson(QJsonDocument::Compact));
+        order.push_back(playlist.coreId.isEmpty() ? Json(item.id) : Json(jsonqt::jstr(item.occurrenceId)));
+    return sha256HexQ(muzaiten::native::dumpJsonSafe(order));
 }
 
-QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
+Json RuntimeIpcV2::handlePlaylistTracks(const Json &args)
 {
-    const qint64 id = args.value(QStringLiteral("id")).toInteger(0);
-    const QString coreId = args.value(QStringLiteral("core_id")).toString();
+    const qint64 id = jsonqt::int64Field(args, "id", 0);
+    const QString coreId = jsonqt::qstr(args, "core_id");
     if (id <= 0 && coreId.isEmpty()) {
         return makeError(QStringLiteral("playlist-tracks requires \"id\" or \"core_id\""), QStringLiteral("invalid-request"));
     }
@@ -2544,7 +2573,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
     if (m_core.m_selectedHistory) {
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
-            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
@@ -2573,13 +2602,13 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
                 for (const PlaylistItem &it : items) totalMs += std::max<qint64>(0, it.durationMs);
                 const int total = static_cast<int>(items.size());
                 const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
-                QJsonObject out{
-                    {QStringLiteral("revision"), static_cast<qint64>(revision)},
-                    {QStringLiteral("playlist_basis"), playlistBasis(*found, items)},
-                    {QStringLiteral("playlist"), playlistSummaryToJson(*found, totalMs, /*isCore=*/true)},
-                    {QStringLiteral("total_count"), total},
-                    {QStringLiteral("offset"), start},
-                    {QStringLiteral("limit"), limit},
+                Json out{
+                    {"revision", static_cast<qint64>(revision)},
+                    {"playlist_basis", jsonqt::jstr(playlistBasis(*found, items))},
+                    {"playlist", playlistSummaryToJson(*found, totalMs, /*isCore=*/true)},
+                    {"total_count", total},
+                    {"offset", start},
+                    {"limit", limit},
                 };
                 QVector<Track> sliceTracks;
                 sliceTracks.reserve(std::max(0, maxEnd - start));
@@ -2598,13 +2627,13 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
                     sliceTracks.push_back(std::move(track));
                 }
                 m_core.hydrateExtensionTracks(sliceTracks, /*fresherLive=*/false, /*patchLiveQueue=*/false);
-                fillBoundedPlaylistReplyArray(out, QStringLiteral("items"), total, start, maxEnd, pageEnv,
+                fillBoundedPlaylistReplyArray(out, "items", total, start, maxEnd, pageEnv,
                                               [this, &items, &sliceTracks, start](int i) {
                                                   return playlistTrackJson(items.at(i), serializeTrack(sliceTracks.at(i - start)));
                                               });
                 reply(std::move(out));
             });
-        return {};
+        return Json::object();
     }
 
     if (m_core.m_playlistDb == nullptr) {
@@ -2627,13 +2656,13 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
     const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
     Playlist summary = pl;
     summary.itemCount = total;
-    QJsonObject out{
-        {QStringLiteral("revision"), static_cast<qint64>(m_playlistsRevision)},
-        {QStringLiteral("playlist_basis"), playlistBasis(pl, items)},
-        {QStringLiteral("playlist"), playlistSummaryToJson(summary, totalMs, /*isCore=*/false)},
-        {QStringLiteral("total_count"), total},
-        {QStringLiteral("offset"), start},
-        {QStringLiteral("limit"), limit},
+    Json out{
+        {"revision", static_cast<qint64>(m_playlistsRevision)},
+        {"playlist_basis", jsonqt::jstr(playlistBasis(pl, items))},
+        {"playlist", playlistSummaryToJson(summary, totalMs, /*isCore=*/false)},
+        {"total_count", total},
+        {"offset", start},
+        {"limit", limit},
     };
     QVector<Track> sliceTracks;
     sliceTracks.reserve(std::max(0, maxEnd - start));
@@ -2652,37 +2681,37 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
         sliceTracks.push_back(std::move(track));
     }
     m_core.hydrateExtensionTracks(sliceTracks, /*fresherLive=*/false, /*patchLiveQueue=*/false);
-    fillBoundedPlaylistReplyArray(out, QStringLiteral("items"), total, start, maxEnd, pageEnv,
+    fillBoundedPlaylistReplyArray(out, "items", total, start, maxEnd, pageEnv,
                                   [this, &items, &sliceTracks, start](int i) {
                                       return playlistTrackJson(items.at(i), serializeTrack(sliceTracks.at(i - start)));
                                   });
     return out;
 }
 
-void RuntimeIpcV2::readPlaylistAlbums(const QJsonObject &args, bool create,
+void RuntimeIpcV2::readPlaylistAlbums(const Json &args, bool create,
     std::function<void(const QVector<Track> &, std::optional<std::uint64_t>)> apply, IpcServer::Reply reject)
 {
     using namespace Qt::StringLiterals;
     const auto current = [this, args, create] {
-        return args.value(u"store_generation"_s) == QJsonValue(m_core.ipcStoreGeneration())
-            && args.value(u"library_revision"_s).toInteger(-1) == static_cast<qint64>(m_libraryRevision)
-            && (create || args.value(u"playlists_revision"_s).toInteger(-1) == static_cast<qint64>(m_playlistsRevision));
+        return jsonqt::qstr(args, "store_generation") == m_core.ipcStoreGeneration()
+            && jsonqt::int64Field(args, "library_revision", -1) == static_cast<qint64>(m_libraryRevision)
+            && (create || jsonqt::int64Field(args, "playlists_revision", -1) == static_cast<qint64>(m_playlistsRevision));
     };
-    const auto keys = args.value(u"albums"_s).toArray();
-    const auto artists = args.value(u"album_artists"_s).toArray();
-    if (keys.isEmpty() || keys.size() != artists.size() || args.contains(u"paths"_s) || args.contains(u"tracks"_s)
-        || args.contains(u"items"_s)) {
+    const Json keys = jsonqt::fieldArray(args, "albums");
+    const Json artists = jsonqt::fieldArray(args, "album_artists");
+    if (keys.empty() || keys.size() != artists.size() || jsonqt::hasField(args, "paths") || jsonqt::hasField(args, "tracks")
+        || jsonqt::hasField(args, "items")) {
         reject(makeError(u"Supply complete album selections"_s, u"invalid-request"_s));
         return;
     }
     const bool core = bool(m_core.m_selectedHistory);
     QStringList albums;
     QSet<QPair<QString, QString>> seen;
-    for (qsizetype i = 0; i < keys.size(); ++i) {
-        const auto key = keys.at(i).toString();
-        const auto artist = artists.at(i).toString();
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const QString key = jsonqt::qstrVal(keys.at(i));
+        const QString artist = jsonqt::qstrVal(artists.at(i));
         const auto identity = qMakePair(key, core ? QString{} : artist);
-        if (key.isEmpty() || key.contains(QChar::Null) || !artists.at(i).isString() || artist.contains(QChar::Null)
+        if (key.isEmpty() || key.contains(QChar::Null) || !artists.at(i).is_string() || artist.contains(QChar::Null)
             || seen.contains(identity)) {
             reject(makeError(u"Invalid or duplicate album selection"_s, u"invalid-request"_s));
             return;
@@ -2720,7 +2749,7 @@ void RuntimeIpcV2::readPlaylistAlbums(const QJsonObject &args, bool create,
             groups[{track.albumTitle, track.albumArtistName}].append(track);
         }
         for (qsizetype i = 0; i < albums.size(); ++i) {
-            const auto group = groups.constFind({albums.at(i), artists.at(i).toString()});
+            const auto group = groups.constFind({albums.at(i), jsonqt::qstrVal(artists.at(static_cast<std::size_t>(i)))});
             if (group == groups.cend()) return LibraryReader::CatalogueRows{};
             rows.tracks += *group;
         }
@@ -2728,22 +2757,22 @@ void RuntimeIpcV2::readPlaylistAlbums(const QJsonObject &args, bool create,
     }, std::move(finish));
 }
 
-bool RuntimeIpcV2::parsePlaylistAddInputs(const QJsonObject &args, QVector<PlaylistTrackInput> &out, QString &errorOut)
+bool RuntimeIpcV2::parsePlaylistAddInputs(const Json &args, QVector<PlaylistTrackInput> &out, QString &errorOut)
 {
     using namespace Qt::StringLiterals;
     out.clear();
-    const bool hasPaths = args.contains(u"paths"_s);
-    const bool hasItems = args.contains(u"items"_s);
-    const bool hasTracks = args.contains(u"tracks"_s);
-    if (hasPaths && !args.value(u"paths"_s).isArray()) {
+    const bool hasPaths = jsonqt::hasField(args, "paths");
+    const bool hasItems = jsonqt::hasField(args, "items");
+    const bool hasTracks = jsonqt::hasField(args, "tracks");
+    if (hasPaths && !jsonqt::fieldValue(args, "paths").is_array()) {
         errorOut = u"Invalid playlist paths"_s;
         return false;
     }
-    if (hasItems && !args.value(u"items"_s).isArray()) {
+    if (hasItems && !jsonqt::fieldValue(args, "items").is_array()) {
         errorOut = u"Invalid playlist items"_s;
         return false;
     }
-    if (hasTracks && !args.value(u"tracks"_s).isArray()) {
+    if (hasTracks && !jsonqt::fieldValue(args, "tracks").is_array()) {
         errorOut = u"Invalid playlist tracks"_s;
         return false;
     }
@@ -2752,21 +2781,20 @@ bool RuntimeIpcV2::parsePlaylistAddInputs(const QJsonObject &args, QVector<Playl
         return false;
     }
 
-    const auto parseStructuredArray = [&](const QJsonArray &arr) -> bool {
-        out.reserve(arr.size());
+    const auto parseStructuredArray = [&](const Json &arr) -> bool {
+        out.reserve(static_cast<qsizetype>(arr.size()));
         for (const auto &value : arr) {
-            if (!value.isObject()) {
+            if (!value.is_object()) {
                 errorOut = u"Each playlist item must be an object"_s;
                 return false;
             }
-            const QJsonObject obj = value.toObject();
-            const QJsonValue pathVal = obj.value(u"path"_s);
-            if (!pathVal.isString()) {
+            const Json *pathVal = jsonqt::findField(value, "path");
+            if (!pathVal || !pathVal->is_string()) {
                 errorOut = u"Invalid playlist path"_s;
                 return false;
             }
             PlaylistTrackInput entry;
-            entry.path = pathVal.toString();
+            entry.path = jsonqt::qstrVal(*pathVal);
             if (entry.path.isEmpty() || entry.path.contains(QChar::Null)) {
                 errorOut = u"Invalid playlist path"_s;
                 return false;
@@ -2776,40 +2804,41 @@ bool RuntimeIpcV2::parsePlaylistAddInputs(const QJsonObject &args, QVector<Playl
                 errorOut = u"Invalid extension media URI"_s;
                 return false;
             }
-            entry.extensionConnectionId = obj.value(u"extension_connection_id"_s).toString();
+            entry.extensionConnectionId = jsonqt::qstr(value, "extension_connection_id");
             if (entry.extensionConnectionId.isEmpty())
-                entry.extensionConnectionId = obj.value(u"connection_id"_s).toString();
-            entry.recordingId = obj.value(u"recording_id"_s).toString();
-            entry.listingId = obj.value(u"listing_id"_s).toString();
-            entry.title = obj.value(u"title"_s).toString();
-            entry.artist = obj.value(u"artist"_s).toString();
-            entry.album = obj.value(u"album"_s).toString();
-            if (obj.contains(u"duration_ms"_s)) {
-                entry.durationMs = std::max<qint64>(0, obj.value(u"duration_ms"_s).toInteger(0));
-            } else if (obj.contains(u"duration_sec"_s)) {
-                entry.durationMs = std::max<qint64>(0, static_cast<qint64>(obj.value(u"duration_sec"_s).toDouble(0.0) * 1000.0));
+                entry.extensionConnectionId = jsonqt::qstr(value, "connection_id");
+            entry.recordingId = jsonqt::qstr(value, "recording_id");
+            entry.listingId = jsonqt::qstr(value, "listing_id");
+            entry.title = jsonqt::qstr(value, "title");
+            entry.artist = jsonqt::qstr(value, "artist");
+            entry.album = jsonqt::qstr(value, "album");
+            if (jsonqt::hasField(value, "duration_ms")) {
+                entry.durationMs = std::max<qint64>(0, jsonqt::int64Field(value, "duration_ms", 0));
+            } else if (jsonqt::hasField(value, "duration_sec")) {
+                entry.durationMs = std::max<qint64>(0, static_cast<qint64>(jsonqt::doubleField(value, "duration_sec", 0.0) * 1000.0));
             }
-            const QJsonObject catObj = obj.value(u"catalogue"_s).isObject() ? obj.value(u"catalogue"_s).toObject() : obj;
-            const QString routeText = catObj.contains(u"route_id"_s)
-                ? catObj.value(u"route_id"_s).toString()
-                : catObj.value(u"catalogue_route"_s).toString();
-            const qint64 serialVal = catObj.contains(u"serial"_s)
-                ? catObj.value(u"serial"_s).toInteger(0)
-                : catObj.value(u"catalogue_serial"_s).toInteger(0);
+            const Json *catPtr = jsonqt::findField(value, "catalogue");
+            const Json &catObj = (catPtr && catPtr->is_object()) ? *catPtr : value;
+            const QString routeText = jsonqt::hasField(catObj, "route_id")
+                ? jsonqt::qstr(catObj, "route_id")
+                : jsonqt::qstr(catObj, "catalogue_route");
+            const qint64 serialVal = jsonqt::hasField(catObj, "serial")
+                ? jsonqt::int64Field(catObj, "serial", 0)
+                : jsonqt::int64Field(catObj, "catalogue_serial", 0);
             if (!routeText.isEmpty() && serialVal > 0) {
                 const QString parsedRoute = parseCanonicalUuid(routeText);
                 if (!parsedRoute.isEmpty()) {
                     entry.catalogueRouteId = parsedRoute;
                     entry.catalogueSerial = static_cast<quint64>(serialVal);
                     entry.hasCatalogueCoords = true;
-                    entry.catalogueDetail = catObj.contains(u"detail"_s)
-                        ? catObj.value(u"detail"_s).toBool(false)
-                        : catObj.value(u"catalogue_detail"_s).toBool(false);
-                    const QJsonValue rowVal = catObj.contains(u"row"_s)
-                        ? catObj.value(u"row"_s)
-                        : catObj.value(u"catalogue_row"_s);
-                    if (rowVal.isDouble()) {
-                        const qint64 rowIdx = rowVal.toInteger(-1);
+                    entry.catalogueDetail = jsonqt::hasField(catObj, "detail")
+                        ? jsonqt::boolField(catObj, "detail", false)
+                        : jsonqt::boolField(catObj, "catalogue_detail", false);
+                    const Json *rowVal = jsonqt::hasField(catObj, "row")
+                        ? jsonqt::findField(catObj, "row")
+                        : jsonqt::findField(catObj, "catalogue_row");
+                    if (rowVal && rowVal->is_number()) {
+                        const qint64 rowIdx = jsonqt::int64Val(*rowVal, -1);
                         if (rowIdx >= 0) entry.catalogueRow = static_cast<qsizetype>(rowIdx);
                     }
                 }
@@ -2820,16 +2849,16 @@ bool RuntimeIpcV2::parsePlaylistAddInputs(const QJsonObject &args, QVector<Playl
     };
 
     if (hasItems || hasTracks) {
-        const QJsonArray structured = args.value(hasItems ? u"items"_s : u"tracks"_s).toArray();
+        const Json structured = jsonqt::fieldArray(args, hasItems ? "items" : "tracks");
         if (!parseStructuredArray(structured)) return false;
         if (hasPaths) {
-            const QJsonArray pathsArr = args.value(u"paths"_s).toArray();
-            if (pathsArr.size() != out.size()) {
+            const Json pathsArr = jsonqt::fieldArray(args, "paths");
+            if (static_cast<qsizetype>(pathsArr.size()) != out.size()) {
                 errorOut = u"Playlist paths and items count mismatch"_s;
                 return false;
             }
-            for (qsizetype i = 0; i < pathsArr.size(); ++i) {
-                if (!pathsArr.at(i).isString() || pathsArr.at(i).toString() != out.at(i).path) {
+            for (std::size_t i = 0; i < pathsArr.size(); ++i) {
+                if (!pathsArr.at(i).is_string() || jsonqt::qstrVal(pathsArr.at(i)) != out.at(static_cast<qsizetype>(i)).path) {
                     errorOut = u"Playlist paths and items mismatch"_s;
                     return false;
                 }
@@ -2839,14 +2868,14 @@ bool RuntimeIpcV2::parsePlaylistAddInputs(const QJsonObject &args, QVector<Playl
     }
 
     if (hasPaths) {
-        const QJsonArray pathsArr = args.value(u"paths"_s).toArray();
-        out.reserve(pathsArr.size());
+        const Json pathsArr = jsonqt::fieldArray(args, "paths");
+        out.reserve(static_cast<qsizetype>(pathsArr.size()));
         for (const auto &value : pathsArr) {
-            if (!value.isString()) {
+            if (!value.is_string()) {
                 errorOut = u"Invalid playlist paths"_s;
                 return false;
             }
-            const QString path = value.toString();
+            const QString path = jsonqt::qstrVal(value);
             if (path.isEmpty() || path.contains(QChar::Null)) {
                 errorOut = u"Invalid playlist paths"_s;
                 return false;
@@ -2969,7 +2998,7 @@ RuntimeIpcV2::buildExtensionPlaylistCandidate(const PlaylistTrackInput &input) c
 void RuntimeIpcV2::resolveCorePlaylistInputs(
     QVector<PlaylistTrackInput> inputs,
     std::function<void(QVector<Track>, std::optional<std::uint64_t>, bool admittedExtension)> done,
-    std::function<void(QJsonObject)> reject)
+    std::function<void(Json)> reject)
 {
     if (inputs.isEmpty()) {
         done({}, std::nullopt, false);
@@ -2984,7 +3013,7 @@ void RuntimeIpcV2::resolveCorePlaylistInputs(
         std::optional<std::uint64_t> frontier;
         bool admittedAnyExtension = false;
         std::function<void(QVector<Track>, std::optional<std::uint64_t>, bool)> done;
-        std::function<void(QJsonObject)> reject;
+        std::function<void(Json)> reject;
     };
     auto state = std::make_shared<ResolveState>();
     state->inputs = std::move(inputs);
@@ -3270,25 +3299,25 @@ bool RuntimeIpcV2::resolveLegacyPlaylistInputs(const QVector<PlaylistTrackInput>
     return true;
 }
 
-QJsonObject RuntimeIpcV2::enrichObservedAddArgs(const QJsonObject &args) const
+Json RuntimeIpcV2::enrichObservedAddArgs(const Json &args) const
 {
     using namespace Qt::StringLiterals;
-    if (args.value(u"action"_s).toString() != u"add"_s
-        || args.contains(u"queue_index"_s) || args.contains(u"source_id"_s)) {
+    if (jsonqt::qstr(args, "action") != u"add"_s
+        || jsonqt::hasField(args, "queue_index") || jsonqt::hasField(args, "source_id")) {
         return args;
     }
-    const bool hasDirect = args.contains(u"items"_s) || args.contains(u"tracks"_s)
-        || args.contains(u"paths"_s) || args.contains(u"track"_s) || args.contains(u"path"_s);
+    const bool hasDirect = jsonqt::hasField(args, "items") || jsonqt::hasField(args, "tracks")
+        || jsonqt::hasField(args, "paths") || jsonqt::hasField(args, "track") || jsonqt::hasField(args, "path");
     if (!hasDirect) return args;
 
-    QJsonObject normalized = args;
-    if (args.contains(u"track"_s) && !args.contains(u"items"_s) && !args.contains(u"tracks"_s)) {
-        normalized.insert(u"items"_s, QJsonArray{args.value(u"track"_s)});
-        normalized.remove(u"track"_s);
-    } else if (args.contains(u"path"_s) && !args.contains(u"paths"_s)
-               && !args.contains(u"items"_s) && !args.contains(u"tracks"_s)) {
-        normalized.insert(u"paths"_s, QJsonArray{args.value(u"path"_s)});
-        normalized.remove(u"path"_s);
+    Json normalized = args;
+    if (jsonqt::hasField(args, "track") && !jsonqt::hasField(args, "items") && !jsonqt::hasField(args, "tracks")) {
+        normalized["items"] = Json::array({jsonqt::fieldValue(args, "track")});
+        normalized.erase("track");
+    } else if (jsonqt::hasField(args, "path") && !jsonqt::hasField(args, "paths")
+               && !jsonqt::hasField(args, "items") && !jsonqt::hasField(args, "tracks")) {
+        normalized["paths"] = Json::array({jsonqt::fieldValue(args, "path")});
+        normalized.erase("path");
     }
 
     QVector<PlaylistTrackInput> inputs;
@@ -3337,50 +3366,50 @@ QJsonObject RuntimeIpcV2::enrichObservedAddArgs(const QJsonObject &args) const
         }
     }
 
-    QJsonArray enriched;
+    Json enriched = Json::array();
     for (const Track &t : resolved) {
-        QJsonObject obj{
-            {u"path"_s, t.path},
-            {u"title"_s, t.title},
-            {u"artist"_s, t.artistName},
-            {u"album"_s, t.albumTitle},
-            {u"duration_ms"_s, t.durationMs},
+        Json obj{
+            {"path", jsonqt::jstr(t.path)},
+            {"title", jsonqt::jstr(t.title)},
+            {"artist", jsonqt::jstr(t.artistName)},
+            {"album", jsonqt::jstr(t.albumTitle)},
+            {"duration_ms", t.durationMs},
         };
-        if (!t.extensionConnectionId.isEmpty()) obj.insert(u"extension_connection_id"_s, t.extensionConnectionId);
+        if (!t.extensionConnectionId.isEmpty()) obj["extension_connection_id"] = jsonqt::jstr(t.extensionConnectionId);
         if (t.localCatalogue && !t.localCatalogue->recording.isEmpty())
-            obj.insert(u"recording_id"_s, t.localCatalogue->recording);
-        if (!t.extensionListingId.isEmpty()) obj.insert(u"listing_id"_s, t.extensionListingId);
+            obj["recording_id"] = jsonqt::jstr(t.localCatalogue->recording);
+        if (!t.extensionListingId.isEmpty()) obj["listing_id"] = jsonqt::jstr(t.extensionListingId);
         if (t.extensionListing) {
-            obj.insert(u"extension_service"_s, t.extensionListing->service);
-            obj.insert(u"extension_key"_s, t.extensionListing->key);
-            obj.insert(u"extension_owner"_s, t.extensionListing->ownerExtension);
-            obj.insert(u"extension_account_scoped"_s, t.extensionListing->accountScoped);
+            obj["extension_service"] = jsonqt::jstr(t.extensionListing->service);
+            obj["extension_key"] = jsonqt::jstr(t.extensionListing->key);
+            obj["extension_owner"] = jsonqt::jstr(t.extensionListing->ownerExtension);
+            obj["extension_account_scoped"] = t.extensionListing->accountScoped;
         }
-        enriched.append(std::move(obj));
+        enriched.push_back(std::move(obj));
     }
-    QJsonObject out = args;
-    out.remove(u"tracks"_s);
-    out.remove(u"paths"_s);
-    out.remove(u"track"_s);
-    out.remove(u"path"_s);
-    out.insert(u"items"_s, std::move(enriched));
+    Json out = args;
+    out.erase("tracks");
+    out.erase("paths");
+    out.erase("track");
+    out.erase("path");
+    out["items"] = std::move(enriched);
     return out;
 }
 
-QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
+Json RuntimeIpcV2::handlePlaylistCreate(const Json &args)
 {
-    const QString name = args.value(QStringLiteral("name")).toString().trimmed();
+    const QString name = jsonqt::qstr(args, "name").trimmed();
     if (name.isEmpty()) {
         return makeError(QStringLiteral("playlist-create needs a non-empty \"name\""), QStringLiteral("invalid-request"));
     }
-    const QString comment = args.value(QStringLiteral("comment")).toString();
-    const bool editions = args.contains(QStringLiteral("albums")) || args.contains(QStringLiteral("album_artists"));
+    const QString comment = jsonqt::qstr(args, "comment");
+    const bool editions = jsonqt::hasField(args, "albums") || jsonqt::hasField(args, "album_artists");
     if (editions && !m_core.m_selectedHistory) {
         if (!m_core.m_playlistDb) return makeError(QStringLiteral("Playlist store is unavailable"));
         auto permit = std::make_shared<bool>(true);
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([permit] { *permit = false; }) : IpcServer::Reply{};
         if (!reply) {
-            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         readPlaylistAlbums(args, true, [this, permit, name, comment, reply](const QVector<Track> &tracks, auto) {
@@ -3400,10 +3429,10 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
                 return;
             }
             notifyPlaylistsChanged();
-            reply({{QStringLiteral("id"), id}, {QStringLiteral("name"), name}, {QStringLiteral("comment"), comment},
-                   {QStringLiteral("added"), tracks.size()}, {QStringLiteral("is_core"), false}});
+            reply(Json{{"id", id}, {"name", jsonqt::jstr(name)}, {"comment", jsonqt::jstr(comment)},
+                       {"added", tracks.size()}, {"is_core", false}});
         }, reply);
-        return {};
+        return Json::object();
     }
     if (m_core.m_selectedHistory) {
         if (!m_core.m_catalogueOwner) return makeError(QStringLiteral("Playlist store is unavailable"));
@@ -3415,7 +3444,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
         auto permit = std::make_shared<bool>(true);
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([permit] { *permit = false; }) : IpcServer::Reply{};
         if (!reply) {
-            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
@@ -3438,12 +3467,12 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
                         return;
                     }
                     notifyPlaylistsChanged();
-                    (*sharedReply)({
-                        {QStringLiteral("core_id"), QString::fromStdString(out->playlistId.value_or(""))},
-                        {QStringLiteral("name"), name},
-                        {QStringLiteral("comment"), comment},
-                        {QStringLiteral("added"), static_cast<int>(out->occurrenceIds.size())},
-                        {QStringLiteral("is_core"), true},
+                    (*sharedReply)(Json{
+                        {"core_id", out->playlistId.value_or("")},
+                        {"name", jsonqt::jstr(name)},
+                        {"comment", jsonqt::jstr(comment)},
+                        {"added", static_cast<int>(out->occurrenceIds.size())},
+                        {"is_core", true},
                     });
                 });
             if (!sent && *sharedReply) (*sharedReply)(makeError(QString::fromStdString(sent.error().detail)));
@@ -3458,11 +3487,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
                 [submitCreate = std::move(submitCreate)](QVector<Track> tracks, std::optional<std::uint64_t> frontier, bool) mutable {
                     submitCreate(tracks, frontier);
                 },
-                [sharedReply](QJsonObject err) mutable {
+                [sharedReply](Json err) mutable {
                     if (*sharedReply) (*sharedReply)(std::move(err));
                 });
         }
-        return {};
+        return Json::object();
     }
 
     QVector<PlaylistTrackInput> inputs;
@@ -3493,24 +3522,24 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
         added = static_cast<int>(m_core.m_playlistDb->appendItems(id, items).size());
     }
     notifyPlaylistsChanged();
-    return {
-        {QStringLiteral("id"), id},
-        {QStringLiteral("name"), name},
-        {QStringLiteral("comment"), comment},
-        {QStringLiteral("added"), added},
-        {QStringLiteral("is_core"), false},
+    return Json{
+        {"id", id},
+        {"name", jsonqt::jstr(name)},
+        {"comment", jsonqt::jstr(comment)},
+        {"added", added},
+        {"is_core", false},
     };
 }
 
-QJsonObject RuntimeIpcV2::handlePlaylistRename(const QJsonObject &args)
+Json RuntimeIpcV2::handlePlaylistRename(const Json &args)
 {
-    const qint64 id = args.value(QStringLiteral("id")).toInteger(0);
-    const QString coreId = args.value(QStringLiteral("core_id")).toString();
-    const QString name = args.value(QStringLiteral("name")).toString().trimmed();
+    const qint64 id = jsonqt::int64Field(args, "id", 0);
+    const QString coreId = jsonqt::qstr(args, "core_id");
+    const QString name = jsonqt::qstr(args, "name").trimmed();
     if (name.isEmpty()) {
         return makeError(QStringLiteral("playlist-rename needs a non-empty \"name\""), QStringLiteral("invalid-request"));
     }
-    if (args.contains(QStringLiteral("comment")) && args.value(QStringLiteral("truncated")).toBool(false)) {
+    if (jsonqt::hasField(args, "comment") && jsonqt::boolField(args, "truncated", false)) {
         return makeError(QStringLiteral("Refusing to overwrite a comment from a truncated copy"),
                          QStringLiteral("truncated-comment"));
     }
@@ -3522,15 +3551,15 @@ QJsonObject RuntimeIpcV2::handlePlaylistRename(const QJsonObject &args)
         }
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
-            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         using namespace muzaiten::domain;
         UpdatePlaylist cmd;
         cmd.playlist = coreId.toStdString();
         cmd.name = name.toStdString();
-        if (args.contains(QStringLiteral("comment"))) {
-            cmd.description = args.value(QStringLiteral("comment")).toString().toStdString();
+        if (jsonqt::hasField(args, "comment")) {
+            cmd.description = jsonqt::qstr(args, "comment").toStdString();
         }
         const auto cmdId = mintUuidString().toStdString();
         auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
@@ -3543,14 +3572,14 @@ QJsonObject RuntimeIpcV2::handlePlaylistRename(const QJsonObject &args)
                     return;
                 }
                 notifyPlaylistsChanged();
-                (*sharedReply)({
-                    {QStringLiteral("core_id"), coreId},
-                    {QStringLiteral("name"), name},
-                    {QStringLiteral("renamed"), true},
+                (*sharedReply)(Json{
+                    {"core_id", jsonqt::jstr(coreId)},
+                    {"name", jsonqt::jstr(name)},
+                    {"renamed", true},
                 });
             });
         if (!sent && *sharedReply) (*sharedReply)(makeError(QString::fromStdString(sent.error().detail)));
-        return {};
+        return Json::object();
     }
 
     if (m_core.m_playlistDb == nullptr || id <= 0) {
@@ -3559,21 +3588,21 @@ QJsonObject RuntimeIpcV2::handlePlaylistRename(const QJsonObject &args)
     if (!m_core.m_playlistDb->renamePlaylist(id, name)) {
         return makeError(m_core.m_playlistDb->lastError());
     }
-    if (args.contains(QStringLiteral("comment"))) {
-        m_core.m_playlistDb->setPlaylistComment(id, args.value(QStringLiteral("comment")).toString());
+    if (jsonqt::hasField(args, "comment")) {
+        m_core.m_playlistDb->setPlaylistComment(id, jsonqt::qstr(args, "comment"));
     }
     notifyPlaylistsChanged();
-    return {
-        {QStringLiteral("id"), id},
-        {QStringLiteral("name"), name},
-        {QStringLiteral("renamed"), true},
+    return Json{
+        {"id", id},
+        {"name", jsonqt::jstr(name)},
+        {"renamed", true},
     };
 }
 
-QJsonObject RuntimeIpcV2::handlePlaylistDelete(const QJsonObject &args)
+Json RuntimeIpcV2::handlePlaylistDelete(const Json &args)
 {
-    const qint64 id = args.value(QStringLiteral("id")).toInteger(0);
-    const QString coreId = args.value(QStringLiteral("core_id")).toString();
+    const qint64 id = jsonqt::int64Field(args, "id", 0);
+    const QString coreId = jsonqt::qstr(args, "core_id");
 
     if (m_core.m_selectedHistory && m_core.m_catalogueOwner) {
         if (coreId.isEmpty()) {
@@ -3582,7 +3611,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistDelete(const QJsonObject &args)
         }
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
-            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         using namespace muzaiten::domain;
@@ -3600,13 +3629,13 @@ QJsonObject RuntimeIpcV2::handlePlaylistDelete(const QJsonObject &args)
                     return;
                 }
                 notifyPlaylistsChanged();
-                (*sharedReply)({
-                    {QStringLiteral("core_id"), coreId},
-                    {QStringLiteral("deleted"), true},
+                (*sharedReply)(Json{
+                    {"core_id", jsonqt::jstr(coreId)},
+                    {"deleted", true},
                 });
             });
         if (!sent && *sharedReply) (*sharedReply)(makeError(QString::fromStdString(sent.error().detail)));
-        return {};
+        return Json::object();
     }
 
     if (m_core.m_playlistDb == nullptr || id <= 0) {
@@ -3616,13 +3645,13 @@ QJsonObject RuntimeIpcV2::handlePlaylistDelete(const QJsonObject &args)
         return makeError(m_core.m_playlistDb->lastError());
     }
     notifyPlaylistsChanged();
-    return {
-        {QStringLiteral("id"), id},
-        {QStringLiteral("deleted"), true},
+    return Json{
+        {"id", id},
+        {"deleted", true},
     };
 }
 
-QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJsonObject &args, const QString &actor)
+Json RuntimeIpcV2::handlePlaylistEdit(const QString &command, const Json &args, const QString &actor)
 {
     using namespace muzaiten::domain;
     enum class Action { Add, Remove, Reorder, Match, Comment, Resolve, Missing, Dedupe, Undo, Redo, Export };
@@ -3642,67 +3671,68 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
         {QStringLiteral("playlist-export"), Action::Export},
     };
     const auto action = actions.value(command);
-    const auto id = args.value(QStringLiteral("id")).toInteger();
-    const auto coreId = args.value(QStringLiteral("core_id")).toString();
+    const qint64 id = jsonqt::int64Field(args, "id", 0);
+    const QString coreId = jsonqt::qstr(args, "core_id");
     const bool core = bool(m_core.m_selectedHistory);
     if ((core && !m_core.m_catalogueOwner) || (!core && !m_core.m_playlistDb))
         return makeError(QStringLiteral("Playlist store is unavailable"));
     if (id <= 0 && (!core || coreId.isEmpty()))
         return makeError(QStringLiteral("A playlist id is required"), QStringLiteral("invalid-request"));
 
-    const auto itemId = args.value(QStringLiteral("item_id")).toInteger(-1);
-    const auto occurrence = args.value(QStringLiteral("occurrence_id")).toString();
-    const auto index = args.value(QStringLiteral("index")).toInteger(-1);
-    const auto path = args.value(QStringLiteral("path")).toString();
-    const bool clear = args.value(QStringLiteral("clear")).toBool();
-    const auto comment = args.value(QStringLiteral("comment"));
-    const bool hasItem = args.contains(QStringLiteral("item_id")) || args.contains(QStringLiteral("occurrence_id"))
-        || args.contains(QStringLiteral("index"));
+    const qint64 itemId = jsonqt::int64Field(args, "item_id", -1);
+    const QString occurrence = jsonqt::qstr(args, "occurrence_id");
+    const qint64 index = jsonqt::int64Field(args, "index", -1);
+    const QString path = jsonqt::qstr(args, "path");
+    const bool clear = jsonqt::boolField(args, "clear", false);
+    const Json *comment = jsonqt::findField(args, "comment");
+    const bool hasItem = jsonqt::hasField(args, "item_id") || jsonqt::hasField(args, "occurrence_id")
+        || jsonqt::hasField(args, "index");
     if ((action == Action::Match && (!hasItem || clear == !path.isEmpty()))
-        || (action == Action::Comment && !comment.isString()))
+        || (action == Action::Comment && (!comment || !comment->is_string())))
         return makeError(QStringLiteral("Supply an item and a replacement or clear flag, or a comment to edit"), QStringLiteral("invalid-request"));
-    if (action == Action::Comment && args.value(QStringLiteral("truncated")).toBool(false))
+    if (action == Action::Comment && jsonqt::boolField(args, "truncated", false))
         return makeError(QStringLiteral("Refusing to overwrite a comment from a truncated copy"),
                          QStringLiteral("truncated-comment"));
 
     const bool editions = action == Action::Add
-        && (args.contains(QStringLiteral("albums")) || args.contains(QStringLiteral("album_artists")));
+        && (jsonqt::hasField(args, "albums") || jsonqt::hasField(args, "album_artists"));
     using namespace Qt::StringLiterals;
     const bool insert = command == u"playlist-insert-items"_s;
     const bool guarded = insert || command == u"playlist-move-items"_s;
-    const auto anchorKey = core ? u"after_occurrence_id"_s : u"after_item_id"_s;
-    const auto otherAnchor = core ? u"after_item_id"_s : u"after_occurrence_id"_s;
-    if (args.contains(otherAnchor) || args.contains(anchorKey) != insert ||
+    const std::string_view anchorKey = core ? "after_occurrence_id" : "after_item_id";
+    const std::string_view otherAnchor = core ? "after_item_id" : "after_occurrence_id";
+    if (jsonqt::hasField(args, otherAnchor) || jsonqt::hasField(args, anchorKey) != insert ||
         (guarded && (editions || hasItem || core != !coreId.isEmpty() ||
-                     args.contains(core ? u"item_ids"_s : u"occurrence_ids"_s))))
+                     jsonqt::hasField(args, core ? "item_ids" : "occurrence_ids"))))
         return makeError(u"Invalid playlist edit target"_s, u"invalid-request"_s);
     const auto current = [this, args, guarded] {
         const auto revision = static_cast<qint64>(m_playlistsRevision);
-        return ((!guarded && !args.contains(u"expected_playlist_revision"_s)) ||
-                args.value(u"expected_playlist_revision"_s).toInteger(-1) == revision)
-            && (!args.contains(u"revision"_s) || args.value(u"revision"_s).toInteger(-1) == revision)
-            && ((!guarded && !args.contains(u"store_generation"_s)) ||
-                args.value(u"store_generation"_s) == QJsonValue(m_core.ipcStoreGeneration()));
+        return ((!guarded && !jsonqt::hasField(args, "expected_playlist_revision")) ||
+                jsonqt::int64Field(args, "expected_playlist_revision", -1) == revision)
+            && (!jsonqt::hasField(args, "revision") || jsonqt::int64Field(args, "revision", -1) == revision)
+            && ((!guarded && !jsonqt::hasField(args, "store_generation")) ||
+                jsonqt::qstr(args, "store_generation") == m_core.ipcStoreGeneration());
     };
     if (editions && (id <= 0 || core != !coreId.isEmpty()))
         return makeError(QStringLiteral("Invalid playlist selection"), QStringLiteral("invalid-request"));
     auto permit = std::make_shared<bool>(true);
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([permit] { *permit = false; }) : IpcServer::Reply{};
     if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
+    const QString commentText = (comment && comment->is_string()) ? jsonqt::qstrVal(*comment) : QString{};
     auto edit = [=, this](PlaylistUndoState before, std::optional<std::uint64_t> frontier) mutable {
         const auto &playlist = before.playlist;
-        if (!*permit || !current() || ((editions || (guarded && args.contains(u"id"_s))) && playlist.id != id)
-            || ((guarded || args.contains(u"playlist_basis"_s))
-                && args.value(u"playlist_basis"_s).toString() != playlistBasis(playlist, before.items))) {
+        if (!*permit || !current() || ((editions || (guarded && jsonqt::hasField(args, "id"))) && playlist.id != id)
+            || ((guarded || jsonqt::hasField(args, "playlist_basis"))
+                && jsonqt::qstr(args, "playlist_basis") != playlistBasis(playlist, before.items))) {
             reply(makeError(QStringLiteral("Playlist changed"), QStringLiteral("stale-playlist")));
             return;
         }
         const QString key = core ? playlist.coreId : QString::number(playlist.id);
         if (action == Action::Export) {
-            auto format = args.value(QStringLiteral("format")).toString().toLower();
+            auto format = jsonqt::qstr(args, "format").toLower();
             if (format.isEmpty()) format = suffixLowerQ(path);
             if (!path.startsWith(u'/') || path.contains(QChar::Null)
                 || (format != QLatin1String("csv") && format != QLatin1String("m3u8"))) {
@@ -3728,7 +3758,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                     return PlaylistExport::write(path, items, encoding);
                 },
                 [reply](const QString &error) {
-                    reply(error.isEmpty() ? QJsonObject{{QStringLiteral("written"), true}} : makeError(error));
+                    reply(error.isEmpty() ? Json{{"written", true}} : makeError(error));
                 });
             return;
         }
@@ -3749,9 +3779,9 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
         const auto targetIndex = target - before.items.begin();
         qsizetype insertion = before.items.size();
         if (insert) {
-            const auto anchor = args.value(anchorKey);
+            const Json *anchor = jsonqt::findField(args, anchorKey);
             if (before.items.isEmpty()) {
-                if (!anchor.isNull()) {
+                if (!anchor || !anchor->is_null()) {
                     reply(makeError(u"Playlist anchor is unavailable"_s, u"stale-playlist"_s));
                     return;
                 }
@@ -3759,8 +3789,10 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 qsizetype matches = 0;
                 for (qsizetype i = 0; i < before.items.size(); ++i) {
                     const auto &item = before.items.at(i);
-                    if (core ? (!item.occurrenceId.isEmpty() && anchor == QJsonValue(item.occurrenceId))
-                             : (item.id > 0 && anchor == QJsonValue(item.id))) {
+                    const bool matchedAnchor = core
+                        ? (!item.occurrenceId.isEmpty() && anchor && anchor->is_string() && jsonqt::qstrVal(*anchor) == item.occurrenceId)
+                        : (item.id > 0 && anchor && anchor->is_number() && muzaiten::native::getInt64(*anchor) == item.id);
+                    if (matchedAnchor) {
                         insertion = i + 1;
                         ++matches;
                     }
@@ -3801,7 +3833,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
         }
 
         m_playlistEditsPending.insert(key);
-        auto finish = [this, key, reply](const QJsonObject &response) {
+        auto finish = [this, key, reply](const Json &response) {
             m_playlistEditsPending.remove(key);
             reply(response);
         };
@@ -3821,8 +3853,8 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                     if (!track.path.isEmpty()) found.insert(track.path, track);
             }
             PlaylistUndoState after = before;
-            QJsonObject response = core ? QJsonObject{{QStringLiteral("core_id"), pl.coreId}}
-                                        : QJsonObject{{QStringLiteral("id"), legacyId}};
+            Json response = core ? Json{{"core_id", jsonqt::jstr(pl.coreId)}}
+                                 : Json{{"id", legacyId}};
             const bool undo = action == Action::Undo;
             const bool redo = action == Action::Redo;
             const auto order = [](const PlaylistUndoState &state) {
@@ -3870,7 +3902,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                     finish(makeError(QStringLiteral("No valid library tracks found for supplied paths")));
                     return;
                 }
-                if (core && insert) append.afterOccurrence = args.value(anchorKey).toString().toStdString();
+                if (core && insert) append.afterOccurrence = jsonqt::qstr(args, anchorKey).toStdString();
                 after.items.reserve(before.items.size() + added.size());
                 for (const auto &track : added) {
                     auto item = playlistItemFromTrack(track);
@@ -3880,7 +3912,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 if (insertion < before.items.size())
                     std::rotate(after.items.begin() + insertion, after.items.begin() + before.items.size(), after.items.end());
                 if (core) operation = PlaylistCommand{std::move(append)};
-                response.insert(QStringLiteral("added"), added.size());
+                response["added"] = added.size();
             } else if (action == Action::Match) {
                 if (!clear && !found.contains(path)) {
                     finish(makeError(QStringLiteral("Replacement track is unavailable"), QStringLiteral("not-found")));
@@ -3888,11 +3920,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 }
                 assignPlaylistMatch(after.items[targetIndex], found.value(path),
                     clear ? PlaylistItemStatus::Pending : PlaylistItemStatus::Matched);
-                response.insert(QStringLiteral("updated"), 1);
+                response["updated"] = 1;
             } else if (action == Action::Comment) {
-                if (hasItem) after.items[targetIndex].comment = comment.toString();
-                else after.playlist.comment = comment.toString();
-                response.insert(QStringLiteral("updated"), 1);
+                if (hasItem) after.items[targetIndex].comment = commentText;
+                else after.playlist.comment = commentText;
+                response["updated"] = 1;
             } else if (action == Action::Resolve) {
                 int resolved = 0;
                 for (auto &item : after.items) {
@@ -3902,9 +3934,9 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                         ++resolved;
                     }
                 }
-                response.insert(QStringLiteral("resolved"), resolved);
+                response["resolved"] = resolved;
             } else {
-                const auto requested = args.value(core ? QStringLiteral("occurrence_ids") : QStringLiteral("item_ids")).toArray();
+                const Json requested = jsonqt::fieldArray(args, core ? "occurrence_ids" : "item_ids");
                 const auto identity = [&](const PlaylistItem &item) {
                     return core ? item.occurrenceId : QString::number(item.id);
                 };
@@ -3914,7 +3946,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 QVector<PlaylistItem> reordered;
                 if (action == Action::Reorder || action == Action::Remove) {
                     for (const auto &value : requested) {
-                        const auto itemKey = core ? value.toString() : QString::number(value.toInteger());
+                        const auto itemKey = core ? jsonqt::qstrVal(value) : QString::number(jsonqt::int64Val(value));
                         if (selected.contains(itemKey) || !byId.contains(itemKey)) {
                             finish(makeError(QStringLiteral("Invalid playlist item order or selection"), QStringLiteral("invalid-request")));
                             return;
@@ -3930,7 +3962,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 if (action == Action::Reorder) {
                     after.items = std::move(reordered);
                     if (core) operation = PlaylistCommand{ReorderPlaylistOccurrences{nativeId, order(after)}};
-                    response.insert(QStringLiteral("reordered"), true);
+                    response["reordered"] = true;
                 } else {
                     QSet<QString> seen;
                     std::vector<std::string> removed;
@@ -3951,7 +3983,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                         if (remove) removed.push_back(item.occurrenceId.toStdString());
                         return remove;
                     });
-                    response.insert(QStringLiteral("removed"), static_cast<qint64>(removed.size()));
+                    response["removed"] = static_cast<qint64>(removed.size());
                     if (core && !removed.empty()) operation = PlaylistCommand{RemovePlaylistOccurrences{nativeId, std::move(removed)}};
                 }
             }
@@ -3972,7 +4004,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 if (history.undo.size() > historyLimit) history.undo.removeFirst();
                 if (history.redo.size() > historyLimit) history.redo.removeFirst();
             };
-            if (undo || redo) response.insert(undo ? QStringLiteral("undone") : QStringLiteral("redone"), true);
+            if (undo || redo) response[undo ? "undone" : "redone"] = true;
             if (core) {
                 if (!operation && before.playlist.comment != after.playlist.comment) {
                     operation = PlaylistCommand{UpdatePlaylist{nativeId, {}, after.playlist.comment.toStdString(), false}};
@@ -4002,13 +4034,13 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                             return;
                         }
                         if (action == Action::Add) {
-                            QJsonArray ids;
+                            Json ids = Json::array();
                             qsizetype row = insertion;
                             for (const auto &value : outcome->occurrenceIds) {
                                 if (row < after.items.size()) after.items[row++].occurrenceId = QString::fromStdString(value);
-                                ids.append(QString::fromStdString(value));
+                                ids.push_back(value);
                             }
-                            response.insert(QStringLiteral("occurrence_ids"), ids);
+                            response["occurrence_ids"] = std::move(ids);
                         }
                         record(std::move(before), std::move(after));
                         notifyPlaylistsChanged();
@@ -4032,14 +4064,14 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
             for (const auto &item : before.items) oldItems.insert(item.id, item);
             bool ok = true;
             QVector<qint64> desired;
-            QJsonArray added;
+            Json added = Json::array();
             for (auto &item : after.items) {
                 const auto old = oldItems.constFind(item.id);
                 if (old == oldItems.cend()) {
                     const auto rows = db.appendItemsWithRows(legacyId, {item}, item.id > 0);
                     if (rows.isEmpty()) { ok = false; break; }
                     item = rows.first();
-                    added.append(item.id);
+                    added.push_back(item.id);
                 } else {
                     if ((!sameMatch(item, *old) || item.comment != old->comment) && !db.updateItem(item)) {
                         ok = false;
@@ -4060,7 +4092,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 finish(makeError(error.isEmpty() ? QStringLiteral("Playlist edit failed") : error));
                 return;
             }
-            if (action == Action::Add) response.insert(QStringLiteral("item_ids"), added);
+            if (action == Action::Add) response["item_ids"] = std::move(added);
             record(std::move(before), std::move(after));
             notifyPlaylistsChanged();
             finish(response);
@@ -4120,26 +4152,26 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
         if (playlist.id <= 0) reply(makeError(QStringLiteral("Playlist not found"), QStringLiteral("not-found")));
         else edit({playlist, m_core.m_playlistDb->items(id)}, std::nullopt);
     }
-    return {};
+    return Json::object();
 }
 
-QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, bool play, const QString &effectiveActor)
+Json RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const Json &args, bool play, const QString &effectiveActor)
 {
-    const qint64 id = args.value(QStringLiteral("id")).toInteger(0);
-    const QString coreId = args.value(QStringLiteral("core_id")).toString();
-    const bool activateRow = play && args.contains(QStringLiteral("index"));
-    const int ordinal = args.value(QStringLiteral("index")).toInt(-1);
+    const qint64 id = jsonqt::int64Field(args, "id", 0);
+    const QString coreId = jsonqt::qstr(args, "core_id");
+    const bool activateRow = play && jsonqt::hasField(args, "index");
+    const int ordinal = jsonqt::intField(args, "index", -1);
     if (activateRow && ordinal < 0) {
         return makeError(QStringLiteral("Invalid playlist row"), QStringLiteral("invalid-request"));
     }
-    const bool playNext = args.value(QStringLiteral("play_next")).toBool(false);
+    const bool playNext = jsonqt::boolField(args, "play_next", false);
     AppCore::PlayIntent playIntent = AppCore::PlayIntent::Default;
-    if (args.contains(QStringLiteral("placement"))) {
-        if (!args.value(QStringLiteral("placement")).isString()) {
+    if (const Json *placementVal = jsonqt::findField(args, "placement")) {
+        if (!placementVal->is_string()) {
             return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
                              QStringLiteral("invalid-request"));
         }
-        const auto parsed = AppCore::parsePlayIntent(args.value(QStringLiteral("placement")).toString());
+        const auto parsed = AppCore::parsePlayIntent(jsonqt::qstrVal(*placementVal));
         if (!parsed) {
             return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
                              QStringLiteral("invalid-request"));
@@ -4151,7 +4183,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
     }
 
     auto applyTracks = [this, play, activateRow, playNext, playIntent, effectiveActor](
-                           const Playlist &pl, QVector<Track> tracks, int startIndex) -> QJsonObject {
+                           const Playlist &pl, QVector<Track> tracks, int startIndex) -> Json {
         if (activateRow && startIndex < 0) {
             return makeError(QStringLiteral("This playlist item is missing or unresolved"),
                              QStringLiteral("unplayable-playlist-item"));
@@ -4165,16 +4197,16 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
                 AppCore::PlayItemClass::Collection, playIntent, /*singleTrack=*/false);
             if (placement == AppCore::QueuePlacement::Replace) {
                 const auto links = projectPlaylistRows(tracks);
-                QJsonObject receipt = m_core.submitQueueTracks(
+                Json receipt = m_core.submitQueueTracks(
                     tracks, AppCore::QueuePlacement::Replace, true, activateRow ? startIndex : 0, effectiveActor);
-                if (!receipt.contains(QStringLiteral("error")) && m_core.m_queueSession != nullptr) {
+                if (!jsonqt::hasField(receipt, "error") && m_core.m_queueSession != nullptr) {
                     m_core.m_queueSession->setQueueIdentity(
                         mintUuidString(),
                         QStringLiteral("playlist"), pl.id, pl.name, pl.coreId);
                     m_core.m_queueSession->setPlaylistLinks(links);
                     m_core.m_queueSession->setBasePlaylistTracks(
                         m_core.m_player != nullptr ? m_core.m_player->queue() : tracks);
-                    receipt.insert(QStringLiteral("status"), m_core.ipcStatus());
+                    receipt["status"] = m_core.ipcStatus();
                 }
                 return receipt;
             }
@@ -4185,7 +4217,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
                 if (!m_core.m_queueSession->hasObservedLink()) m_core.m_queueSession->markQueueAsSpontaneous();
                 m_core.m_queueSession->setPlaylistMirrorSuppressed(true);
             }
-            QJsonObject receipt = m_core.submitQueueTracks(
+            Json receipt = m_core.submitQueueTracks(
                 tracks, placement, true, activateRow ? startIndex : 0, effectiveActor);
             if (m_core.m_queueSession != nullptr) {
                 m_core.m_queueSession->setPlaylistMirrorSuppressed(false);
@@ -4208,7 +4240,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
     if (m_core.m_selectedHistory) {
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
-            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
@@ -4239,7 +4271,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
                 }
                 reply(applyTracks(*found, std::move(tracks), startIndex));
             });
-        return {};
+        return Json::object();
     }
 
     if (m_core.m_playlistDb == nullptr) return makeError(QStringLiteral("Playlist store is unavailable"));
@@ -4271,19 +4303,19 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
     return applyTracks(pl, std::move(playable), startIndex);
 }
 
-QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
+Json RuntimeIpcV2::handlePlaylistImportFile(const Json &args)
 {
-    const QString path = args.value(QStringLiteral("path")).toString().trimmed();
-    const QString text = args.value(QStringLiteral("text")).toString();
-    const QString url = args.value(QStringLiteral("url")).toString().trimmed();
-    const QString name = args.value(QStringLiteral("name")).toString().trimmed();
-    const QString token = args.value(QStringLiteral("preview_token")).toString();
-    const bool dryRun = args.value(QStringLiteral("dry_run")).toBool();
-    const bool exactOnly = args.value(QStringLiteral("exact_only")).toBool();
-    const auto overridesValue = args.value(QStringLiteral("overrides"));
-    if (args.contains(QStringLiteral("overrides")) && (!overridesValue.isArray() || dryRun))
+    const QString path = jsonqt::qstr(args, "path").trimmed();
+    const QString text = jsonqt::qstr(args, "text");
+    const QString url = jsonqt::qstr(args, "url").trimmed();
+    const QString name = jsonqt::qstr(args, "name").trimmed();
+    const QString token = jsonqt::qstr(args, "preview_token");
+    const bool dryRun = jsonqt::boolField(args, "dry_run", false);
+    const bool exactOnly = jsonqt::boolField(args, "exact_only", false);
+    const Json *overridesValue = jsonqt::findField(args, "overrides");
+    if (overridesValue && (!overridesValue->is_array() || dryRun))
         return makeError(QStringLiteral("Overrides require an import commit"), QStringLiteral("invalid-request"));
-    const QJsonArray overrides = overridesValue.toArray();
+    const Json overrides = (overridesValue && overridesValue->is_array()) ? *overridesValue : Json::array();
     if (token.isEmpty()
         && (int(!path.isEmpty()) + int(!text.trimmed().isEmpty()) + int(!url.isEmpty())) != 1)
         return makeError(QStringLiteral("Supply one playlist file, pasted tracklist, or URL"), QStringLiteral("invalid-request"));
@@ -4307,7 +4339,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
           })
         : IpcServer::Reply{};
     if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
     if (!token.isEmpty()) {
@@ -4319,7 +4351,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
             m_playlistImportPreviews.remove(requester);
             commitPlaylistImport(std::move(preview), overrides, std::move(reply));
         }
-        return {};
+        return Json::object();
     }
 
     struct WorkResult {
@@ -4444,15 +4476,15 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                             ? PlaylistItemStatus::MultiMatch : PlaylistItemStatus::Pending;
                         if (item.comment.isEmpty()) item.comment = entry.rawLine;
                     }
-                    out.rows.append(QJsonObject{
-                        {QStringLiteral("status"), playlistItemStatusName(item.status)},
-                        {QStringLiteral("title"), originalTitle.isEmpty() ? item.titleSnapshot : originalTitle},
-                        {QStringLiteral("artist"), originalArtist.isEmpty() ? item.artistSnapshot : originalArtist},
-                        {QStringLiteral("album"), entry.album},
-                        {QStringLiteral("duration_ms"), entry.durationMs},
-                        {QStringLiteral("resolved"), resolved},
-                        {QStringLiteral("score"), outcome.confidence0To100},
-                        {QStringLiteral("candidates"), playlistCandidates(item.candidatePaths, byPath)},
+                    out.rows.push_back(Json{
+                        {"status", jsonqt::jstr(playlistItemStatusName(item.status))},
+                        {"title", jsonqt::jstr(originalTitle.isEmpty() ? item.titleSnapshot : originalTitle)},
+                        {"artist", jsonqt::jstr(originalArtist.isEmpty() ? item.artistSnapshot : originalArtist)},
+                        {"album", jsonqt::jstr(entry.album)},
+                        {"duration_ms", entry.durationMs},
+                        {"resolved", jsonqt::jstr(resolved)},
+                        {"score", outcome.confidence0To100},
+                        {"candidates", playlistCandidates(item.candidatePaths, byPath)},
                     });
                     out.items.push_back(std::move(item));
                 }
@@ -4472,18 +4504,18 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                 }
                 const auto matched = std::ranges::count_if(preview.items, [](const auto &item) { return !item.trackPath.isEmpty(); });
                 preview.token = mintUuidString();
-                const QJsonObject response{
-                    {QStringLiteral("dry_run"), true},
-                    {QStringLiteral("exact_only"), preview.exactOnly},
-                    {QStringLiteral("preview_token"), preview.token},
-                    {QStringLiteral("name"), preview.name},
-                    {QStringLiteral("matched_count"), matched},
-                    {QStringLiteral("imported_count"), matched},
-                    {QStringLiteral("unmatched_count"), preview.items.size() - matched},
-                    {QStringLiteral("total_entries"), preview.items.size()},
-                    {QStringLiteral("entries"), preview.rows},
-                    {QStringLiteral("message"), QStringLiteral("Matched %1 of %2 tracks. All entries can be imported.")
-                        .arg(matched).arg(preview.items.size())},
+                const Json response{
+                    {"dry_run", true},
+                    {"exact_only", preview.exactOnly},
+                    {"preview_token", jsonqt::jstr(preview.token)},
+                    {"name", jsonqt::jstr(preview.name)},
+                    {"matched_count", matched},
+                    {"imported_count", matched},
+                    {"unmatched_count", preview.items.size() - matched},
+                    {"total_entries", preview.items.size()},
+                    {"entries", preview.rows},
+                    {"message", jsonqt::jstr(QStringLiteral("Matched %1 of %2 tracks. All entries can be imported.")
+                        .arg(matched).arg(preview.items.size()))},
                 };
                 if (m_core.m_ipc && m_core.m_ipc->isRequesterConnected(requester)) {
                     m_playlistImportPreviews.insert(requester, std::move(preview));
@@ -4514,17 +4546,16 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
         });
         fetcher->fetch(url);
     }
-    return {};
+    return Json::object();
 }
 
-void RuntimeIpcV2::commitPlaylistImport(PlaylistImportPreview preview, const QJsonArray &overrides, IpcServer::Reply reply)
+void RuntimeIpcV2::commitPlaylistImport(PlaylistImportPreview preview, const Json &overrides, IpcServer::Reply reply)
 {
     QSet<qsizetype> overridden;
-    for (const auto &value : overrides) {
-        const auto spec = value.toObject();
-        const auto index = spec.value(QStringLiteral("index")).toInteger(-1);
-        const auto action = spec.value(QStringLiteral("action")).toString();
-        const auto path = spec.value(QStringLiteral("path")).toString();
+    for (const auto &spec : overrides) {
+        const qint64 index = jsonqt::int64Field(spec, "index", -1);
+        const QString action = jsonqt::qstr(spec, "action");
+        const QString path = jsonqt::qstr(spec, "path");
         if (index < 0 || index >= preview.items.size() || overridden.contains(index)
             || (action != QLatin1String("keep") && action != QLatin1String("clear") && action != QLatin1String("select"))
             || (action == QLatin1String("select") && path.isEmpty())) {
@@ -4538,12 +4569,12 @@ void RuntimeIpcV2::commitPlaylistImport(PlaylistImportPreview preview, const QJs
             item.trackPath = path;
             item.status = PlaylistItemStatus::Matched;
         } else if (action == QLatin1String("clear")) {
-            const auto row = preview.rows.at(index).toObject();
+            const Json &row = preview.rows.at(static_cast<std::size_t>(index));
             item.trackPath.clear();
-            item.titleSnapshot = row.value(QStringLiteral("title")).toString();
-            item.artistSnapshot = row.value(QStringLiteral("artist")).toString();
-            item.albumSnapshot = row.value(QStringLiteral("album")).toString();
-            item.durationMs = row.value(QStringLiteral("duration_ms")).toInteger();
+            item.titleSnapshot = jsonqt::qstr(row, "title");
+            item.artistSnapshot = jsonqt::qstr(row, "artist");
+            item.albumSnapshot = jsonqt::qstr(row, "album");
+            item.durationMs = jsonqt::int64Field(row, "duration_ms", 0);
             item.status = PlaylistItemStatus::Pending;
         }
     }
@@ -4573,18 +4604,18 @@ void RuntimeIpcV2::commitPlaylistImport(PlaylistImportPreview preview, const QJs
             }
         }
 
-        QJsonObject response{
-            {QStringLiteral("dry_run"), false},
-            {QStringLiteral("exact_only"), preview.exactOnly},
-            {QStringLiteral("name"), preview.name},
-            {QStringLiteral("is_core"), selected},
-            {QStringLiteral("matched_count"), paths.size()},
-            {QStringLiteral("imported_count"), preview.items.size()},
-            {QStringLiteral("unmatched_count"), preview.items.size() - paths.size()},
-            {QStringLiteral("total_entries"), preview.rows.size()},
-            {QStringLiteral("entries"), preview.rows},
-            {QStringLiteral("message"), QStringLiteral("Imported %1 tracks into \"%2\" (%3 unresolved).")
-                 .arg(preview.items.size()).arg(preview.name).arg(preview.items.size() - paths.size())},
+        Json response{
+            {"dry_run", false},
+            {"exact_only", preview.exactOnly},
+            {"name", jsonqt::jstr(preview.name)},
+            {"is_core", selected},
+            {"matched_count", paths.size()},
+            {"imported_count", preview.items.size()},
+            {"unmatched_count", preview.items.size() - paths.size()},
+            {"total_entries", static_cast<qsizetype>(preview.rows.size())},
+            {"entries", preview.rows},
+            {"message", jsonqt::jstr(QStringLiteral("Imported %1 tracks into \"%2\" (%3 unresolved).")
+                 .arg(preview.items.size()).arg(preview.name).arg(preview.items.size() - paths.size()))},
         };
         if (selected) {
             using namespace muzaiten::domain;
@@ -4605,8 +4636,8 @@ void RuntimeIpcV2::commitPlaylistImport(PlaylistImportPreview preview, const QJs
                         reply(makeError(QString::fromStdString(outcome.error().detail)));
                         return;
                     }
-                    response.insert(QStringLiteral("playlist_id"), 0);
-                    response.insert(QStringLiteral("core_id"), QString::fromStdString(outcome->playlistId.value_or("")));
+                    response["playlist_id"] = 0;
+                    response["core_id"] = outcome->playlistId.value_or("");
                     notifyPlaylistsChanged();
                     reply(response);
                 });
@@ -4626,7 +4657,7 @@ void RuntimeIpcV2::commitPlaylistImport(PlaylistImportPreview preview, const QJs
             reply(makeError(error));
             return;
         }
-        response.insert(QStringLiteral("playlist_id"), id);
+        response["playlist_id"] = id;
         notifyPlaylistsChanged();
         reply(response);
     };

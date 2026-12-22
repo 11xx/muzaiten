@@ -2,6 +2,7 @@
 
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
+#include "core/JsonQt.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CoreSchema.h"
 #include "domain/CoreStore.h"
@@ -13,11 +14,8 @@
 #include "ipc/IpcSocket.h"
 #include "musicdata/TypeId.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Sockets.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 
 #include <chrono>
 #include <cstdio>
@@ -53,15 +51,17 @@ std::string absoluteNormalizedPath(const QString &input)
 using namespace muzaiten::domain;
 using namespace muzaiten::features;
 using namespace muzaiten::musicdata;
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 
 int printError(const QString &message, bool json)
 {
     if (json) {
-        const QJsonObject payload{
-            {QStringLiteral("ok"), false},
-            {QStringLiteral("error"), message},
+        const Json payload{
+            {"ok", false},
+            {"error", jsonqt::jstr(message)},
         };
-        std::printf("%s\n", QJsonDocument(payload).toJson(QJsonDocument::Compact).constData());
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(payload).c_str());
     } else {
         std::fprintf(stderr, "muzaiten: %s\n", qPrintable(message));
     }
@@ -147,7 +147,7 @@ int runFingerprint(QStringList arguments, bool json)
         candidates = std::move(*listed);
     }
 
-    QJsonArray itemResults;
+    Json itemResults = Json::array();
     int processed = 0;
     int admitted = 0;
     int unchanged = 0;
@@ -167,10 +167,10 @@ int runFingerprint(QStringList arguments, bool json)
     for (const auto &candidate : candidates) {
         if (candidate.hasChromaprint && !force) {
             ++skipped;
-            itemResults.append(QJsonObject{
-                {QStringLiteral("file"), QString::fromStdString(candidate.fileId)},
-                {QStringLiteral("path"), QString::fromStdString(candidate.nativePath)},
-                {QStringLiteral("status"), QStringLiteral("skipped")},
+            itemResults.push_back(Json{
+                {"file", candidate.fileId},
+                {"path", candidate.nativePath},
+                {"status", "skipped"},
             });
             continue;
         }
@@ -178,16 +178,15 @@ int runFingerprint(QStringList arguments, bool json)
         const auto witness = readNoSymlinkWitness(candidate.nativePath);
         if (!witness) {
             ++failed;
-            itemResults.append(QJsonObject{
-                {QStringLiteral("file"), QString::fromStdString(candidate.fileId)},
-                {QStringLiteral("path"), QString::fromStdString(candidate.nativePath)},
-                {QStringLiteral("status"), QStringLiteral("failed")},
-                {QStringLiteral("error"), QStringLiteral("File is unavailable or uses a symbolic link")},
+            itemResults.push_back(Json{
+                {"file", candidate.fileId},
+                {"path", candidate.nativePath},
+                {"status", "failed"},
+                {"error", "File is unavailable or uses a symbolic link"},
             });
             continue;
         }
 
-        const QString qtPath = QString::fromStdString(candidate.nativePath);
         std::optional<ChromaprintResult> fp = readFromFeaturesStore(
             featuresPath.toStdString(),
             candidate.nativePath,
@@ -200,11 +199,11 @@ int runFingerprint(QStringList arguments, bool json)
             auto computed = decodeAndFingerprintFile(candidate.nativePath, knownDuration);
             if (!computed) {
                 ++failed;
-                itemResults.append(QJsonObject{
-                    {QStringLiteral("file"), QString::fromStdString(candidate.fileId)},
-                    {QStringLiteral("path"), qtPath},
-                    {QStringLiteral("status"), QStringLiteral("failed")},
-                    {QStringLiteral("error"), QString::fromStdString(computed.error())},
+                itemResults.push_back(Json{
+                    {"file", candidate.fileId},
+                    {"path", candidate.nativePath},
+                    {"status", "failed"},
+                    {"error", computed.error()},
                 });
                 continue;
             }
@@ -237,19 +236,19 @@ int runFingerprint(QStringList arguments, bool json)
                 while (nextIndex < work.size()) {
                     const std::size_t current = nextIndex++;
                     auto &entry = work[current];
-                    const auto fileId = QString::fromStdString(entry.candidate.fileId);
-                    const auto qtPath = QString::fromStdString(entry.candidate.nativePath);
+                    const std::string fileId = entry.candidate.fileId;
+                    const std::string nativePath = entry.candidate.nativePath;
                     const bool fromFeatures = entry.fromFeatures;
                     CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(entry.command), std::nullopt};
                     const auto req = owner.submit({}, std::move(coreCmd),
-                        [&, fileId, qtPath, fromFeatures, submitNext](CoreResult<CoreCommandOutcome> res) {
+                        [&, fileId, nativePath, fromFeatures, submitNext](CoreResult<CoreCommandOutcome> res) {
                             if (!res) {
                                 ++failed;
-                                itemResults.append(QJsonObject{
-                                    {QStringLiteral("file"), fileId},
-                                    {QStringLiteral("path"), qtPath},
-                                    {QStringLiteral("status"), QStringLiteral("failed")},
-                                    {QStringLiteral("error"), QString::fromStdString(res.error().detail)},
+                                itemResults.push_back(Json{
+                                    {"file", fileId},
+                                    {"path", nativePath},
+                                    {"status", "failed"},
+                                    {"error", res.error().detail},
                                 });
                             } else {
                                 if (res->changed) {
@@ -262,12 +261,12 @@ int runFingerprint(QStringList arguments, bool json)
                                 } else {
                                     ++decoded;
                                 }
-                                itemResults.append(QJsonObject{
-                                    {QStringLiteral("file"), fileId},
-                                    {QStringLiteral("path"), qtPath},
-                                    {QStringLiteral("status"), res->changed ? QStringLiteral("admitted") : QStringLiteral("unchanged")},
-                                    {QStringLiteral("source"), fromFeatures ? QStringLiteral("features_store") : QStringLiteral("decoded")},
-                                    {QStringLiteral("evidence"), res->evidenceId ? QString::fromStdString(*res->evidenceId) : QString()},
+                                itemResults.push_back(Json{
+                                    {"file", fileId},
+                                    {"path", nativePath},
+                                    {"status", res->changed ? "admitted" : "unchanged"},
+                                    {"source", fromFeatures ? "features_store" : "decoded"},
+                                    {"evidence", res->evidenceId ? *res->evidenceId : std::string{}},
                                 });
                             }
                             (*submitNext)();
@@ -276,11 +275,11 @@ int runFingerprint(QStringList arguments, bool json)
                         return;
                     }
                     ++failed;
-                    itemResults.append(QJsonObject{
-                        {QStringLiteral("file"), fileId},
-                        {QStringLiteral("path"), qtPath},
-                        {QStringLiteral("status"), QStringLiteral("failed")},
-                        {QStringLiteral("error"), QString::fromStdString(req.error().detail)},
+                    itemResults.push_back(Json{
+                        {"file", fileId},
+                        {"path", nativePath},
+                        {"status", "failed"},
+                        {"error", req.error().detail},
                     });
                 }
                 *submitNext = {};
@@ -296,20 +295,20 @@ int runFingerprint(QStringList arguments, bool json)
     }
 
     const bool ok = failed == 0;
-    const QJsonObject summary{
-        {QStringLiteral("ok"), ok},
-        {QStringLiteral("matched"), static_cast<qint64>(candidates.size())},
-        {QStringLiteral("processed"), processed},
-        {QStringLiteral("admitted"), admitted},
-        {QStringLiteral("unchanged"), unchanged},
-        {QStringLiteral("imported_from_features"), importedFromFeatures},
-        {QStringLiteral("decoded"), decoded},
-        {QStringLiteral("skipped"), skipped},
-        {QStringLiteral("failed"), failed},
-        {QStringLiteral("results"), itemResults},
+    const Json summary{
+        {"ok", ok},
+        {"matched", static_cast<int64_t>(candidates.size())},
+        {"processed", processed},
+        {"admitted", admitted},
+        {"unchanged", unchanged},
+        {"imported_from_features", importedFromFeatures},
+        {"decoded", decoded},
+        {"skipped", skipped},
+        {"failed", failed},
+        {"results", std::move(itemResults)},
     };
     if (json) {
-        std::printf("%s\n", QJsonDocument(summary).toJson(QJsonDocument::Compact).constData());
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(summary).c_str());
     } else {
         std::printf("identity fingerprint: matched=%zu admitted=%d unchanged=%d skipped=%d failed=%d (features=%d decoded=%d)\n",
             candidates.size(), admitted, unchanged, skipped, failed, importedFromFeatures, decoded);
@@ -416,7 +415,7 @@ int runMatch(QStringList arguments, bool json)
     int alreadyUnified = 0;
     int blocked = 0;
     int failed = 0;
-    QJsonArray matchArray;
+    Json matchArray = Json::array();
     QString coordinatorError;
 
     if (!proposals.empty()) {
@@ -434,8 +433,8 @@ int runMatch(QStringList arguments, bool json)
                 while (nextIndex < proposals.size()) {
                     const std::size_t current = nextIndex++;
                     const auto &entry = proposals[current];
-                    const auto subjFile = QString::fromStdString(entry.cmd.subjectFile);
-                    const auto otherFile = QString::fromStdString(entry.cmd.otherFile);
+                    const std::string subjFile = entry.cmd.subjectFile;
+                    const std::string otherFile = entry.cmd.otherFile;
                     const auto score = entry.cmd.score;
                     const auto overlapMs = entry.cmd.overlapMs;
                     const auto offsetMs = entry.cmd.offsetMs;
@@ -444,12 +443,11 @@ int runMatch(QStringList arguments, bool json)
                         [&, subjFile, otherFile, score, overlapMs, offsetMs, submitNext](CoreResult<CoreCommandOutcome> res) {
                             if (!res || !res->audioMatch) {
                                 ++failed;
-                                matchArray.append(QJsonObject{
-                                    {QStringLiteral("subject_file"), subjFile},
-                                    {QStringLiteral("other_file"), otherFile},
-                                    {QStringLiteral("status"), QStringLiteral("failed")},
-                                    {QStringLiteral("error"), res ? QStringLiteral("Missing audio match receipt")
-                                                                  : QString::fromStdString(res.error().detail)},
+                                matchArray.push_back(Json{
+                                    {"subject_file", subjFile},
+                                    {"other_file", otherFile},
+                                    {"status", "failed"},
+                                    {"error", res ? std::string("Missing audio match receipt") : res.error().detail},
                                 });
                             } else {
                                 const auto &out = *res->audioMatch;
@@ -457,17 +455,17 @@ int runMatch(QStringList arguments, bool json)
                                 else if (out.disposition == "candidate") ++candidates;
                                 else if (out.disposition == "already-unified") ++alreadyUnified;
                                 else if (out.disposition == "blocked") ++blocked;
-                                matchArray.append(QJsonObject{
-                                    {QStringLiteral("subject_file"), subjFile},
-                                    {QStringLiteral("other_file"), otherFile},
-                                    {QStringLiteral("recording_from"), QString::fromStdString(out.recordingFrom)},
-                                    {QStringLiteral("recording_to"), QString::fromStdString(out.recordingTo)},
-                                    {QStringLiteral("evidence"), QString::fromStdString(out.evidenceId)},
-                                    {QStringLiteral("link"), out.linkId ? QString::fromStdString(*out.linkId) : QString()},
-                                    {QStringLiteral("disposition"), QString::fromStdString(out.disposition)},
-                                    {QStringLiteral("score"), static_cast<qint64>(score)},
-                                    {QStringLiteral("overlap_ms"), static_cast<qint64>(overlapMs)},
-                                    {QStringLiteral("offset_ms"), static_cast<qint64>(offsetMs)},
+                                matchArray.push_back(Json{
+                                    {"subject_file", subjFile},
+                                    {"other_file", otherFile},
+                                    {"recording_from", out.recordingFrom},
+                                    {"recording_to", out.recordingTo},
+                                    {"evidence", out.evidenceId},
+                                    {"link", out.linkId ? *out.linkId : std::string{}},
+                                    {"disposition", out.disposition},
+                                    {"score", static_cast<int64_t>(score)},
+                                    {"overlap_ms", static_cast<int64_t>(overlapMs)},
+                                    {"offset_ms", static_cast<int64_t>(offsetMs)},
                                 });
                             }
                             (*submitNext)();
@@ -476,11 +474,11 @@ int runMatch(QStringList arguments, bool json)
                         return;
                     }
                     ++failed;
-                    matchArray.append(QJsonObject{
-                        {QStringLiteral("subject_file"), subjFile},
-                        {QStringLiteral("other_file"), otherFile},
-                        {QStringLiteral("status"), QStringLiteral("failed")},
-                        {QStringLiteral("error"), QString::fromStdString(req.error().detail)},
+                    matchArray.push_back(Json{
+                        {"subject_file", subjFile},
+                        {"other_file", otherFile},
+                        {"status", "failed"},
+                        {"error", req.error().detail},
                     });
                 }
                 *submitNext = {};
@@ -496,19 +494,19 @@ int runMatch(QStringList arguments, bool json)
     }
 
     const bool ok = failed == 0;
-    const QJsonObject summary{
-        {QStringLiteral("ok"), ok},
-        {QStringLiteral("pairs_evaluated"), pairsEvaluated},
-        {QStringLiteral("matched_pairs"), static_cast<qint64>(proposals.size())},
-        {QStringLiteral("auto_accepted"), autoAccepted},
-        {QStringLiteral("candidates"), candidates},
-        {QStringLiteral("already_unified"), alreadyUnified},
-        {QStringLiteral("blocked"), blocked},
-        {QStringLiteral("failed"), failed},
-        {QStringLiteral("matches"), matchArray},
+    const Json summary{
+        {"ok", ok},
+        {"pairs_evaluated", pairsEvaluated},
+        {"matched_pairs", static_cast<int64_t>(proposals.size())},
+        {"auto_accepted", autoAccepted},
+        {"candidates", candidates},
+        {"already_unified", alreadyUnified},
+        {"blocked", blocked},
+        {"failed", failed},
+        {"matches", std::move(matchArray)},
     };
     if (json) {
-        std::printf("%s\n", QJsonDocument(summary).toJson(QJsonDocument::Compact).constData());
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(summary).c_str());
     } else {
         std::printf("identity match: evaluated=%d matched=%zu auto_accepted=%d candidates=%d already_unified=%d blocked=%d failed=%d\n",
             pairsEvaluated, proposals.size(), autoAccepted, candidates, alreadyUnified, blocked, failed);
@@ -544,25 +542,25 @@ int runListMatches(QStringList arguments, bool json)
     if (!links) {
         return printError(QString::fromStdString(links.error().detail), json);
     }
-    QJsonArray array;
+    Json array = Json::array();
     for (const auto &item : *links) {
-        array.append(QJsonObject{
-            {QStringLiteral("recording_a"), QString::fromStdString(item.recordingA)},
-            {QStringLiteral("recording_b"), QString::fromStdString(item.recordingB)},
-            {QStringLiteral("file_a"), QString::fromStdString(item.fileA)},
-            {QStringLiteral("file_b"), QString::fromStdString(item.fileB)},
-            {QStringLiteral("link"), QString::fromStdString(item.linkId)},
-            {QStringLiteral("evidence"), QString::fromStdString(item.evidenceId)},
-            {QStringLiteral("state"), QString::fromStdString(item.state)},
-            {QStringLiteral("rule"), QString::fromStdString(item.rule)},
-            {QStringLiteral("score"), static_cast<qint64>(item.score)},
-            {QStringLiteral("overlap_ms"), static_cast<qint64>(item.overlapMs)},
-            {QStringLiteral("offset_ms"), static_cast<qint64>(item.offsetMs)},
+        array.push_back(Json{
+            {"recording_a", item.recordingA},
+            {"recording_b", item.recordingB},
+            {"file_a", item.fileA},
+            {"file_b", item.fileB},
+            {"link", item.linkId},
+            {"evidence", item.evidenceId},
+            {"state", item.state},
+            {"rule", item.rule},
+            {"score", static_cast<int64_t>(item.score)},
+            {"overlap_ms", static_cast<int64_t>(item.overlapMs)},
+            {"offset_ms", static_cast<int64_t>(item.offsetMs)},
         });
     }
     if (json) {
-        const QJsonObject payload{{QStringLiteral("ok"), true}, {QStringLiteral("matches"), array}};
-        std::printf("%s\n", QJsonDocument(payload).toJson(QJsonDocument::Compact).constData());
+        const Json payload{{"ok", true}, {"matches", std::move(array)}};
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(payload).c_str());
     } else {
         for (const auto &item : *links) {
             std::printf("%s\t%s\t%s\tscore=%u\toverlap_ms=%llu\toffset_ms=%lld\t%s\n",
@@ -626,12 +624,12 @@ int runResolve(ResolveAudioMatch::Decision decision, QStringList arguments, bool
     const char *stateName = decision == ResolveAudioMatch::Decision::Accept ? "accepted"
         : decision == ResolveAudioMatch::Decision::Reject ? "rejected" : "retracted";
     if (json) {
-        const QJsonObject payload{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("state"), QString::fromLatin1(stateName)},
-            {QStringLiteral("link"), QString::fromStdString(linkId)},
+        const Json payload{
+            {"ok", true},
+            {"state", stateName},
+            {"link", linkId},
         };
-        std::printf("%s\n", QJsonDocument(payload).toJson(QJsonDocument::Compact).constData());
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(payload).c_str());
     } else {
         std::printf("identity %s: %s\n", stateName, linkId.c_str());
     }
@@ -677,12 +675,12 @@ int printCoreError(const CoreError &error, bool json)
 {
     const QString message = QString::fromStdString(error.detail);
     if (json) {
-        const QJsonObject payload{
-            {QStringLiteral("ok"), false},
-            {QStringLiteral("code"), QString::fromLatin1(coreErrorCodeName(error.code))},
-            {QStringLiteral("error"), message},
+        const Json payload{
+            {"ok", false},
+            {"code", coreErrorCodeName(error.code)},
+            {"error", error.detail},
         };
-        std::printf("%s\n", QJsonDocument(payload).toJson(QJsonDocument::Compact).constData());
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(payload).c_str());
     } else {
         std::fprintf(stderr, "muzaiten: %s (%s)\n", qPrintable(message), coreErrorCodeName(error.code));
     }
@@ -816,7 +814,7 @@ int runConvertExtensionObservations(QStringList arguments, bool json)
         }
         if (json) {
             const auto payload = extensionConversionReportJson(*report);
-            std::printf("%s\n", QJsonDocument(payload).toJson(QJsonDocument::Compact).constData());
+            std::printf("%s\n", muzaiten::native::dumpJsonSafe(payload).c_str());
         } else {
             const auto table = formatExtensionConversionTable(*report);
             std::fputs(table.c_str(), stdout);
@@ -890,28 +888,26 @@ int runConvertExtensionObservations(QStringList arguments, bool json)
         return printCoreError(CoreError{CoreErrorCode::Storage, "Missing extension observation conversion receipt"}, json);
     }
 
-    QJsonParseError parseError{};
-    const auto parsed = QJsonDocument::fromJson(
-        QByteArray::fromStdString(outcome->conversion->reportJson), &parseError);
-    QJsonObject reportObj = (parseError.error == QJsonParseError::NoError && parsed.isObject())
-        ? parsed.object()
-        : QJsonObject{};
+    const auto parsed = muzaiten::native::parseJson(outcome->conversion->reportJson);
+    Json reportObj = (parsed && parsed->is_object())
+        ? *parsed
+        : Json::object();
     const bool replayed = outcome->replayed;
     const bool changed = outcome->changed && !replayed;
-    reportObj.insert(QStringLiteral("ok"), true);
-    reportObj.insert(QStringLiteral("mode"), QStringLiteral("apply"));
-    reportObj.insert(QStringLiteral("replayed"), replayed);
-    reportObj.insert(QStringLiteral("changed"), changed);
-    reportObj.insert(QStringLiteral("plan_digest"), QString::fromStdString(outcome->conversion->planDigest));
-    reportObj.insert(QStringLiteral("frontier_before"), static_cast<qint64>(outcome->conversion->frontierBefore));
-    reportObj.insert(QStringLiteral("frontier_after"), static_cast<qint64>(outcome->conversion->frontierAfter));
-    reportObj.insert(QStringLiteral("planned_actions"), static_cast<qint64>(outcome->conversion->plannedActions));
-    if (!reportObj.contains(QStringLiteral("report_truncated"))) {
-        reportObj.insert(QStringLiteral("report_truncated"), false);
+    reportObj["ok"] = true;
+    reportObj["mode"] = "apply";
+    reportObj["replayed"] = replayed;
+    reportObj["changed"] = changed;
+    reportObj["plan_digest"] = outcome->conversion->planDigest;
+    reportObj["frontier_before"] = static_cast<int64_t>(outcome->conversion->frontierBefore);
+    reportObj["frontier_after"] = static_cast<int64_t>(outcome->conversion->frontierAfter);
+    reportObj["planned_actions"] = static_cast<int64_t>(outcome->conversion->plannedActions);
+    if (!reportObj.contains("report_truncated")) {
+        reportObj["report_truncated"] = false;
     }
 
     if (json) {
-        std::printf("%s\n", QJsonDocument(reportObj).toJson(QJsonDocument::Compact).constData());
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(reportObj).c_str());
     } else {
         std::printf("identity convert-extension-observations (apply): changed=%s replayed=%s frontier=%llu->%llu planned_actions=%llu plan_digest=%s\n",
             changed ? "true" : "false",

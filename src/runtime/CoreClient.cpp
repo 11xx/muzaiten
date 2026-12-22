@@ -371,7 +371,7 @@ CoreClient::CoreClient(RuntimeHost &host, QString actorId)
     forward(host.scanBusyChanged, &CoreClient::scanBusyChanged);
     forward(host.libraryChanged, &CoreClient::libraryChanged);
     forward(host.playlistsChanged, &CoreClient::playlistsChanged);
-    m_hostConns.push_back(host.queueSnapshotsChanged.connectScoped(alive, [this](QJsonObject snapshots) {
+    m_hostConns.push_back(host.queueSnapshotsChanged.connectScoped(alive, [this](muzaiten::native::Json snapshots) {
         const bool changed = !m_queueSnapshotsLoaded || m_queueSnapshots != snapshots;
         m_queueSnapshots = std::move(snapshots);
         m_queueSnapshotsLoaded = true;
@@ -459,8 +459,8 @@ void CoreClient::requestQueueSnapshots()
     m_queueSnapshotsRequested = false;
     m_queueSnapshotsRequestPending = true;
     query(m_alive.token(), [](AppCore &core) {
-        return core.queueSession() ? core.queueSession()->loadQueueSnapshotsRoot() : QJsonObject{};
-    }, [this](Async::Result<QJsonObject> result) {
+        return core.queueSession() ? core.queueSession()->loadQueueSnapshotsRoot() : muzaiten::native::Json::object();
+    }, [this](Async::Result<muzaiten::native::Json> result) {
         m_queueSnapshotsRequestPending = false;
         if (!result.ok() || !result.value) return;
         const bool changed = !m_queueSnapshotsLoaded || m_queueSnapshots != *result.value;
@@ -511,8 +511,8 @@ Async::RequestId CoreClient::post(CoreCommand command)
     return request;
 }
 
-Async::RequestId CoreClient::query(muzaiten::native::AliveToken context, std::function<QJsonObject(AppCore &)> work,
-                                   std::function<void(Async::Result<QJsonObject>)> done)
+Async::RequestId CoreClient::query(muzaiten::native::AliveToken context, std::function<muzaiten::native::Json(AppCore &)> work,
+                                   std::function<void(Async::Result<muzaiten::native::Json>)> done)
 {
     const auto request = ++m_nextRequest;
     const auto receiver = !context.isEmpty() ? std::move(context) : m_alive.token();
@@ -527,15 +527,15 @@ Async::RequestId CoreClient::query(muzaiten::native::AliveToken context, std::fu
 }
 Async::RequestId CoreClient::post(std::function<void(AppCore &)> work)
 {
-    return query(m_alive.token(), [work = std::move(work)](AppCore &core) { work(core); return QJsonObject{}; },
-                 [this](Async::Result<QJsonObject> reply) {
+    return query(m_alive.token(), [work = std::move(work)](AppCore &core) { work(core); return muzaiten::native::Json::object(); },
+                 [this](Async::Result<muzaiten::native::Json> reply) {
         commandFinished({reply.request, reply.revision, reply.status, reply.error});
     });
 }
 Async::RequestId CoreClient::barrier(muzaiten::native::AliveToken context, std::function<void()> done)
 {
-    return query(std::move(context), [](AppCore &) { return QJsonObject{}; },
-                 [done = std::move(done)](Async::Result<QJsonObject>) { if (done) done(); });
+    return query(std::move(context), [](AppCore &) { return muzaiten::native::Json::object(); },
+                 [done = std::move(done)](Async::Result<muzaiten::native::Json>) { if (done) done(); });
 }
 void CoreClient::sendCatalogue(QString route, quint64 serial, std::function<void(ExtensionHost &)> work)
 {
@@ -550,12 +550,12 @@ void CoreClient::sendCatalogue(QString route, quint64 serial, std::function<void
     });
 }
 void CoreClient::importPortable(muzaiten::native::AliveToken context, muzaiten::domain::ImportPortable command,
-    std::function<void(QJsonObject)> done)
+    std::function<void(muzaiten::native::Json)> done)
 {
     const auto interest = !context.isEmpty() ? std::move(context) : m_alive.token();
     auto *loop = m_loop;
     const auto alive = m_alive.token();
-    const auto finish = [loop, alive, interest, done = std::move(done)](QJsonObject result) {
+    const auto finish = [loop, alive, interest, done = std::move(done)](muzaiten::native::Json result) {
         if (!alive.alive() || !interest.alive()) return;
         muzaiten::native::postGuarded(*loop, alive, [interest, done, result = std::move(result)] {
             if (interest.alive() && done) done(result);
@@ -565,19 +565,19 @@ void CoreClient::importPortable(muzaiten::native::AliveToken context, muzaiten::
         core.importPortable(core.aliveToken(), std::move(command), [finish](auto result) {
             finish(result ? IpcSocket::portableReceipt(*result) : IpcSocket::portableError(result.error()));
         });
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
-        if (!result.ok()) finish({{QStringLiteral("error"), QStringLiteral("Portable import is unavailable")}});
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
+        if (!result.ok()) finish(muzaiten::native::Json{{"error", "Portable import is unavailable"}});
     });
 }
 
 void CoreClient::matchPortable(muzaiten::native::AliveToken context, muzaiten::domain::PortableMatch match,
-    std::function<void(QJsonObject)> done)
+    std::function<void(muzaiten::native::Json)> done)
 {
     const auto interest = !context.isEmpty() ? std::move(context) : m_alive.token();
     auto *loop = m_loop;
     const auto alive = m_alive.token();
-    const auto finish = [loop, alive, interest, done = std::move(done)](QJsonObject result) {
+    const auto finish = [loop, alive, interest, done = std::move(done)](muzaiten::native::Json result) {
         if (!alive.alive() || !interest.alive()) return;
         muzaiten::native::postGuarded(*loop, alive, [interest, done, result = std::move(result)] {
             if (interest.alive() && done) done(result);
@@ -585,19 +585,19 @@ void CoreClient::matchPortable(muzaiten::native::AliveToken context, muzaiten::d
     };
     query(interest, [match = std::move(match), finish](AppCore &core) mutable {
         core.matchPortable(core.aliveToken(), std::move(match), finish);
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
-        if (!result.ok()) finish({{QStringLiteral("error"), QStringLiteral("Portable match is unavailable")}});
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
+        if (!result.ok()) finish(muzaiten::native::Json{{"error", "Portable match is unavailable"}});
     });
 }
 
 void CoreClient::exportPortable(muzaiten::native::AliveToken context, muzaiten::domain::ExportPortable command,
-    std::function<void(QJsonObject)> done)
+    std::function<void(muzaiten::native::Json)> done)
 {
     const auto interest = !context.isEmpty() ? std::move(context) : m_alive.token();
     auto *loop = m_loop;
     const auto alive = m_alive.token();
-    const auto finish = [loop, alive, interest, done = std::move(done)](QJsonObject result) {
+    const auto finish = [loop, alive, interest, done = std::move(done)](muzaiten::native::Json result) {
         if (!alive.alive() || !interest.alive()) return;
         muzaiten::native::postGuarded(*loop, alive, [interest, done, result = std::move(result)] {
             if (interest.alive() && done) done(result);
@@ -605,9 +605,9 @@ void CoreClient::exportPortable(muzaiten::native::AliveToken context, muzaiten::
     };
     query(interest, [command = std::move(command), finish](AppCore &core) mutable {
         core.exportPortable(core.aliveToken(), std::move(command), finish);
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
-        if (!result.ok()) finish({{QStringLiteral("error"), QStringLiteral("Portable export is unavailable")}});
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
+        if (!result.ok()) finish(muzaiten::native::Json{{"error", "Portable export is unavailable"}});
     });
 }
 
@@ -626,8 +626,8 @@ void CoreClient::editGenreSettings(muzaiten::native::AliveToken context, muzaite
         core.editGenreSettings(std::move(edit), core.aliveToken(), [finish](auto result) {
             finish(result ? QString{} : QString::fromStdString(result.error().detail));
         });
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) finish(result.error.message);
     });
 }
@@ -649,8 +649,8 @@ void CoreClient::beginLibraryRootsUpdate(muzaiten::native::AliveToken context, s
     };
     query(m_alive.token(), [finish](AppCore &core) {
         core.beginLibraryRootsUpdate([finish] { finish(true); });
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) finish(false);
     });
 }
@@ -764,8 +764,8 @@ void CoreClient::editContentGroupPin(muzaiten::native::AliveToken context, qint6
             }
             finish(std::move(outcome));
         });
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
             Async::Result<bool> outcome;
             outcome.request = result.request;
@@ -823,15 +823,15 @@ void CoreClient::admitLocalFiles(muzaiten::native::AliveToken context, QStringLi
         };
         if (isCancelled()) {
             finish({{}, QStringLiteral("Cancelled")});
-            return QJsonObject{};
+            return muzaiten::native::Json::object();
         }
         core.admitLocalFiles(core.aliveToken(), std::move(paths),
             [finish, isCancelled](AppCore::LocalFileAdmissionResult result) mutable {
                 if (isCancelled()) return;
                 finish(std::move(result));
             }, isCancelled);
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
             finish({{}, result.error.message.isEmpty()
                 ? QStringLiteral("Runtime is unavailable") : result.error.message});
@@ -861,15 +861,15 @@ void CoreClient::admitExtensionTracks(muzaiten::native::AliveToken context, QVec
         };
         if (isCancelled()) {
             finish({{}, QStringLiteral("Cancelled")});
-            return QJsonObject{};
+            return muzaiten::native::Json::object();
         }
         core.admitExtensionTracks(core.aliveToken(), std::move(tracks),
             [finish, isCancelled](AppCore::LocalFileAdmissionResult result) mutable {
                 if (isCancelled()) return;
                 finish(std::move(result));
             }, isCancelled);
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
             finish({{}, result.error.message.isEmpty()
                 ? QStringLiteral("Runtime is unavailable") : result.error.message});
@@ -906,8 +906,8 @@ void CoreClient::admitCatalogue(muzaiten::native::AliveToken requester, Extensio
     };
     query(m_alive.token(), [interest, request = std::move(request), finish](AppCore &core) mutable {
         if (interest.alive()) core.extensionHost()->admitCatalogue(std::move(request), finish);
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok())
             finish(std::unexpected(CoreError{CoreErrorCode::Unopened, "Catalogue runtime is unavailable"}));
     });
@@ -939,13 +939,13 @@ void CoreClient::closeCatalogue(QString route)
     post([route](AppCore &core) { if (auto *host = core.extensionHost()) host->closeCatalogueRoute(route); });
 }
 void CoreClient::submitDirectCatalogueAction(muzaiten::native::AliveToken context, ExtensionCatalogue::DirectActionSelection selection,
-                                             std::function<void(QJsonObject)> reply)
+                                             std::function<void(muzaiten::native::Json)> reply)
 {
     const auto interest = !context.isEmpty() ? std::move(context) : m_alive.token();
     auto *loop = m_loop;
     const auto alive = m_alive.token();
     auto settled = std::make_shared<std::atomic_bool>(false);
-    const auto finish = [loop, alive, interest, settled, reply = std::move(reply)](QJsonObject res) {
+    const auto finish = [loop, alive, interest, settled, reply = std::move(reply)](muzaiten::native::Json res) {
         if (!alive.alive() || settled->exchange(true, std::memory_order_acq_rel)) return;
         muzaiten::native::postGuarded(*loop, alive, [interest, reply, res = std::move(res)]() mutable {
             if (interest.alive() && reply) reply(std::move(res));
@@ -953,11 +953,12 @@ void CoreClient::submitDirectCatalogueAction(muzaiten::native::AliveToken contex
     };
     query(interest, [selection = std::move(selection), finish](AppCore &core) mutable {
         core.submitDirectCatalogueAction(std::move(selection), finish);
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
-            finish({{QStringLiteral("error"), result.error.message.isEmpty()
-                ? QStringLiteral("Runtime is unavailable.") : result.error.message}});
+            const QString msg = result.error.message.isEmpty()
+                ? QStringLiteral("Runtime is unavailable.") : result.error.message;
+            finish(muzaiten::native::Json{{"error", msg.toStdString()}});
         }
     });
 }
@@ -979,8 +980,8 @@ void CoreClient::approveExtensionUpdate(muzaiten::native::AliveToken context, QS
             host->approveUpdate(id, optionalGrants, finish);
         else
             finish(false, QStringLiteral("Extension host is unavailable."));
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
             finish(false, result.error.message.isEmpty()
                 ? QStringLiteral("Runtime is unavailable.") : result.error.message);
@@ -1006,21 +1007,21 @@ void CoreClient::listExtensionAccounts(muzaiten::native::AliveToken context, QSt
             host->listAccounts(id, finish);
         else
             finish({0, 0, Async::Status::Failed, {}, {QStringLiteral("extension_unavailable"), QStringLiteral("Extension host is unavailable")}});
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
             finish({0, 0, result.status, {}, result.error});
         }
     });
 }
 void CoreClient::switchExtensionAccount(muzaiten::native::AliveToken context, QString id, QString accountId, QString label, QString handle,
-                                        std::function<void(Async::Result<QJsonObject>)> done)
+                                        std::function<void(Async::Result<muzaiten::native::Json>)> done)
 {
     const auto interest = !context.isEmpty() ? std::move(context) : m_alive.token();
     auto *loop = m_loop;
     const auto alive = m_alive.token();
     auto settled = std::make_shared<std::atomic_bool>(false);
-    const auto finish = [loop, alive, interest, settled, done = std::move(done)](Async::Result<QJsonObject> res) {
+    const auto finish = [loop, alive, interest, settled, done = std::move(done)](Async::Result<muzaiten::native::Json> res) {
         if (!alive.alive() || settled->exchange(true, std::memory_order_acq_rel)) return;
         muzaiten::native::postGuarded(*loop, alive, [interest, done, res = std::move(res)]() mutable {
             if (interest.alive() && done) done(std::move(res));
@@ -1032,8 +1033,8 @@ void CoreClient::switchExtensionAccount(muzaiten::native::AliveToken context, QS
             host->switchAccount(id, accountId, label, handle, finish);
         else
             finish({0, 0, Async::Status::Failed, {}, {QStringLiteral("extension_unavailable"), QStringLiteral("Extension host is unavailable")}});
-        return QJsonObject{};
-    }, [finish](Async::Result<QJsonObject> result) {
+        return muzaiten::native::Json::object();
+    }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) finish(result);
     });
 }

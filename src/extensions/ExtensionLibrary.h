@@ -6,9 +6,9 @@
 #include "extensions/ExtensionTypes.h"
 #include "extensions/ServiceRouting.h"
 
+#include "native/Json.h"
+
 #include <QByteArray>
-#include <QJsonArray>
-#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -60,7 +60,7 @@ struct ReadRequest {
 
 struct ReadResponse {
     quint64 revision = 0;
-    QJsonArray items;
+    muzaiten::native::Json items = muzaiten::native::Json::array();
     bool hasMore = false;
     ReadPosition next;
 };
@@ -72,7 +72,7 @@ struct ParsedCommand {
     bool playNext = false;
 };
 
-std::expected<ReadRequest, QString> parseReadRequest(const QJsonObject &params, bool allowFileLocators);
+std::expected<ReadRequest, QString> parseReadRequest(const muzaiten::native::Json &params, bool allowFileLocators);
 
 std::expected<ReadResponse, QString> executeRead(const muzaiten::domain::CorePath &corePath,
                                                  const QString &extensionId,
@@ -87,13 +87,13 @@ std::expected<ReadResponse, QString> executeRead(const muzaiten::domain::CorePat
 
 std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensionId,
                                                           const QString &connectionId,
-                                                          const QJsonObject &params,
+                                                          const muzaiten::native::Json &params,
                                                           const QStringList &allowedServices = {});
 
 QString mapCoreError(const muzaiten::domain::CoreError &error);
 
-QJsonObject formatCommandReply(const ParsedCommand &parsed,
-                               const muzaiten::domain::CoreCommandOutcome &outcome,
-                               const std::optional<ExtensionConnectionRef> &connection);
+muzaiten::native::Json formatCommandReply(const ParsedCommand &parsed,
+                                          const muzaiten::domain::CoreCommandOutcome &outcome,
+                                          const std::optional<ExtensionConnectionRef> &connection);
 
 } // namespace ExtensionLibrary

@@ -2,6 +2,7 @@
 // track. A pick prepared ahead of a track boundary is the one that plays, and
 // a pick that never plays leaves no history event and no constraint state.
 #include <sstream>
+#include <any>
 #define private public
 #include "app/AppCore.h"
 #include "player/PlayerCore.h"
@@ -104,10 +105,7 @@ QStringList historyPaths(RuntimeFixture &runtime)
 
 QStringList usedPaths(AppCore &core)
 {
-    QStringList paths;
-    for (const QJsonValue &value : core.m_radioSession->constraintState().value(QStringLiteral("usedPaths")).toArray()) {
-        paths.push_back(value.toString());
-    }
+    QStringList paths = muzaiten::jsonqt::qstrList(core.m_radioSession->constraintState(), "usedPaths");
     paths.sort();
     return paths;
 }
@@ -502,9 +500,8 @@ private slots:
             seedCandidate, /*exploration0To100=*/0, kNowSecs, &m_rng);
         // Pre-populate album count to 1 so consuming an album slot on the missing
         // candidate would hit kAlbumCap (2) and block the same-album fallback.
-        QJsonObject preState = pinnedSession->constraintState();
-        preState.insert(QStringLiteral("albumGroupCounts"),
-                        QJsonObject{{QStringLiteral("album:shared-pinned"), 1}});
+        muzaiten::native::Json preState = pinnedSession->constraintState();
+        preState["albumGroupCounts"] = muzaiten::native::Json{{"album:shared-pinned", 1}};
         pinnedSession->restoreConstraintState(preState);
         m_core->m_radioSession = std::move(pinnedSession);
         m_core->m_radioSessionKind = QStringLiteral("seeded");
@@ -521,17 +518,14 @@ private slots:
         QCOMPARE(pathsOf(m_core->player()->queue(), 1), QStringList{playable.track.path});
         QCOMPARE(m_core->player()->currentTrack().path, playable.track.path);
 
-        const QJsonObject stateAfter = m_core->m_radioSession->constraintState();
+        const muzaiten::native::Json stateAfter = m_core->m_radioSession->constraintState();
         QVERIFY(!usedPaths(*m_core).contains(missing.track.path));
         QVERIFY(usedPaths(*m_core).contains(playable.track.path));
-        QStringList usedKeys;
-        for (const QJsonValue &v : stateAfter.value(QStringLiteral("usedSongKeys")).toArray()) {
-            usedKeys.push_back(v.toString());
-        }
+        const QStringList usedKeys = muzaiten::jsonqt::qstrList(stateAfter, "usedSongKeys");
         QVERIFY(!usedKeys.contains(missing.candidate.songKey));
         QVERIFY(usedKeys.contains(playable.candidate.songKey));
-        QCOMPARE(stateAfter.value(QStringLiteral("albumGroupCounts")).toObject()
-                     .value(QStringLiteral("album:shared-pinned")).toInt(), 2);
+        QCOMPARE(muzaiten::jsonqt::intField(muzaiten::jsonqt::fieldObject(stateAfter, "albumGroupCounts"),
+                     "album:shared-pinned"), 2);
         QVERIFY(m_core->m_radioSession->reasonFor(missing.track.path).isEmpty());
 
         // When every candidate fails to resolve, proposeRadioPicks must not
@@ -556,7 +550,7 @@ private slots:
         m_core->installRadioProvider(/*markPicksAsRadio=*/true);
         m_core->player()->playAt(0);
 
-        const QJsonObject beforeEmpty = m_core->m_radioSession->constraintState();
+        const muzaiten::native::Json beforeEmpty = m_core->m_radioSession->constraintState();
         emit m_playback->finished();
         QCOMPARE(pathsOf(m_core->player()->queue()), QStringList{m_seed.path});
         QCOMPARE(m_core->m_radioSession->constraintState(), beforeEmpty);

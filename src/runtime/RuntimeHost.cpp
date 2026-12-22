@@ -1677,12 +1677,12 @@ void RuntimeHost::enqueuePlaylist(muzaiten::native::AliveToken context, std::str
 }
 
 void RuntimeHost::enqueueWork(Async::RequestId request, muzaiten::native::AliveToken context,
-    std::function<QJsonObject(AppCore &)> work, std::function<void(Async::Result<QJsonObject>)> done)
+    std::function<muzaiten::native::Json(AppCore &)> work, std::function<void(Async::Result<muzaiten::native::Json>)> done)
 {
     auto *callerLoop = &muzaiten::native::EventLoop::requireCurrent();
     const auto receiver = !context.isEmpty() ? std::move(context) : m_alive.token();
     const auto state = m_state;
-    const auto finish = [callerLoop, receiver, done = std::move(done)](Async::Result<QJsonObject> result) {
+    const auto finish = [callerLoop, receiver, done = std::move(done)](Async::Result<muzaiten::native::Json> result) {
         if (!receiver.alive() || !done) return;
         muzaiten::native::postGuarded(*callerLoop, receiver, [done, result = std::move(result)]() mutable {
             done(std::move(result));
@@ -1700,7 +1700,7 @@ void RuntimeHost::enqueueWork(Async::RequestId request, muzaiten::native::AliveT
                     {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
                 return;
             }
-            Async::Result<QJsonObject> result;
+            Async::Result<muzaiten::native::Json> result;
             result.request = request;
             result.revision = state->publisher->queueRevision();
             try {

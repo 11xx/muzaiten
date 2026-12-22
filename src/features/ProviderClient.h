@@ -1,6 +1,7 @@
 #pragma once
 
-#include <QJsonObject>
+#include "native/Json.h"
+
 #include <QString>
 
 #include <functional>
@@ -11,12 +12,12 @@ namespace FeatureProvider {
 struct Resolved {
     QString path;
     QString source;
-    QJsonObject capabilities;
+    muzaiten::native::Json capabilities = muzaiten::native::Json::object();
 };
 
 struct Invocation {
     int exitCode = 4;
-    QJsonObject result;
+    muzaiten::native::Json result = muzaiten::native::Json::object();
     QString errorCode;
     QString errorMessage;
 };
@@ -31,7 +32,7 @@ std::optional<Resolved> resolveTrusted(const QString &explicitPath, const QStrin
 
 Invocation invoke(const QString &path,
                   const QString &operation,
-                  const QJsonObject &parameters,
+                  const muzaiten::native::Json &parameters,
                   bool relayJsonl,
                   const std::function<bool()> &canceled,
                   int operationTimeoutMs = 5'000,

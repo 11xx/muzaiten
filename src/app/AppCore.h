@@ -6,6 +6,7 @@
 #include "core/ScanRoot.h"
 #include "core/Track.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Signal.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/PortableCommands.h"
@@ -23,7 +24,6 @@
 #include "scrobble/ScrobbleSessions.h"
 
 #include <QHash>
-#include <QJsonObject>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -161,9 +161,9 @@ public:
     ListenTracker       *listenTracker() const;
     PlayEventRecorder   *playEventRecorder() const;
     MprisService        *mpris() const;
-    void matchPortable(muzaiten::native::AliveToken requester, muzaiten::domain::PortableMatch match, std::function<void(QJsonObject)> reply);
+    void matchPortable(muzaiten::native::AliveToken requester, muzaiten::domain::PortableMatch match, std::function<void(muzaiten::native::Json)> reply);
     void exportPortable(muzaiten::native::AliveToken requester, muzaiten::domain::ExportPortable command,
-        std::function<void(QJsonObject)> reply);
+        std::function<void(muzaiten::native::Json)> reply);
     void importPortable(muzaiten::native::AliveToken requester, muzaiten::domain::ImportPortable command,
         std::function<void(muzaiten::domain::CoreResult<muzaiten::domain::PortableImportOutcome>)> reply);
     IpcServer           *ipc() const;
@@ -191,7 +191,7 @@ public:
     void setIpcDedupBounds(int maxActors, qsizetype maxTotalBytes);
     IpcDedupStats ipcDedupStats() const;
     quint64 ipcEffectWatermark() const { return m_ipcEffectWatermark; }
-    QJsonObject ipcDiagnosticStatus() const;
+    muzaiten::native::Json ipcDiagnosticStatus() const;
     // Resolves the direct output card by identity for playback and output policy.
     DirectDeviceResolver *directDevices() const { return m_directDevices; }
     const PlaybackProfile &activePlaybackProfile() const { return m_activePlaybackProfile; }
@@ -362,15 +362,15 @@ public:
     static std::optional<PlayIntent> parsePlayIntent(const QString &value);
     QString queuePlayItemsMode() const;
     QString queuePlayCollectionsMode() const;
-    QJsonObject queuePlayConfigJson() const;
+    muzaiten::native::Json queuePlayConfigJson() const;
     QueuePlacement resolvePlayPlacement(PlayItemClass itemClass, PlayIntent intent, bool singleTrack) const;
 
     QString databasePath() const;
-    void submitCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
-                               std::function<void(QJsonObject)> reply,
+    void submitCatalogueAction(ExtensionCatalogue::ActionSelection selection, muzaiten::native::Json input,
+                               std::function<void(muzaiten::native::Json)> reply,
                                PlayIntent intent = PlayIntent::Default);
     void submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelection selection,
-                                     std::function<void(QJsonObject)> reply, QString observedRevision = {},
+                                     std::function<void(muzaiten::native::Json)> reply, QString observedRevision = {},
                                      PlayIntent intent = PlayIntent::Default);
     void requestMoreDynamicQueueTracks();
     bool dynamicQueueHasMore() const;
@@ -384,7 +384,7 @@ public:
     QString queueAutoplayPreference() const { return m_queueAutoplaySourcePref; }
     QString queueAutoplayLabel() const;
     QString queueAutoplayReason() const;
-    QJsonArray queueAutoplaySourcesJson() const;
+    muzaiten::native::Json queueAutoplaySourcesJson() const;
     QString queueAutoplayRun() const;
     int queueGeneratedStartIndex() const;
     void setQueueAutoplay(bool enabled);
@@ -565,11 +565,11 @@ private:
     void updateMprisCapabilities();
     void updateRecoveryBulkActivity();
     void notifyScrobblersTrackStarted(const Track &track);
-    QJsonObject submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play = false,
-                                  int replaceStartIndex = 0, const QString &actorId = {});
+    muzaiten::native::Json submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play = false,
+                                             int replaceStartIndex = 0, const QString &actorId = {});
     QVector<Track> portableTracks(const QString &kind, const QString &id) const;
     Track ipcPathTrack(const RadioSources &sources, const QString &path) const;
-    QString queuePrecondition(const QJsonObject &args) const;
+    QString queuePrecondition(const muzaiten::native::Json &args) const;
     struct ExtensionAdmission {
         Track track;
         std::optional<ExtensionTrackOwnerKey> owner;
@@ -577,18 +577,18 @@ private:
     };
     std::expected<ExtensionAdmission, QString> prepareExtensionAdmission(Track track);
     void patchAdmittedExtensionTrack(const ExtensionAdmission &admission);
-    using AnnotationReply = std::function<void(QJsonObject)>;
+    using AnnotationReply = std::function<void(muzaiten::native::Json)>;
     void editPortableAnnotation(const Track &track, QString recording, const QString &preference,
                                 int rating, AnnotationReply reply, std::optional<muzaiten::QueueRevision::Fence> queueRevision = {});
-    QJsonObject handlePortableIpc(const QString &command, const QJsonObject &args);
+    muzaiten::native::Json handlePortableIpc(const QString &command, const muzaiten::native::Json &args);
     std::shared_ptr<muzaiten::native::ScopedTempDir> m_portableTransfer;
     std::weak_ptr<muzaiten::native::ScopedTempDir> m_portableActive;
     quint64 m_portableRequester = 0;
     muzaiten::native::ScopedConnection m_portableDisconnectConn;
     int m_portableAncestors = 0;
-    QJsonObject handleIpcCommand(const QString &command, const QJsonObject &args);
-    QJsonObject dispatchIpcCommand(const QString &command, const QJsonObject &args,
-                                   const QString &effectiveActor, quint64 effectiveCommandId);
+    muzaiten::native::Json handleIpcCommand(const QString &command, const muzaiten::native::Json &args);
+    muzaiten::native::Json dispatchIpcCommand(const QString &command, const muzaiten::native::Json &args,
+                                              const QString &effectiveActor, quint64 effectiveCommandId);
     struct QueueSliceSpec {
         int totalCount = 0;
         int offset = 0;
@@ -596,13 +596,13 @@ private:
         bool sliced = false;
         bool hasMore = false;
     };
-    QJsonObject ipcStatus() const;
+    muzaiten::native::Json ipcStatus() const;
     bool queueIsPlaylistSourced() const;
-    QJsonObject ipcActiveJobsJson() const;
-    QJsonObject ipcRuntimeInfo() const;
-    QJsonObject ipcPromptJson() const;
-    QJsonArray ipcQueueArray() const;
-    QJsonArray ipcQueueSlice(const QJsonObject &args, bool defaultSliced, QueueSliceSpec &spec) const;
+    muzaiten::native::Json ipcActiveJobsJson() const;
+    muzaiten::native::Json ipcRuntimeInfo() const;
+    muzaiten::native::Json ipcPromptJson() const;
+    muzaiten::native::Json ipcQueueArray() const;
+    muzaiten::native::Json ipcQueueSlice(const muzaiten::native::Json &args, bool defaultSliced, QueueSliceSpec &spec) const;
     QHash<QString, QString> corePreferencesForTracks(const QVector<Track> &tracks, int offset = 0, int end = -1) const;
     void publishIpcCoveringDelta(const QString &domain, const QStringList &changedKeys,
                                  const QString &actorId = {}, quint64 commandId = 0);
@@ -772,7 +772,7 @@ private:
     void recordSelectedListen(const Track &track, qint64 startedAt, const QStringList &owed,
         std::function<void()> accepted);
     void historyFailed(const QString &error);
-    bool recordSelectedHistoryEvent(std::string kind, const QJsonObject &body);
+    bool recordSelectedHistoryEvent(std::string kind, const muzaiten::native::Json &body);
     std::string resolveExtensionFlagRecording(const muzaiten::domain::CoreStore &core,
                                             const ServiceRoutingTable &routing,
                                             const TrackFlagEdit &edit) const;
@@ -786,15 +786,15 @@ private:
     void requestQueueContinuation(bool automatic);
     void requestLocalRecommendations(const Track &seed, quint64 request);
     void requestServiceRecommendations(const Track &seed, quint64 request);
-    QJsonObject startServiceRadioQueue(const ExtensionCatalogue::Session &session, const Track &seed,
-                                       const ExtensionRadioPage &page, const QString &actor);
+    muzaiten::native::Json startServiceRadioQueue(const ExtensionCatalogue::Session &session, const Track &seed,
+                                                  const ExtensionRadioPage &page, const QString &actor);
     void startRadioAutoplay();
     void endRadioAutoplay();
     bool automaticAdvanceAllowed() const;
     bool acceptQueueRequest(quint64 request) const;
     void finishQueueRequest(quint64 request);
     QStringList appendContinuation(QVector<Track> tracks, bool generated, int insertAt = -1);
-    static QJsonObject catalogueObservation(const ExtensionCatalogue::Result &result);
+    static muzaiten::native::Json catalogueObservation(const ExtensionCatalogue::Result &result);
     int intendedAppendRow() const;
     int appendIntendedTracks(const QVector<Track> &tracks, const QString &actor = {});
     void requestCataloguePage(quint64 request);
@@ -884,10 +884,10 @@ private:
         QString tail;
         bool retryManually = false;
     };
-    QJsonObject installServiceRadio(QVector<Track> tracks, QString seedPath,
-                                    const ExtensionCatalogue::Session &session,
-                                    std::optional<DynamicQueueContinuation> cursor,
-                                    const QString &actor = {});
+    muzaiten::native::Json installServiceRadio(QVector<Track> tracks, QString seedPath,
+                                               const ExtensionCatalogue::Session &session,
+                                               std::optional<DynamicQueueContinuation> cursor,
+                                               const QString &actor = {});
     struct AutoplayResolution {
         bool canGenerate = false;
         bool continueServiceRadio = false;
@@ -1027,7 +1027,7 @@ private:
     RuntimeIpcV2     *m_runtimeIpcV2 = nullptr;
     QString           m_ipcStateDir;
     std::atomic<bool> m_startupComplete{false};
-    QVector<std::function<void(const QJsonObject &)>> m_pendingShutdownReplies;
+    QVector<std::function<void(const muzaiten::native::Json &)>> m_pendingShutdownReplies;
     bool              m_ipcWired = false;
     QString           m_ipcStoreGeneration;
     quint64           m_ipcIncarnation = 1;
@@ -1043,7 +1043,7 @@ private:
     quint64           m_ipcActiveCommandId = 0;
     QString           m_ipcActiveActorId;
     QString           m_ipcMintedPlayInstanceId;
-    std::function<QJsonObject(QJsonObject)> m_ipcDeferredFinalizer;
+    std::function<muzaiten::native::Json(muzaiten::native::Json)> m_ipcDeferredFinalizer;
     struct IpcDedupGlobalRef {
         QString dedupKey;
         quint64 commandId = 0;
@@ -1054,7 +1054,7 @@ private:
         QByteArray payloadHash;
         qint64 recordedAtMs = 0;
         qsizetype estimatedBytes = 0;
-        QJsonObject reply;
+        muzaiten::native::Json reply = muzaiten::native::Json::object();
         std::list<IpcDedupGlobalRef>::iterator globalIt;
     };
     struct IpcActorDedupWindow {

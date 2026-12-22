@@ -8,6 +8,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include "NativeSignalSpy.h"
@@ -899,17 +900,17 @@ void PlaybackSourceBreakerTest::authExpiredStopsImmediatelyAndRefreshesRouting()
     ExtensionHost host(paths, settings);
     QVERIFY(QTest::qWaitFor([&] {
         return !host.extensions().isEmpty()
-            && host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+            && muzaiten::jsonqt::boolField(host.handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_ready");
     }, 5000));
     QVERIFY2(host.setEnabled(u"example.breaker"_s, true, false, {u"connections"_s}),
              qPrintable(host.lastError()));
-    QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, u"example.breaker"_s}}).value(u"ok"_s).toBool());
+    QVERIFY(muzaiten::jsonqt::boolField(host.handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", "example.breaker"}}), "ok"));
     QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId(u"example.breaker"_s).isEmpty(); }, 5000));
     const QString connId = host.activeConnectionId(u"example.breaker"_s);
 
     // Switch helper to return auth_expired on media.resolve.
     bool ctrlDone = false;
-    host.invokeAction(u"example.breaker"_s, u"ctrl"_s, {{u"cmd"_s, u"mode:auth_expired"_s}},
+    host.invokeAction(u"example.breaker"_s, u"ctrl"_s, muzaiten::native::Json{{"cmd", "mode:auth_expired"}},
                       [&](auto) { ctrlDone = true; });
     QVERIFY(QTest::qWaitFor([&] { return ctrlDone; }, 5000));
 
@@ -973,13 +974,13 @@ void PlaybackSourceBreakerTest::wireReasonWordingRetryAfterAndDiagnosticsFidelit
     auto setMode = [&](const QString &mode) {
         bool done = false;
         proc.request(1, u"actions.invoke"_s,
-                     {{u"action"_s, u"ctrl"_s}, {u"input"_s, QJsonObject{{u"cmd"_s, u"mode:"_s + mode}}}},
+                     muzaiten::native::Json{{"action", "ctrl"}, {"input", muzaiten::native::Json{{"cmd", muzaiten::jsonqt::jstr(u"mode:"_s + mode)}}}},
                      2000, [&](auto) { done = true; });
         return QTest::qWaitFor([&] { return done; }, 5000);
     };
-    auto resolveOnce = [&]() -> std::optional<Async::Result<QJsonObject>> {
-        std::optional<Async::Result<QJsonObject>> out;
-        proc.request(2, u"media.resolve"_s, {{u"item"_s, u"trk-1"_s}, {u"purpose"_s, u"play"_s}},
+    auto resolveOnce = [&]() -> std::optional<Async::Result<muzaiten::native::Json>> {
+        std::optional<Async::Result<muzaiten::native::Json>> out;
+        proc.request(2, u"media.resolve"_s, muzaiten::native::Json{{"item", "trk-1"}, {"purpose", "play"}},
                      2000, [&](auto r) { out = std::move(r); });
         if (!QTest::qWaitFor([&] { return out.has_value(); }, 5000)) return std::nullopt;
         return out;
@@ -1075,17 +1076,17 @@ void PlaybackSourceBreakerTest::mediaResolveReadinessTripsAndRecoversEndToEnd()
     ExtensionHost host(paths, settings);
     QVERIFY(QTest::qWaitFor([&] {
         return !host.extensions().isEmpty()
-            && host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+            && muzaiten::jsonqt::boolField(host.handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_ready");
     }, 5000));
     QVERIFY2(host.setEnabled(u"example.breaker"_s, true, false, {u"connections"_s}),
              qPrintable(host.lastError()));
-    QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, u"example.breaker"_s}}).value(u"ok"_s).toBool());
+    QVERIFY(muzaiten::jsonqt::boolField(host.handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", "example.breaker"}}), "ok"));
     QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId(u"example.breaker"_s).isEmpty(); }, 5000));
     const QString connId = host.activeConnectionId(u"example.breaker"_s);
 
     auto sendCtrl = [&](const QString &cmd) {
         bool done = false;
-        host.invokeAction(u"example.breaker"_s, u"ctrl"_s, {{u"cmd"_s, cmd}}, [&](auto) { done = true; });
+        host.invokeAction(u"example.breaker"_s, u"ctrl"_s, muzaiten::native::Json{{"cmd", muzaiten::jsonqt::jstr(cmd)}}, [&](auto) { done = true; });
         return QTest::qWaitFor([&] { return done; }, 5000);
     };
 

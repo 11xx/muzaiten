@@ -9,10 +9,12 @@
 #include "musicdata/ReaderRules.h"
 #include "runtime/ObservedPlaylists.h"
 
+#include "core/JsonQt.h"
+#include "native/Json.h"
+
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QFile>
-#include <QJsonDocument>
 #include <QTemporaryDir>
 
 #include <sqlite3.h>
@@ -20,33 +22,43 @@
 
 namespace {
 using namespace Qt::StringLiterals;
-using Object = QJsonObject;
-using Array = QJsonArray;
+using Object = muzaiten::native::Json;
+using Array = muzaiten::native::Json;
 namespace md = muzaiten::musicdata;
+namespace jsonqt = muzaiten::jsonqt;
+
+bool arrayContains(const Array &arr, std::string_view value)
+{
+    if (!arr.is_array()) return false;
+    for (const auto &item : arr) {
+        if (item.is_string() && item.get_ref<const std::string &>() == value) return true;
+    }
+    return false;
+}
 
 Object track(QString occurrence)
 {
-    return {{"kind", "track"}, {"title", "A"}, {"artist", "Artist"}, {"release", Object{{"title", "Album"}}},
-            {"duration_ms", 105000}, {"occurrence_key", occurrence}, {"playable", "playable"},
-            {"source", Object{{"service", "music"}, {"item", "track"}, {"key", "T"}}},
-            {"artwork", Object{{"handle", "temporary"}}}, {"delivering_key", "temporary"}};
+    return Object{{"kind", "track"}, {"title", "A"}, {"artist", "Artist"}, {"release", Object{{"title", "Album"}}},
+                  {"duration_ms", 105000}, {"occurrence_key", jsonqt::jstr(occurrence)}, {"playable", "playable"},
+                  {"source", Object{{"service", "music"}, {"item", "track"}, {"key", "T"}}},
+                  {"artwork", Object{{"handle", "temporary"}}}, {"delivering_key", "temporary"}};
 }
 
 Object detail(Array items, int total, bool more = false, QString account = u"one"_s, int generation = 3)
 {
-    return {{"kind", "item"}, {"collection_kind", "finite"}, {"ordering", "newest-first"},
-            {"account_pin", account},
-            {"session", Object{{"extension_id", "extension"}, {"connection_id", "conn-" + account},
-                               {"connection_generation", generation}, {"process_generation", 42}}},
-            {"item", Object{{"kind", "playlist"}, {"title", "My playlist"},
-                             {"source", Object{{"service", "music"}, {"item", "playlist"}, {"key", "P"}}}}},
-            {"items", items}, {"total_count", total}, {"has_more", more},
-            {"next_cursor", more ? "temporary" : ""}};
+    return Object{{"kind", "item"}, {"collection_kind", "finite"}, {"ordering", "newest-first"},
+                  {"account_pin", jsonqt::jstr(account)},
+                  {"session", Object{{"extension_id", "extension"}, {"connection_id", jsonqt::jstr("conn-" + account)},
+                                     {"connection_generation", generation}, {"process_generation", 42}}},
+                  {"item", Object{{"kind", "playlist"}, {"title", "My playlist"},
+                                  {"source", Object{{"service", "music"}, {"item", "playlist"}, {"key", "P"}}}}},
+                  {"items", std::move(items)}, {"total_count", total}, {"has_more", more},
+                  {"next_cursor", more ? "temporary" : ""}};
 }
 
 std::vector<md::Value> records(const Object &output)
 {
-    auto bytes = QByteArray::fromBase64(output["mzt_base64"].toString().toLatin1());
+    auto bytes = QByteArray::fromBase64(jsonqt::qstr(output, "mzt_base64").toLatin1());
     std::istringstream stream(bytes.toStdString());
     if (md::readDocument(stream).carrier != md::Carrier::Mzt) return {};
     stream.clear();
@@ -208,30 +220,30 @@ void verifyArtwork()
 
     auto row = [](QString key, QString scope) {
         auto item = track(key);
-        item["source"] = Object{{"service", "music"}, {"item", "track"}, {"key", "T"}, {"scope", scope}};
+        item["source"] = Object{{"service", "music"}, {"item", "track"}, {"key", "T"}, {"scope", jsonqt::jstr(scope)}};
         return item;
     };
     auto a = row("first", "public"), b = row("second", "public"), c = row("third", "account");
     auto unheld = row("hint", "public"), provisional = row("staged", "public");
     unheld["source"] = Object{{"service", "music"}, {"item", "track"}, {"key", "other"}, {"scope", "public"}};
-    unheld["recording_id"] = QString::fromStdString(rec);
+    unheld["recording_id"] = rec;
     provisional["artwork"] = Object{{"provisional", true}, {"ref", "https://example.invalid/secret"}};
     ObservedPlaylists store(profile);
     QString error;
-    const auto observed = store.observe(detail({a,b,c,unheld,provisional}, 5), &error);
-    const auto id = observed["id"].toString(), revision = observed["revision"].toString();
+    const auto observed = store.observe(detail(Array::array({a, b, c, unheld, provisional}), 5), &error);
+    const auto id = jsonqt::qstr(observed, "id"), revision = jsonqt::qstr(observed, "revision");
     const auto out = store.exportMzt(id, revision, &error);
-    check(!out.isEmpty(), error);
+    check(!out.empty(), error);
     const auto doc = records(out);
-    const auto coverage = out["coverage"].toObject();
-    check(coverage["matched"] == 3 && coverage["unbound"] == 1 && coverage["excluded"] == 1
-        && coverage["pdq"] == 3 && coverage["palette"] == 3 && coverage["placeholder"] == 3,
-        QString::fromUtf8(QJsonDocument(coverage).toJson()));
+    const auto coverage = jsonqt::fieldObject(out, "coverage");
+    check(jsonqt::intField(coverage, "matched") == 3 && jsonqt::intField(coverage, "unbound") == 1 && jsonqt::intField(coverage, "excluded") == 1
+        && jsonqt::intField(coverage, "pdq") == 3 && jsonqt::intField(coverage, "palette") == 3 && jsonqt::intField(coverage, "placeholder") == 3,
+        jsonqt::toJsonQString(coverage));
     check(nth(doc, "artwork") && !nth(doc, "artwork", 1) && nth(doc, "evidence", 1)
         && !nth(doc, "evidence", 2) && nth(doc, "link") && !nth(doc, "link", 1), "Wrong artwork closure");
     for (int i = 0; i < 5; ++i) {
         const auto *place = nth(doc, "occurrence", i);
-        check(place && textMember(*place, "id") == observed["items"].toArray().at(i).toObject()["occurrence_id"].toString().toStdString()
+        check(place && textMember(*place, "id") == jsonqt::qstr(jsonqt::fieldArray(observed, "items").at(static_cast<size_t>(i)), "occurrence_id").toStdString()
               && textMember(*place, "status") == (i < 3 ? "resolved" : "unresolved")
               && textMember(*place, "bound_to") == (i < 2 ? pub : i == 2 ? priv : ""), "Wrong occurrence linkage");
     }
@@ -260,47 +272,47 @@ void verifyArtwork()
     }
 
     const auto shared = store.exportMzt(id, revision, &error, true, true);
-    check(!shared.isEmpty(), error);
+    check(!shared.empty(), error);
     const auto portable = records(shared);
     check(nth(portable, "evidence") && !nth(portable, "evidence", 1)
         && textMember(*nth(portable, "evidence"), "id") == publicEvidence && nth(portable, "link")
         && !nth(portable, "binding"), "Share leaked private evidence or dropped catalogue image");
-    const auto bytes = QByteArray::fromBase64(shared["mzt_base64"].toString().toLatin1());
+    const auto bytes = QByteArray::fromBase64(jsonqt::qstr(shared, "mzt_base64").toLatin1());
     check(!bytes.contains("private-image-key") && !bytes.contains("secret") && !bytes.contains("artwork_receipt")
         && !bytes.contains("conn-one"), "Disallowed source");
     const auto plain = store.exportMzt(id, revision, &error, true);
-    check(!plain.isEmpty() && !nth(records(plain), "artwork"), error);
-    const auto other = store.observe(detail({c}, 1, false, "another"), &error);
-    check(store.exportMzt(other["id"].toString())["coverage"].toObject()["unbound"] == 1, "Cross-account artwork");
+    check(!plain.empty() && !nth(records(plain), "artwork"), error);
+    const auto other = store.observe(detail(Array::array({c}), 1, false, "another"), &error);
+    check(jsonqt::intField(jsonqt::fieldObject(store.exportMzt(jsonqt::qstr(other, "id")), "coverage"), "unbound") == 1, "Cross-account artwork");
     const auto pending = row("pending", "public");
     auto pinned = pending;
-    pinned["artwork"] = Object{{"sha256", QString("02").repeated(32)}};
-    const auto later = store.observe(detail({pinned}, 1), &error);
-    const auto pendingRevision = later["revision"].toString();
-    check(store.exportMzt(id, pendingRevision)["coverage"].toObject()["pending"] == 1, "Unpinned replacement");
+    pinned["artwork"] = Object{{"sha256", jsonqt::jstr(QString("02").repeated(32))}};
+    const auto later = store.observe(detail(Array::array({pinned}), 1), &error);
+    const auto pendingRevision = jsonqt::qstr(later, "revision");
+    check(jsonqt::intField(jsonqt::fieldObject(store.exportMzt(id, pendingRevision), "coverage"), "pending") == 1, "Unpinned replacement");
     const auto art2 = mint("artwork");
     seed(RecordKind::Artwork, idBody(art2));
     image(art2, pub, 2, false);
     link(rec, "depicted-by", art2);
     const auto unsignedFile = store.exportMzt(id, pendingRevision, &error);
-    check(unsignedFile["coverage"].toObject()["pending"] == 1 && nth(records(unsignedFile), "artwork"),
+    check(jsonqt::intField(jsonqt::fieldObject(unsignedFile, "coverage"), "pending") == 1 && nth(records(unsignedFile), "artwork"),
         "Unsigned observation");
-    const auto unsignedSnapshot = store.observe(detail({pinned}, 1), &error);
+    const auto unsignedSnapshot = store.observe(detail(Array::array({pinned}), 1), &error);
     image(art2, pub, 2, true);
-    check(store.exportMzt(id, unsignedSnapshot["revision"].toString())["coverage"].toObject()["pdq"] == 1,
+    check(jsonqt::intField(jsonqt::fieldObject(store.exportMzt(id, jsonqt::qstr(unsignedSnapshot, "revision")), "coverage"), "pdq") == 1,
         "Unsigned snapshot lost the matching measurement");
     const auto signedFile = store.exportMzt(id, pendingRevision, &error);
-    check(signedFile["coverage"].toObject()["placeholder"] == 1, "Pinned late measurement");
-    const auto ambiguous = store.observe(detail({pending}, 1), &error);
-    check(store.exportMzt(id, ambiguous["revision"].toString())["coverage"].toObject()["ambiguous"] == 1,
+    check(jsonqt::intField(jsonqt::fieldObject(signedFile, "coverage"), "placeholder") == 1, "Pinned late measurement");
+    const auto ambiguous = store.observe(detail(Array::array({pending}), 1), &error);
+    check(jsonqt::intField(jsonqt::fieldObject(store.exportMzt(id, jsonqt::qstr(ambiguous, "revision")), "coverage"), "ambiguous") == 1,
         "Ambiguous edition was guessed");
     check(ObservedPlaylists(profile).exportMzt(id, revision, &error) == out, "Historical cover drift");
-    const auto copy = store.fork("Recovered copy", store.read(id, revision)["items"].toArray(), &error);
-    check(store.exportMzt(copy["id"].toString())["coverage"] == coverage, "Recovery lost evidence");
-    auto changed = copy["items"].toArray().at(2).toObject();
+    const auto copy = store.fork("Recovered copy", jsonqt::fieldArray(store.read(id, revision), "items"), &error);
+    check(jsonqt::fieldObject(store.exportMzt(jsonqt::qstr(copy, "id")), "coverage") == coverage, "Recovery lost evidence");
+    auto changed = jsonqt::fieldArray(copy, "items").at(2);
     changed["source_account"] = "another";
-    const auto wrongOwner = store.fork("Different owner", {changed}, &error);
-    check(!nth(records(store.exportMzt(wrongOwner["id"].toString())), "artwork"), "Reused foreign receipt");
+    const auto wrongOwner = store.fork("Different owner", Array::array({changed}), &error);
+    check(!nth(records(store.exportMzt(jsonqt::qstr(wrongOwner, "id"))), "artwork"), "Reused foreign receipt");
     ExtensionPlaylistDetail remote;
     remote.playlistId = "remote";
     remote.title = "Recovery";
@@ -310,30 +322,30 @@ void verifyArtwork()
     remote.totalCount = 1;
     remote.items.append(ExtensionPlaylistItem{"T", "recovery", {}, {}});
     const auto recovery = store.preserveRemote("extension", "one", 3, "music", remote, &error);
-    const auto backup = store.exportMzt(recovery["id"].toString(), recovery["revision"].toString(), &error);
-    check(!backup.isEmpty() && backup["coverage"].toObject()["matched"] == 1
+    const auto backup = store.exportMzt(jsonqt::qstr(recovery, "id"), jsonqt::qstr(recovery, "revision"), &error);
+    check(!backup.empty() && jsonqt::intField(jsonqt::fieldObject(backup, "coverage"), "matched") == 1
         && textMember(*nth(records(backup), "occurrence"), "bound_to") == priv, "Recovery binding");
     check(selected.remove(), "Could not detach fixture generation");
     check(store.exportMzt(id, revision, &error) == out, "Sealed evidence depends on live Core");
 
-    Array many;
+    Array many = Array::array();
     for (int i = 0; i < 5000; ++i) {
         auto item = track(QString::number(i));
         QString title;
         for (int block = 0; block < 8; ++block)
             title += QString::fromLatin1(QCryptographicHash::hash(QByteArray::number(i * 8 + block),
                 QCryptographicHash::Sha256).toHex());
-        item["title"] = title;
-        many.append(item);
+        item["title"] = jsonqt::jstr(title);
+        many.push_back(std::move(item));
     }
     const auto large = store.fork("Large", many, &error);
-    const auto largeId = large["id"].toString(), largeRevision = large["revision"].toString();
-    check(!largeId.isEmpty() && store.exportMzt(largeId, largeRevision, &error).isEmpty()
+    const auto largeId = jsonqt::qstr(large, "id"), largeRevision = jsonqt::qstr(large, "revision");
+    check(!largeId.isEmpty() && store.exportMzt(largeId, largeRevision, &error).empty()
           && error.contains(".mzt"), "Oversized inline reply accepted");
     const auto destinationFile = root.filePath("large.mzt");
     const auto written = store.exportMzt(largeId, largeRevision, &error, false, false, destinationFile);
-    check(written["written"].toBool() && !written.contains("mzt_base64")
-        && QJsonDocument(written).toJson().size() < 1024 && QFileInfo(destinationFile).size() > 768 * 1024
+    check(jsonqt::boolField(written, "written") && !written.contains("mzt_base64")
+        && jsonqt::toJsonBytes(written).size() < 1024 && QFileInfo(destinationFile).size() > 768 * 1024
         && readMztForImport(destinationFile.toStdString()).carrier == Carrier::Mzt, error);
 }
 } // namespace
@@ -348,112 +360,112 @@ int main(int argc, char **argv)
     AppPaths::Profile profile;
     profile.data = temp.filePath("data");
     auto first = track("first");
-    first.insert("added_at_ms", 1711111111234LL);
+    first["added_at_ms"] = 1711111111234LL;
     auto second = track("second");
     auto missing = track("third");
-    missing.insert("playable", "unplayable");
-    missing.insert("title", "Unavailable");
-    const Array all{first, second, missing};
+    missing["playable"] = "unplayable";
+    missing["title"] = "Unavailable";
+    const Array all = Array::array({first, second, missing});
     QString id, partial;
     {
         ObservedPlaylists store(profile);
-        CHECK(store.list(&error).isEmpty() && error.isEmpty());
+        CHECK(store.list(&error).empty() && error.isEmpty());
         CHECK(!QFile::exists(profile.data));
         auto card = detail(all, 3);
-        card.insert("kind", "page");
-        CHECK(store.observe(card).isEmpty() && !QFile::exists(profile.data));
-        const auto seen = store.observe(detail({first}, 3, true), &error);
-        CHECK(!seen.isEmpty() && !seen["complete"].toBool());
-        id = seen["id"].toString();
-        partial = seen["revision"].toString();
+        card["kind"] = "page";
+        CHECK(store.observe(card).empty() && !QFile::exists(profile.data));
+        const auto seen = store.observe(detail(Array::array({first}), 3, true), &error);
+        CHECK(!seen.empty() && !jsonqt::boolField(seen, "complete"));
+        id = jsonqt::qstr(seen, "id");
+        partial = jsonqt::qstr(seen, "revision");
         CHECK(!id.isEmpty() && !partial.isEmpty());
     }
 
     ObservedPlaylists store(profile);
-    CHECK(store.lookup("music", "one", "P", &error)["revision"] == partial);
-    CHECK(store.lookup("music", "two", "P").isEmpty());
-    CHECK(store.lookup("other", "one", "P").isEmpty());
-    CHECK(store.lookup("music", "one", "Q").isEmpty());
-    CHECK(store.observe(detail({second}, 1, false, "two"))["id"] != id);
-    CHECK(store.list().size() == 2 && !store.list().first().toObject().contains("items"));
+    CHECK(jsonqt::qstr(store.lookup("music", "one", "P", &error), "revision") == partial);
+    CHECK(store.lookup("music", "two", "P").empty());
+    CHECK(store.lookup("other", "one", "P").empty());
+    CHECK(store.lookup("music", "one", "Q").empty());
+    CHECK(jsonqt::qstr(store.observe(detail(Array::array({second}), 1, false, "two")), "id") != id);
+    CHECK(store.list().size() == 2 && !store.list().front().contains("items"));
     const auto saved = store.observe(detail(all, 3), &error);
-    const auto complete = saved["revision"].toString();
-    CHECK(saved["complete"].toBool() && saved["id"] == id && partial != complete);
-    const auto rows = saved["items"].toArray();
+    const auto complete = jsonqt::qstr(saved, "revision");
+    CHECK(jsonqt::boolField(saved, "complete") && jsonqt::qstr(saved, "id") == id && partial != complete);
+    const auto rows = jsonqt::fieldArray(saved, "items");
     CHECK(rows.size() == 3);
-    CHECK(rows.at(0).toObject()["occurrence_id"] != rows.at(1).toObject()["occurrence_id"]);
-    CHECK(rows.at(0).toObject()["occurrence_id"] == store.read(id, partial)["items"].toArray().at(0).toObject()["occurrence_id"]);
-    CHECK(!rows.at(1).toObject().contains("added_at_ms"));
-    CHECK(!QJsonDocument(saved).toJson().contains("temporary") && !saved.contains("session"));
-    CHECK(store.observe(detail(all, 3))["revision"] == complete);
+    CHECK(rows.at(0)["occurrence_id"] != rows.at(1)["occurrence_id"]);
+    CHECK(rows.at(0)["occurrence_id"] == jsonqt::fieldArray(store.read(id, partial), "items").at(0)["occurrence_id"]);
+    CHECK(!rows.at(1).contains("added_at_ms"));
+    CHECK(!jsonqt::toJsonBytes(saved).contains("temporary") && !saved.contains("session"));
+    CHECK(jsonqt::qstr(store.observe(detail(all, 3)), "revision") == complete);
     CHECK(store.history(id).size() == 2);
     auto conflict = detail(all, 3);
-    conflict.insert("account_pin", "two");
-    CHECK(store.observe(conflict).isEmpty());
-    conflict.insert("session", Object{{"extension_id", "different"}, {"connection_id", "c"}, {"connection_generation", 1}});
-    CHECK(store.observe(conflict).isEmpty());
+    conflict["account_pin"] = "two";
+    CHECK(store.observe(conflict).empty());
+    conflict["session"] = Object{{"extension_id", "different"}, {"connection_id", "c"}, {"connection_generation", 1}};
+    CHECK(store.observe(conflict).empty());
     const auto exact = store.exportMzt(id, {}, &error);
-    CHECK(!exact.isEmpty() && exact["losses"].toArray().contains("artwork-unbound"_L1));
-    CHECK(store.commit(id, complete, rows, &error)["revision"] == complete);
-    CHECK(store.history(id).size() == 2 && !store.read(id)["local"].toBool());
-    CHECK(store.observe(detail({first, first}, 2)).isEmpty());
-    CHECK(store.observe(detail(all, 3, false, "one", 2)).isEmpty());
-    CHECK(store.observe(detail(all, 3, false, "", 4)).isEmpty());
-    CHECK(store.read(id)["revision"] == complete);
-    auto reopenedDetail = detail({second}, 3, false, "one", 4);
+    CHECK(!exact.empty() && arrayContains(jsonqt::fieldArray(exact, "losses"), "artwork-unbound"));
+    CHECK(jsonqt::qstr(store.commit(id, complete, rows, &error), "revision") == complete);
+    CHECK(store.history(id).size() == 2 && !jsonqt::boolField(store.read(id), "local"));
+    CHECK(store.observe(detail(Array::array({first, first}), 2)).empty());
+    CHECK(store.observe(detail(all, 3, false, "one", 2)).empty());
+    CHECK(store.observe(detail(all, 3, false, "", 4)).empty());
+    CHECK(jsonqt::qstr(store.read(id), "revision") == complete);
+    auto reopenedDetail = detail(Array::array({second}), 3, false, "one", 4);
     const auto partialAgain = store.observe(reopenedDetail);
-    CHECK(partialAgain["id"] == id && partialAgain["generation"] == 4 && !partialAgain["complete"].toBool());
-    reopenedDetail.remove("total_count");
-    CHECK(!store.observe(reopenedDetail)["complete"].toBool());
-    CHECK(store.read(id)["revision"] == complete);
-    CHECK(store.observe(detail({}, 0)).isEmpty());
-    const auto cleared = store.observe(detail({}, 0, false, "one", 4), &error);
-    CHECK(cleared["complete"].toBool() && store.read(id)["count"].toInt(-1) == 0);
-    CHECK(store.read(id, complete)["items"].toArray() == rows);
-    CHECK(store.read(id, "wrong").isEmpty());
+    CHECK(jsonqt::qstr(partialAgain, "id") == id && jsonqt::intField(partialAgain, "generation") == 4 && !jsonqt::boolField(partialAgain, "complete"));
+    reopenedDetail.erase("total_count");
+    CHECK(!jsonqt::boolField(store.observe(reopenedDetail), "complete"));
+    CHECK(jsonqt::qstr(store.read(id), "revision") == complete);
+    CHECK(store.observe(detail(Array::array(), 0)).empty());
+    const auto cleared = store.observe(detail(Array::array(), 0, false, "one", 4), &error);
+    CHECK(jsonqt::boolField(cleared, "complete") && jsonqt::intField(store.read(id), "count", -1) == 0);
+    CHECK(jsonqt::fieldArray(store.read(id, complete), "items") == rows);
+    CHECK(store.read(id, "wrong").empty());
     const auto recovered = store.fork("Recovered", rows, &error);
-    CHECK(recovered["id"] != id && recovered["independent"].toBool() && recovered["account"].toString().isEmpty());
-    CHECK(recovered["items"].toArray().at(0).toObject()["added_at_ms"].toInteger() == 1711111111234LL);
-    CHECK(store.fork("  ", rows).isEmpty());
-    CHECK(store.commit(id, complete, rows).isEmpty());
+    CHECK(jsonqt::qstr(recovered, "id") != id && jsonqt::boolField(recovered, "independent") && jsonqt::qstr(recovered, "account").isEmpty());
+    CHECK(jsonqt::int64Field(jsonqt::fieldArray(recovered, "items").at(0), "added_at_ms") == 1711111111234LL);
+    CHECK(store.fork("  ", rows).empty());
+    CHECK(store.commit(id, complete, rows).empty());
 
     const auto refreshed = store.observe(detail(all, 3, false, "one", 4), &error);
-    const auto base = refreshed["items"].toArray();
+    const auto base = jsonqt::fieldArray(refreshed, "items");
     CHECK(base.size() == 3);
-    const auto edit = store.commit(id, refreshed["revision"].toString(),
-                                  {base.at(2), base.at(0), base.at(1)}, &error, "Edited");
-    CHECK(edit["local"].toBool() && edit["title"] == "Edited"_L1);
-    CHECK(edit["items"].toArray().first() == base.at(2));
-    CHECK(store.commit(id, refreshed["revision"].toString(), {}).isEmpty());
-    const auto incoming = store.observe(detail({second}, 1, false, "one", 4), &error);
+    const auto edit = store.commit(id, jsonqt::qstr(refreshed, "revision"),
+                                  Array::array({base.at(2), base.at(0), base.at(1)}), &error, "Edited");
+    CHECK(jsonqt::boolField(edit, "local") && jsonqt::qstr(edit, "title") == "Edited"_L1);
+    CHECK(jsonqt::fieldArray(edit, "items").front() == base.at(2));
+    CHECK(store.commit(id, jsonqt::qstr(refreshed, "revision"), Array::array()).empty());
+    const auto incoming = store.observe(detail(Array::array({second}), 1, false, "one", 4), &error);
     const auto pinned = ObservedPlaylists(profile).read(id);
     CHECK(pinned["revision"] == edit["revision"] && pinned["latest_observation"] == incoming["revision"]);
-    CHECK(store.read(id, incoming["revision"].toString())["items"].toArray().size() == 1);
-    auto mix = detail({track(""), track("")}, 2, false, "two");
-    mix.insert("detail_dynamic", true);
+    CHECK(jsonqt::fieldArray(store.read(id, jsonqt::qstr(incoming, "revision")), "items").size() == 1);
+    auto mix = detail(Array::array({track(""), track("")}), 2, false, "two");
+    mix["detail_dynamic"] = true;
     const auto observedMix = store.observe(mix, &error);
-    CHECK(!observedMix["complete"].toBool() && observedMix["collection_kind"] == "generated"_L1);
-    CHECK(observedMix["items"].toArray().size() == 2);
+    CHECK(!jsonqt::boolField(observedMix, "complete") && jsonqt::qstr(observedMix, "collection_kind") == "generated"_L1);
+    CHECK(jsonqt::fieldArray(observedMix, "items").size() == 2);
     CHECK(store.observe(mix)["revision"] == observedMix["revision"]);
-    CHECK(store.history(observedMix["id"].toString()).size() == 2);
+    CHECK(store.history(jsonqt::qstr(observedMix, "id")).size() == 2);
 
-    const auto prefix = store.observe(detail({track(""), track("")}, 3, true, "three"), &error);
-    const auto prefixRevision = prefix["revision"].toString();
-    const auto page = detail({track(""), track(""), first}, 3, false, "three");
+    const auto prefix = store.observe(detail(Array::array({track(""), track("")}), 3, true, "three"), &error);
+    const auto prefixRevision = jsonqt::qstr(prefix, "revision");
+    const auto page = detail(Array::array({track(""), track(""), first}), 3, false, "three");
     auto different = page;
-    different.insert("session", Object{{"extension_id", "extension"}, {"connection_id", "fresh"}, {"connection_generation", 3}});
-    CHECK(store.observe(different, nullptr, prefixRevision).isEmpty());
-    CHECK(store.observe(detail({track(""), track(""), first}, 3, false, "three", 4), nullptr, prefixRevision).isEmpty());
+    different["session"] = Object{{"extension_id", "extension"}, {"connection_id", "fresh"}, {"connection_generation", 3}};
+    CHECK(store.observe(different, nullptr, prefixRevision).empty());
+    CHECK(store.observe(detail(Array::array({track(""), track(""), first}), 3, false, "three", 4), nullptr, prefixRevision).empty());
     const auto appended = store.observe(page, &error, prefixRevision);
-    CHECK(appended["complete"].toBool());
-    const auto pages = appended["items"].toArray();
-    CHECK(pages.at(0) == prefix["items"].toArray().at(0) && pages.at(1) == prefix["items"].toArray().at(1));
-    CHECK(pages.at(0).toObject()["occurrence_id"] != pages.at(1).toObject()["occurrence_id"]);
-    CHECK(store.observe(detail({first}, 1, false, "three"), nullptr, prefixRevision).isEmpty());
-    CHECK(store.observe(page, nullptr, complete).isEmpty());
-    CHECK(store.read(prefix["id"].toString())["revision"] == appended["revision"]);
+    CHECK(jsonqt::boolField(appended, "complete"));
+    const auto pages = jsonqt::fieldArray(appended, "items");
+    CHECK(pages.at(0) == jsonqt::fieldArray(prefix, "items").at(0) && pages.at(1) == jsonqt::fieldArray(prefix, "items").at(1));
+    CHECK(pages.at(0)["occurrence_id"] != pages.at(1)["occurrence_id"]);
+    CHECK(store.observe(detail(Array::array({first}), 1, false, "three"), nullptr, prefixRevision).empty());
+    CHECK(store.observe(page, nullptr, complete).empty());
+    CHECK(store.read(jsonqt::qstr(prefix, "id"))["revision"] == appended["revision"]);
     CHECK(store.observe(page, &error, prefixRevision)["revision"] == appended["revision"]);
-    CHECK(store.observe(page)["items"].toArray().at(0) != pages.at(0));
+    CHECK(jsonqt::fieldArray(store.observe(page), "items").at(0) != pages.at(0));
 
     ExtensionPlaylistDetail remote;
     remote.playlistId = "P";
@@ -462,14 +474,14 @@ int main(int argc, char **argv)
     remote.collectionKind = "finite";
     remote.ordering = "manual";
     remote.items.push_back({"T", "first", {}, 1711111111234LL});
-    CHECK(store.preserveRemote("extension", "one", 4, "music", remote).isEmpty());
+    CHECK(store.preserveRemote("extension", "one", 4, "music", remote).empty());
     remote.complete = true;
     remote.nextCursor = "next";
-    CHECK(store.preserveRemote("extension", "one", 4, "music", remote).isEmpty());
+    CHECK(store.preserveRemote("extension", "one", 4, "music", remote).empty());
     remote.nextCursor.clear();
     const auto recovery = store.preserveRemote("extension", "one", 4, "music", remote, &error);
-    CHECK(recovery["recovery"].toBool() && recovery["id"] == id && recovery["ordering"] == "manual"_L1);
-    CHECK(store.read(id, recovery["revision"].toString())["provider_revision"] == remote.revision);
+    CHECK(jsonqt::boolField(recovery, "recovery") && jsonqt::qstr(recovery, "id") == id && jsonqt::qstr(recovery, "ordering") == "manual"_L1);
+    CHECK(jsonqt::qstr(store.read(id, jsonqt::qstr(recovery, "revision")), "provider_revision") == remote.revision);
     CHECK(store.read(id)["revision"] == edit["revision"]);
 
     const auto output = store.exportMzt(id, complete, &error);
@@ -490,7 +502,7 @@ int main(int argc, char **argv)
     CHECK(md::text(md::member(nth(parsed, "binding"), "baseline_revision")) == complete.toStdString());
     CHECK(md::text(md::member(nth(parsed, "binding"), "account")) == "one");
     const auto *place = md::member(parsed[1], "occurrence");
-    CHECK(place && md::textMember(*place, "id") == rows.at(0).toObject()["occurrence_id"].toString().toStdString());
+    CHECK(place && md::textMember(*place, "id") == jsonqt::qstr(rows.at(0), "occurrence_id").toStdString());
     const auto *date = md::member(md::member(place, "source"), "added_at_ms");
     CHECK(date && std::get<std::uint64_t>(date->data) == 1711111111234ULL);
     CHECK(md::text(md::member(md::member(parsed[3], "occurrence"), "status")) == "missing");
@@ -501,50 +513,50 @@ int main(int argc, char **argv)
     CHECK(md::member(nth(part, "header"), "partial") && !nth(part, "version", 1));
     CHECK(nth(part, "binding") && !md::member(nth(part, "binding"), "baseline_revision"));
     CHECK(md::text(md::member(nth(part, "version"), "id")) == md::text(md::member(nth(parsed, "version"), "id")));
-    const auto empty = records(store.exportMzt(id, cleared["revision"].toString()));
+    const auto empty = records(store.exportMzt(id, jsonqt::qstr(cleared, "revision")));
     CHECK(nth(empty, "former", 2) && !nth(empty, "occurrence") && !nth(empty, "revision", 3));
     CHECK(integer(nth(empty, "version", 4), "after_revision") == 1);
     const auto &episodes = md::items(md::member(nth(empty, "trace"), "episodes"));
     CHECK(episodes.size() == 1 && integer(&episodes[0], "closed") == 2);
     const auto edited = store.exportMzt(id, {}, &error);
-    CHECK(!edited.isEmpty() && edited == ObservedPlaylists(profile).exportMzt(id));
-    const auto bytes = QByteArray::fromBase64(edited["mzt_base64"].toString().toLatin1());
+    CHECK(!edited.empty() && edited == ObservedPlaylists(profile).exportMzt(id));
+    const auto bytes = QByteArray::fromBase64(jsonqt::qstr(edited, "mzt_base64").toLatin1());
     CHECK(!bytes.contains("provider-revision") && !bytes.contains("temporary") && !bytes.contains("source_generation"));
     const auto local = records(edited);
     CHECK(md::text(md::member(nth(local, "revision", 4), "cause")) == "reorder");
     CHECK(integer(nth(local, "version", 7), "after_revision") == 4 && !nth(local, "revision", 5));
-    CHECK(md::text(md::member(nth(local, "binding"), "baseline_revision")) == refreshed["revision"].toString().toStdString());
-    CHECK(md::text(md::member(nth(local, "occurrence"), "id")) == base[2].toObject()["occurrence_id"].toString().toStdString());
-    const auto backup = store.exportMzt(id, recovery["revision"].toString());
-    CHECK(backup["losses"].toArray().contains("history-omitted"_L1) && !nth(records(backup), "revision"));
-    const auto copy = records(store.exportMzt(recovered["id"].toString()));
+    CHECK(md::text(md::member(nth(local, "binding"), "baseline_revision")) == jsonqt::qstr(refreshed, "revision").toStdString());
+    CHECK(md::text(md::member(nth(local, "occurrence"), "id")) == jsonqt::qstr(base[2], "occurrence_id").toStdString());
+    const auto backup = store.exportMzt(id, jsonqt::qstr(recovery, "revision"));
+    CHECK(arrayContains(jsonqt::fieldArray(backup, "losses"), "history-omitted") && !nth(records(backup), "revision"));
+    const auto copy = records(store.exportMzt(jsonqt::qstr(recovered, "id")));
     CHECK(md::text(md::member(nth(copy, "header"), "history")) == "orders");
     CHECK(md::text(md::member(nth(copy, "revision"), "cause")) == "snapshot" && !nth(copy, "binding"));
-    auto unknown = detail({first}, 1, false, "four");
-    unknown.insert("ordering", "unexpected");
-    unknown.remove("collection_kind");
+    auto unknown = detail(Array::array({first}), 1, false, "four");
+    unknown["ordering"] = "unexpected";
+    unknown.erase("collection_kind");
     const auto segment = store.observe(unknown, &error);
-    CHECK(!segment["complete"].toBool());
-    const auto exported = store.exportMzt(segment["id"].toString(), {}, &error);
-    CHECK(exported["losses"].toArray().contains("ordering-omitted"_L1));
+    CHECK(!jsonqt::boolField(segment, "complete"));
+    const auto exported = store.exportMzt(jsonqt::qstr(segment, "id"), {}, &error);
+    CHECK(arrayContains(jsonqt::fieldArray(exported, "losses"), "ordering-omitted"));
     CHECK(!md::member(md::member(records(exported)[0], "header"), "ordering"));
 
     // A cumulative second page repeats the first 150 rows, including dates.
     // Only the new rows can supply fresh evidence at this boundary.
-    Array large;
-    for (int i = 0; i < 150; ++i) large.append(i == 0 ? first : track(QString::number(i)));
+    Array large = Array::array();
+    for (int i = 0; i < 150; ++i) large.push_back(i == 0 ? first : track(QString::number(i)));
     const auto pageStart = store.observe(detail(large, 152, true, "paged"), &error);
-    const auto paged = pageStart["id"].toString();
-    CHECK(pageStart["account"] == "paged" && pageStart["connection_id"] == "conn-paged");
-    large.append(missing);
-    large.append(second);
+    const auto paged = jsonqt::qstr(pageStart, "id");
+    CHECK(jsonqt::qstr(pageStart, "account") == "paged" && jsonqt::qstr(pageStart, "connection_id") == "conn-paged");
+    large.push_back(missing);
+    large.push_back(second);
     const auto tail = detail(large, 152, false, "paged");
-    const auto end = store.observe(tail, &error, pageStart["revision"].toString());
-    const auto pageId = end["revision"].toString();
-    CHECK(!pageId.isEmpty() && end["complete"].toBool());
+    const auto end = store.observe(tail, &error, jsonqt::qstr(pageStart, "revision"));
+    const auto pageId = jsonqt::qstr(end, "revision");
+    CHECK(!pageId.isEmpty() && jsonqt::boolField(end, "complete"));
     const auto replay = store.exportMzt(paged, pageId, &error);
-    CHECK(!replay.isEmpty() && replay["coverage"].toObject()["unbound"] == 152);
-    CHECK(store.observe(tail, &error, pageStart["revision"].toString()) == end);
+    CHECK(!replay.empty() && jsonqt::intField(jsonqt::fieldObject(replay, "coverage"), "unbound") == 152);
+    CHECK(store.observe(tail, &error, jsonqt::qstr(pageStart, "revision")) == end);
     CHECK(store.history(paged).size() == 2 && replay == ObservedPlaylists(profile).exportMzt(paged, pageId));
     const auto pagedDoc = records(replay);
     CHECK(nth(pagedDoc, "occurrence", 151) && !nth(pagedDoc, "occurrence", 152));
@@ -554,46 +566,46 @@ int main(int argc, char **argv)
     CHECK(md::items(md::member(nth(pagedDoc, "trace"), "added_at")).size() == 1);
 
     auto undated = first;
-    undated.remove("added_at_ms");
-    const auto shortPage = store.observe(detail({undated}, 152, true, "paged"), &error);
-    CHECK(shortPage["items"].toArray()[0].toObject()["added_at_ms"] == first["added_at_ms"]);
-    CHECK(!store.observe(tail, &error, shortPage["revision"].toString()).isEmpty());
-    CHECK(store.read(paged)["revision"] == pageId);
+    undated.erase("added_at_ms");
+    const auto shortPage = store.observe(detail(Array::array({undated}), 152, true, "paged"), &error);
+    CHECK(jsonqt::fieldArray(shortPage, "items")[0]["added_at_ms"] == first["added_at_ms"]);
+    CHECK(!store.observe(tail, &error, jsonqt::qstr(shortPage, "revision")).empty());
+    CHECK(jsonqt::qstr(store.read(paged), "revision") == pageId);
     const auto confirmed = records(store.exportMzt(paged));
     CHECK(nth(confirmed, "version", 3) && !nth(confirmed, "revision", 2));
     CHECK(md::items(md::member(nth(confirmed, "trace"), "added_at")).size() == 1);
-    auto changedOrder = detail({first, second}, 2, false, "edits");
+    auto changedOrder = detail(Array::array({first, second}), 2, false, "edits");
     const auto initial = store.observe(changedOrder);
-    const auto editable = initial["id"].toString();
-    changedOrder.insert("ordering", "manual");
+    const auto editable = jsonqt::qstr(initial, "id");
+    changedOrder["ordering"] = "manual";
     const auto manual = store.observe(changedOrder, &error);
-    const auto removed = store.commit(editable, manual["revision"].toString(), {manual["items"].toArray()[1]}, &error);
-    CHECK(!removed.isEmpty());
+    const auto removed = store.commit(editable, jsonqt::qstr(manual, "revision"), Array::array({jsonqt::fieldArray(manual, "items")[1]}), &error);
+    CHECK(!removed.empty());
     const auto reduced = records(store.exportMzt(editable, {}, &error));
     CHECK(md::text(md::member(nth(reduced, "revision", 1), "cause")) == "ordering");
     CHECK(md::text(md::member(nth(reduced, "revision", 1), "previous")) == "newest-first");
     CHECK(md::text(md::member(nth(reduced, "revision", 2), "cause")) == "remove");
     CHECK(integer(nth(reduced, "revision", 2), "occurrence") == 1 && nth(reduced, "former"));
     const auto afterRemoval = store.observe(changedOrder, &error);
-    CHECK(!afterRemoval.isEmpty() && afterRemoval["revision"] != manual["revision"]);
+    CHECK(!afterRemoval.empty() && afterRemoval["revision"] != manual["revision"]);
     CHECK(store.observe(changedOrder, &error)["revision"] == afterRemoval["revision"]);
-    changedOrder.insert("items", Array{second, first});
-    CHECK(!store.observe(changedOrder, &error).isEmpty());
+    changedOrder["items"] = Array::array({second, first});
+    CHECK(!store.observe(changedOrder, &error).empty());
     const auto rebound = records(store.exportMzt(editable, {}, &error));
     const auto &reopened = md::items(md::member(nth(rebound, "trace", 1), "episodes"));
     CHECK(reopened.size() == 2 && integer(&reopened[0], "closed") == 2 && integer(&reopened[1], "version") == 2);
     CHECK(integer(nth(rebound, "version", 2), "after_revision") == 2 && integer(nth(rebound, "version", 3), "after_revision") == 2);
     CHECK(!nth(rebound, "proposal") && !nth(rebound, "revision", 3));
-    CHECK(!store.commit(editable, removed["revision"].toString(), {removed["items"].toArray()[0], track("new")}).isEmpty());
+    CHECK(!store.commit(editable, jsonqt::qstr(removed, "revision"), Array::array({jsonqt::fieldArray(removed, "items")[0], track("new")})).empty());
     const auto unsupported = store.exportMzt(editable, {}, &error);
-    CHECK(unsupported["losses"].toArray().contains("history-omitted"_L1));
+    CHECK(arrayContains(jsonqt::fieldArray(unsupported, "losses"), "history-omitted"));
     const auto snapshot = records(unsupported);
     CHECK(nth(snapshot, "occurrence", 1) && !nth(snapshot, "revision") && !nth(snapshot, "binding"));
 
     const auto ordered = store.observe(detail(all, 3, false, "rotation"));
-    const auto rotated = store.observe(detail({missing, first, second}, 3, false, "rotation"));
+    const auto rotated = store.observe(detail(Array::array({missing, first, second}), 3, false, "rotation"));
     CHECK(ordered["id"] == rotated["id"] && ordered["revision"] != rotated["revision"]);
-    const auto rotation = records(store.exportMzt(rotated["id"].toString()));
+    const auto rotation = records(store.exportMzt(jsonqt::qstr(rotated, "id")));
     const auto &moves = md::items(md::member(nth(rotation, "proposal"), "changes"));
     CHECK(moves.size() == 1 && md::textMember(moves[0], "kind") == "move" && integer(&moves[0], "occurrence") == 0);
 
@@ -602,9 +614,9 @@ int main(int argc, char **argv)
     AppPaths::Profile old;
     old.data = temp.filePath("legacy");
     ObservedPlaylists legacy(old);
-    const auto original = legacy.observe(detail({first}, 1));
-    const auto oldId = original["id"].toString();
-    const auto array = qCompress(QJsonDocument(original["items"].toArray()).toJson(QJsonDocument::Compact), 1);
+    const auto original = legacy.observe(detail(Array::array({first}), 1));
+    const auto oldId = jsonqt::qstr(original, "id");
+    const auto array = qCompress(jsonqt::toJsonBytes(jsonqt::fieldArray(original, "items")), 1);
     sqlite3 *db = nullptr;
     CHECK(sqlite3_open_v2(QFile::encodeName(old.data + "/observed-playlists.sqlite"_L1).constData(),
                           &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
@@ -612,26 +624,26 @@ int main(int argc, char **argv)
     CHECK(sqlite3_exec(db, downgrade.constData(), nullptr, nullptr, nullptr) == SQLITE_OK);
     CHECK(sqlite3_close(db) == SQLITE_OK);
     CHECK(legacy.read(oldId) == original);
-    CHECK(legacy.exportMzt(oldId)["losses"].toArray().contains("history-omitted"_L1));
-    CHECK(!legacy.observe(detail(all, 3), &error).isEmpty());
-    CHECK(legacy.read(oldId, original["revision"].toString())["items"] == original["items"]);
-    CHECK(legacy.exportMzt(oldId)["losses"].toArray().contains("history-omitted"_L1));
+    CHECK(arrayContains(jsonqt::fieldArray(legacy.exportMzt(oldId), "losses"), "history-omitted"));
+    CHECK(!legacy.observe(detail(all, 3), &error).empty());
+    CHECK(legacy.read(oldId, jsonqt::qstr(original, "revision"))["items"] == original["items"]);
+    CHECK(arrayContains(jsonqt::fieldArray(legacy.exportMzt(oldId), "losses"), "history-omitted"));
     const auto start = store.observe(detail(all, 3, false, "follow"), &error);
-    const auto followId = start["id"].toString();
-    const auto localHead = store.commit(followId, start["revision"].toString(),
-                                        start["items"].toArray(), &error, "Pinned");
-    const auto pinnedId = localHead["revision"].toString();
-    const auto shortRead = store.observe(detail({first}, 3, true, "follow"), &error);
-    CHECK(store.follow(followId, pinnedId, shortRead["revision"].toString(), &error).isEmpty());
-    const auto observed = store.observe(detail({second}, 1, false, "follow"), &error);
-    const auto fullId = observed["revision"].toString();
-    CHECK(store.follow(followId, pinnedId, start["revision"].toString(), &error).isEmpty());
-    CHECK(store.follow(followId, fullId, fullId, &error).isEmpty());
+    const auto followId = jsonqt::qstr(start, "id");
+    const auto localHead = store.commit(followId, jsonqt::qstr(start, "revision"),
+                                        jsonqt::fieldArray(start, "items"), &error, "Pinned");
+    const auto pinnedId = jsonqt::qstr(localHead, "revision");
+    const auto shortRead = store.observe(detail(Array::array({first}), 3, true, "follow"), &error);
+    CHECK(store.follow(followId, pinnedId, jsonqt::qstr(shortRead, "revision"), &error).empty());
+    const auto observed = store.observe(detail(Array::array({second}), 1, false, "follow"), &error);
+    const auto fullId = jsonqt::qstr(observed, "revision");
+    CHECK(store.follow(followId, pinnedId, jsonqt::qstr(start, "revision"), &error).empty());
+    CHECK(store.follow(followId, fullId, fullId, &error).empty());
     const auto followed = store.follow(followId, pinnedId, fullId, &error);
-    CHECK(followed["items"] == observed["items"] && !followed["local"].toBool());
-    CHECK(store.read(followId, pinnedId)["title"] == "Pinned"_L1);
-    CHECK(!store.observe(detail(all, 3, false, "follow"), &error).isEmpty());
-    CHECK(store.read(followId)["count"].toInt() == 3);
+    CHECK(followed["items"] == observed["items"] && !jsonqt::boolField(followed, "local"));
+    CHECK(jsonqt::qstr(store.read(followId, pinnedId), "title") == "Pinned"_L1);
+    CHECK(!store.observe(detail(all, 3, false, "follow"), &error).empty());
+    CHECK(jsonqt::intField(store.read(followId), "count") == 3);
     try {
         verifyArtwork();
     } catch (const d::detail::Failure &failure) {

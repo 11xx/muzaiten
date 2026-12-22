@@ -1,3 +1,4 @@
+#include "core/JsonQt.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
 #include "extensions/ExtensionActivationCheck.h"
@@ -156,21 +157,25 @@ public:
         if (!settings) settings = std::make_unique<SettingsStore>(temp.filePath(u"settings.sqlite"_s));
         if (!settings->isOpen()) return false;
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
-        if (host->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool()) return true;
+        auto storageReady = [&] {
+            return muzaiten::jsonqt::boolField(
+                host->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_ready");
+        };
+        if (storageReady()) return true;
         QEventLoop loop;
         bool ready = false;
         QTimer timeout;
         timeout.setSingleShot(true);
         QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
         auto changedConn = host->extensionsChanged.connectScoped([&] {
-            if (host->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool()) {
+            if (storageReady()) {
                 ready = true;
                 loop.quit();
             }
         });
         timeout.start(5000);
         loop.exec();
-        return ready || host->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        return ready || storageReady();
     }
 
     bool close()
@@ -242,8 +247,10 @@ public:
         QTimer timeout;
         timeout.setSingleShot(true);
         QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
-        host->releaseCommand(u"install"_s, extra, [&](QJsonObject res) {
-            reply = std::move(res);
+        const auto extraJson = muzaiten::jsonqt::parseJsonObject(
+            QJsonDocument(extra).toJson(QJsonDocument::Compact)).value_or(muzaiten::native::Json::object());
+        host->releaseCommand(u"install"_s, extraJson, [&](muzaiten::native::Json res) {
+            reply = QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(res)).object();
             loop.quit();
         });
         if (!reply.has_value()) {
@@ -633,13 +640,15 @@ void ExtensionActivationCheckTest::siblingTamperDetection()
     QVERIFY(writeFile(QDir(fx.paths.managedRoot).filePath(ext + u"/active.json"_s),
                       QJsonDocument(record).toJson(QJsonDocument::Compact)));
 
+    const auto recordJson = muzaiten::jsonqt::parseJsonObject(
+        QJsonDocument(record).toJson(QJsonDocument::Compact)).value_or(muzaiten::native::Json::object());
     ExtensionReleaseStore store(fx.paths.managedRoot);
-    QVERIFY(store.verifyManagedFiles(ext, record));
+    QVERIFY(store.verifyManagedFiles(ext, recordJson));
 
     // Modify sibling file bytes -> verifyManagedFiles rejects and ExtensionHost refuses enable.
     const QString siblingPath = QDir(versionDir).filePath(u"solver.js"_s);
     QVERIFY(writeFile(siblingPath, "export const solver = 999;\n"));
-    QVERIFY(!store.verifyManagedFiles(ext, record));
+    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
 
     QVERIFY(fx.start());
     QVERIFY(!fx.host->setEnabled(ext, true));
@@ -650,36 +659,36 @@ void ExtensionActivationCheckTest::siblingTamperDetection()
     QVERIFY(writeFile(externalCopy, siblingBytes));
     QVERIFY(QFile::remove(siblingPath));
     QVERIFY(QFile::link(externalCopy, siblingPath));
-    QVERIFY(!store.verifyManagedFiles(ext, record));
+    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
 
     // Restore regular file, tamper with .release/metadata.json -> installed_digest rejects.
     QVERIFY(QFile::remove(siblingPath));
     QVERIFY(writeFile(siblingPath, siblingBytes));
-    QVERIFY(store.verifyManagedFiles(ext, record));
+    QVERIFY(store.verifyManagedFiles(ext, recordJson));
 
     // Unlisted extra file in version directory is rejected.
     const QString extraFile = QDir(versionDir).filePath(u"sitecustomize.py"_s);
     QVERIFY(writeFile(extraFile, "print('shadow')\n"));
-    QVERIFY(!store.verifyManagedFiles(ext, record));
+    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
     QVERIFY(QFile::remove(extraFile));
-    QVERIFY(store.verifyManagedFiles(ext, record));
+    QVERIFY(store.verifyManagedFiles(ext, recordJson));
 
     // Unlisted extra file in .release directory is rejected.
     const QString extraReceipt = QDir(versionDir).filePath(u".release/extra.txt"_s);
     QVERIFY(writeFile(extraReceipt, "unexpected\n"));
-    QVERIFY(!store.verifyManagedFiles(ext, record));
+    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
     QVERIFY(QFile::remove(extraReceipt));
-    QVERIFY(store.verifyManagedFiles(ext, record));
+    QVERIFY(store.verifyManagedFiles(ext, recordJson));
 
     // Unlisted extra subdirectory in version directory is rejected.
     const QString extraDir = QDir(versionDir).filePath(u"extra_dir"_s);
     QVERIFY(QDir().mkpath(extraDir));
-    QVERIFY(!store.verifyManagedFiles(ext, record));
+    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
     QVERIFY(QDir().rmdir(extraDir));
-    QVERIFY(store.verifyManagedFiles(ext, record));
+    QVERIFY(store.verifyManagedFiles(ext, recordJson));
 
     QVERIFY(writeFile(QDir(versionDir).filePath(u".release/metadata.json"_s), metaBytes + " "));
-    QVERIFY(!store.verifyManagedFiles(ext, record));
+    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
 }
 
 void ExtensionActivationCheckTest::hostLifecycleAndManualRollback()

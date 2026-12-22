@@ -1,5 +1,6 @@
 #include "core/SecretRedactor.h"
 
+#include "core/JsonQt.h"
 #include "native/Fs.h"
 
 #include <QSet>
@@ -56,12 +57,12 @@ bool isMetadataAllowlistedKey(const QString &normalized)
     return false;
 }
 
-bool isProtectedContainerObject(const QJsonObject &obj)
+bool isProtectedContainerObject(const native::Json &obj)
 {
-    return obj.value(QStringLiteral("protected")).toBool(false)
-        || obj.value(QStringLiteral("sensitive")).toBool(false)
-        || obj.value(QStringLiteral("is_secret")).toBool(false)
-        || obj.value(QStringLiteral("echo_mode")).toString().compare(QStringLiteral("password"), Qt::CaseInsensitive) == 0;
+    return jsonqt::boolField(obj, "protected", false)
+        || jsonqt::boolField(obj, "sensitive", false)
+        || jsonqt::boolField(obj, "is_secret", false)
+        || jsonqt::qstr(obj, "echo_mode").compare(QStringLiteral("password"), Qt::CaseInsensitive) == 0;
 }
 
 bool isProtectedContentField(const QString &normalized)
@@ -521,54 +522,60 @@ QString SecretRedactor::redactString(QString text) const
     return redactPatterns(std::move(text));
 }
 
-QJsonValue SecretRedactor::redactValue(const QJsonValue &value, int depth) const
+native::Json SecretRedactor::redactValue(const native::Json &value, int depth) const
 {
     if (depth >= kMaxJsonDepth) {
-        return QStringLiteral("[redacted]");
+        return std::string("[redacted]");
     }
-    if (value.isString()) {
-        return redactString(value.toString());
+    if (value.is_string()) {
+        return jsonqt::jstr(redactString(jsonqt::qstrVal(value)));
     }
-    if (value.isObject()) {
-        return redactJson(value.toObject(), depth);
+    if (value.is_object()) {
+        return redactJson(value, depth);
     }
-    if (value.isArray()) {
-        return redactArray(value.toArray(), depth);
+    if (value.is_array()) {
+        return redactArray(value, depth);
     }
     return value;
 }
 
-QJsonObject SecretRedactor::redactJson(const QJsonObject &object, int depth) const
+native::Json SecretRedactor::redactJson(const native::Json &object, int depth) const
 {
+    if (!object.is_object()) {
+        return native::Json::object();
+    }
     if (depth >= kMaxJsonDepth) {
-        return {{QStringLiteral("redacted"), true}};
+        return native::Json{{"redacted", true}};
     }
     const bool protectedContainer = isProtectedContainerObject(object);
-    QJsonObject sanitized;
-    for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
-        const QString &key = it.key();
+    native::Json sanitized = native::Json::object();
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        const QString key = QString::fromStdString(it.key());
         const QString normalized = normalizeKey(key);
-        const QString safeKey = redactString(key);
-        const bool allowBoolMetadata = it.value().isBool()
+        const std::string safeKey = jsonqt::jstr(redactString(key));
+        const bool allowBoolMetadata = it.value().is_boolean()
             && normalized == QLatin1String("prompt_secret");
         if ((!allowBoolMetadata && isSensitiveKey(key))
             || (protectedContainer && isProtectedContentField(normalized))) {
-            sanitized.insert(safeKey, QStringLiteral("[redacted]"));
+            sanitized[safeKey] = "[redacted]";
             continue;
         }
-        sanitized.insert(safeKey, redactValue(it.value(), depth + 1));
+        sanitized[safeKey] = redactValue(it.value(), depth + 1);
     }
     return sanitized;
 }
 
-QJsonArray SecretRedactor::redactArray(const QJsonArray &array, int depth) const
+native::Json SecretRedactor::redactArray(const native::Json &array, int depth) const
 {
-    if (depth >= kMaxJsonDepth) {
-        return QJsonArray{QStringLiteral("[redacted]")};
+    if (!array.is_array()) {
+        return native::Json::array();
     }
-    QJsonArray sanitized;
-    for (const QJsonValue &item : array) {
-        sanitized.append(redactValue(item, depth + 1));
+    if (depth >= kMaxJsonDepth) {
+        return native::Json::array({"[redacted]"});
+    }
+    native::Json sanitized = native::Json::array();
+    for (const auto &item : array) {
+        sanitized.push_back(redactValue(item, depth + 1));
     }
     return sanitized;
 }

@@ -4,9 +4,8 @@
 #include "domain/Checkpoint.h"
 #include "native/Deadline.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Signal.h"
-
-#include <QJsonObject>
 
 #include <map>
 #include <memory>
@@ -18,7 +17,7 @@ public:
     RecoveryFolder(muzaiten::domain::DomainCoordinator &owner, AppPaths::Profile profile);
     ~RecoveryFolder();
 
-    QJsonObject status() const;
+    muzaiten::native::Json status() const;
     QString choose(const QString &parent);
     QString decline();
     void retry();
@@ -54,15 +53,15 @@ private:
     void schedule();
     void start();
     void finish(muzaiten::domain::CoreResult<muzaiten::domain::CheckpointOutcome> result);
-    bool save(const QJsonObject &choice);
+    bool save(const muzaiten::native::Json &choice);
     muzaiten::domain::CoreResult<muzaiten::domain::CheckpointDirectoryIdentity> destination() const;
     bool current() const;
 
     muzaiten::domain::DomainCoordinator &m_owner;
     const AppPaths::Profile m_profile;
     const QString m_choiceFile;
-    QJsonObject m_choice;
-    QJsonObject m_lastPoint;
+    muzaiten::native::Json m_choice = muzaiten::native::Json::object();
+    muzaiten::native::Json m_lastPoint = muzaiten::native::Json::object();
     std::optional<Cut> m_live;
     std::optional<Cut> m_verified;
     std::optional<muzaiten::domain::DomainRequest> m_job;

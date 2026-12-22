@@ -4,7 +4,6 @@
 #include "extensions/ServiceRouting.h"
 #include "runtime/PlayerSnapshot.h"
 #include <QByteArray>
-#include <QJsonObject>
 #include <optional>
 
 struct CommandEnvelope {

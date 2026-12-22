@@ -92,14 +92,13 @@
 #include "native/Crypto.h"
 #include "native/Fs.h"
 
+#include "core/JsonQt.h"
 #include "native/Log.h"
 #include "native/ScopeGuard.h"
 #include "native/ThreadPool.h"
 #include "native/Url.h"
 #include "native/Utf8.h"
 #include "native/Xml.h"
-
-#include <QJsonDocument>
 
 #include <pthread.h>
 #include <set>
@@ -348,15 +347,15 @@ inline QString joinPathQ(const QString &dir, const QString &child)
     return dir.endsWith(u'/') ? (dir + child) : (dir + u'/' + child);
 }
 
-QJsonObject makeError(const QString &message, const QString &code = {});
-int parseClampedInt(const QJsonObject &args, const QString &key, int fallback, int minVal, int maxVal);
+muzaiten::native::Json makeError(const QString &message, const QString &code = {});
+int parseClampedInt(const muzaiten::native::Json &args, const QString &key, int fallback, int minVal, int maxVal);
 std::pair<int, int> computeCollectionSlice(int total, int offset, int limit) noexcept;
 QString hashHexShort(const QString &input);
 QString subjectKindName(ExtensionCatalogue::SubjectKind kind);
 void wipeQString(QString &text);
 QString vaultBackendRpcName(ExtensionSecretBackend backend);
 std::optional<ExtensionSecretBackend> parseVaultBackend(const QString &name);
-QJsonObject trackSessionJson(const ExtensionCatalogue::Session &session);
-QJsonObject catalogueResultToJson(const QString &routeId, quint64 serial, const ExtensionCatalogue::Result &res);
+muzaiten::native::Json trackSessionJson(const ExtensionCatalogue::Session &session);
+muzaiten::native::Json catalogueResultToJson(const QString &routeId, quint64 serial, const ExtensionCatalogue::Result &res);
 
 } // namespace muzaiten::runtime_ipc_detail

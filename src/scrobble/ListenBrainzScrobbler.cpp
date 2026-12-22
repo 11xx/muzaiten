@@ -1,12 +1,10 @@
 #include "scrobble/ListenBrainzScrobbler.h"
 
+#include "core/JsonQt.h"
 #include "native/EventLoop.h"
 #include "native/Crypto.h"
 #include "native/Log.h"
 #include "scrobble/ListenBrainzUrl.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
 
 #include <algorithm>
 #include <chrono>
@@ -35,17 +33,17 @@ QString artistName(const Track &track)
     return display.artistName.trimmed().isEmpty() ? display.albumArtistName.trimmed() : display.artistName.trimmed();
 }
 
-void addStringIfPresent(QJsonObject &object, const QString &key, const QString &value)
+void addStringIfPresent(muzaiten::native::Json &object, std::string_view key, const QString &value)
 {
     if (!value.trimmed().isEmpty()) {
-        object.insert(key, value.trimmed());
+        object[std::string(key)] = muzaiten::jsonqt::jstr(value.trimmed());
     }
 }
 
-void addArrayIfPresent(QJsonObject &object, const QString &key, const QString &value)
+void addArrayIfPresent(muzaiten::native::Json &object, std::string_view key, const QString &value)
 {
     if (!value.trimmed().isEmpty()) {
-        object.insert(key, QJsonArray{value.trimmed()});
+        object[std::string(key)] = muzaiten::native::Json::array({muzaiten::jsonqt::jstr(value.trimmed())});
     }
 }
 
@@ -501,11 +499,12 @@ void ListenBrainzScrobbler::uploadBacklog()
         return;
     }
 
-    QJsonArray listens;
+    using muzaiten::native::Json;
+    Json listens = Json::array();
     QStringList submittedIds;
     ScrobbleQueueEpoch submittedEpoch;
     int staleRetries = 0;
-    while (listens.isEmpty()) {
+    while (listens.empty()) {
         if (!canUpload()) {
             return;
         }
@@ -524,7 +523,7 @@ void ListenBrainzScrobbler::uploadBacklog()
                 skippedIds.push_back(row.id);
                 continue;
             }
-            listens.append(listenObject(row.track, row.listenedAtSecs));
+            listens.push_back(listenObject(row.track, row.listenedAtSecs));
             submittedIds.push_back(row.id);
         }
         if (!skippedIds.isEmpty()) {
@@ -535,7 +534,7 @@ void ListenBrainzScrobbler::uploadBacklog()
                 backlogProcessed(m_destinationId, 0, skippedSettled, m_history.pendingCount(m_destinationId));
             }
             if (skippedOutcome == DeliverySettlement::StaleEpoch) {
-                listens = {};
+                listens = Json::array();
                 submittedIds.clear();
                 if (++staleRetries >= 6) return;
                 continue;
@@ -547,19 +546,19 @@ void ListenBrainzScrobbler::uploadBacklog()
         if (!canUpload()) {
             return;
         }
-        if (!listens.isEmpty()) {
+        if (!listens.empty()) {
             const auto latestEpoch = m_history.queueEpoch(m_destinationId);
             if (!latestEpoch) {
                 return;
             }
             if (*latestEpoch != submittedEpoch) {
-                listens = {};
+                listens = Json::array();
                 submittedIds.clear();
                 if (++staleRetries >= 6) return;
                 continue;
             }
         }
-        if (skippedIds.isEmpty() && listens.isEmpty()) {
+        if (skippedIds.isEmpty() && listens.empty()) {
             return;
         }
     }
@@ -567,9 +566,10 @@ void ListenBrainzScrobbler::uploadBacklog()
         return;
     }
 
-    QJsonObject body;
-    body.insert(QStringLiteral("listen_type"), QStringLiteral("import"));
-    body.insert(QStringLiteral("payload"), listens);
+    Json body{
+        {"listen_type", "import"},
+        {"payload", std::move(listens)},
+    };
     submitPayload(body, SubmissionKind::Listen, submittedIds, submittedEpoch);
 }
 
@@ -597,11 +597,12 @@ void ListenBrainzScrobbler::validateToken(const QString &destinationId, quint64 
                     [this, resp = std::move(resp), destinationId, requestId, permit, token]() {
                         if (!scrobbleCurrent(permit)) return;
                         const int status = resp.statusCode;
-                        const QByteArray rawBody = resp.body.empty()
-                            ? QByteArray()
-                            : QByteArray(reinterpret_cast<const char *>(resp.body.data()),
-                                         static_cast<qsizetype>(resp.body.size()));
-                        const QJsonObject body = QJsonDocument::fromJson(rawBody).object();
+                        const auto parsed = resp.body.empty()
+                            ? std::expected<muzaiten::native::Json, std::string>(muzaiten::native::Json::object())
+                            : muzaiten::native::parseJson(std::string_view(
+                                reinterpret_cast<const char *>(resp.body.data()), resp.body.size()));
+                        const muzaiten::native::Json body = (parsed && parsed->is_object())
+                            ? *parsed : muzaiten::native::Json::object();
                         const QString errCode = resp.timedOut
                             ? QStringLiteral("timeout")
                             : QString::number(resp.curlErrorCode);
@@ -614,7 +615,7 @@ void ListenBrainzScrobbler::validateToken(const QString &destinationId, quint64 
     if (httpReqId == 0) return;
 }
 
-ScrobbleTestResult ListenBrainzScrobbler::testResult(int status, const QString &errorString, const QJsonObject &body)
+ScrobbleTestResult ListenBrainzScrobbler::testResult(int status, const QString &errorString, const muzaiten::native::Json &body)
 {
     ScrobbleTestResult result;
     // No HTTP status means no answer: the connection failed, timed out, or was
@@ -623,9 +624,9 @@ ScrobbleTestResult ListenBrainzScrobbler::testResult(int status, const QString &
         result.error = QStringLiteral("Could not reach the server: %1").arg(errorString);
         return result;
     }
-    if (status == 200 && body.value(QStringLiteral("valid")).toBool()) {
+    if (status == 200 && muzaiten::native::getBool(body, "valid", false)) {
         result.outcome = ScrobbleTestResult::Outcome::Accepted;
-        result.userName = body.value(QStringLiteral("user_name")).toString();
+        result.userName = muzaiten::jsonqt::qstr(body, "user_name");
         return result;
     }
     if (status == 200 || status == 401 || status == 403) {
@@ -644,14 +645,12 @@ void ListenBrainzScrobbler::submitPlayingNow(const Track &track)
         return;
     }
 
-    QJsonArray payload;
-    QJsonObject nowPlaying;
-    nowPlaying.insert(QStringLiteral("track_metadata"), metadataObject(track));
-    payload.append(nowPlaying);
-
-    QJsonObject body;
-    body.insert(QStringLiteral("listen_type"), QStringLiteral("playing_now"));
-    body.insert(QStringLiteral("payload"), payload);
+    using muzaiten::native::Json;
+    Json payload = Json::array({Json{{"track_metadata", metadataObject(track)}}});
+    Json body{
+        {"listen_type", "playing_now"},
+        {"payload", std::move(payload)},
+    };
     if (submitPayload(body, SubmissionKind::PlayingNow)) {
         m_lastPlayingNowSecs = currentWallSecs();
         m_announcedPlayingNowPath = track.path;
@@ -689,10 +688,10 @@ void ListenBrainzScrobbler::submitPendingTrackStartPlayingNow()
     submitPlayingNow(track);
 }
 
-bool ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds,
+bool ListenBrainzScrobbler::submitPayload(const muzaiten::native::Json &payload, SubmissionKind kind, const QStringList &submittedIds,
                                           ScrobbleQueueEpoch submittedEpoch)
 {
-    const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+    const QByteArray body = muzaiten::jsonqt::toJsonBytes(payload);
 
     muzaiten::native::HttpRequest request;
     request.method = "POST";
@@ -785,46 +784,47 @@ bool ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, Submission
     return dispatched;
 }
 
-QJsonObject ListenBrainzScrobbler::listenObject(const Track &track, qint64 listenedAt) const
+muzaiten::native::Json ListenBrainzScrobbler::listenObject(const Track &track, qint64 listenedAt) const
 {
-    QJsonObject listen;
-    listen.insert(QStringLiteral("listened_at"), listenedAt);
-    listen.insert(QStringLiteral("track_metadata"), metadataObject(track));
-    return listen;
+    return muzaiten::native::Json{
+        {"listened_at", listenedAt},
+        {"track_metadata", metadataObject(track)},
+    };
 }
 
-QJsonObject ListenBrainzScrobbler::metadataObject(const Track &track) const
+muzaiten::native::Json ListenBrainzScrobbler::metadataObject(const Track &track) const
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
-    QJsonObject metadata;
-    metadata.insert(QStringLiteral("artist_name"), artistName(track));
-    metadata.insert(QStringLiteral("track_name"), trackTitle(track));
-    addStringIfPresent(metadata, QStringLiteral("release_name"), display.albumTitle);
-    metadata.insert(QStringLiteral("additional_info"), additionalInfoObject(track));
+    muzaiten::native::Json metadata{
+        {"artist_name", muzaiten::jsonqt::jstr(artistName(track))},
+        {"track_name", muzaiten::jsonqt::jstr(trackTitle(track))},
+    };
+    addStringIfPresent(metadata, "release_name", display.albumTitle);
+    metadata["additional_info"] = additionalInfoObject(track);
     return metadata;
 }
 
-QJsonObject ListenBrainzScrobbler::additionalInfoObject(const Track &track) const
+muzaiten::native::Json ListenBrainzScrobbler::additionalInfoObject(const Track &track) const
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
-    QJsonObject additionalInfo;
+    muzaiten::native::Json additionalInfo = muzaiten::native::Json::object();
     if (!display.artistName.trimmed().isEmpty()) {
-        additionalInfo.insert(QStringLiteral("artist_names"), QJsonArray{display.artistName.trimmed()});
+        additionalInfo["artist_names"] = muzaiten::native::Json::array({muzaiten::jsonqt::jstr(display.artistName.trimmed())});
     }
-    addArrayIfPresent(additionalInfo, QStringLiteral("artist_mbids"), track.musicBrainz.artistId);
-    addStringIfPresent(additionalInfo, QStringLiteral("release_mbid"), track.musicBrainz.releaseId);
-    addStringIfPresent(additionalInfo, QStringLiteral("recording_mbid"), track.musicBrainz.recordingId);
-    addStringIfPresent(additionalInfo, QStringLiteral("track_mbid"), track.musicBrainz.trackId);
-    addArrayIfPresent(additionalInfo, QStringLiteral("work_mbids"), track.musicBrainz.workId);
+    addArrayIfPresent(additionalInfo, "artist_mbids", track.musicBrainz.artistId);
+    addStringIfPresent(additionalInfo, "release_mbid", track.musicBrainz.releaseId);
+    addStringIfPresent(additionalInfo, "recording_mbid", track.musicBrainz.recordingId);
+    addStringIfPresent(additionalInfo, "track_mbid", track.musicBrainz.trackId);
+    addArrayIfPresent(additionalInfo, "work_mbids", track.musicBrainz.workId);
     if (track.trackNumber > 0) {
-        additionalInfo.insert(QStringLiteral("tracknumber"), QString::number(track.trackNumber));
+        additionalInfo["tracknumber"] = std::to_string(track.trackNumber);
     }
     if (display.durationMs > 0) {
-        additionalInfo.insert(QStringLiteral("duration_ms"), display.durationMs);
+        additionalInfo["duration_ms"] = display.durationMs;
     }
-    additionalInfo.insert(QStringLiteral("media_player"), QStringLiteral("muzaiten"));
-    additionalInfo.insert(QStringLiteral("submission_client"), QStringLiteral("muzaiten"));
-    additionalInfo.insert(QStringLiteral("submission_client_version"), QString::number(kPayloadSchemaVersion));
+    additionalInfo["media_player"] = "muzaiten";
+    additionalInfo["submission_client"] = "muzaiten";
+    additionalInfo["submission_client_version"] = std::to_string(kPayloadSchemaVersion);
     return additionalInfo;
 }
 

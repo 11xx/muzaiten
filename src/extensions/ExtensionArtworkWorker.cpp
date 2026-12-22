@@ -1,4 +1,5 @@
 #include "extensions/ExtensionArtworkWorker.h"
+#include "core/JsonQt.h"
 #include "native/BinaryStream.h"
 #include "native/Crypto.h"
 #include "native/ScopeGuard.h"
@@ -397,11 +398,12 @@ bool rootMatchesPath(const Root &root, const QString &path)
         && st.st_dev == root.dev && st.st_ino == root.ino;
 }
 
-std::optional<StagedFile> stagedFile(const QJsonObject &value, QStringView ticket, QString &error)
+std::optional<StagedFile> stagedFile(const muzaiten::native::Json &value, QStringView ticket, QString &error)
 {
+    namespace jsonqt = muzaiten::jsonqt;
     error = u"invalid_resource_reply"_s;
-    if (value.value("ticket"_L1).toString() != ticket) return {};
-    auto path = value.value("path"_L1).toString();
+    if (jsonqt::qstr(value, "ticket") != ticket) return {};
+    auto path = jsonqt::qstr(value, "path");
     if (path.isEmpty() || path.size() > 512 || path.toUtf8().size() > 512
         || path.contains(u'\\') || std::ranges::any_of(path, [](QChar c) { return c.unicode() < 32 || c == u'\x7f'; })) {
         error = u"invalid_resource_path"_s;
@@ -414,14 +416,14 @@ std::optional<StagedFile> stagedFile(const QJsonObject &value, QStringView ticke
         error = u"invalid_resource_path"_s;
         return {};
     }
-    const auto size = value.value("size"_L1).toInteger(-1);
+    const auto size = jsonqt::int64Field(value, "size", -1);
     if (size > maxEncoded) { error = u"encoded_limit"_s; return {}; }
     if (size <= 0) return {};
-    const auto digest = value.value("sha256"_L1).toString();
+    const auto digest = jsonqt::qstr(value, "sha256");
     if (digest.size() != 64 || std::ranges::any_of(digest, [](QChar c) {
             return !(c >= u'0' && c <= u'9') && !(c >= u'a' && c <= u'f');
         })) return {};
-    auto mime = value.value("mime"_L1).toString();
+    auto mime = jsonqt::qstr(value, "mime");
     if (mime != "image/png"_L1 && mime != "image/jpeg"_L1) {
         error = u"unsupported_image"_s;
         return {};

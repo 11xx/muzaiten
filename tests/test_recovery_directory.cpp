@@ -1,5 +1,6 @@
 #include "app/RecoveryFolder.h"
 #include "app/StoreGeneration.h"
+#include "core/JsonQt.h"
 #include "domain/Checkpoint.h"
 #include "domain/ProcessCoordinator.h"
 #include "musicdata/TransformRecords.h"
@@ -179,7 +180,7 @@ void RecoveryDirectoryTest::acceptsExistingParent()
     const auto message = recovery.choose(area.path() + u"/"_s + selection);
     QVERIFY2(message.isEmpty(), qPrintable(message));
     const auto destination = child(parent);
-    QCOMPARE(recovery.status().value(u"folder"_s).toString(), destination);
+    QCOMPARE(muzaiten::jsonqt::qstr(recovery.status(), "folder"), destination);
 
     struct stat info {};
     QCOMPARE(::lstat(QFile::encodeName(destination).constData(), &info), 0);
@@ -260,7 +261,7 @@ void RecoveryDirectoryTest::refusesUnsafeChoices()
     QVERIFY(recovery.choose(badMarker).contains(u"identity is missing or invalid"_s));
     QVERIFY(recovery.choose(linkedMarker).contains(u"Cannot safely read the recovery identity file"_s));
 
-    QCOMPARE(recovery.status().value(u"folder"_s).toString(), child(area.path()));
+    QCOMPARE(muzaiten::jsonqt::qstr(recovery.status(), "folder"), child(area.path()));
     QVERIFY(choice.open(QIODevice::ReadOnly));
     QCOMPARE(choice.readAll(), before);
     for (const auto &path : {child(m_profile.state), child(ordinary), marker(real), missing, marker(child(sharedChild))})
@@ -292,8 +293,8 @@ void RecoveryDirectoryTest::detectsReplacementAtSavedPath()
     RecoveryFolder reopened(*m_owner, m_profile);
     const auto saved = child(original);
     reopened.retry();
-    QCOMPARE(reopened.status().value(u"folder"_s).toString(), saved);
-    QVERIFY(!reopened.status().value(u"unavailable"_s).toBool());
+    QCOMPARE(muzaiten::jsonqt::qstr(reopened.status(), "folder"), saved);
+    QVERIFY(!muzaiten::jsonqt::boolField(reopened.status(), "unavailable"));
     QVERIFY(!QFileInfo::exists(child(other)));
 
     QVERIFY(QDir().rename(saved, area.filePath(u"retired"_s)));
@@ -301,9 +302,9 @@ void RecoveryDirectoryTest::detectsReplacementAtSavedPath()
     QVERIFY(writeMarker(saved, QUuid::createUuid().toString(QUuid::WithoutBraces).toLatin1()));
     reopened.retry();
     const auto status = reopened.status();
-    QVERIFY(status.value(u"unavailable"_s).toBool());
-    QVERIFY(status.value(u"error"_s).toString().contains(u"was replaced"_s));
-    QVERIFY(!status.value(u"busy"_s).toBool());
+    QVERIFY(muzaiten::jsonqt::boolField(status, "unavailable"));
+    QVERIFY(muzaiten::jsonqt::qstr(status, "error").contains(u"was replaced"_s));
+    QVERIFY(!muzaiten::jsonqt::boolField(status, "busy"));
 }
 
 // Mutating or replacing the newly linked segment during publication must refuse
@@ -433,9 +434,9 @@ void RecoveryDirectoryTest::pausesAutomaticRetriesOnDeterministicFailure()
     RecoveryFolder recovery(*m_owner, m_profile);
     const auto chosen = recovery.choose(area.path());
     QVERIFY2(chosen.isEmpty(), qPrintable(chosen));
-    QVERIFY(QTest::qWaitFor([&] { return recovery.status().value(u"current"_s).toBool(); }, 15000));
+    QVERIFY(QTest::qWaitFor([&] { return muzaiten::jsonqt::boolField(recovery.status(), "current"); }, 15000));
 
-    const fs::path folder = fs::path(QFile::encodeName(recovery.status().value(u"folder"_s).toString()).constData());
+    const fs::path folder = fs::path(QFile::encodeName(muzaiten::jsonqt::qstr(recovery.status(), "folder")).constData());
     fs::path manifestPath;
     for (const auto &entry : fs::directory_iterator(folder)) {
         if (!entry.is_directory()) continue;
@@ -455,13 +456,13 @@ void RecoveryDirectoryTest::pausesAutomaticRetriesOnDeterministicFailure()
     recovery.retry();
     QVERIFY(QTest::qWaitFor([&] {
         const auto s = recovery.status();
-        return !s.value(u"busy"_s).toBool() && !s.value(u"error"_s).toString().isEmpty();
+        return !muzaiten::jsonqt::boolField(s, "busy") && !muzaiten::jsonqt::qstr(s, "error").isEmpty();
     }, 15000));
-    QVERIFY(!recovery.status().value(u"current"_s).toBool());
+    QVERIFY(!muzaiten::jsonqt::boolField(recovery.status(), "current"));
 
     int busyTransitions = 0;
     auto changedConn = recovery.changed.connectScoped([&] {
-        if (recovery.status().value(u"busy"_s).toBool()) ++busyTransitions;
+        if (muzaiten::jsonqt::boolField(recovery.status(), "busy")) ++busyTransitions;
     });
 
     // Advance the store: observe() should report newer work without restarting
@@ -479,15 +480,15 @@ void RecoveryDirectoryTest::pausesAutomaticRetriesOnDeterministicFailure()
     QVERIFY(done->has_value());
     QTest::qWait(2600);
     QCOMPARE(busyTransitions, 0);
-    QVERIFY(recovery.status().value(u"newer"_s).toBool());
+    QVERIFY(muzaiten::jsonqt::boolField(recovery.status(), "newer"));
 
     // Removing the corrupt manifest and invoking explicit retry recovers cleanly.
     std::error_code ec;
     fs::remove(manifestPath, ec);
     QVERIFY(!ec);
     recovery.retry();
-    QVERIFY(QTest::qWaitFor([&] { return recovery.status().value(u"current"_s).toBool(); }, 15000));
-    QVERIFY(recovery.status().value(u"error"_s).toString().isEmpty());
+    QVERIFY(QTest::qWaitFor([&] { return muzaiten::jsonqt::boolField(recovery.status(), "current"); }, 15000));
+    QVERIFY(muzaiten::jsonqt::qstr(recovery.status(), "error").isEmpty());
 }
 
 // Rolling over a 16-segment chain must succeed via content-addressed scratch
@@ -658,7 +659,7 @@ void RecoveryDirectoryTest::uiConfigSnapshotRoundTripAndStaleCleanup()
     RecoveryFolder recovery(*m_owner, m_profile);
     const QString chosen = recovery.choose(liveParent);
     QVERIFY2(chosen.isEmpty(), qPrintable(chosen));
-    QVERIFY(QTest::qWaitFor([&] { return recovery.status().value(u"current"_s).toBool(); }, 15000));
+    QVERIFY(QTest::qWaitFor([&] { return muzaiten::jsonqt::boolField(recovery.status(), "current"); }, 15000));
 
     const QString liveManifestPath = child(liveParent) + u"/ui-config/manifest.json"_s;
     QVERIFY(hasExactMode(liveManifestPath, 0600U, false));

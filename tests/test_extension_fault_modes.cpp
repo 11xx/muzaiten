@@ -183,7 +183,8 @@ public:
         if (!settings->isOpen()) return false;
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         return QTest::qWaitFor([this] {
-            return host->handleIpc(QStringLiteral("extensions-status"), {}).value(QStringLiteral("storage_ready")).toBool();
+            return muzaiten::jsonqt::boolField(
+                host->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()), "storage_ready");
         }, 5000);
     }
 
@@ -220,7 +221,9 @@ public:
     std::pair<Async::RequestId, std::shared_ptr<ActionReplies>> invoke(const QString &id, const QJsonObject &input = {})
     {
         auto replies = std::make_shared<ActionReplies>();
-        const auto reqId = host->invokeAction(id, QStringLiteral("fixture"), input,
+        const auto jsonInput = muzaiten::jsonqt::parseJsonObject(
+            QJsonDocument(input).toJson(QJsonDocument::Compact)).value_or(muzaiten::native::Json::object());
+        const auto reqId = host->invokeAction(id, QStringLiteral("fixture"), jsonInput,
                                               [replies](Async::Result<ActionResult> result) {
                                                   replies->values.append(std::move(result));
                                               });
@@ -235,7 +238,7 @@ public:
         event.eventSeq = 1;
         event.kind = PlaybackSessionEvent::Kind::Started;
         event.atMs = QDateTime::currentMSecsSinceEpoch();
-        event.reportContext = {{QStringLiteral("stream_id"), QStringLiteral("offline")}};
+        event.reportContext = muzaiten::native::Json{{"stream_id", "offline"}};
         host->recordSessionEvent(event);
         event.eventSeq = 2;
         event.kind = PlaybackSessionEvent::Kind::Ended;

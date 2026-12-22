@@ -1,3 +1,4 @@
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
@@ -24,6 +25,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
@@ -34,6 +36,15 @@
 #include <optional>
 
 namespace {
+QJsonObject toQObj(const muzaiten::native::Json &j)
+{
+    return QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(j)).object();
+}
+muzaiten::native::Json fromQObj(const QJsonObject &o)
+{
+    return muzaiten::jsonqt::parseJsonObject(QJsonDocument(o).toJson(QJsonDocument::Compact))
+        .value_or(muzaiten::native::Json::object());
+}
 QString fixturePath()
 {
     const QString override = qEnvironmentVariable("MUZAITEN_EXTENSION_FIXTURE");
@@ -123,7 +134,9 @@ public:
         if (!settings->isOpen()) return false;
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         return QTest::qWaitFor([this] {
-            return host->handleIpc(QStringLiteral("extensions-status"), {}).value(QStringLiteral("storage_ready")).toBool();
+            return muzaiten::jsonqt::boolField(
+                host->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()),
+                "storage_ready");
         }, 5000);
     }
     bool close()
@@ -143,7 +156,7 @@ public:
     QJsonObject command(const QString &verb, const QString &id, QJsonObject args = {})
     {
         args.insert(QStringLiteral("id"), id);
-        return host->handleIpc(QStringLiteral("extensions-") + verb, args);
+        return toQObj(host->handleIpc(QStringLiteral("extensions-") + verb, fromQObj(args)));
     }
     bool accepted(const QString &verb, const QString &id, QJsonObject args = {})
     {
@@ -175,7 +188,7 @@ public:
     std::shared_ptr<ActionReplies> invoke(const QString &id, const QJsonObject &input = {})
     {
         auto replies = std::make_shared<ActionReplies>();
-        host->invokeAction(id, QStringLiteral("fixture"), input, [replies](Async::Result<ActionResult> result) {
+        host->invokeAction(id, QStringLiteral("fixture"), fromQObj(input), [replies](Async::Result<ActionResult> result) {
             replies->values.append(std::move(result));
         });
         return replies;
@@ -188,7 +201,7 @@ public:
         event.eventSeq = 1;
         event.kind = PlaybackSessionEvent::Kind::Started;
         event.atMs = QDateTime::currentMSecsSinceEpoch();
-        event.reportContext = {{QStringLiteral("stream_id"), QStringLiteral("offline")}};
+        event.reportContext = muzaiten::native::Json{{"stream_id", "offline"}};
         host->recordSessionEvent(event);
         event.eventSeq = 2;
         event.kind = PlaybackSessionEvent::Kind::Ended;
@@ -321,11 +334,11 @@ void ExtensionHostTest::finiteQueueReplay()
     QVERIFY(same.detailItems.isEmpty());
 
     const ExtensionServiceItem playable{u"recording"_s, u"example"_s, u"video"_s};
-    const QJsonObject track{{u"item"_s, u"song"_s}, {u"occurrence_key"_s, u"a"_s}};
+    const muzaiten::native::Json track{{"item", "song"}, {"occurrence_key", "a"}};
     Wire::Pagination seed;
-    seed.seedQueue({track, track}, playable);
+    seed.seedQueue(muzaiten::native::Json::array({track, track}), playable);
     QVERIFY(!seed.canRestart());
-    seed.seedQueue({track, QJsonObject{{u"item"_s, u"song"_s}, {u"occurrence_key"_s, u"b"_s}}}, playable);
+    seed.seedQueue(muzaiten::native::Json::array({track, muzaiten::native::Json{{"item", "song"}, {"occurrence_key", "b"}}}), playable);
     QVERIFY(seed.canRestart());
     auto seeded = page({a, b, d});
     QCOMPARE(Wire::QueueReplay{}.advance(seed, seeded), Step::Deliver);
@@ -389,7 +402,7 @@ void ExtensionHostTest::disabledIntrospectionDoesNotStartCode()
     const auto status = fixture.status(id);
     QVERIFY(status.has_value());
     QCOMPARE(status->state, ExtensionStatus::State::Disabled);
-    const auto listed = fixture.host->handleIpc(QStringLiteral("extensions-list"), {});
+    const auto listed = toQObj(fixture.host->handleIpc(QStringLiteral("extensions-list"), muzaiten::native::Json::object()));
     QVERIFY(listed.value(QStringLiteral("ok")).toBool());
     QCOMPARE(listed.value(QStringLiteral("extensions")).toArray().size(), 1);
     const auto rejected = fixture.invoke(id);
@@ -738,7 +751,7 @@ void ExtensionHostTest::reportActionsPinBindingAndLetHeldHelpersSleep()
         extra.insert("id", id);
         extra.insert("target", selection["target"]);
         auto result = std::make_shared<QJsonObject>();
-        fixture.host->manageReports(extra, [result](QJsonObject value) { *result = std::move(value); });
+        fixture.host->manageReports(fromQObj(extra), [result](muzaiten::native::Json value) { *result = toQObj(value); });
         return QTest::qWaitFor([&] { return !result->isEmpty(); }) && result->value("ok").toBool();
     };
     record("bound", original);
@@ -800,7 +813,7 @@ void ExtensionHostTest::reportActionsPinBindingAndLetHeldHelpersSleep()
     QCOMPARE(fixture.connection(id)->ref.id, replacement.id);
     QCOMPARE(fixture.connection(id)->ref.generation, replacement.generation);
     QCOMPARE(fixture.fixtureLines(id, "receipts"), 3);
-    QVERIFY(fixture.accepted("remove-connection", id, replacement.toJson()));
+    QVERIFY(fixture.accepted("remove-connection", id, toQObj(replacement.toJson())));
     QTRY_VERIFY(!fixture.connection(id));
     QCOMPARE(group("retired")["count"].toInt(), 1);
     QVERIFY(!manage("retry", group("retired")));
@@ -843,7 +856,7 @@ void ExtensionHostTest::directionalRequestsAndConnectionRetirement()
 
     QVERIFY(fixture.accepted(QStringLiteral("connect"), other));
     QVERIFY(QTest::qWaitFor([&] { return fixture.connection(other).has_value(); }, 5000));
-    const auto foreign = invoke(QStringLiteral("foreign"), {{QStringLiteral("foreign"), fixture.connection(other)->ref.toJson()}});
+    const auto foreign = invoke(QStringLiteral("foreign"), {{QStringLiteral("foreign"), toQObj(fixture.connection(other)->ref.toJson())}});
     QVERIFY(QTest::qWaitFor([&] { return foreign->values.size() == 1; }, 5000));
     QVERIFY(foreign->values.first().ok());
     QCOMPARE(foreign->values.first().value->message, QStringLiteral("stale_connection"));
@@ -893,8 +906,8 @@ void ExtensionHostTest::directionalRequestsAndConnectionRetirement()
     QCOMPARE(original->work.unknown, 2);
     QCOMPARE(original->work.nextWakeMs, 0);
     QVERIFY(!fixture.connection(id)->work.unknown);
-    QVERIFY(!fixture.accepted(QStringLiteral("remove-connection"), id, first.toJson()));
-    QVERIFY(fixture.accepted(QStringLiteral("remove-connection"), id, replacement.toJson()));
+    QVERIFY(!fixture.accepted(QStringLiteral("remove-connection"), id, toQObj(first.toJson())));
+    QVERIFY(fixture.accepted(QStringLiteral("remove-connection"), id, toQObj(replacement.toJson())));
     QVERIFY(QTest::qWaitFor([&] {
         const auto readiness = fixture.status(id)->readiness;
         return !fixture.connection(id) && readiness.size() == 1 && readiness.first().reason == QStringLiteral("storage_unavailable");
@@ -1140,7 +1153,7 @@ void ExtensionHostTest::manifestServicesAndServiceItemsValidation()
     QVERIFY(capped.negotiatedFeatures.contains(ExtensionProtocol::prefetch));
     QVERIFY(!bare.negotiatedFeatures.contains(ExtensionProtocol::prefetch));
     QCOMPARE(capped.status.streamingCapacity.concurrentReads, 2);
-    QCOMPARE(extensionStatusJson(capped.status).value(QStringLiteral("streaming_capacity")).toObject()
+    QCOMPARE(toQObj(extensionStatusJson(capped.status)).value(QStringLiteral("streaming_capacity")).toObject()
                  .value(QStringLiteral("min_speculative_resolve_interval_ms")).toInt(), 500);
     auto invalidCapacity = capacity;
     invalidCapacity.insert(QStringLiteral("concurrent_reads"), 0);
@@ -1595,35 +1608,35 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     QCOMPARE(initial.snapshot.extensionId, declId);
     QCOMPARE(initial.snapshot.settings.size(), 4);
     QCOMPARE(initial.snapshot.restartRequired, false);
-    QCOMPARE(initial.snapshot.values.value(QStringLiteral("prefer_high_quality")).toBool(), true);
-    QCOMPARE(initial.snapshot.values.value(QStringLiteral("preferred_codec")).toString(), QStringLiteral("opus"));
-    QCOMPARE(initial.snapshot.values.value(QStringLiteral("catalogue_page_size")).toInt(), 50);
-    QCOMPARE(initial.snapshot.values.value(QStringLiteral("content_region")).toString(), QStringLiteral(""));
+    QCOMPARE(muzaiten::jsonqt::boolField(initial.snapshot.values, "prefer_high_quality"), true);
+    QCOMPARE(muzaiten::jsonqt::qstr(initial.snapshot.values, "preferred_codec"), QStringLiteral("opus"));
+    QCOMPARE(muzaiten::jsonqt::intField(initial.snapshot.values, "catalogue_page_size"), 50);
+    QCOMPARE(muzaiten::jsonqt::qstr(initial.snapshot.values, "content_region"), QStringLiteral(""));
     QCOMPARE(fx.launches(declId), 0);
 
     // Invalid updates are rejected atomically without mutating disk.
-    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("unknown_key"), true}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("prefer_high_quality"), QStringLiteral("yes")}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("preferred_codec"), QStringLiteral("flac")}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("catalogue_page_size"), 55}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("catalogue_page_size"), 250}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("content_region"), QString(17, QLatin1Char('x'))}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("content_region"), QStringLiteral("US\nJP")}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"unknown_key", true}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"prefer_high_quality", "yes"}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"preferred_codec", "flac"}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"catalogue_page_size", 55}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"catalogue_page_size", 250}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"content_region", std::string(17, 'x')}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"content_region", "US\nJP"}}).ok);
 
     QStringList changedEvents;
     auto settingsConn = fx.host->extensionSettingsChanged.connectScoped(
         [&](const QString &id) { changedEvents.append(id); });
 
-    const auto updated = fx.host->setExtensionSettings(declId, {
-        {QStringLiteral("prefer_high_quality"), false},
-        {QStringLiteral("preferred_codec"), QStringLiteral("aac")},
-        {QStringLiteral("catalogue_page_size"), 120},
-        {QStringLiteral("content_region"), QStringLiteral("JP")},
+    const auto updated = fx.host->setExtensionSettings(declId, muzaiten::native::Json{
+        {"prefer_high_quality", false},
+        {"preferred_codec", "aac"},
+        {"catalogue_page_size", 120},
+        {"content_region", "JP"},
     });
     QVERIFY2(updated.ok, qPrintable(updated.errorMessage));
     QCOMPARE(updated.snapshot.restartRequired, false);
-    QCOMPARE(updated.snapshot.values.value(QStringLiteral("preferred_codec")).toString(), QStringLiteral("aac"));
-    QCOMPARE(updated.snapshot.values.value(QStringLiteral("catalogue_page_size")).toInt(), 120);
+    QCOMPARE(muzaiten::jsonqt::qstr(updated.snapshot.values, "preferred_codec"), QStringLiteral("aac"));
+    QCOMPARE(muzaiten::jsonqt::intField(updated.snapshot.values, "catalogue_page_size"), 120);
     QCOMPARE(changedEvents, QStringList{declId});
     QCOMPARE(fx.launches(declId), 0);
 
@@ -1637,16 +1650,16 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     const auto resetOffline = fx.host->resetExtensionSettings(declId);
     QVERIFY(resetOffline.ok);
     QCOMPARE(resetOffline.snapshot.restartRequired, false);
-    QCOMPARE(resetOffline.snapshot.values.value(QStringLiteral("preferred_codec")).toString(), QStringLiteral("opus"));
+    QCOMPARE(muzaiten::jsonqt::qstr(resetOffline.snapshot.values, "preferred_codec"), QStringLiteral("opus"));
     QVERIFY(!QFileInfo::exists(storeFile));
     QCOMPARE(fx.launches(declId), 0);
 
     // Set non-default values before first startup so helper receives them at session open.
-    QVERIFY(fx.host->setExtensionSettings(declId, {
-        {QStringLiteral("prefer_high_quality"), false},
-        {QStringLiteral("preferred_codec"), QStringLiteral("aac")},
-        {QStringLiteral("catalogue_page_size"), 100},
-        {QStringLiteral("content_region"), QStringLiteral("DE")},
+    QVERIFY(fx.host->setExtensionSettings(declId, muzaiten::native::Json{
+        {"prefer_high_quality", false},
+        {"preferred_codec", "aac"},
+        {"catalogue_page_size", 100},
+        {"content_region", "DE"},
     }).ok);
 
     // 2. Enable and invoke action: declaring helper gets settings in hello; undeclared does not.
@@ -1678,7 +1691,7 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
 
     // 3. Running helper: edit sets restart_required=true without restarting helper; reverting clears it.
     QCOMPARE(fx.host->extensionSettings(declId).snapshot.restartRequired, false);
-    const auto liveEdit = fx.host->setExtensionSettings(declId, {{QStringLiteral("preferred_codec"), QStringLiteral("auto")}});
+    const auto liveEdit = fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"preferred_codec", "auto"}});
     QVERIFY(liveEdit.ok);
     QCOMPARE(liveEdit.snapshot.restartRequired, true);
     QCOMPARE(fx.launches(declId), 1);
@@ -1691,14 +1704,14 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     QCOMPARE(fx.launches(declId), 1);
 
     // Reverting to delivered value clears restart_required.
-    const auto reverted = fx.host->setExtensionSettings(declId, {{QStringLiteral("preferred_codec"), QStringLiteral("aac")}});
+    const auto reverted = fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"preferred_codec", "aac"}});
     QVERIFY(reverted.ok);
     QCOMPARE(reverted.snapshot.restartRequired, false);
 
     // Apply new edit, then restart helper (disable -> enable -> invoke) to verify next start delivers it.
-    QVERIFY(fx.host->setExtensionSettings(declId, {
-        {QStringLiteral("preferred_codec"), QStringLiteral("auto")},
-        {QStringLiteral("catalogue_page_size"), 180},
+    QVERIFY(fx.host->setExtensionSettings(declId, muzaiten::native::Json{
+        {"preferred_codec", "auto"},
+        {"catalogue_page_size", 180},
     }).snapshot.restartRequired);
     QVERIFY(fx.accepted(QStringLiteral("disable"), declId));
     QVERIFY(QTest::qWaitFor([&] { return fx.status(declId)->state == ExtensionStatus::State::Disabled; }, 5000));
@@ -1758,16 +1771,16 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     const auto afterUpgrade = fx.host->extensionSettings(declId);
     QVERIFY(afterUpgrade.ok);
     // Still-valid override survives upgrade:
-    QCOMPARE(afterUpgrade.snapshot.values.value(QStringLiteral("prefer_high_quality")).toBool(), false);
+    QCOMPARE(muzaiten::jsonqt::boolField(afterUpgrade.snapshot.values, "prefer_high_quality"), false);
     // Removed choice ("auto") and out-of-range int (180 > 100) safely fall back to v2 defaults:
-    QCOMPARE(afterUpgrade.snapshot.values.value(QStringLiteral("preferred_codec")).toString(), QStringLiteral("opus"));
-    QCOMPARE(afterUpgrade.snapshot.values.value(QStringLiteral("catalogue_page_size")).toInt(), 40);
+    QCOMPARE(muzaiten::jsonqt::qstr(afterUpgrade.snapshot.values, "preferred_codec"), QStringLiteral("opus"));
+    QCOMPARE(muzaiten::jsonqt::intField(afterUpgrade.snapshot.values, "catalogue_page_size"), 40);
     // Newly added field gets its v2 default; removed field is omitted:
-    QCOMPARE(afterUpgrade.snapshot.values.value(QStringLiteral("enable_prefetch_hints")).toBool(), true);
-    QVERIFY(!afterUpgrade.snapshot.values.contains(QStringLiteral("content_region")));
+    QCOMPARE(muzaiten::jsonqt::boolField(afterUpgrade.snapshot.values, "enable_prefetch_hints"), true);
+    QVERIFY(!afterUpgrade.snapshot.values.contains("content_region"));
 
     const QJsonObject upgradedObserved = invokeInspect(declId);
-    QCOMPARE(upgradedObserved.value(QStringLiteral("settings")).toObject(), afterUpgrade.snapshot.values);
+    QCOMPARE(upgradedObserved.value(QStringLiteral("settings")).toObject(), toQObj(afterUpgrade.snapshot.values));
 
     // 5. Corrupt persisted file falls back safely to defaults and can be reset cleanly.
     {
@@ -1777,7 +1790,7 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     }
     const auto recovered = fx.host->extensionSettings(declId);
     QVERIFY(recovered.ok);
-    QCOMPARE(recovered.snapshot.values.value(QStringLiteral("prefer_high_quality")).toBool(), true);
+    QCOMPARE(muzaiten::jsonqt::boolField(recovered.snapshot.values, "prefer_high_quality"), true);
     QVERIFY(fx.host->resetExtensionSettings(declId).ok);
     QVERIFY(!QFileInfo::exists(storeFile));
 }

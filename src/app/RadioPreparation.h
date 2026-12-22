@@ -7,8 +7,9 @@
 #include "reco/SelectedRadioLibrary.h"
 #include "reco/TrackScorer.h"
 
+#include "native/Json.h"
+
 #include <QHash>
-#include <QJsonObject>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -224,7 +225,7 @@ ShuffleRadioInputs prepareShuffleRadio(const RadioSources &sources, const QStrin
 // A saved session (the "radio.session.state" document) to resume, with the
 // runtime-thread values its rebuild depends on.
 struct RestoredRadioRequest {
-    QJsonObject state;
+    muzaiten::native::Json state = muzaiten::native::Json::object();
     QString kind;
     QString anchorMode;
     int exploration = 30;

@@ -1,8 +1,7 @@
 #pragma once
 
+#include "core/JsonQt.h"
 #include "extensions/ServiceRouting.h"
-#include <QJsonArray>
-#include <QJsonObject>
 
 // A saved occurrence identifies media, never a catalogue action or a path.
 // Bind each provider to its current approved media session before replacement.
@@ -20,16 +19,17 @@ inline std::optional<ExtensionRouteEntry> activeProvider(const ServiceRoutingTab
     return provider;
 }
 
-inline bool bindObservation(QJsonObject &result, const ServiceRoutingTable &routing)
+inline bool bindObservation(muzaiten::native::Json &result, const ServiceRoutingTable &routing)
 {
-    using namespace Qt::StringLiterals;
-    const auto session = result["session"_L1].toObject();
-    const auto provider = activeProvider(routing, session["extension_id"_L1].toString());
-    const auto source = result["item"_L1].toObject()["source"_L1].toObject();
-    if (!provider || session["connection_id"_L1] != provider->activeConnectionId
-        || session["connection_generation"_L1].toInteger() <= 0
-        || !provider->services.contains(source["service"_L1].toString())) return false;
-    result.insert("account_pin"_L1, provider->activeAccountId);
+    namespace jsonqt = muzaiten::jsonqt;
+    const auto session = jsonqt::fieldObject(result, "session");
+    const auto provider = activeProvider(routing, jsonqt::qstr(session, "extension_id"));
+    const auto itemObj = jsonqt::fieldObject(result, "item");
+    const auto source = jsonqt::fieldObject(itemObj, "source");
+    if (!provider || jsonqt::qstr(session, "connection_id") != provider->activeConnectionId
+        || jsonqt::int64Field(session, "connection_generation", 0) <= 0
+        || !provider->services.contains(jsonqt::qstr(source, "service"))) return false;
+    result["account_pin"] = jsonqt::jstr(provider->activeAccountId);
     return true;
 }
 
@@ -41,48 +41,53 @@ struct Selection {
 };
 
 template<class Ready>
-std::optional<Selection> select(const QJsonObject &record, const QString &revision,
+std::optional<Selection> select(const muzaiten::native::Json &record, const QString &revision,
                                 const QString &occurrence, const ServiceRoutingTable &routing, Ready ready)
 {
     using namespace Qt::StringLiterals;
-    if (revision.isEmpty() || record["revision"_L1] != revision || !routing.observationOwnersReady()) return {};
-    if (!record["independent"_L1].toBool()) {
-        const auto owner = activeProvider(routing, record["extension"_L1].toString());
-        if (!owner || record["account"_L1] != owner->activeAccountId
-            || !owner->services.contains(record["service"_L1].toString())) return {};
+    namespace jsonqt = muzaiten::jsonqt;
+    if (revision.isEmpty() || jsonqt::qstr(record, "revision") != revision || !routing.observationOwnersReady()) return {};
+    if (!jsonqt::boolField(record, "independent", false)) {
+        const auto owner = activeProvider(routing, jsonqt::qstr(record, "extension"));
+        if (!owner || jsonqt::qstr(record, "account") != owner->activeAccountId
+            || !owner->services.contains(jsonqt::qstr(record, "service"))) return {};
     }
-    const auto items = record["items"_L1].toArray();
+    const auto items = jsonqt::fieldArray(record, "items");
     Selection out;
     if (!occurrence.isEmpty()) out.start = -1;
     QSet<QString> seen;
     QSet<QString> admitted;
-    for (qsizetype i = 0; i < items.size(); ++i) {
-        const auto row = items.at(i).toObject();
-        const auto id = row["occurrence_id"_L1].toString();
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto &row = items[i];
+        if (!row.is_object()) return {};
+        const auto id = jsonqt::qstr(row, "occurrence_id");
         if (id.isEmpty() || seen.contains(id)) return {};
         seen.insert(id);
-        const auto source = row["source"_L1].toObject();
-        const auto listing = row["listing"_L1].toObject();
-        const auto kind = row["kind"_L1].toString();
+        const auto source = jsonqt::fieldObject(row, "source");
+        const auto listing = jsonqt::fieldObject(row, "listing");
+        const auto kind = jsonqt::qstr(row, "kind");
+        const auto rowPlayable = jsonqt::qstr(row, "playable");
         if ((kind != "track"_L1 && kind != "recording"_L1)
-            || row["playable"_L1] == "unplayable"_L1 || row["playable"_L1] == "unavailable"_L1
-            || listing["playable"_L1] == "unplayable"_L1) continue;
+            || rowPlayable == "unplayable"_L1 || rowPlayable == "unavailable"_L1
+            || jsonqt::qstr(listing, "playable") == "unplayable"_L1) continue;
         // A complete provider recovery snapshot has a flat media item.
         // Bare catalogue subjects and local file references cannot deliver media.
-        if (listing.isEmpty() && (row["item"_L1].toString().isEmpty() || row["item"_L1] != source["key"_L1])) continue;
-        const auto delivery = listing.isEmpty() ? source : listing;
-        const auto key = delivery["key"_L1].toString();
-        if (key.isEmpty() || key.startsWith("batch:"_L1) || source["key"_L1].toString().startsWith("batch:"_L1)) continue;
-        const auto extension = row["source_extension"_L1].toString();
+        const auto rowItem = jsonqt::qstr(row, "item");
+        const auto sourceKey = jsonqt::qstr(source, "key");
+        if (listing.empty() && (rowItem.isEmpty() || rowItem != sourceKey)) continue;
+        const auto &delivery = listing.empty() ? source : listing;
+        const auto key = jsonqt::qstr(delivery, "key");
+        if (key.isEmpty() || key.startsWith("batch:"_L1) || sourceKey.startsWith("batch:"_L1)) continue;
+        const auto extension = jsonqt::qstr(row, "source_extension");
         const auto provider = activeProvider(routing, extension);
-        const bool queueItem = row["queue_source"_L1].toBool() && listing.isEmpty()
-            && row["occurrence_key"_L1].toString().isEmpty();
+        const bool queueItem = jsonqt::boolField(row, "queue_source", false) && listing.empty()
+            && jsonqt::qstr(row, "occurrence_key").isEmpty();
         if (!provider || !provider->isEligibleForPlayback()
-            || (!queueItem && row["source_generation"_L1].toInteger() <= 0)
-            || row["source_account"_L1] != provider->activeAccountId
-            || !provider->services.contains(source["service"_L1].toString())
-            || !provider->services.contains(delivery["service"_L1].toString())
-            || delivery["item"_L1].toString().isEmpty() || key.contains(QChar::Null)) return {};
+            || (!queueItem && jsonqt::int64Field(row, "source_generation", 0) <= 0)
+            || jsonqt::qstr(row, "source_account") != provider->activeAccountId
+            || !provider->services.contains(jsonqt::qstr(source, "service"))
+            || !provider->services.contains(jsonqt::qstr(delivery, "service"))
+            || jsonqt::qstr(delivery, "item").isEmpty() || key.contains(QChar::Null)) return {};
         Track track;
         track.path = MediaRef{extension, key}.toUri();
         track.extensionConnectionId = provider->activeConnectionId;
@@ -96,15 +101,15 @@ std::optional<Selection> select(const QJsonObject &record, const QString &revisi
                 return {};
             admitted.insert(extension);
         }
-        track.title = row["title"_L1].toString(row["name"_L1].toString());
-        track.artistName = row["artist"_L1].toString();
-        track.albumTitle = row["release"_L1].toObject()["title"_L1].toString();
-        track.durationMs = row["duration_ms"_L1].toInteger();
-        track.date = row["released"_L1].toString();
+        track.title = jsonqt::qstr(row, "title", jsonqt::qstr(row, "name"));
+        track.artistName = jsonqt::qstr(row, "artist");
+        track.albumTitle = jsonqt::qstr(jsonqt::fieldObject(row, "release"), "title");
+        track.durationMs = jsonqt::int64Field(row, "duration_ms", 0);
+        track.date = jsonqt::qstr(row, "released");
         if (id == occurrence) out.start = int(out.tracks.size());
         out.tracks.append(std::move(track));
         out.occurrences.append(id);
-        out.rows.append(i);
+        out.rows.append(static_cast<qsizetype>(i));
     }
     if (out.tracks.isEmpty() || out.start < 0) return {};
     return out;

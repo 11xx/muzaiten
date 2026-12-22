@@ -1,5 +1,6 @@
 #include "player/PlaybackSessionTracker.h"
 
+#include "core/JsonQt.h"
 #include "native/Crypto.h"
 
 #include <algorithm>
@@ -40,45 +41,50 @@ QString reasonName(PlaybackSessionEvent::EndReason reason)
 }
 }
 
-QJsonObject PlaybackSessionEvent::toJson() const
+muzaiten::native::Json PlaybackSessionEvent::toJson() const
 {
-    QJsonObject result{{QStringLiteral("session"), sessionId},
-                       {QStringLiteral("event_seq"), static_cast<qint64>(eventSeq)},
-                       {QStringLiteral("kind"), kindName(kind)},
-                       {QStringLiteral("media_uri"), trackPath},
-                       {QStringLiteral("report_context"), reportContext},
-                       {QStringLiteral("at_ms"), atMs},
-                       {QStringLiteral("position_ms"), positionMs},
-                       {QStringLiteral("audible_ms"), audibleMs},
-                       {QStringLiteral("accounting_method"), accountingMethod},
-                       {QStringLiteral("recovered"), recovered}};
+    namespace jsonqt = muzaiten::jsonqt;
+    using muzaiten::native::Json;
+    Json result{
+        {"session", jsonqt::jstr(sessionId)},
+        {"event_seq", static_cast<qint64>(eventSeq)},
+        {"kind", jsonqt::jstr(kindName(kind))},
+        {"media_uri", jsonqt::jstr(trackPath)},
+        {"report_context", reportContext.is_object() ? reportContext : Json::object()},
+        {"at_ms", atMs},
+        {"position_ms", positionMs},
+        {"audible_ms", audibleMs},
+        {"accounting_method", jsonqt::jstr(accountingMethod)},
+        {"recovered", recovered},
+    };
     if (!occurrenceId.isEmpty()) {
-        result.insert(QStringLiteral("occurrence"), occurrenceId);
-        result.insert(QStringLiteral("occurrence_id"), occurrenceId);
+        const std::string occ = jsonqt::jstr(occurrenceId);
+        result["occurrence"] = occ;
+        result["occurrence_id"] = occ;
     }
-    if (sessionGeneration) result.insert(QStringLiteral("session_generation"), static_cast<qint64>(sessionGeneration));
+    if (sessionGeneration) result["session_generation"] = static_cast<qint64>(sessionGeneration);
     if (!connectionId.isEmpty()) {
-        result.insert(QStringLiteral("connection"), connectionId);
+        result["connection"] = jsonqt::jstr(connectionId);
         if (connectionGeneration > 0)
-            result.insert(QStringLiteral("generation"), connectionGeneration);
+            result["generation"] = connectionGeneration;
     }
-    if (!leaseCorrelation.isEmpty()) result.insert(QStringLiteral("lease"), leaseCorrelation);
-    if (!listingId.isEmpty()) result.insert(QStringLiteral("listing"), listingId);
+    if (!leaseCorrelation.isEmpty()) result["lease"] = jsonqt::jstr(leaseCorrelation);
+    if (!listingId.isEmpty()) result["listing"] = jsonqt::jstr(listingId);
     if (!requestedRendition.isEmpty() || !actualRendition.isEmpty()) {
-        QJsonObject rendition;
-        if (!requestedRendition.isEmpty()) rendition.insert(QStringLiteral("requested"), requestedRendition.toJson());
-        if (!actualRendition.isEmpty()) rendition.insert(QStringLiteral("actual"), actualRendition.toJson());
-        result.insert(QStringLiteral("rendition"), rendition);
+        Json rendition = Json::object();
+        if (!requestedRendition.isEmpty()) rendition["requested"] = requestedRendition.toJson();
+        if (!actualRendition.isEmpty()) rendition["actual"] = actualRendition.toJson();
+        result["rendition"] = std::move(rendition);
     }
-    if (!listenId.isEmpty()) result.insert(QStringLiteral("listen_id"), listenId);
+    if (!listenId.isEmpty()) result["listen_id"] = jsonqt::jstr(listenId);
     if (kind == Kind::Started) {
-        result.insert(QStringLiteral("user_initiated"), userInitiated);
-        if (!gaplessFrom.isEmpty()) result.insert(QStringLiteral("gapless_from"), gaplessFrom);
-        if (prospectiveStart) result.insert(QStringLiteral("prospective"), true);
+        result["user_initiated"] = userInitiated;
+        if (!gaplessFrom.isEmpty()) result["gapless_from"] = jsonqt::jstr(gaplessFrom);
+        if (prospectiveStart) result["prospective"] = true;
     }
-    if (kind == Kind::Seeked) result.insert(QStringLiteral("from_ms"), seekFromMs);
-    if (kind == Kind::Ended) result.insert(QStringLiteral("reason"), reasonName(endReason));
-    if (!error.isEmpty()) result.insert(QStringLiteral("error"), error);
+    if (kind == Kind::Seeked) result["from_ms"] = seekFromMs;
+    if (kind == Kind::Ended) result["reason"] = jsonqt::jstr(reasonName(endReason));
+    if (!error.isEmpty()) result["error"] = jsonqt::jstr(error);
     return result;
 }
 
@@ -156,7 +162,7 @@ void PlaybackSessionTracker::applySource(const PlayableSource &source)
     m_event.actualRendition = source.actualRendition;
 }
 
-void PlaybackSessionTracker::stage(const Track &track, const QJsonObject &context, bool userInitiated, quint64 sessionGeneration)
+void PlaybackSessionTracker::stage(const Track &track, const muzaiten::native::Json &context, bool userInitiated, quint64 sessionGeneration)
 {
     PlayableSource source;
     source.reportContext = context;
@@ -272,7 +278,7 @@ void PlaybackSessionTracker::settleAdmittedStart(const PlaybackSessionEvent &sta
     eventReady(terminal);
 }
 
-void PlaybackSessionTracker::gapless(const Track &track, const QJsonObject &context, quint64 sessionGeneration)
+void PlaybackSessionTracker::gapless(const Track &track, const muzaiten::native::Json &context, quint64 sessionGeneration)
 {
     PlayableSource source;
     source.reportContext = context;

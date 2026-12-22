@@ -1,7 +1,10 @@
 #include "extensions/ExtensionTypes.h"
-#include <QJsonArray>
+#include "core/JsonQt.h"
 
 namespace {
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
+
 bool isLowerHexOfLength(QStringView s, qsizetype expectedLen) noexcept
 {
     if (s.size() != expectedLen) return false;
@@ -13,35 +16,39 @@ bool isLowerHexOfLength(QStringView s, qsizetype expectedLen) noexcept
 }
 } // namespace
 
-bool extensionPositiveInteger(const QJsonValue &value, qint64 &out)
+bool extensionPositiveInteger(const Json &value, qint64 &out)
 {
-    out = value.toInteger(-1);
+    const auto parsed = muzaiten::native::getInt64(value);
+    if (!parsed.has_value()) {
+        out = -1;
+        return false;
+    }
+    out = *parsed;
     return out > 0 && out <= extensionSafeInteger;
 }
-QJsonObject ExtensionConnectionRef::toJson() const
+Json ExtensionConnectionRef::toJson() const
 {
-    return {{QStringLiteral("connection"), id}, {QStringLiteral("generation"), generation}};
+    return {{"connection", jsonqt::jstr(id)}, {"generation", generation}};
 }
 QString ExtensionArtworkDescriptor::sha256Hex() const
 {
     return (sha256 && sha256->size() == 32) ? QString::fromLatin1(sha256->toHex()) : QString{};
 }
-QJsonObject ExtensionArtworkDescriptor::toJson() const
+Json ExtensionArtworkDescriptor::toJson() const
 {
-    QJsonObject obj{{QStringLiteral("ref"), ref}};
-    if (const QString hex = sha256Hex(); !hex.isEmpty()) obj.insert(QStringLiteral("sha256"), hex);
-    if (width && *width > 0) obj.insert(QStringLiteral("width"), *width);
-    if (height && *height > 0) obj.insert(QStringLiteral("height"), *height);
-    if (provisional) obj.insert(QStringLiteral("provisional"), true);
+    Json obj{{"ref", jsonqt::jstr(ref)}};
+    if (const QString hex = sha256Hex(); !hex.isEmpty()) obj["sha256"] = jsonqt::jstr(hex);
+    if (width && *width > 0) obj["width"] = *width;
+    if (height && *height > 0) obj["height"] = *height;
+    if (provisional) obj["provisional"] = true;
     return obj;
 }
-std::optional<ExtensionArtworkDescriptor> ExtensionArtworkDescriptor::parse(const QJsonValue &value)
+std::optional<ExtensionArtworkDescriptor> ExtensionArtworkDescriptor::parse(const Json &value)
 {
-    if (!value.isObject()) return std::nullopt;
-    const QJsonObject obj = value.toObject();
-    const QJsonValue refVal = obj.value(QStringLiteral("ref"));
-    if (!refVal.isString()) return std::nullopt;
-    const QString ref = refVal.toString();
+    if (!value.is_object()) return std::nullopt;
+    const Json *refVal = muzaiten::native::findField(value, "ref");
+    if (refVal == nullptr || !refVal->is_string()) return std::nullopt;
+    const QString ref = jsonqt::qstrVal(*refVal);
     if (ref.isEmpty() || ref.toUtf8().size() > 512 || !ref.isValidUtf16()
         || ref.contains(QChar::Null) || ref.contains(QStringLiteral("://"))) {
         return std::nullopt;
@@ -51,42 +58,41 @@ std::optional<ExtensionArtworkDescriptor> ExtensionArtworkDescriptor::parse(cons
     }
     ExtensionArtworkDescriptor out;
     out.ref = ref;
-    if (const QJsonValue shaVal = obj.value(QStringLiteral("sha256"));
-        !shaVal.isUndefined() && !shaVal.isNull()) {
-        if (!shaVal.isString()) return std::nullopt;
-        const QString hex = shaVal.toString();
+    if (const Json *shaVal = muzaiten::native::findField(value, "sha256");
+        shaVal != nullptr && !shaVal->is_null()) {
+        if (!shaVal->is_string()) return std::nullopt;
+        const QString hex = jsonqt::qstrVal(*shaVal);
         if (!isLowerHexOfLength(hex, 64)) return std::nullopt;
         out.sha256 = QByteArray::fromHex(hex.toLatin1());
     }
-    const auto readDimension = [&](const QString &key, std::optional<int> &target) -> bool {
-        const QJsonValue dimVal = obj.value(key);
-        if (dimVal.isUndefined() || dimVal.isNull()) return true;
-        if (!dimVal.isDouble()) return false;
-        const double raw = dimVal.toDouble(-1.0);
-        const qint64 n = dimVal.toInteger(-1);
-        if (static_cast<double>(n) != raw || n <= 0 || n > 32768) return false;
-        target = static_cast<int>(n);
+    const auto readDimension = [&](std::string_view key, std::optional<int> &target) -> bool {
+        const Json *dimVal = muzaiten::native::findField(value, key);
+        if (dimVal == nullptr || dimVal->is_null()) return true;
+        if (!dimVal->is_number()) return false;
+        const auto n = muzaiten::native::getInt64(*dimVal);
+        if (!n.has_value() || *n <= 0 || *n > 32768) return false;
+        target = static_cast<int>(*n);
         return true;
     };
-    if (!readDimension(QStringLiteral("w"), out.width)
-        || !readDimension(QStringLiteral("h"), out.height)
-        || !readDimension(QStringLiteral("width"), out.width)
-        || !readDimension(QStringLiteral("height"), out.height)) {
+    if (!readDimension("w", out.width)
+        || !readDimension("h", out.height)
+        || !readDimension("width", out.width)
+        || !readDimension("height", out.height)) {
         return std::nullopt;
     }
-    if (const QJsonValue provVal = obj.value(QStringLiteral("provisional"));
-        !provVal.isUndefined() && !provVal.isNull()) {
-        if (!provVal.isBool()) return std::nullopt;
-        out.provisional = provVal.toBool();
+    if (const Json *provVal = muzaiten::native::findField(value, "provisional");
+        provVal != nullptr && !provVal->is_null()) {
+        if (!provVal->is_boolean()) return std::nullopt;
+        out.provisional = provVal->get<bool>();
     }
     return out;
 }
-std::optional<ExtensionConnectionRef> ExtensionConnectionRef::read(const QJsonObject &object)
+std::optional<ExtensionConnectionRef> ExtensionConnectionRef::read(const Json &object)
 {
-    const QString id = object.value(QStringLiteral("connection")).toString();
+    const QString id = jsonqt::qstr(object, "connection");
     qint64 generation = 0;
     if (id == QLatin1String("@extension") || !isLowerHexOfLength(id, 32)
-        || !extensionPositiveInteger(object.value(QStringLiteral("generation")), generation)) return {};
+        || !extensionPositiveInteger(jsonqt::fieldValue(object, "generation"), generation)) return {};
     return ExtensionConnectionRef{id, generation};
 }
 QString extensionReadinessName(ExtensionReadiness::State state)
@@ -166,20 +172,20 @@ std::optional<ExtensionServiceItem> ExtensionStatus::playableServiceItem() const
     return std::nullopt;
 }
 
-QJsonObject ExtensionStreamingCapacity::toJson() const
+Json ExtensionStreamingCapacity::toJson() const
 {
-    return {{QStringLiteral("peak_live_leases"), peakLiveLeases},
-            {QStringLiteral("concurrent_reads"), concurrentReads},
-            {QStringLiteral("min_speculative_resolve_interval_ms"), minSpeculativeResolveIntervalMs},
-            {QStringLiteral("max_prefetch_depth"), maxPrefetchDepth},
-            {QStringLiteral("declared"), declared}};
+    return {{"peak_live_leases", peakLiveLeases},
+            {"concurrent_reads", concurrentReads},
+            {"min_speculative_resolve_interval_ms", minSpeculativeResolveIntervalMs},
+            {"max_prefetch_depth", maxPrefetchDepth},
+            {"declared", declared}};
 }
 
-QJsonObject ExtensionStatus::compatibilityJson() const
+Json ExtensionStatus::compatibilityJson() const
 {
-    if (state != State::NeedsUpdate) return {};
-    return {{QStringLiteral("reason"), lastError},
-            {QStringLiteral("missing"), QJsonArray::fromStringList(missingRequirements)}};
+    if (state != State::NeedsUpdate) return Json::object();
+    return {{"reason", jsonqt::jstr(lastError)},
+            {"missing", jsonqt::toJsonStringArray(missingRequirements)}};
 }
 
 QString ExtensionStatus::compatibilityMessage() const
@@ -187,100 +193,115 @@ QString ExtensionStatus::compatibilityMessage() const
     return QStringLiteral("Needs an update (%1, %2)").arg(lastError, missingRequirements.join(QStringLiteral(", ")));
 }
 
-QJsonObject extensionStatusJson(const ExtensionStatus &status)
+Json extensionStatusJson(const ExtensionStatus &status)
 {
-    QJsonArray actions;
+    Json actions = Json::array();
     for (const auto &a : status.actions) {
-        QJsonObject actionObj{
-            {QStringLiteral("id"), a.id},
-            {QStringLiteral("label"), a.label},
-            {QStringLiteral("placement"), a.placement},
-            {QStringLiteral("input"), a.input},
+        Json actionObj{
+            {"id", jsonqt::jstr(a.id)},
+            {"label", jsonqt::jstr(a.label)},
+            {"placement", jsonqt::jstr(a.placement)},
+            {"input", jsonqt::jstr(a.input)},
         };
         if (a.catalogue.has_value()) {
-            QJsonArray fields;
+            Json fields = Json::array();
             for (const auto &field : a.catalogue->fields) {
-                fields.append(QJsonObject{
-                    {QStringLiteral("id"), field.id},
-                    {QStringLiteral("label"), field.label},
+                fields.push_back(Json{
+                    {"id", jsonqt::jstr(field.id)},
+                    {"label", jsonqt::jstr(field.label)},
                 });
             }
-            actionObj.insert(QStringLiteral("catalogue"), QJsonObject{
-                {QStringLiteral("outcome"), a.catalogue->outcome},
-                {QStringLiteral("fields"), fields},
-            });
+            actionObj["catalogue"] = Json{
+                {"outcome", jsonqt::jstr(a.catalogue->outcome)},
+                {"fields", std::move(fields)},
+            };
         }
-        actions.append(actionObj);
+        actions.push_back(std::move(actionObj));
     }
-    QJsonArray destinations;
+    Json destinations = Json::array();
     for (const auto &d : status.destinations) {
-        destinations.append(QJsonObject{{QStringLiteral("id"), d.id}, {QStringLiteral("label"), d.label}});
+        destinations.push_back(Json{{"id", jsonqt::jstr(d.id)}, {"label", jsonqt::jstr(d.label)}});
     }
-    QJsonObject serviceItems;
+    Json serviceItems = Json::object();
     for (const auto &entry : status.serviceItems) {
-        QJsonObject itemObj{{QStringLiteral("service"), entry.service}, {QStringLiteral("item"), entry.item}};
-        if (entry.playable.has_value()) itemObj.insert(QStringLiteral("playable"), *entry.playable);
-        serviceItems.insert(entry.subjectKind, itemObj);
+        Json itemObj{{"service", jsonqt::jstr(entry.service)}, {"item", jsonqt::jstr(entry.item)}};
+        if (entry.playable.has_value()) itemObj["playable"] = *entry.playable;
+        serviceItems[jsonqt::jstr(entry.subjectKind)] = std::move(itemObj);
     }
-    QJsonArray readiness, connections;
+    Json readiness = Json::array();
+    Json connections = Json::array();
     for (const auto &value : status.readiness) {
-        QJsonObject row = value.connection ? value.connection->toJson() : QJsonObject{};
-        row.insert(QStringLiteral("capability"), value.capability);
-        row.insert(QStringLiteral("state"), extensionReadinessName(value.state));
-        if (!value.reason.isEmpty()) row.insert(QStringLiteral("reason"), value.reason);
-        readiness.append(row);
+        Json row = value.connection ? value.connection->toJson() : Json::object();
+        row["capability"] = jsonqt::jstr(value.capability);
+        row["state"] = jsonqt::jstr(extensionReadinessName(value.state));
+        if (!value.reason.isEmpty()) row["reason"] = jsonqt::jstr(value.reason);
+        readiness.push_back(std::move(row));
     }
     for (const auto &value : status.connections) {
-        auto row = value.ref.toJson();
-        row.insert(QStringLiteral("connected"), value.connected);
-        row.insert(QStringLiteral("retired"), value.retired);
-        if (!value.accountLabel.isEmpty()) row.insert(QStringLiteral("account_label"), value.accountLabel);
-        if (!value.accountHandle.isEmpty()) row.insert(QStringLiteral("account_handle"), value.accountHandle);
-        if (value.accountAvatar) row.insert(QStringLiteral("account_avatar"), value.accountAvatar->toJson());
-        row.insert(QStringLiteral("work"), QJsonObject{
-            {QStringLiteral("active"), value.work.active},
-            {QStringLiteral("pending"), value.work.pending ? QJsonValue(*value.work.pending) : QJsonValue()},
-            {QStringLiteral("unknown"), value.work.unknown ? QJsonValue(*value.work.unknown) : QJsonValue()},
-            {QStringLiteral("next_wake_ms"), value.work.nextWakeMs ? QJsonValue(value.work.nextWakeMs) : QJsonValue()}});
-        connections.append(row);
+        Json row = value.ref.toJson();
+        row["connected"] = value.connected;
+        row["retired"] = value.retired;
+        if (!value.accountLabel.isEmpty()) row["account_label"] = jsonqt::jstr(value.accountLabel);
+        if (!value.accountHandle.isEmpty()) row["account_handle"] = jsonqt::jstr(value.accountHandle);
+        if (value.accountAvatar) row["account_avatar"] = value.accountAvatar->toJson();
+        row["work"] = Json{
+            {"active", value.work.active},
+            {"pending", value.work.pending ? Json(*value.work.pending) : Json(nullptr)},
+            {"unknown", value.work.unknown ? Json(*value.work.unknown) : Json(nullptr)},
+            {"next_wake_ms", value.work.nextWakeMs ? Json(value.work.nextWakeMs) : Json(nullptr)},
+        };
+        connections.push_back(std::move(row));
     }
-    QJsonObject out{{"source", status.releaseSource}, {"trust", status.releaseTrust},
-            {"publisher_fingerprint", status.publisherFingerprint}, {"remote_version", status.remoteVersion},
-            {"release_hold", status.releaseHold}, {"auto_update", status.autoUpdate},
-            {"auto_update_eligible", status.autoUpdateEligible}, {"auto_update_reason", status.autoUpdateReason},
-            {"failed_version", status.failedVersion}, {"rollback_reason", status.rollbackReason},
-            {QStringLiteral("id"), status.id}, {QStringLiteral("name"), status.name},
-            {QStringLiteral("recommendation_label"), status.recommendationLabel},
-            {QStringLiteral("version"), status.version}, {QStringLiteral("publisher"), status.publisher},
-            {QStringLiteral("executable"), status.executable},
-            {QStringLiteral("capabilities"), QJsonArray::fromStringList(status.capabilities)},
-            {QStringLiteral("optional_capabilities"), QJsonArray::fromStringList(status.optionalCapabilities)},
-            {QStringLiteral("available_optional"), QJsonArray::fromStringList(status.availableOptional)},
-            {QStringLiteral("granted"), QJsonArray::fromStringList(status.granted)},
-            {QStringLiteral("services"), QJsonArray::fromStringList(status.services)},
-            {QStringLiteral("service_items"), serviceItems},
-            {QStringLiteral("streaming_capacity"), status.streamingCapacity.toJson()},
-            {QStringLiteral("sign_in_available"), status.signInAvailable},
-            {QStringLiteral("credential_cleanup_error"), status.cleanupError},
-            {QStringLiteral("credential_cleanup_pending"), status.cleanupPending},
-            {QStringLiteral("credential_cleanup_unindexed"), status.cleanupUnindexed},
-            {QStringLiteral("capabilities_changed"), status.capabilitiesChanged ? QJsonValue(*status.capabilitiesChanged) : QJsonValue()},
-            {QStringLiteral("update_available"), status.updateAvailable},
-            {QStringLiteral("approved_version"), status.approvedVersion},
-            {QStringLiteral("has_migratable_session"), status.hasMigratableSession},
-            {QStringLiteral("account_label"), status.accountLabel},
-            {QStringLiteral("account_handle"), status.accountHandle},
-            {QStringLiteral("readiness"), readiness}, {QStringLiteral("connections"), connections},
-            {QStringLiteral("compatibility"), status.compatibilityJson()},
-            {QStringLiteral("enabled"), extensionCanInvokeActions(status.state)},
-            {QStringLiteral("can_invoke_actions"), extensionCanInvokeActions(status.state)},
-            {QStringLiteral("has_catalogue"), status.granted.contains(QStringLiteral("catalogue"))},
-            {QStringLiteral("state"), extensionStateName(status.state)}, {QStringLiteral("message"), status.message},
-            {QStringLiteral("actions"), actions}, {QStringLiteral("destinations"), destinations},
-            {QStringLiteral("outbox_backlog"), status.outboxBacklog},
-            {QStringLiteral("oldest_unacked_ms"), status.oldestUnackedMs}, {QStringLiteral("last_error"), status.lastError},
-            {QStringLiteral("diagnostic_count"), status.diagnosticCount}};
-    if (status.accountAvatar) out.insert(QStringLiteral("account_avatar"), status.accountAvatar->toJson());
+    Json out{
+        {"source", jsonqt::jstr(status.releaseSource)},
+        {"trust", jsonqt::jstr(status.releaseTrust)},
+        {"publisher_fingerprint", jsonqt::jstr(status.publisherFingerprint)},
+        {"remote_version", jsonqt::jstr(status.remoteVersion)},
+        {"release_hold", jsonqt::jstr(status.releaseHold)},
+        {"auto_update", status.autoUpdate},
+        {"auto_update_eligible", status.autoUpdateEligible},
+        {"auto_update_reason", jsonqt::jstr(status.autoUpdateReason)},
+        {"failed_version", jsonqt::jstr(status.failedVersion)},
+        {"rollback_reason", jsonqt::jstr(status.rollbackReason)},
+        {"id", jsonqt::jstr(status.id)},
+        {"name", jsonqt::jstr(status.name)},
+        {"recommendation_label", jsonqt::jstr(status.recommendationLabel)},
+        {"version", jsonqt::jstr(status.version)},
+        {"publisher", jsonqt::jstr(status.publisher)},
+        {"executable", jsonqt::jstr(status.executable)},
+        {"capabilities", jsonqt::toJsonStringArray(status.capabilities)},
+        {"optional_capabilities", jsonqt::toJsonStringArray(status.optionalCapabilities)},
+        {"available_optional", jsonqt::toJsonStringArray(status.availableOptional)},
+        {"granted", jsonqt::toJsonStringArray(status.granted)},
+        {"services", jsonqt::toJsonStringArray(status.services)},
+        {"service_items", std::move(serviceItems)},
+        {"streaming_capacity", status.streamingCapacity.toJson()},
+        {"sign_in_available", status.signInAvailable},
+        {"credential_cleanup_error", jsonqt::jstr(status.cleanupError)},
+        {"credential_cleanup_pending", static_cast<qint64>(status.cleanupPending)},
+        {"credential_cleanup_unindexed", static_cast<qint64>(status.cleanupUnindexed)},
+        {"capabilities_changed", status.capabilitiesChanged ? Json(*status.capabilitiesChanged) : Json(nullptr)},
+        {"update_available", status.updateAvailable},
+        {"approved_version", jsonqt::jstr(status.approvedVersion)},
+        {"has_migratable_session", status.hasMigratableSession},
+        {"account_label", jsonqt::jstr(status.accountLabel)},
+        {"account_handle", jsonqt::jstr(status.accountHandle)},
+        {"readiness", std::move(readiness)},
+        {"connections", std::move(connections)},
+        {"compatibility", status.compatibilityJson()},
+        {"enabled", extensionCanInvokeActions(status.state)},
+        {"can_invoke_actions", extensionCanInvokeActions(status.state)},
+        {"has_catalogue", status.granted.contains(QStringLiteral("catalogue"))},
+        {"state", jsonqt::jstr(extensionStateName(status.state))},
+        {"message", jsonqt::jstr(status.message)},
+        {"actions", std::move(actions)},
+        {"destinations", std::move(destinations)},
+        {"outbox_backlog", status.outboxBacklog},
+        {"oldest_unacked_ms", status.oldestUnackedMs},
+        {"last_error", jsonqt::jstr(status.lastError)},
+        {"diagnostic_count", status.diagnosticCount},
+    };
+    if (status.accountAvatar) out["account_avatar"] = status.accountAvatar->toJson();
     return out;
 }
 
@@ -294,30 +315,30 @@ QString extensionSecretBackendName(ExtensionSecretBackend backend)
     Q_UNREACHABLE();
 }
 
-QJsonObject ExtensionSecretStatus::toJson() const
+Json ExtensionSecretStatus::toJson() const
 {
-    QString state;
+    const char *state = "unchecked";
     switch (health) {
-    case ExtensionSecretHealth::Unchecked: state = QStringLiteral("unchecked"); break;
-    case ExtensionSecretHealth::Ready: state = QStringLiteral("ready"); break;
-    case ExtensionSecretHealth::Locked: state = QStringLiteral("locked"); break;
-    case ExtensionSecretHealth::Denied: state = QStringLiteral("denied"); break;
-    case ExtensionSecretHealth::Unavailable: state = QStringLiteral("unavailable"); break;
-    case ExtensionSecretHealth::ReadOnly: state = QStringLiteral("read-only"); break;
-    case ExtensionSecretHealth::Damaged: state = QStringLiteral("damaged"); break;
-    case ExtensionSecretHealth::Unsupported: state = QStringLiteral("unsupported"); break;
-    case ExtensionSecretHealth::AuthenticationFailed: state = QStringLiteral("authentication-failed"); break;
-    case ExtensionSecretHealth::WrongProfile: state = QStringLiteral("wrong-profile"); break;
+    case ExtensionSecretHealth::Unchecked: state = "unchecked"; break;
+    case ExtensionSecretHealth::Ready: state = "ready"; break;
+    case ExtensionSecretHealth::Locked: state = "locked"; break;
+    case ExtensionSecretHealth::Denied: state = "denied"; break;
+    case ExtensionSecretHealth::Unavailable: state = "unavailable"; break;
+    case ExtensionSecretHealth::ReadOnly: state = "read-only"; break;
+    case ExtensionSecretHealth::Damaged: state = "damaged"; break;
+    case ExtensionSecretHealth::Unsupported: state = "unsupported"; break;
+    case ExtensionSecretHealth::AuthenticationFailed: state = "authentication-failed"; break;
+    case ExtensionSecretHealth::WrongProfile: state = "wrong-profile"; break;
     }
     const bool session = backend == ExtensionSecretBackend::SessionMemory;
-    return {{QStringLiteral("backend"), extensionSecretBackendName(backend)},
-            {QStringLiteral("state"), state}, {QStringLiteral("persistent"), !session}};
+    return {{"backend", jsonqt::jstr(extensionSecretBackendName(backend))},
+            {"state", state}, {"persistent", !session}};
 }
 
-QString extensionLeaseToken(const QJsonObject &reply)
+QString extensionLeaseToken(const Json &reply)
 {
-    const auto value = reply.value(QStringLiteral("lease"));
-    const auto token = value.isObject() ? value.toObject().value(QStringLiteral("id")).toString() : value.toString();
+    const Json &value = jsonqt::fieldValue(reply, "lease");
+    const QString token = value.is_object() ? jsonqt::qstr(value, "id") : jsonqt::qstrVal(value);
     if (token.isEmpty() || token.toUtf8().size() > 512 || token.contains(QChar::Null)) return {};
     if (token.contains(QStringLiteral("://")) || token.contains(QLatin1Char('?'))
         || token.contains(QLatin1Char('&'))) return {};

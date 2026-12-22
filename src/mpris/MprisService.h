@@ -3,11 +3,10 @@
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Signal.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
-
-#include <QJsonObject>
 
 #include <initializer_list>
 #include <memory>
@@ -36,7 +35,7 @@ public:
     QString serviceName() const;
 
     QString playbackStatus() const;
-    QJsonObject metadata() const;
+    muzaiten::native::Json metadata() const;
     QString currentTrackJson() const;
     QString currentTrackJson(PlaybackBackend::State state) const;
     double volume() const;
@@ -80,7 +79,7 @@ private:
 
     void emitPropertiesChanged(const char *interfaceName, std::initializer_list<const char *> names);
     void emitSeeked(qlonglong positionUsec);
-    QJsonObject buildMetadata(const Track &track) const;
+    muzaiten::native::Json buildMetadata(const Track &track) const;
 
     QString trackObjectPath(const Track &track) const;
 

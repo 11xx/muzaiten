@@ -1,9 +1,8 @@
 #include "domain/CheckpointRestore.h"
 #include "app/StoreGeneration.h"
 #include "core/FileIdentity.h"
+#include "core/JsonQt.h"
 #include "domain/LegacyPreparation.h"
-
-#include <QJsonArray>
 
 #include "domain/CheckpointRestoreRecords.h"
 #include "domain/CoreGraph.h"
@@ -79,56 +78,6 @@ QString decodeNativePath(const fs::path &path)
 {
     const auto &native = path.native();
     return QString::fromUtf8(native.data(), static_cast<qsizetype>(native.size()));
-}
-
-native::Json qJsonValueToNative(const QJsonValue &val)
-{
-    if (val.isUndefined() || val.isNull()) return nullptr;
-    if (val.isBool()) return val.toBool();
-    if (val.isDouble()) {
-        const double d = val.toDouble();
-        const qint64 i = val.toInteger();
-        if (static_cast<double>(i) == d) return static_cast<std::int64_t>(i);
-        return d;
-    }
-    if (val.isString()) return val.toString().toStdString();
-    if (val.isArray()) {
-        native::Json arr = native::Json::array();
-        for (const auto &el : val.toArray()) arr.push_back(qJsonValueToNative(el));
-        return arr;
-    }
-    if (val.isObject()) {
-        native::Json obj = native::Json::object();
-        const QJsonObject qobj = val.toObject();
-        for (auto it = qobj.constBegin(); it != qobj.constEnd(); ++it) {
-            obj[it.key().toStdString()] = qJsonValueToNative(it.value());
-        }
-        return obj;
-    }
-    return nullptr;
-}
-
-QJsonValue nativeToQJsonValue(const native::Json &val)
-{
-    if (val.is_null()) return QJsonValue::Null;
-    if (val.is_boolean()) return QJsonValue(val.get<bool>());
-    if (val.is_number_integer()) return QJsonValue(static_cast<qint64>(val.get<std::int64_t>()));
-    if (val.is_number_unsigned()) return QJsonValue(static_cast<qint64>(val.get<std::uint64_t>()));
-    if (val.is_number_float()) return QJsonValue(val.get<double>());
-    if (val.is_string()) return QJsonValue(QString::fromStdString(val.get<std::string>()));
-    if (val.is_array()) {
-        QJsonArray arr;
-        for (const auto &el : val) arr.append(nativeToQJsonValue(el));
-        return arr;
-    }
-    if (val.is_object()) {
-        QJsonObject obj;
-        for (auto it = val.begin(); it != val.end(); ++it) {
-            obj.insert(QString::fromStdString(it.key()), nativeToQJsonValue(it.value()));
-        }
-        return obj;
-    }
-    return QJsonValue::Null;
 }
 
 AppPaths::Profile profileAt(const fs::path &path)
@@ -3073,19 +3022,21 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     return outcome;
 }
 
-QJsonObject legacyInput(const LegacyPreparation &command, int workspaceFd, const struct stat &workspace)
+native::Json legacyInput(const LegacyPreparation &command, int workspaceFd, const struct stat &workspace)
 {
-    return {{"operation", QString::fromStdString(command.operation)},
-        {"source_identity", QString::fromStdString(command.sourceIdentity)},
-        {"source_digest", QString::fromStdString(command.sourceDigest)},
-        {"media_root", QString::fromStdString(command.mediaRoot)},
-        {"home", command.home.installationPath()}, {"workspace_identity", directoryIdentity(workspaceFd, workspace)}};
+    return {
+        {"operation", command.operation},
+        {"source_identity", command.sourceIdentity},
+        {"source_digest", command.sourceDigest},
+        {"media_root", command.mediaRoot},
+        {"home", jsonqt::jstr(command.home.installationPath())},
+        {"workspace_identity", jsonqt::jstr(directoryIdentity(workspaceFd, workspace))},
+    };
 }
 
-QByteArray legacyJson(const QJsonObject &body)
+QByteArray legacyJson(const native::Json &body)
 {
-    const std::string dumped = native::dumpJson(qJsonValueToNative(body));
-    return QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size()));
+    return jsonqt::toJsonBytes(body);
 }
 
 QString legacyDigest(ByteView raw)
@@ -3099,12 +3050,12 @@ ByteView bytesOf(const QByteArray &raw)
     return {reinterpret_cast<const std::uint8_t *>(raw.constData()), static_cast<std::size_t>(raw.size())};
 }
 
-QJsonObject legacyReceipt(ByteView raw)
+native::Json legacyReceipt(ByteView raw)
 {
     const auto parsed = native::parseJson(
         std::string_view(reinterpret_cast<const char *>(raw.data()), raw.size()));
-    if (!parsed || !parsed->is_object()) return {};
-    return nativeToQJsonValue(*parsed).toObject();
+    if (!parsed || !parsed->is_object()) return native::Json::object();
+    return *parsed;
 }
 
 void publishLegacyFile(int fd, int scratch, const char *name, ByteView raw, const PortableStop &stop)
@@ -3964,10 +3915,10 @@ void checkPreparedFootprint(int fd, bool moved)
 }
 
 std::size_t admitLegacyPlaylistMatches(const Database &db, const LegacyPreparation &command,
-    const QJsonObject &receipt, const ReadLegacyPlaylistMatches &readMatches, const PortableStop &stop)
+    const native::Json &receipt, const ReadLegacyPlaylistMatches &readMatches, const PortableStop &stop)
 {
-    const auto origin = receipt["source_origin"].toString().toStdString();
-    const auto generation = receipt["preview"].toObject()["source_generation"].toString().toStdString();
+    const auto origin = native::getString(receipt, "source_origin");
+    const auto generation = native::getString(native::getObjectOrEmpty(receipt, "preview"), "source_generation");
     checkIdentity(origin, "origin");
     checkIdentity(generation, "generation");
     if (!Query(db, R"(SELECT 1 FROM principal_trust t JOIN identity i ON i.rid=t.origin_rid
@@ -4049,7 +4000,7 @@ std::size_t admitLegacyPlaylistMatches(const Database &db, const LegacyPreparati
 
 }
 
-CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
+CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
     const PrepareLegacyRecords &records, const LegacyPairFence &fence, const PortableStop &stop)
 {
     return storeResult([&] {
@@ -4068,12 +4019,12 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
             fence(path, [&](const QString &value) { digest = value; });
             return digest;
         };
-        const auto complete = [&](const HistoryPath &path, QJsonObject result) {
+        const auto complete = [&](const HistoryPath &path, native::Json result) {
             PairProtocol::verifyWritable(path, stop);
             const auto [core, history] = reopen(path, true);
-            if (core.listener != result["listener"].toString().toStdString() || core.listener != history.listener ||
-                core.writerOrigin != result["core_origin"].toString().toStdString() ||
-                history.writerOrigin != result["history_origin"].toString().toStdString())
+            if (core.listener != native::getString(result, "listener") || core.listener != history.listener ||
+                core.writerOrigin != native::getString(result, "core_origin") ||
+                history.writerOrigin != native::getString(result, "history_origin"))
                 fail(CoreErrorCode::WrongOwner, "The prepared pair differs from its receipt");
             const auto store = checkedResult(HistoryStore::open(path));
             const auto reopenedCore = checkedResult(CoreStore::open(path.corePath()));
@@ -4082,32 +4033,35 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
             const auto count = [](const Database &db, const char *query) {
                 return static_cast<qint64>(pragma(db, query));
             };
-            result.insert("reopened_history", QJsonObject{
+            result["reopened_history"] = native::Json{
                 {"listens", count(historySql, "SELECT count(*) FROM history_listen")},
                 {"imported", count(historySql, "SELECT count(*) FROM history_evidence WHERE kind='org.muzaiten.legacy-import/1'")},
                 {"play_events", count(historySql, "SELECT count(*) FROM history_runtime WHERE kind='play-event/1'")},
                 {"radio_picks", count(historySql, "SELECT count(*) FROM history_runtime WHERE kind='org.muzaiten.radio-pick/1'")},
                 {"queue_removals", count(historySql, "SELECT count(*) FROM history_runtime WHERE kind='org.muzaiten.queue-removal/1'")},
-            });
-            result.insert("reopened_core", QJsonObject{
+            };
+            result["reopened_core"] = native::Json{
                 {"recordings", count(coreSql, "SELECT count(*) FROM record WHERE kind='recording'")},
                 {"files", count(coreSql, "SELECT count(*) FROM record WHERE kind='file'")},
                 {"playlists", count(coreSql, "SELECT count(*) FROM playlist WHERE kind='playlist' AND retired=0")},
                 {"queues", count(coreSql, "SELECT count(*) FROM ops_queue_doc WHERE retired=0")},
                 {"occurrences", count(coreSql, "SELECT count(*) FROM occurrence WHERE current=1")},
                 {"rating_contexts", count(coreSql, "SELECT count(*) FROM evidence WHERE kind='rating-context/1'")},
-            });
+            };
 
             Query recordedSubjects(coreSql, "SELECT i.public_id FROM record r JOIN identity i USING(rid)"
                 " WHERE r.kind='recording' ORDER BY r.rid LIMIT 24");
             std::vector<std::string> subjects;
             while (recordedSubjects.next()) subjects.emplace_back(recordedSubjects.text(0));
-            QJsonArray reviews;
+            native::Json reviews = native::Json::array();
             for (const auto &view : checkedResult(reopenedCore.personalViews(core.listener, subjects))) {
-                auto row = QJsonObject{{"recording", QString::fromStdString(view.subject)},
+                native::Json row{
+                    {"recording", view.subject},
                     {"cleared", view.active.state == PersonalState::Cleared},
-                    {"conflict", view.ratings.conflict()}, {"heads", static_cast<qint64>(view.ratings.heads.size())}};
-                if (view.active.score) row.insert("value", static_cast<int>(*view.active.score));
+                    {"conflict", view.ratings.conflict()},
+                    {"heads", static_cast<qint64>(view.ratings.heads.size())},
+                };
+                if (view.active.score) row["value"] = static_cast<int>(*view.active.score);
                 const auto observations = checkedResult(reopenedCore.evidenceFor(view.subject,
                     "org.muzaiten.rating-reconstruction/1", 1));
                 if (!observations.empty()) {
@@ -4115,16 +4069,16 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
                     const auto *value = member(held, "value");
                     if (value) {
                         const auto original = textMember(*value, "path");
-                        row.insert("path", QString::fromUtf8(original.data(), static_cast<qsizetype>(original.size())));
+                        row["path"] = std::string(original);
                         if (const auto *score = get<std::uint64_t>(member(*value, "legacy_effective")))
-                            row.insert("legacy_effective", static_cast<qint64>(*score));
+                            row["legacy_effective"] = static_cast<qint64>(*score);
                     }
                 }
-                reviews.append(row);
+                reviews.push_back(std::move(row));
             }
-            result.insert("rating_sample", reviews);
-            result.insert("output", decodeNativePath(destination));
-            result.insert("ok", true);
+            result["rating_sample"] = std::move(reviews);
+            result["output"] = jsonqt::jstr(decodeNativePath(destination));
+            result["ok"] = true;
             return result;
         };
         const bool reclaimed = reclaimFreshStage(parent.fd, command.workspace, leaf);
@@ -4137,16 +4091,16 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
                 CoreErrorCode::WrongOwner, "Invalid legacy preparation receipt");
             if (!raw) fail(CoreErrorCode::WrongOwner, "Legacy preparation destination is occupied");
             auto saved = legacyReceipt(*raw);
-            if (saved["schema"].toString() != QStringLiteral("muzaiten-legacy-preparation/2") ||
-                saved["input"].toObject() != input)
+            if (native::getString(saved, "schema") != "muzaiten-legacy-preparation/2" ||
+                native::getObjectOrEmpty(saved, "input") != input)
                 fail(CoreErrorCode::WrongOwner, "Legacy preparation destination belongs to another cut or operation");
-            const auto generation = checkedResult(GenerationId::parse(saved["generation"].toString().toStdString()));
+            const auto generation = checkedResult(GenerationId::parse(native::getString(saved, "generation")));
             const auto path = checkedResult(HistoryPath::checked(profileAt(destination), generation));
             auto result = complete(path, saved);
-            result.insert("replayed", true);
-            result.insert("reviewable", saved["prior_selector"] == QStringLiteral("legacy") &&
-                seal(path) == saved["pair_seal"].toString());
-            result.insert("preparation_digest", legacyDigest(*raw));
+            result["replayed"] = true;
+            result["reviewable"] = native::getString(saved, "prior_selector") == "legacy" &&
+                seal(path) == jsonqt::qstr(saved, "pair_seal");
+            result["preparation_digest"] = jsonqt::jstr(legacyDigest(*raw));
             if (!reclaimed) sync(parent.fd);
             return result;
         }
@@ -4161,32 +4115,34 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
         PairProtocol::restoreFresh(path, *converted.stage, {converted.listener, converted.origin}, stop);
         converted.stage.reset();
         const auto [core, history] = reopen(path, false);
-        QJsonObject receipt{
-            {"schema", QStringLiteral("muzaiten-legacy-preparation/2")}, {"input", input},
+        native::Json receipt{
+            {"schema", "muzaiten-legacy-preparation/2"},
+            {"input", input},
             {"delivery_continuity", true},
-            {"generation", QString::fromStdString(generation.text())},
-            {"listener", QString::fromStdString(converted.listener)},
-            {"source_origin", QString::fromStdString(converted.origin)},
-            {"core_origin", QString::fromStdString(core.writerOrigin)},
-            {"history_origin", QString::fromStdString(history.writerOrigin)},
-            {"preview", converted.preview}, {"replayed", false},
+            {"generation", generation.text()},
+            {"listener", converted.listener},
+            {"source_origin", converted.origin},
+            {"core_origin", core.writerOrigin},
+            {"history_origin", history.writerOrigin},
+            {"preview", converted.preview.is_object() ? converted.preview : native::Json::object()},
+            {"replayed", false},
         };
         auto result = complete(path, receipt);
         const auto selected = readOptionalSelected(command.home);
         const auto generationDir = root / "data" / "generations" / generation.text();
         const Descriptor preparedDir(::open(generationDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-        receipt.insert("generation_identity", directoryIdentity(preparedDir.fd, privateDirectory(preparedDir.fd)));
-        receipt.insert("prior_selector", selected ? QString::fromStdString(selected->generation.text()) : QStringLiteral("legacy"));
-        receipt.insert("pair_seal", seal(path));
+        receipt["generation_identity"] = jsonqt::jstr(directoryIdentity(preparedDir.fd, privateDirectory(preparedDir.fd)));
+        receipt["prior_selector"] = selected ? selected->generation.text() : std::string("legacy");
+        receipt["pair_seal"] = jsonqt::jstr(seal(path));
         {
             const auto verifyCore = checkedResult(CoreStore::open(path.corePath()));
             const auto verifyHistory = checkedResult(HistoryStore::open(path));
             staging.recordStagedCut(readStagedStoreCut(verifyCore, verifyHistory));
         }
         const auto raw = legacyJson(receipt);
-        for (const auto *key : {"generation_identity", "prior_selector", "pair_seal"}) result.insert(key, receipt[key]);
-        result.insert("reviewable", !selected);
-        result.insert("preparation_digest", legacyDigest(bytesOf(raw)));
+        for (const auto *key : {"generation_identity", "prior_selector", "pair_seal"}) result[key] = receipt[key];
+        result["reviewable"] = !selected;
+        result["preparation_digest"] = jsonqt::jstr(legacyDigest(bytesOf(raw)));
         const Descriptor directory(::open(root.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         privateDirectory(directory.fd);
         writePrivateFileAt(directory.fd, legacyReceiptTempName,
@@ -4208,7 +4164,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
     });
 }
 
-CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, LegacyCutover action,
+CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, LegacyCutover action,
     const QString &digest, const fs::path &publicationScratch, const LegacyPairFence &fence, const LegacyRecheck &recheck,
     const PrepareLegacyRuntime &initializeRuntime, const PrepareLegacyRuntime &retainPlayback,
     const ReadLegacyPlaylistMatches &playlistMatches, const PortableStop &stop)
@@ -4227,10 +4183,11 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
         if (!reviewed || legacyDigest(*reviewed) != digest)
             fail(CoreErrorCode::StaleRevision, "Preparation differs from the reviewed digest");
         const auto receipt = legacyReceipt(*reviewed);
-        if (receipt["schema"] != QStringLiteral("muzaiten-legacy-preparation/2") || receipt["input"].toObject() != input ||
-            receipt["prior_selector"] != QStringLiteral("legacy"))
+        if (native::getString(receipt, "schema") != "muzaiten-legacy-preparation/2" ||
+            native::getObjectOrEmpty(receipt, "input") != input ||
+            native::getString(receipt, "prior_selector") != "legacy")
             fail(CoreErrorCode::WrongOwner, "Preparation belongs to another cut or prior selection");
-        const auto generation = checkedResult(GenerationId::parse(receipt["generation"].toString().toStdString()));
+        const auto generation = checkedResult(GenerationId::parse(native::getString(receipt, "generation")));
         const auto target = checkedResult(HistoryPath::checked(command.home, generation));
         const auto directory = checkedResult(HistoryPath::selectedFile(command.home)).parent_path();
         if (action == LegacyCutover::Confirm) {
@@ -4274,16 +4231,16 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
         const Descriptor held(::open((moved ? generationDir : original / generation.text()).c_str(),
             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         const auto heldStat = privateDirectory(held.fd);
-        if (!directoryIdentityMatches(held.fd, heldStat, receipt["generation_identity"].toString()) ||
+        if (!directoryIdentityMatches(held.fd, heldStat, jsonqt::qstr(receipt, "generation_identity")) ||
             homeStat.st_dev != heldStat.st_dev)
             fail(CoreErrorCode::WrongOwner, "Prepared generation changed or uses a different filesystem");
         const auto owner = GenerationLease::acquire(currentPath.corePath(), false);
         owner->publishReaders();
         const bool enrichMatches = action == LegacyCutover::RecoverMatches;
         const auto checkOwners = [&](const CoreInstallation &core, const HistoryInstallation &history) {
-            if (core.listener != receipt["listener"].toString().toStdString() ||
-                core.writerOrigin != receipt["core_origin"].toString().toStdString() ||
-                history.writerOrigin != receipt["history_origin"].toString().toStdString())
+            if (core.listener != native::getString(receipt, "listener") ||
+                core.writerOrigin != native::getString(receipt, "core_origin") ||
+                history.writerOrigin != native::getString(receipt, "history_origin"))
                 fail(CoreErrorCode::WrongOwner, "Prepared pair identities differ from the receipt");
         };
         if (!enrichMatches) {
@@ -4307,6 +4264,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
         }
         std::size_t addedMatches = 0;
         const auto runtime = profileAt(generationDir / "bridge-runtime");
+        const bool deliveryContinuity = native::getBool(receipt, "delivery_continuity", false);
         const auto validateRuntimeProfile = [&](bool requireDeliveryLedger) {
             try {
                 const auto checked = StoreGeneration::bridgeRuntimeProfile(
@@ -4315,7 +4273,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                     if (StorePaths::resolvedPath(path) != StorePaths::absolute(path))
                         fail(CoreErrorCode::UnsafePath, "Bridge runtime uses an aliased directory");
                 }
-                if (receipt["delivery_continuity"].toBool()) {
+                if (deliveryContinuity) {
                     validateLegacyDeliveryLedger(checked, publicationScratch, command.sourceIdentity,
                         requireDeliveryLedger, stop);
                 }
@@ -4323,6 +4281,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                 fail(CoreErrorCode::UnsafePath, failure.what());
             }
         };
+        const QString previewMediaDigest = jsonqt::qstr(native::getObjectOrEmpty(receipt, "preview"), "media_witness_digest");
         if (!replayed) {
             if (initial) {
                 checkPreparedFootprint(held.fd, moved);
@@ -4330,10 +4289,10 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
             }
             const auto targetOwner = moved ? owner : GenerationLease::acquire(target.corePath(), true);
             fence(currentPath, [&](const QString &actual) {
-                if (initial && actual != receipt["pair_seal"].toString())
+                if (initial && actual != jsonqt::qstr(receipt, "pair_seal"))
                     fail(CoreErrorCode::StaleRevision, "Prepared Core or History changed after review");
                 checkCancelled(stop);
-                recheck(publish ? receipt["preview"].toObject()["media_witness_digest"].toString() : QString());
+                recheck(publish ? previewMediaDigest : QString());
                 if (!adoption) publishLegacyFile(parent.fd, scratch.fd, legacyAdoptionName, *reviewed, stop);
                 if (!moved) {
                     const Descriptor from(::open(original.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
@@ -4364,7 +4323,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                     retainPlayback(runtime);
                 }
                 checkCancelled(stop);
-                recheck(publish ? receipt["preview"].toObject()["media_witness_digest"].toString() : QString());
+                recheck(publish ? previewMediaDigest : QString());
                 if (initial) {
                     publishLegacyFile(parent.fd, scratch.fd, selectedName, selection, stop);
                 } else {
@@ -4390,16 +4349,20 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
             sync(parent.fd);
         }
         const bool active = (selected && !revert) || publish;
-        return QJsonObject{{"ok", true}, {"generation", receipt["generation"]}, {"replayed", replayed},
+        return native::Json{
+            {"ok", true},
+            {"generation", native::getValue(receipt, "generation")},
+            {"replayed", replayed},
             {"playlist_match_evidence_added", static_cast<qint64>(addedMatches)},
-            {"prior_selector", QStringLiteral("legacy")},
-            {"selected", active ? receipt["generation"] : QJsonValue(QStringLiteral("legacy"))},
-            {"delivery", receipt["delivery_continuity"].toBool() ? QStringLiteral("local-ledger") : QStringLiteral("dormant")},
-            {"retained_edits", QStringLiteral("Edits to the adopted pair remain in its explicit generation.")}};
+            {"prior_selector", "legacy"},
+            {"selected", active ? native::getValue(receipt, "generation") : native::Json("legacy")},
+            {"delivery", deliveryContinuity ? "local-ledger" : "dormant"},
+            {"retained_edits", "Edits to the adopted pair remain in its explicit generation."},
+        };
     });
 }
 
-CoreResult<QJsonObject> readLegacyFacts(const HistoryPath &path, std::string_view after)
+CoreResult<native::Json> readLegacyFacts(const HistoryPath &path, std::string_view after)
 {
     return storeResult([&] {
         const auto core = checkedResult(CoreStore::open(path.corePath()));
@@ -4410,7 +4373,7 @@ CoreResult<QJsonObject> readLegacyFacts(const HistoryPath &path, std::string_vie
             JOIN principal_trust trust ON trust.origin_rid=e.origin_rid
             WHERE subject.public_id=?1 AND e.kind IN (?2,?3) AND trust.basis='predecessor' AND i.public_id>?4
             ORDER BY i.public_id LIMIT 101)", installation.listener, legacyAlbumRatingKind, legacyPlaycountKind, after);
-        QJsonArray facts;
+        native::Json facts = native::Json::array();
         std::set<std::pair<QString, QString>> albumKeys;
         QString next;
         while (rows.next()) {
@@ -4419,15 +4382,15 @@ CoreResult<QJsonObject> readLegacyFacts(const HistoryPath &path, std::string_vie
             const auto twin = dumpTwinRecord(rows.bytes(1));
             const auto parsedFact = native::parseJson(twin);
             const auto fact = (parsedFact && parsedFact->is_object())
-                ? nativeToQJsonValue(*parsedFact).toObject()
-                : QJsonObject{};
-            if (fact["kind"] == QString::fromLatin1(legacyAlbumRatingKind)) {
-                const auto key = fact["value"].toObject();
-                albumKeys.emplace(key["album_artist"].toString(), key["album"].toString());
+                ? *parsedFact
+                : native::Json::object();
+            if (native::getString(fact, "kind") == legacyAlbumRatingKind) {
+                const auto key = native::getObjectOrEmpty(fact, "value");
+                albumKeys.emplace(jsonqt::qstr(key, "album_artist"), jsonqt::qstr(key, "album"));
             }
-            facts.append(fact);
+            facts.push_back(fact);
         }
-        QJsonArray editionCandidates;
+        native::Json editionCandidates = native::Json::array();
         const auto display = [](std::string_view value) { return QString::fromUtf8(value.data(), value.size()); };
         if (!albumKeys.empty()) {
             auto listed = core.visitBridgedLocalFiles([&](auto file, auto, auto recording, const Value &columns) {
@@ -4435,14 +4398,23 @@ CoreResult<QJsonObject> readLegacyFacts(const HistoryPath &path, std::string_vie
                 const auto artist = display(textMember(columns, "album_artist_name"));
                 const auto title = display(textMember(columns, "album_title"));
                 if (!albumKeys.contains({artist, title})) return;
-                editionCandidates.append(QJsonObject{{"album_artist", artist}, {"album", title}, {"file", display(file)},
-                    {"path", display(textMember(columns, "path"))}, {"recording", display(recording)},
-                    {"stated_release", display(textMember(columns, "musicbrainz_release_id"))}});
+                editionCandidates.push_back(native::Json{
+                    {"album_artist", jsonqt::jstr(artist)},
+                    {"album", jsonqt::jstr(title)},
+                    {"file", std::string(file)},
+                    {"path", std::string(textMember(columns, "path"))},
+                    {"recording", std::string(recording)},
+                    {"stated_release", std::string(textMember(columns, "musicbrainz_release_id"))},
+                });
             });
             if (!listed) throw Failure{std::move(listed.error())};
         }
-        return QJsonObject{{"ok", true}, {"facts", facts}, {"edition_candidates", editionCandidates},
-            {"next", facts.size() == 100 ? next : QString()}};
+        return native::Json{
+            {"ok", true},
+            {"facts", std::move(facts)},
+            {"edition_candidates", std::move(editionCandidates)},
+            {"next", facts.size() == 100 ? jsonqt::jstr(next) : std::string{}},
+        };
     });
 }
 

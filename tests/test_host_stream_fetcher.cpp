@@ -126,14 +126,12 @@ QByteArray makeToneWavBytes(double frequencyHz, int durationMs, quint32 sampleRa
 
 bool hasTimingStage(quint64 attempt, QStringView stage, std::optional<bool> expectedOk = std::nullopt)
 {
-    const auto plays = TimingHistory::instance().playback(
-        QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false)
-        .value(QStringLiteral("plays")).toArray();
-    if (plays.isEmpty()) return false;
-    for (const auto &row : plays.first().toObject().value(QStringLiteral("rows")).toArray()) {
-        const auto obj = row.toObject();
-        if (obj.value(QStringLiteral("stage")).toString() == stage) {
-            if (!expectedOk.has_value() || obj.value(QStringLiteral("ok")).toBool() == *expectedOk) {
+    const auto plays = muzaiten::jsonqt::fieldArray(TimingHistory::instance().playback(
+        QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false), "plays");
+    if (plays.empty()) return false;
+    for (const auto &row : muzaiten::jsonqt::fieldArray(plays.front(), "rows")) {
+        if (muzaiten::jsonqt::qstr(row, "stage") == stage) {
+            if (!expectedOk.has_value() || muzaiten::jsonqt::boolField(row, "ok") == *expectedOk) {
                 return true;
             }
         }
@@ -1957,9 +1955,9 @@ private slots:
             for (const QString &line : capturedLogs) checkClean(QStringLiteral("Qt log"), line);
         }
         for (const quint64 attempt : attempts) {
-            const QString json = QString::fromUtf8(QJsonDocument(
+            const QString json = muzaiten::jsonqt::toJsonQString(
                 TimingHistory::instance().playback(
-                    QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false)).toJson(QJsonDocument::Compact));
+                    QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false));
             checkClean(QStringLiteral("TimingHistory"), json);
         }
     }
@@ -2207,14 +2205,13 @@ private slots:
             QCOMPARE(player.playbackErrorCode(), QStringLiteral("source_open_failed"));
             QVERIFY(!player.playbackErrorMessage().isEmpty());
 
-            const QJsonObject timing = TimingHistory::instance().playback(
+            const muzaiten::native::Json timing = TimingHistory::instance().playback(
                 QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false);
             bool sawReason = false;
-            for (const QJsonValue &playVal : timing.value(QStringLiteral("plays")).toArray()) {
-                for (const QJsonValue &rowVal : playVal.toObject().value(QStringLiteral("rows")).toArray()) {
-                    const QJsonObject row = rowVal.toObject();
-                    if (!row.value(QStringLiteral("ok")).toBool(true)
-                        && row.value(QStringLiteral("reason")).toString() == QLatin1String("source_open_failed")) {
+            for (const auto &playVal : muzaiten::jsonqt::fieldArray(timing, "plays")) {
+                for (const auto &row : muzaiten::jsonqt::fieldArray(playVal, "rows")) {
+                    if (!muzaiten::jsonqt::boolField(row, "ok", true)
+                        && muzaiten::jsonqt::qstr(row, "reason") == QLatin1String("source_open_failed")) {
                         sawReason = true;
                     }
                 }

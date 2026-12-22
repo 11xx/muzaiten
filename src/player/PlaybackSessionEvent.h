@@ -1,8 +1,8 @@
 #pragma once
 
+#include "native/Json.h"
 #include "player/MediaResolver.h"
 
-#include <QJsonObject>
 #include <QString>
 
 struct PlaybackReportScope {
@@ -16,7 +16,7 @@ struct PlaybackSessionEvent {
     quint32 eventSeq = 0;
     Kind kind = Kind::Started;
     QString trackPath;
-    QJsonObject reportContext;
+    muzaiten::native::Json reportContext = muzaiten::native::Json::object();
     qint64 atMs = 0;
     qint64 positionMs = 0;
     qint64 audibleMs = 0;
@@ -38,5 +38,5 @@ struct PlaybackSessionEvent {
     MediaRendition requestedRendition;
     MediaRendition actualRendition;
     QString listenId;
-    QJsonObject toJson() const;
+    muzaiten::native::Json toJson() const;
 };

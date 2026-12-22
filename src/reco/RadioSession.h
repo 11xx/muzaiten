@@ -1,10 +1,10 @@
 #pragma once
 
 #include "core/Track.h"
+#include "native/Json.h"
 #include "reco/TrackScorer.h"
 
 #include <QHash>
-#include <QJsonObject>
 #include <QList>
 #include <QSet>
 #include <QString>
@@ -127,7 +127,7 @@ public:
     // Sequencing state and the optional aggregate seed. Pick reasons are not
     // included: restored pre-restart rows can continue sequencing correctly, but
     // only new picks have freshly computed explanations.
-    QJsonObject constraintState() const;
+    muzaiten::native::Json constraintState() const;
 
     // Counts every change to state a later batch would be scored against: the
     // owned RNG, the anchor cursor, recorded picks, resolved-path aliases and
@@ -138,7 +138,7 @@ public:
     // in-flight batch's snapshot is now stale must compare this rather than
     // whether picks came back, or a queue-silent mutation goes unnoticed.
     quint64 mutationGeneration() const { return m_mutationGeneration; }
-    void restoreConstraintState(const QJsonObject &state);
+    void restoreConstraintState(const muzaiten::native::Json &state);
 
     // Pure classifier for AppCore's radio re-roll heuristic: true when a play
     // ended before crossing the scrobble threshold (half the track's duration,

@@ -1068,14 +1068,14 @@ private slots:
         // Inject canaries into TimingHistory (traces) and verify redaction on read + diagnostic-status over IPC.
         TimingHistory::instance().host(9001, 1000, "attempt-canary", "play-request", true);
         TimingHistory::instance().bind(9001, 77, "attempt-canary");
-        TimingHistory::instance().helper(77, QJsonObject{
-            {QStringLiteral("correlation"), QStringLiteral("attempt-canary")},
-            {QStringLiteral("stage"), QStringLiteral("helper-trace")},
-            {QStringLiteral("detail"), QStringLiteral("Authorization: Bearer %1; Cookie: SAPISID=%2; api_key=%3; %4 %5 %6 %7")
+        TimingHistory::instance().helper(77, muzaiten::native::Json{
+            {"correlation", "attempt-canary"},
+            {"stage", "helper-trace"},
+            {"detail", muzaiten::jsonqt::jstr(QStringLiteral("Authorization: Bearer %1; Cookie: SAPISID=%2; api_key=%3; %4 %5 %6 %7")
                                            .arg(canaryBearer, canaryCookie, canaryApiKey, canaryOAuth,
-                                                canarySessionMem, canaryVaultPass, canaryProtected)},
-            {QStringLiteral("access_token"), canaryOAuth},
-            {QStringLiteral("vault_payload"), canaryVaultPass},
+                                                canarySessionMem, canaryVaultPass, canaryProtected))},
+            {"access_token", muzaiten::jsonqt::jstr(canaryOAuth)},
+            {"vault_payload", muzaiten::jsonqt::jstr(canaryVaultPass)},
         });
 
         diagClient.clearRawLog();
@@ -1095,32 +1095,34 @@ private slots:
         QTemporaryDir leakDir;
         QVERIFY(leakDir.isValid());
         IpcServer leakyServer;
-        leakyServer.setHandler([&](const QString &cmd, const QJsonObject &) -> QJsonObject {
+        leakyServer.setHandler([&](const QString &cmd, const muzaiten::native::Json &) -> muzaiten::native::Json {
+            using muzaiten::native::Json;
+            namespace jsonqt = muzaiten::jsonqt;
             if (cmd == QLatin1String("subscribe")) {
                 leakyServer.setCurrentClientSubscribed(true, {QStringLiteral("trace")}, 0);
-                return {{QStringLiteral("subscribed"), true}};
+                return Json{{"subscribed", true}};
             }
             if (cmd == QLatin1String("leak-error")) {
-                return {{QStringLiteral("error"),
+                return Json{{"error", jsonqt::jstr(
                          QStringLiteral("Failed with %1 Authorization: Bearer %2 Cookie: SAPISID=%3 api_key=%4 mem=%5 vault=%6 field=%7")
                              .arg(canaryOAuth, canaryBearer, canaryCookie, canaryApiKey,
-                                  canarySessionMem, canaryVaultPass, canaryProtected)}};
+                                  canarySessionMem, canaryVaultPass, canaryProtected))}};
             }
-            return {
-                {QStringLiteral("projection"), QJsonObject{
-                    {QStringLiteral("oauth"), canaryOAuth},
-                    {QStringLiteral("header"), QStringLiteral("Authorization: Bearer %1").arg(canaryBearer)},
-                    {QStringLiteral("cookie_line"), QStringLiteral("Cookie: SAPISID=%1").arg(canaryCookie)},
-                    {QStringLiteral("url"), QStringLiteral("https://user:%1@api.example/x?api_key=%2").arg(canaryVaultPass, canaryApiKey)},
-                    {QStringLiteral("session_memory_value"), canarySessionMem},
-                    {QStringLiteral("keyring_payload"), canaryVaultPass},
-                    {QStringLiteral("input_box"), QJsonObject{
-                        {QStringLiteral("protected"), true},
-                        {QStringLiteral("value"), canaryProtected},
-                        {QStringLiteral("text"), canaryProtected},
+            return Json{
+                {"projection", Json{
+                    {"oauth", jsonqt::jstr(canaryOAuth)},
+                    {"header", jsonqt::jstr(QStringLiteral("Authorization: Bearer %1").arg(canaryBearer))},
+                    {"cookie_line", jsonqt::jstr(QStringLiteral("Cookie: SAPISID=%1").arg(canaryCookie))},
+                    {"url", jsonqt::jstr(QStringLiteral("https://user:%1@api.example/x?api_key=%2").arg(canaryVaultPass, canaryApiKey))},
+                    {"session_memory_value", jsonqt::jstr(canarySessionMem)},
+                    {"keyring_payload", jsonqt::jstr(canaryVaultPass)},
+                    {"input_box", Json{
+                        {"protected", true},
+                        {"value", jsonqt::jstr(canaryProtected)},
+                        {"text", jsonqt::jstr(canaryProtected)},
                     }},
                 }},
-                {QStringLiteral("raw_text"), QStringLiteral("leaked: %1 %2 %3").arg(canarySessionMem, canaryVaultPass, canaryProtected)},
+                {"raw_text", jsonqt::jstr(QStringLiteral("leaked: %1 %2 %3").arg(canarySessionMem, canaryVaultPass, canaryProtected))},
             };
         });
         const QString leakSock = leakDir.filePath(QStringLiteral("leak.sock"));
@@ -1133,17 +1135,17 @@ private slots:
         QVERIFY(projReply.value(QStringLiteral("ok")).toBool());
         const QJsonObject errReply = leakProbe.requestReply({{QStringLiteral("command"), QStringLiteral("leak-error")}});
         QVERIFY(!errReply.value(QStringLiteral("ok")).toBool());
-        leakyServer.publishEvent(QStringLiteral("trace"), 1, {
-            {QStringLiteral("type"), QStringLiteral("trace")},
-            {QStringLiteral("cookie"), canaryCookie},
-            {QStringLiteral("msg"), QStringLiteral("event %1 %2 %3").arg(canaryOAuth, canarySessionMem, canaryProtected)},
+        leakyServer.publishEvent(QStringLiteral("trace"), 1, muzaiten::native::Json{
+            {"type", "trace"},
+            {"cookie", muzaiten::jsonqt::jstr(canaryCookie)},
+            {"msg", muzaiten::jsonqt::jstr(QStringLiteral("event %1 %2 %3").arg(canaryOAuth, canarySessionMem, canaryProtected))},
         });
         (void)leakProbe.drainEvents(30);
 
         const QByteArray combinedWire = diagClient.allRawBytes()
             + nonInteractiveAdmin.allRawBytes()
             + leakProbe.allRawBytes()
-            + QJsonDocument(TimingHistory::instance().playback(QStringLiteral("attempt-canary"), false)).toJson(QJsonDocument::Compact);
+            + muzaiten::jsonqt::toJsonBytes(TimingHistory::instance().playback(QStringLiteral("attempt-canary"), false));
         QVERIFY(!combinedWire.isEmpty());
         for (const QString &canary : allCanaries) {
             QVERIFY2(!combinedWire.contains(canary.toUtf8()),
@@ -1321,15 +1323,15 @@ private slots:
         capServer.setLimits(capLimits);
 
         QVector<IpcServer::Reply> heldReplies;
-        capServer.setHandler([&](const QString &cmd, const QJsonObject &) -> QJsonObject {
+        capServer.setHandler([&](const QString &cmd, const muzaiten::native::Json &) -> muzaiten::native::Json {
             if (cmd == QLatin1String("hold")) {
                 heldReplies.push_back(capServer.deferReply());
-                return {};
+                return muzaiten::native::Json::object();
             }
             if (cmd == QLatin1String("big")) {
-                return {{QStringLiteral("blob"), QString(3000, QLatin1Char('A'))}};
+                return muzaiten::native::Json{{"blob", std::string(3000, 'A')}};
             }
-            return {{QStringLiteral("pong"), true}};
+            return muzaiten::native::Json{{"pong", true}};
         });
         const QString capSock = capDir.filePath(QStringLiteral("cap.sock"));
         QVERIFY(capServer.listen(capSock));
@@ -1351,7 +1353,7 @@ private slots:
         QVERIFY(static_cast<bool>(heldReplies[1]));
         QVERIFY(!static_cast<bool>(heldReplies[2]));
         for (int i = 0; i < 2; ++i) {
-            heldReplies[i]({{QStringLiteral("released"), i}});
+            heldReplies[i](muzaiten::native::Json{{"released", i}});
         }
         QVector<QJsonObject> holdFrames;
         QVERIFY(QTest::qWaitFor([&] {
@@ -1537,18 +1539,18 @@ private slots:
 
         int executedSideEffects = 0;
         QVector<IpcServer::Reply> held;
-        server.setHandler([&](const QString &cmd, const QJsonObject &args) -> QJsonObject {
+        server.setHandler([&](const QString &cmd, const muzaiten::native::Json &args) -> muzaiten::native::Json {
             if (cmd == QLatin1String("defer-mutate")) {
                 auto reply = server.deferReply();
                 if (!reply) {
-                    return {{QStringLiteral("error"), QStringLiteral("Deferred reply unavailable")}};
+                    return muzaiten::native::Json{{"error", "Deferred reply unavailable"}};
                 }
                 ++executedSideEffects;
                 held.push_back(std::move(reply));
-                return {};
+                return muzaiten::native::Json::object();
             }
             Q_UNUSED(args);
-            return {{QStringLiteral("ok_ping"), true}};
+            return muzaiten::native::Json{{"ok_ping", true}};
         });
         const QString sock = dir.filePath(QStringLiteral("defer.sock"));
         QVERIFY(server.listen(sock));
@@ -1569,7 +1571,7 @@ private slots:
         QCOMPARE(executedSideEffects, cap);
 
         for (int i = 0; i < held.size(); ++i) {
-            held[i]({{QStringLiteral("seq"), i}});
+            held[i](muzaiten::native::Json{{"seq", i}});
         }
         QVector<QJsonObject> frames;
         QVERIFY(QTest::qWaitFor([&] {
@@ -1758,51 +1760,54 @@ private slots:
         SecretRedactor::ScopedSecret guard(redactor, liveSecret.toUtf8());
 
         // 1. JSON object keys containing registered secrets or credential patterns are scrubbed.
-        const QJsonObject inputWithSecretKeys{
-            {QStringLiteral("safe_key"), QStringLiteral("safe_value")},
-            {QStringLiteral("prefix_%1_suffix").arg(liveSecret), QStringLiteral("nested_val")},
-            {QStringLiteral("Authorization: Bearer %1").arg(patternBearer), 42},
-            {QStringLiteral("oauth_%1").arg(patternOAuth), QJsonObject{
-                {QStringLiteral("inner_%1").arg(liveSecret), QStringLiteral("inner_safe")},
+        using muzaiten::native::Json;
+        namespace jsonqt = muzaiten::jsonqt;
+        const Json inputWithSecretKeys{
+            {"safe_key", "safe_value"},
+            {jsonqt::jstr(QStringLiteral("prefix_%1_suffix").arg(liveSecret)), "nested_val"},
+            {jsonqt::jstr(QStringLiteral("Authorization: Bearer %1").arg(patternBearer)), 42},
+            {jsonqt::jstr(QStringLiteral("oauth_%1").arg(patternOAuth)), Json{
+                {jsonqt::jstr(QStringLiteral("inner_%1").arg(liveSecret)), "inner_safe"},
             }},
         };
-        const QJsonObject redactedKeys = redactor.redactJson(inputWithSecretKeys);
-        const QByteArray serializedKeys = QJsonDocument(redactedKeys).toJson(QJsonDocument::Compact);
+        const Json redactedKeys = redactor.redactJson(inputWithSecretKeys);
+        const QByteArray serializedKeys = jsonqt::toJsonBytes(redactedKeys);
         QVERIFY(!serializedKeys.contains(liveSecret.toUtf8()));
         QVERIFY(!serializedKeys.contains(patternBearer.toUtf8()));
         QVERIFY(!serializedKeys.contains(patternOAuth.toUtf8()));
-        QCOMPARE(redactedKeys.value(QStringLiteral("safe_key")).toString(), QStringLiteral("safe_value"));
-        QVERIFY(redactedKeys.contains(QStringLiteral("prefix_[redacted]_suffix")));
+        QCOMPARE(jsonqt::qstr(redactedKeys, "safe_key"), QStringLiteral("safe_value"));
+        QVERIFY(redactedKeys.contains("prefix_[redacted]_suffix"));
 
         // 2. Deep (20-level) JSON is preserved (not prematurely blanked at ~16 levels), while secrets at depth 20 are redacted.
-        QJsonObject deepLeaf{
-            {QStringLiteral("keep"), QStringLiteral("legitimate-leaf-20")},
-            {QStringLiteral("leak"), QStringLiteral("wrapped %1").arg(liveSecret)},
+        Json deepLeaf{
+            {"keep", "legitimate-leaf-20"},
+            {"leak", jsonqt::jstr(QStringLiteral("wrapped %1").arg(liveSecret))},
         };
-        QJsonObject nested20 = deepLeaf;
+        Json nested20 = deepLeaf;
         for (int level = 19; level >= 0; --level) {
-            nested20 = QJsonObject{{QStringLiteral("lvl_%1").arg(level), nested20}};
+            nested20 = Json{{jsonqt::jstr(QStringLiteral("lvl_%1").arg(level)), std::move(nested20)}};
         }
-        const QJsonObject redacted20 = redactor.redactJson(nested20);
-        QJsonObject cursor = redacted20;
+        const Json redacted20 = redactor.redactJson(nested20);
+        Json cursor = redacted20;
         for (int level = 0; level <= 19; ++level) {
             const QString k = QStringLiteral("lvl_%1").arg(level);
-            QVERIFY2(cursor.contains(k), qPrintable(QStringLiteral("Missing %1 at level %2").arg(k).arg(level)));
-            QVERIFY2(!cursor.value(QStringLiteral("redacted")).toBool(),
+            const std::string ks = jsonqt::jstr(k);
+            QVERIFY2(cursor.contains(ks), qPrintable(QStringLiteral("Missing %1 at level %2").arg(k).arg(level)));
+            QVERIFY2(!jsonqt::boolField(cursor, "redacted"),
                      qPrintable(QStringLiteral("Prematurely blanked at level %1").arg(level)));
-            cursor = cursor.value(k).toObject();
+            cursor = jsonqt::fieldObject(cursor, ks);
         }
-        QCOMPARE(cursor.value(QStringLiteral("keep")).toString(), QStringLiteral("legitimate-leaf-20"));
-        QCOMPARE(cursor.value(QStringLiteral("leak")).toString(), QStringLiteral("wrapped [redacted]"));
-        QVERIFY(!QJsonDocument(redacted20).toJson(QJsonDocument::Compact).contains(liveSecret.toUtf8()));
+        QCOMPARE(jsonqt::qstr(cursor, "keep"), QStringLiteral("legitimate-leaf-20"));
+        QCOMPARE(jsonqt::qstr(cursor, "leak"), QStringLiteral("wrapped [redacted]"));
+        QVERIFY(!jsonqt::toJsonBytes(redacted20).contains(liveSecret.toUtf8()));
 
         // Excessively deep (36-level) JSON is still bounded cleanly at depth 32.
-        QJsonObject nested36{{QStringLiteral("too_deep"), QStringLiteral("value")}};
+        Json nested36{{"too_deep", "value"}};
         for (int level = 35; level >= 0; --level) {
-            nested36 = QJsonObject{{QStringLiteral("d_%1").arg(level), nested36}};
+            nested36 = Json{{jsonqt::jstr(QStringLiteral("d_%1").arg(level)), std::move(nested36)}};
         }
-        const QJsonObject redacted36 = redactor.redactJson(nested36);
-        QVERIFY(!QJsonDocument(redacted36).toJson(QJsonDocument::Compact).contains("too_deep"));
+        const Json redacted36 = redactor.redactJson(nested36);
+        QVERIFY(!jsonqt::toJsonBytes(redacted36).contains("too_deep"));
 
         // 3. Registering >1,024 live secrets never silently evicts earlier still-live secrets; duplicate handles refcount cleanly.
         SecretRedactor manyRedactor;

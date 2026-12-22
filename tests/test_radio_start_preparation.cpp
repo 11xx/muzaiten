@@ -1,4 +1,5 @@
 #include <sstream>
+#include <any>
 #define private public
 #include "app/AppCore.h"
 #undef private
@@ -1258,10 +1259,10 @@ private slots:
 
         // Compare matching session modes. A drifting session updates its
         // musical context as it selects tracks, unlike a pinned session.
-        const QJsonObject savedArtistState{
-            {QStringLiteral("active"), true},
-            {QStringLiteral("kind"), QStringLiteral("artist")},
-            {QStringLiteral("artistName"), targetArtist},
+        const muzaiten::native::Json savedArtistState{
+            {"active", true},
+            {"kind", "artist"},
+            {"artistName", muzaiten::jsonqt::jstr(targetArtist)},
         };
         for (const QString &anchorMode : {QStringLiteral("pinned"), QStringLiteral("drift")}) {
             RestoredRadioRequest req;

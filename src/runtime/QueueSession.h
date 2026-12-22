@@ -1,9 +1,6 @@
 #pragma once
 #include <QByteArray>
 #include <QHash>
-#include <QJsonArray>
-#include <QJsonObject>
-#include <QJsonValue>
 #include <QSet>
 #include <QStringList>
 #include <QVector>
@@ -11,6 +8,7 @@
 #include "core/QueuePlaylistDiff.h"
 #include "domain/DomainCommands.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Signal.h"
 #include <vector>
 
@@ -40,8 +38,8 @@ public:
     void setExtensionTrackHydrator(std::function<void(QVector<Track> &)> hydrate,
                                    std::function<void()> onRestored = {});
     QString corePlaybackPath(const Track &track) const;
-    static QJsonObject snapshotTrackToJson(const Track &track, bool core, bool includeListingIdentity = false);
-    static Track snapshotTrackFromJson(const QJsonObject &object);
+    static muzaiten::native::Json snapshotTrackToJson(const Track &track, bool core, bool includeListingIdentity = false);
+    static Track snapshotTrackFromJson(const muzaiten::native::Json &object);
     static void hydrateListingIdentity(const muzaiten::domain::CoreStore &core,
                                        const ServiceRoutingTable &routing, Track &track);
 
@@ -68,16 +66,16 @@ public:
     static bool isValidEntryRunId(const QString &run);
     static bool isValidEntryVia(const QString &via);
     QString observedId() const;
-    bool hasObservedLink() const { return !m_observed.isEmpty(); }
+    bool hasObservedLink() const { return m_observed.is_object() && !m_observed.empty(); }
     // Save the linked draft while the queue still describes the user's edits.
     bool detachObservedQueue();
-    void linkObserved(const QJsonObject &record, const QStringList &occurrenceKeys,
+    void linkObserved(const muzaiten::native::Json &record, const QStringList &occurrenceKeys,
                       const QVector<qsizetype> &sourceRows = {}, bool exactOccurrences = false);
     QString appendObservedPage(const ObservedPlaylists &store, const QString &id, const QString &revision,
-                               QJsonObject page, const QStringList &addedIds, const QVector<qsizetype> &sourceRows);
+                               muzaiten::native::Json page, const QStringList &addedIds, const QVector<qsizetype> &sourceRows);
     void markGenerated(const QStringList &addedIds);
     void markDetours(const QStringList &addedIds);
-    QJsonObject observedDiff(const ObservedPlaylists &store, const QJsonObject &args, const QString &actor = {});
+    muzaiten::native::Json observedDiff(const ObservedPlaylists &store, const muzaiten::native::Json &args, const QString &actor = {});
     struct PlaylistRevision {
         QString label;
         QVector<Track> tracks;
@@ -117,27 +115,27 @@ public:
     void flushCoreQueue(std::function<void(bool)> done);
     std::function<void(const muzaiten::domain::CoreCommandOutcome *)> beginExtensionEnqueue(bool playNext);
     void scheduleQueueStateSave(bool immediate = false, int delayMs = 500);
-    QJsonObject queueSnapshotObject(const QString &, const QString & = {}) const;
-    QJsonObject loadQueueSnapshotsRoot() const;
-    void saveQueueSnapshotsRoot(const QJsonObject &);
-    QJsonObject queueSnapshotByKey(const QString &) const;
+    muzaiten::native::Json queueSnapshotObject(const QString &, const QString & = {}) const;
+    muzaiten::native::Json loadQueueSnapshotsRoot() const;
+    void saveQueueSnapshotsRoot(const muzaiten::native::Json &);
+    muzaiten::native::Json queueSnapshotByKey(const QString &) const;
     int savedQueueLimitSetting() const;
     int radioSavedQueueLimitSetting() const;
     bool savedQueueUnlimitedSetting() const;
     bool radioSavedQueueUnlimitedSetting() const;
     void ensureCurrentQueueIdentity();
     bool currentQueueBacklogEligible() const;
-    QJsonObject captureCurrentQueueSnapshot(const QString &source = {});
-    void pushQueueSnapshotToBacklog(const QJsonObject &snapshot);
+    muzaiten::native::Json captureCurrentQueueSnapshot(const QString &source = {});
+    void pushQueueSnapshotToBacklog(const muzaiten::native::Json &snapshot);
     void pushCurrentQueueToBacklog(const QString &, const QString & = {});
     void snapshotCurrentQueueAsPrevious(const QString & = {});
     void markQueueAsSpontaneous(const QString &id = {}, bool preserveGenerated = true);
     void setServiceRoutingProvider(std::function<std::shared_ptr<const ServiceRoutingTable>()> routing)
     { m_serviceRouting = std::move(routing); }
     void serviceRoutingChanged();
-    int mergeSnapshot(const QJsonObject &snapshot, const QString &actorId);
+    int mergeSnapshot(const muzaiten::native::Json &snapshot, const QString &actorId);
     QStringList enqueueEphemeral(QVector<Track> tracks, bool playNext, const QString &actorId);
-    void restoreSnapshot(const QJsonObject &snapshot, const QString &snapshotKey, int playIndex);
+    void restoreSnapshot(const muzaiten::native::Json &snapshot, const QString &snapshotKey, int playIndex);
     int removeSnapshots(const QStringList &keys);
     void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited,
                                int regularLimit = 15, int radioLimit = 15);
@@ -155,10 +153,10 @@ private:
     void refreshCoreSnapshots();
     bool submitCore(muzaiten::domain::CoreCommand command, bool current = false);
     void saveCoreQueueState();
-    void restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &generated,
+    void restoreEphemeralIds(const muzaiten::native::Json &ids, const muzaiten::native::Json &generated,
                              const QString &autoplayRun = {}, const QString &autoplayVia = {},
-                             const QJsonValue &generatedProvenance = QJsonValue::Undefined);
-    void writeGeneratedProvenance(QJsonObject &target, const QJsonArray &generated) const;
+                             const muzaiten::native::Json *generatedProvenance = nullptr);
+    void writeGeneratedProvenance(muzaiten::native::Json &target, const muzaiten::native::Json &generated) const;
     void saveCoreEphemeralIds();
     void syncObservedQueue(qsizetype skipStart = 0, qsizetype skipCount = 0);
     void restoreObservedQueue();
@@ -182,10 +180,10 @@ private:
     QString m_queueSourceName;
     QString m_queueSourcePlaylistCoreId;
     muzaiten::domain::DomainCoordinator *m_core = nullptr;
-    QJsonObject m_coreSnapshots;
+    muzaiten::native::Json m_coreSnapshots = muzaiten::native::Json::object();
     struct HydratedSnapshotCache {
         QByteArray fingerprint;
-        QJsonArray tracks;
+        muzaiten::native::Json tracks = muzaiten::native::Json::array();
         bool hasExtensionTracks = false;
     };
     QHash<QString, HydratedSnapshotCache> m_hydratedSnapshots;
@@ -216,8 +214,8 @@ private:
     QString m_autoplayRun;
     QString m_autoplayVia;
     QHash<QString, QPair<QString, QString>> m_generatedProvenance;
-    QJsonObject m_observed;
-    QJsonObject m_savedObserved;
+    muzaiten::native::Json m_observed = muzaiten::native::Json::object();
+    muzaiten::native::Json m_savedObserved = muzaiten::native::Json::object();
     QString m_savedEphemeralJson;
     QStringList m_pendingEphemeralPaths;
     QVector<PlaylistRevision> m_playlistRevisions;

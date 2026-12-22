@@ -4,13 +4,12 @@
 #include "ipc/IpcPolicy.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
+#include "native/Json.h"
 #include "native/Signal.h"
 #include "native/Sockets.h"
 
 #include <QByteArray>
 #include <QHash>
-#include <QJsonObject>
-#include <QJsonValue>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -36,8 +35,8 @@
 // Requests without request_id preserve strict FIFO reply ordering.
 class IpcServer final {
 public:
-    using Handler = std::function<QJsonObject(const QString &command, const QJsonObject &args)>;
-    using Reply = std::function<void(const QJsonObject &payload)>;
+    using Handler = std::function<muzaiten::native::Json(const QString &command, const muzaiten::native::Json &args)>;
+    using Reply = std::function<void(const muzaiten::native::Json &payload)>;
     using DisconnectHandler = std::function<void()>;
 
     struct ClientLimits {
@@ -76,7 +75,7 @@ public:
         quint64 commandId = 0;
         std::optional<qint64> notAfterMs;
         QByteArray canonicalPayloadHash;
-        QJsonValue requestId;
+        muzaiten::native::Json requestId;
         bool hasRequestId = false;
     };
 
@@ -162,14 +161,14 @@ public:
     // Non-blocking bounded event push to subscribed clients (or one target
     // client when `onlyClientId` is non-zero). Transitions stalled or backlogged
     // clients to rebase-required without blocking playback or healthy clients.
-    void publishEvent(const QString &domain, quint64 revision, const QJsonObject &eventPayload,
+    void publishEvent(const QString &domain, quint64 revision, const muzaiten::native::Json &eventPayload,
                       quint64 onlyClientId = 0);
 
     // Non-blocking targeted single-client event push by connectionId
     // (`currentIpcClientId()`). Never broadcasts globally, does not require
     // `subscribe`, and does not perturb delta-revision ack/rebase tracking.
     // Returns false if the client is gone or would exceed `maxOutboundBytes`.
-    bool sendEventToClient(quint64 clientId, const QJsonObject &eventPayload);
+    bool sendEventToClient(quint64 clientId, const muzaiten::native::Json &eventPayload);
 
     // Un-reclaimable external pin accounting reported in diagnosticsJson().
     void registerExternalPin(ExternalPin pin);
@@ -178,7 +177,7 @@ public:
 
     ServerStats stats() const { return m_stats; }
     int connectedClientCount() const { return static_cast<int>(m_clients.size()); }
-    QJsonObject diagnosticsJson(quint64 currentRuntimeRevision = 0) const;
+    muzaiten::native::Json diagnosticsJson(quint64 currentRuntimeRevision = 0) const;
 
     // Listens at the given path, taking an
     // atomic per-state lock before removing any stale socket file. False +
@@ -245,10 +244,10 @@ private:
     void onBytesWritten(ClientConnection *socket);
     void onClientDisconnected(ClientConnection *socket);
     void scheduleClientDisconnect(ClientConnection *socket);
-    QByteArray encodeReply(QJsonObject payload, bool hasRequestId = false,
-                           const QJsonValue &requestId = QJsonValue::Undefined,
+    QByteArray encodeReply(muzaiten::native::Json payload, bool hasRequestId = false,
+                           const muzaiten::native::Json &requestId = nullptr,
                            bool preserveLastFmAuthUrl = false) const;
-    QByteArray encodeEvent(QJsonObject payload) const;
+    QByteArray encodeEvent(muzaiten::native::Json payload) const;
     QByteArray replyFor(ClientConnection *socket, const QByteArray &line);
     bool writeOutboundChunk(ClientConnection *socket, const QByteArray &chunk);
     void answer(ClientConnection *socket, quint64 request, quint64 fifoSeq, const QByteArray &reply);

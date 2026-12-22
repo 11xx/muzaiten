@@ -2,10 +2,10 @@
 
 #include "core/RuntimeIdentity.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Signal.h"
 
 #include <QByteArray>
-#include <QJsonObject>
 #include <QQueue>
 #include <QString>
 #include <QStringList>
@@ -51,7 +51,7 @@ public:
         qsizetype maxInboundLineBytes = 16 * 1024 * 1024;
     };
 
-    using ReplyCallback = std::function<void(const QJsonObject &reply)>;
+    using ReplyCallback = std::function<void(const muzaiten::native::Json &reply)>;
 
     explicit RuntimeIpcClient(muzaiten::native::EventLoop *loop = nullptr);
     explicit RuntimeIpcClient(Options options, muzaiten::native::EventLoop *loop = nullptr);
@@ -90,7 +90,7 @@ public:
     bool reconnect();
     void disconnectFromRuntime();
 
-    bool sendCommand(const QString &command, const QJsonObject &args = {}, ReplyCallback callback = {});
+    bool sendCommand(const QString &command, const muzaiten::native::Json &args = muzaiten::native::Json::object(), ReplyCallback callback = {});
     bool subscribe(const QStringList &domains = {}, std::optional<quint64> sinceRevision = std::nullopt,
                    ReplyCallback callback = {});
 
@@ -107,9 +107,9 @@ public:
     muzaiten::native::Signal<State> stateChanged;
     muzaiten::native::Signal<> ready;
     muzaiten::native::Signal<> disconnected;
-    muzaiten::native::Signal<const QJsonObject &> eventReceived;
+    muzaiten::native::Signal<const muzaiten::native::Json &> eventReceived;
     muzaiten::native::Signal<quint64, quint64, quint64> rebaseRequired;
-    muzaiten::native::Signal<const QJsonObject &> rebased;
+    muzaiten::native::Signal<const muzaiten::native::Json &> rebased;
     muzaiten::native::Signal<const QString &, const QString &> rebaseFailed;
     muzaiten::native::Signal<const QString &, const QString &> handshakeFailed;
     muzaiten::native::Signal<const QString &> transportError;
@@ -118,7 +118,7 @@ public:
 private:
     struct PendingCommand {
         QString command;
-        QJsonObject args;
+        muzaiten::native::Json args = muzaiten::native::Json::object();
         ReplyCallback callback;
         bool internal = false;
     };
@@ -129,7 +129,7 @@ private:
     void teardownSocket(const QString &failCode, const QString &failMessage, bool emitDisconnectedSignal);
     void failCommands(QQueue<PendingCommand> &queue, const QString &code, const QString &message);
     bool flushWriteBuffer();
-    bool writeCommandImmediate(const QString &command, const QJsonObject &args, ReplyCallback callback, bool internal);
+    bool writeCommandImmediate(const QString &command, const muzaiten::native::Json &args, ReplyCallback callback, bool internal);
     void flushQueuedCommands();
     void beginHandshake();
     void beginAutoSubscribe();
@@ -141,16 +141,16 @@ private:
     void onSocketWriteReady(quint64 epoch);
     void onSocketDisconnected(quint64 epoch);
     void onSocketError(quint64 epoch, bool isPeerClosed, const QString &errorString);
-    void handleMessage(quint64 epoch, const QJsonObject &message);
-    void handleReply(quint64 epoch, const QJsonObject &reply);
-    void handleEvent(quint64 epoch, const QJsonObject &event);
-    void updateMetadataFromPayload(const QJsonObject &payload);
+    void handleMessage(quint64 epoch, const muzaiten::native::Json &message);
+    void handleReply(quint64 epoch, const muzaiten::native::Json &reply);
+    void handleEvent(quint64 epoch, const muzaiten::native::Json &event);
+    void updateMetadataFromPayload(const muzaiten::native::Json &payload);
     void triggerRebaseRecovery(quint64 epoch, quint64 acknowledgedRevision,
                                quint64 currentRevision, quint64 droppedDeltas);
     void startRebaseSync(quint64 epoch);
 
-    static QJsonObject buildSliceArgs(int offset, int limit, bool aroundCurrent);
-    static QJsonObject errorReply(const QString &code, const QString &message);
+    static muzaiten::native::Json buildSliceArgs(int offset, int limit, bool aroundCurrent);
+    static muzaiten::native::Json errorReply(const QString &code, const QString &message);
 
     muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::native::AliveGuard m_alive;

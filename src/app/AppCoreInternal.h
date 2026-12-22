@@ -94,12 +94,10 @@
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/CatalogueObservation.h"
+#include "core/JsonQt.h"
+#include "native/Json.h"
 #include "scrobble/HistoryWriter.h"
 #include "db/SettingsMirror.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonParseError>
 
 #include <algorithm>
 #include <ranges>
@@ -212,8 +210,8 @@ inline bool isReadablePath(const QString &p)
     return ::access(native.c_str(), R_OK) == 0;
 }
 
-inline QJsonObject trackJson(const Track &track, int index = -1,
-                             const RuntimeIpcV2::TrackJsonContext *ctx = nullptr)
+inline muzaiten::native::Json trackJson(const Track &track, int index = -1,
+                                        const RuntimeIpcV2::TrackJsonContext *ctx = nullptr)
 {
     return RuntimeIpcV2::trackToJson(track, index, ctx);
 }

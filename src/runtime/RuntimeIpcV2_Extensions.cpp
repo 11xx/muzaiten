@@ -41,6 +41,9 @@ std::optional<ExtensionSecretBackend> parseVaultBackend(const QString &name)
 
 namespace {
 
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
+
 using muzaiten::runtime_ipc_detail::catalogueResultToJson;
 using muzaiten::runtime_ipc_detail::makeError;
 using muzaiten::runtime_ipc_detail::mintUuidString;
@@ -92,112 +95,112 @@ const T *factValue(const ExtensionCatalogue::Fact<T> &fact)
     return std::get_if<T>(&fact);
 }
 
-QJsonObject referenceToJson(const ExtensionCatalogue::Reference &ref)
+Json referenceToJson(const ExtensionCatalogue::Reference &ref)
 {
-    return {
-        {QStringLiteral("service"), ref.service},
-        {QStringLiteral("item"), ref.item},
-        {QStringLiteral("key"), ref.key},
+    return Json{
+        {"service", jsonqt::jstr(ref.service)},
+        {"item", jsonqt::jstr(ref.item)},
+        {"key", jsonqt::jstr(ref.key)},
     };
 }
 
-QJsonObject catalogueItemToJson(const ExtensionCatalogue::Item &item)
+Json catalogueItemToJson(const ExtensionCatalogue::Item &item)
 {
-    QJsonObject src = referenceToJson(item.source.ref);
-    src.insert(QStringLiteral("scope"), reportedScopeName(item.source.reportedScope));
+    Json src = referenceToJson(item.source.ref);
+    src["scope"] = jsonqt::jstr(reportedScopeName(item.source.reportedScope));
 
-    QJsonObject obj{
-        {QStringLiteral("source"), src},
-        {QStringLiteral("kind"), subjectKindName(item.kind)},
-        {QStringLiteral("playable"), playabilityName(item.playability())},
-        {QStringLiteral("deliverable"), item.isDeliverable()},
-        {QStringLiteral("delivering_key"), item.deliveringKey()},
+    Json obj = {
+        {"source", std::move(src)},
+        {"kind", jsonqt::jstr(subjectKindName(item.kind))},
+        {"playable", jsonqt::jstr(playabilityName(item.playability()))},
+        {"deliverable", item.isDeliverable()},
+        {"delivering_key", jsonqt::jstr(item.deliveringKey())},
     };
 
-    if (!item.occurrenceKey.isEmpty()) obj.insert(QStringLiteral("occurrence_key"), item.occurrenceKey);
-    if (item.addedAtMs) obj.insert(QStringLiteral("added_at_ms"), *item.addedAtMs);
-    if (item.editable) obj.insert(QStringLiteral("editable"), *item.editable);
-    if (const auto *title = factValue(item.fields.title)) obj.insert(QStringLiteral("title"), *title);
-    if (const auto *name = factValue(item.fields.name)) obj.insert(QStringLiteral("name"), *name);
-    if (const auto *rel = factValue(item.fields.released)) obj.insert(QStringLiteral("released"), *rel);
-    if (const auto *origRel = factValue(item.fields.originalReleased)) obj.insert(QStringLiteral("original_released"), *origRel);
-    if (const auto *ver = factValue(item.fields.version)) obj.insert(QStringLiteral("version"), *ver);
-    if (const auto *dur = factValue(item.fields.durationMs)) obj.insert(QStringLiteral("duration_ms"), static_cast<qint64>(*dur));
-    if (const auto *exp = factValue(item.fields.explicitContent)) obj.insert(QStringLiteral("explicit"), *exp);
-    if (const auto *sup = factValue(item.supplier)) obj.insert(QStringLiteral("supplier"), *sup);
+    if (!item.occurrenceKey.isEmpty()) obj["occurrence_key"] = jsonqt::jstr(item.occurrenceKey);
+    if (item.addedAtMs) obj["added_at_ms"] = static_cast<std::int64_t>(*item.addedAtMs);
+    if (item.editable) obj["editable"] = *item.editable;
+    if (const auto *title = factValue(item.fields.title)) obj["title"] = jsonqt::jstr(*title);
+    if (const auto *name = factValue(item.fields.name)) obj["name"] = jsonqt::jstr(*name);
+    if (const auto *rel = factValue(item.fields.released)) obj["released"] = jsonqt::jstr(*rel);
+    if (const auto *origRel = factValue(item.fields.originalReleased)) obj["original_released"] = jsonqt::jstr(*origRel);
+    if (const auto *ver = factValue(item.fields.version)) obj["version"] = jsonqt::jstr(*ver);
+    if (const auto *dur = factValue(item.fields.durationMs)) obj["duration_ms"] = static_cast<std::int64_t>(*dur);
+    if (const auto *exp = factValue(item.fields.explicitContent)) obj["explicit"] = *exp;
+    if (const auto *sup = factValue(item.supplier)) obj["supplier"] = jsonqt::jstr(*sup);
 
     if (const auto *credits = factValue(item.fields.credits)) {
-        QJsonArray arr;
+        Json arr = Json::array();
         QString joined;
         for (const auto &c : *credits) {
-            QJsonObject co{{QStringLiteral("name"), c.name}};
-            if (c.join) co.insert(QStringLiteral("join"), *c.join);
+            Json co = {{"name", jsonqt::jstr(c.name)}};
+            if (c.join) co["join"] = jsonqt::jstr(*c.join);
             if (c.artist) {
-                QJsonObject a = referenceToJson(c.artist->ref);
-                a.insert(QStringLiteral("scope"), reportedScopeName(c.artist->reportedScope));
-                co.insert(QStringLiteral("artist"), a);
+                Json a = referenceToJson(c.artist->ref);
+                a["scope"] = jsonqt::jstr(reportedScopeName(c.artist->reportedScope));
+                co["artist"] = std::move(a);
             }
-            arr.append(co);
+            arr.push_back(std::move(co));
             joined += c.name;
             if (c.join) joined += *c.join;
         }
-        obj.insert(QStringLiteral("credits"), arr);
-        if (!joined.isEmpty()) obj.insert(QStringLiteral("artist"), joined);
+        obj["credits"] = std::move(arr);
+        if (!joined.isEmpty()) obj["artist"] = jsonqt::jstr(joined);
     }
     if (const auto *genres = factValue(item.fields.genres)) {
-        obj.insert(QStringLiteral("genres"), QJsonArray::fromStringList(QStringList(genres->cbegin(), genres->cend())));
+        obj["genres"] = jsonqt::toJsonStringArray(QStringList(genres->cbegin(), genres->cend()));
     }
     if (const auto *labels = factValue(item.fields.labels)) {
-        obj.insert(QStringLiteral("labels"), QJsonArray::fromStringList(QStringList(labels->cbegin(), labels->cend())));
+        obj["labels"] = jsonqt::toJsonStringArray(QStringList(labels->cbegin(), labels->cend()));
     }
-    if (item.trackNumber) obj.insert(QStringLiteral("track_number"), *item.trackNumber);
-    if (item.discNumber) obj.insert(QStringLiteral("disc_number"), *item.discNumber);
-    if (!item.likeStatus.isEmpty()) obj.insert(QStringLiteral("like_status"), item.likeStatus);
+    if (item.trackNumber) obj["track_number"] = *item.trackNumber;
+    if (item.discNumber) obj["disc_number"] = *item.discNumber;
+    if (!item.likeStatus.isEmpty()) obj["like_status"] = jsonqt::jstr(item.likeStatus);
 
     if (item.artwork) {
-        QJsonObject art{
-            {QStringLiteral("ref"), item.artwork->ref},
-            {QStringLiteral("handle"), item.artwork->handle},
+        Json art = {
+            {"ref", jsonqt::jstr(item.artwork->ref)},
+            {"handle", jsonqt::jstr(item.artwork->handle)},
         };
-        if (item.artwork->sha256) art.insert(QStringLiteral("sha256"), QString::fromLatin1(item.artwork->sha256->toHex()));
-        if (item.artwork->width) art.insert(QStringLiteral("width"), *item.artwork->width);
-        if (item.artwork->height) art.insert(QStringLiteral("height"), *item.artwork->height);
-        if (item.artwork->provisional) art.insert(QStringLiteral("provisional"), true);
-        obj.insert(QStringLiteral("artwork"), art);
+        if (item.artwork->sha256) art["sha256"] = item.artwork->sha256->toHex().toStdString();
+        if (item.artwork->width) art["width"] = *item.artwork->width;
+        if (item.artwork->height) art["height"] = *item.artwork->height;
+        if (item.artwork->provisional) art["provisional"] = true;
+        obj["artwork"] = std::move(art);
     }
     if (item.release) {
-        QJsonObject rel{{QStringLiteral("title"), item.release->title}};
-        if (item.release->ref) rel.insert(QStringLiteral("ref"), referenceToJson(*item.release->ref));
-        obj.insert(QStringLiteral("release"), rel);
+        Json rel = {{"title", jsonqt::jstr(item.release->title)}};
+        if (item.release->ref) rel["ref"] = referenceToJson(*item.release->ref);
+        obj["release"] = std::move(rel);
     }
     if (item.listing) {
-        QJsonObject l = referenceToJson(item.listing->source.ref);
-        l.insert(QStringLiteral("scope"), reportedScopeName(item.listing->source.reportedScope));
-        l.insert(QStringLiteral("playable"), playabilityName(item.listing->playable));
-        if (const auto *form = factValue(item.listing->form)) l.insert(QStringLiteral("form"), *form);
+        Json l = referenceToJson(item.listing->source.ref);
+        l["scope"] = jsonqt::jstr(reportedScopeName(item.listing->source.reportedScope));
+        l["playable"] = jsonqt::jstr(playabilityName(item.listing->playable));
+        if (const auto *form = factValue(item.listing->form)) l["form"] = jsonqt::jstr(*form);
         if (!item.listing->identifiers.isEmpty()) {
-            l.insert(QStringLiteral("identifiers"),
-                     QJsonArray::fromStringList(QStringList(item.listing->identifiers.cbegin(), item.listing->identifiers.cend())));
+            l["identifiers"] = jsonqt::toJsonStringArray(
+                QStringList(item.listing->identifiers.cbegin(), item.listing->identifiers.cend()));
         }
         if (const auto *qual = factValue(item.listing->quality)) {
-            QJsonArray qa;
+            Json qa = Json::array();
             for (const auto &r : *qual) {
-                QJsonObject ro;
-                if (r.codec) ro.insert(QStringLiteral("codec"), *r.codec);
-                if (r.bitDepth) ro.insert(QStringLiteral("bit_depth"), static_cast<qint64>(*r.bitDepth));
-                if (r.sampleRateHz) ro.insert(QStringLiteral("sample_rate_hz"), static_cast<qint64>(*r.sampleRateHz));
-                if (r.channels) ro.insert(QStringLiteral("channels"), static_cast<qint64>(*r.channels));
-                if (r.bitrateKbps) ro.insert(QStringLiteral("bitrate_kbps"), static_cast<qint64>(*r.bitrateKbps));
-                qa.append(ro);
+                Json ro = Json::object();
+                if (r.codec) ro["codec"] = jsonqt::jstr(*r.codec);
+                if (r.bitDepth) ro["bit_depth"] = static_cast<std::int64_t>(*r.bitDepth);
+                if (r.sampleRateHz) ro["sample_rate_hz"] = static_cast<std::int64_t>(*r.sampleRateHz);
+                if (r.channels) ro["channels"] = static_cast<std::int64_t>(*r.channels);
+                if (r.bitrateKbps) ro["bitrate_kbps"] = static_cast<std::int64_t>(*r.bitrateKbps);
+                qa.push_back(std::move(ro));
             }
-            l.insert(QStringLiteral("quality"), qa);
+            l["quality"] = std::move(qa);
         }
-        obj.insert(QStringLiteral("listing"), l);
+        obj["listing"] = std::move(l);
     }
     return obj;
 }
 
-QJsonObject componentToJson(const ExtensionCatalogue::Component &c)
+Json componentToJson(const ExtensionCatalogue::Component &c)
 {
     using K = ExtensionCatalogue::Component::Kind;
     using A = ExtensionCatalogue::Component::Action;
@@ -224,34 +227,34 @@ QJsonObject componentToJson(const ExtensionCatalogue::Component &c)
     case A::Unavailable: actionName = QStringLiteral("unavailable"); break;
     }
 
-    QJsonObject obj{
-        {QStringLiteral("kind"), kindName},
-        {QStringLiteral("text"), c.text},
+    Json obj = {
+        {"kind", jsonqt::jstr(kindName)},
+        {"text", jsonqt::jstr(c.text)},
     };
-    if (!c.subtitle.isEmpty()) obj.insert(QStringLiteral("subtitle"), c.subtitle);
-    if (!c.target.isEmpty()) obj.insert(QStringLiteral("target"), c.target);
+    if (!c.subtitle.isEmpty()) obj["subtitle"] = jsonqt::jstr(c.subtitle);
+    if (!c.target.isEmpty()) obj["target"] = jsonqt::jstr(c.target);
     if (c.kind == K::Action) {
-        obj.insert(QStringLiteral("action"), actionName);
-        obj.insert(QStringLiteral("action_index"), c.actionIndex);
-        if (c.actionRow >= 0) obj.insert(QStringLiteral("action_row"), c.actionRow);
-        if (c.rating >= 0) obj.insert(QStringLiteral("rating"), c.rating);
-        if (!c.preference.isEmpty()) obj.insert(QStringLiteral("preference"), c.preference);
+        obj["action"] = jsonqt::jstr(actionName);
+        obj["action_index"] = c.actionIndex;
+        if (c.actionRow >= 0) obj["action_row"] = c.actionRow;
+        if (c.rating >= 0) obj["rating"] = c.rating;
+        if (!c.preference.isEmpty()) obj["preference"] = jsonqt::jstr(c.preference);
     }
     if (!c.rows.isEmpty()) {
-        QJsonArray rowsArr;
-        for (const int r : c.rows) rowsArr.append(r);
-        obj.insert(QStringLiteral("rows"), rowsArr);
+        Json rowsArr = Json::array();
+        for (const int r : c.rows) rowsArr.push_back(r);
+        obj["rows"] = std::move(rowsArr);
     }
     if (c.subject) {
-        obj.insert(QStringLiteral("subject"), QJsonObject{
-            {QStringLiteral("row"), c.subject->row},
-            {QStringLiteral("cover"), c.subject->cover},
-        });
+        obj["subject"] = Json{
+            {"row", c.subject->row},
+            {"cover", c.subject->cover},
+        };
     }
     if (!c.children.isEmpty()) {
-        QJsonArray childrenArr;
-        for (const auto &child : c.children) childrenArr.append(componentToJson(child));
-        obj.insert(QStringLiteral("children"), childrenArr);
+        Json childrenArr = Json::array();
+        for (const auto &child : c.children) childrenArr.push_back(componentToJson(child));
+        obj["children"] = std::move(childrenArr);
     }
     return obj;
 }
@@ -260,7 +263,7 @@ QJsonObject componentToJson(const ExtensionCatalogue::Component &c)
 
 namespace muzaiten::runtime_ipc_detail {
 
-QJsonObject catalogueResultToJson(const QString &routeId, quint64 serial, const ExtensionCatalogue::Result &res)
+Json catalogueResultToJson(const QString &routeId, quint64 serial, const ExtensionCatalogue::Result &res)
 {
     QString modeName = QStringLiteral("flat");
     switch (res.presentation.mode) {
@@ -268,46 +271,46 @@ QJsonObject catalogueResultToJson(const QString &routeId, quint64 serial, const 
     case ExtensionCatalogue::Presentation::Mode::Layout: modeName = QStringLiteral("layout"); break;
     case ExtensionCatalogue::Presentation::Mode::Fallback: modeName = QStringLiteral("fallback"); break;
     }
-    QJsonArray comps;
-    for (const auto &c : res.presentation.components) comps.append(componentToJson(c));
+    Json comps = Json::array();
+    for (const auto &c : res.presentation.components) comps.push_back(componentToJson(c));
 
-    QJsonObject out{
-        {QStringLiteral("route_id"), routeId},
-        {QStringLiteral("serial"), static_cast<qint64>(serial)},
-        {QStringLiteral("collection_kind"), res.collectionKind},
-        {QStringLiteral("ordering"), res.ordering},
-        {QStringLiteral("session"), QJsonObject{
-            {QStringLiteral("extension_id"), res.session.extension},
-            {QStringLiteral("connection_id"), res.session.connection.id},
-            {QStringLiteral("connection_generation"), res.session.connection.generation},
-            {QStringLiteral("process_generation"), static_cast<qint64>(res.session.processGeneration)},
+    Json out = {
+        {"route_id", jsonqt::jstr(routeId)},
+        {"serial", static_cast<std::int64_t>(serial)},
+        {"collection_kind", jsonqt::jstr(res.collectionKind)},
+        {"ordering", jsonqt::jstr(res.ordering)},
+        {"session", Json{
+            {"extension_id", jsonqt::jstr(res.session.extension)},
+            {"connection_id", jsonqt::jstr(res.session.connection.id)},
+            {"connection_generation", static_cast<std::int64_t>(res.session.connection.generation)},
+            {"process_generation", static_cast<std::int64_t>(res.session.processGeneration)},
         }},
-        {QStringLiteral("presentation"), QJsonObject{
-            {QStringLiteral("mode"), modeName},
-            {QStringLiteral("components"), comps},
+        {"presentation", Json{
+            {"mode", jsonqt::jstr(modeName)},
+            {"components", std::move(comps)},
         }},
     };
 
     if (const auto *page = std::get_if<ExtensionCatalogue::Page>(&res.content)) {
-        out.insert(QStringLiteral("kind"), QStringLiteral("page"));
-        QJsonArray items;
-        for (const auto &it : page->items) items.append(catalogueItemToJson(it));
-        out.insert(QStringLiteral("items"), items);
-        out.insert(QStringLiteral("next_cursor"), page->next);
-        out.insert(QStringLiteral("has_more"), !page->next.isEmpty());
-        if (page->totalCount) out.insert(QStringLiteral("total_count"), *page->totalCount);
-        else out.insert(QStringLiteral("total_count"), QJsonValue::Null);
+        out["kind"] = "page";
+        Json items = Json::array();
+        for (const auto &it : page->items) items.push_back(catalogueItemToJson(it));
+        out["items"] = std::move(items);
+        out["next_cursor"] = jsonqt::jstr(page->next);
+        out["has_more"] = !page->next.isEmpty();
+        if (page->totalCount) out["total_count"] = *page->totalCount;
+        else out["total_count"] = nullptr;
     } else if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&res.content)) {
-        out.insert(QStringLiteral("kind"), QStringLiteral("item"));
-        out.insert(QStringLiteral("item"), catalogueItemToJson(*rootItem));
-        QJsonArray items;
-        for (const auto &it : res.detailItems) items.append(catalogueItemToJson(it));
-        out.insert(QStringLiteral("items"), items);
-        out.insert(QStringLiteral("next_cursor"), res.detailNext);
-        out.insert(QStringLiteral("has_more"), !res.detailNext.isEmpty());
-        if (res.detailTotalCount) out.insert(QStringLiteral("total_count"), *res.detailTotalCount);
-        else out.insert(QStringLiteral("total_count"), QJsonValue::Null);
-        out.insert(QStringLiteral("detail_dynamic"), res.detailDynamic);
+        out["kind"] = "item";
+        out["item"] = catalogueItemToJson(*rootItem);
+        Json items = Json::array();
+        for (const auto &it : res.detailItems) items.push_back(catalogueItemToJson(it));
+        out["items"] = std::move(items);
+        out["next_cursor"] = jsonqt::jstr(res.detailNext);
+        out["has_more"] = !res.detailNext.isEmpty();
+        if (res.detailTotalCount) out["total_count"] = *res.detailTotalCount;
+        else out["total_count"] = nullptr;
+        out["detail_dynamic"] = res.detailDynamic;
     }
     return out;
 }
@@ -316,11 +319,11 @@ QJsonObject catalogueResultToJson(const QString &routeId, quint64 serial, const 
 
 namespace {
 
-QString extensionIdFromArgs(const QJsonObject &args)
+QString extensionIdFromArgs(const Json &args)
 {
-    QString id = args.value(QStringLiteral("id")).toString().trimmed();
+    QString id = jsonqt::qstr(args, "id").trimmed();
     if (id.isEmpty()) {
-        id = args.value(QStringLiteral("extension_id")).toString().trimmed();
+        id = jsonqt::qstr(args, "extension_id").trimmed();
     }
     return id;
 }
@@ -361,7 +364,7 @@ QString signInStateMessage(ExtensionSignIn::State state, bool hasSession)
     return {};
 }
 
-QJsonObject serializeSignInView(const QString &extensionId, const ExtensionSignIn::View &view, bool hasSession)
+Json serializeSignInView(const QString &extensionId, const ExtensionSignIn::View &view, bool hasSession)
 {
     using namespace ExtensionSignIn;
     const bool active = view.state == State::Pending;
@@ -389,8 +392,8 @@ QJsonObject serializeSignInView(const QString &extensionId, const ExtensionSignI
     QString launchUrl;
     QString verificationUri;
     QString userCode;
-    QJsonArray choicesArr;
-    QJsonArray fieldsArr;
+    Json choicesArr = Json::array();
+    Json fieldsArr = Json::array();
 
     if (active && !view.prompt) {
         stage = QStringLiteral("waiting");
@@ -416,18 +419,18 @@ QJsonObject serializeSignInView(const QString &extensionId, const ExtensionSignI
             statusText = message;
             canAnswer = true;
             for (const auto &opt : choose->options) {
-                choicesArr.append(QJsonObject{
-                    {QStringLiteral("id"), opt.id},
-                    {QStringLiteral("label"), opt.label},
+                choicesArr.push_back(Json{
+                    {"id", jsonqt::jstr(opt.id)},
+                    {"label", jsonqt::jstr(opt.label)},
                 });
             }
-            fieldsArr.append(QJsonObject{
-                {QStringLiteral("id"), QStringLiteral("value")},
-                {QStringLiteral("label"), promptLabel},
-                {QStringLiteral("kind"), QStringLiteral("choice")},
-                {QStringLiteral("masked"), false},
-                {QStringLiteral("required"), true},
-                {QStringLiteral("options"), choicesArr},
+            fieldsArr.push_back(Json{
+                {"id", "value"},
+                {"label", jsonqt::jstr(promptLabel)},
+                {"kind", "choice"},
+                {"masked", false},
+                {"required", true},
+                {"options", choicesArr},
             });
         } else if (const auto *open = std::get_if<OpenUrl>(&prompt.form)) {
             stage = QStringLiteral("open_url");
@@ -470,13 +473,13 @@ QJsonObject serializeSignInView(const QString &extensionId, const ExtensionSignI
             promptSecret = true;
             statusText = message;
             canAnswer = true;
-            fieldsArr.append(QJsonObject{
-                {QStringLiteral("id"), QStringLiteral("value")},
-                {QStringLiteral("label"), promptLabel},
-                {QStringLiteral("kind"), inputKind},
-                {QStringLiteral("masked"), true},
-                {QStringLiteral("required"), true},
-                {QStringLiteral("max_bytes"), 1024},
+            fieldsArr.push_back(Json{
+                {"id", "value"},
+                {"label", jsonqt::jstr(promptLabel)},
+                {"kind", jsonqt::jstr(inputKind)},
+                {"masked", true},
+                {"required", true},
+                {"max_bytes", 1024},
             });
         }
     }
@@ -485,34 +488,34 @@ QJsonObject serializeSignInView(const QString &extensionId, const ExtensionSignI
         ? QStringLiteral("Sign in")
         : QStringLiteral("Sign in to %1").arg(view.extensionName);
 
-    return {
-        {QStringLiteral("extension_id"), extensionId},
-        {QStringLiteral("extension_name"), view.extensionName},
-        {QStringLiteral("connection_id"), view.connectionId},
-        {QStringLiteral("active"), active},
-        {QStringLiteral("state"), stateStr},
-        {QStringLiteral("stage"), stage},
-        {QStringLiteral("title"), title},
-        {QStringLiteral("message"), message},
-        {QStringLiteral("status_text"), statusText},
-        {QStringLiteral("error"), errorText},
-        {QStringLiteral("done"), done},
-        {QStringLiteral("succeeded"), succeeded},
-        {QStringLiteral("ticket"), ticket},
-        {QStringLiteral("waiting"), waiting},
-        {QStringLiteral("prompt_kind"), promptKind},
-        {QStringLiteral("action_label"), actionLabel},
-        {QStringLiteral("prompt_label"), promptLabel},
-        {QStringLiteral("prompt_secret"), promptSecret},
-        {QStringLiteral("input_kind"), inputKind},
-        {QStringLiteral("can_answer"), canAnswer},
-        {QStringLiteral("can_launch"), canLaunch},
-        {QStringLiteral("can_cancel"), active},
-        {QStringLiteral("launch_url"), launchUrl},
-        {QStringLiteral("verification_uri"), verificationUri},
-        {QStringLiteral("user_code"), userCode},
-        {QStringLiteral("choices"), choicesArr},
-        {QStringLiteral("fields"), fieldsArr},
+    return Json{
+        {"extension_id", jsonqt::jstr(extensionId)},
+        {"extension_name", jsonqt::jstr(view.extensionName)},
+        {"connection_id", jsonqt::jstr(view.connectionId)},
+        {"active", active},
+        {"state", jsonqt::jstr(stateStr)},
+        {"stage", jsonqt::jstr(stage)},
+        {"title", jsonqt::jstr(title)},
+        {"message", jsonqt::jstr(message)},
+        {"status_text", jsonqt::jstr(statusText)},
+        {"error", jsonqt::jstr(errorText)},
+        {"done", done},
+        {"succeeded", succeeded},
+        {"ticket", jsonqt::jstr(ticket)},
+        {"waiting", waiting},
+        {"prompt_kind", jsonqt::jstr(promptKind)},
+        {"action_label", jsonqt::jstr(actionLabel)},
+        {"prompt_label", jsonqt::jstr(promptLabel)},
+        {"prompt_secret", promptSecret},
+        {"input_kind", jsonqt::jstr(inputKind)},
+        {"can_answer", canAnswer},
+        {"can_launch", canLaunch},
+        {"can_cancel", active},
+        {"launch_url", jsonqt::jstr(launchUrl)},
+        {"verification_uri", jsonqt::jstr(verificationUri)},
+        {"user_code", jsonqt::jstr(userCode)},
+        {"choices", std::move(choicesArr)},
+        {"fields", std::move(fieldsArr)},
     };
 }
 
@@ -695,15 +698,15 @@ std::optional<Track> RuntimeIpcV2::findCachedExtensionTrack(const QString &uri, 
     return std::move(matches.front());
 }
 
-QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QString &routeId, quint64 serial,
-                                                   const ExtensionCatalogue::Result &res) const
+Json RuntimeIpcV2::serializeCatalogueResult(const QString &routeId, quint64 serial,
+                                            const ExtensionCatalogue::Result &res) const
 {
-    QJsonObject out = catalogueResultToJson(routeId, serial, res);
+    Json out = catalogueResultToJson(routeId, serial, res);
     const auto route = m_catalogueRoutes.constFind(routeId);
     if (route != m_catalogueRoutes.cend() && route->lastDetailSerial == serial
-        && !route->observedRevision.isEmpty() && out.value(QStringLiteral("item")).toObject()
-            .value(QStringLiteral("kind")) == QLatin1String("playlist"))
-        out.insert(QStringLiteral("observed_revision"), route->observedRevision);
+        && !route->observedRevision.isEmpty()
+        && jsonqt::qstr(jsonqt::fieldObject(out, "item"), "kind") == QLatin1String("playlist"))
+        out["observed_revision"] = jsonqt::jstr(route->observedRevision);
     if (!m_core.m_selectedHistory) return out;
     const auto routing = m_core.serviceRouting();
     const QString &extId = res.session.extension;
@@ -745,7 +748,7 @@ QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QString &routeId, quint
                     }
                 }
             };
-            QJsonArray items = out.value(QStringLiteral("items")).toArray();
+            Json items = jsonqt::fieldArray(out, "items");
             bool itemsChanged = false;
             for (int k = 0; k < projected.size(); ++k) {
                 const int eff = projected.at(k).effectiveRating0To100;
@@ -753,16 +756,16 @@ QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QString &routeId, quint
                 QString relId;
                 lookupCoreIds(projected.at(k), recId, relId);
                 const int idx = itemIndices.at(k);
-                if ((eff >= 0 || !recId.isEmpty() || !relId.isEmpty()) && idx >= 0 && idx < items.size()) {
-                    QJsonObject obj = items.at(idx).toObject();
-                    if (eff >= 0) obj.insert(QStringLiteral("effective_rating"), eff);
-                    if (!recId.isEmpty()) obj.insert(QStringLiteral("recording_id"), recId);
-                    if (!relId.isEmpty()) obj.insert(QStringLiteral("release_id"), relId);
-                    items.replace(idx, obj);
+                if ((eff >= 0 || !recId.isEmpty() || !relId.isEmpty()) && idx >= 0
+                    && static_cast<std::size_t>(idx) < items.size() && items[idx].is_object()) {
+                    Json &obj = items[idx];
+                    if (eff >= 0) obj["effective_rating"] = eff;
+                    if (!recId.isEmpty()) obj["recording_id"] = jsonqt::jstr(recId);
+                    if (!relId.isEmpty()) obj["release_id"] = jsonqt::jstr(relId);
                     itemsChanged = true;
                 }
             }
-            if (itemsChanged) out.insert(QStringLiteral("items"), items);
+            if (itemsChanged) out["items"] = std::move(items);
         }
     } else if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&res.content)) {
         QVector<Track> projected;
@@ -804,7 +807,7 @@ QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QString &routeId, quint
                     }
                 }
             };
-            QJsonArray items = out.value(QStringLiteral("items")).toArray();
+            Json items = jsonqt::fieldArray(out, "items");
             bool itemsChanged = false;
             for (int k = 0; k < projected.size(); ++k) {
                 const int eff = projected.at(k).effectiveRating0To100;
@@ -814,34 +817,33 @@ QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QString &routeId, quint
                 if (eff < 0 && recId.isEmpty() && relId.isEmpty()) continue;
                 const int idx = itemIndices.at(k);
                 if (idx < 0) {
-                    QJsonObject obj = out.value(QStringLiteral("item")).toObject();
-                    if (eff >= 0) obj.insert(QStringLiteral("effective_rating"), eff);
-                    if (!recId.isEmpty()) obj.insert(QStringLiteral("recording_id"), recId);
-                    if (!relId.isEmpty()) obj.insert(QStringLiteral("release_id"), relId);
-                    out.insert(QStringLiteral("item"), obj);
-                } else if (idx < items.size()) {
-                    QJsonObject obj = items.at(idx).toObject();
-                    if (eff >= 0) obj.insert(QStringLiteral("effective_rating"), eff);
-                    if (!recId.isEmpty()) obj.insert(QStringLiteral("recording_id"), recId);
-                    if (!relId.isEmpty()) obj.insert(QStringLiteral("release_id"), relId);
-                    items.replace(idx, obj);
+                    Json obj = jsonqt::fieldObject(out, "item");
+                    if (eff >= 0) obj["effective_rating"] = eff;
+                    if (!recId.isEmpty()) obj["recording_id"] = jsonqt::jstr(recId);
+                    if (!relId.isEmpty()) obj["release_id"] = jsonqt::jstr(relId);
+                    out["item"] = std::move(obj);
+                } else if (static_cast<std::size_t>(idx) < items.size() && items[idx].is_object()) {
+                    Json &obj = items[idx];
+                    if (eff >= 0) obj["effective_rating"] = eff;
+                    if (!recId.isEmpty()) obj["recording_id"] = jsonqt::jstr(recId);
+                    if (!relId.isEmpty()) obj["release_id"] = jsonqt::jstr(relId);
                     itemsChanged = true;
                 }
             }
-            if (itemsChanged) out.insert(QStringLiteral("items"), items);
+            if (itemsChanged) out["items"] = std::move(items);
         }
     }
     return out;
 }
 
 
-QJsonObject AppCore::catalogueObservation(const ExtensionCatalogue::Result &result)
+Json AppCore::catalogueObservation(const ExtensionCatalogue::Result &result)
 {
     return catalogueResultToJson({}, 0, result);
 }
 
 bool RuntimeIpcV2::shouldAutoObservePlaylist(const ExtensionCatalogue::Result &result,
-                                             const QJsonObject &payload) const
+                                             const Json &payload) const
 {
     const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&result.content);
     if (!rootItem || rootItem->kind != ExtensionCatalogue::SubjectKind::Playlist) {
@@ -856,54 +858,53 @@ bool RuntimeIpcV2::shouldAutoObservePlaylist(const ExtensionCatalogue::Result &r
     if (!ObservedPlayback::bindObservation(observation, *m_core.serviceRouting())) {
         return false;
     }
-    const auto rootObj = observation.value(QStringLiteral("item")).toObject();
-    const auto src = rootObj.value(QStringLiteral("source")).toObject();
-    const QString service = src.value(QStringLiteral("service")).toString();
-    const QString key = src.value(QStringLiteral("key")).toString();
-    const QString account = observation.value(QStringLiteral("account_pin")).toString();
-    const QString extId = observation.value(QStringLiteral("session")).toObject()
-        .value(QStringLiteral("extension_id")).toString();
+    const Json rootObj = jsonqt::fieldObject(observation, "item");
+    const Json src = jsonqt::fieldObject(rootObj, "source");
+    const QString service = jsonqt::qstr(src, "service");
+    const QString key = jsonqt::qstr(src, "key");
+    const QString account = jsonqt::qstr(observation, "account_pin");
+    const QString extId = jsonqt::qstr(jsonqt::fieldObject(observation, "session"), "extension_id");
     if (service.isEmpty() || account.isEmpty() || key.isEmpty() || extId.isEmpty()) {
         return false;
     }
     const auto existing = ObservedPlaylists(m_core.m_stores.profile()).lookup(service, account, key);
-    return !existing.isEmpty() && existing.value(QStringLiteral("extension")).toString() == extId;
+    return !existing.empty() && jsonqt::qstr(existing, "extension") == extId;
 }
 
-QJsonObject RuntimeIpcV2::observeCatalogueResult(const QJsonObject &result, QString *errorOut)
+Json RuntimeIpcV2::observeCatalogueResult(const Json &result, QString *errorOut)
 {
-    if (result.value(QStringLiteral("item")).toObject().value(QStringLiteral("kind")) != QLatin1String("playlist"))
-        return {};
+    if (jsonqt::qstr(jsonqt::fieldObject(result, "item"), "kind") != QLatin1String("playlist"))
+        return Json::object();
     QString error;
     auto route = m_catalogueRoutes.find(muzaiten::runtime_ipc_detail::parseCanonicalUuid(
-        result.value(QStringLiteral("route_id")).toString()));
-    if (route == m_catalogueRoutes.end()) return {};
+        jsonqt::qstr(result, "route_id")));
+    if (route == m_catalogueRoutes.end()) return Json::object();
     const auto previous = route->detailQuery.cursor.isEmpty() ? QString{} : route->observedRevision;
     auto observation = result;
     if (!ObservedPlayback::bindObservation(observation, *m_core.serviceRouting())) {
         route->observedRevision.clear();
         if (errorOut) *errorOut = QStringLiteral("Open the matching provider account and refresh the playlist.");
-        return {};
+        return Json::object();
     }
     const auto services = m_core.serviceRouting()->declaredServices(
-        observation.value(QStringLiteral("session")).toObject().value(QStringLiteral("extension_id")).toString());
-    auto items = observation.value(QStringLiteral("items")).toArray();
-    for (qsizetype i = 0; i < items.size(); ++i) {
-        auto row = items.at(i).toObject();
-        const auto source = row.value(QStringLiteral("source")).toObject();
-        const auto listing = row.value(QStringLiteral("listing")).toObject();
-        if (services.contains(source.value(QStringLiteral("service")).toString())
-            && (listing.isEmpty() || services.contains(listing.value(QStringLiteral("service")).toString()))) continue;
-        row.insert(QStringLiteral("exclude_artwork"), true);
-        items.replace(i, row);
+        jsonqt::qstr(jsonqt::fieldObject(observation, "session"), "extension_id"));
+    Json items = jsonqt::fieldArray(observation, "items");
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (!items[i].is_object()) continue;
+        Json &row = items[i];
+        const Json source = jsonqt::fieldObject(row, "source");
+        const Json listing = jsonqt::fieldObject(row, "listing");
+        if (services.contains(jsonqt::qstr(source, "service"))
+            && (listing.empty() || services.contains(jsonqt::qstr(listing, "service")))) continue;
+        row["exclude_artwork"] = true;
     }
-    observation.insert(QStringLiteral("items"), items);
+    observation["items"] = std::move(items);
     const auto record = ObservedPlaylists(m_core.m_stores.profile()).observe(observation, &error, previous);
-    route->observedRevision = record.value(QStringLiteral("revision")).toString();
-    if (record.isEmpty()) {
+    route->observedRevision = jsonqt::qstr(record, "revision");
+    if (record.empty()) {
         if (errorOut) *errorOut = error;
         muzaiten::native::logWarnf("Could not save playlist observation: %s", qPrintable(error));
-        return {};
+        return Json::object();
     }
     notifyPlaylistsChanged();
     return record;
@@ -937,7 +938,7 @@ void RuntimeIpcV2::pruneClosedCatalogueErrors(qint64 nowMs)
     }
 }
 
-QJsonObject RuntimeIpcV2::closedCatalogueRouteError(const QString &routeId)
+Json RuntimeIpcV2::closedCatalogueRouteError(const QString &routeId)
 {
     const qint64 nowMs = closedCatalogueNowMs();
     pruneClosedCatalogueErrors(nowMs);
@@ -945,15 +946,15 @@ QJsonObject RuntimeIpcV2::closedCatalogueRouteError(const QString &routeId)
         if (const auto errIt = m_closedCatalogueErrors.constFind(routeId);
             errIt != m_closedCatalogueErrors.cend()) {
             const Async::Error &err = errIt.value().error;
-            QJsonObject out = makeError(
+            Json out = makeError(
                 err.message.isEmpty() ? QStringLiteral("Catalogue route closed") : err.message,
                 err.code.isEmpty() ? QStringLiteral("route_invalidated") : err.code);
-            out.insert(QStringLiteral("route_closed"), true);
+            out["route_closed"] = true;
             return out;
         }
     }
-    QJsonObject out = makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
-    out.insert(QStringLiteral("route_closed"), true);
+    Json out = makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
+    out["route_closed"] = true;
     return out;
 }
 
@@ -996,8 +997,8 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
         if (m_core.m_extensions != nullptr && m_core.m_extensions->hasCatalogueRoute(update.route)) {
             m_core.m_extensions->closeCatalogueRoute(update.route);
         }
-        QJsonObject errObj = makeError(message, code);
-        errObj.insert(QStringLiteral("route_closed"), true);
+        Json errObj = makeError(message, code);
+        errObj["route_closed"] = true;
         if (std::ranges::any_of(pending, [](const auto &p) { return !p.replies.isEmpty(); })) {
             for (auto &p : pending) p.finish(errObj);
         }
@@ -1016,10 +1017,10 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
             remembered.code = code;
             m_closedCatalogueErrors.insert(update.route, {std::move(remembered), nowMs});
             publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("catalogue_route_closed")},
-                               {{QStringLiteral("route_id"), update.route},
-                                {QStringLiteral("extension_id"), routeExtensionId},
-                                {QStringLiteral("code"), code},
-                                {QStringLiteral("message"), message}});
+                               Json{{"route_id", jsonqt::jstr(update.route)},
+                                    {"extension_id", jsonqt::jstr(routeExtensionId)},
+                                    {"code", jsonqt::jstr(code)},
+                                    {"message", jsonqt::jstr(message)}});
         }
     };
 
@@ -1059,7 +1060,7 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
                 route.rebuildArtworkMeta(/*detail=*/true);
                 route.detailQuery = std::get<ExtensionCatalogue::Detail>(request.query);
                 if (std::get<ExtensionCatalogue::Item>(result.content).kind == ExtensionCatalogue::SubjectKind::Playlist) {
-                    const QJsonObject payload = catalogueResultToJson(update.route, update.serial, result);
+                    const Json payload = catalogueResultToJson(update.route, update.serial, result);
                     if (shouldAutoObservePlaylist(result, payload)) {
                         observeCatalogueResult(payload);
                     } else {
@@ -1097,13 +1098,13 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
     }
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionCatalogueOpen(const Json &args)
 {
     constexpr qsizetype kMaxCatalogueRoutesPerClient = 64;
     constexpr qsizetype kMaxTotalCatalogueRoutes = 256;
     if (m_core.m_extensions == nullptr) return makeError(QStringLiteral("Extensions host is unavailable"));
-    const QString extensionId = args.value(QStringLiteral("extension_id")).toString().trimmed();
-    const QString destination = args.value(QStringLiteral("destination")).toString().trimmed();
+    const QString extensionId = jsonqt::qstr(args, "extension_id").trimmed();
+    const QString destination = jsonqt::qstr(args, "destination").trimmed();
     if (extensionId.isEmpty() || destination.isEmpty()) {
         return makeError(QStringLiteral("extension-catalogue-open requires \"extension_id\" and \"destination\""),
                          QStringLiteral("invalid-request"));
@@ -1145,11 +1146,11 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
             : QStringLiteral("extension_unavailable");
         return makeError(msg, code);
     }
-    QJsonObject opened{
-        {QStringLiteral("route_id"), routeId},
-        {QStringLiteral("serial"), 1},
-        {QStringLiteral("extension_id"), extensionId},
-        {QStringLiteral("destination"), destination},
+    Json opened = {
+        {"route_id", jsonqt::jstr(routeId)},
+        {"serial", 1},
+        {"extension_id", jsonqt::jstr(extensionId)},
+        {"destination", jsonqt::jstr(destination)},
     };
     const auto active = m_core.m_extensions->activeConnectionId(extensionId);
     if (!active.isEmpty()) {
@@ -1157,8 +1158,8 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
             if (extension.id != extensionId) continue;
             for (const auto &account : extension.connections) {
                 if (account.retired || account.ref.id != active) continue;
-                opened.insert(QStringLiteral("connection_id"), active);
-                opened.insert(QStringLiteral("connection_generation"), account.ref.generation);
+                opened["connection_id"] = jsonqt::jstr(active);
+                opened["connection_generation"] = static_cast<std::int64_t>(account.ref.generation);
                 break;
             }
         }
@@ -1166,37 +1167,37 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
     return opened;
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionCatalogueBrowse(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionCatalogueBrowse(const Json &args)
 {
     return requestCataloguePage(args, ExtensionCatalogue::Browse{
-        args.value(QStringLiteral("destination")).toString().trimmed(), {}});
+        jsonqt::qstr(args, "destination").trimmed(), {}});
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionCatalogueSearch(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionCatalogueSearch(const Json &args)
 {
-    return requestCataloguePage(args, ExtensionCatalogue::Search{args.value(QStringLiteral("query")).toString(), {}});
+    return requestCataloguePage(args, ExtensionCatalogue::Search{jsonqt::qstr(args, "query"), {}});
 }
 
-QJsonObject RuntimeIpcV2::requestCataloguePage(const QJsonObject &args, ExtensionCatalogue::Query query)
+Json RuntimeIpcV2::requestCataloguePage(const Json &args, ExtensionCatalogue::Query query)
 {
     using namespace Qt::StringLiterals;
     using namespace ExtensionCatalogue;
     if (!m_core.m_extensions) return makeError(u"Extensions host is unavailable"_s);
-    const auto routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(args.value("route_id"_L1).toString());
+    const auto routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(jsonqt::qstr(args, "route_id"));
     auto it = m_catalogueRoutes.find(routeId);
     if (routeId.isEmpty() || it == m_catalogueRoutes.end()) return closedCatalogueRouteError(routeId);
     auto &route = it.value();
     if (!m_core.m_ipc || route.clientId != m_core.m_ipc->currentIpcClientId())
         return makeError(u"Unknown catalogue route"_s, u"not-found"_s);
-    const auto supplied = args.value("cursor"_L1);
-    const auto cursor = muzaiten::runtime_ipc_detail::parseCanonicalUuid(supplied.toString());
+    const Json *supplied = jsonqt::findField(args, "cursor");
+    const auto cursor = muzaiten::runtime_ipc_detail::parseCanonicalUuid(supplied ? jsonqt::qstrVal(*supplied) : QString{});
     const auto stale = [] { return makeError(u"Catalogue continuation is stale"_s, u"stale_cursor"_s); };
-    if (!supplied.isUndefined() && !supplied.isNull()
-        && (!supplied.isString() || (!supplied.toString().isEmpty() && cursor.isEmpty()))) return stale();
+    if (supplied && !supplied->is_null()
+        && (!supplied->is_string() || (!jsonqt::qstrVal(*supplied).isEmpty() && cursor.isEmpty()))) return stale();
     auto *browse = std::get_if<Browse>(&query);
     auto *detail = std::get_if<Detail>(&query);
-    if (browse && !args.contains("destination"_L1)) browse->destination = route.destination;
-    const auto pin = args.value("account_pin"_L1).toString().trimmed();
+    if (browse && !jsonqt::hasField(args, "destination")) browse->destination = route.destination;
+    const auto pin = jsonqt::qstr(args, "account_pin").trimmed();
     if (!pin.isEmpty()) {
         const auto connection = m_core.serviceRouting()->connectionForAccountPin(route.extensionId, pin);
         if (!connection || (route.lastSession && *connection != route.lastSession->connection.id))
@@ -1206,7 +1207,7 @@ QJsonObject RuntimeIpcV2::requestCataloguePage(const QJsonObject &args, Extensio
         if (detail) {
             if (!route.lastDetailResult || cursor != route.lastDetailResult->detailNext || detail->refresh)
                 return stale();
-            if (!args.contains("limit"_L1)) detail->limit = route.detailQuery.limit;
+            if (!jsonqt::hasField(args, "limit")) detail->limit = route.detailQuery.limit;
             if (detail->ref != route.detailQuery.ref || detail->kind != route.detailQuery.kind
                 || detail->limit != route.detailQuery.limit) return stale();
         } else {
@@ -1227,7 +1228,7 @@ QJsonObject RuntimeIpcV2::requestCataloguePage(const QJsonObject &args, Extensio
     }
     auto reply = m_core.m_ipc->deferReply();
     if (!reply) {
-        if (m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        if (m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return makeError(u"Deferred IPC reply is unavailable"_s);
     }
     if (initial) route.initialConsumed = true;
@@ -1235,7 +1236,7 @@ QJsonObject RuntimeIpcV2::requestCataloguePage(const QJsonObject &args, Extensio
         if (pending.query == query && (initial || pending.accountPin == pin)) {
             if (initial) pending.accountPin = pin;
             pending.replies.push_back(std::move(reply));
-            return {};
+            return Json::object();
         }
     }
     const bool reopen = browse && browse->destination != route.destination;
@@ -1251,41 +1252,41 @@ QJsonObject RuntimeIpcV2::requestCataloguePage(const QJsonObject &args, Extensio
     } else if (!route.opening) {
         m_core.m_extensions->queryCatalogueRoute(routeId, serial, std::move(query), pin);
     }
-    return {};
+    return Json::object();
 }
 
-const Track *RuntimeIpcV2::navigationTrack(const QJsonObject &args) const
+const Track *RuntimeIpcV2::navigationTrack(const Json &args) const
 {
-    const QString occurrence = args.value(QStringLiteral("occurrence_id")).toString();
+    const QString occurrence = jsonqt::qstr(args, "occurrence_id");
     if (!m_core.m_player || occurrence.isEmpty()) return nullptr;
     const int index = m_core.m_player->indexOfOccurrence(occurrence);
     if (index < 0) return nullptr;
     return &m_core.m_player->queue().at(index);
 }
 
-QJsonObject RuntimeIpcV2::handleTrackEntityDetail(const QJsonObject &args)
+Json RuntimeIpcV2::handleTrackEntityDetail(const Json &args)
 {
     const auto *track = navigationTrack(args);
-    const QString field = args.value(QStringLiteral("field")).toString();
-    const auto target = args.value(QStringLiteral("target")).toObject();
-    if (!track || target.isEmpty() || (field != QLatin1String("artist") && field != QLatin1String("album")))
+    const QString field = jsonqt::qstr(args, "field");
+    const Json target = jsonqt::fieldObject(args, "target");
+    if (!track || target.empty() || (field != QLatin1String("artist") && field != QLatin1String("album")))
         return makeError(QStringLiteral("Track entity link is no longer available"), QStringLiteral("stale_navigation"));
 
     // The visible row's authorization must still match the exact occurrence and live session.
-    QJsonObject navigation;
+    Json navigation = Json::object();
     addTrackNavigation(navigation, *track);
-    const auto links = navigation.value(QStringLiteral("entity_links")).toObject();
-    bool authorized = links.value(field).toObject() == target;
+    const Json links = jsonqt::fieldObject(navigation, "entity_links");
+    bool authorized = jsonqt::fieldObject(links, jsonqt::jstr(field)) == target;
     if (!authorized && field == QLatin1String("artist")) {
-        auto withoutName = [](QJsonObject obj) {
-            obj.remove(QStringLiteral("name"));
+        auto withoutName = [](Json obj) {
+            if (obj.is_object()) obj.erase("name");
             return obj;
         };
-        const bool targetHasName = target.contains(QStringLiteral("name"));
-        const QJsonObject targetBase = targetHasName ? QJsonObject{} : withoutName(target);
-        const auto artists = links.value(QStringLiteral("artists")).toArray();
+        const bool targetHasName = jsonqt::hasField(target, "name");
+        const Json targetBase = targetHasName ? Json::object() : withoutName(target);
+        const Json artists = jsonqt::fieldArray(links, "artists");
         for (const auto &entry : artists) {
-            const QJsonObject candidate = entry.toObject();
+            const Json candidate = entry.is_object() ? entry : Json::object();
             if (candidate == target || (!targetHasName && withoutName(candidate) == targetBase)) {
                 authorized = true;
                 break;
@@ -1295,7 +1296,7 @@ QJsonObject RuntimeIpcV2::handleTrackEntityDetail(const QJsonObject &args)
     if (!authorized)
         return makeError(QStringLiteral("Track entity link is no longer available"), QStringLiteral("stale_navigation"));
     const auto session = m_core.m_extensions->readyTrackSession(*track, ExtensionCatalogue::capability);
-    const auto kind = parseSubjectKind(target.value(QStringLiteral("kind")).toString());
+    const auto kind = parseSubjectKind(jsonqt::qstr(target, "kind"));
     if (!session || !kind)
         return makeError(QStringLiteral("Track entity link is no longer available"), QStringLiteral("stale_navigation"));
 
@@ -1309,10 +1310,10 @@ QJsonObject RuntimeIpcV2::handleTrackEntityDetail(const QJsonObject &args)
     }
 
     const QString routeId = mintUuidString();
-    const QString destination = target.value(QStringLiteral("destination")).toString();
+    const QString destination = jsonqt::qstr(target, "destination");
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
 
@@ -1324,50 +1325,49 @@ QJsonObject RuntimeIpcV2::handleTrackEntityDetail(const QJsonObject &args)
     state.nextSerial = 1;
     state.initialConsumed = true;
     const ExtensionCatalogue::Detail query{{
-        target.value(QStringLiteral("service")).toString(),
-        target.value(QStringLiteral("item")).toString(),
-        target.value(QStringLiteral("key")).toString()}, *kind};
+        jsonqt::qstr(target, "service"),
+        jsonqt::qstr(target, "item"),
+        jsonqt::qstr(target, "key")}, *kind};
     state.pending.push_back({1, query, {}, {[this, routeId, destination, extension = session->extension,
-                                             reply = std::move(reply)](QJsonObject result) {
-        if (result.contains(QStringLiteral("error"))) {
+                                             reply = std::move(reply)](Json result) {
+        if (jsonqt::hasField(result, "error")) {
             m_catalogueRoutes.remove(routeId);
             m_core.m_extensions->closeCatalogueRoute(routeId);
         } else {
-            result.insert(QStringLiteral("extension_id"), extension);
-            result.insert(QStringLiteral("destination"), destination);
+            result["extension_id"] = jsonqt::jstr(extension);
+            result["destination"] = jsonqt::jstr(destination);
         }
         reply(std::move(result));
     }}});
     m_catalogueRoutes.insert(routeId, std::move(state));
     m_core.m_extensions->openCatalogueDetailRoute(routeId, 1, *session, destination, query);
-    return {};
+    return Json::object();
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionCatalogueDetail(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionCatalogueDetail(const Json &args)
 {
-    if (args.contains(QStringLiteral("target"))) return handleTrackEntityDetail(args);
-    const QString service = args.value(QStringLiteral("service")).toString();
-    const QString item = args.value(QStringLiteral("item")).toString();
-    const QString key = args.value(QStringLiteral("key")).toString();
-    const auto kind = parseSubjectKind(args.value(QStringLiteral("kind")).toString());
+    if (jsonqt::hasField(args, "target")) return handleTrackEntityDetail(args);
+    const QString service = jsonqt::qstr(args, "service");
+    const QString item = jsonqt::qstr(args, "item");
+    const QString key = jsonqt::qstr(args, "key");
+    const auto kind = parseSubjectKind(jsonqt::qstr(args, "kind"));
     if (key.isEmpty() || !kind) {
         return makeError(QStringLiteral("extension-catalogue-detail requires \"key\" and valid \"kind\""),
                          QStringLiteral("invalid-request"));
     }
     const int limit = parseClampedInt(args, QStringLiteral("limit"), 50, 1, 200);
     return requestCataloguePage(args, ExtensionCatalogue::Detail{
-        {service, item, key}, *kind, {}, limit, args.value(QStringLiteral("refresh")).toBool()});
+        {service, item, key}, *kind, {}, limit, jsonqt::boolField(args, "refresh")});
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionCatalogueClose(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionCatalogueClose(const Json &args)
 {
     if (m_core.m_extensions == nullptr) return makeError(QStringLiteral("Extensions host is unavailable"));
-    const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(
-        args.value(QStringLiteral("route_id")).toString());
+    const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(jsonqt::qstr(args, "route_id"));
     if (routeId.isEmpty()) {
         return makeError(QStringLiteral("extension-catalogue-close requires \"route_id\""), QStringLiteral("invalid-request"));
     }
-    const bool detailOnly = args.value(QStringLiteral("detail_only")).toBool(false);
+    const bool detailOnly = jsonqt::boolField(args, "detail_only", false);
     auto it = m_catalogueRoutes.find(routeId);
     if (it == m_catalogueRoutes.end() || !m_core.m_ipc || it->clientId != m_core.m_ipc->currentIpcClientId()) {
         return makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
@@ -1381,17 +1381,16 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueClose(const QJsonObject &args)
         m_closedCatalogueErrors.remove(routeId);
         m_core.m_extensions->closeCatalogueRoute(routeId);
     }
-    return {
-        {QStringLiteral("closed"), true},
-        {QStringLiteral("route_id"), routeId},
-        {QStringLiteral("detail_only"), detailOnly},
+    return Json{
+        {"closed", true},
+        {"route_id", jsonqt::jstr(routeId)},
+        {"detail_only", detailOnly},
     };
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionCatalogueAction(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionCatalogueAction(const Json &args)
 {
-    const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(
-        args.value(QStringLiteral("route_id")).toString());
+    const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(jsonqt::qstr(args, "route_id"));
     auto it = m_catalogueRoutes.find(routeId);
     if (routeId.isEmpty() || it == m_catalogueRoutes.end()) {
         return closedCatalogueRouteError(routeId);
@@ -1402,12 +1401,12 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueAction(const QJsonObject &args
         return makeError(QStringLiteral("Catalogue route has no active session"), QStringLiteral("not-found"));
     }
     AppCore::PlayIntent playIntent = AppCore::PlayIntent::Default;
-    if (args.contains(QStringLiteral("placement"))) {
-        if (!args.value(QStringLiteral("placement")).isString()) {
+    if (const Json *placementVal = jsonqt::findField(args, "placement")) {
+        if (!placementVal->is_string()) {
             return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
                              QStringLiteral("invalid-request"));
         }
-        const auto parsed = AppCore::parsePlayIntent(args.value(QStringLiteral("placement")).toString());
+        const auto parsed = AppCore::parsePlayIntent(jsonqt::qstrVal(*placementVal));
         if (!parsed) {
             return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
                              QStringLiteral("invalid-request"));
@@ -1416,36 +1415,35 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueAction(const QJsonObject &args
     }
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
-    const bool detail = args.value(QStringLiteral("detail")).toBool(false);
+    const bool detail = jsonqt::boolField(args, "detail", false);
     ExtensionCatalogue::ActionSelection sel;
     sel.route = routeId;
     sel.detail = detail;
-    sel.serial = args.contains(QStringLiteral("serial"))
-        ? static_cast<quint64>(std::max<qint64>(0, args.value(QStringLiteral("serial")).toInteger(0)))
+    sel.serial = jsonqt::hasField(args, "serial")
+        ? static_cast<quint64>(std::max<qint64>(0, jsonqt::int64Field(args, "serial", 0)))
         : (detail ? it->lastDetailSerial : it->lastPageSerial);
     sel.session = *it->lastSession;
-    sel.index = args.value(QStringLiteral("index")).toInt(0);
+    sel.index = jsonqt::intField(args, "index", 0);
     sel.subject = {
-        args.value(QStringLiteral("service")).toString(),
-        args.value(QStringLiteral("item")).toString(),
-        args.value(QStringLiteral("key")).toString(),
+        jsonqt::qstr(args, "service"),
+        jsonqt::qstr(args, "item"),
+        jsonqt::qstr(args, "key"),
     };
-    sel.revision = args.contains(QStringLiteral("revision"))
-        ? static_cast<quint64>(std::max<qint64>(0, args.value(QStringLiteral("revision")).toInteger(0)))
+    sel.revision = jsonqt::hasField(args, "revision")
+        ? static_cast<quint64>(std::max<qint64>(0, jsonqt::int64Field(args, "revision", 0)))
         : m_core.m_player->queueRevision();
-    const QJsonObject input = args.value(QStringLiteral("input")).toObject();
+    const Json input = jsonqt::fieldObject(args, "input");
 
     m_core.submitCatalogueAction(std::move(sel), input, std::move(reply), playIntent);
-    return {};
+    return Json::object();
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionCatalogueDirectAction(const Json &args)
 {
-    const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(
-        args.value(QStringLiteral("route_id")).toString());
+    const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(jsonqt::qstr(args, "route_id"));
     auto it = m_catalogueRoutes.find(routeId);
     if (routeId.isEmpty() || it == m_catalogueRoutes.end()) {
         return closedCatalogueRouteError(routeId);
@@ -1455,18 +1453,18 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
     if (!it->lastSession) {
         return makeError(QStringLiteral("Catalogue route has no active session"), QStringLiteral("not-found"));
     }
-    const QString action = args.value(QStringLiteral("action")).toString().trimmed();
+    const QString action = jsonqt::qstr(args, "action").trimmed();
     if (action.isEmpty()) {
         return makeError(QStringLiteral("extension-catalogue-direct-action requires \"action\""),
                          QStringLiteral("invalid-request"));
     }
     AppCore::PlayIntent playIntent = AppCore::PlayIntent::Default;
-    if (args.contains(QStringLiteral("placement"))) {
-        if (!args.value(QStringLiteral("placement")).isString()) {
+    if (const Json *placementVal = jsonqt::findField(args, "placement")) {
+        if (!placementVal->is_string()) {
             return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
                              QStringLiteral("invalid-request"));
         }
-        const auto parsed = AppCore::parsePlayIntent(args.value(QStringLiteral("placement")).toString());
+        const auto parsed = AppCore::parsePlayIntent(jsonqt::qstrVal(*placementVal));
         if (!parsed) {
             return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
                              QStringLiteral("invalid-request"));
@@ -1476,30 +1474,32 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
 
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
 
-    const bool detail = args.value(QStringLiteral("detail")).toBool(false);
+    const bool detail = jsonqt::boolField(args, "detail", false);
     ExtensionCatalogue::DirectActionSelection sel;
     sel.route = routeId;
     sel.detail = detail;
-    sel.serial = args.contains(QStringLiteral("serial"))
-        ? static_cast<quint64>(std::max<qint64>(0, args.value(QStringLiteral("serial")).toInteger(0)))
+    sel.serial = jsonqt::hasField(args, "serial")
+        ? static_cast<quint64>(std::max<qint64>(0, jsonqt::int64Field(args, "serial", 0)))
         : (detail ? it->lastDetailSerial : it->lastPageSerial);
     sel.session = *it->lastSession;
     sel.action = action;
-    sel.startIndex = args.value(QStringLiteral("start_index")).toInt(0);
-    sel.revision = args.contains(QStringLiteral("revision"))
-        ? static_cast<quint64>(std::max<qint64>(0, args.value(QStringLiteral("revision")).toInteger(0)))
+    sel.startIndex = jsonqt::intField(args, "start_index", 0);
+    sel.revision = jsonqt::hasField(args, "revision")
+        ? static_cast<quint64>(std::max<qint64>(0, jsonqt::int64Field(args, "revision", 0)))
         : m_core.m_player->queueRevision();
 
     const auto &cachedResult = detail ? it->lastDetailResult : it->lastPageResult;
-    if (args.value(QStringLiteral("detail_root")).toBool(false) && detail && cachedResult) {
+    const Json *rowsVal = jsonqt::findField(args, "rows");
+    const Json *itemsVal = jsonqt::findField(args, "items");
+    if (jsonqt::boolField(args, "detail_root", false) && detail && cachedResult) {
         if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&cachedResult->content)) {
             sel.items.push_back(ExtensionCatalogue::DirectActionItem::fromItem(*rootItem, std::nullopt));
         }
-    } else if (args.contains(QStringLiteral("rows")) && args.value(QStringLiteral("rows")).isArray() && cachedResult) {
+    } else if (rowsVal && rowsVal->is_array() && cachedResult) {
         const QVector<ExtensionCatalogue::Item> *sourceItems = nullptr;
         if (detail) {
             sourceItems = &cachedResult->detailItems;
@@ -1507,25 +1507,25 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
             sourceItems = &page->items;
         }
         if (sourceItems != nullptr) {
-            for (const auto &v : args.value(QStringLiteral("rows")).toArray()) {
-                const int row = v.toInt(-1);
+            for (const auto &v : *rowsVal) {
+                const int row = jsonqt::intVal(v, -1);
                 if (row < 0 || row >= sourceItems->size()) {
                     reply(makeError(QStringLiteral("Invalid catalogue row"), QStringLiteral("invalid-request")));
-                    return {};
+                    return Json::object();
                 }
                 sel.items.push_back(ExtensionCatalogue::DirectActionItem::fromItem(sourceItems->at(row), row));
             }
         }
-    } else if (args.contains(QStringLiteral("items")) && args.value(QStringLiteral("items")).isArray()) {
-        for (const auto &v : args.value(QStringLiteral("items")).toArray()) {
-            const QJsonObject obj = v.toObject();
+    } else if (itemsVal && itemsVal->is_array()) {
+        for (const auto &v : *itemsVal) {
+            const Json obj = v.is_object() ? v : Json::object();
             ExtensionCatalogue::DirectActionItem item;
             item.subject = {
-                obj.value(QStringLiteral("service")).toString(),
-                obj.value(QStringLiteral("item")).toString(),
-                obj.value(QStringLiteral("key")).toString(),
+                jsonqt::qstr(obj, "service"),
+                jsonqt::qstr(obj, "item"),
+                jsonqt::qstr(obj, "key"),
             };
-            if (obj.contains(QStringLiteral("row"))) item.row = obj.value(QStringLiteral("row")).toInt(-1);
+            if (jsonqt::hasField(obj, "row")) item.row = jsonqt::intField(obj, "row", -1);
             sel.items.push_back(std::move(item));
         }
     }
@@ -1535,7 +1535,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
         sel.ordering = cachedResult->ordering;
         sel.continuationDynamic = sel.collectionKind == QLatin1String("generated");
         const bool follow = sel.action == QLatin1String("play_now")
-            && args.value(QStringLiteral("with_continuation")).toBool(true);
+            && jsonqt::boolField(args, "with_continuation", true);
         if (detail) {
             sel.continuationDetailRef = it->detailQuery.ref;
             sel.continuationDetailKind = it->detailQuery.kind;
@@ -1552,20 +1552,20 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
 
     const auto observation = detail && sel.serial == it->lastDetailSerial ? it->observedRevision : QString{};
     m_core.submitDirectCatalogueAction(std::move(sel), std::move(reply), observation, playIntent);
-    return {};
+    return Json::object();
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionAccountsList(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionAccountsList(const Json &args)
 {
     if (m_core.m_extensions == nullptr) return makeError(QStringLiteral("Extensions host is unavailable"));
-    const QString extensionId = args.value(QStringLiteral("extension_id")).toString().trimmed();
+    const QString extensionId = jsonqt::qstr(args, "extension_id").trimmed();
     if (extensionId.isEmpty()) {
         return makeError(QStringLiteral("extension-accounts-list requires \"extension_id\""),
                          QStringLiteral("invalid-request"));
     }
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
     const auto alive = m_alive.token();
@@ -1578,73 +1578,73 @@ QJsonObject RuntimeIpcV2::handleExtensionAccountsList(const QJsonObject &args)
                                 res.error.code));
                 return;
             }
-            QJsonArray arr;
+            Json arr = Json::array();
             for (const auto &acc : *res.value) {
-                QJsonObject obj{
-                    {QStringLiteral("id"), acc.id},
-                    {QStringLiteral("label"), acc.label},
-                    {QStringLiteral("handle"), acc.handle},
-                    {QStringLiteral("active"), acc.active},
-                    {QStringLiteral("is_brand"), acc.isBrand},
+                Json obj = {
+                    {"id", jsonqt::jstr(acc.id)},
+                    {"label", jsonqt::jstr(acc.label)},
+                    {"handle", jsonqt::jstr(acc.handle)},
+                    {"active", acc.active},
+                    {"is_brand", acc.isBrand},
                 };
                 if (acc.avatar) {
-                    obj.insert(QStringLiteral("avatar"), acc.avatar->toJson());
+                    obj["avatar"] = acc.avatar->toJson();
                 }
-                arr.append(std::move(obj));
+                arr.push_back(std::move(obj));
             }
-            QJsonObject payload{
-                {QStringLiteral("extension_id"), extensionId},
-                {QStringLiteral("accounts"), arr},
+            Json payload = {
+                {"extension_id", jsonqt::jstr(extensionId)},
+                {"accounts", std::move(arr)},
             };
             if (alive.alive() && m_core.m_extensions != nullptr) {
                 if (const auto activeAvatar = m_core.m_extensions->activeAccountAvatar(extensionId)) {
-                    payload.insert(QStringLiteral("active_avatar"), activeAvatar->toJson());
+                    payload["active_avatar"] = activeAvatar->toJson();
                 }
             }
             reply(std::move(payload));
         });
-    return {};
+    return Json::object();
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionAccountSwitch(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionAccountSwitch(const Json &args)
 {
     if (m_core.m_extensions == nullptr) return makeError(QStringLiteral("Extensions host is unavailable"));
-    const QString extensionId = args.value(QStringLiteral("extension_id")).toString().trimmed();
-    const QString accountId = args.value(QStringLiteral("account_id")).toString().trimmed();
+    const QString extensionId = jsonqt::qstr(args, "extension_id").trimmed();
+    const QString accountId = jsonqt::qstr(args, "account_id").trimmed();
     if (extensionId.isEmpty() || accountId.isEmpty()) {
         return makeError(QStringLiteral("extension-account-switch requires \"extension_id\" and \"account_id\""),
                          QStringLiteral("invalid-request"));
     }
-    const QString label = args.value(QStringLiteral("label")).toString();
-    const QString handle = args.value(QStringLiteral("handle")).toString();
+    const QString label = jsonqt::qstr(args, "label");
+    const QString handle = jsonqt::qstr(args, "handle");
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
     const auto alive = m_alive.token();
     m_core.m_extensions->switchAccount(
         extensionId, accountId, label, handle,
-        [this, alive, extensionId, accountId, reply = std::move(reply)](Async::Result<QJsonObject> res) mutable {
+        [this, alive, extensionId, accountId, reply = std::move(reply)](Async::Result<Json> res) mutable {
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Failed to switch extension account")
                                                             : res.error.message,
                                 res.error.code));
                 return;
             }
-            QJsonObject payload{
-                {QStringLiteral("extension_id"), extensionId},
-                {QStringLiteral("account_id"), accountId},
-                {QStringLiteral("result"), *res.value},
+            Json payload = {
+                {"extension_id", jsonqt::jstr(extensionId)},
+                {"account_id", jsonqt::jstr(accountId)},
+                {"result", *res.value},
             };
             if (alive.alive() && m_core.m_extensions != nullptr) {
                 if (const auto activeAvatar = m_core.m_extensions->activeAccountAvatar(extensionId)) {
-                    payload.insert(QStringLiteral("account_avatar"), activeAvatar->toJson());
+                    payload["account_avatar"] = activeAvatar->toJson();
                 }
             }
             reply(std::move(payload));
         });
-    return {};
+    return Json::object();
 }
 
 // ============================================================================
@@ -1679,7 +1679,7 @@ void RuntimeIpcV2::cancelAllSignIns()
     }
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionManagementOptions(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionManagementOptions(const Json &args)
 {
     const auto id = extensionIdFromArgs(args);
     if (!m_core.m_extensions) return makeError(QStringLiteral("Extensions are unavailable"));
@@ -1692,20 +1692,20 @@ QJsonObject RuntimeIpcV2::handleExtensionManagementOptions(const QJsonObject &ar
         if (enabled && !found->granted.contains(capability)) optional.append(capability);
     }
     const auto status = extensionStatusJson(*found);
-    return {
-        {QStringLiteral("id"), id},
-        {QStringLiteral("name"), found->name},
-        {QStringLiteral("ungranted"), QJsonArray::fromStringList(optional)},
-        {QStringLiteral("actions"), enabled ? status.value(QStringLiteral("actions")) : QJsonValue(QJsonArray{})},
-        {QStringLiteral("connections"), status.value(QStringLiteral("connections"))},
-        {QStringLiteral("backend"), vaultBackendRpcName(m_core.m_extensions->secretStatus().backend)},
+    return Json{
+        {"id", jsonqt::jstr(id)},
+        {"name", jsonqt::jstr(found->name)},
+        {"ungranted", jsonqt::toJsonStringArray(optional)},
+        {"actions", enabled ? jsonqt::fieldValue(status, "actions") : Json::array()},
+        {"connections", jsonqt::fieldValue(status, "connections")},
+        {"backend", jsonqt::jstr(vaultBackendRpcName(m_core.m_extensions->secretStatus().backend))},
     };
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionCapabilityGrant(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionCapabilityGrant(const Json &args)
 {
     const auto id = extensionIdFromArgs(args);
-    const auto capability = args.value(QStringLiteral("capability")).toString();
+    const auto capability = jsonqt::qstr(args, "capability");
     auto *host = m_core.m_extensions;
     if (!host) return makeError(QStringLiteral("Extensions are unavailable"));
     const auto statuses = host->extensions();
@@ -1720,83 +1720,83 @@ QJsonObject RuntimeIpcV2::handleExtensionCapabilityGrant(const QJsonObject &args
     return handleExtensionManagementOptions(args);
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionSettingsGet(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionSettingsGet(const Json &args)
 {
     auto *host = m_core.m_extensions;
     if (!host) {
         return makeError(QStringLiteral("Extensions are unavailable"), QStringLiteral("unavailable"));
     }
-    const QJsonValue idVal = args.value(QStringLiteral("extension_id"));
-    if (!idVal.isString() || !ExtensionSettings::isValidExtensionId(idVal.toString())) {
+    const Json *idVal = jsonqt::findField(args, "extension_id");
+    if (!idVal || !idVal->is_string() || !ExtensionSettings::isValidExtensionId(jsonqt::qstrVal(*idVal))) {
         return makeError(QStringLiteral("extension-settings-get requires a valid string \"extension_id\""),
                          QStringLiteral("invalid-request"));
     }
-    const auto res = host->extensionSettings(idVal.toString());
+    const auto res = host->extensionSettings(jsonqt::qstrVal(*idVal));
     if (!res.ok) {
         return makeError(res.errorMessage, res.errorCode);
     }
-    return {
-        {QStringLiteral("extension_id"), res.snapshot.extensionId},
-        {QStringLiteral("settings"), ExtensionSettings::schemaToJson(res.snapshot.settings)},
-        {QStringLiteral("values"), res.snapshot.values},
-        {QStringLiteral("restart_required"), res.snapshot.restartRequired},
+    return Json{
+        {"extension_id", jsonqt::jstr(res.snapshot.extensionId)},
+        {"settings", ExtensionSettings::schemaToJson(res.snapshot.settings)},
+        {"values", res.snapshot.values},
+        {"restart_required", res.snapshot.restartRequired},
     };
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionSettingsSet(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionSettingsSet(const Json &args)
 {
     auto *host = m_core.m_extensions;
     if (!host) {
         return makeError(QStringLiteral("Extensions are unavailable"), QStringLiteral("unavailable"));
     }
-    const QJsonValue idVal = args.value(QStringLiteral("extension_id"));
-    if (!idVal.isString() || !ExtensionSettings::isValidExtensionId(idVal.toString())) {
+    const Json *idVal = jsonqt::findField(args, "extension_id");
+    if (!idVal || !idVal->is_string() || !ExtensionSettings::isValidExtensionId(jsonqt::qstrVal(*idVal))) {
         return makeError(QStringLiteral("extension-settings-set requires a valid string \"extension_id\""),
                          QStringLiteral("invalid-request"));
     }
-    const QJsonValue resetVal = args.value(QStringLiteral("reset"));
-    const QJsonValue valuesVal = args.value(QStringLiteral("values"));
-    if (!resetVal.isUndefined() && !resetVal.isBool()) {
+    const Json *resetVal = jsonqt::findField(args, "reset");
+    const Json *valuesVal = jsonqt::findField(args, "values");
+    if (resetVal && !resetVal->is_boolean()) {
         return makeError(QStringLiteral("extension-settings-set \"reset\" must be a boolean"),
                          QStringLiteral("invalid-request"));
     }
-    const bool reset = resetVal.toBool(false);
+    const bool reset = resetVal ? resetVal->get<bool>() : false;
     ExtensionHost::ExtensionSettingsResult res;
     if (reset) {
-        if (!valuesVal.isUndefined()) {
+        if (valuesVal) {
             return makeError(QStringLiteral("Specify either \"values\" or \"reset\": true, not both"),
                              QStringLiteral("invalid-request"));
         }
-        res = host->resetExtensionSettings(idVal.toString());
+        res = host->resetExtensionSettings(jsonqt::qstrVal(*idVal));
     } else {
-        if (!valuesVal.isObject()) {
+        if (!valuesVal || !valuesVal->is_object()) {
             return makeError(QStringLiteral("extension-settings-set requires a \"values\" object or \"reset\": true"),
                              QStringLiteral("invalid-request"));
         }
-        res = host->setExtensionSettings(idVal.toString(), valuesVal.toObject());
+        res = host->setExtensionSettings(jsonqt::qstrVal(*idVal), *valuesVal);
     }
     if (!res.ok) {
         return makeError(res.errorMessage, res.errorCode);
     }
-    return {
-        {QStringLiteral("extension_id"), res.snapshot.extensionId},
-        {QStringLiteral("settings"), ExtensionSettings::schemaToJson(res.snapshot.settings)},
-        {QStringLiteral("values"), res.snapshot.values},
-        {QStringLiteral("restart_required"), res.snapshot.restartRequired},
+    return Json{
+        {"extension_id", jsonqt::jstr(res.snapshot.extensionId)},
+        {"settings", ExtensionSettings::schemaToJson(res.snapshot.settings)},
+        {"values", res.snapshot.values},
+        {"restart_required", res.snapshot.restartRequired},
     };
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionCredentialsCopy(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionCredentialsCopy(const Json &args)
 {
     auto *host = m_core.m_extensions;
     if (!host) return makeError(QStringLiteral("Extensions are unavailable"));
     const auto id = extensionIdFromArgs(args);
     const auto connection = ExtensionConnectionRef::read(args);
-    const auto source = parseVaultBackend(args.value(QStringLiteral("source")).toString());
-    const auto destination = parseVaultBackend(args.value(QStringLiteral("destination")).toString());
+    const auto source = parseVaultBackend(jsonqt::qstr(args, "source"));
+    const auto destination = parseVaultBackend(jsonqt::qstr(args, "destination"));
     if (id.isEmpty() || !connection || !source || !destination || *source == *destination
         || *destination == ExtensionSecretBackend::SessionMemory
-        || !args.value(QStringLiteral("confirmed")).toBool()) {
+        || !jsonqt::boolField(args, "confirmed")) {
         return makeError(QStringLiteral("Confirm the connection and credential storage locations"), QStringLiteral("invalid-request"));
     }
     if ((*source == ExtensionSecretBackend::Passphrase || *destination == ExtensionSecretBackend::Passphrase)
@@ -1806,7 +1806,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCredentialsCopy(const QJsonObject &args
     auto permit = std::make_shared<std::atomic_bool>(true);
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([permit] { *permit = false; }) : IpcServer::Reply{};
     if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
     host->transferSecrets(id, *connection, *source, *destination, false, permit,
@@ -1815,17 +1815,19 @@ QJsonObject RuntimeIpcV2::handleExtensionCredentialsCopy(const QJsonObject &args
             if (report.result != ExtensionSecrets::Result::Ok) {
                 return (*send)(makeError(QStringLiteral("Credential copy could not complete"), vaultResultName(report.result)));
             }
-            QJsonArray copiedSlots;
+            Json copiedSlots = Json::array();
             for (const auto &row : report.entries) {
-                copiedSlots.append(QJsonObject{{QStringLiteral("slot"), row.slot},
-                    {QStringLiteral("result"), vaultResultName(row.result)}});
+                copiedSlots.push_back(Json{
+                    {"slot", jsonqt::jstr(row.slot)},
+                    {"result", jsonqt::jstr(vaultResultName(row.result))},
+                });
             }
-            (*send)({{QStringLiteral("slots"), copiedSlots}});
+            (*send)(Json{{"slots", std::move(copiedSlots)}});
         });
-    return {};
+    return Json::object();
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionSignInBegin(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionSignInBegin(const Json &args)
 {
     if (m_core.m_extensions == nullptr) {
         return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
@@ -1846,20 +1848,20 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInBegin(const QJsonObject &args)
     if (const auto existingOwner = m_clientSignInOwners.value(key); !existingOwner.isEmpty()) {
         const auto existingView = m_core.m_extensions->signInView(id, existingOwner);
         if (existingView.state == ExtensionSignIn::State::Pending) {
-            return {
-                {QStringLiteral("started"), false},
-                {QStringLiteral("view"), serializeSignInView(id, existingView, /*hasSession=*/true)},
+            return Json{
+                {"started", false},
+                {"view", serializeSignInView(id, existingView, /*hasSession=*/true)},
             };
         }
     }
 
-    QString requestedConnId = args.value(QStringLiteral("connection_id")).toString().trimmed();
+    QString requestedConnId = jsonqt::qstr(args, "connection_id").trimmed();
     if (requestedConnId.isEmpty()) {
-        requestedConnId = args.value(QStringLiteral("connection")).toString().trimmed();
+        requestedConnId = jsonqt::qstr(args, "connection").trimmed();
     }
-    qint64 requestedGen = args.value(QStringLiteral("generation")).toInteger(0);
+    qint64 requestedGen = jsonqt::int64Field(args, "generation", 0);
     if (requestedGen <= 0) {
-        requestedGen = args.value(QStringLiteral("connection_generation")).toInteger(0);
+        requestedGen = jsonqt::int64Field(args, "connection_generation", 0);
     }
 
     std::optional<ExtensionConnectionRef> connRef;
@@ -1896,9 +1898,9 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInBegin(const QJsonObject &args)
         ExtensionSignIn::View unavailable;
         unavailable.state = ExtensionSignIn::State::Unavailable;
         unavailable.extensionName = extIt->name;
-        return {
-            {QStringLiteral("started"), false},
-            {QStringLiteral("view"), serializeSignInView(id, unavailable, /*hasSession=*/true)},
+        return Json{
+            {"started", false},
+            {"view", serializeSignInView(id, unavailable, /*hasSession=*/true)},
         };
     }
 
@@ -1911,20 +1913,20 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInBegin(const QJsonObject &args)
         unavailable.state = ExtensionSignIn::State::Unavailable;
         unavailable.extensionName = extIt->name;
         unavailable.connectionId = connRef->id;
-        return {
-            {QStringLiteral("started"), false},
-            {QStringLiteral("view"), serializeSignInView(id, unavailable, /*hasSession=*/true)},
+        return Json{
+            {"started", false},
+            {"view", serializeSignInView(id, unavailable, /*hasSession=*/true)},
         };
     }
 
     m_clientSignInOwners.insert(key, owner);
-    return {
-        {QStringLiteral("started"), true},
-        {QStringLiteral("view"), serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)},
+    return Json{
+        {"started", true},
+        {"view", serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)},
     };
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionSignInView(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionSignInView(const Json &args)
 {
     if (m_core.m_extensions == nullptr) {
         return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
@@ -1936,18 +1938,18 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInView(const QJsonObject &args)
     const quint64 clientId = m_core.m_ipc ? m_core.m_ipc->currentIpcClientId() : 0;
     const QString owner = m_clientSignInOwners.value({clientId, id});
     if (owner.isEmpty()) {
-        return {{QStringLiteral("view"), serializeSignInView(id, {}, /*hasSession=*/false)}};
+        return Json{{"view", serializeSignInView(id, {}, /*hasSession=*/false)}};
     }
-    return {{QStringLiteral("view"), serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)}};
+    return Json{{"view", serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)}};
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionSignInAnswer(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionSignInAnswer(const Json &args)
 {
     if (m_core.m_extensions == nullptr) {
         return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
     }
     const QString id = extensionIdFromArgs(args);
-    const QString ticket = args.value(QStringLiteral("ticket")).toString().trimmed();
+    const QString ticket = jsonqt::qstr(args, "ticket").trimmed();
     if (id.isEmpty() || ticket.isEmpty()) {
         return makeError(QStringLiteral("extension-signin-answer requires \"id\" and \"ticket\""),
                          QStringLiteral("invalid-request"));
@@ -1955,18 +1957,17 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInAnswer(const QJsonObject &args)
 
     QString value;
     const auto wipeValue = muzaiten::native::makeScopeGuard([&value] { wipeQString(value); });
-    if (args.contains(QStringLiteral("value"))) {
-        if (!args.value(QStringLiteral("value")).isString()) {
+    if (const Json *valField = jsonqt::findField(args, "value")) {
+        if (!valField->is_string()) {
             return makeError(QStringLiteral("extension-signin-answer \"value\" must be a string"),
                              QStringLiteral("invalid-request"));
         }
-        value = args.value(QStringLiteral("value")).toString();
-    } else if (args.value(QStringLiteral("fields")).isObject()) {
-        const QJsonObject fields = args.value(QStringLiteral("fields")).toObject();
-        if (fields.contains(QStringLiteral("value"))) {
-            value = fields.value(QStringLiteral("value")).toString();
-        } else if (fields.size() == 1) {
-            value = fields.constBegin().value().toString();
+        value = jsonqt::qstrVal(*valField);
+    } else if (const Json *fieldsVal = jsonqt::findField(args, "fields"); fieldsVal && fieldsVal->is_object()) {
+        if (jsonqt::hasField(*fieldsVal, "value")) {
+            value = jsonqt::qstr(*fieldsVal, "value");
+        } else if (fieldsVal->size() == 1) {
+            value = jsonqt::qstrVal(fieldsVal->begin().value());
         }
     }
 
@@ -1996,16 +1997,16 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInAnswer(const QJsonObject &args)
 
     m_core.m_extensions->answerSignIn(id, owner, ticket, value);
     wipeQString(value);
-    return {{QStringLiteral("view"), serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)}};
+    return Json{{"view", serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)}};
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionSignInLaunch(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionSignInLaunch(const Json &args)
 {
     if (m_core.m_extensions == nullptr) {
         return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
     }
     const QString id = extensionIdFromArgs(args);
-    const QString ticket = args.value(QStringLiteral("ticket")).toString().trimmed();
+    const QString ticket = jsonqt::qstr(args, "ticket").trimmed();
     if (id.isEmpty() || ticket.isEmpty()) {
         return makeError(QStringLiteral("extension-signin-launch requires \"id\" and \"ticket\""),
                          QStringLiteral("invalid-request"));
@@ -2025,18 +2026,18 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInLaunch(const QJsonObject &args)
         return makeError(QStringLiteral("Sign-in launch permit expired or was already claimed"),
                          QStringLiteral("unavailable"));
     }
-    const bool opened = args.contains(QStringLiteral("opened"))
-        ? args.value(QStringLiteral("opened")).toBool(true)
+    const bool opened = jsonqt::hasField(args, "opened")
+        ? jsonqt::boolField(args, "opened", true)
         : true;
     m_core.m_extensions->signInLaunched(id, owner, ticket, opened);
-    return {
-        {QStringLiteral("url"), url},
-        {QStringLiteral("opened"), opened},
-        {QStringLiteral("view"), serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)},
+    return Json{
+        {"url", jsonqt::jstr(url)},
+        {"opened", opened},
+        {"view", serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)},
     };
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionSignInCancel(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionSignInCancel(const Json &args)
 {
     if (m_core.m_extensions == nullptr) {
         return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
@@ -2048,19 +2049,19 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInCancel(const QJsonObject &args)
     const quint64 clientId = m_core.m_ipc ? m_core.m_ipc->currentIpcClientId() : 0;
     const QString owner = m_clientSignInOwners.value({clientId, id});
     if (owner.isEmpty()) {
-        return {
-            {QStringLiteral("cancelled"), false},
-            {QStringLiteral("view"), serializeSignInView(id, {}, /*hasSession=*/false)},
+        return Json{
+            {"cancelled", false},
+            {"view", serializeSignInView(id, {}, /*hasSession=*/false)},
         };
     }
     m_core.m_extensions->cancelSignIn(id, owner);
-    return {
-        {QStringLiteral("cancelled"), true},
-        {QStringLiteral("view"), serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)},
+    return Json{
+        {"cancelled", true},
+        {"view", serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)},
     };
 }
 
-QJsonObject RuntimeIpcV2::extensionVaultStatusJson() const
+Json RuntimeIpcV2::extensionVaultStatusJson() const
 {
     const ExtensionSecretStatus status = m_core.m_extensions->secretStatus();
     const ExtensionSecrets::VaultState vault = m_core.m_extensions->secretVaultState();
@@ -2075,21 +2076,21 @@ QJsonObject RuntimeIpcV2::extensionVaultStatusJson() const
     const QString description = status.backend == ExtensionSecretBackend::Passphrase
         ? vaultDesc
         : vaultStorageDescription(status);
-    return {
-        {QStringLiteral("backend"), vaultBackendRpcName(status.backend)},
-        {QStringLiteral("backend_id"), extensionSecretBackendName(status.backend)},
-        {QStringLiteral("secret_storage"), status.toJson()},
-        {QStringLiteral("keyring_available"), keyringAvailable},
-        {QStringLiteral("vault_exists"), vaultExists},
-        {QStringLiteral("vault_unlocked"), vault.unlocked},
-        {QStringLiteral("vault_opening"), vault.opening},
-        {QStringLiteral("vault_result"), vaultResultName(vault.result)},
-        {QStringLiteral("description"), description},
-        {QStringLiteral("vault_description"), vaultDesc},
+    return Json{
+        {"backend", jsonqt::jstr(vaultBackendRpcName(status.backend))},
+        {"backend_id", jsonqt::jstr(extensionSecretBackendName(status.backend))},
+        {"secret_storage", status.toJson()},
+        {"keyring_available", keyringAvailable},
+        {"vault_exists", vaultExists},
+        {"vault_unlocked", vault.unlocked},
+        {"vault_opening", vault.opening},
+        {"vault_result", jsonqt::jstr(vaultResultName(vault.result))},
+        {"description", jsonqt::jstr(description)},
+        {"vault_description", jsonqt::jstr(vaultDesc)},
     };
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionVaultStatus()
+Json RuntimeIpcV2::handleExtensionVaultStatus()
 {
     if (m_core.m_extensions == nullptr) {
         return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
@@ -2097,12 +2098,12 @@ QJsonObject RuntimeIpcV2::handleExtensionVaultStatus()
     return extensionVaultStatusJson();
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionVaultSelectBackend(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionVaultSelectBackend(const Json &args)
 {
     if (m_core.m_extensions == nullptr) {
         return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
     }
-    const auto backend = parseVaultBackend(args.value(QStringLiteral("backend")).toString());
+    const auto backend = parseVaultBackend(jsonqt::qstr(args, "backend"));
     if (!backend) {
         return makeError(QStringLiteral("extension-vault-select-backend requires \"backend\" of keyring, passphrase, or memory"),
                          QStringLiteral("invalid-request"));
@@ -2115,13 +2116,13 @@ QJsonObject RuntimeIpcV2::handleExtensionVaultSelectBackend(const QJsonObject &a
     return extensionVaultStatusJson();
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionVaultOpen(const QJsonObject &args)
+Json RuntimeIpcV2::handleExtensionVaultOpen(const Json &args)
 {
     if (m_core.m_extensions == nullptr) {
         return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
     }
-    const bool create = args.value(QStringLiteral("create")).toBool(false);
-    QString rawPassphrase = args.value(QStringLiteral("passphrase")).toString();
+    const bool create = jsonqt::boolField(args, "create", false);
+    QString rawPassphrase = jsonqt::qstr(args, "passphrase");
     const auto wipeRaw = muzaiten::native::makeScopeGuard([&rawPassphrase] { wipeQString(rawPassphrase); });
     auto pass = ExtensionSecrets::passphrase(std::move(rawPassphrase));
     wipeQString(rawPassphrase);
@@ -2133,7 +2134,7 @@ QJsonObject RuntimeIpcV2::handleExtensionVaultOpen(const QJsonObject &args)
     return extensionVaultStatusJson();
 }
 
-QJsonObject RuntimeIpcV2::handleExtensionVaultLock()
+Json RuntimeIpcV2::handleExtensionVaultLock()
 {
     if (m_core.m_extensions == nullptr) {
         return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));

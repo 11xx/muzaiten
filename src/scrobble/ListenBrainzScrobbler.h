@@ -5,11 +5,11 @@
 #include "core/Track.h"
 #include "native/BackgroundHttpClient.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Signal.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 
-#include <QJsonObject>
 #include <QList>
 
 #include <memory>
@@ -145,17 +145,17 @@ private:
     bool canUpload() const;
     void submitPlayingNow(const Track &track);
     void submitPlayingNowForTrackStart(const Track &track);
-    bool submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds = {},
+    bool submitPayload(const muzaiten::native::Json &payload, SubmissionKind kind, const QStringList &submittedIds = {},
                        ScrobbleQueueEpoch submittedEpoch = {});
-    QJsonObject listenObject(const Track &track, qint64 listenedAt) const;
-    QJsonObject metadataObject(const Track &track) const;
-    QJsonObject additionalInfoObject(const Track &track) const;
+    muzaiten::native::Json listenObject(const Track &track, qint64 listenedAt) const;
+    muzaiten::native::Json metadataObject(const Track &track) const;
+    muzaiten::native::Json additionalInfoObject(const Track &track) const;
     bool hasMinimumMetadata(const Track &track, bool warn = true) const;
     void handleSubmissionFinished(const muzaiten::native::HttpResponse &response, SubmissionKind kind,
                                   QStringList submittedIds);
     // Reads a validate-token reply. A status of 0 means no answer arrived, which
     // is an outcome of its own rather than a verdict on the token.
-    static ScrobbleTestResult testResult(int status, const QString &errorString, const QJsonObject &body);
+    static ScrobbleTestResult testResult(int status, const QString &errorString, const muzaiten::native::Json &body);
     void disableScrobbling(const QString &message);
 
     muzaiten::native::EventLoop *m_loop = nullptr;

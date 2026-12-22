@@ -37,7 +37,7 @@ class Capture {
 public:
     ~Capture();
     QString path(Store store) const;
-    const QJsonObject &preview() const;
+    const muzaiten::native::Json &preview() const;
     const QString &originIdentity() const;
     void recheck() const;
 

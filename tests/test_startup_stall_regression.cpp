@@ -252,8 +252,9 @@ private slots:
 
         // Wait for startup approval / outbox storage load to complete.
         QVERIFY(QTest::qWaitFor([&] {
-            return extensions->handleIpc(QStringLiteral("extensions-status"), {})
-                .value(QStringLiteral("storage_ready")).toBool();
+            return muzaiten::jsonqt::boolField(
+                extensions->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()),
+                "storage_ready");
         }, 5000));
         QCoreApplication::processEvents();
 
@@ -261,8 +262,8 @@ private slots:
         QCOMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{0});
 
         // Hydrate saved queues once explicitly.
-        const QJsonObject snapshots = session->loadQueueSnapshotsRoot();
-        QCOMPARE(snapshots.value(QStringLiteral("saved")).toArray().size(), 2);
+        const muzaiten::native::Json snapshots = session->loadQueueSnapshotsRoot();
+        QCOMPARE(static_cast<int>(muzaiten::jsonqt::fieldArray(snapshots, "saved").size()), 2);
         QCOMPARE(session->coreSnapshotsLoaded(), true);
         QCOMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{1});
 
@@ -395,12 +396,12 @@ private slots:
         RuntimeIpcClient client(opts);
 
         QElapsedTimer timer;
-        std::optional<QJsonObject> cmd1Reply;
+        std::optional<muzaiten::native::Json> cmd1Reply;
         QEventLoop cmd1Loop;
         timer.start();
         client.connectToRuntime(stateDir);
-        QVERIFY(client.sendCommand(QStringLiteral("volume"), {{QStringLiteral("percent"), 64}},
-                                   [&](const QJsonObject &r) {
+        QVERIFY(client.sendCommand(QStringLiteral("volume"), muzaiten::native::Json{{"percent", 64}},
+                                   [&](const muzaiten::native::Json &r) {
                                        cmd1Reply = r;
                                        cmd1Loop.quit();
                                    }));
@@ -410,13 +411,13 @@ private slots:
         }
         const qint64 cmd1Ms = timer.elapsed();
         QVERIFY(cmd1Reply.has_value());
-        QVERIFY(cmd1Reply->value(QStringLiteral("ok")).toBool());
+        QVERIFY(muzaiten::jsonqt::boolField(*cmd1Reply, "ok"));
         QVERIFY2(cmd1Ms < 50, qPrintable(QStringLiteral("Headless runtime cmd_1 stalled at %1 ms").arg(cmd1Ms)));
 
-        std::optional<QJsonObject> shutdownReply;
-        QVERIFY(client.requestRuntimeShutdown(true, [&](const QJsonObject &r) { shutdownReply = r; }));
+        std::optional<muzaiten::native::Json> shutdownReply;
+        QVERIFY(client.requestRuntimeShutdown(true, [&](const muzaiten::native::Json &r) { shutdownReply = r; }));
         QTRY_VERIFY_WITH_TIMEOUT(shutdownReply.has_value(), 10000);
-        QVERIFY(shutdownReply->value(QStringLiteral("ok")).toBool());
+        QVERIFY(muzaiten::jsonqt::boolField(*shutdownReply, "ok"));
         if (proc.state() != QProcess::NotRunning) {
             QVERIFY(proc.waitForFinished(10000));
         }

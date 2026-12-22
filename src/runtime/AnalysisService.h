@@ -5,8 +5,8 @@
 
 #include "native/Deadline.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Signal.h"
-#include <QJsonObject>
 
 #include <memory>
 #include <unordered_map>
@@ -16,7 +16,7 @@ struct AnalysisStatus {
     bool cancelRequested = false;
     QString phase;
     QString power;
-    QJsonObject progress;
+    muzaiten::native::Json progress = muzaiten::native::Json::object();
     double elapsedSecs = 0;
 };
 
@@ -46,9 +46,9 @@ public:
     void shutdown();
 
     muzaiten::native::Signal<AnalysisStatus> statusChanged;
-    muzaiten::native::Signal<QJsonObject, QString, bool> finished;
-    muzaiten::native::Signal<quint64, QJsonObject, QString> semanticStatusFinished;
-    muzaiten::native::Signal<QJsonObject> semanticModelProgress;
+    muzaiten::native::Signal<muzaiten::native::Json, QString, bool> finished;
+    muzaiten::native::Signal<quint64, muzaiten::native::Json, QString> semanticStatusFinished;
+    muzaiten::native::Signal<muzaiten::native::Json> semanticModelProgress;
     muzaiten::native::Signal<QString> semanticModelFinished;
     muzaiten::native::Signal<QString, int> notice;
     muzaiten::native::Signal<> stopped;
@@ -79,7 +79,7 @@ private:
     std::unordered_map<SemanticStatusProcess *, std::unique_ptr<SemanticStatusProcess>> m_processes;
     QByteArray m_modelOutput;
     QByteArray m_modelError;
-    QJsonObject m_result;
+    muzaiten::native::Json m_result = muzaiten::native::Json::object();
     AnalysisStatus m_status;
     AnalysisStatus m_modelStatus;
     muzaiten::native::ElapsedTimer m_clock;

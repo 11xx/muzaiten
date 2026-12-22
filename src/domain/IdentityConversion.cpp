@@ -11,9 +11,6 @@
 #include "musicdata/TypeId.h"
 #include "native/Json.h"
 
-#include <QJsonArray>
-#include <QJsonObject>
-
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -3066,34 +3063,11 @@ native::Json toNativeJson(const ExtensionConversionReport &report)
     };
 }
 
-QJsonValue nativeToQJsonValue(const native::Json &val)
-{
-    if (val.is_null()) return QJsonValue::Null;
-    if (val.is_boolean()) return QJsonValue(val.get<bool>());
-    if (val.is_number_integer()) return QJsonValue(static_cast<qint64>(val.get<std::int64_t>()));
-    if (val.is_number_unsigned()) return QJsonValue(static_cast<qint64>(val.get<std::uint64_t>()));
-    if (val.is_number_float()) return QJsonValue(val.get<double>());
-    if (val.is_string()) return QJsonValue(QString::fromStdString(val.get<std::string>()));
-    if (val.is_array()) {
-        QJsonArray arr;
-        for (const auto &el : val) arr.append(nativeToQJsonValue(el));
-        return arr;
-    }
-    if (val.is_object()) {
-        QJsonObject obj;
-        for (auto it = val.begin(); it != val.end(); ++it) {
-            obj.insert(QString::fromStdString(it.key()), nativeToQJsonValue(it.value()));
-        }
-        return obj;
-    }
-    return QJsonValue::Null;
-}
-
 } // namespace
 
-QJsonObject extensionConversionReportJson(const ExtensionConversionReport &report)
+native::Json extensionConversionReportJson(const ExtensionConversionReport &report)
 {
-    return nativeToQJsonValue(toNativeJson(report)).toObject();
+    return toNativeJson(report);
 }
 
 std::string formatExtensionConversionTable(const ExtensionConversionReport &report)

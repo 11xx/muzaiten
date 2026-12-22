@@ -1,6 +1,7 @@
 #include "app/RadioPreparation.h"
 
 #include "core/FoldKey.h"
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "core/GenreTags.h"
 #include "core/MetadataBlob.h"
@@ -23,9 +24,6 @@
 #include "reco/RadioSession.h"
 #include "runtime/LocalCatalogue.h"
 #include "scrobble/ListenHistoryStore.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
 
 #include <algorithm>
 #include <cmath>
@@ -1818,7 +1816,8 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
     if (library == nullptr) {
         return restored;
     }
-    const QJsonObject &root = request.state;
+    const muzaiten::native::Json &root = request.state;
+    namespace jsonqt = muzaiten::jsonqt;
     const QString &kind = request.kind;
     const QString &anchorMode = request.anchorMode;
     const int exploration = request.exploration;
@@ -1831,24 +1830,24 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
 
     if (kind == QLatin1String("seeded")) {
         QStringList seedPaths;
-        if (root.contains(QStringLiteral("seedPaths"))) {
-            const QJsonValue value = root.value(QStringLiteral("seedPaths"));
-            if (!value.isArray()) {
+        if (const auto *value = jsonqt::findField(root, "seedPaths")) {
+            if (!value->is_array()) {
                 return restored;
             }
             QSet<QString> seenPaths;
-            for (const QJsonValue &item : value.toArray()) {
-                if (!item.isString() || item.toString().isEmpty()) {
+            for (const auto &item : *value) {
+                if (!item.is_string() || jsonqt::qstrVal(item).isEmpty()) {
                     return restored;
                 }
-                if (seenPaths.contains(item.toString())) {
+                const QString itemStr = jsonqt::qstrVal(item);
+                if (seenPaths.contains(itemStr)) {
                     continue;
                 }
-                seenPaths.insert(item.toString());
-                seedPaths.push_back(item.toString());
+                seenPaths.insert(itemStr);
+                seedPaths.push_back(itemStr);
             }
         } else {
-            const QString seedPath = root.value(QStringLiteral("seedPath")).toString();
+            const QString seedPath = jsonqt::qstr(root, "seedPath");
             if (!seedPath.isEmpty()) {
                 seedPaths.push_back(seedPath);
             }
@@ -1909,7 +1908,7 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
                 std::move(embeddings), request.sessionDecay);
         }
     } else if (kind == QLatin1String("artist")) {
-        restored.artistName = root.value(QStringLiteral("artistName")).toString().trimmed();
+        restored.artistName = jsonqt::qstr(root, "artistName").trimmed();
         const QString &artistName = restored.artistName;
         const QVector<Track> artistTracks = sources.tracksForArtist(artistName);
         if (artistName.isEmpty() || artistTracks.isEmpty()) {
@@ -1957,10 +1956,10 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
     } else if (kind == QLatin1String("taste")) {
         TasteProfile taste;
         QString error;
-        const QJsonObject saved = root.value(QStringLiteral("tasteSeed")).toObject();
-        const QString name = saved.value(QStringLiteral("name")).toString();
+        const auto saved = jsonqt::fieldObject(root, "tasteSeed");
+        const QString name = jsonqt::qstr(saved, "name");
         if (!TasteProfiles::validName(name)
-            || !TasteProfiles::parse(QJsonDocument(saved.value(QStringLiteral("profile")).toObject()).toJson(),
+            || !TasteProfiles::parse(jsonqt::toJsonBytes(jsonqt::fieldObject(saved, "profile")),
                                      &taste, &error)) {
             return restored;
         }

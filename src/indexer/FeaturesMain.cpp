@@ -27,8 +27,6 @@
 #include "native/ScopeGuard.h"
 
 #include <QByteArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QSet>
 
 #include <algorithm>
@@ -288,26 +286,6 @@ qint64 currentEpochSeconds()
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
-}
-
-Json qJsonToNative(const QJsonObject &obj)
-{
-    if (obj.isEmpty()) {
-        return Json::object();
-    }
-    const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
-    auto parsed = muzaiten::native::parseJson(
-        std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
-    return (parsed && parsed->is_object()) ? std::move(*parsed) : Json::object();
-}
-
-QJsonObject nativeToQJson(const Json &obj)
-{
-    if (!obj.is_object() || obj.empty()) {
-        return {};
-    }
-    const std::string dumped = muzaiten::native::dumpJson(obj);
-    return QJsonDocument::fromJson(QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size()))).object();
 }
 
 Json stringListToJsonArray(const QStringList &list)
@@ -3688,21 +3666,21 @@ int runRefresh(const RefreshOptions &options)
     const FeatureProvider::Invocation scan = FeatureProvider::invoke(
         provider->path,
         QStringLiteral("scan"),
-        nativeToQJson(scanParameters),
+        scanParameters,
         options.progress,
         stopRequested,
         kSemanticScanTimeoutMs,
         kSemanticIdleTimeoutMs);
-    const Json scanResultJson = qJsonToNative(scan.result);
+    const Json &scanResultJson = scan.result;
     if (providerFailureCode(scan) == 130 || stopRequested()) {
         result["canceled"] = true;
         Json semantic{
             {"state", "canceled"},
             {"provider_path", toStdString(provider->path)},
             {"provider_source", toStdString(provider->source)},
-            {"capabilities", qJsonToNative(provider->capabilities)},
+            {"capabilities", provider->capabilities},
         };
-        if (!scan.result.isEmpty()) {
+        if (scan.result.is_object() && !scan.result.empty()) {
             semantic["scan"] = scanResultJson;
         }
         result["semantic"] = std::move(semantic);
@@ -3720,14 +3698,14 @@ int runRefresh(const RefreshOptions &options)
         {"state", "ready"},
         {"provider_path", toStdString(provider->path)},
         {"provider_source", toStdString(provider->source)},
-        {"capabilities", qJsonToNative(provider->capabilities)},
+        {"capabilities", provider->capabilities},
         {"scan", scanResultJson},
     };
     if (muzaiten::native::getInt64(scanResultJson, "embedded", 0) > 0) {
         const FeatureProvider::Invocation neighbor = FeatureProvider::invoke(
             provider->path,
             QStringLiteral("neighbors"),
-            nativeToQJson(Json{{"features", toStdString(options.featuresPath)}}),
+            Json{{"features", toStdString(options.featuresPath)}},
             options.progress,
             stopRequested,
             kSemanticNeighborTimeoutMs,
@@ -3735,8 +3713,8 @@ int runRefresh(const RefreshOptions &options)
         if (providerFailureCode(neighbor) == 130 || stopRequested()) {
             result["canceled"] = true;
             semantic["state"] = "canceled";
-            if (!neighbor.result.isEmpty()) {
-                semantic["neighbors"] = qJsonToNative(neighbor.result);
+            if (neighbor.result.is_object() && !neighbor.result.empty()) {
+                semantic["neighbors"] = neighbor.result;
             }
             result["semantic"] = std::move(semantic);
             checkpointFeaturesWalFile(options.featuresPath, /*nonBlocking=*/true);
@@ -3748,7 +3726,7 @@ int runRefresh(const RefreshOptions &options)
                          QStringLiteral("CLAP provider neighbor rebuild failed (%1): %2")
                              .arg(neighbor.errorCode, neighbor.errorMessage));
         }
-        semantic["neighbors"] = qJsonToNative(neighbor.result);
+        semantic["neighbors"] = neighbor.result;
     } else {
         semantic["neighbors"] = Json{{"state", "unchanged"}};
     }
@@ -3906,12 +3884,12 @@ Json semanticStatusJson(const StatusOptions &options)
         const auto providerStatus = FeatureProvider::invoke(
             provider->path,
             QStringLiteral("status"),
-            nativeToQJson(parameters),
+            parameters,
             false,
             [] { return false; },
             kProviderStatusTimeoutMs);
         if (providerStatus.exitCode == 0) {
-            const Json statusObj = qJsonToNative(providerStatus.result);
+            const Json &statusObj = providerStatus.result;
             semantic["provider"] = statusObj;
             const Json *model = muzaiten::native::getObject(statusObj, "model");
             if (model == nullptr
@@ -4143,7 +4121,6 @@ int runProviderOperation(const ProviderOptions &options,
     // to full discovery once in case a later candidate is the working one.
     const bool fastResolve = operation == QLatin1String("query");
     const int timeoutMs = fastResolve ? kProcessTimeoutMs : 0;
-    const QJsonObject qParams = nativeToQJson(parameters);
     FeatureProvider::Resolved provider;
     FeatureProvider::Invocation invocation;
     if (fastResolve) {
@@ -4153,7 +4130,7 @@ int runProviderOperation(const ProviderOptions &options,
         if (trusted) {
             provider = *trusted;
             invocation = FeatureProvider::invoke(
-                provider.path, operation, qParams, options.progress, stopRequested, timeoutMs);
+                provider.path, operation, parameters, options.progress, stopRequested, timeoutMs);
         }
         if (!trusted || invocation.exitCode != 0) {
             const QString trustedPath = trusted ? trusted->path : QString();
@@ -4163,20 +4140,20 @@ int runProviderOperation(const ProviderOptions &options,
             if (discoveredCanon != trustedCanon) {
                 provider = discovered;
                 invocation = FeatureProvider::invoke(
-                    provider.path, operation, qParams, options.progress, stopRequested, timeoutMs);
+                    provider.path, operation, parameters, options.progress, stopRequested, timeoutMs);
             }
         }
     } else {
         provider = requireProvider(options);
         invocation = FeatureProvider::invoke(
-            provider.path, operation, qParams, options.progress, stopRequested, timeoutMs);
+            provider.path, operation, parameters, options.progress, stopRequested, timeoutMs);
     }
     if (invocation.exitCode != 0) {
         failWithCode(providerFailureCode(invocation),
                      QStringLiteral("provider %1 failed (%2): %3")
                          .arg(operation, invocation.errorCode, invocation.errorMessage));
     }
-    Json result = qJsonToNative(invocation.result);
+    Json result = invocation.result.is_object() ? invocation.result : Json::object();
     result["provider_path"] = toStdString(provider.path);
     result["provider_source"] = toStdString(provider.source);
     emitTerminalResult(result, options.json, options.progress);

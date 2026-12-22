@@ -5,8 +5,6 @@
 #include "native/Process.h"
 #include "native/Utf8.h"
 
-#include <QJsonDocument>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -283,9 +281,8 @@ Result viaFeatures(const QString &text, const StoreFile &settings, const QString
 
     const QByteArray outputBytes(output.data(), static_cast<qsizetype>(output.size()));
     QString parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(outputBytes);
-    if (document.isObject()) {
-        result.metadata = document.object();
+    if (auto parsed = muzaiten::native::parseJson(output); parsed && parsed->is_object()) {
+        result.metadata = std::move(*parsed);
     }
     result.vector = parseVectorJson(outputBytes, &parseError);
     if (result.vector.isEmpty()) {

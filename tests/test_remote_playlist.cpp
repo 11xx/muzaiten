@@ -1,10 +1,14 @@
 #include "runtime/RemotePlaylist.h"
+#include "core/JsonQt.h"
+#include "native/Json.h"
 
 #include <QDebug>
 #include <algorithm>
 
 using namespace Qt::StringLiterals;
 using namespace RemotePlaylist;
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 
 #define CHECK(expr) do { if (!(expr)) { qCritical() << "Failed" << __LINE__ << #expr; return 1; } } while (false)
 
@@ -47,37 +51,38 @@ static int selectedEdits()
     before.items[1].item = u"a"_s;
     before.items[0].addedAtMs = 100;
     before.items[1].addedAtMs = 200;
-    QJsonArray items;
+    Json items = Json::array();
     for (const auto &entry : before.items) {
-        QJsonObject row{{"occurrence_id", u"local-"_s + entry.occurrenceKey}, {"occurrence_key", entry.occurrenceKey},
-                        {"source", QJsonObject{{"service", "video"}, {"key", entry.item}}},
-                        {"listing", QJsonObject{{"service", "music"}, {"key", entry.item}}}};
-        if (!entry.addedAtMs) row.insert("added_at_ms", 300);
-        items.append(row);
+        Json row{{"occurrence_id", jsonqt::jstr(u"local-"_s + entry.occurrenceKey)},
+                 {"occurrence_key", jsonqt::jstr(entry.occurrenceKey)},
+                 {"source", Json{{"service", "video"}, {"key", jsonqt::jstr(entry.item)}}},
+                 {"listing", Json{{"service", "music"}, {"key", jsonqt::jstr(entry.item)}}}};
+        if (!entry.addedAtMs) row["added_at_ms"] = 300;
+        items.push_back(std::move(row));
     }
-    const QJsonObject basis{{"id", "saved"}, {"revision", "local-1"}, {"key", before.playlistId},
-                            {"extension", "provider"}, {"account", "owner"}, {"generation", 1}, {"service", "music"},
-                            {"collection_kind", "finite"}, {"complete", true}, {"ordering", before.ordering},
-                            {"title", before.title}, {"count", 3}, {"total_count", 3}, {"items", items}};
-    const QJsonObject remove{{"id", 1}, {"kind", "remove"}, {"occurrence_id", "local-set-b"}, {"from", 1}, {"to", -1}};
-    const QJsonObject rename{{"id", 4}, {"kind", "rename"}, {"title", "New"}};
-    const QJsonArray hunks{remove, QJsonObject{{"id", 2}, {"kind", "add"}},
-                           QJsonObject{{"id", 3}, {"kind", "move"}}, rename};
+    const Json basis{{"id", "saved"}, {"revision", "local-1"}, {"key", jsonqt::jstr(before.playlistId)},
+                     {"extension", "provider"}, {"account", "owner"}, {"generation", 1}, {"service", "music"},
+                     {"collection_kind", "finite"}, {"complete", true}, {"ordering", jsonqt::jstr(before.ordering)},
+                     {"title", jsonqt::jstr(before.title)}, {"count", 3}, {"total_count", 3}, {"items", items}};
+    const Json remove{{"id", 1}, {"kind", "remove"}, {"occurrence_id", "local-set-b"}, {"from", 1}, {"to", -1}};
+    const Json rename{{"id", 4}, {"kind", "rename"}, {"title", "New"}};
+    const Json hunks = Json::array({remove, Json{{"id", 2}, {"kind", "add"}},
+                                    Json{{"id", 3}, {"kind", "move"}}, rename});
     auto preview = basis;
-    preview.insert("stale", false);
-    preview.insert("hunks", hunks);
-    preview.insert("title", "New");
-    preview.insert("count", 2);
-    preview.insert("items", QJsonArray{items.at(0), items.at(2)});
-    const QJsonArray both{1, 4};
+    preview["stale"] = false;
+    preview["hunks"] = hunks;
+    preview["title"] = "New";
+    preview["count"] = 2;
+    preview["items"] = Json::array({items.at(0), items.at(2)});
+    const Json both = Json::array({1, 4});
     const auto p = planSelected(before, basis, preview, both);
     CHECK(p.error.isEmpty() && p.ops.size() == 2 && p.removed == 1 && p.newTitle == u"New");
     CHECK(p.ops[0].op == u"remove" && p.ops[0].occurrenceKey == u"set-b" && p.ops[0].item == u"a");
-    CHECK(p.ops[1].op == u"rename" && p.ops[1].toJson().value("title") == "New");
+    CHECK(p.ops[1].op == u"rename" && jsonqt::qstr(p.ops[1].toJson(), "title") == u"New");
     CHECK(p.expected.size() == 2 && p.expected[0].key == u"set-a" && p.expected[1].addedAtMs == 300);
-    CHECK(p.affected[0].toObject().value("position") == 2 && p.affected[0].toObject().value("added_at_ms") == 200);
-    CHECK(p.preview(before).value("removed") == 1 && p.preview(before).value("new_title") == "New");
-    CHECK(!p.confirmed({}) && !p.confirmed({{"confirmed", "true"}}) && p.confirmed({{"confirmed", true}}));
+    CHECK(jsonqt::intField(p.affected[0], "position") == 2 && jsonqt::int64Field(p.affected[0], "added_at_ms") == 200);
+    CHECK(jsonqt::intField(p.preview(before), "removed") == 1 && jsonqt::qstr(p.preview(before), "new_title") == u"New");
+    CHECK(!p.confirmed(Json::object()) && !p.confirmed(Json{{"confirmed", "true"}}) && p.confirmed(Json{{"confirmed", true}}));
     CHECK(!plan(before, desired(u"ac"_s), u"selected"_s).error.isEmpty());
     CHECK(plan(before, {{u"a"_s, u"set-a"_s, {}, {}}}, u"add"_s).ops.isEmpty());
     auto after = before;
@@ -107,38 +112,38 @@ static int selectedEdits()
     wrong.complete = false;
     CHECK(!verified(before, p, receipt(wrong), wrong));
     auto single = preview;
-    single.insert("title", before.title);
-    const auto removal = planSelected(before, basis, single, {1});
+    single["title"] = jsonqt::jstr(before.title);
+    const auto removal = planSelected(before, basis, single, Json::array({1}));
     CHECK(removal.ops.size() == 1 && removal.newTitle.isEmpty());
     single = preview;
-    single.insert("items", items);
-    single.insert("count", 3);
-    const auto titleOnly = planSelected(before, basis, single, {4});
+    single["items"] = items;
+    single["count"] = 3;
+    const auto titleOnly = planSelected(before, basis, single, Json::array({4}));
     CHECK(titleOnly.ops.size() == 1 && titleOnly.removed == 0 && titleOnly.expected.size() == 3);
-    CHECK(!planSelected(before, basis, preview, {4}).error.isEmpty());
-    CHECK(!planSelected(before, basis, preview, {1}).error.isEmpty());
-    CHECK(!planSelected(before, basis, preview, {}).error.isEmpty());
-    CHECK(!planSelected(before, basis, preview, {1, 1, 4}).error.isEmpty());
-    CHECK(!planSelected(before, basis, preview, {1, 2, 4}).error.isEmpty());
-    CHECK(!planSelected(before, basis, preview, {1, 3, 4}).error.isEmpty());
+    CHECK(!planSelected(before, basis, preview, Json::array({4})).error.isEmpty());
+    CHECK(!planSelected(before, basis, preview, Json::array({1})).error.isEmpty());
+    CHECK(!planSelected(before, basis, preview, Json::array()).error.isEmpty());
+    CHECK(!planSelected(before, basis, preview, Json::array({1, 1, 4})).error.isEmpty());
+    CHECK(!planSelected(before, basis, preview, Json::array({1, 2, 4})).error.isEmpty());
+    CHECK(!planSelected(before, basis, preview, Json::array({1, 3, 4})).error.isEmpty());
     auto bad = preview;
     auto forged = remove;
-    forged.insert("occurrence_id", "local-set-a");
-    bad.insert("hunks", QJsonArray{forged, rename});
+    forged["occurrence_id"] = "local-set-a";
+    bad["hunks"] = Json::array({forged, rename});
     CHECK(!planSelected(before, basis, bad, both).error.isEmpty());
     bad = preview;
-    bad.insert("generation", 2);
+    bad["generation"] = 2;
     CHECK(!planSelected(before, basis, bad, both).error.isEmpty());
     bad = basis;
-    bad.insert("complete", false);
+    bad["complete"] = false;
     CHECK(!planSelected(before, bad, preview, both).error.isEmpty());
     bad = basis;
-    bad.insert("total_count", 4);
+    bad["total_count"] = 4;
     CHECK(!planSelected(before, bad, preview, both).error.isEmpty());
-    auto foreign = items.at(1).toObject();
-    foreign.insert("source_account", "other");
+    auto foreign = items.at(1);
+    foreign["source_account"] = "other";
     bad = basis;
-    bad.insert("items", QJsonArray{items.at(0), foreign, items.at(2)});
+    bad["items"] = Json::array({items.at(0), foreign, items.at(2)});
     CHECK(!planSelected(before, bad, preview, both).error.isEmpty());
     for (int i = 0; i < 6; ++i) {
         auto drift = before;
@@ -150,17 +155,17 @@ static int selectedEdits()
         if (i == 5) drift.ordering = u"manual"_s;
         CHECK(!planSelected(drift, basis, preview, both).error.isEmpty());
     }
-    QJsonArray removals;
-    for (int i = 0; i < items.size(); ++i)
-        removals.append(QJsonObject{{"id", i + 1}, {"kind", "remove"}, {"from", i}, {"to", -1},
-                                    {"occurrence_id", items.at(i).toObject()["occurrence_id"]}});
+    Json removals = Json::array();
+    for (size_t i = 0; i < items.size(); ++i)
+        removals.push_back(Json{{"id", static_cast<int>(i + 1)}, {"kind", "remove"}, {"from", static_cast<int>(i)}, {"to", -1},
+                                {"occurrence_id", items.at(i).at("occurrence_id")}});
     auto empty = preview;
-    empty.insert("hunks", removals);
-    empty.insert("title", before.title);
-    empty.insert("items", QJsonArray{});
-    empty.insert("count", 0);
-    CHECK(!planSelected(before, basis, empty, {1, 2}).error.isEmpty());
-    const auto clear = planSelected(before, basis, empty, {1, 2, 3});
+    empty["hunks"] = removals;
+    empty["title"] = jsonqt::jstr(before.title);
+    empty["items"] = Json::array();
+    empty["count"] = 0;
+    CHECK(!planSelected(before, basis, empty, Json::array({1, 2})).error.isEmpty());
+    const auto clear = planSelected(before, basis, empty, Json::array({1, 2, 3}));
     CHECK(clear.removed == 3 && clear.ops.size() == 3 && clear.expected.isEmpty());
     after.items.clear();
     after.title = before.title;
@@ -181,10 +186,10 @@ static int createAndSyncPlans()
     CHECK(emptyCreate.added == 0 && emptyCreate.ops.size() == 1 && emptyCreate.ops[0].op == u"create");
     CHECK(emptyCreate.ops[0].title == u"Fresh Empty" && emptyCreate.ops[0].description == u"Notes"
           && emptyCreate.ops[0].items.isEmpty());
-    CHECK(!emptyCreate.confirmed({}) && emptyCreate.confirmed({{u"confirmed"_s, true}}));
+    CHECK(!emptyCreate.confirmed(Json::object()) && emptyCreate.confirmed(Json{{"confirmed", true}}));
     const auto emptyPreview = emptyCreate.createPreview(2);
-    CHECK(emptyPreview.value(u"create"_s).toBool() && emptyPreview.value(u"add_count"_s).toInt() == 0
-          && emptyPreview.value(u"skipped_count"_s).toInt() == 2 && emptyPreview.value(u"can_commit"_s).toBool());
+    CHECK(jsonqt::boolField(emptyPreview, "create") && jsonqt::intField(emptyPreview, "add_count") == 0
+          && jsonqt::intField(emptyPreview, "skipped_count") == 2 && jsonqt::boolField(emptyPreview, "can_commit"));
     auto createdEmpty = snapshot(u""_s, u"manual"_s);
     createdEmpty.playlistId = u"new-1"_s;
     createdEmpty.title = u"Fresh Empty"_s;
@@ -195,7 +200,7 @@ static int createAndSyncPlans()
     CHECK(filledCreate.error.isEmpty() && filledCreate.added == 3 && filledCreate.ops.size() == 1);
     CHECK(filledCreate.ops[0].items == QStringList({u"x"_s, u"y"_s, u"z"_s}));
     const auto filledPreview = filledCreate.createPreview(1);
-    CHECK(filledPreview.value(u"items"_s).toArray().size() == 3 && filledPreview.value(u"skipped"_s).toInt() == 1);
+    CHECK(jsonqt::fieldArray(filledPreview, "items").size() == 3 && jsonqt::intField(filledPreview, "skipped") == 1);
     auto createdFilled = snapshot(u"xyz"_s, u"manual"_s);
     createdFilled.playlistId = u"new-2"_s;
     createdFilled.title = u"Road Trip"_s;
@@ -226,12 +231,12 @@ static int createAndSyncPlans()
           && synced.ops[1].beforeOccurrenceKey == u"set-a");
     CHECK(synced.ops[2].op == u"add" && synced.ops[2].item == u"x");
     CHECK(synced.ops[3].op == u"rename" && synced.ops[3].title == u"Renamed Mix");
-    CHECK(synced.affected.size() == 1 && synced.affected[0].toObject().value(u"position"_s).toInt() == 2
-          && synced.affected[0].toObject().value(u"added_at_ms"_s).toInteger() == 555);
+    CHECK(synced.affected.size() == 1 && jsonqt::intField(synced.affected[0], "position") == 2
+          && jsonqt::int64Field(synced.affected[0], "added_at_ms") == 555);
     const auto syncPreview = synced.preview(live);
-    CHECK(syncPreview.value(u"can_commit"_s).toBool() && !syncPreview.value(u"partial_source"_s).toBool());
-    CHECK(syncPreview.value(u"new_title"_s).toString() == u"Renamed Mix"
-          && !syncPreview.value(u"warning"_s).toString().isEmpty());
+    CHECK(jsonqt::boolField(syncPreview, "can_commit") && !jsonqt::boolField(syncPreview, "partial_source"));
+    CHECK(jsonqt::qstr(syncPreview, "new_title") == u"Renamed Mix"
+          && !jsonqt::qstr(syncPreview, "warning").isEmpty());
     auto afterSync = snapshot(u"cadx"_s, u"manual"_s);
     afterSync.title = u"Renamed Mix"_s;
     afterSync.revision = u"read-2"_s;
@@ -262,12 +267,12 @@ static int createAndSyncPlans()
     CHECK(partialSync.error.isEmpty() && partialSync.partialSource);
     CHECK(partialSync.removed == 0 && partialSync.added == 1);
     CHECK(partialSync.expected.size() == 5);
-    CHECK(partialSync.preview(live).value(u"partial_source"_s).toBool());
-    CHECK(!partialSync.preview(live).value(u"warning"_s).toString().isEmpty());
+    CHECK(jsonqt::boolField(partialSync.preview(live), "partial_source"));
+    CHECK(!jsonqt::qstr(partialSync.preview(live), "warning").isEmpty());
 
     // Already in sync produces empty ops and can_commit == false.
     const auto noopSync = planSync(live, desired(u"abcd"_s), live.title, true);
-    CHECK(noopSync.error.isEmpty() && noopSync.ops.isEmpty() && !noopSync.preview(live).value(u"can_commit"_s).toBool());
+    CHECK(noopSync.error.isEmpty() && noopSync.ops.isEmpty() && !jsonqt::boolField(noopSync.preview(live), "can_commit"));
 
     return 0;
 }
@@ -280,8 +285,8 @@ int main()
     list.playlists.append({u"id"_s, u"Editable"_s, {}, -1, true});
     list.playlists.append({u"locked"_s, u"Locked"_s, u"r1"_s, 4, false});
     CHECK(editableTargets(list).size() == 1);
-    CHECK(editableTargets(list).first().toObject().value(u"id"_s) == u"id"_s);
-    CHECK(editableTargets(list, u"locked"_s).isEmpty());
+    CHECK(jsonqt::qstr(editableTargets(list).front(), "id") == u"id"_s);
+    CHECK(editableTargets(list, u"locked"_s).empty());
 
     auto before = snapshot(u"abcd"_s);
     before.items[2].addedAtMs = 123;
@@ -289,7 +294,7 @@ int main()
     auto additions = plan(before, queue, u"add"_s);
     CHECK(additions.ops.size() == 1 && additions.ops.front().item == u"x");
     CHECK(additions.expected.front().item == u"x" && additions.expected.at(1).item == u"a");
-    CHECK(!additions.confirmed({}));
+    CHECK(!additions.confirmed(Json::object()));
     auto after = snapshot(u"xabcd"_s);
     after.revision = u"read-2"_s;
     CHECK(verified(before, additions, receipt(after), after));
@@ -322,10 +327,10 @@ int main()
     CHECK(rebuild.readded == 1 && rebuild.added == 1 && rebuild.ops.size() == 3);
     CHECK(rebuild.ops[0].op == u"remove" && rebuild.ops[0].occurrenceKey == u"set-c");
     CHECK(rebuild.ops[1].item == u"x" && rebuild.ops[2].item == u"c");
-    CHECK(rebuild.affected.size() == 1 && rebuild.affected.first().toObject().value(u"added_at_ms"_s) == 123);
-    CHECK(!rebuild.preview(before).value(u"warning"_s).toString().isEmpty());
-    CHECK(!rebuild.confirmed({{u"confirmed"_s, true}}));
-    CHECK(rebuild.confirmed({{u"confirmed"_s, true}, {u"confirm_readd"_s, true}}));
+    CHECK(rebuild.affected.size() == 1 && jsonqt::int64Field(rebuild.affected.front(), "added_at_ms") == 123);
+    CHECK(!jsonqt::qstr(rebuild.preview(before), "warning").isEmpty());
+    CHECK(!rebuild.confirmed(Json{{"confirmed", true}}));
+    CHECK(rebuild.confirmed(Json{{"confirmed", true}, {"confirm_readd", true}}));
     after = snapshot(u"xcabd"_s);
     after.revision = u"read-2"_s;
     CHECK(!verified(before, rebuild, receipt(after), after));
@@ -355,7 +360,7 @@ int main()
 
     auto change = plan(before, queue, u"switch-manual"_s);
     CHECK(change.ops.size() == 1 && change.ops.first().op == u"set_ordering");
-    CHECK(change.ops.first().toJson().value(u"ordering"_s) == u"manual"_s);
+    CHECK(jsonqt::qstr(change.ops.first().toJson(), "ordering") == u"manual"_s);
     after = snapshot(u"dcab"_s, u"manual"_s);
     after.revision = u"revealed"_s;
     CHECK(verified(before, change, receipt(after), after));
@@ -363,8 +368,8 @@ int main()
     auto voteOrder = before;
     voteOrder.ordering = u"top-voted"_s;
     const auto blocked = plan(voteOrder, queue, u"add"_s);
-    CHECK(blocked.ops.isEmpty() && blocked.preview(voteOrder).value(u"can_switch_manual"_s).toBool());
-    CHECK(!blocked.confirmed({{u"confirmed"_s, true}}));
+    CHECK(blocked.ops.isEmpty() && jsonqt::boolField(blocked.preview(voteOrder), "can_switch_manual"));
+    CHECK(!blocked.confirmed(Json{{"confirmed", true}}));
     CHECK(!plan(after, queue, u"manual"_s).error.isEmpty());
     const auto moves = plan(after, desired(u"cdab"_s), u"manual"_s);
     CHECK(moves.moved == 1 && moves.ops.first().occurrenceKey == u"set-c"

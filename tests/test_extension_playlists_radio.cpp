@@ -90,7 +90,8 @@ public:
         if (!settings->isOpen()) return false;
         host = std::make_unique<ExtensionHost>(paths, *settings);
         return QTest::qWaitFor([&] {
-            return host->handleIpc(QStringLiteral("extensions-status"), {}).value(QStringLiteral("storage_ready")).toBool();
+            return muzaiten::jsonqt::boolField(
+                host->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()), "storage_ready");
         }, 5000);
     }
 };
@@ -245,7 +246,8 @@ private slots:
             {},
             50,
         };
-        const auto decoded = ExtensionCatalogue::Wire::decode(reply, query);
+        const auto decoded = ExtensionCatalogue::Wire::decode(
+            muzaiten::jsonqt::parseJsonObject(QJsonDocument(reply).toJson(QJsonDocument::Compact)).value(), query);
         QVERIFY(decoded.has_value());
         QVERIFY(decoded->detailDynamic);
         QCOMPARE(decoded->detailItems.size(), 1);

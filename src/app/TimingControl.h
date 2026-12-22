@@ -1,13 +1,16 @@
 #pragma once
 
+#include "core/JsonQt.h"
 #include "core/TimingHistory.h"
 #include "ipc/IpcServer.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Signal.h"
 
 #include <QSet>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 namespace TimingControl {
 using namespace Qt::StringLiterals;
@@ -25,56 +28,62 @@ inline bool hostStage(const QString &name)
     return names.contains(name);
 }
 
-inline std::optional<bool> reached(const QJsonArray &rows, const QString &field, const QString &name, bool hostOnly = false)
+inline std::optional<bool> reached(const muzaiten::native::Json &rows, std::string_view field, const QString &name, bool hostOnly = false)
 {
+    namespace jsonqt = muzaiten::jsonqt;
+    if (!rows.is_array()) return {};
     for (auto it = rows.end(); it != rows.begin();) {
-        const auto row = (*--it).toObject();
-        if (hostOnly && row.value(u"process"_s) != u"host"_s) continue;
-        if (row.value(field).toString() == name) return row.value(u"ok"_s).toBool();
+        const auto &row = *--it;
+        if (!row.is_object()) continue;
+        if (hostOnly && jsonqt::qstr(row, "process") != u"host"_s) continue;
+        if (jsonqt::qstr(row, field) == name) return jsonqt::boolField(row, "ok");
     }
     return {};
 }
 
-inline QJsonObject handle(IpcServer &server, const QString &command, const QJsonObject &args)
+inline muzaiten::native::Json handle(IpcServer &server, const QString &command, const muzaiten::native::Json &args)
 {
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
     auto &history = TimingHistory::instance();
-    const auto error = [](const QString &message) { return QJsonObject{{u"error"_s, message}}; };
-    const auto stage = args.value(u"wait"_s).toString();
-    if (args.contains(u"wait"_s) && stage.isEmpty()) return error(u"Invalid timing stage"_s);
-    if ((args.contains(u"last"_s) && !args.value(u"last"_s).isBool())
-        || (args.contains(u"correlation"_s) && (args.contains(u"last"_s)
-            || args.value(u"correlation"_s).toString().isEmpty())))
+    const auto error = [](const QString &message) { return Json{{"error", jsonqt::jstr(message)}}; };
+    const auto stage = jsonqt::qstr(args, "wait");
+    if (jsonqt::hasField(args, "wait") && stage.isEmpty()) return error(u"Invalid timing stage"_s);
+    const Json *lastVal = jsonqt::findField(args, "last");
+    const Json *corrVal = jsonqt::findField(args, "correlation");
+    if ((lastVal && !lastVal->is_boolean())
+        || (corrVal && (lastVal || jsonqt::qstrVal(*corrVal).isEmpty())))
         return error(u"Invalid playback selection"_s);
-    const auto timeout = args.contains(u"timeout_ms"_s) ? args.value(u"timeout_ms"_s).toInt(-1) : 5000;
+    const auto timeout = jsonqt::hasField(args, "timeout_ms") ? jsonqt::intField(args, "timeout_ms", -1) : 5000;
     if (timeout < 0 || timeout > 3600000) return error(u"Invalid timeout"_s);
     const bool startup = command == u"startup";
-    const bool last = args.value(u"last"_s).toBool() || !stage.isEmpty();
+    const bool last = jsonqt::boolField(args, "last") || !stage.isEmpty();
     // All checks, including the post-subscription check, must stay on the same attempt.
-    const auto id = std::make_shared<QString>(args.value(u"correlation"_s).toString());
+    const auto id = std::make_shared<QString>(jsonqt::qstr(args, "correlation"));
     const auto snapshot = [&history, startup, last, stage, id, error]()
-        -> std::optional<QJsonObject> {
-        QJsonObject result;
-        QJsonArray rows;
+        -> std::optional<Json> {
+        Json result = Json::object();
+        Json rows = Json::array();
         if (startup) {
             rows = history.timeline();
-            result.insert(u"phases"_s, rows);
+            result["phases"] = rows;
         } else {
             result = history.playback(*id, last);
-            const auto plays = result.value(u"plays"_s).toArray();
-            if (!plays.isEmpty()) {
-                const auto play = plays.last().toObject();
-                *id = play.value(u"correlation"_s).toString();
-                rows = play.value(u"rows"_s).toArray();
+            const auto plays = jsonqt::fieldArray(result, "plays");
+            if (!plays.empty()) {
+                const auto &play = plays.back();
+                *id = jsonqt::qstr(play, "correlation");
+                rows = jsonqt::fieldArray(play, "rows");
             } else if (!id->isEmpty()) {
-                return error(u"Playback correlation is unavailable"_s);
+                return std::optional<Json>(std::in_place, error(u"Playback correlation is unavailable"_s));
             }
         }
         if (!stage.isEmpty()) {
-            const auto ok = reached(rows, startup ? u"phase"_s : u"stage"_s, stage, !startup && hostStage(stage));
-            if (!ok) return {};
-            if (!*ok) result.insert(u"error"_s, u"Timing stage failed"_s);
+            const auto ok = reached(rows, startup ? "phase" : "stage", stage, !startup && hostStage(stage));
+            if (!ok) return std::nullopt;
+            if (!*ok) result["error"] = "Timing stage failed";
         }
-        return result;
+        return std::optional<Json>(std::in_place, std::move(result));
     };
     if (auto value = snapshot()) return *value;
 
@@ -100,7 +109,7 @@ inline QJsonObject handle(IpcServer &server, const QString &command, const QJson
         return error(u"Deferred IPC reply is unavailable"_s);
     }
     state->reply = reply;
-    const auto finish = [state](QJsonObject result) {
+    const auto finish = [state](Json result) {
         if (state->finished) return;
         state->finished = true;
         state->alive.invalidate();
@@ -120,7 +129,7 @@ inline QJsonObject handle(IpcServer &server, const QString &command, const QJson
     state->timer.start(timeout);
     // Cover a worker recording a stage between the first lookup and subscribing.
     if (auto value = snapshot()) finish(*value);
-    return {};
+    return Json::object();
 }
 
 } // namespace TimingControl

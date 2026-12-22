@@ -718,7 +718,7 @@ int run(int argc, char **argv)
             std::cerr << errorName(result.error().code) << ": " << result.error().detail << '\n';
             return 2;
         }
-        printJson(checkpointSurvivorReportJson(*result));
+        std::cout << muzaiten::native::dumpJsonSafe(checkpointSurvivorReportJson(*result)) << '\n';
         return 0;
     }
 

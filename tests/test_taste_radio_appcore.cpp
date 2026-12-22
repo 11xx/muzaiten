@@ -1,4 +1,5 @@
 #include <sstream>
+#include <any>
 #define private public
 #include "app/AppCore.h"
 #undef private
@@ -121,9 +122,9 @@ private slots:
             core.setRadioRefillThreshold(0);
             QVERIFY2(TasteProfiles::importProfile(name, source, false, false, &error), qPrintable(error));
             QVERIFY(!core.player()->radioActive());
-            QVERIFY(core.handleIpcCommand(QStringLiteral("start-taste-radio"), {}).contains(QStringLiteral("error")));
-            QCOMPARE(core.handleIpcCommand(QStringLiteral("start-taste-radio"), {{QStringLiteral("name"), name}})
-                         .value(QStringLiteral("radio")).toString(), QStringLiteral("started"));
+            QVERIFY(core.handleIpcCommand(QStringLiteral("start-taste-radio"), muzaiten::native::Json::object()).contains("error"));
+            QCOMPARE(muzaiten::jsonqt::qstr(core.handleIpcCommand(QStringLiteral("start-taste-radio"),
+                         muzaiten::native::Json{{"name", muzaiten::jsonqt::jstr(name)}}), "radio"), QStringLiteral("started"));
             QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive() && !core.radioLoading(), 10000);
             QCOMPARE(core.activeTasteSeedName(), name);
             queue = core.player()->queue();
@@ -238,8 +239,8 @@ private slots:
         const QString name = QStringLiteral("Near the bound");
         QVERIFY2(TasteProfiles::importProfile(name, seed, false, false, &error), qPrintable(error));
         const auto start = [&core, &name] {
-            return core.handleIpcCommand(QStringLiteral("start-taste-radio"), {{QStringLiteral("name"), name}})
-                .value(QStringLiteral("radio")).toString();
+            return muzaiten::jsonqt::qstr(core.handleIpcCommand(QStringLiteral("start-taste-radio"),
+                muzaiten::native::Json{{"name", muzaiten::jsonqt::jstr(name)}}), "radio");
         };
         // Control: without the alias the same seed starts.
         QCOMPARE(start(), QStringLiteral("started"));
@@ -254,9 +255,8 @@ private slots:
         QVERIFY(core.activeTasteSeedName().isEmpty());
         QCOMPARE(core.player()->queue().size(), queue.size());
         QVERIFY(core.settings()->setting(QStringLiteral("radio.session.state")).isEmpty());
-        QCOMPARE(core.handleIpcCommand(QStringLiteral("start-taste-radio"),
-                                       {{QStringLiteral("name"), QStringLiteral("Absent seed")}})
-                     .value(QStringLiteral("radio")).toString(),
+        QCOMPARE(muzaiten::jsonqt::qstr(core.handleIpcCommand(QStringLiteral("start-taste-radio"),
+                                       muzaiten::native::Json{{"name", "Absent seed"}}), "radio"),
                  QStringLiteral("unavailable-taste-seed"));
     }
 

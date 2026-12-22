@@ -930,7 +930,7 @@ void TasteProfileTest::constraintsAndSessionSnapshots()
     QCOMPARE(restoredPicks.size(), 1);
     QVERIFY(restored.reasonFor(restoredPicks[0].path).contains(QStringLiteral("Snapshot seed")));
     auto oldState = session.constraintState();
-    oldState.remove(QStringLiteral("tasteSeed"));
+    oldState.erase("tasteSeed");
     RadioSession oldSession(pool, {}, {}, 30, 100, &rng);
     oldSession.restoreConstraintState(oldState);
     QVERIFY(oldSession.tasteProfileName().isEmpty());

@@ -4,7 +4,7 @@
 #include <QByteArray>
 
 namespace ExtensionProtocol {
-inline const QJsonArray versions{1};
+inline const muzaiten::native::Json versions = muzaiten::native::Json::array({1});
 // Recognized wire features outside the supported host registry have safe diagnostic names.
 inline const QStringList unavailableFeatures{QStringLiteral("presentation")};
 inline const QString prefetch = QStringLiteral("prefetch");
@@ -25,7 +25,7 @@ struct ExtensionManifest {
     ExtensionStatus status;
     QString path;
     QStringList arguments, secretSlots;
-    QJsonArray protocolVersions;
+    muzaiten::native::Json protocolVersions = muzaiten::native::Json::array();
     QStringList negotiatedFeatures;
     ExtensionActivationCheck activationCheck;
     QByteArray fingerprint;

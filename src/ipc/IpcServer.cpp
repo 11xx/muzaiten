@@ -1,12 +1,10 @@
 #include "ipc/IpcServer.h"
+#include "core/JsonQt.h"
 #include "native/EventLoop.h"
 #include "ipc/IpcSocket.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonParseError>
 #include <QSet>
 
 #include <algorithm>
@@ -211,53 +209,53 @@ std::mutex ownerMutex;
 QSet<QString> profileOwners;
 QSet<QString> desktopOwners;
 
-QJsonObject errorPayload(const QString &message, const QString &code = {})
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
+
+Json errorPayload(const QString &message, const QString &code = {})
 {
-    QJsonObject out{{QStringLiteral("error"), message}};
+    Json out{{"error", jsonqt::jstr(message)}};
     if (!code.isEmpty()) {
-        out.insert(QStringLiteral("code"), code);
+        out["code"] = jsonqt::jstr(code);
     }
     return out;
 }
 
-QJsonValue envelopeValue(const QJsonObject &request, const QJsonObject &args, const QString &key)
+const Json &envelopeValue(const Json &request, const Json &args, std::string_view key)
 {
-    if (request.contains(key)) {
-        return request.value(key);
+    if (const Json *v = muzaiten::native::findField(request, key); v != nullptr) {
+        return *v;
     }
-    if (args.contains(key)) {
-        return args.value(key);
-    }
-    return QJsonValue::Undefined;
+    return muzaiten::native::getValue(args, key);
 }
 
-bool hasEnvelopeKey(const QJsonObject &request, const QJsonObject &args, const QString &key)
+bool hasEnvelopeKey(const Json &request, const Json &args, std::string_view key)
 {
-    return request.contains(key) || args.contains(key);
+    return jsonqt::hasField(request, key) || jsonqt::hasField(args, key);
 }
 
-QByteArray computeCanonicalPayloadHash(const QString &command, const QJsonObject &args)
+QByteArray computeCanonicalPayloadHash(const QString &command, const Json &args)
 {
-    QJsonObject stripped = args;
-    static const QStringList envelopeKeys{
-        QStringLiteral("request_id"),
-        QStringLiteral("actor_id"),
-        QStringLiteral("client_id"),
-        QStringLiteral("store_generation"),
-        QStringLiteral("incarnation"),
-        QStringLiteral("command_id"),
-        QStringLiteral("not_after_ms"),
-        QStringLiteral("access_tier"),
+    Json stripped = args.is_object() ? args : Json::object();
+    static constexpr const char *envelopeKeys[]{
+        "request_id",
+        "actor_id",
+        "client_id",
+        "store_generation",
+        "incarnation",
+        "command_id",
+        "not_after_ms",
+        "access_tier",
     };
-    for (const QString &k : envelopeKeys) {
-        stripped.remove(k);
+    for (const char *k : envelopeKeys) {
+        stripped.erase(k);
     }
     muzaiten::native::Sha256Hasher hash;
     const QByteArray cmdUtf8 = command.toUtf8();
     hash.update(std::string_view(cmdUtf8.constData(), static_cast<size_t>(cmdUtf8.size())));
     hash.update(std::string_view("\x1f", 1));
-    const QByteArray body = QJsonDocument(stripped).toJson(QJsonDocument::Compact);
-    hash.update(std::string_view(body.constData(), static_cast<size_t>(body.size())));
+    const std::string body = muzaiten::native::dumpJson(stripped);
+    hash.update(std::string_view(body));
     const auto digest = hash.finalizeBytes();
     return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
 }
@@ -499,36 +497,48 @@ void IpcServer::setHandler(Handler handler)
     m_handler = std::move(handler);
 }
 
-QByteArray IpcServer::encodeReply(QJsonObject payload, bool hasRequestId, const QJsonValue &requestId,
+QByteArray IpcServer::encodeReply(Json payload, bool hasRequestId, const Json &requestId,
                                   bool preserveLastFmAuthUrl) const
 {
+    if (!payload.is_object()) {
+        payload = Json::object();
+    }
     QString verifiedLastFmAuthUrl;
-    if (preserveLastFmAuthUrl && payload.value(QStringLiteral("url")).isString()) {
-        verifiedLastFmAuthUrl = verifyLastFmAuthUrl(payload.value(QStringLiteral("url")).toString());
+    if (preserveLastFmAuthUrl) {
+        if (const Json *url = muzaiten::native::findField(payload, "url"); url != nullptr && url->is_string()) {
+            verifiedLastFmAuthUrl = verifyLastFmAuthUrl(jsonqt::qstrVal(*url));
+        }
     }
     if (m_redactor != nullptr) {
         payload = m_redactor->redactJson(payload);
     }
     if (!verifiedLastFmAuthUrl.isEmpty()) {
-        payload.insert(QStringLiteral("url"), verifiedLastFmAuthUrl);
+        payload["url"] = jsonqt::jstr(verifiedLastFmAuthUrl);
     }
-    const QString error = payload.take(QStringLiteral("error")).toString();
-    payload.insert(QStringLiteral("ok"), error.isEmpty());
+    QString error;
+    if (auto it = payload.find("error"); it != payload.end()) {
+        error = jsonqt::qstrVal(*it);
+        payload.erase(it);
+    }
+    payload["ok"] = error.isEmpty();
     if (!error.isEmpty()) {
-        payload.insert(QStringLiteral("error"), error);
+        payload["error"] = jsonqt::jstr(error);
     }
     if (hasRequestId) {
-        payload.insert(QStringLiteral("request_id"), requestId);
+        payload["request_id"] = requestId;
     }
-    return QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n';
+    return jsonqt::toJsonBytes(payload) + '\n';
 }
 
-QByteArray IpcServer::encodeEvent(QJsonObject payload) const
+QByteArray IpcServer::encodeEvent(Json payload) const
 {
+    if (!payload.is_object()) {
+        payload = Json::object();
+    }
     if (m_redactor != nullptr) {
         payload = m_redactor->redactJson(payload);
     }
-    return QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n';
+    return jsonqt::toJsonBytes(payload) + '\n';
 }
 
 int IpcServer::effectiveArtworkDeferredLimit() const
@@ -571,11 +581,11 @@ IpcServer::Reply IpcServer::deferReply(DeferCategory category, DisconnectHandler
         order->disconnectHandlers.insert(m_handlerCall->request, std::move(onDisconnect));
     }
     const bool isMultiplexed = m_handlerCall->context.hasRequestId;
-    const QJsonValue requestId = m_handlerCall->context.requestId;
+    const Json requestId = m_handlerCall->context.requestId;
     const quint64 fifoSeq = m_handlerCall->fifoSeq;
     return [server = this, serverAlive = m_alive.token(),
             socket = m_handlerCall->socket, socketAlive = m_handlerCall->socket->alive.token(),
-            request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](const QJsonObject &payload) {
+            request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](const Json &payload) {
         if (!serverAlive || !socketAlive) {
             return;
         }
@@ -609,11 +619,11 @@ IpcServer::Reply IpcServer::deferAuthUrlReply(DisconnectHandler onDisconnect)
         order->disconnectHandlers.insert(m_handlerCall->request, std::move(onDisconnect));
     }
     const bool isMultiplexed = m_handlerCall->context.hasRequestId;
-    const QJsonValue requestId = m_handlerCall->context.requestId;
+    const Json requestId = m_handlerCall->context.requestId;
     const quint64 fifoSeq = m_handlerCall->fifoSeq;
     return [server = this, serverAlive = m_alive.token(),
             socket = m_handlerCall->socket, socketAlive = m_handlerCall->socket->alive.token(),
-            request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](const QJsonObject &payload) {
+            request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](const Json &payload) {
         if (!serverAlive || !socketAlive) {
             return;
         }
@@ -795,19 +805,19 @@ bool IpcServer::isCurrentClientSubscribed(const QString &domain) const
     return it->subscribedDomains.contains(domain.toLower());
 }
 
-void IpcServer::publishEvent(const QString &domain, quint64 revision, const QJsonObject &eventPayload,
+void IpcServer::publishEvent(const QString &domain, quint64 revision, const Json &eventPayload,
                              quint64 onlyClientId)
 {
     if (m_clients.isEmpty()) {
         return;
     }
     const QString normalizedDomain = domain.trimmed().toLower();
-    QJsonObject envelope = eventPayload;
-    if (!envelope.contains(QStringLiteral("domain"))) {
-        envelope.insert(QStringLiteral("domain"), normalizedDomain);
+    Json envelope = eventPayload.is_object() ? eventPayload : Json::object();
+    if (!envelope.contains("domain")) {
+        envelope["domain"] = jsonqt::jstr(normalizedDomain);
     }
-    if (revision != 0 && !envelope.contains(QStringLiteral("revision"))) {
-        envelope.insert(QStringLiteral("revision"), static_cast<qint64>(revision));
+    if (revision != 0 && !envelope.contains("revision")) {
+        envelope["revision"] = static_cast<qint64>(revision);
     }
     const QByteArray frame = encodeEvent(std::move(envelope));
 
@@ -866,7 +876,7 @@ void IpcServer::publishEvent(const QString &domain, quint64 revision, const QJso
     }
 }
 
-bool IpcServer::sendEventToClient(quint64 clientId, const QJsonObject &eventPayload)
+bool IpcServer::sendEventToClient(quint64 clientId, const Json &eventPayload)
 {
     if (clientId == 0 || m_clients.isEmpty()) {
         return false;
@@ -905,11 +915,11 @@ void IpcServer::tryFlushRebaseNotice(ClientConnection *socket)
     if (!client.rebaseRequired || !client.rebaseNoticePending || !socket->isConnected()) {
         return;
     }
-    const QByteArray notice = encodeEvent({
-        {QStringLiteral("type"), QStringLiteral("rebase-required")},
-        {QStringLiteral("acknowledged_revision"), static_cast<qint64>(client.acknowledgedRevision)},
-        {QStringLiteral("current_revision"), static_cast<qint64>(std::max(client.lastOfferedRevision, client.latestSkippedRevision))},
-        {QStringLiteral("dropped_deltas"), static_cast<qint64>(client.droppedDeltas)},
+    const QByteArray notice = encodeEvent(Json{
+        {"type", "rebase-required"},
+        {"acknowledged_revision", static_cast<qint64>(client.acknowledgedRevision)},
+        {"current_revision", static_cast<qint64>(std::max(client.lastOfferedRevision, client.latestSkippedRevision))},
+        {"dropped_deltas", static_cast<qint64>(client.droppedDeltas)},
     });
     const qsizetype currentQueued = socket->bytesToWrite() + orderIt->readyBytes;
     if (currentQueued + notice.size() <= m_limits.maxOutboundBytes) {
@@ -941,9 +951,9 @@ QVector<IpcServer::ExternalPin> IpcServer::externalPins() const
     return m_externalPins.values().toVector();
 }
 
-QJsonObject IpcServer::diagnosticsJson(quint64 currentRuntimeRevision) const
+Json IpcServer::diagnosticsJson(quint64 currentRuntimeRevision) const
 {
-    QJsonArray clientsArray;
+    Json clientsArray = Json::array();
     int slowClients = 0;
     int subscribedClients = 0;
     quint64 minAckRevision = std::numeric_limits<quint64>::max();
@@ -963,61 +973,61 @@ QJsonObject IpcServer::diagnosticsJson(quint64 currentRuntimeRevision) const
             ++subscribedClients;
             minAckRevision = std::min(minAckRevision, client.acknowledgedRevision);
         }
-        clientsArray.append(QJsonObject{
-            {QStringLiteral("client_id"), client.clientId},
-            {QStringLiteral("actor_id"), client.actorId},
-            {QStringLiteral("tier"), muzaiten::accessTierName(client.capabilities.tier)},
-            {QStringLiteral("subscribed"), client.subscribed},
-            {QStringLiteral("acknowledged_revision"), static_cast<qint64>(client.acknowledgedRevision)},
-            {QStringLiteral("last_offered_revision"), static_cast<qint64>(client.lastOfferedRevision)},
-            {QStringLiteral("outbound_queued_bytes"), static_cast<qint64>(outboundQueued)},
-            {QStringLiteral("peak_outbound_bytes"), static_cast<qint64>(std::max(client.peakOutboundBytes, outboundQueued))},
-            {QStringLiteral("pending_deferred_replies"), pendingDeferred},
-            {QStringLiteral("unacked_deltas"), client.unackedDeltas},
-            {QStringLiteral("rebase_required"), client.rebaseRequired},
-            {QStringLiteral("dropped_deltas"), static_cast<qint64>(client.droppedDeltas)},
-            {QStringLiteral("rebase_transitions"), static_cast<qint64>(client.rebaseTransitions)},
+        clientsArray.push_back(Json{
+            {"client_id", jsonqt::jstr(client.clientId)},
+            {"actor_id", jsonqt::jstr(client.actorId)},
+            {"tier", jsonqt::jstr(muzaiten::accessTierName(client.capabilities.tier))},
+            {"subscribed", client.subscribed},
+            {"acknowledged_revision", static_cast<qint64>(client.acknowledgedRevision)},
+            {"last_offered_revision", static_cast<qint64>(client.lastOfferedRevision)},
+            {"outbound_queued_bytes", static_cast<qint64>(outboundQueued)},
+            {"peak_outbound_bytes", static_cast<qint64>(std::max(client.peakOutboundBytes, outboundQueued))},
+            {"pending_deferred_replies", pendingDeferred},
+            {"unacked_deltas", client.unackedDeltas},
+            {"rebase_required", client.rebaseRequired},
+            {"dropped_deltas", static_cast<qint64>(client.droppedDeltas)},
+            {"rebase_transitions", static_cast<qint64>(client.rebaseTransitions)},
         });
     }
 
-    QJsonArray pinsArray;
+    Json pinsArray = Json::array();
     for (auto it = m_externalPins.constBegin(); it != m_externalPins.constEnd(); ++it) {
         const ExternalPin &pin = it.value();
-        pinsArray.append(QJsonObject{
-            {QStringLiteral("pin_id"), pin.pinId},
-            {QStringLiteral("owner"), pin.owner},
-            {QStringLiteral("reason"), pin.reason},
-            {QStringLiteral("base_generation"), pin.baseGeneration},
-            {QStringLiteral("bytes_held"), pin.bytesHeld},
-            {QStringLiteral("reclaimable"), pin.reclaimable},
+        pinsArray.push_back(Json{
+            {"pin_id", jsonqt::jstr(pin.pinId)},
+            {"owner", jsonqt::jstr(pin.owner)},
+            {"reason", jsonqt::jstr(pin.reason)},
+            {"base_generation", jsonqt::jstr(pin.baseGeneration)},
+            {"bytes_held", pin.bytesHeld},
+            {"reclaimable", pin.reclaimable},
         });
     }
 
-    QJsonObject out{
-        {QStringLiteral("limits"), QJsonObject{
-            {QStringLiteral("max_request_bytes"), static_cast<qint64>(m_limits.maxRequestBytes)},
-            {QStringLiteral("max_outbound_bytes"), static_cast<qint64>(m_limits.maxOutboundBytes)},
-            {QStringLiteral("max_ready_reply_bytes"), static_cast<qint64>(m_limits.maxReadyReplyBytes)},
-            {QStringLiteral("max_pending_deferred_replies"), m_limits.maxPendingDeferredReplies},
-            {QStringLiteral("max_pending_artwork_deferred_replies"), effectiveArtworkDeferredLimit()},
-            {QStringLiteral("max_delta_backlog"), m_limits.maxDeltaBacklog},
+    Json out{
+        {"limits", Json{
+            {"max_request_bytes", static_cast<qint64>(m_limits.maxRequestBytes)},
+            {"max_outbound_bytes", static_cast<qint64>(m_limits.maxOutboundBytes)},
+            {"max_ready_reply_bytes", static_cast<qint64>(m_limits.maxReadyReplyBytes)},
+            {"max_pending_deferred_replies", m_limits.maxPendingDeferredReplies},
+            {"max_pending_artwork_deferred_replies", effectiveArtworkDeferredLimit()},
+            {"max_delta_backlog", m_limits.maxDeltaBacklog},
         }},
-        {QStringLiteral("connected_clients"), static_cast<int>(m_clients.size())},
-        {QStringLiteral("subscribed_clients"), subscribedClients},
-        {QStringLiteral("slow_clients"), slowClients},
-        {QStringLiteral("current_revision"), static_cast<qint64>(currentRuntimeRevision)},
-        {QStringLiteral("min_acknowledged_revision"),
-         subscribedClients > 0 ? QJsonValue(static_cast<qint64>(minAckRevision)) : QJsonValue(QJsonValue::Null)},
-        {QStringLiteral("total_dropped_deltas"), static_cast<qint64>(m_stats.totalDroppedDeltas)},
-        {QStringLiteral("total_rebase_transitions"), static_cast<qint64>(m_stats.totalRebaseTransitions)},
-        {QStringLiteral("evicted_slow_clients"), static_cast<qint64>(m_stats.evictedSlowClients)},
-        {QStringLiteral("refused_deferred_replies"), static_cast<qint64>(m_stats.refusedDeferredReplies)},
-        {QStringLiteral("clients"), clientsArray},
-        {QStringLiteral("external_pins"), pinsArray},
+        {"connected_clients", static_cast<int>(m_clients.size())},
+        {"subscribed_clients", subscribedClients},
+        {"slow_clients", slowClients},
+        {"current_revision", static_cast<qint64>(currentRuntimeRevision)},
+        {"min_acknowledged_revision",
+         subscribedClients > 0 ? Json(static_cast<qint64>(minAckRevision)) : Json(nullptr)},
+        {"total_dropped_deltas", static_cast<qint64>(m_stats.totalDroppedDeltas)},
+        {"total_rebase_transitions", static_cast<qint64>(m_stats.totalRebaseTransitions)},
+        {"evicted_slow_clients", static_cast<qint64>(m_stats.evictedSlowClients)},
+        {"refused_deferred_replies", static_cast<qint64>(m_stats.refusedDeferredReplies)},
+        {"clients", std::move(clientsArray)},
+        {"external_pins", std::move(pinsArray)},
     };
     if (!m_stats.lastEvictedClientId.isEmpty()) {
-        out.insert(QStringLiteral("last_evicted_client_id"), m_stats.lastEvictedClientId);
-        out.insert(QStringLiteral("last_eviction_reason"), m_stats.lastEvictionReason);
+        out["last_evicted_client_id"] = jsonqt::jstr(m_stats.lastEvictedClientId);
+        out["last_eviction_reason"] = jsonqt::jstr(m_stats.lastEvictionReason);
     }
     return m_redactor != nullptr ? m_redactor->redactJson(out) : out;
 }
@@ -1462,39 +1472,38 @@ QByteArray IpcServer::replyFor(ClientConnection *socket, const QByteArray &line)
             m_handlerCall->hasFifoSeq = true;
         }
     };
-    const auto encodeCurrent = [this](QJsonObject payload) {
+    const auto encodeCurrent = [this](Json payload) {
         if (m_handlerCall != nullptr && m_handlerCall->context.hasRequestId) {
             return encodeReply(std::move(payload), true, m_handlerCall->context.requestId);
         }
         return encodeReply(std::move(payload));
     };
 
-    QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(line, &parseError);
-    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+    const auto parsed = jsonqt::parseJsonObject(line);
+    if (!parsed) {
         assignOrderSlot();
         return encodeCurrent(errorPayload(QStringLiteral("invalid request: expected a JSON object per line")));
     }
-    const QJsonObject request = doc.object();
-    if (m_handlerCall != nullptr && m_handlerCall->socket == socket && request.contains(QStringLiteral("request_id"))) {
-        const QJsonValue rawId = request.value(QStringLiteral("request_id"));
-        if (rawId.isDouble()) {
-            const qint64 intId = rawId.toInteger(0);
-            if (intId > 0) {
-                m_handlerCall->context.hasRequestId = true;
-                m_handlerCall->context.requestId = QJsonValue(intId);
-            }
-        } else if (rawId.isString()) {
-            const QString strId = rawId.toString();
-            if (!strId.isEmpty()) {
-                m_handlerCall->context.hasRequestId = true;
-                m_handlerCall->context.requestId = rawId;
+    const Json &request = *parsed;
+    if (m_handlerCall != nullptr && m_handlerCall->socket == socket) {
+        if (const Json *rawId = muzaiten::native::findField(request, "request_id"); rawId != nullptr) {
+            if (rawId->is_number()) {
+                const qint64 intId = jsonqt::int64Val(*rawId, 0);
+                if (intId > 0) {
+                    m_handlerCall->context.hasRequestId = true;
+                    m_handlerCall->context.requestId = intId;
+                }
+            } else if (rawId->is_string()) {
+                if (!rawId->get_ref<const std::string &>().empty()) {
+                    m_handlerCall->context.hasRequestId = true;
+                    m_handlerCall->context.requestId = *rawId;
+                }
             }
         }
     }
     assignOrderSlot();
 
-    const QString command = request.value(QStringLiteral("command")).toString();
+    const QString command = jsonqt::qstr(request, "command");
     if (command.isEmpty()) {
         return encodeCurrent(errorPayload(QStringLiteral("missing \"command\"")));
     }
@@ -1502,39 +1511,39 @@ QByteArray IpcServer::replyFor(ClientConnection *socket, const QByteArray &line)
         return encodeCurrent(errorPayload(QStringLiteral("server not ready")));
     }
 
-    const QJsonObject args = request.value(QStringLiteral("args")).toObject();
+    const Json args = jsonqt::fieldObject(request, "args");
     if (m_handlerCall != nullptr && m_handlerCall->socket == socket) {
         auto &ctx = m_handlerCall->context;
-        const QString reqClientId = envelopeValue(request, args, QStringLiteral("client_id")).toString().trimmed();
+        const QString reqClientId = jsonqt::qstrVal(envelopeValue(request, args, "client_id")).trimmed();
         if (!reqClientId.isEmpty()) {
             ctx.clientId = reqClientId;
         }
-        const QString reqActorId = envelopeValue(request, args, QStringLiteral("actor_id")).toString().trimmed();
+        const QString reqActorId = jsonqt::qstrVal(envelopeValue(request, args, "actor_id")).trimmed();
         if (!reqActorId.isEmpty()) {
             ctx.actorId = reqActorId;
         } else if (ctx.actorId.isEmpty() && !reqClientId.isEmpty()) {
             ctx.actorId = reqClientId;
         }
-        ctx.hasStoreGeneration = hasEnvelopeKey(request, args, QStringLiteral("store_generation"));
+        ctx.hasStoreGeneration = hasEnvelopeKey(request, args, "store_generation");
         if (ctx.hasStoreGeneration) {
-            ctx.storeGeneration = envelopeValue(request, args, QStringLiteral("store_generation")).toString();
+            ctx.storeGeneration = jsonqt::qstrVal(envelopeValue(request, args, "store_generation"));
         }
-        if (hasEnvelopeKey(request, args, QStringLiteral("incarnation"))) {
-            const qint64 inc = envelopeValue(request, args, QStringLiteral("incarnation")).toInteger(0);
+        if (hasEnvelopeKey(request, args, "incarnation")) {
+            const qint64 inc = jsonqt::int64Val(envelopeValue(request, args, "incarnation"), 0);
             if (inc > 0) {
                 ctx.incarnation = static_cast<quint64>(inc);
             }
         }
-        if (hasEnvelopeKey(request, args, QStringLiteral("command_id"))) {
-            const qint64 cmdId = envelopeValue(request, args, QStringLiteral("command_id")).toInteger(0);
+        if (hasEnvelopeKey(request, args, "command_id")) {
+            const qint64 cmdId = jsonqt::int64Val(envelopeValue(request, args, "command_id"), 0);
             if (cmdId > 0) {
                 ctx.commandId = static_cast<quint64>(cmdId);
             }
         }
-        if (hasEnvelopeKey(request, args, QStringLiteral("not_after_ms"))) {
-            const QJsonValue notAfterVal = envelopeValue(request, args, QStringLiteral("not_after_ms"));
-            if (notAfterVal.isDouble()) {
-                ctx.notAfterMs = static_cast<qint64>(notAfterVal.toDouble());
+        if (hasEnvelopeKey(request, args, "not_after_ms")) {
+            const Json &notAfterVal = envelopeValue(request, args, "not_after_ms");
+            if (notAfterVal.is_number()) {
+                ctx.notAfterMs = static_cast<qint64>(notAfterVal.get<double>());
             }
         }
         ctx.canonicalPayloadHash = computeCanonicalPayloadHash(command, args);
@@ -1543,19 +1552,19 @@ QByteArray IpcServer::replyFor(ClientConnection *socket, const QByteArray &line)
         // persistent connection narrowing in its own handler). Only inspect top-level
         // request envelope keys so command arguments named "tier" (such as artwork
         // pixel tier in debug-telemetry-explain-artwork) are never intercepted.
-        const bool hasAccessTier = request.contains(QStringLiteral("access_tier"));
-        const bool hasTierOverride = hasAccessTier || request.contains(QStringLiteral("tier"));
+        const bool hasAccessTier = request.contains("access_tier");
+        const bool hasTierOverride = hasAccessTier || request.contains("tier");
         if (hasTierOverride && command != QLatin1String("hello")) {
             const QString tierText = hasAccessTier
-                ? request.value(QStringLiteral("access_tier")).toString()
-                : request.value(QStringLiteral("tier")).toString();
+                ? jsonqt::qstr(request, "access_tier")
+                : jsonqt::qstr(request, "tier");
             const auto parsedTier = muzaiten::parseAccessTier(tierText);
             if (!parsedTier.has_value()) {
                 return encodeCurrent(errorPayload(QStringLiteral("Unknown access tier"), QStringLiteral("invalid-tier")));
             }
             std::optional<bool> interactiveOpt;
-            if (request.contains(QStringLiteral("interactive"))) {
-                interactiveOpt = request.value(QStringLiteral("interactive")).toBool();
+            if (request.contains("interactive")) {
+                interactiveOpt = jsonqt::boolField(request, "interactive", false);
             }
             const auto requestedCaps = muzaiten::ipc::ClientCapabilities::forTier(*parsedTier, interactiveOpt);
             if (!ctx.capabilities.canNarrowTo(requestedCaps)) {

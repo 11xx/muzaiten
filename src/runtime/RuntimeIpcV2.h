@@ -14,12 +14,11 @@
 #include "runtime/ArtworkTelemetry.h"
 #include "runtime/ScanService.h"
 #include "scrobble/ScrobbleDestination.h"
+#include "native/Json.h"
 #include "native/LruCache.h"
 #include "search/SearchWorker.h"
 
 #include <QHash>
-#include <QJsonArray>
-#include <QJsonObject>
 #include <QPair>
 #include <QSet>
 #include <QString>
@@ -66,14 +65,14 @@ public:
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     static constexpr int kProtocolVersion = 2;
-    static QJsonArray v2Capabilities();
+    static muzaiten::native::Json v2Capabilities();
     static QString artworkKeyForTrack(const Track &track);
     static QString artworkTokenForAlbum(const QString &representativeDir, const QString &representativePath,
                                         const QString &selectionKey);
-    static QJsonObject trackToJson(const Track &track, int index = -1, const TrackJsonContext *ctx = nullptr);
+    static muzaiten::native::Json trackToJson(const Track &track, int index = -1, const TrackJsonContext *ctx = nullptr);
 
-    void addTrackNavigation(QJsonObject &json, const Track &track) const;
-    void addQueueTrackIndicators(QJsonObject &json, const Track &track, int row,
+    void addTrackNavigation(muzaiten::native::Json &json, const Track &track) const;
+    void addQueueTrackIndicators(muzaiten::native::Json &json, const Track &track, int row,
                                  int current, int playNextEnd) const;
     void wireSignals();
     void onCoreCatalogueBound();
@@ -81,9 +80,9 @@ public:
     void beginShutdown(std::function<void()> done);
 
     // Returns std::nullopt when `command` is not handled by the v2 surface.
-    // Returns an empty QJsonObject when the reply was deferred via IpcServer.
-    std::optional<QJsonObject> dispatch(const QString &command, const QJsonObject &args,
-                                        const QString &effectiveActor, quint64 effectiveCommandId);
+    // Returns an empty Json object when the reply was deferred via IpcServer.
+    std::optional<muzaiten::native::Json> dispatch(const QString &command, const muzaiten::native::Json &args,
+                                                   const QString &effectiveActor, quint64 effectiveCommandId);
 
     void notifyRatingChanged(const QString &path, int effectiveRating, const QString &recordingSubject = {},
                              const QString &extensionConnectionId = {});
@@ -303,7 +302,7 @@ private:
         QHash<QString, QByteArray> localDirectories;
         QStringList rank;
         quint64 lastTurn = 0;
-        QVector<QJsonObject> readyQueue;
+        QVector<muzaiten::native::Json> readyQueue;
         bool readyQueueBackpressured = false;
     };
 
@@ -333,7 +332,7 @@ private:
             QVector<IpcServer::Reply> replies;
             bool queued = false;
             bool detail() const { return std::holds_alternative<ExtensionCatalogue::Detail>(query); }
-            void finish(const QJsonObject &result) {
+            void finish(const muzaiten::native::Json &result) {
                 for (auto &reply : replies) if (reply) reply(result);
             }
         };
@@ -383,14 +382,14 @@ private:
     void executeSearchRequest(PendingSearchRequest req);
     void flushPendingSearchRequests();
 
-    QJsonObject buildArtworkMissReply(const QString &missStatus,
-                                      bool isCurrentTrack, const QString &currentTrackIdentity);
-    QJsonObject buildArtworkStoreReply(const muzaiten::artwork::ResolveResult &res,
-                                       const QString &delivery,
-                                       bool isCurrentTrack, const QString &currentTrackIdentity,
-                                       QString *cacheKeyOut = nullptr,
-                                       QString *pathOut = nullptr);
-    QJsonObject buildArtworkStatusJson(const muzaiten::artwork::StoreStatus &st) const;
+    muzaiten::native::Json buildArtworkMissReply(const QString &missStatus,
+                                                 bool isCurrentTrack, const QString &currentTrackIdentity);
+    muzaiten::native::Json buildArtworkStoreReply(const muzaiten::artwork::ResolveResult &res,
+                                                  const QString &delivery,
+                                                  bool isCurrentTrack, const QString &currentTrackIdentity,
+                                                  QString *cacheKeyOut = nullptr,
+                                                  QString *pathOut = nullptr);
+    muzaiten::native::Json buildArtworkStatusJson(const muzaiten::artwork::StoreStatus &st) const;
     bool localArtworkMissCurrent(const QString &key, const QString &directory, const QString &file) const;
     void rememberLocalArtworkMiss(const QString &key);
     void rememberExtensionArtworkMiss(const QString &key);
@@ -417,8 +416,8 @@ private:
     void markArtworkDispatch(const Flight &flight);
     void pumpArtworkSyncAdmissions();
     void admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &entry);
-    void onArtworkSyncJobCompleted(const Flight &flight, const QJsonObject &resultItem);
-    void enqueueArtworkReadyItem(quint64 clientId, QJsonObject item);
+    void onArtworkSyncJobCompleted(const Flight &flight, const muzaiten::native::Json &resultItem);
+    void enqueueArtworkReadyItem(quint64 clientId, muzaiten::native::Json item);
     void flushArtworkReadyQueues();
     bool hasPendingOrActiveHighPriorityArtworkSync() const;
     void syncArtworkSyncDwellTimer(qint64 delayMs);
@@ -462,9 +461,9 @@ private:
     void shutdownArtworkSigning();
 
     void onCatalogueUpdated(const ExtensionCatalogue::Update &update);
-    QJsonObject requestCataloguePage(const QJsonObject &args, ExtensionCatalogue::Query query);
-    QJsonObject serializeCatalogueResult(const QString &routeId, quint64 serial,
-                                         const ExtensionCatalogue::Result &res) const;
+    muzaiten::native::Json requestCataloguePage(const muzaiten::native::Json &args, ExtensionCatalogue::Query query);
+    muzaiten::native::Json serializeCatalogueResult(const QString &routeId, quint64 serial,
+                                                    const ExtensionCatalogue::Result &res) const;
     void onClientDisconnected(quint64 clientId);
     void onClientOutboundDrained(quint64 clientId);
     static bool pathOverlapsProfile(const QString &candidatePath, const AppPaths::Profile &profile);
@@ -472,81 +471,81 @@ private:
     void cancelClientSignIns(quint64 clientId);
     void cancelAllSignIns();
     void pruneClosedCatalogueErrors(qint64 nowMs);
-    QJsonObject closedCatalogueRouteError(const QString &routeId);
-    QJsonObject extensionVaultStatusJson() const;
+    muzaiten::native::Json closedCatalogueRouteError(const QString &routeId);
+    muzaiten::native::Json extensionVaultStatusJson() const;
 
     void publishDomainEvent(const QString &domain, const QStringList &changedKeys,
-                            const QJsonObject &extra = {});
+                            const muzaiten::native::Json &extra = muzaiten::native::Json::object());
 
     // Command family handlers.
-    QJsonObject handleLibraryArtists(const QJsonObject &args);
-    QJsonObject handleLibraryAlbums(const QJsonObject &args);
-    QJsonObject handleLibraryTracks(const QJsonObject &args);
-    QJsonObject handleLibraryTrackDetails(const QJsonObject &args);
-    QJsonObject handleLibraryRootsList();
-    QJsonObject handleLibraryRootsAdd(const QJsonObject &args);
-    QJsonObject handleLibraryRootsRemove(const QJsonObject &args);
-    QJsonObject handleLibraryLinkRootsList();
-    QJsonObject handleLibraryLinkRootsApply(const QJsonObject &args);
-    QJsonObject handleMpdSource(const QJsonObject &args);
-    QJsonObject handleRemoveMissing();
-    QJsonObject handleLibraryScanConfig(const QJsonObject &args);
-    QJsonObject handleLibraryScanStart(const QJsonObject &args);
-    QJsonObject handleLibraryScanStatus();
-    QJsonObject handleLibraryScanCancel();
-    QJsonObject handleLibraryScanResume();
-    QJsonObject handleLibraryScanDiscard();
+    muzaiten::native::Json handleLibraryArtists(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleLibraryAlbums(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleLibraryTracks(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleLibraryTrackDetails(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleLibraryRootsList();
+    muzaiten::native::Json handleLibraryRootsAdd(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleLibraryRootsRemove(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleLibraryLinkRootsList();
+    muzaiten::native::Json handleLibraryLinkRootsApply(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleMpdSource(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleRemoveMissing();
+    muzaiten::native::Json handleLibraryScanConfig(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleLibraryScanStart(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleLibraryScanStatus();
+    muzaiten::native::Json handleLibraryScanCancel();
+    muzaiten::native::Json handleLibraryScanResume();
+    muzaiten::native::Json handleLibraryScanDiscard();
 
-    QJsonObject handleSearchQuery(const QJsonObject &args, bool legacyShape);
-    QJsonObject handleSearchStatus();
-    QJsonObject handleSearchRebuild();
+    muzaiten::native::Json handleSearchQuery(const muzaiten::native::Json &args, bool legacyShape);
+    muzaiten::native::Json handleSearchStatus();
+    muzaiten::native::Json handleSearchRebuild();
 
-    QJsonObject handleArtworkResolve(const QJsonObject &args);
-    QJsonObject handleArtworkSync(const QJsonObject &args);
-    QJsonObject handleArtworkCacheStatus();
-    QJsonObject handleArtworkCacheSetBudget(const QJsonObject &args);
-    QJsonObject handleArtworkCacheClear();
+    muzaiten::native::Json handleArtworkResolve(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleArtworkSync(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleArtworkCacheStatus();
+    muzaiten::native::Json handleArtworkCacheSetBudget(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleArtworkCacheClear();
 
-    QJsonObject handleDebugTelemetryStatus();
-    QJsonObject handleDebugTelemetrySet(const QJsonObject &args);
-    QJsonObject handleDebugTelemetryClientState(const QJsonObject &args);
-    QJsonObject handleDebugTelemetryExplainArtwork(const QJsonObject &args);
+    muzaiten::native::Json handleDebugTelemetryStatus();
+    muzaiten::native::Json handleDebugTelemetrySet(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleDebugTelemetryClientState(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleDebugTelemetryExplainArtwork(const muzaiten::native::Json &args);
 
-    QJsonObject handleQueuePlayNext(const QJsonObject &args, const QString &effectiveActor);
-    QJsonObject handleQueueDeduplicate(const QString &effectiveActor);
-    QJsonObject handleQueueCollapsePlayNext();
-    QJsonObject handleQueueSetAutoplay(const QJsonObject &args);
-    QJsonObject handleQueueSetAutoplaySource(const QJsonObject &args);
-    QJsonObject handleQueuePlayConfig(const QJsonObject &args);
-    QJsonObject handleQueueSetLiveMirror(const QJsonObject &args);
-    QJsonObject handleQueueLoadMore(const QJsonObject &args);
-    QJsonObject handleQueuePlaylistDiff(const QJsonObject &args, const QString &actor = {}, bool edit = false);
-    QJsonObject handleObservedDiff(const QJsonObject &args, const QString &actor = {});
-    QJsonArray queueRemoteDestinations(const QVector<Track> &tracks) const;
-    QJsonArray writableRemoteDestinations() const;
+    muzaiten::native::Json handleQueuePlayNext(const muzaiten::native::Json &args, const QString &effectiveActor);
+    muzaiten::native::Json handleQueueDeduplicate(const QString &effectiveActor);
+    muzaiten::native::Json handleQueueCollapsePlayNext();
+    muzaiten::native::Json handleQueueSetAutoplay(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleQueueSetAutoplaySource(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleQueuePlayConfig(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleQueueSetLiveMirror(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleQueueLoadMore(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleQueuePlaylistDiff(const muzaiten::native::Json &args, const QString &actor = {}, bool edit = false);
+    muzaiten::native::Json handleObservedDiff(const muzaiten::native::Json &args, const QString &actor = {});
+    muzaiten::native::Json queueRemoteDestinations(const QVector<Track> &tracks) const;
+    muzaiten::native::Json writableRemoteDestinations() const;
     struct RemoteReview;
     std::shared_ptr<RemoteReview> m_remoteReview;
     std::weak_ptr<void> m_remoteRequest;
-    QJsonObject handleQueuePlaylistRemote(const QJsonObject &args);
-    QJsonObject handleQueuePlaylistSync(const QJsonObject &args, const QString &effectiveActor);
-    QJsonObject handleStopAfterStatus();
-    QJsonObject handleStopAfterSet(const QJsonObject &args);
-    QJsonObject handleShufflePercent(const QJsonObject &args);
+    muzaiten::native::Json handleQueuePlaylistRemote(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleQueuePlaylistSync(const muzaiten::native::Json &args, const QString &effectiveActor);
+    muzaiten::native::Json handleStopAfterStatus();
+    muzaiten::native::Json handleStopAfterSet(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleShufflePercent(const muzaiten::native::Json &args);
 
-    QJsonObject handlePlaybackSpectrum(const QJsonObject &args);
-    QJsonObject handleAudioProfileStatus();
-    QJsonObject handleAudioProfileSet(const QJsonObject &args);
-    QJsonObject handleAudioDeviceTakeover(const QJsonObject &args);
-    QJsonObject handleAudioDeviceRelease(const QJsonObject &args);
-    QJsonObject handlePlaybackResumeStatus();
-    QJsonObject handlePlaybackResumeApply(const QJsonObject &args);
+    muzaiten::native::Json handlePlaybackSpectrum(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleAudioProfileStatus();
+    muzaiten::native::Json handleAudioProfileSet(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleAudioDeviceTakeover(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleAudioDeviceRelease(const muzaiten::native::Json &args);
+    muzaiten::native::Json handlePlaybackResumeStatus();
+    muzaiten::native::Json handlePlaybackResumeApply(const muzaiten::native::Json &args);
 
     bool shouldAutoObservePlaylist(const ExtensionCatalogue::Result &result,
-                                   const QJsonObject &payload) const;
-    QJsonObject observeCatalogueResult(const QJsonObject &result, QString *errorOut = nullptr);
-    QJsonObject handleObservedPlaylists(const QJsonObject &args, const QString &actor);
-    QJsonObject handlePlaylistsList(const QJsonObject &args);
-    QJsonObject handlePlaylistTracks(const QJsonObject &args);
+                                   const muzaiten::native::Json &payload) const;
+    muzaiten::native::Json observeCatalogueResult(const muzaiten::native::Json &result, QString *errorOut = nullptr);
+    muzaiten::native::Json handleObservedPlaylists(const muzaiten::native::Json &args, const QString &actor);
+    muzaiten::native::Json handlePlaylistsList(const muzaiten::native::Json &args);
+    muzaiten::native::Json handlePlaylistTracks(const muzaiten::native::Json &args);
     struct PlaylistTrackInput {
         QString path;
         QString extensionConnectionId;
@@ -567,24 +566,24 @@ private:
         Track track;
         std::optional<ExtensionCatalogue::ObservationSelection> catalogueSelection;
     };
-    static bool parsePlaylistAddInputs(const QJsonObject &args, QVector<PlaylistTrackInput> &out, QString &errorOut);
+    static bool parsePlaylistAddInputs(const muzaiten::native::Json &args, QVector<PlaylistTrackInput> &out, QString &errorOut);
     ResolvedPlaylistExtensionCandidate buildExtensionPlaylistCandidate(const PlaylistTrackInput &input) const;
     void resolveCorePlaylistInputs(QVector<PlaylistTrackInput> inputs,
         std::function<void(QVector<Track>, std::optional<std::uint64_t>, bool admittedExtension)> done,
-        std::function<void(QJsonObject)> reject);
+        std::function<void(muzaiten::native::Json)> reject);
     bool resolveLegacyPlaylistInputs(const QVector<PlaylistTrackInput> &inputs, bool strictLocalFiles,
         QVector<Track> &out, QString &errorOut) const;
-    QJsonObject enrichObservedAddArgs(const QJsonObject &args) const;
+    muzaiten::native::Json enrichObservedAddArgs(const muzaiten::native::Json &args) const;
 
-    void readPlaylistAlbums(const QJsonObject &args, bool create,
+    void readPlaylistAlbums(const muzaiten::native::Json &args, bool create,
         std::function<void(const QVector<Track> &, std::optional<std::uint64_t>)> apply,
         IpcServer::Reply reject);
-    QJsonObject handlePlaylistCreate(const QJsonObject &args);
-    QJsonObject handlePlaylistRename(const QJsonObject &args);
-    QJsonObject handlePlaylistDelete(const QJsonObject &args);
-    QJsonObject handlePlaylistEdit(const QString &command, const QJsonObject &args, const QString &actor);
-    QJsonObject handlePlaylistPlayOrEnqueue(const QJsonObject &args, bool play, const QString &effectiveActor);
-    QJsonObject handlePlaylistImportFile(const QJsonObject &args);
+    muzaiten::native::Json handlePlaylistCreate(const muzaiten::native::Json &args);
+    muzaiten::native::Json handlePlaylistRename(const muzaiten::native::Json &args);
+    muzaiten::native::Json handlePlaylistDelete(const muzaiten::native::Json &args);
+    muzaiten::native::Json handlePlaylistEdit(const QString &command, const muzaiten::native::Json &args, const QString &actor);
+    muzaiten::native::Json handlePlaylistPlayOrEnqueue(const muzaiten::native::Json &args, bool play, const QString &effectiveActor);
+    muzaiten::native::Json handlePlaylistImportFile(const muzaiten::native::Json &args);
 
     struct PlaylistImportPreview {
         QString token;
@@ -592,7 +591,7 @@ private:
         QString comment;
         bool exactOnly = false;
         QVector<PlaylistItem> items;
-        QJsonArray rows;
+        muzaiten::native::Json rows = muzaiten::native::Json::array();
     };
     struct PlaylistUndoState {
         Playlist playlist;
@@ -607,125 +606,125 @@ private:
     QHash<quint64, PlaylistImportPreview> m_playlistImportPreviews;
     QHash<QPair<QString, QString>, PlaylistUndoHistory> m_playlistHistory;
     QSet<QString> m_playlistEditsPending;
-    void commitPlaylistImport(PlaylistImportPreview preview, const QJsonArray &overrides, IpcServer::Reply reply);
-    QJsonObject handleQueueSnapshotsList();
-    QJsonObject handleQueueSnapshotTracks(const QJsonObject &args);
-    QJsonObject handleQueueSnapshotRestore(const QJsonObject &args);
-    QJsonObject handleQueueSnapshotSaveAs(const QJsonObject &args);
-    QJsonObject handleQueueSnapshotsRemove(const QJsonObject &args);
+    void commitPlaylistImport(PlaylistImportPreview preview, const muzaiten::native::Json &overrides, IpcServer::Reply reply);
+    muzaiten::native::Json handleQueueSnapshotsList();
+    muzaiten::native::Json handleQueueSnapshotTracks(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleQueueSnapshotRestore(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleQueueSnapshotSaveAs(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleQueueSnapshotsRemove(const muzaiten::native::Json &args);
 
-    QJsonObject handleFilesRoots();
-    QJsonObject handleFilesList(const QJsonObject &args);
-    QJsonObject handleFilesImportDirectory(const QJsonObject &args);
+    muzaiten::native::Json handleFilesRoots();
+    muzaiten::native::Json handleFilesList(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleFilesImportDirectory(const muzaiten::native::Json &args);
 
-    QJsonObject handleHistoryList(const QJsonObject &args);
-    QJsonObject handleHistoryStats();
+    muzaiten::native::Json handleHistoryList(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleHistoryStats();
     void uploadScrobbleBacklog(const QStringList &ids);
-    QJsonObject handleHistoryScrobbleSelected(const QJsonObject &args);
-    QJsonObject handleHistoryForgetBehavior(const QJsonObject &args);
-    QJsonObject handleScrobblersStatus();
-    QJsonObject handleScrobblersSetOffline(const QJsonObject &args);
-    QJsonObject handleScrobblersSetThreshold(const QJsonObject &args);
-    QJsonObject handleScrobblerCredentialAction(const QJsonObject &args);
-    QJsonObject handleScrobblerRetryPending(const QJsonObject &args);
-    QJsonObject handleScrobblerClearBacklog(const QJsonObject &args);
-    QJsonObject handleScrobblerSetEnabled(const QJsonObject &args);
-    QJsonObject handleScrobblerAdd(const QJsonObject &args);
-    QJsonObject handleScrobblerRemove(const QJsonObject &args);
-    QJsonObject handleScrobblerCredentialsSet(const QJsonObject &args);
-    QJsonObject handleScrobblerTest(const QJsonObject &args);
-    QJsonObject handleScrobblerLastFmAuthBegin(const QJsonObject &args);
-    QJsonObject handleScrobblerBackfillStart(const QJsonObject &args);
-    QJsonObject handleScrobblerBackfillCancel();
-    QJsonObject handleScrobblerBackfillReset(const QJsonObject &args);
+    muzaiten::native::Json handleHistoryScrobbleSelected(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleHistoryForgetBehavior(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblersStatus();
+    muzaiten::native::Json handleScrobblersSetOffline(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblersSetThreshold(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblerCredentialAction(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblerRetryPending(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblerClearBacklog(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblerSetEnabled(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblerAdd(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblerRemove(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblerCredentialsSet(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblerTest(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblerLastFmAuthBegin(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblerBackfillStart(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleScrobblerBackfillCancel();
+    muzaiten::native::Json handleScrobblerBackfillReset(const muzaiten::native::Json &args);
 
-    QJsonObject handleRatingTagsSync(const QJsonObject &args);
-    QJsonObject handleRatingReview(const QJsonObject &args, bool resolve);
-    QJsonObject handlePersonalAnnotation(const QJsonObject &args, bool resolve, bool clearRating = false);
-    QJsonObject handleDuplicateCopies(const QJsonObject &args, bool edit);
-    QJsonObject handleRateAlbum(const QJsonObject &args);
-    QJsonObject handleTrackFlagsGet(const QJsonObject &args);
-    QJsonObject handleTrackFlagsSet(const QJsonObject &args);
+    muzaiten::native::Json handleRatingTagsSync(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleRatingReview(const muzaiten::native::Json &args, bool resolve);
+    muzaiten::native::Json handlePersonalAnnotation(const muzaiten::native::Json &args, bool resolve, bool clearRating = false);
+    muzaiten::native::Json handleDuplicateCopies(const muzaiten::native::Json &args, bool edit);
+    muzaiten::native::Json handleRateAlbum(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleTrackFlagsGet(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleTrackFlagsSet(const muzaiten::native::Json &args);
 
-    QJsonObject handleExtensionCatalogueOpen(const QJsonObject &args);
-    QJsonObject handleExtensionCatalogueBrowse(const QJsonObject &args);
-    QJsonObject handleExtensionCatalogueSearch(const QJsonObject &args);
-    QJsonObject handleExtensionCatalogueDetail(const QJsonObject &args);
-    QJsonObject handleExtensionCatalogueClose(const QJsonObject &args);
-    QJsonObject handleExtensionCatalogueAction(const QJsonObject &args);
-    QJsonObject handleExtensionCatalogueDirectAction(const QJsonObject &args);
-    QJsonObject handleExtensionAccountsList(const QJsonObject &args);
-    QJsonObject handleExtensionAccountSwitch(const QJsonObject &args);
+    muzaiten::native::Json handleExtensionCatalogueOpen(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionCatalogueBrowse(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionCatalogueSearch(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionCatalogueDetail(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionCatalogueClose(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionCatalogueAction(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionCatalogueDirectAction(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionAccountsList(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionAccountSwitch(const muzaiten::native::Json &args);
 
-    QJsonObject handleExtensionManagementOptions(const QJsonObject &args);
-    QJsonObject handleExtensionCapabilityGrant(const QJsonObject &args);
-    QJsonObject handleExtensionSettingsGet(const QJsonObject &args);
-    QJsonObject handleExtensionSettingsSet(const QJsonObject &args);
-    QJsonObject handleExtensionCredentialsCopy(const QJsonObject &args);
-    QJsonObject handleExtensionSignInBegin(const QJsonObject &args);
-    QJsonObject handleExtensionSignInView(const QJsonObject &args);
-    QJsonObject handleExtensionSignInAnswer(const QJsonObject &args);
-    QJsonObject handleExtensionSignInLaunch(const QJsonObject &args);
-    QJsonObject handleExtensionSignInCancel(const QJsonObject &args);
+    muzaiten::native::Json handleExtensionManagementOptions(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionCapabilityGrant(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionSettingsGet(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionSettingsSet(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionCredentialsCopy(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionSignInBegin(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionSignInView(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionSignInAnswer(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionSignInLaunch(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionSignInCancel(const muzaiten::native::Json &args);
 
-    QJsonObject handleExtensionVaultStatus();
-    QJsonObject handleExtensionVaultSelectBackend(const QJsonObject &args);
-    QJsonObject handleExtensionVaultOpen(const QJsonObject &args);
-    QJsonObject handleExtensionVaultLock();
+    muzaiten::native::Json handleExtensionVaultStatus();
+    muzaiten::native::Json handleExtensionVaultSelectBackend(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionVaultOpen(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionVaultLock();
 
-    const Track *navigationTrack(const QJsonObject &args) const;
-    QJsonObject handleTrackEntityDetail(const QJsonObject &args);
-    QJsonObject handleExtensionRadioStart(const QJsonObject &args, const QString &actor);
-    QJsonObject handleRadioStatus();
-    QJsonObject handleRadioToggle(const QJsonObject &args);
-    QJsonObject handleRadioRefresh(const QJsonObject &args);
-    QJsonObject handleRadioConfigSet(const QJsonObject &args);
-    QJsonObject handleRadioProfileEdit(const QJsonObject &args);
-    QJsonObject handleRadioProfileExchange(const QJsonObject &args);
-    QJsonObject handleRadioProfilesList();
-    QJsonObject handleRadioProfileSelect(const QJsonObject &args);
-    QJsonObject handleRadioProfileUndo();
-    QJsonObject handleRadioProfileRedo();
-    QJsonObject handleTasteProfileStatus();
-    QJsonObject handleTasteProfileExclude(const QJsonObject &args);
-    QJsonObject handleRankingConfigGet();
-    QJsonObject handleRankingConfigSet(const QJsonObject &args);
-    QJsonObject handleGenreCurationStatus();
-    QJsonObject handleGenreCurationSet(const QJsonObject &args);
+    const Track *navigationTrack(const muzaiten::native::Json &args) const;
+    muzaiten::native::Json handleTrackEntityDetail(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleExtensionRadioStart(const muzaiten::native::Json &args, const QString &actor);
+    muzaiten::native::Json handleRadioStatus();
+    muzaiten::native::Json handleRadioToggle(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleRadioRefresh(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleRadioConfigSet(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleRadioProfileEdit(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleRadioProfileExchange(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleRadioProfilesList();
+    muzaiten::native::Json handleRadioProfileSelect(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleRadioProfileUndo();
+    muzaiten::native::Json handleRadioProfileRedo();
+    muzaiten::native::Json handleTasteProfileStatus();
+    muzaiten::native::Json handleTasteProfileExclude(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleRankingConfigGet();
+    muzaiten::native::Json handleRankingConfigSet(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleGenreCurationStatus();
+    muzaiten::native::Json handleGenreCurationSet(const muzaiten::native::Json &args);
 
     QString m_mpdNotice;
     QString m_semanticModelNotice;
     quint64 m_semanticStatusSerial = 0;
-    QJsonObject handleSemanticProvider(const QJsonObject &args, bool download);
-    QJsonObject handleAnalysisSemanticConfig(const QJsonObject &args);
-    QJsonObject handleAnalysisStatus();
-    QJsonObject handleAnalysisStart(const QJsonObject &args);
-    QJsonObject handleAnalysisCancel();
-    QJsonObject handleSemanticSearchStatus();
-    QJsonObject handleSemanticSearchQuery(const QJsonObject &args);
+    muzaiten::native::Json handleSemanticProvider(const muzaiten::native::Json &args, bool download);
+    muzaiten::native::Json handleAnalysisSemanticConfig(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleAnalysisStatus();
+    muzaiten::native::Json handleAnalysisStart(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleAnalysisCancel();
+    muzaiten::native::Json handleSemanticSearchStatus();
+    muzaiten::native::Json handleSemanticSearchQuery(const muzaiten::native::Json &args);
 
-    QJsonObject handleCheckpointsList(const QJsonObject &args);
-    QJsonObject handleCheckpointRestore(const QJsonObject &args);
-    QJsonObject handleRecoveryFolderSet(const QJsonObject &args);
-    QJsonObject handleLegacyAdoptionStatus();
-    QJsonObject handleLegacyAdoptionRun(const QJsonObject &args);
-    QJsonObject handleUiLegacySettingsExport();
+    muzaiten::native::Json handleCheckpointsList(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleCheckpointRestore(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleRecoveryFolderSet(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleLegacyAdoptionStatus();
+    muzaiten::native::Json handleLegacyAdoptionRun(const muzaiten::native::Json &args);
+    muzaiten::native::Json handleUiLegacySettingsExport();
 
-    QJsonObject radioStatusJson() const;
-    QJsonObject backfillStatusJson() const;
-    QJsonObject stopAfterStatusJson() const;
-    QJsonObject rankingConfigJson() const;
-    QJsonObject audioProfileJson(const QVector<AudioDeviceControl::DeviceState> &directDevices) const;
-    QJsonObject serializeScrobbleDestination(const ScrobbleDestination &d, int queuedCount, int sentCount,
-                                             bool offline) const;
+    muzaiten::native::Json radioStatusJson() const;
+    muzaiten::native::Json backfillStatusJson() const;
+    muzaiten::native::Json stopAfterStatusJson() const;
+    muzaiten::native::Json rankingConfigJson() const;
+    muzaiten::native::Json audioProfileJson(const QVector<AudioDeviceControl::DeviceState> &directDevices) const;
+    muzaiten::native::Json serializeScrobbleDestination(const ScrobbleDestination &d, int queuedCount, int sentCount,
+                                                        bool offline) const;
     QString scrobbleDestinationKind(const ScrobbleDestination &d) const;
     QString scrobbleDestinationUsername(const ScrobbleDestination &d) const;
-    QJsonArray collectExclusionsJson() const;
+    muzaiten::native::Json collectExclusionsJson() const;
     void replyWithLibraryRoots(IpcServer::Reply reply);
     void replyWithGenreCurationStatus(IpcServer::Reply reply);
     void replyWithCheckpointsList(const QString &folderOverride, IpcServer::Reply reply);
-    QJsonObject serializeTrack(const Track &track, int index = -1) const;
-    bool parseTracksOrPathsArg(const QJsonObject &args, QVector<Track> &out, QString &errOut) const;
+    muzaiten::native::Json serializeTrack(const Track &track, int index = -1) const;
+    bool parseTracksOrPathsArg(const muzaiten::native::Json &args, QVector<Track> &out, QString &errOut) const;
 
     AppCore &m_core;
     muzaiten::native::EventLoop *m_loop = nullptr;

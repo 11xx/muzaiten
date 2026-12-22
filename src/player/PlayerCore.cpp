@@ -7,13 +7,12 @@
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/Log.h"
+#include "core/JsonQt.h"
 #include "native/ScopeGuard.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlaybackSessionTracker.h"
 
 #include <QHash>
-#include <QJsonArray>
-#include <QJsonDocument>
 #include <QSet>
 
 #include <algorithm>
@@ -292,16 +291,21 @@ PlaybackBackend::ServiceStreamInfo makeServiceStreamInfo(const Track &track, con
     info.extensionId = source.extensionId.isEmpty() ? source.lease.extensionId : source.extensionId;
     info.connectionId = source.connectionId.isEmpty() ? source.lease.connectionId : source.connectionId;
     info.leaseId = source.lease.leaseId;
-    const QJsonArray key{info.extensionId, info.connectionId, source.connectionGeneration,
-                         static_cast<qint64>(source.processGeneration),
-                         source.mediaPath.isEmpty() ? track.path : source.mediaPath,
-                         source.representation.etag, source.representation.identity,
-                         source.representation.contentLength,
-                         source.representation.mode == StreamRepresentation::Mode::Ranged
-                             ? QStringLiteral("ranged") : QStringLiteral("sequential"),
-                         QString::fromUtf8(QJsonDocument(source.requestedRendition.toJson()).toJson(QJsonDocument::Compact)),
-                         QString::fromUtf8(QJsonDocument(source.actualRendition.toJson()).toJson(QJsonDocument::Compact))};
-    info.openingKey = QString::fromUtf8(QJsonDocument(key).toJson(QJsonDocument::Compact));
+    namespace jsonqt = muzaiten::jsonqt;
+    const muzaiten::native::Json key = muzaiten::native::Json::array({
+        jsonqt::jstr(info.extensionId),
+        jsonqt::jstr(info.connectionId),
+        source.connectionGeneration,
+        static_cast<qint64>(source.processGeneration),
+        jsonqt::jstr(source.mediaPath.isEmpty() ? track.path : source.mediaPath),
+        jsonqt::jstr(source.representation.etag),
+        jsonqt::jstr(source.representation.identity),
+        source.representation.contentLength,
+        source.representation.mode == StreamRepresentation::Mode::Ranged ? "ranged" : "sequential",
+        muzaiten::native::dumpJson(source.requestedRendition.toJson()),
+        muzaiten::native::dumpJson(source.actualRendition.toJson()),
+    });
+    info.openingKey = jsonqt::toJsonQString(key);
     return info;
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
-#include <QJsonObject>
+#include "native/Json.h"
+
 #include <QString>
 #include <QVector>
 #include <memory>
@@ -22,7 +23,7 @@ struct Report {
     QVector<Issue> issues;
     QString phase = QStringLiteral("preflight");
     bool ok() const;
-    QJsonObject json() const;
+    muzaiten::native::Json json() const;
     QString summary() const;
 };
 

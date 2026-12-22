@@ -56,7 +56,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core)
     m_nativeConns.push_back(core.extensionHost()->playbackArtworkChanged.connectScoped(alive, pub));
     m_nativeConns.push_back(core.scanService()->busyChanged.connectScoped(alive, [pub](bool) { pub(); }));
     m_nativeConns.push_back(core.analysisService()->statusChanged.connectScoped(alive, [pub](const AnalysisStatus &) { pub(); }));
-    m_nativeConns.push_back(core.analysisService()->semanticModelProgress.connectScoped(alive, [pub](const QJsonObject &) { pub(); }));
+    m_nativeConns.push_back(core.analysisService()->semanticModelProgress.connectScoped(alive, [pub](const muzaiten::native::Json &) { pub(); }));
     m_nativeConns.push_back(core.analysisService()->semanticModelFinished.connectScoped(alive, [pub](const QString &) { pub(); }));
     m_nativeConns.push_back(core.importService()->mpdProgress.connectScoped(alive, [pub](int, int) { pub(); }));
     m_nativeConns.push_back(core.importService()->mpdFinished.connectScoped(alive, [pub](int, const QString &, bool) { pub(); }));

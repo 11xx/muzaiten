@@ -10,15 +10,21 @@ using muzaiten::extension_host_detail::parseExtensionTrackObject;
 using muzaiten::extension_host_detail::plainText;
 using muzaiten::extension_host_detail::readApproval;
 
-bool validCollectionKind(const QJsonValue &value)
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
+
+bool validCollectionKind(const Json *value)
 {
-    return value.isUndefined() || value == u"finite"_s || value == u"generated"_s || value == u"unknown"_s;
+    if (!value) return true;
+    if (!value->is_string()) return false;
+    const auto &s = value->get_ref<const std::string &>();
+    return s == "finite" || s == "generated" || s == "unknown";
 }
 
-void appendCollectionKind(QJsonObject &out, const QJsonObject &response)
+void appendCollectionKind(Json &out, const Json &response)
 {
-    if (response.value(u"is_dynamic"_s).toBool()) out.insert(u"collection_kind"_s, u"generated"_s);
-    else if (response.contains(u"collection_kind"_s)) out.insert(u"collection_kind"_s, response.value(u"collection_kind"_s));
+    if (jsonqt::boolField(response, "is_dynamic", false)) out["collection_kind"] = "generated";
+    else if (const Json *kind = jsonqt::findField(response, "collection_kind")) out["collection_kind"] = *kind;
 }
 } // namespace
 using namespace Qt::StringLiterals;
@@ -223,7 +229,7 @@ void ExtensionHost::Impl::serviceReadinessChanged(Entry &entry, const QString &c
     }
 }
 
-void ExtensionHost::Impl::sendCatalogue(Entry &entry, CatalogueNavigation &navigation, QJsonObject params)
+void ExtensionHost::Impl::sendCatalogue(Entry &entry, CatalogueNavigation &navigation, Json params)
 {
     auto &pending = *navigation.pending;
     pending.wireReply.reset();
@@ -264,7 +270,7 @@ void ExtensionHost::Impl::deliverCatalogue(const CatalogueOwner *owner, quint64 
                 pending.replay.emplace();
                 pending.replayDeadline = muzaiten::native::Deadline(60000);
                 auto params = it->params;
-                params.insert(u"refresh"_s, true);
+                params["refresh"] = true;
                 it->pending.emplace(std::move(pending));
                 return sendCatalogue(*entry, *it, std::move(params));
             }
@@ -285,7 +291,7 @@ void ExtensionHost::Impl::deliverCatalogue(const CatalogueOwner *owner, quint64 
                 decoded.reset();
             } else if (step == Step::More) {
                 auto params = it->params;
-                params.insert(u"cursor"_s, decoded->next);
+                params["cursor"] = jsonqt::jstr(decoded->next);
                 it->pending.emplace(std::move(pending));
                 return sendCatalogue(*entry, *it, std::move(params));
             } else {
@@ -453,11 +459,11 @@ Async::RequestId ExtensionHost::Impl::requestCatalogue(CatalogueOwner &owner, co
     if (current == catalogue.end()) {
         bindCatalogueOwnerHook(owner);
         auto scope = wire->params;
-        scope.remove(u"refresh"_s);
+        scope.erase("refresh");
         current = catalogue.insert(&owner, {session, ++nextNavigation, &owner, owner.aliveToken(), wire->method, std::move(scope),
                                             {}, {}, {}, {}, {}, detail ? std::optional(detail->kind) : std::nullopt, {}});
     } else {
-        wire->params.insert(u"cursor"_s, current->wireCursor);
+        wire->params["cursor"] = jsonqt::jstr(current->wireCursor);
     }
     current->pending.emplace(CataloguePending{requestId, std::move(query), std::move(done), {}});
     sendCatalogue(*entry, *current, std::move(wire->params));
@@ -1445,7 +1451,7 @@ QString ExtensionHost::Impl::artworkAdmission(const ArtworkPending &pending)
 }
 
 void ExtensionHost::Impl::artworkWireRequest(Async::RequestId request, const ArtworkPending &pending, const QString &method,
-                        QJsonObject params)
+                        Json params)
 {
     auto *entry = find(pending.session.extension);
     entry->process->request(request, method, std::move(params), static_cast<int>(pending.permit->deadline.remainingTimeMs()),
@@ -1485,12 +1491,12 @@ void ExtensionHost::Impl::sendArtworkFetch(Async::RequestId id, ArtworkPending &
 {
     job.awaitingFetch = false;
     auto params = job.session.connection.toJson();
-    params.insert(u"ticket"_s, job.ticket);
+    params["ticket"] = jsonqt::jstr(job.ticket);
     if (!job.descriptor.ref.isEmpty()) {
-        params.insert(u"ref"_s, job.descriptor.ref);
+        params["ref"] = jsonqt::jstr(job.descriptor.ref);
     }
     if (!job.mediaItem.isEmpty()) {
-        params.insert(u"item"_s, job.mediaItem);
+        params["item"] = jsonqt::jstr(job.mediaItem);
     }
     int requestedTargetSide = 0;
     if (job.targetSide > 0) {
@@ -1502,12 +1508,12 @@ void ExtensionHost::Impl::sendArtworkFetch(Async::RequestId id, ArtworkPending &
     }
     job.requestedTargetSide = requestedTargetSide;
     if (requestedTargetSide > 0) {
-        params.insert(u"target_side"_s, requestedTargetSide);
+        params["target_side"] = requestedTargetSide;
     }
     artworkWireRequest(id, job, ExtensionArtwork::capability, std::move(params));
 }
 
-void ExtensionHost::Impl::artworkWireReply(Async::RequestId request, Async::Result<QJsonObject> reply)
+void ExtensionHost::Impl::artworkWireReply(Async::RequestId request, Async::Result<Json> reply)
 {
     auto it = artwork.find(request);
     if (it == artwork.end() || !it->done || it->permit->canceled) return;
@@ -1524,20 +1530,19 @@ void ExtensionHost::Impl::artworkWireReply(Async::RequestId request, Async::Resu
         return;
     }
     QString replyRef;
-    if (const auto refVal = reply.value->value(u"ref"_s); !refVal.isUndefined() && !refVal.isNull()) {
-        if (!refVal.isString()) {
+    if (const Json *refVal = jsonqt::findField(*reply.value, "ref"); refVal && !refVal->is_null()) {
+        if (!refVal->is_string()) {
             abandonArtwork(request, u"invalid_resource_reply"_s);
             return;
         }
-        replyRef = refVal.toString().trimmed();
+        replyRef = jsonqt::qstrVal(*refVal).trimmed();
         if (replyRef.size() > 512 || replyRef.toUtf8().size() > 512
             || replyRef.contains(QChar::Null) || replyRef.contains(u"://"_s)) {
             abandonArtwork(request, u"invalid_resource_reply"_s);
             return;
         }
     }
-    const auto provVal = reply.value->value(u"provisional"_s);
-    const bool replyProvisional = provVal.isBool() && provVal.toBool();
+    const bool replyProvisional = jsonqt::boolField(*reply.value, "provisional", false);
     const bool refChangedByExtension = !replyRef.isEmpty() && replyRef != pending.descriptor.ref;
     pending.replyResolvedRef = replyRef.isEmpty() ? pending.descriptor.ref : replyRef;
     pending.replyProvisional = replyProvisional;
@@ -1568,7 +1573,7 @@ void ExtensionHost::Impl::artworkWireReply(Async::RequestId request, Async::Resu
                 entry && entry->generation == job.session.processGeneration
                 && entry->process && entry->process->running()) {
                 auto params = job.session.connection.toJson();
-                params.insert(u"ticket"_s, job.ticket);
+                params["ticket"] = jsonqt::jstr(job.ticket);
                 entry->process->request(++nextRequest, u"resource.consumed"_s, std::move(params),
                                         ExtensionArtwork::deadlineMs, [](auto) {});
             }
@@ -1869,9 +1874,10 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
         return fail(QStringLiteral("stale_connection"));
     }
     const int clampedSide = std::clamp(targetTier > 0 ? targetTier : 256, 256, 1200);
-    const QString key = QString::fromUtf8(QJsonDocument(QJsonArray{
-        extensionId, conn.id, conn.generation, trimmedItem, artworkRef, sha256Hex, clampedSide,
-    }).toJson(QJsonDocument::Compact));
+    const QString key = jsonqt::toJsonQString(Json::array({
+        jsonqt::jstr(extensionId), jsonqt::jstr(conn.id), conn.generation, jsonqt::jstr(trimmedItem),
+        jsonqt::jstr(artworkRef), jsonqt::jstr(sha256Hex), clampedSide,
+    }));
     if (const auto activeIt = d->activeRawArtworkCallbacks.find(key); activeIt != d->activeRawArtworkCallbacks.end()) {
         const auto id = ++d->nextRequest;
         activeIt.value()->append({id, std::move(done)});
@@ -2033,9 +2039,10 @@ Async::RequestId ExtensionHost::requestAccountAvatarBytes(
     }
     const QString effectiveSha = !sha256Hex.isEmpty() ? sha256Hex : authorized->sha256Hex();
     const int clampedSide = std::clamp(targetTier > 0 ? targetTier : 128, 64, 512);
-    const QString key = QString::fromUtf8(QJsonDocument(QJsonArray{
-        QStringLiteral("account_avatar"), extensionId, conn.id, conn.generation, artworkRef, effectiveSha, clampedSide,
-    }).toJson(QJsonDocument::Compact));
+    const QString key = jsonqt::toJsonQString(Json::array({
+        "account_avatar", jsonqt::jstr(extensionId), jsonqt::jstr(conn.id), conn.generation,
+        jsonqt::jstr(artworkRef), jsonqt::jstr(effectiveSha), clampedSide,
+    }));
     if (const auto activeIt = d->activeRawArtworkCallbacks.find(key); activeIt != d->activeRawArtworkCallbacks.end()) {
         const auto id = ++d->nextRequest;
         activeIt.value()->append({id, std::move(done)});
@@ -2664,69 +2671,72 @@ ExtensionHost::checkedCatalogueAction(const ExtensionCatalogue::ActionSelection 
 
 
 
-void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
+void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection selection, Json input,
     ExtensionCatalogue::ActionReply reply)
 {
     const auto checked = checkedCatalogueAction(selection);
     if (!checked || !checked->invocation || !ExtensionCatalogue::Wire::validActionInput(*checked->invocation, input))
-        return reply({{u"error"_s, u"Catalogue action or input is unavailable."_s}});
+        return reply(Json{{"error", "Catalogue action or input is unavailable."}});
     const auto &ref = selection.subject;
-    QJsonObject binding{{u"action"_s, checked->component.target},
-                        {u"route_serial"_s, static_cast<qint64>(selection.serial)}};
-    if (!ref.key.isEmpty())
-        binding.insert(u"subject"_s, QJsonObject{{u"service"_s, ref.service}, {u"item"_s, ref.item}, {u"key"_s, ref.key}});
+    Json binding = {{"action", jsonqt::jstr(checked->component.target)},
+                    {"route_serial", static_cast<qint64>(selection.serial)}};
+    if (!ref.key.isEmpty()) {
+        binding["subject"] = Json{{"service", jsonqt::jstr(ref.service)},
+                                  {"item", jsonqt::jstr(ref.item)},
+                                  {"key", jsonqt::jstr(ref.key)}};
+    }
     auto params = selection.session.connection.toJson();
-    for (auto it = binding.begin(); it != binding.end(); ++it) params.insert(it.key(), it.value());
-    params.insert(u"input"_s, std::move(input));
-    params.insert(u"outcome"_s, checked->invocation->outcome);
+    for (auto it = binding.begin(); it != binding.end(); ++it) params[it.key()] = it.value();
+    params["input"] = std::move(input);
+    params["outcome"] = jsonqt::jstr(checked->invocation->outcome);
     const bool singlePlayable = checked->item.isDeliverable();
     d->request(selection.session.extension, u"actions.invoke"_s, params,
-        [this, selection, binding, expected = checked->invocation->outcome, singlePlayable, reply](Async::Result<QJsonObject> result) {
+        [this, selection, binding, expected = checked->invocation->outcome, singlePlayable, reply](Async::Result<Json> result) {
             if (!result.ok()) {
                 const bool authError = result.error.code == u"needs_sign_in"_s || result.error.code == u"auth_expired"_s;
                 if (authError && d->sameCatalogueActionContext(selection.route, selection.session, selection.serial, selection.detail))
-                    return reply({{u"error"_s, u"Sign-in required. Open Accounts and activity to connect or sign in."_s}});
+                    return reply(Json{{"error", "Sign-in required. Open Accounts and activity to connect or sign in."}});
                 if (!checkedCatalogueAction(selection))
-                    return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
-                return reply({{u"error"_s, u"Catalogue action did not complete."_s}});
+                    return reply(Json{{"error", "Catalogue action is stale or unavailable."}});
+                return reply(Json{{"error", "Catalogue action did not complete."}});
             }
             if (!checkedCatalogueAction(selection))
-                return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
+                return reply(Json{{"error", "Catalogue action is stale or unavailable."}});
             const auto &response = *result.value;
-            if (response.value(u"binding"_s).toObject() != binding || response.value(u"kind"_s) != expected)
-                return reply({{u"error"_s, u"Extension returned a mismatched catalogue action outcome."_s}});
+            const Json *respBinding = jsonqt::findField(response, "binding");
+            if (!respBinding || *respBinding != binding || jsonqt::qstr(response, "kind") != expected)
+                return reply(Json{{"error", "Extension returned a mismatched catalogue action outcome."}});
             if (expected == u"message"_s) {
-                const auto message = response.value(u"text"_s);
-                if (!message.isString() || message.toString().toUtf8().size() > 1024 || response.size() != 5)
-                    return reply({{u"error"_s, u"Extension returned an invalid catalogue action message."_s}});
-                return reply({{u"message"_s, plainText(message.toString())}});
+                const Json *message = jsonqt::findField(response, "text");
+                if (!message || !message->is_string() || message->get_ref<const std::string &>().size() > 1024 || response.size() != 5)
+                    return reply(Json{{"error", "Extension returned an invalid catalogue action message."}});
+                return reply(Json{{"message", jsonqt::jstr(plainText(jsonqt::qstrVal(*message)))}});
             }
-            if (response.contains(u"items"_s)) {
-                const auto rawItems = response.value(u"items"_s);
-                const auto items = rawItems.toArray();
-                const bool hasNext = response.contains(u"next"_s);
-                const bool hasDynamic = response.contains(u"is_dynamic"_s);
-                const auto kind = response.value(u"collection_kind"_s);
-                const qsizetype expectedSize = 5 + hasNext + hasDynamic + !kind.isUndefined();
-                const QString nextToken = hasNext ? response.value(u"next"_s).toString() : QString();
-                if (!validCollectionKind(kind) || response.size() != expectedSize || !rawItems.isArray() || items.isEmpty() || items.size() > 5000
-                    || (hasNext && (!response.value(u"next"_s).isString() || nextToken.isEmpty() || nextToken.toUtf8().size() > 256))
-                    || (hasDynamic && !response.value(u"is_dynamic"_s).isBool()))
-                    return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
-                for (const auto &entry : items) {
+            if (const Json *rawItems = jsonqt::findField(response, "items")) {
+                const Json *nextVal = jsonqt::findField(response, "next");
+                const Json *dynamicVal = jsonqt::findField(response, "is_dynamic");
+                const Json *kind = jsonqt::findField(response, "collection_kind");
+                const size_t expectedSize = 5u + (nextVal != nullptr) + (dynamicVal != nullptr) + (kind != nullptr);
+                const QString nextToken = nextVal ? jsonqt::qstrVal(*nextVal) : QString();
+                if (!validCollectionKind(kind) || response.size() != expectedSize || !rawItems->is_array()
+                    || rawItems->empty() || rawItems->size() > 5000
+                    || (nextVal && (!nextVal->is_string() || nextToken.isEmpty() || nextToken.toUtf8().size() > 256))
+                    || (dynamicVal && !dynamicVal->is_boolean()))
+                    return reply(Json{{"error", "Extension returned an invalid catalogue queue outcome."}});
+                for (const auto &entry : *rawItems) {
                     Track parsed;
-                    if (!entry.isObject() || !parseExtensionTrackObject(selection.session.extension, entry.toObject(), parsed))
-                        return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
+                    if (!entry.is_object() || !parseExtensionTrackObject(selection.session.extension, entry, parsed))
+                        return reply(Json{{"error", "Extension returned an invalid catalogue queue outcome."}});
                 }
-                QJsonObject out{{u"queue"_s, expected}, {u"items"_s, items}};
+                Json out = {{"queue", jsonqt::jstr(expected)}, {"items", *rawItems}};
                 appendCollectionKind(out, response);
-                if (hasNext) out.insert(u"next"_s, nextToken);
-                if (hasDynamic) out.insert(u"is_dynamic"_s, response.value(u"is_dynamic"_s).toBool());
+                if (nextVal) out["next"] = jsonqt::jstr(nextToken);
+                if (dynamicVal) out["is_dynamic"] = dynamicVal->get<bool>();
                 return reply(std::move(out));
             }
             if (response.size() != 4 || !singlePlayable)
-                return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
-            reply({{u"queue"_s, expected}});
+                return reply(Json{{"error", "Extension returned an invalid catalogue queue outcome."}});
+            reply(Json{{"queue", jsonqt::jstr(expected)}});
         });
 }
 
@@ -2793,77 +2803,79 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
 {
     using namespace ExtensionCatalogue;
     if (selection.items.size() != 1)
-        return reply({{u"error"_s, u"Select one item for this catalogue action."_s}});
+        return reply(Json{{"error", "Select one item for this catalogue action."}});
     const auto items = resolveDirectCatalogueItems(selection);
     auto *entry = d->find(selection.session.extension);
     if (!items || items->isEmpty() || !entry)
-        return reply({{u"error"_s, u"Catalogue item is stale or unavailable."_s}});
+        return reply(Json{{"error", "Catalogue item is stale or unavailable."}});
     const auto approval = readApproval(d->settings.setting(approvalKey(selection.session.extension)));
     const auto liveGrants = grantFor(entry->manifest, approval);
     if (!entry->manifest.status.granted.contains(u"actions"_s) || !liveGrants.contains(u"actions"_s))
-        return reply({{u"error"_s, u"Extension action capability is not granted."_s}});
+        return reply(Json{{"error", "Extension action capability is not granted."}});
     const auto &actions = entry->manifest.status.actions;
     const auto declared = std::ranges::find(actions, selection.action, &ExtensionAction::id);
     if (declared == actions.end() || !declared->catalogue)
-        return reply({{u"error"_s, u"Catalogue action is unavailable."_s}});
+        return reply(Json{{"error", "Catalogue action is unavailable."}});
 
     const auto &ref = selection.items.first().subject;
     const auto &subjectItem = items->first();
-    QJsonObject binding{{u"action"_s, declared->id},
-                        {u"route_serial"_s, static_cast<qint64>(selection.serial)},
-                        {u"subject"_s, QJsonObject{{u"service"_s, ref.service}, {u"item"_s, ref.item}, {u"key"_s, ref.key}}}};
+    Json binding = {{"action", jsonqt::jstr(declared->id)},
+                    {"route_serial", static_cast<qint64>(selection.serial)},
+                    {"subject", Json{{"service", jsonqt::jstr(ref.service)},
+                                     {"item", jsonqt::jstr(ref.item)},
+                                     {"key", jsonqt::jstr(ref.key)}}}};
     auto params = selection.session.connection.toJson();
-    for (auto it = binding.begin(); it != binding.end(); ++it) params.insert(it.key(), it.value());
-    params.insert(u"input"_s, QJsonObject{});
-    params.insert(u"outcome"_s, declared->catalogue->outcome);
+    for (auto it = binding.begin(); it != binding.end(); ++it) params[it.key()] = it.value();
+    params["input"] = Json::object();
+    params["outcome"] = jsonqt::jstr(declared->catalogue->outcome);
     const bool singlePlayable = subjectItem.isDeliverable();
     d->request(selection.session.extension, u"actions.invoke"_s, params,
-        [this, selection, binding, expected = declared->catalogue->outcome, singlePlayable, reply](Async::Result<QJsonObject> result) {
+        [this, selection, binding, expected = declared->catalogue->outcome, singlePlayable, reply](Async::Result<Json> result) {
             if (!result.ok()) {
                 const bool authError = result.error.code == u"needs_sign_in"_s || result.error.code == u"auth_expired"_s;
                 if (authError && d->sameCatalogueActionContext(selection.route, selection.session, selection.serial, selection.detail))
-                    return reply({{u"error"_s, u"Sign-in required. Open Accounts and activity to connect or sign in."_s}});
+                    return reply(Json{{"error", "Sign-in required. Open Accounts and activity to connect or sign in."}});
                 if (!resolveDirectCatalogueItems(selection))
-                    return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
-                return reply({{u"error"_s, u"Catalogue action did not complete."_s}});
+                    return reply(Json{{"error", "Catalogue action is stale or unavailable."}});
+                return reply(Json{{"error", "Catalogue action did not complete."}});
             }
             if (!resolveDirectCatalogueItems(selection))
-                return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
+                return reply(Json{{"error", "Catalogue action is stale or unavailable."}});
             const auto &response = *result.value;
-            if (response.value(u"binding"_s).toObject() != binding || response.value(u"kind"_s) != expected)
-                return reply({{u"error"_s, u"Extension returned a mismatched catalogue action outcome."_s}});
+            const Json *respBinding = jsonqt::findField(response, "binding");
+            if (!respBinding || *respBinding != binding || jsonqt::qstr(response, "kind") != expected)
+                return reply(Json{{"error", "Extension returned a mismatched catalogue action outcome."}});
             if (expected == u"message"_s) {
-                const auto message = response.value(u"text"_s);
-                if (!message.isString() || message.toString().toUtf8().size() > 1024 || response.size() != 5)
-                    return reply({{u"error"_s, u"Extension returned an invalid catalogue action message."_s}});
-                return reply({{u"message"_s, plainText(message.toString())}});
+                const Json *message = jsonqt::findField(response, "text");
+                if (!message || !message->is_string() || message->get_ref<const std::string &>().size() > 1024 || response.size() != 5)
+                    return reply(Json{{"error", "Extension returned an invalid catalogue action message."}});
+                return reply(Json{{"message", jsonqt::jstr(plainText(jsonqt::qstrVal(*message)))}});
             }
-            if (response.contains(u"items"_s)) {
-                const auto rawItems = response.value(u"items"_s);
-                const auto rawArray = rawItems.toArray();
-                const bool hasNext = response.contains(u"next"_s);
-                const bool hasDynamic = response.contains(u"is_dynamic"_s);
-                const auto kind = response.value(u"collection_kind"_s);
-                const qsizetype expectedSize = 5 + hasNext + hasDynamic + !kind.isUndefined();
-                const QString nextToken = hasNext ? response.value(u"next"_s).toString() : QString();
-                if (!validCollectionKind(kind) || response.size() != expectedSize || !rawItems.isArray() || rawArray.isEmpty() || rawArray.size() > 5000
-                    || (hasNext && (!response.value(u"next"_s).isString() || nextToken.isEmpty() || nextToken.toUtf8().size() > 256))
-                    || (hasDynamic && !response.value(u"is_dynamic"_s).isBool()))
-                    return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
-                for (const auto &entryObj : rawArray) {
+            if (const Json *rawItems = jsonqt::findField(response, "items")) {
+                const Json *nextVal = jsonqt::findField(response, "next");
+                const Json *dynamicVal = jsonqt::findField(response, "is_dynamic");
+                const Json *kind = jsonqt::findField(response, "collection_kind");
+                const size_t expectedSize = 5u + (nextVal != nullptr) + (dynamicVal != nullptr) + (kind != nullptr);
+                const QString nextToken = nextVal ? jsonqt::qstrVal(*nextVal) : QString();
+                if (!validCollectionKind(kind) || response.size() != expectedSize || !rawItems->is_array()
+                    || rawItems->empty() || rawItems->size() > 5000
+                    || (nextVal && (!nextVal->is_string() || nextToken.isEmpty() || nextToken.toUtf8().size() > 256))
+                    || (dynamicVal && !dynamicVal->is_boolean()))
+                    return reply(Json{{"error", "Extension returned an invalid catalogue queue outcome."}});
+                for (const auto &entryObj : *rawItems) {
                     Track parsed;
-                    if (!entryObj.isObject() || !parseExtensionTrackObject(selection.session.extension, entryObj.toObject(), parsed))
-                        return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
+                    if (!entryObj.is_object() || !parseExtensionTrackObject(selection.session.extension, entryObj, parsed))
+                        return reply(Json{{"error", "Extension returned an invalid catalogue queue outcome."}});
                 }
-                QJsonObject out{{u"queue"_s, expected}, {u"items"_s, rawArray}};
+                Json out = {{"queue", jsonqt::jstr(expected)}, {"items", *rawItems}};
                 appendCollectionKind(out, response);
-                if (hasNext) out.insert(u"next"_s, nextToken);
-                if (hasDynamic) out.insert(u"is_dynamic"_s, response.value(u"is_dynamic"_s).toBool());
+                if (nextVal) out["next"] = jsonqt::jstr(nextToken);
+                if (dynamicVal) out["is_dynamic"] = dynamicVal->get<bool>();
                 return reply(std::move(out));
             }
             if (response.size() != 4 || !singlePlayable)
-                return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
-            reply({{u"queue"_s, expected}});
+                return reply(Json{{"error", "Extension returned an invalid catalogue queue outcome."}});
+            reply(Json{{"queue", jsonqt::jstr(expected)}});
         });
 }
 
@@ -2914,7 +2926,7 @@ ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(Catalogue
                                                                        const ExtensionCatalogue::Reference &detailRef,
                                                                        ExtensionCatalogue::SubjectKind detailKind,
                                                                        int limit, const QString &wireCursor,
-                                                                       const QJsonObject &outcome)
+                                                                       const Json &outcome)
 {
     using namespace ExtensionCatalogue;
     Q_ASSERT(std::this_thread::get_id() == d->ownerThread);
@@ -2927,10 +2939,10 @@ ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(Catalogue
     d->bindCatalogueOwnerHook(newOwner);
     Wire::Pagination pagination;
     pagination.cursors.insert(wireCursor);
-    if (outcome.value(u"collection_kind"_s) == u"finite"_s && !outcome.value(u"is_dynamic"_s).toBool()
-        && outcome.value(u"next"_s) == wireCursor) {
+    if (jsonqt::qstr(outcome, "collection_kind") == u"finite"_s && !jsonqt::boolField(outcome, "is_dynamic", false)
+        && jsonqt::qstr(outcome, "next") == wireCursor) {
         if (const auto playable = serviceRouting()->playableServiceItem(session.extension))
-            pagination.seedQueue(outcome.value(u"items"_s).toArray(), *playable);
+            pagination.seedQueue(jsonqt::fieldArray(outcome, "items"), *playable);
     }
     d->catalogue.insert(&newOwner, {session, ++d->nextNavigation, &newOwner, newOwner.aliveToken(),
                                     std::move(wire->method), std::move(wire->params), seeded, wireCursor, {}, {},

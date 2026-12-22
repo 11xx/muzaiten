@@ -102,11 +102,11 @@ QString AppCore::queuePlayCollectionsMode() const
     return mode == QLatin1String("append") ? QStringLiteral("append") : QStringLiteral("replace");
 }
 
-QJsonObject AppCore::queuePlayConfigJson() const
+muzaiten::native::Json AppCore::queuePlayConfigJson() const
 {
-    return {
-        {QStringLiteral("items"), queuePlayItemsMode()},
-        {QStringLiteral("collections"), queuePlayCollectionsMode()},
+    return muzaiten::native::Json{
+        {"items", muzaiten::jsonqt::jstr(queuePlayItemsMode())},
+        {"collections", muzaiten::jsonqt::jstr(queuePlayCollectionsMode())},
     };
 }
 
@@ -131,17 +131,19 @@ AppCore::QueuePlacement AppCore::resolvePlayPlacement(PlayItemClass itemClass, P
     return singleTrack ? QueuePlacement::Play : QueuePlacement::Append;
 }
 
-void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
-    std::function<void(QJsonObject)> reply, PlayIntent intent)
+void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selection, muzaiten::native::Json input,
+    std::function<void(muzaiten::native::Json)> reply, PlayIntent intent)
 {
     using namespace ExtensionCatalogue;
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
     using enum Component::Action;
-    const auto reject = [reply](const QString &message) { reply({{QStringLiteral("error"), message}}); };
+    const auto reject = [reply](const QString &message) { reply(Json{{"error", jsonqt::jstr(message)}}); };
     const auto checked = m_extensions->checkedCatalogueAction(selection);
     if (m_shutdownStarted || !checked) return reject(QStringLiteral("Catalogue action is stale or unavailable."));
-    if (const auto error = queuePrecondition({{QStringLiteral("revision"), static_cast<qint64>(selection.revision)}});
+    if (const auto error = queuePrecondition(Json{{"revision", static_cast<int64_t>(selection.revision)}});
         !error.isEmpty()) return reject(error);
-    if (checked->component.action != Invoke && !input.isEmpty())
+    if (checked->component.action != Invoke && input.is_object() && !input.empty())
         return reject(QStringLiteral("Unexpected catalogue action input."));
     if (checked->component.action == Rate || checked->component.action == Prefer) {
         if (!m_selectedHistory || !checked->item.isTrackLike() || checked->item.isBatchWrapper())
@@ -186,7 +188,7 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                 clearDynamicQueueContinuation();
             }
         }
-        receipt.insert(QStringLiteral("status"), ipcStatus());
+        receipt["status"] = ipcStatus();
         reply(receipt);
     };
 
@@ -212,72 +214,71 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
             [this, submitTracks, enqueue, reply, isStartRadio, isPlayCollection, actionSession, subjectRef, subjectKind,
              subjectArtwork, publicArt, intent,
              revision = m_player->queueRevision(), playing = m_player->currentOccurrenceId(),
-             extId = actionSession.extension, connId = actionSession.connection.id](QJsonObject result) {
+             extId = actionSession.extension, connId = actionSession.connection.id](Json result) {
                 if (isStartRadio && (m_shutdownStarted || revision != m_player->queueRevision()
                     || playing != m_player->currentOccurrenceId()))
-                    return reply({{QStringLiteral("error"), QStringLiteral("Queue changed before radio started.")}});
-                const auto queue = result.value(QStringLiteral("queue"));
+                    return reply(Json{{"error", "Queue changed before radio started."}});
+                const QString queue = jsonqt::qstr(result, "queue");
                 const bool isEnqueue = queue == QLatin1String("enqueue");
                 const bool isPlayNext = queue == QLatin1String("play-next");
                 const bool isPlayNow = queue == QLatin1String("play-now");
                 if (!isEnqueue && !isPlayNext && !isPlayNow) return reply(std::move(result));
-                const auto rawItems = result.value(QStringLiteral("items")).toArray();
-                if (rawItems.isEmpty()) {
+                const auto rawItems = jsonqt::fieldArray(result, "items");
+                if (rawItems.empty()) {
                     if (isEnqueue) return enqueue(QueuePlacement::Append, false);
                     if (isPlayNext) return enqueue(QueuePlacement::Next, false);
                     const auto itemClass = classifyCataloguePlayItemClass(
                         subjectKind,
-                        result.value(QStringLiteral("collection_kind")).toString(),
-                        result.value(QStringLiteral("is_dynamic")).toBool());
+                        jsonqt::qstr(result, "collection_kind"),
+                        jsonqt::boolField(result, "is_dynamic"));
                     const auto placement = isStartRadio
                         ? QueuePlacement::Replace
                         : resolvePlayPlacement(itemClass, intent, itemClass == PlayItemClass::Item);
                     return enqueue(placement, true);
                 }
                 QVector<Track> tracks;
-                tracks.reserve(rawItems.size());
+                tracks.reserve(static_cast<qsizetype>(rawItems.size()));
                 const auto actionRouting = serviceRouting();
-                for (const auto &entry : rawItems) {
-                    const auto obj = entry.toObject();
-                    const QString itemKey = obj.value(QStringLiteral("item")).toString();
+                for (const auto &obj : rawItems) {
+                    if (!obj.is_object()) continue;
+                    const QString itemKey = jsonqt::qstr(obj, "item");
                     Track track;
-                    track.title = obj.value(QStringLiteral("title")).toString().trimmed();
+                    track.title = jsonqt::qstr(obj, "title").trimmed();
                     if (itemKey.isEmpty() || track.title.isEmpty()) continue;
                     track.path = MediaRef{extId, itemKey}.toUri();
-                    const QString itemScope = obj.value(QStringLiteral("scope")).toString().trimmed();
-                    const QString itemService = obj.value(QStringLiteral("service")).toString().trimmed();
-                    const QString itemListing = obj.value(QStringLiteral("listing")).toString().trimmed();
+                    const QString itemScope = jsonqt::qstr(obj, "scope").trimmed();
+                    const QString itemService = jsonqt::qstr(obj, "service").trimmed();
+                    const QString itemListing = jsonqt::qstr(obj, "listing").trimmed();
                     if (!itemListing.isEmpty()) track.extensionListingId = itemListing;
                     applyEffectiveActionItemScope(track, actionRouting.get(), extId, connId,
                                                   itemScope, itemService, itemKey, itemListing);
-                    track.artistName = obj.value(QStringLiteral("artist")).toString().trimmed();
-                    track.albumArtistName = obj.value(QStringLiteral("album_artist")).toString().trimmed();
-                    track.albumTitle = obj.value(QStringLiteral("album")).toString().trimmed();
-                    track.date = obj.value(QStringLiteral("date")).toString().trimmed();
-                    track.codec = obj.value(QStringLiteral("codec")).toString().trimmed();
-                    track.durationMs = std::max<qint64>(0, obj.value(QStringLiteral("duration_ms")).toInteger());
-                    track.trackNumber = std::max(0, obj.value(QStringLiteral("track_number")).toInt());
-                    track.discNumber = std::max(0, obj.value(QStringLiteral("disc_number")).toInt());
-                    track.sampleRateHz = std::max(0, obj.value(QStringLiteral("sample_rate_hz")).toInt());
-                    track.bitDepth = std::max(0, obj.value(QStringLiteral("bit_depth")).toInt());
-                    track.channels = std::max(0, obj.value(QStringLiteral("channels")).toInt());
-                    const QString likeStatus = obj.value(QStringLiteral("like_status")).toString().trimmed().toLower();
+                    track.artistName = jsonqt::qstr(obj, "artist").trimmed();
+                    track.albumArtistName = jsonqt::qstr(obj, "album_artist").trimmed();
+                    track.albumTitle = jsonqt::qstr(obj, "album").trimmed();
+                    track.date = jsonqt::qstr(obj, "date").trimmed();
+                    track.codec = jsonqt::qstr(obj, "codec").trimmed();
+                    track.durationMs = std::max<qint64>(0, jsonqt::int64Field(obj, "duration_ms"));
+                    track.trackNumber = std::max(0, jsonqt::intField(obj, "track_number"));
+                    track.discNumber = std::max(0, jsonqt::intField(obj, "disc_number"));
+                    track.sampleRateHz = std::max(0, jsonqt::intField(obj, "sample_rate_hz"));
+                    track.bitDepth = std::max(0, jsonqt::intField(obj, "bit_depth"));
+                    track.channels = std::max(0, jsonqt::intField(obj, "channels"));
+                    const QString likeStatus = jsonqt::qstr(obj, "like_status").trimmed().toLower();
                     if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
                         || likeStatus == QLatin1String("indifferent")) {
                         track.extensionLikeStatus = likeStatus;
                     }
-                    track.extensionAlbumKey = obj.value(QStringLiteral("album_key")).toString().trimmed();
-                    track.extensionArtistKey = obj.value(QStringLiteral("artist_key")).toString().trimmed();
-                    const QString isrc = obj.value(QStringLiteral("isrc")).toString().trimmed();
+                    track.extensionAlbumKey = jsonqt::qstr(obj, "album_key").trimmed();
+                    track.extensionArtistKey = jsonqt::qstr(obj, "artist_key").trimmed();
+                    const QString isrc = jsonqt::qstr(obj, "isrc").trimmed();
                     if (!isrc.isEmpty() && isrc.size() <= 32 && !isrc.contains(QLatin1String("://")))
                         track.isrc = isrc;
-                    if (const auto art = obj.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
-                        track.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
-                        track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
-                        track.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
-                        track.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
-                        track.extensionArtworkProvisional = art.value(QStringLiteral("provisional")).isBool()
-                            && art.value(QStringLiteral("provisional")).toBool();
+                    if (const auto art = jsonqt::fieldObject(obj, "artwork"); !art.empty()) {
+                        track.extensionArtworkRef = jsonqt::qstr(art, "ref");
+                        track.extensionArtworkSha256 = jsonqt::qstr(art, "sha256");
+                        track.extensionArtworkWidth = std::max(0, jsonqt::intField(art, "w"));
+                        track.extensionArtworkHeight = std::max(0, jsonqt::intField(art, "h"));
+                        track.extensionArtworkProvisional = jsonqt::boolField(art, "provisional");
                     }
                     if (isPlayCollection && subjectKind == SubjectKind::Release && subjectArtwork) {
                         applyReleaseArtwork(track, subjectRef.key, publicArt, *subjectArtwork);
@@ -293,18 +294,18 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                     } else {
                         const auto itemClass = classifyCataloguePlayItemClass(
                             subjectKind,
-                            result.value(QStringLiteral("collection_kind")).toString(),
-                            result.value(QStringLiteral("is_dynamic")).toBool());
+                            jsonqt::qstr(result, "collection_kind"),
+                            jsonqt::boolField(result, "is_dynamic"));
                         placement = resolvePlayPlacement(itemClass, intent,
                                                          tracks.size() == 1 && itemClass == PlayItemClass::Item);
                     }
                 }
                 std::optional<DynamicQueueContinuation> cont;
-                const QString nextWire = result.value(QStringLiteral("next")).toString();
+                const QString nextWire = jsonqt::qstr(result, "next");
                 if (placement == QueuePlacement::Replace && !nextWire.isEmpty() && !subjectRef.key.isEmpty()) {
                     const auto seeded = m_extensions->seedDetailContinuationCursor(
                         m_dynamicQueueOwner, actionSession, subjectRef, subjectKind, 50, nextWire,
-                        isStartRadio ? QJsonObject{} : result);
+                        isStartRadio ? Json::object() : result);
                     if (!seeded.isNull()) {
                         DynamicQueueContinuation c;
                         c.extensionId = extId;
@@ -313,9 +314,9 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                         c.detailKind = subjectKind;
                         c.nextCursor = seeded;
                         c.limit = 50;
-                        c.kind = isStartRadio || result.value(QStringLiteral("is_dynamic")).toBool()
+                        c.kind = isStartRadio || jsonqt::boolField(result, "is_dynamic")
                             ? QStringLiteral("generated")
-                            : result.value(QStringLiteral("collection_kind")).toString(QStringLiteral("unknown"));
+                            : jsonqt::qstr(result, "collection_kind", QStringLiteral("unknown"));
                         cont = std::move(c);
                     }
                 }
@@ -340,10 +341,12 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
 }
 
 void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelection selection,
-    std::function<void(QJsonObject)> reply, QString observedRevision, PlayIntent intent)
+    std::function<void(muzaiten::native::Json)> reply, QString observedRevision, PlayIntent intent)
 {
     using namespace ExtensionCatalogue;
-    const auto reject = [reply](const QString &message) { reply({{QStringLiteral("error"), message}}); };
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
+    const auto reject = [reply](const QString &message) { reply(Json{{"error", jsonqt::jstr(message)}}); };
     if (m_shutdownStarted || !m_extensions) return reject(QStringLiteral("Catalogue runtime is unavailable."));
 
     const auto directRouting = serviceRouting();
@@ -355,7 +358,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                                                     bool play = false,
                                                     int startIndex = 0,
                                                     std::optional<DynamicQueueContinuation> continuation = {},
-                                                    const QJsonObject &observed = {}, const QStringList &keys = {},
+                                                    const Json &observed = Json::object(), const QStringList &keys = {},
                                                     const QVector<qsizetype> &sourceRows = {}) {
         if (m_shutdownStarted) return reject(QStringLiteral("Runtime is shutting down."));
         if (tracks.isEmpty()) return reject(QStringLiteral("Selected items have no playable source."));
@@ -367,7 +370,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
         }
         muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, placement == QueuePlacement::Replace && continuation.has_value());
         auto receipt = submitQueueTracks(tracks, placement, play, startIndex);
-        if (placement == QueuePlacement::Replace && !observed.isEmpty()) {
+        if (placement == QueuePlacement::Replace && observed.is_object() && !observed.empty()) {
             m_queueSession->linkObserved(observed, keys, sourceRows);
         }
         m_queueSession->setPlaylistMirrorSuppressed(false);
@@ -378,7 +381,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                 clearDynamicQueueContinuation();
             }
         }
-        receipt.insert(QStringLiteral("status"), ipcStatus());
+        receipt["status"] = ipcStatus();
         reply(receipt);
     };
 
@@ -438,24 +441,24 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                 cont = std::move(c);
             }
         }
-        QJsonObject observed;
+        Json observed = Json::object();
         if (placement == QueuePlacement::Replace && selection.detail && !observedRevision.isEmpty() && selection.continuationDetailRef
             && selection.continuationDetailKind == SubjectKind::Playlist) {
             const auto &ref = *selection.continuationDetailRef;
             const auto provider = ObservedPlayback::activeProvider(*directRouting, selection.session.extension);
             if (provider && provider->activeConnectionId == selection.session.connection.id)
                 observed = ObservedPlaylists(m_stores.profile()).lookup(ref.service, provider->activeAccountId, ref.key);
-            if (observed.value(QStringLiteral("extension")).toString() != selection.session.extension
-                || observed.value(QStringLiteral("latest_observation")) != observedRevision)
-                observed = {};
-            if (cont && !observed.isEmpty() && cont->kind != QLatin1String("generated")) {
-                cont->observedId = observed.value(QStringLiteral("id")).toString();
+            if (jsonqt::qstr(observed, "extension") != selection.session.extension
+                || jsonqt::qstr(observed, "latest_observation") != observedRevision)
+                observed = Json::object();
+            if (cont && !observed.empty() && cont->kind != QLatin1String("generated")) {
+                cont->observedId = jsonqt::qstr(observed, "id");
                 cont->observedRevision = observedRevision;
                 cont->observedSession = selection.session;
             }
             // A row coordinate proves identity only in the selected source revision.
-            if (observed.value(QStringLiteral("revision")) != observedRevision && occurrenceKeys.contains(QString{}))
-                observed = {};
+            if (jsonqt::qstr(observed, "revision") != observedRevision && occurrenceKeys.contains(QString{}))
+                observed = Json::object();
         }
         submitTracks(std::move(tracks), placement, isPlayNow, mappedStart, std::move(cont), observed, occurrenceKeys, sourceRows);
         return;
@@ -490,61 +493,60 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
         [this, submitTracks, reply, isStartRadio, isPlayCollection, session, subjectRef, subjectKind,
          subjectArtwork, publicArt, intent,
          revision = m_player->queueRevision(), playing = m_player->currentOccurrenceId(),
-         extId = session.extension, connId = session.connection.id](QJsonObject result) {
+         extId = session.extension, connId = session.connection.id](Json result) {
             if (isStartRadio && (m_shutdownStarted || revision != m_player->queueRevision()
                 || playing != m_player->currentOccurrenceId()))
-                return reply({{QStringLiteral("error"), QStringLiteral("Queue changed before radio started.")}});
-            const auto queue = result.value(QStringLiteral("queue"));
+                return reply(Json{{"error", "Queue changed before radio started."}});
+            const QString queue = jsonqt::qstr(result, "queue");
             const bool isEnqueue = queue == QLatin1String("enqueue");
             const bool isPlayNext = queue == QLatin1String("play-next");
             const bool isPlayNow = queue == QLatin1String("play-now");
             if (!isEnqueue && !isPlayNext && !isPlayNow) return reply(std::move(result));
-            const auto rawItems = result.value(QStringLiteral("items")).toArray();
-            if (rawItems.isEmpty()) return reply({{QStringLiteral("error"), QStringLiteral("Extension returned no playable tracks.")}});
+            const auto rawItems = jsonqt::fieldArray(result, "items");
+            if (rawItems.empty()) return reply(Json{{"error", "Extension returned no playable tracks."}});
             QVector<Track> tracks;
-            tracks.reserve(rawItems.size());
+            tracks.reserve(static_cast<qsizetype>(rawItems.size()));
             const auto actionRouting = serviceRouting();
-            for (const auto &entry : rawItems) {
-                const auto obj = entry.toObject();
-                const QString itemKey = obj.value(QStringLiteral("item")).toString();
+            for (const auto &obj : rawItems) {
+                if (!obj.is_object()) continue;
+                const QString itemKey = jsonqt::qstr(obj, "item");
                 Track track;
-                track.title = obj.value(QStringLiteral("title")).toString().trimmed();
+                track.title = jsonqt::qstr(obj, "title").trimmed();
                 if (itemKey.isEmpty() || track.title.isEmpty()) continue;
                 track.path = MediaRef{extId, itemKey}.toUri();
-                const QString itemScope = obj.value(QStringLiteral("scope")).toString().trimmed();
-                const QString itemService = obj.value(QStringLiteral("service")).toString().trimmed();
-                const QString itemListing = obj.value(QStringLiteral("listing")).toString().trimmed();
+                const QString itemScope = jsonqt::qstr(obj, "scope").trimmed();
+                const QString itemService = jsonqt::qstr(obj, "service").trimmed();
+                const QString itemListing = jsonqt::qstr(obj, "listing").trimmed();
                 if (!itemListing.isEmpty()) track.extensionListingId = itemListing;
                 applyEffectiveActionItemScope(track, actionRouting.get(), extId, connId,
                                               itemScope, itemService, itemKey, itemListing);
-                track.artistName = obj.value(QStringLiteral("artist")).toString().trimmed();
-                track.albumArtistName = obj.value(QStringLiteral("album_artist")).toString().trimmed();
-                track.albumTitle = obj.value(QStringLiteral("album")).toString().trimmed();
-                track.date = obj.value(QStringLiteral("date")).toString().trimmed();
-                track.codec = obj.value(QStringLiteral("codec")).toString().trimmed();
-                track.durationMs = std::max<qint64>(0, obj.value(QStringLiteral("duration_ms")).toInteger());
-                track.trackNumber = std::max(0, obj.value(QStringLiteral("track_number")).toInt());
-                track.discNumber = std::max(0, obj.value(QStringLiteral("disc_number")).toInt());
-                track.sampleRateHz = std::max(0, obj.value(QStringLiteral("sample_rate_hz")).toInt());
-                track.bitDepth = std::max(0, obj.value(QStringLiteral("bit_depth")).toInt());
-                track.channels = std::max(0, obj.value(QStringLiteral("channels")).toInt());
-                const QString likeStatus = obj.value(QStringLiteral("like_status")).toString().trimmed().toLower();
+                track.artistName = jsonqt::qstr(obj, "artist").trimmed();
+                track.albumArtistName = jsonqt::qstr(obj, "album_artist").trimmed();
+                track.albumTitle = jsonqt::qstr(obj, "album").trimmed();
+                track.date = jsonqt::qstr(obj, "date").trimmed();
+                track.codec = jsonqt::qstr(obj, "codec").trimmed();
+                track.durationMs = std::max<qint64>(0, jsonqt::int64Field(obj, "duration_ms"));
+                track.trackNumber = std::max(0, jsonqt::intField(obj, "track_number"));
+                track.discNumber = std::max(0, jsonqt::intField(obj, "disc_number"));
+                track.sampleRateHz = std::max(0, jsonqt::intField(obj, "sample_rate_hz"));
+                track.bitDepth = std::max(0, jsonqt::intField(obj, "bit_depth"));
+                track.channels = std::max(0, jsonqt::intField(obj, "channels"));
+                const QString likeStatus = jsonqt::qstr(obj, "like_status").trimmed().toLower();
                 if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
                     || likeStatus == QLatin1String("indifferent")) {
                     track.extensionLikeStatus = likeStatus;
                 }
-                track.extensionAlbumKey = obj.value(QStringLiteral("album_key")).toString().trimmed();
-                track.extensionArtistKey = obj.value(QStringLiteral("artist_key")).toString().trimmed();
-                const QString isrc = obj.value(QStringLiteral("isrc")).toString().trimmed();
+                track.extensionAlbumKey = jsonqt::qstr(obj, "album_key").trimmed();
+                track.extensionArtistKey = jsonqt::qstr(obj, "artist_key").trimmed();
+                const QString isrc = jsonqt::qstr(obj, "isrc").trimmed();
                 if (!isrc.isEmpty() && isrc.size() <= 32 && !isrc.contains(QLatin1String("://")))
                     track.isrc = isrc;
-                if (const auto art = obj.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
-                    track.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
-                    track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
-                    track.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
-                    track.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
-                    track.extensionArtworkProvisional = art.value(QStringLiteral("provisional")).isBool()
-                        && art.value(QStringLiteral("provisional")).toBool();
+                if (const auto art = jsonqt::fieldObject(obj, "artwork"); !art.empty()) {
+                    track.extensionArtworkRef = jsonqt::qstr(art, "ref");
+                    track.extensionArtworkSha256 = jsonqt::qstr(art, "sha256");
+                    track.extensionArtworkWidth = std::max(0, jsonqt::intField(art, "w"));
+                    track.extensionArtworkHeight = std::max(0, jsonqt::intField(art, "h"));
+                    track.extensionArtworkProvisional = jsonqt::boolField(art, "provisional");
                 }
                 if (isPlayCollection && subjectKind == SubjectKind::Release && subjectArtwork) {
                     applyReleaseArtwork(track, subjectRef.key, publicArt, *subjectArtwork);
@@ -560,18 +562,18 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                 } else {
                     const auto itemClass = classifyCataloguePlayItemClass(
                         subjectKind,
-                        result.value(QStringLiteral("collection_kind")).toString(),
-                        result.value(QStringLiteral("is_dynamic")).toBool());
+                        jsonqt::qstr(result, "collection_kind"),
+                        jsonqt::boolField(result, "is_dynamic"));
                     placement = resolvePlayPlacement(itemClass, intent,
                                                      tracks.size() == 1 && itemClass == PlayItemClass::Item);
                 }
             }
             std::optional<DynamicQueueContinuation> cont;
-            const QString nextWire = result.value(QStringLiteral("next")).toString();
+            const QString nextWire = jsonqt::qstr(result, "next");
             if (placement == QueuePlacement::Replace && !nextWire.isEmpty() && !subjectRef.key.isEmpty()) {
                 const auto seeded = m_extensions->seedDetailContinuationCursor(
                     m_dynamicQueueOwner, session, subjectRef, subjectKind, 50, nextWire,
-                    isStartRadio ? QJsonObject{} : result);
+                    isStartRadio ? Json::object() : result);
                 if (!seeded.isNull()) {
                     DynamicQueueContinuation c;
                     c.extensionId = extId;
@@ -580,9 +582,9 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                     c.detailKind = subjectKind;
                     c.nextCursor = seeded;
                     c.limit = 50;
-                    c.kind = isStartRadio || result.value(QStringLiteral("is_dynamic")).toBool()
+                    c.kind = isStartRadio || jsonqt::boolField(result, "is_dynamic")
                         ? QStringLiteral("generated")
-                        : result.value(QStringLiteral("collection_kind")).toString(QStringLiteral("unknown"));
+                        : jsonqt::qstr(result, "collection_kind", QStringLiteral("unknown"));
                     cont = std::move(c);
                 }
             }
@@ -1297,6 +1299,8 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
 
 void AppCore::loadExtensionMetadataCache()
 {
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
     const QString cacheDir = !m_stores.profile().cache.isEmpty()
         ? m_stores.profile().cache
         : parentDirPath(m_stores.artwork());
@@ -1304,64 +1308,68 @@ void AppCore::loadExtensionMetadataCache()
     const auto raw = muzaiten::native::readFile(
         std::filesystem::path(joinPath(cacheDir, QStringLiteral("extension-metadata-v1.json")).toStdString()));
     if (!raw) return;
-    const QJsonDocument doc = QJsonDocument::fromJson(
+    const auto parsedRoot = jsonqt::parseJsonObject(
         QByteArray(reinterpret_cast<const char *>(raw->data()), static_cast<qsizetype>(raw->size())));
-    if (!doc.isObject()) return;
-    const QJsonObject root = doc.object();
-    const int version = root.value(QStringLiteral("version")).toInt();
+    if (!parsedRoot) return;
+    const Json &root = *parsedRoot;
+    const int version = jsonqt::intField(root, "version");
     if (version != 2 && version != 3) return;
-    const QJsonObject tracksObj = root.value(QStringLiteral("tracks")).toObject();
-    for (auto it = tracksObj.cbegin(); it != tracksObj.cend(); ++it) {
-        const QJsonObject o = it.value().toObject();
+    const Json tracksObj = jsonqt::fieldObject(root, "tracks");
+    for (auto it = tracksObj.begin(); it != tracksObj.end(); ++it) {
+        if (!it.value().is_object()) continue;
+        const Json &o = it.value();
         CachedExtensionTrackMeta m;
-        m.title = o.value(QStringLiteral("title")).toString();
-        m.artist = o.value(QStringLiteral("artist")).toString();
-        m.album = o.value(QStringLiteral("album")).toString();
-        m.date = o.value(QStringLiteral("date")).toString();
-        m.durationMs = o.value(QStringLiteral("durationMs")).toInteger();
-        m.trackNumber = o.value(QStringLiteral("trackNumber")).toInt();
-        m.discNumber = o.value(QStringLiteral("discNumber")).toInt();
-        m.albumKey = o.value(QStringLiteral("albumKey")).toString();
-        m.artistKey = o.value(QStringLiteral("artistKey")).toString();
+        m.title = jsonqt::qstr(o, "title");
+        m.artist = jsonqt::qstr(o, "artist");
+        m.album = jsonqt::qstr(o, "album");
+        m.date = jsonqt::qstr(o, "date");
+        m.durationMs = jsonqt::int64Field(o, "durationMs");
+        m.trackNumber = jsonqt::intField(o, "trackNumber");
+        m.discNumber = jsonqt::intField(o, "discNumber");
+        m.albumKey = jsonqt::qstr(o, "albumKey");
+        m.artistKey = jsonqt::qstr(o, "artistKey");
         // Version 2 artwork hints lack subject-scoped digest provenance.
         if (version == 3) {
-            m.artworkRef = o.value(QStringLiteral("artworkRef")).toString();
-            m.artworkSha256 = o.value(QStringLiteral("artworkSha256")).toString();
-            m.artworkWidth = o.value(QStringLiteral("artworkWidth")).toInt();
-            m.artworkHeight = o.value(QStringLiteral("artworkHeight")).toInt();
-            m.artworkProvisional = o.value(QStringLiteral("artworkProvisional")).toBool(false);
+            m.artworkRef = jsonqt::qstr(o, "artworkRef");
+            m.artworkSha256 = jsonqt::qstr(o, "artworkSha256");
+            m.artworkWidth = jsonqt::intField(o, "artworkWidth");
+            m.artworkHeight = jsonqt::intField(o, "artworkHeight");
+            m.artworkProvisional = jsonqt::boolField(o, "artworkProvisional", false);
         }
-        m.listingId = o.value(QStringLiteral("listingId")).toString();
-        m.recordingId = o.value(QStringLiteral("recordingId")).toString();
-        m.releaseId = o.value(QStringLiteral("releaseId")).toString();
-        m.updatedMs = o.value(QStringLiteral("updatedMs")).toInteger();
-        m_extensionTrackMetaCache.insert(it.key(), std::move(m));
+        m.listingId = jsonqt::qstr(o, "listingId");
+        m.recordingId = jsonqt::qstr(o, "recordingId");
+        m.releaseId = jsonqt::qstr(o, "releaseId");
+        m.updatedMs = jsonqt::int64Field(o, "updatedMs");
+        m_extensionTrackMetaCache.insert(QString::fromStdString(it.key()), std::move(m));
     }
-    const QJsonObject albumsObj = root.value(QStringLiteral("albums")).toObject();
-    for (auto it = albumsObj.cbegin(); it != albumsObj.cend(); ++it) {
-        const QJsonObject o = it.value().toObject();
+    const Json albumsObj = jsonqt::fieldObject(root, "albums");
+    for (auto it = albumsObj.begin(); it != albumsObj.end(); ++it) {
+        if (!it.value().is_object()) continue;
+        const Json &o = it.value();
         CachedExtensionAlbumMeta m;
-        m.title = o.value(QStringLiteral("title")).toString();
-        m.date = o.value(QStringLiteral("date")).toString();
+        m.title = jsonqt::qstr(o, "title");
+        m.date = jsonqt::qstr(o, "date");
         // Version 2 artwork hints lack subject-scoped digest provenance.
         if (version == 3) {
-            m.artworkRef = o.value(QStringLiteral("artworkRef")).toString();
-            m.artworkSha256 = o.value(QStringLiteral("artworkSha256")).toString();
-            m.artworkWidth = o.value(QStringLiteral("artworkWidth")).toInt();
-            m.artworkHeight = o.value(QStringLiteral("artworkHeight")).toInt();
-            m.artworkProvisional = o.value(QStringLiteral("artworkProvisional")).toBool(false);
+            m.artworkRef = jsonqt::qstr(o, "artworkRef");
+            m.artworkSha256 = jsonqt::qstr(o, "artworkSha256");
+            m.artworkWidth = jsonqt::intField(o, "artworkWidth");
+            m.artworkHeight = jsonqt::intField(o, "artworkHeight");
+            m.artworkProvisional = jsonqt::boolField(o, "artworkProvisional", false);
         }
-        m.listingId = o.value(QStringLiteral("listingId")).toString();
-        m.recordingId = o.value(QStringLiteral("recordingId")).toString();
-        m.releaseId = o.value(QStringLiteral("releaseId")).toString();
-        m.updatedMs = o.value(QStringLiteral("updatedMs")).toInteger();
-        m_extensionAlbumMetaCache.insert(it.key(), std::move(m));
+        m.listingId = jsonqt::qstr(o, "listingId");
+        m.recordingId = jsonqt::qstr(o, "recordingId");
+        m.releaseId = jsonqt::qstr(o, "releaseId");
+        m.updatedMs = jsonqt::int64Field(o, "updatedMs");
+        m_extensionAlbumMetaCache.insert(QString::fromStdString(it.key()), std::move(m));
     }
     m_extensionMetaLastSavedMs = nowEpochMs();
 }
 
 void AppCore::saveExtensionMetadataCache(bool force)
 {
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
     if (!m_extensionMetaCacheDirty) return;
     const qint64 now = nowEpochMs();
     if (!force && (now - m_extensionMetaLastSavedMs) < 3000) return;
@@ -1373,61 +1381,62 @@ void AppCore::saveExtensionMetadataCache(bool force)
     m_extensionMetaCacheDirty = false;
     m_extensionMetaLastSavedMs = now;
 
-    QJsonObject tracksObj;
+    Json tracksObj = Json::object();
     for (auto it = m_extensionTrackMetaCache.cbegin(); it != m_extensionTrackMetaCache.cend(); ++it) {
         const auto &m = it.value();
-        QJsonObject o;
-        if (!m.title.isEmpty()) o.insert(QStringLiteral("title"), m.title);
-        if (!m.artist.isEmpty()) o.insert(QStringLiteral("artist"), m.artist);
-        if (!m.album.isEmpty()) o.insert(QStringLiteral("album"), m.album);
-        if (!m.date.isEmpty()) o.insert(QStringLiteral("date"), m.date);
-        if (m.durationMs > 0) o.insert(QStringLiteral("durationMs"), m.durationMs);
-        if (m.trackNumber > 0) o.insert(QStringLiteral("trackNumber"), m.trackNumber);
-        if (m.discNumber > 0) o.insert(QStringLiteral("discNumber"), m.discNumber);
-        if (!m.albumKey.isEmpty()) o.insert(QStringLiteral("albumKey"), m.albumKey);
-        if (!m.artistKey.isEmpty()) o.insert(QStringLiteral("artistKey"), m.artistKey);
+        Json o = Json::object();
+        if (!m.title.isEmpty()) o["title"] = jsonqt::jstr(m.title);
+        if (!m.artist.isEmpty()) o["artist"] = jsonqt::jstr(m.artist);
+        if (!m.album.isEmpty()) o["album"] = jsonqt::jstr(m.album);
+        if (!m.date.isEmpty()) o["date"] = jsonqt::jstr(m.date);
+        if (m.durationMs > 0) o["durationMs"] = m.durationMs;
+        if (m.trackNumber > 0) o["trackNumber"] = m.trackNumber;
+        if (m.discNumber > 0) o["discNumber"] = m.discNumber;
+        if (!m.albumKey.isEmpty()) o["albumKey"] = jsonqt::jstr(m.albumKey);
+        if (!m.artistKey.isEmpty()) o["artistKey"] = jsonqt::jstr(m.artistKey);
         if (!m.artworkRefDead) {
-            if (!m.artworkRef.isEmpty()) o.insert(QStringLiteral("artworkRef"), m.artworkRef);
-            if (!m.artworkSha256.isEmpty()) o.insert(QStringLiteral("artworkSha256"), m.artworkSha256);
-            if (m.artworkWidth > 0) o.insert(QStringLiteral("artworkWidth"), m.artworkWidth);
-            if (m.artworkHeight > 0) o.insert(QStringLiteral("artworkHeight"), m.artworkHeight);
-            if (m.artworkProvisional) o.insert(QStringLiteral("artworkProvisional"), true);
+            if (!m.artworkRef.isEmpty()) o["artworkRef"] = jsonqt::jstr(m.artworkRef);
+            if (!m.artworkSha256.isEmpty()) o["artworkSha256"] = jsonqt::jstr(m.artworkSha256);
+            if (m.artworkWidth > 0) o["artworkWidth"] = m.artworkWidth;
+            if (m.artworkHeight > 0) o["artworkHeight"] = m.artworkHeight;
+            if (m.artworkProvisional) o["artworkProvisional"] = true;
         }
-        if (!m.listingId.isEmpty()) o.insert(QStringLiteral("listingId"), m.listingId);
-        if (!m.recordingId.isEmpty()) o.insert(QStringLiteral("recordingId"), m.recordingId);
-        if (!m.releaseId.isEmpty()) o.insert(QStringLiteral("releaseId"), m.releaseId);
-        if (m.updatedMs > 0) o.insert(QStringLiteral("updatedMs"), m.updatedMs);
-        tracksObj.insert(it.key(), o);
+        if (!m.listingId.isEmpty()) o["listingId"] = jsonqt::jstr(m.listingId);
+        if (!m.recordingId.isEmpty()) o["recordingId"] = jsonqt::jstr(m.recordingId);
+        if (!m.releaseId.isEmpty()) o["releaseId"] = jsonqt::jstr(m.releaseId);
+        if (m.updatedMs > 0) o["updatedMs"] = m.updatedMs;
+        tracksObj[jsonqt::jstr(it.key())] = std::move(o);
     }
-    QJsonObject albumsObj;
+    Json albumsObj = Json::object();
     for (auto it = m_extensionAlbumMetaCache.cbegin(); it != m_extensionAlbumMetaCache.cend(); ++it) {
         const auto &m = it.value();
-        QJsonObject o;
-        if (!m.title.isEmpty()) o.insert(QStringLiteral("title"), m.title);
-        if (!m.date.isEmpty()) o.insert(QStringLiteral("date"), m.date);
+        Json o = Json::object();
+        if (!m.title.isEmpty()) o["title"] = jsonqt::jstr(m.title);
+        if (!m.date.isEmpty()) o["date"] = jsonqt::jstr(m.date);
         if (!m.artworkRefDead) {
-            if (!m.artworkRef.isEmpty()) o.insert(QStringLiteral("artworkRef"), m.artworkRef);
-            if (!m.artworkSha256.isEmpty()) o.insert(QStringLiteral("artworkSha256"), m.artworkSha256);
-            if (m.artworkWidth > 0) o.insert(QStringLiteral("artworkWidth"), m.artworkWidth);
-            if (m.artworkHeight > 0) o.insert(QStringLiteral("artworkHeight"), m.artworkHeight);
-            if (m.artworkProvisional) o.insert(QStringLiteral("artworkProvisional"), true);
+            if (!m.artworkRef.isEmpty()) o["artworkRef"] = jsonqt::jstr(m.artworkRef);
+            if (!m.artworkSha256.isEmpty()) o["artworkSha256"] = jsonqt::jstr(m.artworkSha256);
+            if (m.artworkWidth > 0) o["artworkWidth"] = m.artworkWidth;
+            if (m.artworkHeight > 0) o["artworkHeight"] = m.artworkHeight;
+            if (m.artworkProvisional) o["artworkProvisional"] = true;
         }
-        if (!m.listingId.isEmpty()) o.insert(QStringLiteral("listingId"), m.listingId);
-        if (!m.recordingId.isEmpty()) o.insert(QStringLiteral("recordingId"), m.recordingId);
-        if (!m.releaseId.isEmpty()) o.insert(QStringLiteral("releaseId"), m.releaseId);
-        if (m.updatedMs > 0) o.insert(QStringLiteral("updatedMs"), m.updatedMs);
-        albumsObj.insert(it.key(), o);
+        if (!m.listingId.isEmpty()) o["listingId"] = jsonqt::jstr(m.listingId);
+        if (!m.recordingId.isEmpty()) o["recordingId"] = jsonqt::jstr(m.recordingId);
+        if (!m.releaseId.isEmpty()) o["releaseId"] = jsonqt::jstr(m.releaseId);
+        if (m.updatedMs > 0) o["updatedMs"] = m.updatedMs;
+        albumsObj[jsonqt::jstr(it.key())] = std::move(o);
     }
-    QJsonObject root;
-    root.insert(QStringLiteral("version"), 3);
-    root.insert(QStringLiteral("tracks"), tracksObj);
-    root.insert(QStringLiteral("albums"), albumsObj);
+    Json root{
+        {"version", 3},
+        {"tracks", std::move(tracksObj)},
+        {"albums", std::move(albumsObj)},
+    };
 
     const QString target = joinPath(cacheDir, QStringLiteral("extension-metadata-v1.json"));
-    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    const std::string payload = muzaiten::native::dumpJsonSafe(root);
     (void)muzaiten::native::atomicWriteFile(
         std::filesystem::path(target.toStdString()),
-        std::string_view(payload.constData(), static_cast<size_t>(payload.size())),
+        payload,
         0600);
 }
 

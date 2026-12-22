@@ -1,6 +1,7 @@
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
@@ -18,6 +19,7 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include <any>
 #include <QMutex>
 #include <QTimer>
 #define private public
@@ -66,6 +68,17 @@ using namespace muzaiten::domain;
 using namespace muzaiten::musicdata;
 
 namespace {
+
+QJsonObject toQObj(const muzaiten::native::Json &j)
+{
+    return QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(j)).object();
+}
+
+muzaiten::native::Json fromQObj(const QJsonObject &o)
+{
+    return muzaiten::jsonqt::parseJsonObject(QJsonDocument(o).toJson(QJsonDocument::Compact))
+        .value_or(muzaiten::native::Json::object());
+}
 
 QString e1bFixturePath()
 {
@@ -476,11 +489,13 @@ struct HostFixture {
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         if (!expectStorageReady) {
             return QTest::qWaitFor([this] {
-                return !host->handleIpc(u"extensions-status"_s, {}).value(u"storage_error"_s).toString().isEmpty();
+                return !muzaiten::jsonqt::qstr(
+                    host->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_error").isEmpty();
             }, 5000);
         }
         return QTest::qWaitFor([this] {
-            return host->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+            return muzaiten::jsonqt::boolField(
+                host->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_ready");
         }, 5000);
     }
 
@@ -499,7 +514,9 @@ struct HostFixture {
     {
         if (!host->setEnabled(id, true, false, grants)) return false;
         if (!grants.contains(u"connections"_s)) return true;
-        if (!host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool()) return false;
+        if (!muzaiten::jsonqt::boolField(
+                host->handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}}), "ok"))
+            return false;
         return QTest::qWaitFor([this, id] {
             for (const auto &st : host->extensions()) {
                 if (st.id != id) continue;
@@ -530,7 +547,7 @@ struct HostFixture {
     QJsonObject callAction(const QString &id, const QString &action, const QJsonObject &input)
     {
         auto result = std::make_shared<std::optional<Async::Result<ActionResult>>>();
-        host->invokeAction(id, action, input, [result](Async::Result<ActionResult> r) { *result = std::move(r); });
+        host->invokeAction(id, action, fromQObj(input), [result](Async::Result<ActionResult> r) { *result = std::move(r); });
         if (!QTest::qWaitFor([result] { return result->has_value(); }, 5000)) return {};
         if (!(*result)->ok()) return {{u"action_error"_s, (*result)->error.code}};
         return QJsonDocument::fromJson((*result)->value->message.toUtf8()).object();
@@ -785,7 +802,7 @@ void ExtensionLeasesReportingTest::renditionVerification()
     track.queueOccurrenceId = u"fixture-occurrence"_s;
     const QualityPolicy policy{strict ? QualityPolicy::Mode::Strict : QualityPolicy::Mode::BestAvailable,
                                {.codec = u"opus"_s, .bitrateKbps = 256}};
-    QJsonObject rendition{{u"requested"_s, policy.requested.toJson()}, {u"actual"_s, actual}};
+    QJsonObject rendition{{u"requested"_s, toQObj(policy.requested.toJson())}, {u"actual"_s, actual}};
     rendition.insert(u"verified"_s, verified);
     const QJsonObject handle{{u"url"_s, u"http://127.0.0.1/stream"_s}, {u"ttl_ms"_s, 600000},
                              {u"report_context"_s, QJsonObject{}}, {u"format"_s, format}};
@@ -794,8 +811,8 @@ void ExtensionLeasesReportingTest::renditionVerification()
     QList<MediaLease> registered, released;
     ExtensionMediaHooks hooks;
     hooks.hasLeaseGrant = [](const QString &) { return true; };
-    hooks.request = [&](QString, QString, QJsonObject, auto done, quint64) {
-        done({1, 0, Async::Status::Ok, reply, {}});
+    hooks.request = [&](QString, QString, muzaiten::native::Json, auto done, quint64) {
+        done({1, 0, Async::Status::Ok, fromQObj(reply), {}});
         return 1;
     };
     hooks.registerLease = [&](const MediaLease &lease) { registered.append(lease); return true; };
@@ -818,7 +835,7 @@ void ExtensionLeasesReportingTest::renditionVerification()
     QVERIFY(result.ok());
     QCOMPARE(registered.size(), 1);
     QCOMPARE(registered.first(), result.value->lease);
-    QCOMPARE(result.value->actualRendition.toJson(), actual.isEmpty() ? format : actual);
+    QCOMPARE(toQObj(result.value->actualRendition.toJson()), actual.isEmpty() ? format : actual);
     QCOMPARE(result.value->renditionVerified, verified.isBool() ? std::optional{verified.toBool()} : std::nullopt);
     QVERIFY(released.isEmpty());
 }
@@ -832,9 +849,9 @@ void ExtensionLeasesReportingTest::streamModeContract()
                        {u"expires_at_ms"_s, expiry}, {u"report_context"_s, QJsonObject{}}};
     QJsonObject sent;
     ExtensionMediaHooks hooks;
-    hooks.request = [&](QString, QString, QJsonObject params, auto done, quint64) {
-        sent = params;
-        done({1, 0, Async::Status::Ok, QJsonObject{{u"handle"_s, handle}}, {}});
+    hooks.request = [&](QString, QString, muzaiten::native::Json params, auto done, quint64) {
+        sent = toQObj(params);
+        done({1, 0, Async::Status::Ok, fromQObj(QJsonObject{{u"handle"_s, handle}}), {}});
         return 1;
     };
     ExtensionMediaResolver resolver(std::move(hooks));
@@ -914,7 +931,7 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
     const auto status = fx.status(ordinary);
     QVERIFY(status.has_value());
     QCOMPARE(status->streamingCapacity.peakLiveLeases, 1);
-    QCOMPARE(extensionStatusJson(*status).value(u"streaming_capacity"_s).toObject()
+    QCOMPARE(toQObj(extensionStatusJson(*status)).value(u"streaming_capacity"_s).toObject()
                  .value(u"max_prefetch_depth"_s).toInt(), 1);
 
     const auto resolve = [&](const QString &id, ResolvePurpose purpose, QString occurrence) {
@@ -1021,7 +1038,7 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
     const QDir state(fx.stateDir(ordinary));
     QTRY_COMPARE(readJsonl(state.filePath(u"resolves.jsonl"_s)).last().value(u"item"_s).toString(), u"held-prepare"_s);
     for (int i = 0; i < 14; ++i)
-        fx.host->invokeAction(ordinary, u"lib-read"_s, {{u"hold_transport"_s, true}}, [](auto) {});
+        fx.host->invokeAction(ordinary, u"lib-read"_s, muzaiten::native::Json{{"hold_transport", true}}, [](auto) {});
     QTRY_COMPARE(readJsonl(state.filePath(u"held-actions.jsonl"_s)).size(), 14);
     QCOMPARE(fx.callAction(ordinary, u"lib-read"_s, {{u"hold_transport"_s, true}}).value(u"action_error"_s).toString(),
              u"extension_busy"_s);
@@ -1035,7 +1052,7 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
     QVERIFY(pendingRelease && pendingRelease->ok());
     const QDir multiState(fx.stateDir(multi));
     for (int i = 0; i < 14; ++i)
-        fx.host->invokeAction(multi, u"lib-read"_s, {{u"hold_transport"_s, true}}, [](auto) {});
+        fx.host->invokeAction(multi, u"lib-read"_s, muzaiten::native::Json{{"hold_transport", true}}, [](auto) {});
     QTRY_COMPARE(readJsonl(multiState.filePath(u"held-actions.jsonl"_s)).size(), 14);
     auto afterCleanup = resolve(multi, ResolvePurpose::Play, u"play-during-release"_s);
     QVERIFY(afterCleanup && afterCleanup->ok());
@@ -1089,7 +1106,7 @@ void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedL
         const auto directRelease = readJsonl(releasesPath).first();
         QCOMPARE(directRelease.value(u"lease"_s).toString(), u"lease-1"_s);
         QCOMPARE(directRelease.value(u"occurrence"_s).toString(), directTrack.queueOccurrenceId);
-        QCOMPARE(ExtensionConnectionRef::read(directRelease), std::optional{conn->ref});
+        QCOMPARE(ExtensionConnectionRef::read(fromQObj(directRelease)), std::optional{conn->ref});
 
         // 2. End-to-end PlayerCore playback: playback is rejected and the
         //    allocated lease is still released in the helper.
@@ -1107,7 +1124,7 @@ void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedL
         const auto playRelease = readJsonl(releasesPath).at(1);
         QCOMPARE(playRelease.value(u"lease"_s).toString(), u"lease-2"_s);
         QCOMPARE(playRelease.value(u"occurrence"_s).toString(), playOccurrence);
-        QCOMPARE(ExtensionConnectionRef::read(playRelease), std::optional{conn->ref});
+        QCOMPARE(ExtensionConnectionRef::read(fromQObj(playRelease)), std::optional{conn->ref});
     };
 
     verifyRejectedAndReleased(missingOccId, u"invalid_media_handle"_s);
@@ -1445,7 +1462,8 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     QCOMPARE(lazyPlayer.activeSource().connectionId, stored.id);
     QVERIFY(lazyPlayer.activeSource().connectionGeneration > stored.generation);
 
-    QVERIFY(lazy.host->handleIpc(u"extensions-connect"_s, {{u"id"_s, lazyId}}).value(u"ok"_s).toBool());
+    QVERIFY(muzaiten::jsonqt::boolField(
+        lazy.host->handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(lazyId)}}), "ok"));
     lazy.callAction(lazyId, u"switch-account"_s, {{u"account"_s, u"replacement"_s}});
     QTRY_VERIFY(lazy.activeConnection(lazyId) && lazy.activeConnection(lazyId)->ref.id != stored.id);
     const auto replacement = lazy.activeConnection(lazyId)->ref;
@@ -1650,8 +1668,8 @@ void ExtensionLeasesReportingTest::lateResolveReservesReleaseAtProcessLimit()
     QTRY_VERIFY(process.ready());
     QTRY_COMPARE(readJsonl(fx.dir.filePath(u"state/connections.jsonl"_s)).size(), 1);
     auto params = scope.toJson();
-    params.insert(u"item"_s, u"held"_s);
-    params.insert(u"occurrence"_s, u"synthetic-occurrence"_s);
+    params["item"] = "held";
+    params["occurrence"] = "synthetic-occurrence";
     int terminal = 0;
     QString timedOut, reentrant;
     process.request(1, u"media.resolve"_s, params, 100, [&](auto result) {
@@ -1674,11 +1692,11 @@ void ExtensionLeasesReportingTest::lateResolveReservesReleaseAtProcessLimit()
     const auto release = readJsonl(releases).front();
     QCOMPARE(release.value(u"lease"_s).toString(), u"lease-1"_s);
     QCOMPARE(release.value(u"occurrence"_s).toString(), u"synthetic-occurrence"_s);
-    QCOMPARE(ExtensionConnectionRef::read(release), std::optional{scope});
+    QCOMPARE(ExtensionConnectionRef::read(fromQObj(release)), std::optional{scope});
     QTRY_VERIFY(process.idle());
     QString laterLease;
     process.request(18, u"media.resolve"_s, params, 2000, [&](auto result) {
-        if (result.ok()) laterLease = result.value->value(u"lease"_s).toString();
+        if (result.ok()) laterLease = muzaiten::jsonqt::qstr(*result.value, "lease");
     });
     QTRY_COMPARE(laterLease, u"lease-2"_s);
     QCOMPARE(terminal, 1);
@@ -1994,7 +2012,8 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
         auto *host = app->extensionHost();
         QTRY_VERIFY(host->isStorageHealthy());
         QVERIFY(host->setEnabled(id, true, false, {u"connections"_s, u"lease"_s}));
-        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
+        QVERIFY(muzaiten::jsonqt::boolField(
+            host->handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}}), "ok"));
         QTRY_VERIFY(std::ranges::any_of(host->extensions(), [&](const auto &extension) {
             return extension.id == id && std::ranges::any_of(extension.connections, [](const auto &account) {
                 return account.connected;
@@ -2145,7 +2164,8 @@ void ExtensionLeasesReportingTest::selectedHistoryOwnsTheListen()
         auto *host = app->extensionHost();
         QTRY_VERIFY(host->isStorageHealthy());
         QVERIFY(host->setEnabled(id, true, false, {u"connections"_s}));
-        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
+        QVERIFY(muzaiten::jsonqt::boolField(
+            host->handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}}), "ok"));
         QTRY_VERIFY(std::ranges::any_of(host->extensions(), [&](const auto &extension) {
             return extension.id == id && std::ranges::any_of(extension.connections, [](const auto &account) {
                 return account.connected;
@@ -2275,12 +2295,14 @@ void ExtensionLeasesReportingTest::connectionlessBarePlaybackCreatesFlaggableCor
     QTRY_VERIFY(runtime.isReady());
     auto *app = runtime.inlineRuntime();
     auto *host = app->extensionHost();
-    QTRY_VERIFY(host->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool());
+    QTRY_VERIFY(muzaiten::jsonqt::boolField(
+        host->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_ready"));
 
     QVERIFY2(host->setEnabled(connlessId, true), qPrintable(host->lastError()));
     QVERIFY2(host->setEnabled(connectedId, true), qPrintable(host->lastError()));
     QVERIFY2(host->setEnabled(signedOutId, true), qPrintable(host->lastError()));
-    QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, connectedId}}).value(u"ok"_s).toBool());
+    QVERIFY(muzaiten::jsonqt::boolField(
+        host->handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(connectedId)}}), "ok"));
     QString connectedAccount;
     QTRY_VERIFY(!(connectedAccount = host->activeConnectionId(connectedId)).isEmpty());
 
@@ -3584,7 +3606,7 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
     player.playAt(0);
     QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
     mpris.setTrack(player.currentTrack());
-    const QByteArray mprisMeta1 = QJsonDocument(mpris.metadata()).toJson(QJsonDocument::Compact);
+    const QByteArray mprisMeta1 = muzaiten::jsonqt::toJsonBytes(mpris.metadata());
     const QByteArray mprisJson1 = mpris.currentTrackJson().toUtf8();
     backend->advancePosition(20);
     player.next();
@@ -3592,14 +3614,14 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
         return player.queueIndex() == 1 && backend->state() == PlaybackBackend::State::Playing;
     }, 5000));
     mpris.setTrack(player.currentTrack());
-    const QByteArray mprisMeta2 = QJsonDocument(mpris.metadata()).toJson(QJsonDocument::Compact);
+    const QByteArray mprisMeta2 = muzaiten::jsonqt::toJsonBytes(mpris.metadata());
     const QByteArray mprisJson2 = mpris.currentTrackJson().toUtf8();
     backend->advancePosition(20);
     player.stop();
     QVERIFY(QTest::qWaitFor([&] { return fx.outboxEvents(id).size() >= 4; }, 5000));
 
-    const QByteArray ipcBytes = QJsonDocument(fx.host->handleIpc(u"extensions-status"_s, {})).toJson(QJsonDocument::Compact);
-    const QByteArray snapBytes = QJsonDocument(QueueSession::snapshotTrackToJson(player.currentTrack(), true)).toJson(QJsonDocument::Compact);
+    const QByteArray ipcBytes = muzaiten::jsonqt::toJsonBytes(fx.host->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()));
+    const QByteArray snapBytes = muzaiten::jsonqt::toJsonBytes(QueueSession::snapshotTrackToJson(player.currentTrack(), true));
     const QByteArray logBytes = readRawFile(QDir(fx.cacheDir(id)).filePath(u"host.log"_s));
     const QByteArray outboxBytes = readRawFile(fx.paths.outboxPath) + readRawFile(fx.paths.outboxPath + u"-wal"_s);
     const auto events = fx.outboxEvents(id);
@@ -3694,15 +3716,15 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         const QJsonObject boundRef{{u"connection"_s, u"00112233445566778899aabbccddeeff"_s}, {u"generation"_s, 1}};
         ExtensionProcess::IncomingReply heldSecretReply;
         bool openReplied = false;
-        process.requested = [&](QString method, QJsonObject, std::shared_ptr<ExtensionProcess::Incoming>,
+        process.requested = [&](QString method, muzaiten::native::Json, std::shared_ptr<ExtensionProcess::Incoming>,
                                 ExtensionProcess::IncomingReply reply) {
             if (method == u"connections.open"_s) {
                 openReplied = true;
-                reply(boundRef, {});
+                reply(fromQObj(boundRef), {});
             } else if (method == u"secrets.get"_s) {
                 heldSecretReply = std::move(reply);
             } else {
-                reply({}, u"unknown_method"_s);
+                reply(muzaiten::native::Json::object(), u"unknown_method"_s);
             }
         };
         QVERIFY(process.start());
@@ -3710,7 +3732,7 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
 
         // While post-open secrets.get is held, send three connection-scoped requests:
         // 1) canceled via cancel message, 2) expires on its own deadline_ms, 3) succeeds once secrets.get replies.
-        std::optional<Async::Result<QJsonObject>> canceledReply, expiredReply, okReply;
+        std::optional<Async::Result<muzaiten::native::Json>> canceledReply, expiredReply, okReply;
         QJsonObject cancelActionParams = boundRef;
         cancelActionParams.insert(u"action"_s, u"fixture"_s);
         cancelActionParams.insert(u"input"_s, QJsonObject{{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s},
@@ -3725,9 +3747,9 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         mediaParams.insert(u"item"_s, u"track-exp"_s);
         mediaParams.insert(u"purpose"_s, u"play"_s);
 
-        process.request(101, u"actions.invoke"_s, cancelActionParams, 4000, [&](auto r) { canceledReply = std::move(r); });
-        process.request(102, u"media.resolve"_s, mediaParams, 120, [&](auto r) { expiredReply = std::move(r); });
-        process.request(103, u"actions.invoke"_s, okActionParams, 4000, [&](auto r) { okReply = std::move(r); });
+        process.request(101, u"actions.invoke"_s, fromQObj(cancelActionParams), 4000, [&](auto r) { canceledReply = std::move(r); });
+        process.request(102, u"media.resolve"_s, fromQObj(mediaParams), 120, [&](auto r) { expiredReply = std::move(r); });
+        process.request(103, u"actions.invoke"_s, fromQObj(okActionParams), 4000, [&](auto r) { okReply = std::move(r); });
 
         // Confirm all three requests entered the fixture's hold queue before canceling.
         QVERIFY(QTest::qWaitFor([&] {
@@ -3751,10 +3773,10 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         // Deliver the loaded credential; only the surviving held request may be dispatched.
         QJsonObject secretResult = boundRef;
         secretResult.insert(u"value"_s, QStringLiteral("\ufeff synthetic-credential-fixture-first") + QChar::Null + QStringLiteral(" \U0001f642 "));
-        heldSecretReply(secretResult, {});
+        heldSecretReply(fromQObj(secretResult), {});
         QVERIFY(QTest::qWaitFor([&] { return okReply.has_value(); }, 5000));
         QVERIFY2(okReply->ok(), qPrintable(okReply->error.code));
-        QCOMPARE(okReply->value->value(u"text"_s).toString(), u"loaded"_s);
+        QCOMPARE(muzaiten::jsonqt::qstr(*okReply->value, "text"), u"loaded"_s);
 
         process.stop();
         QVERIFY(QTest::qWaitFor([&] { return !process.running(); }, 5000));
@@ -3945,12 +3967,13 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         QVERIFY(fx.start());
         QVERIFY(fx.host->selectSecretBackend(ExtensionSecretBackend::SessionMemory));
         QVERIFY(fx.host->setEnabled(id, true, false, {u"secrets"_s}));
-        QVERIFY(fx.host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
+        QVERIFY(muzaiten::jsonqt::boolField(
+            fx.host->handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}}), "ok"));
         QVERIFY(QTest::qWaitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
 
         // Launch 1: store a credential in SessionMemory so launch 2 loads it via post-open secrets.get.
         std::optional<Async::Result<ActionResult>> putReply;
-        fx.host->invokeAction(id, u"fixture"_s, {{u"op"_s, u"put"_s}, {u"expect"_s, u"first"_s}},
+        fx.host->invokeAction(id, u"fixture"_s, muzaiten::native::Json{{"op", "put"}, {"expect", "first"}},
             [&](auto r) { putReply = std::move(r); });
         QVERIFY(QTest::qWaitFor([&] { return putReply.has_value(); }, 5000));
         QVERIFY(putReply->ok());
@@ -3968,7 +3991,7 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         std::optional<Async::Result<ActionResult>> actionRes;
         fx.host->resolver().resolve(track, ResolvePurpose::Play, QualityPolicy{},
             [&](auto r) { resolved = std::move(r); });
-        fx.host->invokeAction(id, u"fixture"_s, {{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s}},
+        fx.host->invokeAction(id, u"fixture"_s, muzaiten::native::Json{{"op", "use-secret"}, {"expect", "first"}},
             [&](auto r) { actionRes = std::move(r); });
         QVERIFY(QTest::qWaitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
         QVERIFY2(resolved->ok(), qPrintable(resolved->error.code + u": "_s + resolved->error.message));
@@ -3991,7 +4014,7 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
 
         // Launch 3: delete the saved secret, cold-start again -> held requests fail at once with needs_sign_in.
         std::optional<Async::Result<ActionResult>> delReply;
-        fx.host->invokeAction(id, u"fixture"_s, {{u"op"_s, u"delete"_s}}, [&](auto r) { delReply = std::move(r); });
+        fx.host->invokeAction(id, u"fixture"_s, muzaiten::native::Json{{"op", "delete"}}, [&](auto r) { delReply = std::move(r); });
         QVERIFY(QTest::qWaitFor([&] { return delReply.has_value(); }, 5000));
         QVERIFY(delReply->ok());
 
@@ -4001,7 +4024,7 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         actionRes.reset();
         fx.host->resolver().resolve(track, ResolvePurpose::Play, QualityPolicy{},
             [&](auto r) { resolved = std::move(r); });
-        fx.host->invokeAction(id, u"fixture"_s, {{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s}},
+        fx.host->invokeAction(id, u"fixture"_s, muzaiten::native::Json{{"op", "use-secret"}, {"expect", "first"}},
             [&](auto r) { actionRes = std::move(r); });
         QVERIFY(QTest::qWaitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
         QVERIFY(!resolved->ok());
@@ -4017,7 +4040,7 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         actionRes.reset();
         fx.host->resolver().resolve(track, ResolvePurpose::Play, QualityPolicy{},
             [&](auto r) { resolved = std::move(r); });
-        fx.host->invokeAction(id, u"fixture"_s, {{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s}},
+        fx.host->invokeAction(id, u"fixture"_s, muzaiten::native::Json{{"op", "use-secret"}, {"expect", "first"}},
             [&](auto r) { actionRes = std::move(r); });
         QVERIFY(QTest::qWaitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
         QVERIFY(!resolved->ok());
@@ -4143,7 +4166,8 @@ for raw in sys.stdin:
 
         QVERIFY(fx.start());
         QVERIFY(fx.host->setEnabled(id, true));
-        QVERIFY(fx.host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
+        QVERIFY(muzaiten::jsonqt::boolField(
+            fx.host->handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}}), "ok"));
         QVERIFY(QTest::qWaitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
 
         // Stop cleanly while keeping saved connection; on launch 2, helper pauses before connections.open.
@@ -4328,7 +4352,8 @@ for raw in sys.stdin:
 
     QVERIFY(fx.start());
     QVERIFY(fx.host->setEnabled(id, true));
-    QVERIFY(fx.host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
+    QVERIFY(muzaiten::jsonqt::boolField(
+        fx.host->handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}}), "ok"));
     QVERIFY(QTest::qWaitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
 
     auto resetColdStart = [&] {
@@ -4520,9 +4545,11 @@ for raw in sys.stdin:
     QVERIFY(QTest::qWaitFor([&] { return gateConnections > beforeRemoveGate && client != nullptr; }, 5000));
     const int preRemoveLaunch = readRawFile(QDir(fx.stateDir(id)).filePath(u"launch"_s)).trimmed().toInt();
 
-    const auto removeRes = fx.host->handleIpc(u"extensions-remove-connection"_s, {
-        {u"id"_s, id}, {u"connection"_s, savedRef->id}, {u"generation"_s, savedRef->generation},
-    });
+    const auto removeRes = toQObj(fx.host->handleIpc(u"extensions-remove-connection"_s, muzaiten::native::Json{
+        {"id", muzaiten::jsonqt::jstr(id)},
+        {"connection", muzaiten::jsonqt::jstr(savedRef->id)},
+        {"generation", static_cast<int64_t>(savedRef->generation)},
+    }));
     QVERIFY2(removeRes.value(u"ok"_s).toBool(), qPrintable(removeRes.value(u"error"_s).toString()));
     QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
     QVERIFY(!plReply->ok() && !actReply->ok());
@@ -4567,7 +4594,8 @@ for raw in sys.stdin:
 
         QVERIFY(fxFlush.start());
         QVERIFY(fxFlush.host->setEnabled(flushId, true));
-        QVERIFY(fxFlush.host->handleIpc(u"extensions-connect"_s, {{u"id"_s, flushId}}).value(u"ok"_s).toBool());
+        QVERIFY(muzaiten::jsonqt::boolField(
+            fxFlush.host->handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(flushId)}}), "ok"));
         QVERIFY(QTest::qWaitFor([&] { return fxFlush.activeConnection(flushId).has_value(); }, 5000));
 
         client = nullptr;
@@ -4611,8 +4639,8 @@ void ExtensionLeasesReportingTest::mediaResolveParsesProvisionalArtworkFlag()
                              {u"expires_at_ms"_s, expiry}, {u"report_context"_s, QJsonObject{}}};
     QJsonObject replyArtwork;
     ExtensionMediaHooks hooks;
-    hooks.request = [&](QString, QString, QJsonObject, auto done, quint64) {
-        done({1, 0, Async::Status::Ok, QJsonObject{{u"handle"_s, handle}, {u"artwork"_s, replyArtwork}}, {}});
+    hooks.request = [&](QString, QString, muzaiten::native::Json, auto done, quint64) {
+        done({1, 0, Async::Status::Ok, fromQObj(QJsonObject{{u"handle"_s, handle}, {u"artwork"_s, replyArtwork}}), {}});
         return 1;
     };
     ExtensionMediaResolver resolver(std::move(hooks));
@@ -4779,7 +4807,7 @@ void ExtensionLeasesReportingTest::prospectiveGaplessStartWireMarkerAndSettlemen
             box.initialize([initDone](bool ok, QString) { *initDone = ok; });
             QVERIFY(QTest::qWaitFor([initDone] { return initDone->has_value() && **initDone; }, 5000));
             auto appDone = std::make_shared<std::optional<bool>>();
-            box.append(id, start2, [appDone](bool ok, QString) { *appDone = ok; });
+            box.append(id, fromQObj(start2), [appDone](bool ok, QString) { *appDone = ok; });
             QVERIFY(QTest::qWaitFor([appDone] { return appDone->has_value() && **appDone; }, 5000));
             auto shutDone = std::make_shared<bool>(false);
             box.shutdown([shutDone] { *shutDone = true; });
@@ -4796,8 +4824,8 @@ void ExtensionLeasesReportingTest::prospectiveGaplessStartWireMarkerAndSettlemen
             });
             QVERIFY(QTest::qWaitFor([pending] { return pending->has_value(); }, 5000));
             QCOMPARE(pending->value().size(), 2);
-            const QJsonObject persistedStarted = pending->value().at(0).data;
-            const QJsonObject recoveredEnded = pending->value().at(1).data;
+            const QJsonObject persistedStarted = toQObj(pending->value().at(0).data);
+            const QJsonObject recoveredEnded = toQObj(pending->value().at(1).data);
             QCOMPARE(persistedStarted.value(u"kind"_s).toString(), u"started"_s);
             QVERIFY(persistedStarted.value(u"prospective"_s).isBool() && persistedStarted.value(u"prospective"_s).toBool());
             QCOMPARE(recoveredEnded.value(u"kind"_s).toString(), u"ended"_s);
@@ -5046,7 +5074,9 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             src.deliveryKind = u"loopback-gateway"_s;
             src.mediaPath = req.track.path;
             src.queueOccurrenceId = req.track.queueOccurrenceId;
-            src.reportContext = QJsonObject{{u"stream_id"_s, streamTag.isEmpty() ? leaseId : streamTag}};
+            src.reportContext = muzaiten::native::Json{
+                {"stream_id", muzaiten::jsonqt::jstr(streamTag.isEmpty() ? leaseId : streamTag)},
+            };
             src.lease = {src.extensionId, leaseId, req.track.queueOccurrenceId, src.connectionId, 1, 1, expiresAtMs,
                          req.purpose != ResolvePurpose::Play && req.purpose != ResolvePurpose::Revalidate};
             liveLeases.insert(leaseId, src.lease);
@@ -5321,11 +5351,11 @@ void ExtensionLeasesReportingTest::mediaResolverConfinesLocalFileUrls()
     QString returnedUrl;
     ExtensionMediaHooks hooks;
     hooks.allowedLocalRoots = [&](const QString &) { return QStringList{allowedDir}; };
-    hooks.request = [&](QString, QString, QJsonObject, auto done, quint64) {
+    hooks.request = [&](QString, QString, muzaiten::native::Json, auto done, quint64) {
         const QJsonObject handle{{u"url"_s, returnedUrl},
                                  {u"expires_at_ms"_s, expiry},
                                  {u"report_context"_s, QJsonObject{}}};
-        done({1, 0, Async::Status::Ok, QJsonObject{{u"handle"_s, handle}}, {}});
+        done({1, 0, Async::Status::Ok, fromQObj(QJsonObject{{u"handle"_s, handle}}), {}});
         return 1;
     };
     ExtensionMediaResolver resolver(std::move(hooks));

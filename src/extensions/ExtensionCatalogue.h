@@ -254,7 +254,7 @@ struct CheckedAction {
     Item item;
     std::optional<CatalogueInvocation> invocation;
 };
-using ActionReply = std::function<void(QJsonObject)>;
+using ActionReply = std::function<void(muzaiten::native::Json)>;
 
 // A serial of zero invalidates the whole route, including results already shown.
 struct Update {

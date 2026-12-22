@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QJsonObject>
+#include "native/Json.h"
 
 namespace muzaiten::domain {
 struct CoreError;
@@ -8,6 +8,6 @@ struct PortableImportOutcome;
 }
 
 namespace IpcSocket {
-QJsonObject portableError(const muzaiten::domain::CoreError &error);
-QJsonObject portableReceipt(const muzaiten::domain::PortableImportOutcome &result);
+muzaiten::native::Json portableError(const muzaiten::domain::CoreError &error);
+muzaiten::native::Json portableReceipt(const muzaiten::domain::PortableImportOutcome &result);
 }

@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/RuntimeIdentity.h"
+#include "native/Json.h"
 
-#include <QJsonObject>
 #include <QString>
 
 #include <optional>
@@ -29,7 +29,7 @@ struct ClientCapabilities {
     bool canNarrowTo(const ClientCapabilities &target) const;
     ClientCapabilities narrowTo(const ClientCapabilities &target) const;
     ClientAccessTier promptAccessTier() const;
-    QJsonObject toJson() const;
+    muzaiten::native::Json toJson() const;
 
     bool operator==(const ClientCapabilities &) const = default;
 };
@@ -44,13 +44,13 @@ enum class CommandCategory {
     Administrative,
 };
 
-CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject &args);
-CommandCategory classifyDesktopCommand(const QString &command, const QJsonObject &args);
+CommandCategory classifyRuntimeCommand(const QString &command, const muzaiten::native::Json &args);
+CommandCategory classifyDesktopCommand(const QString &command, const muzaiten::native::Json &args);
 
 bool isCategoryAllowed(const ClientCapabilities &caps, CommandCategory category, QString *denialReason = nullptr);
-bool isRuntimeCommandAllowed(const ClientCapabilities &caps, const QString &command, const QJsonObject &args,
+bool isRuntimeCommandAllowed(const ClientCapabilities &caps, const QString &command, const muzaiten::native::Json &args,
                              QString *denialReason = nullptr);
-bool isDesktopCommandAllowed(const ClientCapabilities &caps, const QString &command, const QJsonObject &args,
+bool isDesktopCommandAllowed(const ClientCapabilities &caps, const QString &command, const muzaiten::native::Json &args,
                              QString *denialReason = nullptr);
 
 } // namespace muzaiten::ipc

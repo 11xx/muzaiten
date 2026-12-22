@@ -1,12 +1,11 @@
 #include "app/StoreGeneration.h"
 #include "app/LegacySource.h"
+#include "core/JsonQt.h"
 #include "domain/HistoryStore.h"
 #include "domain/LegacyPreparation.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
-
-#include <QJsonDocument>
-#include <QJsonObject>
+#include "native/Json.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -170,7 +169,7 @@ MatchedDirectoryIdentity matchOwnedDirectoryIdentity(const QString &path, const 
     return {false, std::nullopt, fsid};
 }
 
-std::optional<QJsonObject> readBridgeReceipt(const QString &path)
+std::optional<muzaiten::native::Json> readBridgeReceipt(const QString &path)
 {
     const auto ref = [&path] { return StoreGeneration::Refusal(path, QStringLiteral("Invalid legacy adoption receipt")); };
     const std::string encoded = path.toStdString();
@@ -197,9 +196,9 @@ std::optional<QJsonObject> readBridgeReceipt(const QString &path)
         break;
     }
     data.resize(offset);
-    const auto report = QJsonDocument::fromJson(data).object();
-    if (report.isEmpty()) throw ref();
-    return report;
+    auto report = muzaiten::jsonqt::parseJsonObject(data);
+    if (!report || report->empty()) throw ref();
+    return std::optional<muzaiten::native::Json>(std::in_place, std::move(*report));
 }
 
 AppPaths::Profile bridgeProfile(const AppPaths::Profile &profile, const QString &anchor)
@@ -271,27 +270,29 @@ struct ValidatedAdoption {
 };
 
 ValidatedAdoption validateAdoptionReceipt(const AppPaths::Profile &profile, const QString &parent,
-    const QString &adoptionPath, const QJsonObject &receipt, bool requireInstalled)
+    const QString &adoptionPath, const muzaiten::native::Json &receipt, bool requireInstalled)
 {
     using namespace muzaiten::domain;
-    const auto input = receipt.value(QStringLiteral("input")).toObject();
-    const auto anchor = receipt.value(QStringLiteral("generation")).toString();
-    const auto operation = input.value(QStringLiteral("operation")).toString();
-    if (receipt.value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-preparation/2") ||
-        receipt.value(QStringLiteral("prior_selector")) != QStringLiteral("legacy") ||
-        input.value(QStringLiteral("home")) != profile.installationPath() ||
+    namespace jsonqt = muzaiten::jsonqt;
+    const auto input = jsonqt::fieldObject(receipt, "input");
+    const auto anchor = jsonqt::qstr(receipt, "generation");
+    const auto operation = jsonqt::qstr(input, "operation");
+    const auto *homeVal = jsonqt::findField(input, "home");
+    if (jsonqt::qstr(receipt, "schema") != QStringLiteral("muzaiten-legacy-preparation/2") ||
+        jsonqt::qstr(receipt, "prior_selector") != QStringLiteral("legacy") ||
+        !homeVal || !homeVal->is_string() || jsonqt::qstrVal(*homeVal) != profile.installationPath() ||
         !GenerationId::parse(anchor.toStdString()) || !validOperationId(operation.toStdString()))
         throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The legacy adoption receipt does not belong to this installation"));
     std::optional<qulonglong> legacyAnonymousDev;
     std::uint64_t fsid = 0;
     if (requireInstalled) {
         const auto dirMatch = matchOwnedDirectoryIdentity(joinPath(parent, anchor),
-            receipt.value(QStringLiteral("generation_identity")).toString());
+            jsonqt::qstr(receipt, "generation_identity"));
         if (!dirMatch.matched)
             throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The legacy adoption receipt does not belong to this installation"));
         legacyAnonymousDev = dirMatch.legacyAnonymousDev;
         fsid = dirMatch.fsid;
-        const auto expectedSource = input.value(QStringLiteral("source_identity")).toString();
+        const auto expectedSource = jsonqt::qstr(input, "source_identity");
         bool sourceMatched = expectedSource == computeLegacySourceIdentity(profile);
         if (!sourceMatched) {
             const auto legacyCurrent = computeLegacySourceIdentityLegacy(profile, std::nullopt, 0);
@@ -304,19 +305,21 @@ ValidatedAdoption validateAdoptionReceipt(const AppPaths::Profile &profile, cons
         if (!sourceMatched)
             throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The selected library belongs to another legacy installation"));
     }
-    return {anchor, operation, receipt.value(QStringLiteral("delivery_continuity")).toBool(), legacyAnonymousDev, fsid};
+    return {anchor, operation, jsonqt::boolField(receipt, "delivery_continuity"), legacyAnonymousDev, fsid};
 }
 
 muzaiten::domain::ActivationSelectionReceipt validateSuccessorReceipt(const AppPaths::Profile &profile,
     const QString &parent, const QString &anchor, const QString &generation)
 {
+    namespace jsonqt = muzaiten::jsonqt;
     const auto directory = joinPath(parent, generation);
     const auto successorFile = child(directory, muzaiten::domain::legacySuccessorName);
     const auto successor = readBridgeReceipt(successorFile);
-    if (!successor || successor->value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-successor/1") ||
-        successor->value(QStringLiteral("anchor")) != anchor || successor->value(QStringLiteral("generation")) != generation ||
-        !matchOwnedDirectoryIdentity(directory, successor->value(QStringLiteral("generation_identity")).toString()).matched ||
-        successor->value(QStringLiteral("home")) != profile.installationPath())
+    const auto *homeVal = successor ? jsonqt::findField(*successor, "home") : nullptr;
+    if (!successor || jsonqt::qstr(*successor, "schema") != QStringLiteral("muzaiten-legacy-successor/1") ||
+        jsonqt::qstr(*successor, "anchor") != anchor || jsonqt::qstr(*successor, "generation") != generation ||
+        !matchOwnedDirectoryIdentity(directory, jsonqt::qstr(*successor, "generation_identity")).matched ||
+        !homeVal || !homeVal->is_string() || jsonqt::qstrVal(*homeVal) != profile.installationPath())
         throw StoreGeneration::Refusal(successorFile, QStringLiteral("This generation does not descend from the local legacy adoption"));
     const auto parsedGeneration = muzaiten::domain::GenerationId::parse(generation.toStdString());
     if (!parsedGeneration)

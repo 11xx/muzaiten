@@ -4216,7 +4216,10 @@ void RuntimeIpcV2Test::extensionStatusJsonSerializesDestinations()
     radioAction.catalogue = CatalogueInvocation{QStringLiteral("play-now"), {{QStringLiteral("mood"), QStringLiteral("Mood")}}};
     status.actions = {radioAction};
 
-    const QJsonObject json = extensionStatusJson(status);
+    const auto toQObj = [](const muzaiten::native::Json &j) {
+        return QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(j)).object();
+    };
+    const QJsonObject json = toQObj(extensionStatusJson(status));
     QVERIFY(json.contains(QStringLiteral("destinations")));
     const QJsonArray dests = json.value(QStringLiteral("destinations")).toArray();
     QCOMPARE(dests.size(), 2);
@@ -4242,7 +4245,7 @@ void RuntimeIpcV2Test::extensionStatusJsonSerializesDestinations()
                           ExtensionStatus::State::Ready, ExtensionStatus::State::NeedsSignIn,
                           ExtensionStatus::State::NeedsAttention}) {
         status.state = st;
-        const QJsonObject s = extensionStatusJson(status);
+        const QJsonObject s = toQObj(extensionStatusJson(status));
         QCOMPARE(s.value(QStringLiteral("enabled")).toBool(), true);
         QCOMPARE(s.value(QStringLiteral("can_invoke_actions")).toBool(), true);
         QCOMPARE(s.value(QStringLiteral("has_catalogue")).toBool(), false);
@@ -4251,7 +4254,7 @@ void RuntimeIpcV2Test::extensionStatusJsonSerializesDestinations()
                           ExtensionStatus::State::NeedsUpdate, ExtensionStatus::State::Crashed,
                           ExtensionStatus::State::Refused}) {
         status.state = st;
-        const QJsonObject s = extensionStatusJson(status);
+        const QJsonObject s = toQObj(extensionStatusJson(status));
         QCOMPARE(s.value(QStringLiteral("enabled")).toBool(), false);
         QCOMPARE(s.value(QStringLiteral("can_invoke_actions")).toBool(), false);
     }
@@ -12579,7 +12582,7 @@ for raw in sys.stdin:
             newer.epoch = ipc->m_artworkEvidenceEpoch;
             newer.transport = ipc->artworkTransport(extId);
             QString published;
-            newer.reply = [&](const QJsonObject &reply) { published = reply[u"content_id"_s].toString(); };
+            newer.reply = [&](const muzaiten::native::Json &reply) { published = muzaiten::jsonqt::qstr(reply, "content_id"); };
             ipc->ingestExtensionArtworkBytes(std::move(newer), pixels, digest);
             QTRY_COMPARE_WITH_TIMEOUT(published, digest, 5000);
             const auto beforeRetry = log().count("fetch:");
@@ -12632,7 +12635,7 @@ for raw in sys.stdin:
         request.version = prior;
         request.transport = ipc->artworkTransport(extId);
         QString lateStatus;
-        request.reply = [&](const QJsonObject &result) { lateStatus = result[u"status"_s].toString(); };
+        request.reply = [&](const muzaiten::native::Json &result) { lateStatus = muzaiten::jsonqt::qstr(result, "status"); };
         ipc->ingestExtensionArtworkBytes(std::move(request), jpg256Vec, jpg256Sha);
         const auto next = ipc->artworkVersion(extId, {}, lateUri, u"new"_s, {}, false, false);
         QVERIFY(next != prior);
@@ -14240,9 +14243,10 @@ for raw in sys.stdin:
     };
     QString obsErr;
     const ObservedPlaylists obsStore(app->m_stores.profile());
-    const QJsonObject saved = obsStore.observe(observation, &obsErr);
-    QVERIFY2(!saved.isEmpty(), qPrintable(obsErr));
-    const QString obsId = saved.value(u"id"_s).toString();
+    const auto saved = obsStore.observe(
+        muzaiten::jsonqt::parseJsonObject(QJsonDocument(observation).toJson(QJsonDocument::Compact)).value(), &obsErr);
+    QVERIFY2(!saved.empty(), qPrintable(obsErr));
+    const QString obsId = muzaiten::jsonqt::qstr(saved, "id");
     QVERIFY(!obsId.isEmpty());
 
     // Matching signed-in account: private cache row + receipt row + public row all enrich properly.
@@ -14312,15 +14316,14 @@ for raw in sys.stdin:
     QCOMPARE(itemsOut.at(2).toObject().value(u"extension_artwork_ref"_s).toString(), u"pub-obs-ref"_s);
 
     // Stored SQLite archive rows remain unmutated.
-    const QJsonObject rawRead = obsStore.read(obsId, {}, &obsErr);
-    QVERIFY(!rawRead.isEmpty());
-    for (const auto &v : rawRead.value(u"items"_s).toArray()) {
-        const auto obj = v.toObject();
-        QVERIFY(!obj.contains(u"path"_s));
-        QVERIFY(!obj.contains(u"extension_id"_s));
-        QVERIFY(!obj.contains(u"extension_connection_id"_s));
-        QVERIFY(!obj.contains(u"extension_artwork_ref"_s));
-        QVERIFY(!obj.contains(u"artwork_key"_s));
+    const auto rawRead = obsStore.read(obsId, {}, &obsErr);
+    QVERIFY(!rawRead.empty());
+    for (const auto &obj : muzaiten::jsonqt::fieldArray(rawRead, "items")) {
+        QVERIFY(!obj.contains("path"));
+        QVERIFY(!obj.contains("extension_id"));
+        QVERIFY(!obj.contains("extension_connection_id"));
+        QVERIFY(!obj.contains("extension_artwork_ref"));
+        QVERIFY(!obj.contains("artwork_key"));
     }
 
     admin.close();
@@ -15355,7 +15358,7 @@ for line in sys.stdin:
     QVERIFY(provider.has_value());
     const ObservedPlaylists obsStore(app->m_stores.profile());
     QString seedErr;
-    const QJsonObject seeded = obsStore.observe({
+    const QJsonObject seedPayload{
         {u"kind"_s, u"item"_s},
         {u"collection_kind"_s, u"finite"_s},
         {u"account_pin"_s, provider->activeAccountId},
@@ -15378,10 +15381,12 @@ for line in sys.stdin:
             {u"source"_s, QJsonObject{{u"service"_s, u"tsvc"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"x-0"_s}}},
             {u"listing"_s, QJsonObject{{u"service"_s, u"tsvc"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"x-0"_s}, {u"playable"_s, u"playable"_s}}},
         }}},
-    }, &seedErr);
-    QVERIFY2(!seeded.isEmpty(), qPrintable(seedErr));
-    const QString existingId = seeded.value(u"id"_s).toString();
-    const QString existingRev = seeded.value(u"revision"_s).toString();
+    };
+    const auto seeded = obsStore.observe(
+        muzaiten::jsonqt::parseJsonObject(QJsonDocument(seedPayload).toJson(QJsonDocument::Compact)).value(), &seedErr);
+    QVERIFY2(!seeded.empty(), qPrintable(seedErr));
+    const QString existingId = muzaiten::jsonqt::qstr(seeded, "id");
+    const QString existingRev = muzaiten::jsonqt::qstr(seeded, "revision");
     QCOMPARE(listObserved().size(), 1);
 
     // 1. Non-editable, omitted-editable, and generated playlists remain transient.
@@ -16712,10 +16717,10 @@ void RuntimeIpcV2Test::auditHardeningPolicyTierRoutesArtworkBackpressureAndDefer
         entry.completed = true;
         syncState.desired.insert(entry.item.key, entry);
 
-        QJsonObject oversizedItem{
-            {u"key"_s, u"bp-art-key"_s},
-            {u"status"_s, u"ready"_s},
-            {u"path"_s, QString(1400, QLatin1Char('a'))},
+        const muzaiten::native::Json oversizedItem{
+            {"key", "bp-art-key"},
+            {"status", "ready"},
+            {"path", std::string(1400, 'a')},
         };
         ipc->enqueueArtworkReadyItem(adminConnId, oversizedItem);
         ipc->m_artworkReadyCoalesceTimer.stop();

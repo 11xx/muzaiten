@@ -2,8 +2,7 @@
 
 #include "app/AppPaths.h"
 #include "domain/PortableStage.h"
-
-#include <QJsonObject>
+#include "native/Json.h"
 
 namespace muzaiten::domain {
 
@@ -25,7 +24,7 @@ struct LegacyPreparation {
 struct LegacyPreparedRecords {
     std::unique_ptr<detail::PortableStage> stage;
     std::string listener, origin;
-    QJsonObject preview;
+    native::Json preview = native::Json::object();
 };
 
 using PrepareLegacyRecords = std::function<LegacyPreparedRecords()>;
@@ -38,13 +37,13 @@ using ReadLegacyPlaylistMatches = std::function<void(std::string_view origin, st
     const LegacyMatchVisitor &visit)>;
 enum class LegacyCutover { Confirm, Rollback, Resume, RecoverMatches };
 
-CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &request,
+CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &request,
     const PrepareLegacyRecords &records, const LegacyPairFence &fence, const detail::PortableStop &stop);
-CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &request, LegacyCutover action,
+CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &request, LegacyCutover action,
     const QString &preparationDigest, const std::filesystem::path &publicationScratch,
     const LegacyPairFence &fence, const LegacyRecheck &recheck,
     const PrepareLegacyRuntime &initializeRuntime, const PrepareLegacyRuntime &retainPlayback,
     const ReadLegacyPlaylistMatches &playlistMatches, const detail::PortableStop &stop);
-CoreResult<QJsonObject> readLegacyFacts(const HistoryPath &path, std::string_view after);
+CoreResult<native::Json> readLegacyFacts(const HistoryPath &path, std::string_view after);
 
 }

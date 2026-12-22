@@ -1,16 +1,18 @@
 #include "extensions/ExtensionCatalogueWire.h"
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "extensions/CatalogueObservation.h"
 #include "extensions/ServiceRouting.h"
 #include "musicdata/ReaderRules.h"
 
-#include <QJsonArray>
 #include <QSet>
 #include <algorithm>
 #include <chrono>
 #include <type_traits>
 
 using namespace Qt::StringLiterals;
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 
 namespace ExtensionCatalogue::Wire {
 namespace {
@@ -225,22 +227,17 @@ bool validRef(const Reference &ref)
         && !ref.key.isEmpty() && safeText(ref.key, keyBytes);
 }
 
-bool shallow(const QJsonValue &value, int remaining)
+bool shallow(const Json &value, int remaining)
 {
-    if (!value.isArray() && !value.isObject()) return true;
+    if (!value.is_array() && !value.is_object()) return true;
     if (remaining == 0) return false;
-    if (value.isArray()) {
-        const auto array = value.toArray();
-        return std::ranges::all_of(array, [remaining](const auto &child) { return shallow(child, remaining - 1); });
-    }
-    const auto object = value.toObject();
-    return std::ranges::all_of(object, [remaining](const auto &child) { return shallow(child, remaining - 1); });
+    return std::ranges::all_of(value, [remaining](const auto &child) { return shallow(child, remaining - 1); });
 }
 
-std::optional<PrivacyClass> withholding(const QJsonObject &object)
+std::optional<PrivacyClass> withholding(const Json &object)
 {
-    if (object.size() != 1) return {};
-    const auto category = object.value("$withheld"_L1).toString();
+    if (!object.is_object() || object.size() != 1) return {};
+    const auto category = jsonqt::qstr(object, "$withheld");
     if (category == "public"_L1) return PrivacyClass::Public;
     if (category == "personal"_L1) return PrivacyClass::Personal;
     if (category == "private"_L1) return PrivacyClass::Private;
@@ -248,10 +245,12 @@ std::optional<PrivacyClass> withholding(const QJsonObject &object)
     return {};
 }
 
-ReportedScope reportedScope(const QJsonValue &value)
+ReportedScope reportedScope(const Json *value)
 {
-    if (value == "public"_L1) return ReportedScope::Public;
-    if (value == "account"_L1) return ReportedScope::Account;
+    if (!value || !value->is_string()) return ReportedScope::Unspecified;
+    const auto &s = value->get_ref<const std::string &>();
+    if (s == "public") return ReportedScope::Public;
+    if (s == "account") return ReportedScope::Account;
     return ReportedScope::Unspecified;
 }
 
@@ -259,63 +258,65 @@ class Reader {
 public:
     qsizetype bytes() const { return used; }
 
-    bool items(const QJsonValue &value, QVector<Item> &out)
+    bool items(const Json &value, QVector<Item> &out)
     {
-        return array(value, out, [this](auto v, auto &item) { return readItem(v, item); }, pageLimit);
+        return array(value, out, [this](const Json &v, auto &item) { return readItem(v, item); }, pageLimit);
     }
 
-    bool readItem(const QJsonValue &value, Item &item)
+    bool readItem(const Json &value, Item &item)
     {
-        if (!value.isObject()) return false;
-        const auto obj = value.toObject();
-        const auto *kind = subject(obj.value("subject_kind"_L1).toString());
-        if (!kind || !readRef(obj.value("ref"_L1), item.source.ref)
+        if (!value.is_object()) return false;
+        const auto *kind = subject(jsonqt::qstr(value, "subject_kind"));
+        const Json *refVal = jsonqt::findField(value, "ref");
+        if (!kind || !refVal || !readRef(*refVal, item.source.ref)
             || !compatible(item.source.ref, kind->kind)) return false;
         item.kind = kind->kind;
-        const auto scope = obj.value("scope"_L1);
-        if (!scope.isUndefined() && !scope.isNull()
-            && (!scope.isString() || !bounded(scope.toString(), tokenBytes))) return false;
+        const Json *scope = jsonqt::findField(value, "scope");
+        if (scope && !scope->is_null()
+            && (!scope->is_string() || !bounded(jsonqt::qstrVal(*scope), tokenBytes))) return false;
         item.source.reportedScope = reportedScope(scope);
-        const auto occurrence = obj.value("occurrence_key"_L1);
-        if (!occurrence.isUndefined() && !occurrence.isNull()
-            && (!text(occurrence, item.occurrenceKey, keyBytes) || item.occurrenceKey.isEmpty())) return false;
-        const auto date = obj.value("added_at_ms"_L1);
-        if (!date.isUndefined() && !date.isNull()) {
-            const auto ms = date.toInteger(-1);
-            if (ms <= 0 || ms > extensionSafeInteger) return false;
-            item.addedAtMs = ms;
+        const Json *occurrence = jsonqt::findField(value, "occurrence_key");
+        if (occurrence && !occurrence->is_null()
+            && (!text(*occurrence, item.occurrenceKey, keyBytes) || item.occurrenceKey.isEmpty())) return false;
+        const Json *date = jsonqt::findField(value, "added_at_ms");
+        if (date && !date->is_null()) {
+            const auto ms = muzaiten::native::getInt64(*date);
+            if (!ms || *ms <= 0 || *ms > extensionSafeInteger) return false;
+            item.addedAtMs = static_cast<qint64>(*ms);
         }
-        return metadata(obj.value("fields"_L1), *kind, item.source.reportedScope, item.fields)
-            && fact(obj, "supplier"_L1, item.supplier, [this](auto v, auto &out) { return text(v, out) && !out.isEmpty(); })
-            && optional(obj, "listing"_L1, item.listing, [this, k = kind->kind, s = item.source.reportedScope](auto v, auto &out) {
+        const Json *fieldsVal = jsonqt::findField(value, "fields");
+        return fieldsVal && metadata(*fieldsVal, *kind, item.source.reportedScope, item.fields)
+            && fact(value, "supplier", item.supplier, [this](const Json &v, auto &out) { return text(v, out) && !out.isEmpty(); })
+            && optional(value, "listing", item.listing, [this, k = kind->kind, s = item.source.reportedScope](const Json &v, auto &out) {
                 return readListing(v, k, s, out);
             })
-            && optional(obj, "artwork"_L1, item.artwork, [this](auto v, auto &out) { return readArtwork(v, out); })
-            && optional(obj, "release"_L1, item.release, [this](auto v, auto &out) { return readReleaseSummary(v, out); })
-            && optional(obj, "track_number"_L1, item.trackNumber, [](auto v, int &num) {
+            && optional(value, "artwork", item.artwork, [this](const Json &v, auto &out) { return readArtwork(v, out); })
+            && optional(value, "release", item.release, [this](const Json &v, auto &out) { return readReleaseSummary(v, out); })
+            && optional(value, "track_number", item.trackNumber, [](const Json &v, int &num) {
                 quint64 n = 0;
                 if (!number(v, n) || n == 0 || n > 9999) return false;
                 num = static_cast<int>(n);
                 return true;
             })
-            && optional(obj, "disc_number"_L1, item.discNumber, [](auto v, int &num) {
+            && optional(value, "disc_number", item.discNumber, [](const Json &v, int &num) {
                 quint64 n = 0;
                 if (!number(v, n) || n == 0 || n > 999) return false;
                 num = static_cast<int>(n);
                 return true;
             })
-            && optional(obj, "editable"_L1, item.editable, [](auto v, bool &b) {
-                if (!v.isBool()) return false;
-                b = v.toBool();
+            && optional(value, "editable", item.editable, [](const Json &v, bool &b) {
+                if (!v.is_boolean()) return false;
+                b = v.get<bool>();
                 return true;
             })
-            && readOptionalLikeStatus(obj, item.likeStatus);
+            && readOptionalLikeStatus(value, item.likeStatus);
     }
 
-    bool next(const QJsonValue &value, QString &out)
+    bool next(const Json &value, QString &out)
     {
-        if (value.isNull()) return true;
-        out = value.toString();
+        if (value.is_null()) return true;
+        if (!value.is_string()) return false;
+        out = jsonqt::qstrVal(value);
         return !out.isEmpty() && bounded(out, cursorBytes) && charge(out.size() * 2 + 32);
     }
 
@@ -327,29 +328,35 @@ private:
         return used <= resultBytes;
     }
 
-    bool text(const QJsonValue &value, QString &out, qsizetype limit = textBytes)
+    bool text(const Json &value, QString &out, qsizetype limit = textBytes)
     {
-        if (!value.isString()) return false;
-        out = value.toString();
+        if (!value.is_string()) return false;
+        out = jsonqt::qstrVal(value);
         return safeText(out, limit) && charge(out.size() * 2 + 32);
     }
 
-    static bool number(const QJsonValue &value, quint64 &out)
+    bool fieldText(const Json &obj, std::string_view key, QString &out, qsizetype limit = textBytes)
     {
-        const qint64 integer = value.toInteger(-1);
-        if (integer < 0 || integer > extensionSafeInteger) return false;
-        out = static_cast<quint64>(integer);
+        const Json *val = jsonqt::findField(obj, key);
+        return val && text(*val, out, limit);
+    }
+
+    static bool number(const Json &value, quint64 &out)
+    {
+        const auto integer = muzaiten::native::getInt64(value);
+        if (!integer || *integer < 0 || *integer > extensionSafeInteger) return false;
+        out = static_cast<quint64>(*integer);
         return true;
     }
 
     template<typename T, typename Parse>
-    bool array(const QJsonValue &value, QVector<T> &out, Parse parse, qsizetype limit = listLimit)
+    bool array(const Json &value, QVector<T> &out, Parse parse, qsizetype limit = listLimit)
     {
-        if (!value.isArray()) return false;
-        const auto values = value.toArray();
-        if (values.size() > limit || !charge(values.size() * static_cast<qsizetype>(sizeof(T)) + 32)) return false;
-        out.reserve(values.size());
-        for (const auto &child : values) {
+        if (!value.is_array()) return false;
+        const auto size = static_cast<qsizetype>(value.size());
+        if (size > limit || !charge(size * static_cast<qsizetype>(sizeof(T)) + 32)) return false;
+        out.reserve(size);
+        for (const auto &child : value) {
             T element{};
             if (!parse(child, element)) return false;
             out.append(std::move(element));
@@ -358,132 +365,133 @@ private:
     }
 
     template<typename T, typename Parse>
-    static bool optional(const QJsonObject &object, QLatin1StringView key, std::optional<T> &out, Parse parse)
+    static bool optional(const Json &object, std::string_view key, std::optional<T> &out, Parse parse)
     {
-        const auto value = object.value(key);
-        return value.isUndefined() || parse(value, out.emplace());
+        const Json *value = jsonqt::findField(object, key);
+        return value == nullptr || parse(*value, out.emplace());
     }
 
     template<typename T, typename Parse>
-    static bool fact(const QJsonObject &object, QLatin1StringView key, Fact<T> &out, Parse parse)
+    static bool fact(const Json &object, std::string_view key, Fact<T> &out, Parse parse)
     {
-        const auto value = object.value(key);
-        if (value.isUndefined()) return true;
-        if (value.isNull()) { out = Null{}; return true; }
-        if (auto category = withholding(value.toObject())) { out = *category; return true; }
-        return parse(value, out.template emplace<T>());
+        const Json *value = jsonqt::findField(object, key);
+        if (value == nullptr) return true;
+        if (value->is_null()) { out = Null{}; return true; }
+        if (value->is_object()) {
+            if (auto category = withholding(*value)) { out = *category; return true; }
+        }
+        return parse(*value, out.template emplace<T>());
     }
 
-    bool readRef(const QJsonValue &value, Reference &ref, bool scoped = false)
+    bool readRef(const Json &value, Reference &ref, bool scoped = false)
     {
-        if (!value.isObject()) return false;
-        const auto obj = value.toObject();
-        return obj.size() == 3 + (scoped && obj.contains("scope"_L1))
-            && text(obj.value("service"_L1), ref.service, tokenBytes) && text(obj.value("item"_L1), ref.item, tokenBytes)
-            && text(obj.value("key"_L1), ref.key, keyBytes) && validRef(ref);
+        if (!value.is_object()) return false;
+        const size_t expectedSize = 3u + (scoped && value.contains("scope") ? 1u : 0u);
+        return value.size() == expectedSize
+            && fieldText(value, "service", ref.service, tokenBytes)
+            && fieldText(value, "item", ref.item, tokenBytes)
+            && fieldText(value, "key", ref.key, keyBytes) && validRef(ref);
     }
 
-    bool readListing(const QJsonValue &value, SubjectKind subjectKind, ReportedScope inherited, Listing &out)
+    bool readListing(const Json &value, SubjectKind subjectKind, ReportedScope inherited, Listing &out)
     {
         if (subjectKind != SubjectKind::Track && subjectKind != SubjectKind::Recording) return false;
-        if (!value.isObject() || !charge(sizeof(Listing))) return false;
-        const auto obj = value.toObject();
-        if (!text(obj.value("service"_L1), out.source.ref.service, tokenBytes)
-            || !text(obj.value("item"_L1), out.source.ref.item, tokenBytes)
-            || !text(obj.value("key"_L1), out.source.ref.key, keyBytes)
+        if (!value.is_object() || !charge(sizeof(Listing))) return false;
+        if (!fieldText(value, "service", out.source.ref.service, tokenBytes)
+            || !fieldText(value, "item", out.source.ref.item, tokenBytes)
+            || !fieldText(value, "key", out.source.ref.key, keyBytes)
             || !validRef(out.source.ref) || !compatibleListingItem(out.source.ref))
             return false;
-        const auto scope = obj.value("scope"_L1);
-        if (!scope.isUndefined() && !scope.isNull()
-            && (!scope.isString() || !bounded(scope.toString(), tokenBytes)))
+        const Json *scope = jsonqt::findField(value, "scope");
+        if (scope && !scope->is_null()
+            && (!scope->is_string() || !bounded(jsonqt::qstrVal(*scope), tokenBytes)))
             return false;
-        out.source.reportedScope = scope.isUndefined() ? inherited : reportedScope(scope);
-        const auto playable = obj.value("playable"_L1);
-        if (playable.isBool())
-            out.playable = playable.toBool() ? Playability::Playable : Playability::Unplayable;
-        else if (!playable.isUndefined() && !playable.isNull())
+        out.source.reportedScope = scope == nullptr ? inherited : reportedScope(scope);
+        const Json *playable = jsonqt::findField(value, "playable");
+        if (playable && playable->is_boolean())
+            out.playable = playable->get<bool>() ? Playability::Playable : Playability::Unplayable;
+        else if (playable && !playable->is_null())
             return false;
-        if (!fact(obj, "form"_L1, out.form, [this](auto v, auto &formOut) {
+        if (!fact(value, "form", out.form, [this](const Json &v, auto &formOut) {
                 return text(v, formOut, tokenBytes) && (formOut == "audio-track"_L1 || formOut == "official-video"_L1
                     || formOut == "user-upload"_L1 || matchesFormPattern(formOut));
             }))
             return false;
-        if (!fact(obj, "quality"_L1, out.quality, [this](auto v, auto &qualityOut) {
-                return array(v, qualityOut, [this](auto row, auto &rendition) { return readRendition(row, rendition); }, 32);
+        if (!fact(value, "quality", out.quality, [this](const Json &v, auto &qualityOut) {
+                return array(v, qualityOut, [this](const Json &row, auto &rendition) { return readRendition(row, rendition); }, 32);
             }))
             return false;
-        if (const auto ids = obj.value("identifiers"_L1); !ids.isUndefined()) {
-            if (!identifiers(ids, out.identifiers)) return false;
+        if (const Json *ids = jsonqt::findField(value, "identifiers")) {
+            if (!identifiers(*ids, out.identifiers)) return false;
         }
         return true;
     }
 
-    bool artist(const QJsonValue &value, Source &out, ReportedScope inherited)
+    bool artist(const Json &value, Source &out, ReportedScope inherited)
     {
-        if (!value.isObject()) return false;
-        const auto scope = value.toObject().value("scope"_L1);
-        out.reportedScope = scope.isUndefined() ? inherited : reportedScope(scope);
-        return (scope.isUndefined() || scope.isNull() || (scope.isString() && bounded(scope.toString(), tokenBytes)))
+        if (!value.is_object()) return false;
+        const Json *scope = jsonqt::findField(value, "scope");
+        out.reportedScope = scope == nullptr ? inherited : reportedScope(scope);
+        return (scope == nullptr || scope->is_null() || (scope->is_string() && bounded(jsonqt::qstrVal(*scope), tokenBytes)))
             && readRef(value, out.ref, true) && compatible(out.ref, SubjectKind::Artist);
     }
 
-    bool credit(const QJsonValue &value, Credit &out, ReportedScope inherited)
+    bool credit(const Json &value, Credit &out, ReportedScope inherited)
     {
-        if (!value.isObject()) return false;
-        const auto obj = value.toObject();
-        return optional(obj, "artist"_L1, out.artist, [this, inherited](auto v, auto &source) { return artist(v, source, inherited); })
-            && text(obj.value("name"_L1), out.name) && !out.name.isEmpty()
-            && optional(obj, "join"_L1, out.join, [this](auto v, auto &join) { return text(v, join); });
+        if (!value.is_object()) return false;
+        return optional(value, "artist", out.artist, [this, inherited](const Json &v, auto &source) { return artist(v, source, inherited); })
+            && fieldText(value, "name", out.name) && !out.name.isEmpty()
+            && optional(value, "join", out.join, [this](const Json &v, auto &join) { return text(v, join); });
     }
 
-    bool contributorRole(const QJsonValue &value, Role &out)
+    bool contributorRole(const Json &value, Role &out)
     {
+        if (!value.is_object()) return false;
         static const QSet<QString> vocabulary{
             u"main-artist"_s, u"featured-artist"_s, u"performer"_s, u"composer"_s, u"lyricist"_s,
             u"writer"_s, u"arranger"_s, u"conductor"_s, u"producer"_s, u"engineer"_s, u"mixer"_s,
             u"mastering"_s, u"remixer"_s,
         };
-        const auto obj = value.toObject();
-        return optional(obj, "role"_L1, out.role, [this](auto v, auto &role) {
+        return optional(value, "role", out.role, [this](const Json &v, auto &role) {
                 return text(v, role, tokenBytes) && vocabulary.contains(role);
             })
-            && optional(obj, "text"_L1, out.text, [this](auto v, auto &name) { return text(v, name); })
+            && optional(value, "text", out.text, [this](const Json &v, auto &name) { return text(v, name); })
             && (out.role || (out.text && !out.text->isEmpty()));
     }
 
-    bool contributor(const QJsonValue &value, Contributor &out, ReportedScope inherited)
+    bool contributor(const Json &value, Contributor &out, ReportedScope inherited)
     {
-        if (!value.isObject()) return false;
-        const auto obj = value.toObject();
-        return text(obj.value("name"_L1), out.name) && !out.name.isEmpty()
-            && optional(obj, "artist"_L1, out.artist, [this, inherited](auto v, auto &source) { return artist(v, source, inherited); })
-            && array(obj.value("roles"_L1), out.roles, [this](auto v, auto &role) { return contributorRole(v, role); }, 16)
+        if (!value.is_object()) return false;
+        const Json *rolesVal = jsonqt::findField(value, "roles");
+        return fieldText(value, "name", out.name) && !out.name.isEmpty()
+            && optional(value, "artist", out.artist, [this, inherited](const Json &v, auto &source) { return artist(v, source, inherited); })
+            && rolesVal && array(*rolesVal, out.roles, [this](const Json &v, auto &role) { return contributorRole(v, role); }, 16)
             && !out.roles.isEmpty();
     }
 
-    bool replayGain(const QJsonValue &value, ReplayGain &out)
+    bool replayGain(const Json &value, ReplayGain &out)
     {
-        const auto obj = value.toObject();
-        return text(obj.value("gain_db"_L1), out.gainDb, tokenBytes) && matchesDecimal(out.gainDb)
-            && text(obj.value("peak"_L1), out.peak, tokenBytes) && !out.peak.startsWith(u'-') && matchesDecimal(out.peak);
+        if (!value.is_object()) return false;
+        return fieldText(value, "gain_db", out.gainDb, tokenBytes) && matchesDecimal(out.gainDb)
+            && fieldText(value, "peak", out.peak, tokenBytes) && !out.peak.startsWith(u'-') && matchesDecimal(out.peak);
     }
 
-    bool alternate(const QJsonValue &value, Alternate &out)
+    bool alternate(const Json &value, Alternate &out)
     {
-        const auto obj = value.toObject();
-        const auto kind = obj.value("kind"_L1).toString();
+        if (!value.is_object()) return false;
+        const auto kind = jsonqt::qstr(value, "kind");
         if (kind == "alias"_L1) out.kind = Alternate::Kind::Alias;
         else if (kind == "sort"_L1) out.kind = Alternate::Kind::Sort;
         else if (kind == "transliteration"_L1) out.kind = Alternate::Kind::Transliteration;
         else return false;
-        return text(obj.value("text"_L1), out.text) && !out.text.isEmpty()
-            && optional(obj, "locale"_L1, out.locale, [this](auto v, auto &tag) {
+        return fieldText(value, "text", out.text) && !out.text.isEmpty()
+            && optional(value, "locale", out.locale, [this](const Json &v, auto &tag) {
                 return text(v, tag, tokenBytes) && matchesLocale(tag);
             })
-            && optional(obj, "script"_L1, out.script, [this](auto v, auto &tag) { return code(v, tag, "script"_L1); });
+            && optional(value, "script", out.script, [this](const Json &v, auto &tag) { return code(v, tag, "script"_L1); });
     }
 
-    bool code(const QJsonValue &value, QString &out, QLatin1StringView field)
+    bool code(const Json &value, QString &out, QLatin1StringView field)
     {
         if (!text(value, out, 4)) return false;
         if (field == "country"_L1) {
@@ -497,14 +505,14 @@ private:
             && isLowerAlpha(out[1].unicode()) && isLowerAlpha(out[2].unicode()) && isLowerAlpha(out[3].unicode());
     }
 
-    bool date(const QJsonValue &value, QString &out)
+    bool date(const Json &value, QString &out)
     {
         return text(value, out, 10) && matchesPartialIsoDate(out);
     }
 
-    bool identifiers(const QJsonValue &value, QVector<QString> &out)
+    bool identifiers(const Json &value, QVector<QString> &out)
     {
-        if (!array(value, out, [this](auto v, auto &id) { return text(v, id, keyBytes); })) return false;
+        if (!array(value, out, [this](const Json &v, auto &id) { return text(v, id, keyBytes); })) return false;
         QByteArray previous;
         for (const auto &id : out) {
             auto spelling = id.toUtf8();
@@ -522,23 +530,21 @@ private:
         return true;
     }
 
-    bool metadata(const QJsonValue &value, const Subject &kind, ReportedScope scope, Fields &out)
+    bool metadata(const Json &value, const Subject &kind, ReportedScope scope, Fields &out)
     {
-        if (!value.isObject()) return false;
-        const auto obj = value.toObject();
-        const auto accept = [&](QLatin1StringView field, auto &target, auto parse) {
-            if (obj.contains(field)) {
-                const std::string_view name(field.data(), static_cast<size_t>(field.size()));
+        if (!value.is_object()) return false;
+        const auto accept = [&](std::string_view field, auto &target, auto parse) {
+            if (value.contains(field)) {
                 const bool portable = kind.metadata.empty()
-                    ? field == "title"_L1 || field == "name"_L1
-                    : muzaiten::musicdata::isMetadataField(kind.metadata, name);
+                    ? field == "title" || field == "name"
+                    : muzaiten::musicdata::isMetadataField(kind.metadata, field);
                 if (!portable) return false;
             }
-            return fact(obj, field, target, parse);
+            return fact(value, field, target, parse);
         };
-        const auto string = [this](auto v, auto &s) { return text(v, s); };
-        const auto strings = [this, &string](auto v, auto &list) { return array(v, list, string); };
-        const auto distinct = [&](auto v, auto &list) {
+        const auto string = [this](const Json &v, auto &s) { return text(v, s); };
+        const auto strings = [this, &string](const Json &v, auto &list) { return array(v, list, string); };
+        const auto distinct = [&](const Json &v, auto &list) {
             if (!strings(v, list)) return false;
             QSet<QString> seen;
             for (const auto &element : list) {
@@ -547,81 +553,83 @@ private:
             }
             return true;
         };
-        const auto calendar = [this](auto v, auto &s) { return date(v, s); };
-        return accept("name"_L1, out.name, string) && accept("title"_L1, out.title, string)
-            && accept("released"_L1, out.released, calendar) && accept("original_released"_L1, out.originalReleased, calendar)
-            && accept("version"_L1, out.version, string) && accept("copyright"_L1, out.copyright, string)
-            && accept("duration_ms"_L1, out.durationMs, number)
-            && accept("explicit"_L1, out.explicitContent, [](auto v, bool &b) { b = v.toBool(); return v.isBool(); })
-            && accept("labels"_L1, out.labels, strings) && accept("genres"_L1, out.genres, strings)
-            && accept("identifiers"_L1, out.identifiers, [this](auto v, auto &list) { return identifiers(v, list); })
-            && accept("catalogue_numbers"_L1, out.catalogueNumbers, distinct) && accept("release_types"_L1, out.releaseTypes, distinct)
-            && accept("country"_L1, out.country, [this](auto v, auto &s) { return code(v, s, "country"_L1); })
-            && accept("language"_L1, out.language, [this](auto v, auto &s) { return code(v, s, "language"_L1); })
-            && accept("script"_L1, out.script, [this](auto v, auto &s) { return code(v, s, "script"_L1); })
-            && accept("medium_format"_L1, out.mediumFormat, [this](auto v, auto &s) { return text(v, s) && !s.isEmpty(); })
-            && accept("replaygain"_L1, out.replayGain, [this](auto v, auto &gain) { return replayGain(v, gain); })
-            && accept("credits"_L1, out.credits, [this, scope](auto v, auto &list) {
-                return array(v, list, [this, scope](auto row, auto &c) { return credit(row, c, scope); });
+        const auto calendar = [this](const Json &v, auto &s) { return date(v, s); };
+        return accept("name", out.name, string) && accept("title", out.title, string)
+            && accept("released", out.released, calendar) && accept("original_released", out.originalReleased, calendar)
+            && accept("version", out.version, string) && accept("copyright", out.copyright, string)
+            && accept("duration_ms", out.durationMs, number)
+            && accept("explicit", out.explicitContent, [](const Json &v, bool &b) {
+                if (!v.is_boolean()) return false;
+                b = v.get<bool>();
+                return true;
             })
-            && accept("contributors"_L1, out.contributors, [this, scope](auto v, auto &list) {
-                return array(v, list, [this, scope](auto row, auto &c) { return contributor(row, c, scope); });
+            && accept("labels", out.labels, strings) && accept("genres", out.genres, strings)
+            && accept("identifiers", out.identifiers, [this](const Json &v, auto &list) { return identifiers(v, list); })
+            && accept("catalogue_numbers", out.catalogueNumbers, distinct) && accept("release_types", out.releaseTypes, distinct)
+            && accept("country", out.country, [this](const Json &v, auto &s) { return code(v, s, "country"_L1); })
+            && accept("language", out.language, [this](const Json &v, auto &s) { return code(v, s, "language"_L1); })
+            && accept("script", out.script, [this](const Json &v, auto &s) { return code(v, s, "script"_L1); })
+            && accept("medium_format", out.mediumFormat, [this](const Json &v, auto &s) { return text(v, s) && !s.isEmpty(); })
+            && accept("replaygain", out.replayGain, [this](const Json &v, auto &gain) { return replayGain(v, gain); })
+            && accept("credits", out.credits, [this, scope](const Json &v, auto &list) {
+                return array(v, list, [this, scope](const Json &row, auto &c) { return credit(row, c, scope); });
             })
-            && accept("alternates"_L1, out.alternates, [this](auto v, auto &list) {
-                return array(v, list, [this](auto row, auto &a) { return alternate(row, a); });
+            && accept("contributors", out.contributors, [this, scope](const Json &v, auto &list) {
+                return array(v, list, [this, scope](const Json &row, auto &c) { return contributor(row, c, scope); });
+            })
+            && accept("alternates", out.alternates, [this](const Json &v, auto &list) {
+                return array(v, list, [this](const Json &row, auto &a) { return alternate(row, a); });
             });
     }
 
-    bool readRendition(const QJsonValue &value, Rendition &out)
+    bool readRendition(const Json &value, Rendition &out)
     {
-        if (!value.isObject()) return false;
-        const auto obj = value.toObject();
-        return optional(obj, "codec"_L1, out.codec, [this](auto v, auto &codec) {
+        if (!value.is_object()) return false;
+        return optional(value, "codec", out.codec, [this](const Json &v, auto &codec) {
                 return text(v, codec, tokenBytes) && matchesServicePattern(codec);
             })
-            && optional(obj, "bit_depth"_L1, out.bitDepth, number)
-            && optional(obj, "sample_rate_hz"_L1, out.sampleRateHz, number)
-            && optional(obj, "channels"_L1, out.channels, number)
-            && optional(obj, "bitrate_kbps"_L1, out.bitrateKbps, number);
+            && optional(value, "bit_depth", out.bitDepth, number)
+            && optional(value, "sample_rate_hz", out.sampleRateHz, number)
+            && optional(value, "channels", out.channels, number)
+            && optional(value, "bitrate_kbps", out.bitrateKbps, number);
     }
 
-    bool readArtwork(const QJsonValue &value, Artwork &out)
+    bool readArtwork(const Json &value, Artwork &out)
     {
-        const auto obj = value.toObject();
-        const auto dimension = [](auto v, int &pixels) {
+        if (!value.is_object()) return false;
+        const auto dimension = [](const Json &v, int &pixels) {
             quint64 size = 0;
             if (!number(v, size) || size == 0 || size > 32768) return false;
             pixels = static_cast<int>(size);
             return true;
         };
-        const auto provisionalVal = obj.value("provisional"_L1);
-        out.provisional = provisionalVal.isBool() && provisionalVal.toBool();
-        return text(obj.value("ref"_L1), out.ref, keyBytes) && !out.ref.isEmpty()
-            && optional(obj, "sha256"_L1, out.sha256, [this](auto v, auto &bytes) {
-                const auto hash = v.toString();
+        out.provisional = jsonqt::boolField(value, "provisional", false);
+        return fieldText(value, "ref", out.ref, keyBytes) && !out.ref.isEmpty()
+            && optional(value, "sha256", out.sha256, [this](const Json &v, auto &bytes) {
+                if (!v.is_string()) return false;
+                const auto hash = jsonqt::qstrVal(v);
                 if (!matchesHex64(hash) || !charge(64)) return false;
                 bytes = QByteArray::fromHex(hash.toLatin1());
                 return true;
             })
-            && optional(obj, "w"_L1, out.width, dimension) && optional(obj, "h"_L1, out.height, dimension);
+            && optional(value, "w", out.width, dimension) && optional(value, "h", out.height, dimension);
     }
 
-    bool readReleaseSummary(const QJsonValue &value, ReleaseSummary &out)
+    bool readReleaseSummary(const Json &value, ReleaseSummary &out)
     {
-        if (!value.isObject()) return false;
-        const auto obj = value.toObject();
-        if (!text(obj.value("title"_L1), out.title) || out.title.isEmpty()) return false;
-        return optional(obj, "ref"_L1, out.ref, [this](auto v, auto &ref) {
+        if (!value.is_object()) return false;
+        if (!fieldText(value, "title", out.title) || out.title.isEmpty()) return false;
+        return optional(value, "ref", out.ref, [this](const Json &v, auto &ref) {
             return readRef(v, ref) && compatible(ref, SubjectKind::Release);
         });
     }
 
-    bool readOptionalLikeStatus(const QJsonObject &obj, QString &out)
+    bool readOptionalLikeStatus(const Json &obj, QString &out)
     {
-        const auto value = obj.value("like_status"_L1);
-        if (value.isUndefined() || value.isNull()) return true;
+        const Json *value = jsonqt::findField(obj, "like_status");
+        if (!value || value->is_null()) return true;
         QString s;
-        if (!text(value, s, tokenBytes)) return false;
+        if (!text(*value, s, tokenBytes)) return false;
         if (s != "like"_L1 && s != "dislike"_L1 && s != "indifferent"_L1) return false;
         out = std::move(s);
         return true;
@@ -633,17 +641,15 @@ public:
     explicit PresentationReader(qsizetype actionItems, qsizetype listItems = -1)
         : actionItemCount(actionItems), listItemCount(listItems >= 0 ? listItems : actionItems) {}
 
-    bool read(const QJsonValue &value, QVector<Component> &out, int depth = 1)
+    bool read(const Json &value, QVector<Component> &out, int depth = 1)
     {
-        if (!value.isArray() || depth > 4) return false;
-        const auto array = value.toArray();
-        if (array.size() > 64 - components) return false;
-        for (const auto &entry : array) {
-            if (!entry.isObject() || ++components > 64) return false;
-            const auto object = entry.toObject();
+        if (!value.is_array() || depth > 4) return false;
+        if (static_cast<qsizetype>(value.size()) > 64 - components) return false;
+        for (const auto &entry : value) {
+            if (!entry.is_object() || ++components > 64) return false;
             Component component;
             bool omit = false;
-            if (!readComponent(object, component, depth, omit)) return false;
+            if (!readComponent(entry, component, depth, omit)) return false;
             if (!omit) out.append(std::move(component));
         }
         return true;
@@ -658,21 +664,26 @@ private:
     int actions = 0;
     QSet<int> usedRows;
 
-    bool text(const QJsonValue &value, QString &out, qsizetype limit = 1024)
+    bool text(const Json &value, QString &out, qsizetype limit = 1024)
     {
-        if (!value.isString()) return false;
-        out = value.toString();
+        if (!value.is_string()) return false;
+        out = jsonqt::qstrVal(value);
         textSize += out.size() * 2;
         return !out.trimmed().isEmpty() && bounded(out, limit) && textSize <= 16 * 1024;
     }
 
-    bool rows(const QJsonValue &value, QVector<int> &out)
+    bool fieldText(const Json &object, std::string_view key, QString &out, qsizetype limit = 1024)
     {
-        if (!value.isArray()) return false;
-        const auto array = value.toArray();
-        if (array.size() > listItemCount - usedRows.size()) return false;
-        for (const auto &entry : array) {
-            const auto row = entry.toInteger(-1);
+        const Json *val = jsonqt::findField(object, key);
+        return val && text(*val, out, limit);
+    }
+
+    bool rows(const Json &value, QVector<int> &out)
+    {
+        if (!value.is_array()) return false;
+        if (static_cast<qsizetype>(value.size()) > listItemCount - usedRows.size()) return false;
+        for (const auto &entry : value) {
+            const auto row = muzaiten::native::getInt64(entry).value_or(-1);
             if (row < 0 || row >= listItemCount || usedRows.contains(int(row))) return false;
             usedRows.insert(int(row));
             out.append(int(row));
@@ -680,124 +691,136 @@ private:
         return true;
     }
 
-    bool action(const QJsonObject &object, Component &out)
+    bool action(const Json &object, Component &out)
     {
-        if (++actions > 16 || !text(object.value("label"_L1), out.text, 160)) return false;
-        const auto verb = object.value("action"_L1);
-        if (!verb.isString() || !bounded(verb.toString(), tokenBytes)) return false;
-        if (object.contains("fields"_L1) || object.contains("input"_L1)) return false;
+        if (++actions > 16 || !fieldText(object, "label", out.text, 160)) return false;
+        const Json *verb = jsonqt::findField(object, "action");
+        if (!verb || !verb->is_string() || !bounded(jsonqt::qstrVal(*verb), tokenBytes)) return false;
+        if (object.contains("fields") || object.contains("input")) return false;
         out.actionIndex = actions;
         using enum Component::Action;
-        if (verb == "open-destination"_L1) out.action = OpenDestination;
-        else if (verb == "search"_L1) out.action = Search;
-        else if (verb == "enqueue"_L1) out.action = Enqueue;
-        else if (verb == "play-next"_L1) out.action = PlayNext;
-        else if (verb == "play-now"_L1) out.action = PlayNow;
-        else if (verb == "rate"_L1) out.action = Rate;
-        else if (verb == "prefer"_L1) out.action = Prefer;
-        else if (verb == "invoke"_L1) out.action = Invoke;
+        const auto &verbStr = verb->get_ref<const std::string &>();
+        if (verbStr == "open-destination") out.action = OpenDestination;
+        else if (verbStr == "search") out.action = Search;
+        else if (verbStr == "enqueue") out.action = Enqueue;
+        else if (verbStr == "play-next") out.action = PlayNext;
+        else if (verbStr == "play-now") out.action = PlayNow;
+        else if (verbStr == "rate") out.action = Rate;
+        else if (verbStr == "prefer") out.action = Prefer;
+        else if (verbStr == "invoke") out.action = Invoke;
         else return true;
-        if (out.action == Search) return text(object.value("query"_L1), out.target);
+        if (out.action == Search) return fieldText(object, "query", out.target);
         if (out.action == OpenDestination || out.action == Invoke) {
-            if (!text(object.value("id"_L1), out.target, tokenBytes) || !matchesIdPattern(out.target)) return false;
+            if (!fieldText(object, "id", out.target, tokenBytes) || !matchesIdPattern(out.target)) return false;
         }
-        if (out.action == OpenDestination || (out.action == Invoke && !object.contains("subject"_L1))) return true;
-        const auto subject = object.value("subject"_L1).toObject();
-        const auto row = subject.value("row"_L1).toInteger(-1);
-        if (subject.size() != 1 || row < 0 || row >= actionItemCount) return false;
+        if (out.action == OpenDestination || (out.action == Invoke && !object.contains("subject"))) return true;
+        const Json *subjectVal = jsonqt::findField(object, "subject");
+        if (!subjectVal || !subjectVal->is_object() || subjectVal->size() != 1) return false;
+        const auto row = muzaiten::native::getInt64(*subjectVal, "row", -1);
+        if (row < 0 || row >= actionItemCount) return false;
         out.actionRow = int(row);
         if (out.action == Rate) {
-            const auto rating = object.value("value"_L1);
-            const auto score = rating.toInteger(-1);
-            if (!rating.isNull() && (score < 0 || score > 100)) return false;
+            const Json *rating = jsonqt::findField(object, "value");
+            if (!rating) return false;
+            const auto score = muzaiten::native::getInt64(*rating).value_or(-1);
+            if (!rating->is_null() && (score < 0 || score > 100)) return false;
             out.rating = int(score);
         }
         if (out.action == Prefer) {
-            out.preference = object.value("value"_L1).toString();
+            out.preference = jsonqt::qstr(object, "value");
             if (out.preference != "like"_L1 && out.preference != "dislike"_L1 && out.preference != "clear"_L1) return false;
         }
         return true;
     }
 
-    bool header(const QJsonObject &object, Component &out)
+    bool header(const Json &object, Component &out)
     {
-        if (!text(object.value("title"_L1), out.text)) return false;
-        if (object.contains("subtitle"_L1) && !text(object.value("subtitle"_L1), out.subtitle)) return false;
-        const auto subject = object.value("subject"_L1).toObject();
-        const auto cover = object.value("cover"_L1);
-        if (object.contains("artwork"_L1) || (!cover.isUndefined() && !cover.isBool())) return false;
-        if (!object.contains("subject"_L1)) return cover.isUndefined();
-        const auto row = subject.value("row"_L1).toInteger(-1);
-        if (subject.size() != 1 || row < 0 || row >= actionItemCount) return false;
-        out.subject = Component::HeaderSubject{int(row), cover.toBool()};
+        if (!fieldText(object, "title", out.text)) return false;
+        if (object.contains("subtitle") && !fieldText(object, "subtitle", out.subtitle)) return false;
+        const Json *cover = jsonqt::findField(object, "cover");
+        if (object.contains("artwork") || (cover && !cover->is_boolean())) return false;
+        const Json *subjectVal = jsonqt::findField(object, "subject");
+        if (!subjectVal) return cover == nullptr;
+        if (!subjectVal->is_object() || subjectVal->size() != 1) return false;
+        const auto row = muzaiten::native::getInt64(*subjectVal, "row", -1);
+        if (row < 0 || row >= actionItemCount) return false;
+        out.subject = Component::HeaderSubject{int(row), cover ? cover->get<bool>() : false};
         return true;
     }
 
-    bool readComponent(const QJsonObject &object, Component &out, int depth, bool &omit)
+    bool readComponent(const Json &object, Component &out, int depth, bool &omit)
     {
         using enum Component::Kind;
-        const auto type = object.value("type"_L1);
-        if (!type.isString() || !bounded(type.toString(), tokenBytes)) return false;
-        if (type == "group"_L1) {
+        const Json *type = jsonqt::findField(object, "type");
+        if (!type || !type->is_string() || !bounded(jsonqt::qstrVal(*type), tokenBytes)) return false;
+        const auto &typeStr = type->get_ref<const std::string &>();
+        if (typeStr == "group") {
             out.kind = Group;
-            return read(object.value("components"_L1), out.children, depth + 1);
+            const Json *comps = jsonqt::findField(object, "components");
+            return comps && read(*comps, out.children, depth + 1);
         }
-        if (type == "heading"_L1 || type == "text"_L1) {
-            out.kind = type == "heading"_L1 ? Heading : Text;
-            return text(object.value("text"_L1), out.text);
+        if (typeStr == "heading" || typeStr == "text") {
+            out.kind = typeStr == "heading" ? Heading : Text;
+            return fieldText(object, "text", out.text);
         }
-        if (type == "header"_L1) {
+        if (typeStr == "header") {
             out.kind = Header;
             return header(object, out);
         }
-        if (type == "list"_L1 || type == "grid"_L1) {
-            out.kind = type == "list"_L1 ? List : Grid;
-            return rows(object.value("rows"_L1), out.rows);
+        if (typeStr == "list" || typeStr == "grid") {
+            out.kind = typeStr == "list" ? List : Grid;
+            const Json *rowsVal = jsonqt::findField(object, "rows");
+            return rowsVal && rows(*rowsVal, out.rows);
         }
-        if (type == "action"_L1) {
+        if (typeStr == "action") {
             out.kind = Action;
             return action(object, out);
         }
-        if (object.value("required"_L1) != QJsonValue(false)) return false;
-        const auto fallback = object.value("fallback"_L1);
-        omit = fallback.isUndefined() || fallback.isNull();
-        return omit || text(fallback, out.text);
+        const Json *required = jsonqt::findField(object, "required");
+        if (!required || !required->is_boolean() || required->get<bool>() != false) return false;
+        const Json *fallback = jsonqt::findField(object, "fallback");
+        omit = !fallback || fallback->is_null();
+        return omit || text(*fallback, out.text);
     }
 };
 }
 
-std::optional<CatalogueInvocation> invocation(const QJsonValue &value)
+std::optional<CatalogueInvocation> invocation(const Json &value)
 {
-    if (!value.isObject()) return {};
-    const auto object = value.toObject();
+    if (!value.is_object()) return {};
     CatalogueInvocation result;
-    result.outcome = object.value("outcome"_L1).toString();
+    result.outcome = jsonqt::qstr(value, "outcome");
     if (result.outcome != "message"_L1 && result.outcome != "enqueue"_L1
         && result.outcome != "play-next"_L1 && result.outcome != "play-now"_L1) return {};
-    const auto fields = object.value("fields"_L1);
-    if (object.size() != (fields.isUndefined() ? 1 : 2)
-        || (!fields.isUndefined() && !fields.isArray()) || fields.toArray().size() > 8) return {};
+    const Json *fields = jsonqt::findField(value, "fields");
+    if (value.size() != (fields == nullptr ? 1u : 2u)
+        || (fields != nullptr && (!fields->is_array() || fields->size() > 8))) return {};
     QSet<QString> used;
-    for (const auto &entry : fields.toArray()) {
-        const auto field = entry.toObject();
-        const auto name = field.value("id"_L1).toString();
-        const auto label = field.value("label"_L1).toString();
-        if (field.size() != 3 || field.value("kind"_L1) != "text"_L1 || !matchesIdPattern(name)
-            || used.contains(name) || label.trimmed().isEmpty() || !bounded(label, 160)
-            || label.contains(u'\n') || label.contains(u'\r')) return {};
-        used.insert(name);
-        result.fields.append({name, label});
+    if (fields) {
+        for (const auto &entry : *fields) {
+            if (!entry.is_object() || entry.size() != 3) return {};
+            const auto name = jsonqt::qstr(entry, "id");
+            const auto label = jsonqt::qstr(entry, "label");
+            if (jsonqt::qstr(entry, "kind") != "text"_L1 || !matchesIdPattern(name)
+                || used.contains(name) || label.trimmed().isEmpty() || !bounded(label, 160)
+                || label.contains(u'\n') || label.contains(u'\r')) return {};
+            used.insert(name);
+            result.fields.append({name, label});
+        }
     }
     return result;
 }
 
-bool validActionInput(const CatalogueInvocation &form, const QJsonObject &input)
+bool validActionInput(const CatalogueInvocation &form, const Json &input)
 {
-    return input.size() == form.fields.size() && std::ranges::all_of(form.fields, [&](const auto &field) {
-        const auto value = input.value(field.id);
-        const auto text = value.toString();
-        return value.isString() && bounded(text, 1024) && !text.contains(u'\n') && !text.contains(u'\r');
-    });
+    return input.is_object()
+        && static_cast<qsizetype>(input.size()) == form.fields.size()
+        && std::ranges::all_of(form.fields, [&](const auto &field) {
+            const Json *value = jsonqt::findField(input, jsonqt::jstr(field.id));
+            if (!value || !value->is_string()) return false;
+            const auto text = jsonqt::qstrVal(*value);
+            return bounded(text, 1024) && !text.contains(u'\n') && !text.contains(u'\r');
+        });
 }
 
 std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &connection)
@@ -807,79 +830,85 @@ std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &
         auto params = connection.toJson();
         if constexpr (std::is_same_v<T, Detail>) {
             if (!validRef(input.ref) || !compatible(input.ref, input.kind)) return {};
-            params.insert("ref"_L1, QJsonObject{{u"service"_s, input.ref.service}, {u"item"_s, input.ref.item}, {u"key"_s, input.ref.key}});
-            if (input.limit > 0) params.insert("limit"_L1, std::clamp(input.limit, 1, 200));
-            if (input.refresh && input.cursor.isEmpty()) params.insert("refresh"_L1, true);
+            params["ref"] = Json{{"service", jsonqt::jstr(input.ref.service)},
+                                 {"item", jsonqt::jstr(input.ref.item)},
+                                 {"key", jsonqt::jstr(input.ref.key)}};
+            if (input.limit > 0) params["limit"] = std::clamp(input.limit, 1, 200);
+            if (input.refresh && input.cursor.isEmpty()) params["refresh"] = true;
             return Request{u"catalogue.detail"_s, std::move(params)};
         } else if constexpr (std::is_same_v<T, Browse>) {
             if (input.destination.isEmpty() || !safeText(input.destination, keyBytes)) return {};
-            params.insert("destination"_L1, input.destination);
+            params["destination"] = jsonqt::jstr(input.destination);
             return Request{u"catalogue.page"_s, std::move(params)};
         } else {
             if (!bounded(input.query, textBytes)) return {};
-            params.insert("query"_L1, input.query);
+            params["query"] = jsonqt::jstr(input.query);
             return Request{u"catalogue.search"_s, std::move(params)};
         }
     }, query);
 }
 
-std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
+std::optional<Decoded> decode(const Json &response, const Query &query)
 {
+    if (!response.is_object()) return {};
     for (auto it = response.begin(); it != response.end(); ++it)
-        if (it.key() != "presentation"_L1 && !shallow(it.value(), maxDepth - 1)) return {};
+        if (it.key() != "presentation" && !shallow(it.value(), maxDepth - 1)) return {};
     Reader reader;
     Decoded result;
-    const auto kind = response.value("collection_kind"_L1);
-    if (!kind.isUndefined() && !kind.isNull()) {
-        result.collectionKind = kind.toString();
+    if (const Json *kind = jsonqt::findField(response, "collection_kind"); kind && !kind->is_null()) {
+        result.collectionKind = jsonqt::qstrVal(*kind);
         if (result.collectionKind != "finite"_L1 && result.collectionKind != "generated"_L1
             && result.collectionKind != "unknown"_L1) return {};
     }
-    const auto dynamic = response.value("is_dynamic"_L1);
-    if (!dynamic.isUndefined() && !dynamic.isNull() && !dynamic.isBool()) return {};
-    if (dynamic.toBool()) result.collectionKind = u"generated"_s;
-    const auto ordering = response.value("ordering"_L1);
-    if (!ordering.isUndefined() && !ordering.isNull()) {
-        result.ordering = ordering.toString();
+    const Json *dynamic = jsonqt::findField(response, "is_dynamic");
+    if (dynamic && !dynamic->is_null() && !dynamic->is_boolean()) return {};
+    if (dynamic && dynamic->is_boolean() && dynamic->get<bool>()) result.collectionKind = u"generated"_s;
+    if (const Json *ordering = jsonqt::findField(response, "ordering"); ordering && !ordering->is_null()) {
+        result.ordering = jsonqt::qstrVal(*ordering);
         if (!safeText(result.ordering, tokenBytes) || !matchesItemPattern(result.ordering)) return {};
     }
     if (const auto *detail = std::get_if<Detail>(&query)) {
         auto &item = result.content.emplace<Item>();
-        if (!reader.readItem(response.value("item"_L1), item)
+        const Json *itemVal = jsonqt::findField(response, "item");
+        if (!itemVal || !reader.readItem(*itemVal, item)
             || item.source.ref != detail->ref || item.kind != detail->kind) return {};
-        if (response.contains("items"_L1) && !reader.items(response.value("items"_L1), result.detailItems))
+        if (const Json *itemsVal = jsonqt::findField(response, "items");
+            itemsVal && !reader.items(*itemsVal, result.detailItems))
             return {};
-        if (response.contains("next"_L1) && !reader.next(response.value("next"_L1), result.next))
+        if (const Json *nextVal = jsonqt::findField(response, "next");
+            nextVal && !reader.next(*nextVal, result.next))
             return {};
-        if (const auto total = response.value("total_count"_L1); !total.isUndefined() && !total.isNull()) {
-            const qint64 count = total.toInteger(-1);
-            if (!total.isDouble() || count < 0 || count > 1000000) return {};
-            result.detailTotalCount = static_cast<int>(count);
+        if (const Json *total = jsonqt::findField(response, "total_count"); total && !total->is_null()) {
+            const auto count = muzaiten::native::getInt64(*total);
+            if (!total->is_number() || !count || *count < 0 || *count > 1000000) return {};
+            result.detailTotalCount = static_cast<int>(*count);
         }
         result.detailDynamic = result.collectionKind == "generated"_L1;
     } else {
         auto &page = result.content.emplace<Page>();
-        if (response.contains("item"_L1) || !reader.items(response.value("items"_L1), page.items)
-            || !reader.next(response.value("next"_L1), result.next))
+        const Json *itemsVal = jsonqt::findField(response, "items");
+        const Json *nextVal = jsonqt::findField(response, "next");
+        if (response.contains("item") || !itemsVal || !reader.items(*itemsVal, page.items)
+            || !nextVal || !reader.next(*nextVal, result.next))
             return {};
-        if (const auto total = response.value("total_count"_L1); total.isDouble()) {
-            const qint64 count = total.toInteger(-1);
-            if (count >= 0 && count <= 1000000) {
-                page.totalCount = static_cast<int>(count);
+        if (const Json *total = jsonqt::findField(response, "total_count"); total && total->is_number()) {
+            const auto count = muzaiten::native::getInt64(*total);
+            if (count && *count >= 0 && *count <= 1000000) {
+                page.totalCount = static_cast<int>(*count);
             }
         }
     }
     result.retainedBytes = reader.bytes() + 2 * (result.ordering.size() + result.collectionKind.size());
     if (result.retainedBytes > resultBytes) return {};
-    const auto presentation = response.value("presentation"_L1);
-    if (!presentation.isUndefined()) {
-        const auto document = presentation.toObject();
+    if (const Json *presentation = jsonqt::findField(response, "presentation")) {
         auto &layout = result.presentation;
         const auto *page = std::get_if<Page>(&result.content);
         PresentationReader layoutReader(page ? page->items.size() : 1,
                                         page ? page->items.size() : result.detailItems.size());
-        if (shallow(presentation, maxDepth - 1) && document.value("pm_version"_L1) == QJsonValue(1)
-            && layoutReader.read(document.value("components"_L1), layout.components)
+        const Json *pmVersion = presentation->is_object() ? jsonqt::findField(*presentation, "pm_version") : nullptr;
+        const Json *components = presentation->is_object() ? jsonqt::findField(*presentation, "components") : nullptr;
+        if (shallow(*presentation, maxDepth - 1) && pmVersion && muzaiten::native::getInt(*pmVersion) == 1
+            && components && layoutReader.read(*components, layout.components)
             && result.retainedBytes + layoutReader.bytes() <= resultBytes) {
             layout.mode = Presentation::Mode::Layout;
             result.retainedBytes += layoutReader.bytes();
@@ -897,21 +926,23 @@ void Pagination::forkQueue(const QVector<Item> &items)
     for (const auto &item : items) queuePrefix->append({item.source.ref, item.occurrenceKey});
 }
 
-void Pagination::seedQueue(const QJsonArray &items, const ExtensionServiceItem &playable)
+void Pagination::seedQueue(const Json &items, const ExtensionServiceItem &playable)
 {
-    if (items.isEmpty() || items.size() > maxRows) return;
+    if (!items.is_array() || items.empty() || static_cast<qsizetype>(items.size()) > maxRows) return;
     QVector<Member> prefix;
     QHash<QString, Reference> keys;
     for (const auto &entry : items) {
-        const auto obj = entry.toObject();
-        const auto key = obj.value("occurrence_key"_L1);
-        const auto service = obj.value("service"_L1);
-        Reference ref{playable.service, playable.item, obj.value("item"_L1).toString()};
-        if (!validRef(ref) || (!service.isUndefined() && service != ref.service)
-            || (!key.isUndefined() && (key.toString().isEmpty() || !safeText(key.toString(), keyBytes)
-                                       || keys.contains(key.toString())))) return;
-        if (key.isString()) keys.insert(key.toString(), ref);
-        prefix.append({std::move(ref), key.toString()});
+        if (!entry.is_object()) return;
+        const Json *keyVal = jsonqt::findField(entry, "occurrence_key");
+        const Json *serviceVal = jsonqt::findField(entry, "service");
+        Reference ref{playable.service, playable.item, jsonqt::qstr(entry, "item")};
+        const QString keyStr = keyVal ? jsonqt::qstrVal(*keyVal) : QString{};
+        if (!validRef(ref)
+            || (serviceVal && (!serviceVal->is_string() || jsonqt::qstrVal(*serviceVal) != ref.service))
+            || (keyVal && (!keyVal->is_string() || keyStr.isEmpty() || !safeText(keyStr, keyBytes)
+                           || keys.contains(keyStr)))) return;
+        if (keyVal && keyVal->is_string()) keys.insert(keyStr, ref);
+        prefix.append({std::move(ref), keyStr});
     }
     collectionKind = u"finite"_s;
     rows = prefix.size();

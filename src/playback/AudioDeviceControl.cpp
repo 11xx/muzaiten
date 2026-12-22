@@ -1,13 +1,9 @@
 #include "playback/AudioDeviceControl.h"
 
+#include "core/JsonQt.h"
 #include "core/ThreadGuard.h"
 #include "native/Process.h"
 #include "native/ThreadPool.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QJsonValue>
 
 #include <atomic>
 #include <chrono>
@@ -106,13 +102,13 @@ bool hasExecutableInPath(std::string_view executable)
 }
 
 // pw-dump stores numeric props as JSON strings ("3"); accept either form.
-int propToInt(const QJsonValue &value, int fallback = -1)
+int propToInt(const muzaiten::native::Json &value, int fallback = -1)
 {
-    if (value.isDouble())
-        return static_cast<int>(value.toDouble());
-    if (value.isString()) {
+    if (value.is_number())
+        return static_cast<int>(value.get<double>());
+    if (value.is_string()) {
         bool ok = false;
-        const int n = value.toString().toInt(&ok);
+        const int n = muzaiten::jsonqt::qstrVal(value).toInt(&ok);
         return ok ? n : fallback;
     }
     return fallback;
@@ -160,57 +156,60 @@ bool run(const QString &program, const QStringList &args, QByteArray *out, QStri
 
 // Parse one pw-dump Device object into a DeviceState. Returns nullopt for
 // non-ALSA devices or entries without a hw: path.
-std::optional<DeviceState> parseDevice(const QJsonObject &obj)
+std::optional<DeviceState> parseDevice(const muzaiten::native::Json &obj)
 {
-    if (obj.value(QStringLiteral("type")).toString() != QStringLiteral("PipeWire:Interface:Device"))
+    namespace jsonqt = muzaiten::jsonqt;
+    using muzaiten::native::Json;
+    if (!obj.is_object() || jsonqt::qstr(obj, "type") != QStringLiteral("PipeWire:Interface:Device"))
         return std::nullopt;
 
-    const QJsonObject info  = obj.value(QStringLiteral("info")).toObject();
-    const QJsonObject props = info.value(QStringLiteral("props")).toObject();
-    if (props.value(QStringLiteral("device.api")).toString() != QStringLiteral("alsa"))
+    const Json info  = jsonqt::fieldObject(obj, "info");
+    const Json props = jsonqt::fieldObject(info, "props");
+    if (jsonqt::qstr(props, "device.api") != QStringLiteral("alsa"))
         return std::nullopt;
 
-    const QString hwPath = props.value(QStringLiteral("api.alsa.path")).toString();
+    const QString hwPath = jsonqt::qstr(props, "api.alsa.path");
     if (hwPath.isEmpty())
         return std::nullopt;
 
     DeviceState dev;
-    dev.pwId        = propToInt(obj.value(QStringLiteral("id")));
-    dev.cardIndex   = propToInt(props.value(QStringLiteral("api.alsa.card")));
+    dev.pwId        = propToInt(jsonqt::fieldValue(obj, "id"));
+    dev.cardIndex   = propToInt(jsonqt::fieldValue(props, "api.alsa.card"));
     dev.hwPath      = hwPath;
-    dev.stableId    = props.value(QStringLiteral("device.name")).toString();
-    dev.description = props.value(QStringLiteral("device.description")).toString();
+    dev.stableId    = jsonqt::qstr(props, "device.name");
+    dev.description = jsonqt::qstr(props, "device.description");
     if (dev.description.isEmpty())
-        dev.description = props.value(QStringLiteral("device.nick")).toString();
+        dev.description = jsonqt::qstr(props, "device.nick");
     if (dev.description.isEmpty())
         dev.description = hwPath;
 
-    const QJsonObject params = info.value(QStringLiteral("params")).toObject();
+    const Json params = jsonqt::fieldObject(info, "params");
 
     // The active profile is reported as a single-element Profile array.
-    const QJsonArray profile = params.value(QStringLiteral("Profile")).toArray();
-    if (!profile.isEmpty()) {
-        const QJsonObject cur = profile.first().toObject();
-        dev.currentProfileIndex = propToInt(cur.value(QStringLiteral("index")));
-        dev.currentProfileName  = cur.value(QStringLiteral("name")).toString();
+    const Json profile = jsonqt::fieldArray(params, "Profile");
+    if (!profile.empty() && profile.front().is_object()) {
+        const Json &cur = profile.front();
+        dev.currentProfileIndex = propToInt(jsonqt::fieldValue(cur, "index"));
+        dev.currentProfileName  = jsonqt::qstr(cur, "name");
     }
 
     // EnumProfile lists every selectable profile; pick out "off" and the
     // highest-priority available audio profile for restore.
     int bestPriority = -1;
-    for (const QJsonValue &value : params.value(QStringLiteral("EnumProfile")).toArray()) {
-        const QJsonObject p = value.toObject();
-        const int index    = propToInt(p.value(QStringLiteral("index")));
-        const QString name = p.value(QStringLiteral("name")).toString();
+    for (const Json &p : jsonqt::fieldArray(params, "EnumProfile")) {
+        if (!p.is_object())
+            continue;
+        const int index    = propToInt(jsonqt::fieldValue(p, "index"));
+        const QString name = jsonqt::qstr(p, "name");
         if (name == QStringLiteral("off")) {
             dev.offProfileIndex = index;
             continue;
         }
         // "available" is the string "yes"/"no"/"unknown"; treat anything but a
         // hard "no" as a restore candidate.
-        if (p.value(QStringLiteral("available")).toString() == QStringLiteral("no"))
+        if (jsonqt::qstr(p, "available") == QStringLiteral("no"))
             continue;
-        const int priority = propToInt(p.value(QStringLiteral("priority")), 0);
+        const int priority = propToInt(jsonqt::fieldValue(p, "priority"), 0);
         if (priority > bestPriority) {
             bestPriority = priority;
             dev.bestAudioProfileIndex = index;
@@ -312,8 +311,8 @@ Snapshot parseSnapshot(const std::optional<QByteArray> &out)
 {
     if (!out)
         return {};
-    const QJsonDocument doc = QJsonDocument::fromJson(*out);
-    return {doc.isArray() ? doc.array() : QJsonArray()};
+    auto parsed = muzaiten::jsonqt::parseJsonArray(*out);
+    return {parsed ? std::move(*parsed) : muzaiten::native::Json::array()};
 }
 
 bool setProfile(const DeviceState &dev, const std::function<int(const DeviceState &)> &selectProfile,
@@ -351,13 +350,15 @@ struct SinkNode {
 
 std::optional<SinkNode> findSinkNode(const Snapshot &graph, const QString &hwPath)
 {
-    if (hwPath.isEmpty())
+    namespace jsonqt = muzaiten::jsonqt;
+    using muzaiten::native::Json;
+    if (hwPath.isEmpty() || !graph.objects.is_array())
         return std::nullopt;
-    const QJsonArray &arr = graph.objects;
+    const Json &arr = graph.objects;
 
     int deviceId = -1;
-    for (const QJsonValue &value : arr) {
-        if (auto dev = parseDevice(value.toObject()); dev && dev->hwPath == hwPath) {
+    for (const Json &value : arr) {
+        if (auto dev = parseDevice(value); dev && dev->hwPath == hwPath) {
             deviceId = dev->pwId;
             break;
         }
@@ -365,16 +366,16 @@ std::optional<SinkNode> findSinkNode(const Snapshot &graph, const QString &hwPat
     if (deviceId < 0)
         return std::nullopt;
 
-    for (const QJsonValue &value : arr) {
-        const QJsonObject obj = value.toObject();
-        if (obj.value(QStringLiteral("type")).toString() != QStringLiteral("PipeWire:Interface:Node"))
+    for (const Json &obj : arr) {
+        if (!obj.is_object())
             continue;
-        const QJsonObject props = obj.value(QStringLiteral("info")).toObject()
-                                      .value(QStringLiteral("props")).toObject();
-        if (props.value(QStringLiteral("media.class")).toString() == QStringLiteral("Audio/Sink")
-            && propToInt(props.value(QStringLiteral("device.id")), -1) == deviceId) {
-            return SinkNode{propToInt(obj.value(QStringLiteral("id"))),
-                            props.value(QStringLiteral("node.name")).toString()};
+        if (jsonqt::qstr(obj, "type") != QStringLiteral("PipeWire:Interface:Node"))
+            continue;
+        const Json props = jsonqt::fieldObject(jsonqt::fieldObject(obj, "info"), "props");
+        if (jsonqt::qstr(props, "media.class") == QStringLiteral("Audio/Sink")
+            && propToInt(jsonqt::fieldValue(props, "device.id"), -1) == deviceId) {
+            return SinkNode{propToInt(jsonqt::fieldValue(obj, "id")),
+                            jsonqt::qstr(props, "node.name")};
         }
     }
     return std::nullopt;
@@ -449,8 +450,10 @@ void readSnapshot(muzaiten::native::AliveToken guard, std::function<void(const S
 QVector<DeviceState> enumerate(const Snapshot &graph)
 {
     QVector<DeviceState> devices;
-    for (const QJsonValue &value : graph.objects) {
-        if (auto dev = parseDevice(value.toObject()))
+    if (!graph.objects.is_array())
+        return devices;
+    for (const muzaiten::native::Json &value : graph.objects) {
+        if (auto dev = parseDevice(value))
             devices.append(*dev);
     }
     return devices;

@@ -2,16 +2,13 @@
 #include "core/ScanReadWitness.h"
 
 #include "app/StorePathChecks.h"
+#include "core/JsonQt.h"
 #include "core/SdBusLoopDriver.h"
 #include "domain/CoreStore.h"
 #include "fs/FilePublish.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/Log.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonParseError>
 
 #include <algorithm>
 #include <array>
@@ -31,6 +28,8 @@
 
 using namespace Qt::StringLiterals;
 using namespace muzaiten::domain;
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 namespace fs = std::filesystem;
 
 namespace {
@@ -47,7 +46,7 @@ bool isTransientResourceRefusal(const CoreError &error)
         || error.detail.find("time limit") != std::string::npos;
 }
 
-QString pathOf(const QJsonObject &choice) { return choice.value(u"folder"_s).toString(); }
+QString pathOf(const Json &choice) { return jsonqt::qstr(choice, "folder"); }
 
 bool sameCut(const PairedCut &a, const PairedCut &b)
 {
@@ -179,23 +178,26 @@ bool outsideAppStorage(const fs::path &path, const AppPaths::Profile &profile)
         && !overlapsProfile(path, AppPaths::xdgProfile());
 }
 
-QJsonObject pointStatus(const CheckpointManifest &manifest)
+Json pointStatus(const CheckpointManifest &manifest)
 {
     const auto &tip = manifest.segments.back();
-    return {{u"generation"_s, QString::fromStdString(tip.generation)},
-            {u"sha256"_s, QString::fromLatin1(QByteArray(reinterpret_cast<const char *>(tip.digest.data()), tip.digest.size()).toHex())},
-            {u"completed"_s, QString::number(manifest.completedAtMs)},
-            {u"core"_s, QString::number(manifest.cut.coreFrontier)},
-            {u"history"_s, QString::number(manifest.cut.historyFrontier)},
-            {u"pair"_s, QString::number(manifest.cut.applied)},
-            {u"segments"_s, static_cast<int>(manifest.segments.size())}};
+    return Json{
+        {"generation", tip.generation},
+        {"sha256", QByteArray(reinterpret_cast<const char *>(tip.digest.data()), tip.digest.size()).toHex().toStdString()},
+        {"completed", std::to_string(manifest.completedAtMs)},
+        {"core", std::to_string(manifest.cut.coreFrontier)},
+        {"history", std::to_string(manifest.cut.historyFrontier)},
+        {"pair", std::to_string(manifest.cut.applied)},
+        {"segments", static_cast<int>(manifest.segments.size())},
+    };
 }
 
-bool meetsCut(const QJsonObject &point, const PairedCut &cut)
+bool meetsCut(const Json &point, const PairedCut &cut)
 {
-    return !point.isEmpty() && cut.complete() && point.value(u"core"_s).toString() == QString::number(cut.coreFrontier)
-        && point.value(u"history"_s).toString() == QString::number(cut.historyFrontier)
-        && point.value(u"pair"_s).toString() == QString::number(cut.applied);
+    return point.is_object() && !point.empty() && cut.complete()
+        && jsonqt::qstr(point, "core") == QString::number(cut.coreFrontier)
+        && jsonqt::qstr(point, "history") == QString::number(cut.historyFrontier)
+        && jsonqt::qstr(point, "pair") == QString::number(cut.applied);
 }
 
 void drainMountTable(int fd)
@@ -880,18 +882,19 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
             const auto content = muzaiten::native::readFile(fs::path(m_choiceFile.toStdString()), 16384);
             if (!content)
                 throw StorePaths::Refusal(m_choiceFile, u"Cannot read the saved recovery choice."_s);
-            m_choice = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(content->data()),
-                static_cast<qsizetype>(content->size()))).object();
-            if (m_choice.value(u"decision"_s) != u"declined"_s
-                && (m_choice.value(u"decision"_s) != u"enabled"_s || pathOf(m_choice).isEmpty()))
+            m_choice = jsonqt::parseJsonObject(QByteArray(reinterpret_cast<const char *>(content->data()),
+                static_cast<qsizetype>(content->size()))).value_or(Json::object());
+            const QString decision = jsonqt::qstr(m_choice, "decision");
+            if (decision != u"declined"_s
+                && (decision != u"enabled"_s || pathOf(m_choice).isEmpty()))
                 throw StorePaths::Refusal(m_choiceFile, u"The saved recovery choice is invalid."_s);
-            if (m_choice.value(u"decision"_s) == u"enabled"_s
-                && m_choice.value(u"stateDirectory"_s).toString() != nativeName(StorePaths::resolvedPath(m_profile.state)))
-                m_choice = {};
-            m_lastPoint = m_choice.value(u"last"_s).toObject();
+            if (decision == u"enabled"_s
+                && jsonqt::qstr(m_choice, "stateDirectory") != nativeName(StorePaths::resolvedPath(m_profile.state)))
+                m_choice = Json::object();
+            m_lastPoint = jsonqt::fieldObject(m_choice, "last");
         }
     } catch (const StorePaths::Refusal &failure) {
-        m_choice = {{u"decision"_s, u"invalid"_s}};
+        m_choice = Json{{"decision", "invalid"}};
         m_error = QString::fromUtf8(failure.what());
     }
     watchDestination();
@@ -909,26 +912,38 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
 
 RecoveryFolder::~RecoveryFolder() { stop(); }
 
-QJsonObject RecoveryFolder::status() const
+Json RecoveryFolder::status() const
 {
-    return {{u"available"_s, true}, {u"decision"_s, m_choice.value(u"decision"_s)},
-            {u"newer"_s, m_live && !meetsCut(m_lastPoint, *m_live)}, {u"folder"_s, pathOf(m_choice)}, {u"busy"_s, m_job.has_value()},
-            {u"current"_s, current()}, {u"unavailable"_s, m_unavailable},
-            {u"cancelled"_s, m_cancelled}, {u"error"_s, m_error}, {u"last"_s, m_lastPoint},
-            {u"exporting"_s, m_exporting}, {u"exportMessage"_s, m_exportMessage}};
+    Json out{
+        {"available", true},
+        {"newer", m_live && !meetsCut(m_lastPoint, *m_live)},
+        {"folder", jsonqt::jstr(pathOf(m_choice))},
+        {"busy", m_job.has_value()},
+        {"current", current()},
+        {"unavailable", m_unavailable},
+        {"cancelled", m_cancelled},
+        {"error", jsonqt::jstr(m_error)},
+        {"last", m_lastPoint},
+        {"exporting", m_exporting},
+        {"exportMessage", jsonqt::jstr(m_exportMessage)},
+    };
+    if (const Json *dec = jsonqt::findField(m_choice, "decision")) {
+        out["decision"] = *dec;
+    }
+    return out;
 }
 
-bool RecoveryFolder::save(const QJsonObject &choice)
+bool RecoveryFolder::save(const Json &choice)
 {
     try {
         (void)StorePaths::privateFile(StorePaths::absolute(m_choiceFile));
     } catch (const StorePaths::Refusal &) {
         return false;
     }
-    const auto bytes = QJsonDocument(choice).toJson(QJsonDocument::Compact);
+    const std::string bytes = muzaiten::native::dumpJsonSafe(choice);
     return muzaiten::native::atomicWriteFile(
         fs::path(m_choiceFile.toStdString()),
-        std::string_view(bytes.constData(), static_cast<size_t>(bytes.size())),
+        bytes,
         0600).has_value();
 }
 
@@ -950,14 +965,18 @@ QString RecoveryFolder::choose(const QString &parent)
                 "Check permissions and free space or choose another location."_s.arg(nativeName(folder));
         (void)directoryIdentity(folder, true);
         const auto identity = folderMarker(folder, true);
-        const QJsonObject choice{{u"decision"_s, u"enabled"_s}, {u"folder"_s, nativeName(folder)},
-            {u"identity"_s, identity}, {u"stateDirectory"_s, nativeName(StorePaths::resolvedPath(m_profile.state))}};
+        const Json choice{
+            {"decision", "enabled"},
+            {"folder", jsonqt::jstr(nativeName(folder))},
+            {"identity", jsonqt::jstr(identity)},
+            {"stateDirectory", jsonqt::jstr(nativeName(StorePaths::resolvedPath(m_profile.state)))},
+        };
         if (!save(choice)) return u"Cannot save the recovery directory choice."_s;
         m_choice = choice;
         m_fileVersions.clear();
         m_owner.observeDurableFrontiers(m_alive.token(), [this](const Cut &cut) { observe(cut); });
         m_live = m_owner.currentCut();
-        m_lastPoint = {};
+        m_lastPoint = Json::object();
         m_verified.reset();
         m_error.clear();
         m_cancelled = m_unavailable = false;
@@ -974,12 +993,12 @@ QString RecoveryFolder::choose(const QString &parent)
 QString RecoveryFolder::decline()
 {
     if (m_stopped || m_job) return u"Wait for the current recovery operation to finish."_s;
-    const QJsonObject choice{{u"decision"_s, u"declined"_s}};
+    const Json choice{{"decision", "declined"}};
     if (!save(choice)) return u"Cannot save the recovery directory choice."_s;
     m_choice = choice;
     m_fileVersions.clear();
     m_owner.observeDurableFrontiers({}, {});
-    m_lastPoint = {};
+    m_lastPoint = Json::object();
     m_verified.reset();
     m_firstDirty.reset();
     m_error.clear();
@@ -1128,7 +1147,7 @@ CoreResult<CheckpointDirectoryIdentity> RecoveryFolder::destination() const
         if (!outsideAppStorage(folder, m_profile))
             return std::unexpected(CoreError{CoreErrorCode::UnsafePath,
                 "The recovery directory overlaps application storage. Choose another location."});
-        if (folderMarker(folder, false) == m_choice.value(u"identity"_s).toString()) return identity;
+        if (folderMarker(folder, false) == jsonqt::qstr(m_choice, "identity")) return identity;
         return std::unexpected(CoreError{CoreErrorCode::UnsafePath,
             "The selected recovery directory was replaced. Reconnect its volume or choose another location."});
     } catch (const StorePaths::Refusal &failure) {
@@ -1270,7 +1289,7 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
         resetFailureBackoff();
         m_verified = result->manifest.cut;
         m_lastPoint = pointStatus(result->manifest);
-        m_choice.insert(u"last"_s, m_lastPoint);
+        m_choice["last"] = m_lastPoint;
         if (!save(m_choice)) m_error = u"The checkpoint was verified, but its status could not be saved."_s;
         QString uiConfigError;
         if (!snapshotUiConfig(m_profile, pathOf(m_choice), &uiConfigError)) {
@@ -1473,19 +1492,19 @@ bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, co
         return a.rel < b.rel;
     });
 
-    QJsonArray filesArray;
+    Json filesArray = Json::array();
     for (const auto &entry : entries) {
-        filesArray.append(QJsonObject{
-            {u"rel"_s, entry.rel},
-            {u"size"_s, static_cast<qint64>(entry.bytes.size())},
-            {u"sha256"_s, entry.sha256},
+        filesArray.push_back(Json{
+            {"rel", jsonqt::jstr(entry.rel)},
+            {"size", static_cast<int64_t>(entry.bytes.size())},
+            {"sha256", jsonqt::jstr(entry.sha256)},
         });
     }
-    const QJsonObject manifest{
-        {u"schema"_s, QString::fromLatin1(kUiConfigSchema)},
-        {u"files"_s, filesArray},
+    const Json manifest{
+        {"schema", std::string(kUiConfigSchema)},
+        {"files", std::move(filesArray)},
     };
-    const QByteArray manifestBytes = QJsonDocument(manifest).toJson(QJsonDocument::Indented);
+    const QByteArray manifestBytes = jsonqt::toJsonBytes(manifest, 4);
 
     const ScopedFd folderFd(::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!folderFd)
@@ -1587,17 +1606,17 @@ bool RecoveryFolder::restoreUiConfigSnapshot(const QString &recoveryFolder, cons
             .arg(nativeName(manifestPath)));
     if (manifestPresence != ReadPresence::Present) return false;
 
-    QJsonParseError parseError {};
-    const QJsonDocument doc = QJsonDocument::fromJson(manifestBytes, &parseError);
-    if (parseError.error != QJsonParseError::NoError || !doc.isObject())
+    const auto parsedManifest = jsonqt::parseJsonObject(manifestBytes);
+    if (!parsedManifest)
         return failUiConfig(error, u"UI configuration snapshot manifest is not valid JSON."_s);
-    const QJsonObject manifest = doc.object();
-    if (manifest.value(u"schema"_s).toString() != QString::fromLatin1(kUiConfigSchema))
+    const Json &manifest = *parsedManifest;
+    if (jsonqt::qstr(manifest, "schema") != QString::fromLatin1(kUiConfigSchema))
         return failUiConfig(error, u"Unsupported UI configuration snapshot manifest schema."_s);
-    if (!manifest.value(u"files"_s).isArray())
+    const Json *filesField = jsonqt::findField(manifest, "files");
+    if (!filesField || !filesField->is_array())
         return failUiConfig(error, u"UI configuration snapshot manifest is missing its files list."_s);
-    const QJsonArray filesArray = manifest.value(u"files"_s).toArray();
-    if (static_cast<std::size_t>(filesArray.size()) > kMaxUiConfigFiles)
+    const Json &filesArray = *filesField;
+    if (filesArray.size() > kMaxUiConfigFiles)
         return failUiConfig(error, u"UI configuration snapshot manifest exceeds the limit of %1 files."_s
             .arg(static_cast<qulonglong>(kMaxUiConfigFiles)));
 
@@ -1608,32 +1627,31 @@ bool RecoveryFolder::restoreUiConfigSnapshot(const QString &recoveryFolder, cons
         QByteArray bytes;
     };
     std::vector<VerifiedRestoreItem> verified;
-    verified.reserve(static_cast<std::size_t>(filesArray.size()));
+    verified.reserve(filesArray.size());
     std::set<QString> seenRel;
 
-    for (const auto rawItem : filesArray) {
-        if (!rawItem.isObject())
+    for (const auto &item : filesArray) {
+        if (!item.is_object())
             return failUiConfig(error, u"Invalid entry in UI configuration snapshot manifest."_s);
-        const QJsonObject item = rawItem.toObject();
-        const QJsonValue relValue = item.value(u"rel"_s);
-        const QJsonValue sizeValue = item.value(u"size"_s);
-        const QJsonValue shaValue = item.value(u"sha256"_s);
-        if (!relValue.isString() || !sizeValue.isDouble() || !shaValue.isString())
+        const Json *relValue = jsonqt::findField(item, "rel");
+        const Json *sizeValue = jsonqt::findField(item, "size");
+        const Json *shaValue = jsonqt::findField(item, "sha256");
+        if (!relValue || !relValue->is_string() || !sizeValue || !sizeValue->is_number() || !shaValue || !shaValue->is_string())
             return failUiConfig(error, u"Malformed entry in UI configuration snapshot manifest."_s);
 
-        const QString rel = relValue.toString();
+        const QString rel = jsonqt::qstrVal(*relValue);
         if (!isAllowedUiConfigRelPath(rel))
             return failUiConfig(error, u"Refusing disallowed path %1 in UI configuration snapshot manifest."_s
                 .arg(rel));
         if (!seenRel.insert(rel).second)
             return failUiConfig(error, u"Duplicate entry %1 in UI configuration snapshot manifest."_s.arg(rel));
 
-        const qint64 declaredSize = sizeValue.toInteger(-1);
+        const qint64 declaredSize = jsonqt::int64Val(*sizeValue, -1);
         if (declaredSize < 0 || declaredSize > kMaxUiConfigFileBytes
-            || static_cast<double>(declaredSize) != sizeValue.toDouble())
+            || (sizeValue->is_number_float() && static_cast<double>(declaredSize) != sizeValue->get<double>()))
             return failUiConfig(error, u"Invalid file size for %1 in UI configuration snapshot manifest."_s.arg(rel));
 
-        const QString expectedSha = shaValue.toString();
+        const QString expectedSha = jsonqt::qstrVal(*shaValue);
         if (!isValidSha256Hex(expectedSha))
             return failUiConfig(error, u"Invalid SHA-256 digest for %1 in UI configuration snapshot manifest."_s
                 .arg(rel));

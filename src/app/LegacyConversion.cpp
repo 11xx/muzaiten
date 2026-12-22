@@ -3,6 +3,7 @@
 #include "app/StorePathChecks.h"
 #include "app/StoreGeneration.h"
 #include "core/FileRatingObservation.h"
+#include "core/JsonQt.h"
 #include "core/ScanReadWitness.h"
 #include "db/LegacyRating.h"
 #include "db/AsyncStoreWorker.h"
@@ -24,8 +25,6 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
 #include <QSet>
 
 #include <algorithm>
@@ -55,6 +54,8 @@ using namespace muzaiten;
 using namespace muzaiten::domain;
 using namespace muzaiten::domain::detail;
 using namespace muzaiten::musicdata;
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 using enum RecordKind;
 
 constexpr auto legacyKey = "org.muzaiten.legacy-source.v1";
@@ -135,11 +136,11 @@ Value playlistMatch(std::string_view occurrence, std::string_view origin, const 
     if (const auto raw = row.text(first + 2); !raw.empty()) {
         if (raw.size() > CatalogueBatch::maxRecordBytes)
             fail(CoreErrorCode::ResourceRefused, "Legacy playlist candidates exceed the record limit");
-        const auto parsed = QJsonDocument::fromJson(QByteArray(raw.data(), static_cast<qsizetype>(raw.size())));
-        if (!parsed.isArray()) fail(CoreErrorCode::Rejected, "Invalid legacy playlist candidates");
-        for (const auto candidate : parsed.array()) {
-            if (!candidate.isString()) fail(CoreErrorCode::Rejected, "Invalid legacy playlist candidate path");
-            candidates.push_back(text(candidate.toString().toStdString()));
+        const auto parsed = muzaiten::native::parseJson(raw);
+        if (!parsed || !parsed->is_array()) fail(CoreErrorCode::Rejected, "Invalid legacy playlist candidates");
+        for (const auto &candidate : *parsed) {
+            if (!candidate.is_string()) fail(CoreErrorCode::Rejected, "Invalid legacy playlist candidate path");
+            candidates.push_back(text(candidate.get_ref<const std::string &>()));
         }
     }
     setMember(value, "candidates", Value{std::move(candidates)});
@@ -236,12 +237,12 @@ std::string locator(std::string_view path)
     return muzaiten::native::fileUrlFromLocalPath(path);
 }
 
-QJsonObject jsonObject(std::string_view bytes)
+Json jsonObject(std::string_view bytes)
 {
     if (bytes.size() > metadataBytes) fail(CoreErrorCode::ResourceRefused, "Legacy JSON exceeds its record limit");
-    const auto doc = QJsonDocument::fromJson(QByteArray(bytes.data(), static_cast<qsizetype>(bytes.size())));
-    if (!doc.isObject()) fail(CoreErrorCode::Rejected, "Invalid legacy JSON object");
-    return doc.object();
+    const auto doc = muzaiten::native::parseJson(bytes);
+    if (!doc || !doc->is_object()) fail(CoreErrorCode::Rejected, "Invalid legacy JSON object");
+    return *doc;
 }
 
 Value providerEvidence(ByteView bytes)
@@ -262,14 +263,14 @@ Value providerEvidence(ByteView bytes)
         else if (byte == ' ' || byte == '\n' || byte == '\r' || byte == '\t')
             fail(CoreErrorCode::Rejected, "Imported History provider evidence must be compact JSON");
     }
-    if (reported.size() != keys || reported["listened_at"].toInteger() <= 0)
+    if (static_cast<qsizetype>(reported.size()) != keys || jsonqt::int64Field(reported, "listened_at", 0) <= 0)
         fail(CoreErrorCode::Rejected, "Imported History provider evidence has invalid keys or timestamp");
-    for (auto field = reported.constBegin(); field != reported.constEnd(); ++field) {
-        const auto name = field.key().toStdString();
+    for (auto field = reported.begin(); field != reported.end(); ++field) {
+        const auto &name = field.key();
         if (!oneOf(name, "listen_id|listened_at|inserted_at|recording_msid|artist_name|track_name|release_name|recording_mbid"))
             fail(CoreErrorCode::Rejected, "Unsupported imported History provider evidence field");
-        const auto value = field.value();
-        if (!value.isString() && !value.isDouble() && !value.isNull())
+        const auto &value = field.value();
+        if (!value.is_string() && !value.is_number() && !value.is_null())
             fail(CoreErrorCode::Rejected, "Unsupported imported History provider evidence value");
     }
     return Value{Bytes(bytes.begin(), bytes.end())};
@@ -601,10 +602,11 @@ private:
 
     void note(QString reason, std::string_view original)
     {
-        counts.insert(reason, counts[reason].toInteger() + 1);
+        const std::string key = jsonqt::jstr(reason);
+        counts[key] = jsonqt::int64Field(counts, key, 0) + 1;
         if (examples.size() < 64)
-            examples.append(QJsonObject{{"reason", reason},
-                {"reference", QString::fromUtf8(original.data(), static_cast<qsizetype>(std::min<std::size_t>(original.size(), 4096)))}});
+            examples.push_back(Json{{"reason", key},
+                {"reference", std::string(original.data(), std::min<std::size_t>(original.size(), 4096))}});
     }
 
     void once(std::string_view kind, std::string_view key)
@@ -615,8 +617,8 @@ private:
 
     Value occurrence(std::string_view key, std::string_view original, Value display,
         std::string_view status, Value details);
-    void queue(const QJsonObject &body, const QJsonObject &cursor, std::string_view role, qsizetype ordinal = 0);
-    void recoveredEvent(std::string_view kind, std::string_view key, RowId sequence, const QJsonObject &body);
+    void queue(const Json &body, const Json &cursor, std::string_view role, qsizetype ordinal = 0);
+    void recoveredEvent(std::string_view kind, std::string_view key, RowId sequence, const Json &body);
 
     const Capture &source;
     const LegacyPreparation &request;
@@ -625,8 +627,9 @@ private:
     const Database library, playlists, history, state;
     RecordVisitor *visitor = nullptr;
     std::string origin, listener;
-    QJsonObject counts;
-    QJsonArray examples, routes;
+    Json counts = Json::object();
+    Json examples = Json::array();
+    Json routes = Json::array();
 };
 
 LegacyPreparedRecords Converter::run()
@@ -667,13 +670,19 @@ LegacyPreparedRecords Converter::run()
     }, CheckpointLimits{}.scratchBytes, scratch);
     const auto media = mediaDigest(assignments.db, request, stop, false);
     registry.commit();
-    return {std::move(stage), listener, origin, {{"source", source.preview()}, {"source_generation", QString::fromStdString(generation)},
-        {"reasons", counts}, {"examples", examples}, {"delivery", routes}, {"media_witness_digest", media},
-        {"retained_unresolved", QJsonObject{
-            {"album_ratings", static_cast<qint64>(pragma(library, "SELECT count(*) FROM user_album_ratings"))},
-            {"playcount_baselines", static_cast<qint64>(pragma(history, "SELECT count(*) FROM playcount_baselines"))},
+    return {std::move(stage), listener, origin, Json{
+        {"source", source.preview()},
+        {"source_generation", generation},
+        {"reasons", counts},
+        {"examples", examples},
+        {"delivery", routes},
+        {"media_witness_digest", jsonqt::jstr(media)},
+        {"retained_unresolved", Json{
+            {"album_ratings", static_cast<int64_t>(pragma(library, "SELECT count(*) FROM user_album_ratings"))},
+            {"playcount_baselines", static_cast<int64_t>(pragma(history, "SELECT count(*) FROM playcount_baselines"))},
         }},
-        {"mpd_catalogue", QStringLiteral("Omitted rebuildable catalogue. Published and unpublished rows remain separate in the source counts.")}}};
+        {"mpd_catalogue", "Omitted rebuildable catalogue. Published and unpublished rows remain separate in the source counts."},
+    }};
 }
 
 void Converter::trackRows()
@@ -994,7 +1003,7 @@ Value Converter::occurrence(std::string_view key, std::string_view original, Val
 
 void Converter::playlistRows()
 {
-    const bool scanMissing = source.preview()["stores"].toObject()["playlists"].toInt() == 5;
+    const bool scanMissing = jsonqt::intField(jsonqt::fieldObject(source.preview(), "stores"), "playlists") == 5;
     Query lists(playlists, "SELECT id,name,comment FROM playlists ORDER BY id");
     while (lists.next()) {
         const auto key = coordinate("playlist", lists.integer(0));
@@ -1038,34 +1047,37 @@ void Converter::playlistRows()
     }
 }
 
-void Converter::queue(const QJsonObject &body, const QJsonObject &cursor, std::string_view role, qsizetype ordinal)
+void Converter::queue(const Json &body, const Json &cursor, std::string_view role, qsizetype ordinal)
 {
     const bool live = role == "current";
-    const auto legacyId = body[live ? "queueId" : "id"].toString().toStdString();
-    const auto name = body["name"].toString().toStdString();
+    const auto legacyId = muzaiten::native::getString(body, live ? "queueId" : "id");
+    const auto name = muzaiten::native::getString(body, "name");
     const auto heldKey = role == "saved" ? name : legacyId;
     const auto key = "queue:" + std::string(role) + ':' +
         (heldKey.empty() ? "ordinal:" + std::to_string(ordinal) : "key:" + heldKey);
     once("queue", key);
     const auto playlistId = id("playlist", key);
-    QJsonArray tracks;
-    for (const auto &entry : body["tracks"].toArray()) {
-        if (entry.toObject()["path"].toString().isEmpty()) note("empty_queue_place", key);
-        else tracks.append(entry);
+    Json tracks = Json::array();
+    for (const auto &entry : jsonqt::fieldArray(body, "tracks")) {
+        if (jsonqt::qstr(entry, "path").isEmpty()) note("empty_queue_place", key);
+        else tracks.push_back(entry);
     }
-    auto current = cursor["index"].toInteger(-1);
-    auto next = cursor["playNextInsertIndex"].toInteger(current + 1);
-    current = std::clamp<qint64>(current, -1, tracks.size() - 1);
-    next = current < 0 ? -1 : std::clamp<qint64>(next, current + 1, tracks.size());
-    auto sourceKind = body[live ? "queueSourceKind" : "sourceKind"].toString().toStdString();
+    auto current = jsonqt::int64Field(cursor, "index", -1);
+    auto next = jsonqt::int64Field(cursor, "playNextInsertIndex", current + 1);
+    current = std::clamp<qint64>(current, -1, static_cast<qint64>(tracks.size()) - 1);
+    next = current < 0 ? -1 : std::clamp<qint64>(next, current + 1, static_cast<qint64>(tracks.size()));
+    auto sourceKind = muzaiten::native::getString(body, live ? "queueSourceKind" : "sourceKind");
     if (!oneOf(sourceKind, "queue|album|playlist")) sourceKind = "queue";
-    const auto sourceId = body[live ? "queueSourcePlaylistId" : "sourcePlaylistId"];
-    const auto playlist = sourceId.isString() ? sourceId.toString().toLongLong() : sourceId.toInteger();
+    const Json *sourceId = jsonqt::findField(body, live ? "queueSourcePlaylistId" : "sourcePlaylistId");
+    const qint64 playlist = (sourceId && sourceId->is_string())
+        ? jsonqt::qstrVal(*sourceId).toLongLong()
+        : (sourceId ? jsonqt::int64Val(*sourceId, 0) : 0);
+    const qint64 savedAt = jsonqt::int64Field(body, "savedAt", 0);
     auto metadata = fields({{"role", text(role)}, {"key", text(playlistId)},
         {"name", text(name)}, {"current_index", number(current)}, {"play_next_index", number(next)},
-        {"source_kind", text(sourceKind)}, {"source_name", text(body[live ? "queueSourceName" : "sourceName"].toString().toStdString())},
-        {"saved_at", number(body["savedAt"].toInteger())},
-        {"ring_sequence", number(body["savedAt"].toInteger() > 0 ? body["savedAt"].toInteger() : 0)},
+        {"source_kind", text(sourceKind)}, {"source_name", text(muzaiten::native::getString(body, live ? "queueSourceName" : "sourceName"))},
+        {"saved_at", number(savedAt)},
+        {"ring_sequence", number(savedAt > 0 ? savedAt : 0)},
         {"radio_session", text(role == "radio" ? legacyId : std::string{})}});
     if (playlist) {
         if (Query(playlists, "SELECT 1 FROM playlists WHERE id=?1", playlist).next())
@@ -1077,17 +1089,23 @@ void Converter::queue(const QJsonObject &body, const QJsonObject &cursor, std::s
         {"extensions", fields({{queueKey, std::move(metadata)}, {legacyKey, fields({{"queue_id", text(legacyId)}})}})}});
     if (!name.empty()) setMember(section, "name", text(name));
     emitRecord(Section, section);
-    for (qsizetype i = 0; i < tracks.size(); ++i) {
-        const auto track = tracks[i].toObject();
-        const auto path = track["path"].toString().toStdString();
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        const auto &track = tracks[i];
+        const auto path = muzaiten::native::getString(track, "path");
         auto display = object();
-        for (const auto &[captured, field] : {std::pair{"title", "title"}, {"artistName", "artist"}, {"albumTitle", "album"}})
-            if (track[captured].isString()) setMember(display, field, text(track[captured].toString().toStdString()));
-        const auto duration = track["durationMs"].toVariant().toLongLong();
+        for (const auto &[captured, field] : {std::pair{"title", "title"}, {"artistName", "artist"}, {"albumTitle", "album"}}) {
+            if (const Json *v = jsonqt::findField(track, captured); v && v->is_string())
+                setMember(display, field, text(v->get_ref<const std::string &>()));
+        }
+        qint64 duration = 0;
+        if (const Json *durVal = jsonqt::findField(track, "durationMs")) {
+            if (durVal->is_string()) duration = jsonqt::qstrVal(*durVal).toLongLong();
+            else duration = jsonqt::int64Val(*durVal, 0);
+        }
         if (duration > 0) setMember(display, "duration_ms", number(duration));
         const auto occ = occurrence(key + ':' + std::to_string(i) + ':' + localPath(path), path,
-            std::move(display), track["missing"].toBool() ? "missing" : "resolved",
-            fields({{"ordinal", number(i)}}));
+            std::move(display), jsonqt::boolField(track, "missing") ? "missing" : "resolved",
+            fields({{"ordinal", number(static_cast<RowId>(i))}}));
         emitRecord(Occurrence, occ);
         if (path.starts_with("muzaiten-ext:") || path.starts_with("ext:")) {
             evidence(textMember(occ, "id"), playlistItemMetadataKind,
@@ -1098,42 +1116,44 @@ void Converter::queue(const QJsonObject &body, const QJsonObject &cursor, std::s
 
 void Converter::queueRows()
 {
-    const auto read = [&](std::string_view key) -> std::optional<QJsonObject> {
+    const auto read = [&](std::string_view key) -> std::optional<Json> {
         Query setting(state, "SELECT value FROM settings WHERE key=?1", key);
         return setting.next() ? std::optional(jsonObject(setting.text(0))) : std::nullopt;
     };
     const auto structure = read("queue.state");
     const auto cursor = read("queue.cursor");
     if (structure) {
-        const bool currentCursor = cursor && !structure->value("queueId").toString().isEmpty()
-            && cursor->value("queueId") == structure->value("queueId");
+        const auto structQid = jsonqt::qstr(*structure, "queueId");
+        const auto *cursorQid = cursor ? jsonqt::findField(*cursor, "queueId") : nullptr;
+        const auto *structQidVal = jsonqt::findField(*structure, "queueId");
+        const bool currentCursor = cursor && !structQid.isEmpty() && cursorQid && structQidVal && *cursorQid == *structQidVal;
         if (cursor && !currentCursor) note("stale_queue_cursor", "queue.cursor");
         queue(*structure, currentCursor ? *cursor : *structure, "current");
     } else if (cursor) note("orphaned_queue_cursor", "queue.cursor");
     if (const auto saved = read("queue.snapshots")) {
-        for (auto it = saved->constBegin(); it != saved->constEnd(); ++it) {
-            const auto category = it.key().toStdString();
+        for (auto it = saved->begin(); it != saved->end(); ++it) {
+            const auto &category = it.key();
             if (!oneOf(category, "saved|backlog|radioBacklog|previous")) note("unknown_queue_category", category);
         }
-        const auto named = saved->value("saved").toArray();
-        for (qsizetype i = 0; i < named.size(); ++i) {
-            const auto body = named[i].toObject();
-            if (!body.isEmpty()) queue(body, body, "saved", i);
+        const auto named = jsonqt::fieldArray(*saved, "saved");
+        for (std::size_t i = 0; i < named.size(); ++i) {
+            const auto &body = named[i];
+            if (body.is_object() && !body.empty()) queue(body, body, "saved", static_cast<qsizetype>(i));
         }
         QSet<QString> ordinary, radio;
         qsizetype slot = 0;
-        const auto append = [&](const QJsonObject &body, bool forceRadio) {
-            if (body.isEmpty()) return;
-            const bool isRadio = forceRadio || body["source"].toString().trimmed() == "radio";
+        const auto append = [&](const Json &body, bool forceRadio) {
+            if (!body.is_object() || body.empty()) return;
+            const bool isRadio = forceRadio || jsonqt::qstr(body, "source").trimmed() == QLatin1String("radio");
             auto &seen = isRadio ? radio : ordinary;
-            const auto legacyId = body["id"].toString();
+            const auto legacyId = jsonqt::qstr(body, "id");
             if (!legacyId.isEmpty() && seen.contains(legacyId)) return;
             if (!legacyId.isEmpty()) seen.insert(legacyId);
             queue(body, body, isRadio ? "radio" : "auto", slot++);
         };
-        for (const auto &value : saved->value("radioBacklog").toArray()) append(value.toObject(), true);
-        append(saved->value("previous").toObject(), false);
-        for (const auto &value : saved->value("backlog").toArray()) append(value.toObject(), false);
+        for (const auto &value : jsonqt::fieldArray(*saved, "radioBacklog")) append(value, true);
+        append(jsonqt::fieldObject(*saved, "previous"), false);
+        for (const auto &value : jsonqt::fieldArray(*saved, "backlog")) append(value, false);
     }
 }
 
@@ -1169,7 +1189,7 @@ void Converter::historyRows()
             milliseconds(local.integer(1)));
     }
 
-    const bool hasCoordinates = source.preview()["stores"].toObject()["history"].toInt() == 9;
+    const bool hasCoordinates = jsonqt::intField(jsonqt::fieldObject(source.preview(), "stores"), "history", 0) == 9;
     Query providers(history, hasCoordinates
         ? "SELECT DISTINCT source,provider_account FROM imported_listens ORDER BY source,provider_account"
         : "SELECT DISTINCT source,NULL FROM imported_listens ORDER BY source");
@@ -1223,10 +1243,10 @@ void Converter::historyRows()
     }
 }
 
-void Converter::recoveredEvent(std::string_view kind, std::string_view key, RowId sequence, const QJsonObject &body)
+void Converter::recoveredEvent(std::string_view kind, std::string_view key, RowId sequence, const Json &body)
 {
     const auto event = id("evidence", key);
-    const auto json = QJsonDocument(checkpointEventBody(body)).toJson(QJsonDocument::Compact);
+    const auto json = muzaiten::native::dumpJsonSafe(checkpointEventBodyJson(body));
     extension("org.muzaiten.recovery-event-" + hex(valueDigest(text(event))) + "/1",
         fields({{"sequence", number(sequence)}, {"id", text(event)}, {"kind", text(kind)},
             {"json", Value{Bytes(json.begin(), json.end())}}}));
@@ -1235,9 +1255,6 @@ void Converter::recoveredEvent(std::string_view kind, std::string_view key, RowI
 void Converter::playEvents()
 {
     RowId sequence = 0;
-    const auto pathField = [&](std::string_view path) {
-        return QString::fromStdString(localPath(path));
-    };
     const auto qs = [](std::string_view string) {
         return QString::fromUtf8(string.data(), static_cast<qsizetype>(string.size()));
     };
@@ -1246,40 +1263,60 @@ void Converter::playEvents()
         user_initiated,source,shuffle_mode,track_path,previous_track_path,session_id,track_json FROM play_events ORDER BY id)");
     while (plays.next()) {
         auto track = jsonObject(plays.text(13));
-        track.insert("path", pathField(plays.text(10)));
-        track.remove("recording");
-        track.remove("file");
+        track["path"] = localPath(plays.text(10));
+        track.erase("recording");
+        track.erase("file");
         const auto held = lookup(localPath(plays.text(10)));
-        if (!held.recording.empty()) track.insert("recording", qs(held.recording));
-        if (!held.file.empty()) track.insert("file", qs(held.file));
+        if (!held.recording.empty()) track["recording"] = held.recording;
+        if (!held.file.empty()) track["file"] = held.file;
         const auto prior = lookup(localPath(plays.text(11)));
-        auto body = QJsonObject{{"started_at", plays.integer(1)}, {"played_ms", plays.integer(3)},
-            {"outcome", qs(plays.text(6))}, {"user_initiated", plays.integer(7) != 0}, {"source", qs(plays.text(8))},
-            {"shuffle_mode", qs(plays.text(9))}, {"previous", pathField(plays.text(11))},
-            {"previous_recording", qs(prior.recording)}, {"session_id", qs(plays.text(12))}, {"track", track}};
-        if (!plays.null(2)) body.insert("ended_at", plays.integer(2));
-        if (!plays.null(4)) body.insert("duration_ms", plays.integer(4));
-        if (!plays.null(5)) body.insert("completion", qs(plays.text(5)).toDouble());
+        Json body{
+            {"started_at", plays.integer(1)},
+            {"played_ms", plays.integer(3)},
+            {"outcome", std::string(plays.text(6))},
+            {"user_initiated", plays.integer(7) != 0},
+            {"source", std::string(plays.text(8))},
+            {"shuffle_mode", std::string(plays.text(9))},
+            {"previous", localPath(plays.text(11))},
+            {"previous_recording", prior.recording},
+            {"session_id", std::string(plays.text(12))},
+            {"track", std::move(track)},
+        };
+        if (!plays.null(2)) body["ended_at"] = plays.integer(2);
+        if (!plays.null(4)) body["duration_ms"] = plays.integer(4);
+        if (!plays.null(5)) body["completion"] = qs(plays.text(5)).toDouble();
         recoveredEvent("play-event/1", coordinate("play-event", plays.integer(0)), ++sequence, body);
     }
     Query removals(history, "SELECT id,occurred_at,track_path,was_radio_pick,was_unheard,radio_active FROM queue_removals ORDER BY id");
     while (removals.next()) {
         const auto held = lookup(localPath(removals.text(2)));
         recoveredEvent("org.muzaiten.queue-removal/1", coordinate("queue-removal", removals.integer(0)), ++sequence,
-            {{"occurred_at", removals.integer(1)}, {"recording", qs(held.recording)},
-                {"paths", QJsonArray{pathField(removals.text(2))}}, {"was_radio_pick", removals.integer(3) != 0},
-                {"was_unheard", removals.integer(4) != 0}, {"radio_active", removals.integer(5) != 0}});
+            Json{
+                {"occurred_at", removals.integer(1)},
+                {"recording", held.recording},
+                {"paths", Json::array({localPath(removals.text(2))})},
+                {"was_radio_pick", removals.integer(3) != 0},
+                {"was_unheard", removals.integer(4) != 0},
+                {"radio_active", removals.integer(5) != 0},
+            });
     }
     Query picks(history, R"(SELECT id,occurred_at,track_path,session_kind,exploration,weights_json,
         components_json,printf('%!.26g',score) FROM radio_picks ORDER BY id)");
     while (picks.next()) {
         const auto held = lookup(localPath(picks.text(2)));
-        const auto components = QJsonDocument::fromJson(qs(picks.text(6)).toUtf8()).array();
+        const auto parsedComp = muzaiten::native::parseJson(picks.text(6));
+        const Json components = (parsedComp && parsedComp->is_array()) ? *parsedComp : Json::array();
         recoveredEvent("org.muzaiten.radio-pick/1", coordinate("radio-pick", picks.integer(0)), ++sequence,
-            {{"occurred_at", picks.integer(1)}, {"recording", qs(held.recording)},
-                {"paths", QJsonArray{pathField(picks.text(2))}}, {"session_kind", qs(picks.text(3))},
-                {"exploration", picks.integer(4)}, {"weights", jsonObject(picks.text(5))},
-                {"components", components}, {"score", qs(picks.text(7)).toDouble()}});
+            Json{
+                {"occurred_at", picks.integer(1)},
+                {"recording", held.recording},
+                {"paths", Json::array({localPath(picks.text(2))})},
+                {"session_kind", std::string(picks.text(3))},
+                {"exploration", picks.integer(4)},
+                {"weights", jsonObject(picks.text(5))},
+                {"components", components},
+                {"score", qs(picks.text(7)).toDouble()},
+            });
     }
 }
 
@@ -1337,9 +1374,13 @@ void Converter::deliveryRows()
             note("additional_destination_groups", "private lineage delivery_preview");
             break;
         }
-        routes.append(QJsonObject{{"destination", QString::fromStdString(std::string(countsByRoute.text(0)))},
-            {"route", QString::fromStdString(std::string(countsByRoute.text(1)))}, {"sent", countsByRoute.integer(2) != 0},
-            {"count", countsByRoute.integer(3)}, {"execution", QStringLiteral("deferred")}});
+        routes.push_back(Json{
+            {"destination", std::string(countsByRoute.text(0))},
+            {"route", std::string(countsByRoute.text(1))},
+            {"sent", countsByRoute.integer(2) != 0},
+            {"count", countsByRoute.integer(3)},
+            {"execution", "deferred"},
+        });
     }
 }
 
@@ -1584,7 +1625,7 @@ void visitPlaylistMatches(const Capture &source, const LegacyPreparation &reques
     std::string_view origin, std::string_view sourceGeneration, const LegacyMatchVisitor &visit)
 {
     if (source.originIdentity().toStdString() != request.sourceIdentity ||
-        source.preview()["source_digest"].toString().toStdString() != request.sourceDigest)
+        muzaiten::native::getString(source.preview(), "source_digest") != request.sourceDigest)
         fail(CoreErrorCode::StaleRevision, "Playlist matches require the exact adopted legacy cut");
     const auto registry = readLineage(request);
     const Transaction snapshot(registry, false);
@@ -1685,7 +1726,7 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
         if (StorePaths::privateFile(target.native() + suffix))
             fail(CoreErrorCode::UnsafePath, "Unexpected sidecar beside legacy playback witness database");
     }
-    if (source.preview()["source_digest"].toString().toStdString() != request.sourceDigest)
+    if (muzaiten::native::getString(source.preview(), "source_digest") != request.sourceDigest)
         fail(CoreErrorCode::StaleRevision, "Playback witnesses require the exact adopted legacy cut");
 
     const auto registryPath = request.workspace / ".legacy-lineage.sqlite";
@@ -1955,7 +1996,7 @@ struct RelinkCandidate {
 };
 
 struct RelinkPreview {
-    QJsonObject report;
+    Json report = Json::object();
     std::vector<RelinkCandidate> candidates;
     QString digest;
 };
@@ -2058,7 +2099,7 @@ RelinkPreview inspectRelinks(const StoreGeneration &generation, bool includeDiff
     RowId alreadyLinked = 0, absent = 0, diskChanged = 0, excluded = 0;
     PlaybackWitnesses bridge(*selected);
     RelinkPreview result;
-    QJsonArray rows;
+    Json rows = Json::array();
     Value::Array digestRows;
     for (const auto &[key, reference] : references) {
         checkCancelled(stopped);
@@ -2094,22 +2135,22 @@ RelinkPreview inspectRelinks(const StoreGeneration &generation, bool includeDiff
             continue;
         }
 
-        const auto integer = [](const Value *value) -> QJsonValue {
+        const auto integer = [](const Value *value) -> Json {
             if (const auto *positive = get<std::uint64_t>(value); positive && *positive <= std::numeric_limits<RowId>::max())
-                return static_cast<qint64>(*positive);
+                return static_cast<int64_t>(*positive);
             if (const auto *negative = get<Negative>(value); negative && negative->argument <= std::numeric_limits<RowId>::max())
-                return -1 - static_cast<qint64>(negative->argument);
-            return {};
+                return -1 - static_cast<int64_t>(negative->argument);
+            return nullptr;
         };
         const auto columns = legacy ? &*legacy : nullptr;
         const auto legacyBytes = integer(member(columns, "file_size"));
         const auto legacyMtime = integer(member(columns, "file_mtime"));
         auto legacyDuration = integer(member(columns, "duration_ms"));
-        if (legacyDuration.isNull()) legacyDuration = integer(member(reference.display, "duration_ms"));
-        const auto tag = [&](std::string_view column, std::string_view display) {
+        if (legacyDuration.is_null()) legacyDuration = integer(member(reference.display, "duration_ms"));
+        const auto tag = [&](std::string_view column, std::string_view display) -> std::string {
             auto value = columns ? textMember(*columns, column) : std::string_view{};
             if (value.empty()) value = textMember(reference.display, display);
-            return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+            return std::string(value);
         };
 
         bool inspected = false;
@@ -2120,9 +2161,9 @@ RelinkPreview inspectRelinks(const StoreGeneration &generation, bool includeDiff
                 return;
             }
             const auto &signature = live->signature;
-            const bool bytesMatch = !legacyBytes.isNull() && legacyBytes.toInteger() == signature.size;
-            const bool mtimeMatch = !legacyMtime.isNull() && legacyMtime.toInteger() == signature.mtimeSeconds;
-            const auto previousDuration = legacyDuration.toInteger();
+            const bool bytesMatch = !legacyBytes.is_null() && jsonqt::int64Val(legacyBytes) == signature.size;
+            const bool mtimeMatch = !legacyMtime.is_null() && jsonqt::int64Val(legacyMtime) == signature.mtimeSeconds;
+            const auto previousDuration = jsonqt::int64Val(legacyDuration);
             const bool durationMatch = previousDuration <= 0 || capture.durationMs <= 0 ||
                 durationsAgree(previousDuration, capture.durationMs);
             const bool compatible = bytesMatch && mtimeMatch && durationMatch;
@@ -2138,17 +2179,30 @@ RelinkPreview inspectRelinks(const StoreGeneration &generation, bool includeDiff
             } catch (const AsyncStoreRejection &error) {
                 fail(CoreErrorCode::Rejected, error.what());
             }
-            rows.append(QJsonObject{
-                {"path", displayPath}, {"file", QString::fromStdString(file)}, {"recording", QString::fromStdString(recording)},
-                {"scanner_file", QString::fromUtf8(capture.id.data(), static_cast<qsizetype>(capture.id.size()))},
+            rows.push_back(Json{
+                {"path", jsonqt::jstr(displayPath)},
+                {"file", file},
+                {"recording", recording},
+                {"scanner_file", capture.id},
                 {"playlist_occurrences", reference.playlists},
-                {"queue_occurrences", reference.queues}, {"legacy_bytes", legacyBytes}, {"current_bytes", qint64(signature.size)},
-                {"bytes_match", bytesMatch}, {"legacy_mtime", legacyMtime}, {"current_mtime", qint64(signature.mtimeSeconds)},
-                {"mtime_match", mtimeMatch}, {"legacy_duration_ms", legacyDuration}, {"current_duration_ms", qint64(capture.durationMs)},
-                {"duration_match", durationMatch}, {"legacy_title", tag("title", "title")}, {"current_title", track.title},
-                {"legacy_artist", tag("artist_name", "artist")}, {"current_artist", track.artistName},
-                {"legacy_album", tag("album_title", "album")}, {"current_album", track.albumTitle},
-                {"classification", compatible ? "compatible" : "metadata_differs"}});
+                {"queue_occurrences", reference.queues},
+                {"legacy_bytes", legacyBytes},
+                {"current_bytes", static_cast<int64_t>(signature.size)},
+                {"bytes_match", bytesMatch},
+                {"legacy_mtime", legacyMtime},
+                {"current_mtime", static_cast<int64_t>(signature.mtimeSeconds)},
+                {"mtime_match", mtimeMatch},
+                {"legacy_duration_ms", legacyDuration},
+                {"current_duration_ms", static_cast<int64_t>(capture.durationMs)},
+                {"duration_match", durationMatch},
+                {"legacy_title", tag("title", "title")},
+                {"current_title", jsonqt::jstr(track.title)},
+                {"legacy_artist", tag("artist_name", "artist")},
+                {"current_artist", jsonqt::jstr(track.artistName)},
+                {"legacy_album", tag("album_title", "album")},
+                {"current_album", jsonqt::jstr(track.albumTitle)},
+                {"classification", compatible ? "compatible" : "metadata_differs"},
+            });
             result.candidates.push_back({file, recording, path, *live, capture.durationMs});
             digestRows.push_back(array({text(file), text(recording), text(path), Value{live->device}, Value{live->inode},
                 number(signature.size), number(signature.mtimeSeconds), number(*signature.mtimeNanoseconds),
@@ -2160,10 +2214,20 @@ RelinkPreview inspectRelinks(const StoreGeneration &generation, bool includeDiff
         }
     }
     result.digest = QString::fromStdString(hex(valueDigest(Value{std::move(digestRows)})));
-    result.report = {{"schema", "muzaiten-legacy-relink/1"}, {"review_digest", result.digest},
-        {"include_differing", includeDiffering}, {"candidates", rows},
-        {"summary", QJsonObject{{"eligible", rows.size()}, {"already_linked", alreadyLinked},
-            {"absent_or_unscanned", absent}, {"disk_changed", diskChanged}, {"differing_excluded", excluded}}}};
+    const auto eligibleCount = static_cast<int64_t>(rows.size());
+    result.report = Json{
+        {"schema", "muzaiten-legacy-relink/1"},
+        {"review_digest", jsonqt::jstr(result.digest)},
+        {"include_differing", includeDiffering},
+        {"candidates", std::move(rows)},
+        {"summary", Json{
+            {"eligible", eligibleCount},
+            {"already_linked", alreadyLinked},
+            {"absent_or_unscanned", absent},
+            {"disk_changed", diskChanged},
+            {"differing_excluded", excluded},
+        }},
+    };
     return result;
 }
 
@@ -2239,13 +2303,13 @@ void publishRelinks(const std::filesystem::path &state, const RelinkPreview &pre
 
 } // namespace
 
-CoreResult<QJsonObject> previewLegacyRelink(const StoreGeneration &generation, bool includeDiffering,
+CoreResult<Json> previewLegacyRelink(const StoreGeneration &generation, bool includeDiffering,
     const std::function<bool()> &stopped)
 {
     return storeResult([&] { return inspectRelinks(generation, includeDiffering, stopped).report; });
 }
 
-CoreResult<QJsonObject> confirmLegacyRelink(const StoreGeneration &generation, const QString &digest,
+CoreResult<Json> confirmLegacyRelink(const StoreGeneration &generation, const QString &digest,
     bool includeDiffering, const std::function<bool()> &stopped)
 {
     return storeResult([&] {
@@ -2265,7 +2329,7 @@ CoreResult<QJsonObject> confirmLegacyRelink(const StoreGeneration &generation, c
         if (preview.digest != digest.toLower()) staleRelink();
         if (!preview.candidates.empty())
             publishRelinks(state, preview, stopped);
-        preview.report.insert("confirmed", static_cast<qint64>(preview.candidates.size()));
+        preview.report["confirmed"] = static_cast<int64_t>(preview.candidates.size());
         return preview.report;
     });
 }

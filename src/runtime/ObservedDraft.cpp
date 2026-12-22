@@ -1,5 +1,6 @@
 #include "runtime/QueueSession.h"
 
+#include "core/JsonQt.h"
 #include "db/SettingsStore.h"
 #include "extensions/ServiceRouting.h"
 #include "musicdata/CodecError.h"
@@ -11,21 +12,21 @@
 #include "native/Crypto.h"
 #include "native/Log.h"
 
-#include <QJsonDocument>
 #include <algorithm>
 #include <span>
 
 namespace {
 using namespace Qt::StringLiterals;
-using Object = QJsonObject;
-using Array = QJsonArray;
+namespace jsonqt = muzaiten::jsonqt;
+using Object = muzaiten::native::Json;
+using Array = muzaiten::native::Json;
 
-QString oid(const QJsonValue &row) { return row.toObject()["occurrence_id"_L1].toString(); }
+QString oid(const muzaiten::native::Json &row) { return jsonqt::qstr(row, "occurrence_id"); }
 QString mint() { return QString::fromStdString(muzaiten::musicdata::TypeId::mint("occurrence").format()); }
 
 Object error(const QString &message, const QString &code = u"invalid-request"_s)
 {
-    return {{"error"_L1, code}, {"code"_L1, code}, {"message"_L1, message}};
+    return Object{{"error", jsonqt::jstr(code)}, {"code", jsonqt::jstr(code)}, {"message", jsonqt::jstr(message)}};
 }
 
 Object stale()
@@ -38,25 +39,29 @@ QString draftKey(const QString &id) { return u"observed.draft."_s + id; }
 Object load(const SettingsStore &state, const QString &key)
 {
     const auto bytes = state.setting(key).toLatin1();
-    if (bytes.isEmpty()) return {};
-    return QJsonDocument::fromJson(qUncompress(QByteArray::fromBase64(bytes))).object();
+    if (bytes.isEmpty()) return Object::object();
+    auto parsed = jsonqt::parseJsonObject(qUncompress(QByteArray::fromBase64(bytes)));
+    return parsed ? std::move(*parsed) : Object::object();
 }
 
 bool save(SettingsStore &state, const QString &key, const Object &value)
 {
-    if (value.isEmpty()) return state.removeSetting(key);
-    const auto data = qCompress(QJsonDocument(value).toJson(QJsonDocument::Compact), 1);
+    if (!value.is_object() || value.empty()) return state.removeSetting(key);
+    const auto data = qCompress(jsonqt::toJsonBytes(value), 1);
     return !data.isEmpty() && state.setSetting(key, QString::fromLatin1(data.toBase64()));
 }
 
 Object cleanDraft(const Object &record)
 {
-    return {{"base"_L1, record}, {"items"_L1, record["items"_L1]}, {"title"_L1, record["title"_L1]}};
+    return Object{{"base", record},
+                  {"items", jsonqt::fieldArray(record, "items")},
+                  {"title", jsonqt::fieldValue(record, "title")}};
 }
 
 Object version(const Object &draft)
 {
-    return {{"items"_L1, draft["items"_L1]}, {"title"_L1, draft["title"_L1]}};
+    return Object{{"items", jsonqt::fieldValue(draft, "items")},
+                  {"title", jsonqt::fieldValue(draft, "title")}};
 }
 
 QString trackKey(const Track &track)
@@ -86,16 +91,20 @@ Object fromTrack(const Track &track, const QString &id, const ServiceRoutingTabl
             title = dot >= 0 ? fileName.left(dot) : fileName;
         }
     }
-    Object row{{"occurrence_id"_L1, id}, {"kind"_L1, "track"_L1},
-            {"source"_L1, Object{{"service"_L1, service}, {"item"_L1, subject.item}, {"key"_L1, trackKey(track)}}},
-            {"title"_L1, title},
-            {"artist"_L1, display.artistName}, {"album"_L1, display.albumTitle},
-            {"duration_ms"_L1, display.durationMs}};
+    Object row = {
+        {"occurrence_id", jsonqt::jstr(id)},
+        {"kind", "track"},
+        {"source", Object{{"service", jsonqt::jstr(service)}, {"item", jsonqt::jstr(subject.item)}, {"key", jsonqt::jstr(trackKey(track))}}},
+        {"title", jsonqt::jstr(title)},
+        {"artist", jsonqt::jstr(display.artistName)},
+        {"album", jsonqt::jstr(display.albumTitle)},
+        {"duration_ms", display.durationMs},
+    };
     if (track.hasServiceSource()) {
         const auto extension = ref ? ref->extensionId
             : track.extensionListing ? track.extensionListing->ownerExtension : QString{};
-        row.insert("source_extension"_L1, extension);
-        row.insert("source_account"_L1, QString{});
+        row["source_extension"] = jsonqt::jstr(extension);
+        row["source_account"] = "";
         if (routing && !extension.isEmpty()) {
             const auto owner = ObservedPlayback::activeProvider(*routing, extension);
             const auto route = routing->routeTrack(track);
@@ -105,9 +114,9 @@ Object fromTrack(const Track &track, const QString &id, const ServiceRoutingTabl
             if (owner && media && route.status == ServiceRouteResult::Status::Routed
                 && route.extensionId == extension && media->extensionId == extension
                 && route.connectionId == owner->activeConnectionId && media->item == trackKey(track)) {
-                row.insert("source_account"_L1, owner->activeAccountId);
-                row.insert("queue_source"_L1, true);
-                row.insert("item"_L1, media->item);
+                row["source_account"] = jsonqt::jstr(owner->activeAccountId);
+                row["queue_source"] = true;
+                row["item"] = jsonqt::jstr(media->item);
             }
         }
     }
@@ -116,38 +125,42 @@ Object fromTrack(const Track &track, const QString &id, const ServiceRoutingTabl
 
 QString itemKey(const Object &item)
 {
-    const auto listing = item["listing"_L1].toObject()["key"_L1].toString();
-    return listing.isEmpty() ? item["source"_L1].toObject()["key"_L1].toString() : listing;
+    const auto listing = jsonqt::qstr(jsonqt::fieldObject(item, "listing"), "key");
+    return listing.isEmpty() ? jsonqt::qstr(jsonqt::fieldObject(item, "source"), "key") : listing;
 }
 
 QVector<Track> identities(const Array &rows)
 {
     QVector<Track> out;
-    out.reserve(rows.size());
+    if (!rows.is_array()) return out;
+    out.reserve(static_cast<qsizetype>(rows.size()));
     for (const auto &row : rows) out.emplaceBack().queueOccurrenceId = oid(row);
     return out;
 }
 
 Array idsOf(std::span<const Track> tracks)
 {
-    Array out;
-    for (const Track &track : tracks) out.append(track.queueOccurrenceId);
+    Array out = Array::array();
+    for (const Track &track : tracks) out.push_back(jsonqt::jstr(track.queueOccurrenceId));
     return out;
 }
 
 Object indexed(const Array &items)
 {
-    Object out;
-    for (const auto &v : items) out.insert(oid(v), v);
+    Object out = Object::object();
+    if (!items.is_array()) return out;
+    for (const auto &v : items) out[jsonqt::jstr(oid(v))] = v;
     return out;
 }
 
 Array materialize(const QVector<Track> &order, const Array &base, const Array &live)
 {
     auto rows = indexed(base);
-    for (const auto &row : live) rows.insert(oid(row), row);
-    Array result;
-    for (const auto &track : order) result.append(rows.value(track.queueOccurrenceId));
+    if (live.is_array()) {
+        for (const auto &row : live) rows[jsonqt::jstr(oid(row))] = row;
+    }
+    Array result = Array::array();
+    for (const auto &track : order) result.push_back(jsonqt::fieldValue(rows, jsonqt::jstr(track.queueOccurrenceId)));
     return result;
 }
 
@@ -155,76 +168,88 @@ Array materialize(const QVector<Track> &order, const Array &base, const Array &l
 // position in the exact submitted result, never by title or recording.
 void rebind(Object &draft, const Array &submitted, const Array &saved)
 {
-    auto links = draft.value("links"_L1).toObject();
-    auto tracks = draft.value("tracks"_L1).toObject();
-    auto rows = draft.value("items"_L1).toArray();
-    auto picks = draft.value("picks"_L1).toObject();
+    auto links = jsonqt::fieldObject(draft, "links");
+    auto tracks = jsonqt::fieldObject(draft, "tracks");
+    auto rows = jsonqt::fieldArray(draft, "items");
+    auto picks = jsonqt::fieldObject(draft, "picks");
     QHash<QString, Object> changed;
-    for (qsizetype i = 0; i < submitted.size(); ++i) {
+    for (size_t i = 0; i < submitted.size() && i < saved.size(); ++i) {
         const auto before = oid(submitted[i]), after = oid(saved[i]);
-        changed.insert(before, saved[i].toObject());
+        changed.insert(before, saved[i]);
         if (before == after) continue;
-        if (tracks.contains(before)) tracks.insert(after, tracks.take(before));
-        if (picks.contains(before)) picks.insert(after, picks.take(before));
+        const std::string beforeKey = jsonqt::jstr(before);
+        const std::string afterKey = jsonqt::jstr(after);
+        if (tracks.contains(beforeKey)) {
+            tracks[afterKey] = std::move(tracks[beforeKey]);
+            tracks.erase(beforeKey);
+        }
+        if (picks.contains(beforeKey)) {
+            picks[afterKey] = std::move(picks[beforeKey]);
+            picks.erase(beforeKey);
+        }
     }
     for (auto it = links.begin(); it != links.end(); ++it) {
-        const auto replacement = changed.value(it.value().toString());
-        if (!replacement.isEmpty()) it.value() = replacement["occurrence_id"_L1];
+        const auto found = changed.constFind(jsonqt::qstrVal(it.value()));
+        if (found != changed.cend() && !found->empty()) it.value() = jsonqt::fieldValue(*found, "occurrence_id");
     }
-    for (qsizetype i = 0; i < rows.size(); ++i) {
-        const auto replacement = changed.value(oid(rows.at(i)));
-        if (!replacement.isEmpty()) rows.replace(i, replacement);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto found = changed.constFind(oid(rows[i]));
+        if (found != changed.cend() && !found->empty()) rows[i] = *found;
     }
-    draft.insert("items"_L1, rows);
-    draft.insert("links"_L1, links);
-    draft.insert("tracks"_L1, tracks);
-    draft.insert("picks"_L1, picks);
+    draft["items"] = std::move(rows);
+    draft["links"] = std::move(links);
+    draft["tracks"] = std::move(tracks);
+    draft["picks"] = std::move(picks);
 }
 
 // Only an exact extension of the observed prefix can advance a draft
 // automatically. Missing occurrences in a short read are never deletions.
 bool advancePrefix(Object &draft, const Object &current)
 {
-    const auto base = draft.value("base"_L1).toObject();
-    if (base["revision"_L1] == current["revision"_L1]) return true;
-    const auto previous = base["items"_L1].toArray(), next = current["items"_L1].toArray();
-    if ((base["complete"_L1].toBool() && (!current["complete"_L1].toBool() || previous != next))
-        || base["local"_L1].toBool() || next.size() < previous.size()
-        || (!base["ordering"_L1].toString().isEmpty() && current["ordering"_L1] != base["ordering"_L1])
-        || current["title"_L1] != base["title"_L1]
-        || current["local"_L1].toBool() || base["account"_L1].toString().isEmpty()
-        || current["account"_L1] != base["account"_L1] || current["extension"_L1] != base["extension"_L1]) return false;
-    Array prefix;
+    const auto base = jsonqt::fieldObject(draft, "base");
+    if (jsonqt::fieldValue(base, "revision") == jsonqt::fieldValue(current, "revision")) return true;
+    const auto previous = jsonqt::fieldArray(base, "items"), next = jsonqt::fieldArray(current, "items");
+    if ((jsonqt::boolField(base, "complete", false) && (!jsonqt::boolField(current, "complete", false) || previous != next))
+        || jsonqt::boolField(base, "local", false) || next.size() < previous.size()
+        || (!jsonqt::qstr(base, "ordering").isEmpty() && jsonqt::fieldValue(current, "ordering") != jsonqt::fieldValue(base, "ordering"))
+        || jsonqt::fieldValue(current, "title") != jsonqt::fieldValue(base, "title")
+        || jsonqt::boolField(current, "local", false) || jsonqt::qstr(base, "account").isEmpty()
+        || jsonqt::fieldValue(current, "account") != jsonqt::fieldValue(base, "account")
+        || jsonqt::fieldValue(current, "extension") != jsonqt::fieldValue(base, "extension")) return false;
+    Array prefix = Array::array();
     QSet<QString> prefixIds;
-    for (qsizetype i = 0; i < previous.size(); ++i) {
-        const auto old = previous[i].toObject(), row = next[i].toObject();
-        if (oid(old) != oid(row) && (old["occurrence_key"_L1].toString().isEmpty()
-            || old["occurrence_key"_L1] != row["occurrence_key"_L1] || itemKey(old) != itemKey(row))) return false;
-        prefix.append(row);
+    for (size_t i = 0; i < previous.size(); ++i) {
+        const auto &old = previous[i], &row = next[i];
+        if (oid(old) != oid(row) && (jsonqt::qstr(old, "occurrence_key").isEmpty()
+            || jsonqt::fieldValue(old, "occurrence_key") != jsonqt::fieldValue(row, "occurrence_key")
+            || itemKey(old) != itemKey(row))) return false;
+        prefix.push_back(row);
         prefixIds.insert(oid(row));
     }
     rebind(draft, previous, prefix);
-    auto rows = draft.value("items"_L1).toArray();
-    qsizetype insertAt = rows.size();
+    auto rows = jsonqt::fieldArray(draft, "items");
+    size_t insertAt = rows.size();
     if (!prefixIds.isEmpty()) {
-        for (qsizetype i = rows.size(); i-- > 0;) {
-            if (prefixIds.contains(oid(rows.at(i)))) {
+        for (size_t i = rows.size(); i-- > 0;) {
+            if (prefixIds.contains(oid(rows[i]))) {
                 insertAt = i + 1;
                 break;
             }
         }
     }
-    for (auto i = previous.size(); i < next.size(); ++i) rows.insert(insertAt++, next[i]);
-    draft.insert("items"_L1, rows);
-    draft.insert("base"_L1, current);
-    draft.remove("undo"_L1);
+    for (size_t i = previous.size(); i < next.size(); ++i) {
+        rows.insert(rows.begin() + static_cast<std::ptrdiff_t>(insertAt++), next[i]);
+    }
+    draft["items"] = std::move(rows);
+    draft["base"] = current;
+    draft.erase("undo");
     return true;
 }
 } // namespace
 
 QString QueueSession::observedId() const
 {
-    return m_observed["base"_L1].toObject()["id"_L1].toString();
+    return jsonqt::qstr(jsonqt::fieldObject(m_observed, "base"), "id");
 }
 
 void QueueSession::markDetours(const QStringList &ids)
@@ -355,27 +380,27 @@ void QueueSession::markGenerated(const QStringList &ids)
     }
 }
 
-void QueueSession::linkObserved(const QJsonObject &record, const QStringList &occurrenceKeys,
+void QueueSession::linkObserved(const Object &record, const QStringList &occurrenceKeys,
                                 const QVector<qsizetype> &sourceRows, bool exactOccurrences)
 {
     const auto &queue = m_player.queue();
-    const auto id = record["id"_L1].toString();
-    if (id.isEmpty() || record["revision"_L1].toString().isEmpty() || queue.isEmpty()
+    const auto id = jsonqt::qstr(record, "id");
+    if (id.isEmpty() || jsonqt::qstr(record, "revision").isEmpty() || queue.isEmpty()
         || queue.size() != occurrenceKeys.size()) return;
     auto draft = load(m_state, draftKey(id));
-    if (draft.isEmpty()) draft = cleanDraft(record);
+    if (draft.empty()) draft = cleanDraft(record);
     else if (!advancePrefix(draft, record)) return;
     // Saved playback selects by draft occurrence and position. A catalogue
     // selection describes the service page and may include deleted rows or
     // precede a move. Keep that queue independent of a conflicting draft.
-    const auto items = draft.value("items"_L1).toArray();
-    if (!exactOccurrences && items != record["items"_L1].toArray()) return;
-    Object links, tracks;
+    const auto items = jsonqt::fieldArray(draft, "items");
+    if (!exactOccurrences && items != jsonqt::fieldArray(record, "items")) return;
+    Object links = Object::object(), tracks = Object::object();
     QHash<QString, int> positions;
     QHash<QString, QList<int>> withoutKey;
-    for (int i = 0; i < items.size(); ++i) {
-        const auto item = items.at(i).toObject();
-        const auto key = item["occurrence_key"_L1].toString();
+    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+        const auto &item = items[static_cast<size_t>(i)];
+        const auto key = jsonqt::qstr(item, "occurrence_key");
         if (key.isEmpty()) withoutKey[itemKey(item)].append(i);
         else positions.insert(key, i);
     }
@@ -385,30 +410,31 @@ void QueueSession::linkObserved(const QJsonObject &record, const QStringList &oc
         int pos = positions.value(occurrenceKeys[i], -1);
         if (exactOccurrences) {
             const auto source = sourceRows.value(i, -1);
-            if (source < 0 || source >= items.size() || oid(items.at(source)) != occurrenceKeys[i]) return;
+            if (source < 0 || source >= static_cast<qsizetype>(items.size())
+                || oid(items[static_cast<size_t>(source)]) != occurrenceKeys[i]) return;
             pos = int(source);
         } else if (occurrenceKeys[i].isEmpty()) {
             auto &candidates = withoutKey[trackKey(track)];
             const auto source = sourceRows.value(i, -1);
-            if (source >= 0 && source < items.size() && !record["local"_L1].toBool()
+            if (source >= 0 && source < static_cast<qsizetype>(items.size()) && !jsonqt::boolField(record, "local", false)
                 && candidates.removeOne(int(source))) pos = int(source);
-            else if (!candidates.isEmpty() && (candidates.size() == 1 || queue.size() == items.size()))
+            else if (!candidates.isEmpty() && (candidates.size() == 1 || queue.size() == static_cast<qsizetype>(items.size())))
                 pos = candidates.takeFirst();
         }
         if (pos < 0) return;
-        const auto item = items.at(pos).toObject();
+        const auto &item = items[static_cast<size_t>(pos)];
         const auto rowId = oid(item);
         if (rowId.isEmpty() || used.contains(rowId) || itemKey(item) != trackKey(track)) return;
         used.insert(rowId);
-        links.insert(track.queueOccurrenceId, rowId);
-        tracks.insert(rowId, snapshotTrackToJson(track, true, true));
+        links[jsonqt::jstr(track.queueOccurrenceId)] = jsonqt::jstr(rowId);
+        tracks[jsonqt::jstr(rowId)] = snapshotTrackToJson(track, true, true);
     }
     ensureCurrentQueueIdentity();
-    draft.insert("queue"_L1, m_queueId);
-    draft.insert("links"_L1, links);
-    draft.insert("tracks"_L1, tracks);
-    draft.insert("order"_L1, idsOf(queue));
-    m_observed = draft;
+    draft["queue"] = jsonqt::jstr(m_queueId);
+    draft["links"] = std::move(links);
+    draft["tracks"] = std::move(tracks);
+    draft["order"] = idsOf(queue);
+    m_observed = std::move(draft);
     saveObservedQueue();
     sourceChanged();
 }
@@ -420,69 +446,76 @@ QString QueueSession::appendObservedPage(const ObservedPlaylists &store, const Q
         if (hasObservedLink()) markDetours(addedIds);
         return QString{};
     };
-    if (id.isEmpty() || revision.isEmpty() || page["kind"_L1] != "item"_L1
-        || page["item"_L1].toObject()["kind"_L1] != "playlist"_L1 || page["collection_kind"_L1] != "finite"_L1
-        || page["detail_dynamic"_L1].toBool() || !page["items"_L1].isArray()) return skip();
+    const Object *pageItemsPtr = jsonqt::findField(page, "items");
+    if (id.isEmpty() || revision.isEmpty() || jsonqt::qstr(page, "kind") != "item"_L1
+        || jsonqt::qstr(jsonqt::fieldObject(page, "item"), "kind") != "playlist"_L1
+        || jsonqt::qstr(page, "collection_kind") != "finite"_L1
+        || jsonqt::boolField(page, "detail_dynamic", false) || !pageItemsPtr || !pageItemsPtr->is_array()) return skip();
 
     // The cursor descends from the route's observation. The saved head can
     // instead be a longer read or a pinned local edit.
     const auto parent = store.read(id, revision);
-    const auto session = page["session"_L1].toObject();
-    const auto root = page["item"_L1].toObject()["source"_L1].toObject();
+    const auto session = jsonqt::fieldObject(page, "session");
+    const auto root = jsonqt::fieldObject(jsonqt::fieldObject(page, "item"), "source");
+    const auto parentRoot = jsonqt::fieldObject(jsonqt::fieldObject(parent, "item"), "source");
     const auto routing = m_serviceRouting ? m_serviceRouting() : nullptr;
     if (!routing || !ObservedPlayback::bindObservation(page, *routing)
-        || parent.isEmpty() || parent["latest_observation"_L1] != revision
-        || parent["local"_L1].toBool() || parent["complete"_L1].toBool() || parent["recovery"_L1].toBool()
-        || parent["collection_kind"_L1] == "generated"_L1
-        || parent["extension"_L1] != session["extension_id"_L1]
-        || parent["account"_L1] != page["account_pin"_L1]
-        || parent["connection_id"_L1] != session["connection_id"_L1]
-        || parent["generation"_L1] != session["connection_generation"_L1]
-        || parent["service"_L1] != root["service"_L1] || parent["key"_L1] != root["key"_L1]
-        || parent["item"_L1].toObject()["source"_L1].toObject()["item"_L1] != root["item"_L1]
-        || (!parent["ordering"_L1].toString().isEmpty() && parent["ordering"_L1] != page["ordering"_L1]))
+        || parent.empty() || jsonqt::qstr(parent, "latest_observation") != revision
+        || jsonqt::boolField(parent, "local", false) || jsonqt::boolField(parent, "complete", false)
+        || jsonqt::boolField(parent, "recovery", false)
+        || jsonqt::qstr(parent, "collection_kind") == "generated"_L1
+        || jsonqt::fieldValue(parent, "extension") != jsonqt::fieldValue(session, "extension_id")
+        || jsonqt::fieldValue(parent, "account") != jsonqt::fieldValue(page, "account_pin")
+        || jsonqt::fieldValue(parent, "connection_id") != jsonqt::fieldValue(session, "connection_id")
+        || jsonqt::fieldValue(parent, "generation") != jsonqt::fieldValue(session, "connection_generation")
+        || jsonqt::fieldValue(parent, "service") != jsonqt::fieldValue(root, "service")
+        || jsonqt::fieldValue(parent, "key") != jsonqt::fieldValue(root, "key")
+        || jsonqt::fieldValue(parentRoot, "item") != jsonqt::fieldValue(root, "item")
+        || (!jsonqt::qstr(parent, "ordering").isEmpty() && jsonqt::fieldValue(parent, "ordering") != jsonqt::fieldValue(page, "ordering")))
         return skip();
 
-    auto cumulative = parent["items"_L1].toArray();
-    const auto offset = cumulative.size();
-    for (const auto &row : page.value("items"_L1).toArray()) cumulative.append(row);
-    page.insert("items"_L1, cumulative);
-    page.insert("item"_L1, parent["item"_L1]);
+    auto cumulative = jsonqt::fieldArray(parent, "items");
+    const auto offset = static_cast<qsizetype>(cumulative.size());
+    for (const auto &row : *pageItemsPtr) cumulative.push_back(row);
+    page["items"] = std::move(cumulative);
+    page["item"] = jsonqt::fieldValue(parent, "item");
     QString reason;
     const auto observation = store.observe(page, &reason, revision);
-    if (observation.isEmpty()) {
+    if (observation.empty()) {
         muzaiten::native::logWarnf("Could not save queue playlist observation: %s", qPrintable(reason));
         return skip();
     }
-    const auto accepted = observation["revision"_L1].toString();
+    const auto accepted = jsonqt::qstr(observation, "revision");
     const auto &queue = m_player.queue();
     qsizetype first = queue.size();
     if (!addedIds.isEmpty()) first = m_player.indexOfOccurrence(addedIds.first());
     if (observedId() == id && first >= 0 && first + addedIds.size() <= queue.size()
         && addedIds.size() == sourceRows.size()
-        && idsOf(std::span(queue).subspan(first, addedIds.size())) == Array::fromStringList(addedIds)) {
+        && idsOf(std::span(queue).subspan(first, addedIds.size())) == jsonqt::toJsonStringArray(addedIds)) {
         // Reconcile any pending user edits before extending the projection.
         syncObservedQueue(first, addedIds.size());
         const auto current = store.read(id);
         if (advancePrefix(m_observed, current)) {
-            const auto items = observation["items"_L1].toArray();
-            const auto known = indexed(current["items"_L1].toArray());
-            auto links = m_observed.value("links"_L1).toObject();
-            auto tracks = m_observed.value("tracks"_L1).toObject();
+            const auto items = jsonqt::fieldArray(observation, "items");
+            const auto known = indexed(jsonqt::fieldArray(current, "items"));
+            auto links = jsonqt::fieldObject(m_observed, "links");
+            auto tracks = jsonqt::fieldObject(m_observed, "tracks");
             for (qsizetype i = 0; i < addedIds.size(); ++i) {
                 const auto &track = queue.at(first + i);
                 const auto row = sourceRows.at(i);
-                const auto key = row >= 0 && row < items.size() - offset ? oid(items.at(offset + row)) : QString{};
-                if (!known.contains(key) || tracks.contains(key) || itemKey(known[key].toObject()) != trackKey(track)) {
+                const auto key = row >= 0 && row < static_cast<qsizetype>(items.size()) - offset
+                    ? oid(items[static_cast<size_t>(offset + row)]) : QString{};
+                const std::string keyStr = jsonqt::jstr(key);
+                if (!known.contains(keyStr) || tracks.contains(keyStr) || itemKey(known[keyStr]) != trackKey(track)) {
                     markDetours({addedIds.at(i)});
                     continue;
                 }
-                links.insert(addedIds.at(i), key);
-                tracks.insert(key, snapshotTrackToJson(track, true, true));
+                links[jsonqt::jstr(addedIds.at(i))] = keyStr;
+                tracks[keyStr] = snapshotTrackToJson(track, true, true);
             }
-            m_observed.insert("links"_L1, links);
-            m_observed.insert("tracks"_L1, tracks);
-            m_observed.insert("order"_L1, idsOf(queue));
+            m_observed["links"] = std::move(links);
+            m_observed["tracks"] = std::move(tracks);
+            m_observed["order"] = idsOf(queue);
             scheduleQueueStateSave();
         } else markDetours(addedIds);
     } else if (hasObservedLink()) markDetours(addedIds);
@@ -507,58 +540,62 @@ void QueueSession::syncObservedQueue(qsizetype skipStart, qsizetype skipCount)
         queue = filtered;
     }
     const auto order = idsOf(queue);
-    if (order == m_observed.value("order"_L1).toArray()) return;
+    if (order == jsonqt::fieldArray(m_observed, "order")) return;
 
-    auto links = m_observed.value("links"_L1).toObject();
-    auto tracks = m_observed.value("tracks"_L1).toObject();
-    auto picks = m_observed.value("picks"_L1).toObject();
-    auto rows = m_observed.value("items"_L1).toArray();
+    auto links = jsonqt::fieldObject(m_observed, "links");
+    auto tracks = jsonqt::fieldObject(m_observed, "tracks");
+    auto picks = jsonqt::fieldObject(m_observed, "picks");
+    auto rows = jsonqt::fieldArray(m_observed, "items");
     auto byId = indexed(rows);
-    const auto original = indexed(m_observed.value("base"_L1).toObject()["items"_L1].toArray());
+    const auto original = indexed(jsonqt::fieldArray(jsonqt::fieldObject(m_observed, "base"), "items"));
     QSet<QString> projected, present;
-    for (const auto &v : m_observed.value("order"_L1).toArray()) {
-        const auto id = links.value(v.toString()).toString();
+    for (const auto &v : jsonqt::fieldArray(m_observed, "order")) {
+        const auto id = jsonqt::qstr(links, jsonqt::jstr(jsonqt::qstrVal(v)));
         if (!id.isEmpty()) projected.insert(id);
     }
     QList<QString> ordered;
     for (const auto &track : queue) {
         const auto &qid = track.queueOccurrenceId;
-        auto id = links.value(qid).toString();
+        const std::string qidStr = jsonqt::jstr(qid);
+        auto id = jsonqt::qstr(links, qidStr);
         if (id.isEmpty()) {
             if (m_ephemeralOccurrenceIds.contains(qid) && !m_generatedIds.contains(qid)) continue;
             id = mint();
-            links.insert(qid, id);
-            tracks.insert(id, snapshotTrackToJson(track, true, true));
-            if (m_generatedIds.contains(qid)) picks.insert(id, true);
+            const std::string idStr = jsonqt::jstr(id);
+            links[qidStr] = idStr;
+            tracks[idStr] = snapshotTrackToJson(track, true, true);
+            if (m_generatedIds.contains(qid)) picks[idStr] = true;
         }
-        if (!byId.contains(id))
-            byId.insert(id, original.contains(id) ? original.value(id) :
-                QJsonValue(fromTrack(track, id, m_serviceRouting ? m_serviceRouting().get() : nullptr)));
+        const std::string idStr = jsonqt::jstr(id);
+        if (!byId.contains(idStr)) {
+            byId[idStr] = original.contains(idStr) ? original[idStr]
+                : fromTrack(track, id, m_serviceRouting ? m_serviceRouting().get() : nullptr);
+        }
         ordered.append(id);
         present.insert(id);
     }
-    Array updated;
+    Array updated = Array::array();
     qsizetype cursor = 0;
-    for (const auto &row : std::as_const(rows)) {
+    for (const auto &row : rows) {
         const auto id = oid(row);
         if (!projected.contains(id) && !present.contains(id)) {
-            updated.append(row);
+            updated.push_back(row);
             continue;
         }
         if (!present.contains(id)) continue;
         while (cursor < ordered.size()) {
             const auto &next = ordered[cursor++];
-            updated.append(byId.value(next));
+            updated.push_back(jsonqt::fieldValue(byId, jsonqt::jstr(next)));
             if (projected.contains(next)) break;
         }
     }
-    while (cursor < ordered.size()) updated.append(byId.value(ordered[cursor++]));
-    if (updated != rows) m_observed.insert("undo"_L1, version(m_observed));
-    m_observed.insert("items"_L1, updated);
-    m_observed.insert("links"_L1, links);
-    m_observed.insert("tracks"_L1, tracks);
-    m_observed.insert("picks"_L1, picks);
-    m_observed.insert("order"_L1, order);
+    while (cursor < ordered.size()) updated.push_back(jsonqt::fieldValue(byId, jsonqt::jstr(ordered[cursor++])));
+    if (updated != rows) m_observed["undo"] = version(m_observed);
+    m_observed["items"] = std::move(updated);
+    m_observed["links"] = std::move(links);
+    m_observed["tracks"] = std::move(tracks);
+    m_observed["picks"] = std::move(picks);
+    m_observed["order"] = order;
 }
 
 void QueueSession::saveObservedQueue()
@@ -573,17 +610,18 @@ void QueueSession::saveObservedQueue()
 void QueueSession::restoreObservedQueue()
 {
     const auto saved = load(m_state, u"queue.observed"_s);
-    if (saved.isEmpty() || saved["queue"_L1].toString() != m_queueId) return;
+    if (saved.empty() || jsonqt::qstr(saved, "queue") != m_queueId) return;
     m_observed = m_savedObserved = saved;
-    const auto links = saved["links"_L1].toObject(), picks = saved["picks"_L1].toObject();
+    const auto links = jsonqt::fieldObject(saved, "links"), picks = jsonqt::fieldObject(saved, "picks");
     for (const auto &track : m_player.queue()) {
-        if (picks.contains(links.value(track.queueOccurrenceId).toString()))
+        const auto linkTarget = jsonqt::qstr(links, jsonqt::jstr(track.queueOccurrenceId));
+        if (!linkTarget.isEmpty() && picks.contains(jsonqt::jstr(linkTarget)))
             m_generatedIds.insert(track.queueOccurrenceId);
     }
-    if (saved["order"_L1].toArray() != idsOf(m_player.queue())) {
+    if (jsonqt::fieldArray(saved, "order") != idsOf(m_player.queue())) {
         // The settings mirror and queue store can reach disk independently.
         // Keep the review recoverable without interpreting a torn save as edits.
-        m_observed.insert("order"_L1, idsOf(m_player.queue()));
+        m_observed["order"] = idsOf(m_player.queue());
         unlinkObservedQueue();
     }
 }
@@ -591,7 +629,7 @@ void QueueSession::restoreObservedQueue()
 void QueueSession::unlinkObservedQueue()
 {
     // A changed queue identity or a torn restore cannot retain the link.
-    if (!detachObservedQueue()) m_observed = m_savedObserved = {};
+    if (!detachObservedQueue()) m_observed = m_savedObserved = Object::object();
 }
 
 bool QueueSession::detachObservedQueue()
@@ -599,250 +637,257 @@ bool QueueSession::detachObservedQueue()
     if (!hasObservedLink()) return true;
     syncObservedQueue();
     auto draft = m_observed;
-    draft.remove("queue"_L1);
-    draft.remove("order"_L1);
-    draft.remove("links"_L1);
-    draft.remove("tracks"_L1);
+    draft.erase("queue");
+    draft.erase("order");
+    draft.erase("links");
+    draft.erase("tracks");
     const auto key = draftKey(observedId());
-    if (version(draft) == version(draft.value("base"_L1).toObject()) && !draft.contains("undo"_L1)) draft = {};
+    if (version(draft) == version(jsonqt::fieldObject(draft, "base")) && !draft.contains("undo")) draft = Object::object();
     if (!save(m_state, key, draft) || !m_state.removeSetting(u"queue.observed"_s)) {
         failed(u"Could not save the playlist draft"_s);
         return false;
     }
-    m_observed = m_savedObserved = {};
+    m_observed = m_savedObserved = Object::object();
     sourceChanged();
     return true;
 }
 
 void QueueSession::projectObservedQueue(const QString &actor)
 {
-    const auto links = m_observed.value("links"_L1).toObject();
-    const auto tracks = m_observed.value("tracks"_L1).toObject();
+    const auto links = jsonqt::fieldObject(m_observed, "links");
+    const auto tracks = jsonqt::fieldObject(m_observed, "tracks");
     const auto current = m_player.queue();
     QHash<QString, int> positions;
     QVector<std::pair<int, Track>> detours;
     for (int i = 0; i < current.size(); ++i) {
-        const auto id = links.value(current[i].queueOccurrenceId).toString();
+        const auto id = jsonqt::qstr(links, jsonqt::jstr(current[i].queueOccurrenceId));
         if (id.isEmpty()) detours.append({i, current[i]});
         else positions.insert(id, i);
     }
     QVector<Track> result;
-    for (const auto &row : m_observed.value("items"_L1).toArray()) {
+    for (const auto &row : jsonqt::fieldArray(m_observed, "items")) {
         const auto id = oid(row);
+        const std::string idStr = jsonqt::jstr(id);
         if (positions.contains(id)) result.append(current[positions.value(id)]);
-        else if (tracks.contains(id)) result.append(snapshotTrackFromJson(tracks.value(id).toObject()));
+        else if (tracks.contains(idStr)) result.append(snapshotTrackFromJson(tracks[idStr]));
     }
     for (const auto &[index, track] : detours) result.insert(std::min(int(result.size()), index), track);
     if (idsOf(result) != idsOf(current))
         m_player.resetQueue(result, -1, -1, PlayerCore::QueueResetIntent::DerivedEdit, actor, true);
-    m_observed.insert("order"_L1, idsOf(m_player.queue()));
+    m_observed["order"] = idsOf(m_player.queue());
 }
 
-QJsonObject QueueSession::observedDiff(const ObservedPlaylists &store, const Object &args, const QString &actor)
+Object QueueSession::observedDiff(const ObservedPlaylists &store, const Object &args, const QString &actor)
 {
-    const auto id = args["id"_L1].toString();
+    const auto id = jsonqt::qstr(args, "id");
     const bool linked = hasObservedLink() && (id.isEmpty() || id == observedId());
     const auto target = linked ? observedId() : id;
     if (target.isEmpty()) return error(u"Queue is not linked to an observed playlist"_s, u"no-linked-playlist"_s);
-    const auto action = args.value("action"_L1).toString(u"read"_s);
-    const auto name = args["name"_L1].toString().trimmed();
+    const auto action = jsonqt::qstr(args, "action", u"read"_s);
+    const auto name = jsonqt::qstr(args, "name").trimmed();
     QString reason;
     const auto current = store.read(target, {}, &reason);
-    if (current.isEmpty()) return error(reason.isEmpty() ? u"Playlist not found"_s : reason, u"not-found"_s);
+    if (current.empty()) return error(reason.isEmpty() ? u"Playlist not found"_s : reason, u"not-found"_s);
     if (linked) syncObservedQueue();
     auto draft = linked ? m_observed : load(m_state, draftKey(target));
-    if (draft.isEmpty()) draft = cleanDraft(current);
+    if (draft.empty()) draft = cleanDraft(current);
     const bool outdated = !advancePrefix(draft, current);
-    const auto base = draft.value("base"_L1).toObject();
-    const auto before = base["items"_L1].toArray();
-    auto rows = draft.value("items"_L1).toArray();
-    auto title = draft.value("title"_L1).toString();
-    const auto picks = draft.value("picks"_L1).toObject();
+    const auto base = jsonqt::fieldObject(draft, "base");
+    const auto before = jsonqt::fieldArray(base, "items");
+    auto rows = jsonqt::fieldArray(draft, "items");
+    auto title = jsonqt::qstr(draft, "title");
+    const auto picks = jsonqt::fieldObject(draft, "picks");
     const auto baseline = identities(before), live = identities(rows);
     const auto diff = computeQueuePlaylistDiff(baseline, live, {}, -1, -1, false, true);
-    Array hunks;
+    Array hunks = Array::array();
     QSet<int> recommended, defaults;
     for (const auto &h : diff.hunks) {
-        const auto item = (h.liveIndex >= 0 ? rows.at(h.liveIndex) : before.at(h.baseIndex)).toObject();
-        const auto kind = h.baseIndex < 0 ? "add"_L1 : h.liveIndex < 0 ? "remove"_L1 : "move"_L1;
-        const bool recommendation = h.baseIndex < 0 && picks.contains(h.occurrenceId);
+        const auto &item = h.liveIndex >= 0 ? rows[static_cast<size_t>(h.liveIndex)]
+                                            : before[static_cast<size_t>(h.baseIndex)];
+        const std::string kind = h.baseIndex < 0 ? "add" : h.liveIndex < 0 ? "remove" : "move";
+        const bool recommendation = h.baseIndex < 0 && picks.contains(jsonqt::jstr(h.occurrenceId));
         if (recommendation) recommended.insert(h.id);
         else defaults.insert(h.id);
-        hunks.append(Object{{"id"_L1, h.id}, {"kind"_L1, kind}, {"from"_L1, h.baseIndex}, {"to"_L1, h.liveIndex},
-                            {"title"_L1, item["title"_L1]}, {"artist"_L1, item["artist"_L1]},
-                            {"occurrence_id"_L1, h.occurrenceId},
-                            {"recommendation"_L1, recommendation}, {"selected"_L1, !recommendation}});
+        hunks.push_back(Object{
+            {"id", h.id}, {"kind", kind}, {"from", h.baseIndex}, {"to", h.liveIndex},
+            {"title", jsonqt::fieldValue(item, "title")}, {"artist", jsonqt::fieldValue(item, "artist")},
+            {"occurrence_id", jsonqt::jstr(h.occurrenceId)},
+            {"recommendation", recommendation}, {"selected", !recommendation},
+        });
     }
     const int rename = int(hunks.size()) + 1;
-    if (title != base["title"_L1].toString()) {
+    if (title != jsonqt::qstr(base, "title")) {
         defaults.insert(rename);
-        hunks.append(Object{{"id"_L1, rename}, {"kind"_L1, "rename"_L1}, {"title"_L1, title},
-                            {"from"_L1, -1}, {"to"_L1, -1}, {"selected"_L1, true}, {"recommendation"_L1, false}});
+        hunks.push_back(Object{
+            {"id", rename}, {"kind", "rename"}, {"title", jsonqt::jstr(title)},
+            {"from", -1}, {"to", -1}, {"selected", true}, {"recommendation", false},
+        });
     }
     const Array basis = linked
-        ? Array{target, base["revision"_L1], current["revision"_L1], title, linked, m_queueId,
-                QString::number(m_player.queueRevision()), idsOf(m_player.queue()), rows, before, hunks}
-        : Array{target, base["revision"_L1], current["revision"_L1], title, linked, rows, before, hunks};
-    const QByteArray basisJson = QJsonDocument(basis).toJson(QJsonDocument::Compact);
-    const auto token = QString::fromStdString(muzaiten::native::sha256Hex(
-        std::string_view(basisJson.constData(), static_cast<std::size_t>(basisJson.size()))));
+        ? Array::array({jsonqt::jstr(target), jsonqt::fieldValue(base, "revision"), jsonqt::fieldValue(current, "revision"),
+                        jsonqt::jstr(title), linked, jsonqt::jstr(m_queueId),
+                        jsonqt::jstr(QString::number(m_player.queueRevision())), idsOf(m_player.queue()), rows, before, hunks})
+        : Array::array({jsonqt::jstr(target), jsonqt::fieldValue(base, "revision"), jsonqt::fieldValue(current, "revision"),
+                        jsonqt::jstr(title), linked, rows, before, hunks});
+    const std::string basisJson = muzaiten::native::dumpJson(basis);
+    const auto token = QString::fromStdString(muzaiten::native::sha256Hex(basisJson));
     auto out = base;
-    out.insert("linked"_L1, linked);
-    out.insert("stale"_L1, outdated);
-    out.insert("diff_token"_L1, token);
-    out.insert("items"_L1, rows);
-    out.insert("count"_L1, rows.size());
-    out.insert("title"_L1, title);
-    out.insert("hunks"_L1, hunks);
-    out.insert("can_undo"_L1, draft.contains("undo"_L1));
-    const auto latest = current["latest_observation"_L1].toString();
-    const bool canFollow = !outdated && !linked && hunks.isEmpty() && current["local"_L1].toBool()
-        && !current["independent"_L1].toBool() && !latest.isEmpty();
+    out["linked"] = linked;
+    out["stale"] = outdated;
+    out["diff_token"] = jsonqt::jstr(token);
+    out["items"] = rows;
+    out["count"] = static_cast<qint64>(rows.size());
+    out["title"] = jsonqt::jstr(title);
+    out["hunks"] = hunks;
+    out["can_undo"] = draft.contains("undo");
+    const auto latest = jsonqt::qstr(current, "latest_observation");
+    const bool canFollow = !outdated && !linked && hunks.empty() && jsonqt::boolField(current, "local", false)
+        && !jsonqt::boolField(current, "independent", false) && !latest.isEmpty();
     if (action == "read"_L1) {
         if (canFollow) {
             const auto source = store.read(target, latest);
-            if (source["complete"_L1].toBool() && !source["recovery"_L1].toBool()
-                && source["collection_kind"_L1] == "finite"_L1) {
-                out.insert("follow_observation"_L1, latest);
-                out.insert("follow_title"_L1, source["title"_L1]);
-                out.insert("follow_count"_L1, source["count"_L1]);
+            if (jsonqt::boolField(source, "complete", false) && !jsonqt::boolField(source, "recovery", false)
+                && jsonqt::qstr(source, "collection_kind") == "finite"_L1) {
+                out["follow_observation"] = jsonqt::jstr(latest);
+                out["follow_title"] = jsonqt::fieldValue(source, "title");
+                out["follow_count"] = jsonqt::fieldValue(source, "count");
             }
         }
         return out;
     }
     const bool directAddSupplied = action == "add"_L1
-        && (args.contains("items"_L1) || args.contains("tracks"_L1) || args.contains("paths"_L1)
-            || args.contains("track"_L1) || args.contains("path"_L1));
-    if ((!directAddSupplied || args.contains("diff_token"_L1)) && token != args["diff_token"_L1].toString())
+        && (jsonqt::hasField(args, "items") || jsonqt::hasField(args, "tracks") || jsonqt::hasField(args, "paths")
+            || jsonqt::hasField(args, "track") || jsonqt::hasField(args, "path"));
+    if ((!directAddSupplied || jsonqt::hasField(args, "diff_token")) && token != jsonqt::qstr(args, "diff_token"))
         return stale();
     if (action == "follow"_L1) {
-        if (!canFollow || args["observation"_L1] != latest) return stale();
-        const auto saved = store.follow(target, current["revision"_L1].toString(), latest, &reason);
-        if (saved.isEmpty()) return error(reason, u"playlist-error"_s);
+        if (!canFollow || jsonqt::qstr(args, "observation") != latest) return stale();
+        const auto saved = store.follow(target, jsonqt::qstr(current, "revision"), latest, &reason);
+        if (saved.empty()) return error(reason, u"playlist-error"_s);
         playlistItemsChanged();
-        if (!save(m_state, draftKey(target), {})) return error(u"Playlist updated. Reload the draft."_s);
-        return observedDiff(store, {{"id"_L1, target}}, actor);
+        if (!save(m_state, draftKey(target), Object::object())) return error(u"Playlist updated. Reload the draft."_s);
+        return observedDiff(store, Object{{"id", jsonqt::jstr(target)}}, actor);
     }
     if (action == "detach"_L1 && linked) {
         if (!detachObservedQueue()) return error(u"Could not save the playlist draft"_s, u"playlist-error"_s);
-        return {{"accepted"_L1, true}};
+        return Object{{"accepted", true}};
     }
     if (outdated && action != "reset"_L1 && action != "fork"_L1) return stale();
 
     QSet<int> selected;
-    if (args.contains("hunk_ids"_L1)) {
-        if (!args["hunk_ids"_L1].isArray()) return error(u"Expected an array of changes"_s);
-        for (const auto &v : args["hunk_ids"_L1].toArray()) {
-            const int n = v.toInt(-1);
+    if (const Object *hunkIds = jsonqt::findField(args, "hunk_ids")) {
+        if (!hunkIds->is_array()) return error(u"Expected an array of changes"_s);
+        for (const auto &v : *hunkIds) {
+            const int n = jsonqt::intVal(v, -1);
             if (!defaults.contains(n) && !recommended.contains(n)) return stale();
             selected.insert(n);
         }
     } else if (action == "fork"_L1) selected = defaults;
-    if (args["include_recommendations"_L1].toBool()) selected.unite(recommended);
+    if (jsonqt::boolField(args, "include_recommendations", false)) selected.unite(recommended);
     if ((action == "apply"_L1 || action == "revert"_L1) && selected.isEmpty())
         return error(u"Choose changes to review"_s);
     const auto prior = version(draft);
     bool project = linked;
     if (action == "apply"_L1 || action == "fork"_L1 || action == "preview"_L1) {
         auto result = materialize(applySelectedDiffHunks(baseline, live, diff, selected), before, rows);
-        const auto resultTitle = selected.contains(rename) ? title : base["title"_L1].toString();
+        const auto resultTitle = selected.contains(rename) ? title : jsonqt::qstr(base, "title");
         if (action == "preview"_L1) {
-            if (!base["independent"_L1].toBool()) {
-                for (const auto &v : std::as_const(result)) {
-                    const auto row = v.toObject();
-                    if (row.contains("source_account"_L1) && (row["source_account"_L1] != base["account"_L1]
-                        || row["source_extension"_L1] != base["extension"_L1]))
+            if (!jsonqt::boolField(base, "independent", false)) {
+                for (const auto &row : result) {
+                    if (jsonqt::hasField(row, "source_account")
+                        && (jsonqt::fieldValue(row, "source_account") != jsonqt::fieldValue(base, "account")
+                            || jsonqt::fieldValue(row, "source_extension") != jsonqt::fieldValue(base, "extension")))
                         return error(u"A selected row belongs to another account"_s, u"account-mismatch"_s);
                 }
             }
-            out.insert("items"_L1, result);
-            out.insert("count"_L1, result.size());
-            out.insert("title"_L1, resultTitle);
+            out["items"] = std::move(result);
+            out["count"] = static_cast<qint64>(out["items"].size());
+            out["title"] = jsonqt::jstr(resultTitle);
             return out;
         }
         if (action == "fork"_L1 && name.isEmpty()) return error(u"Name the copy"_s);
         const auto saved = action == "fork"_L1 ? store.fork(name, result, &reason)
-            : store.commit(target, base["revision"_L1].toString(), result, &reason, resultTitle);
-        if (saved.isEmpty()) return error(reason, u"playlist-error"_s);
+            : store.commit(target, jsonqt::qstr(base, "revision"), result, &reason, resultTitle);
+        if (saved.empty()) return error(reason, u"playlist-error"_s);
         playlistItemsChanged();
         if (action == "fork"_L1) return saved;
-        rebind(draft, result, saved["items"_L1].toArray());
-        draft.insert("base"_L1, saved);
-        draft.remove("undo"_L1);
+        rebind(draft, result, jsonqt::fieldArray(saved, "items"));
+        draft["base"] = saved;
+        draft.erase("undo");
         project = false;
     } else {
-        const int index = args["index"_L1].toInt(-1);
+        const int index = jsonqt::intField(args, "index", -1);
         if (action == "revert"_L1) {
             rows = materialize(revertSelectedDiffHunks(baseline, live, diff, selected), before, rows);
-            if (selected.contains(rename)) title = base["title"_L1].toString();
+            if (selected.contains(rename)) title = jsonqt::qstr(base, "title");
         } else if (action == "reset"_L1) {
-            rows = current["items"_L1].toArray();
-            title = current["title"_L1].toString();
-            draft.insert("base"_L1, current);
-        } else if (action == "undo"_L1 && draft.contains("undo"_L1)) {
-            const auto previous = draft.value("undo"_L1).toObject();
-            rows = previous["items"_L1].toArray();
-            title = previous["title"_L1].toString();
+            rows = jsonqt::fieldArray(current, "items");
+            title = jsonqt::qstr(current, "title");
+            draft["base"] = current;
+        } else if (action == "undo"_L1 && draft.contains("undo")) {
+            const auto previous = jsonqt::fieldObject(draft, "undo");
+            rows = jsonqt::fieldArray(previous, "items");
+            title = jsonqt::qstr(previous, "title");
         } else if (action == "rename"_L1 && !name.isEmpty()) {
             title = name;
             project = false;
-        } else if (action == "remove"_L1 && index >= 0 && index < rows.size()) {
-            rows.removeAt(index);
-        } else if (action == "move"_L1 && index >= 0 && index < rows.size()) {
-            const int to = args["to"_L1].toInt(-1);
-            if (to < 0 || to >= rows.size()) return error(u"Invalid destination"_s);
-            const auto row = rows.takeAt(index);
-            rows.insert(to, row);
+        } else if (action == "remove"_L1 && index >= 0 && index < static_cast<int>(rows.size())) {
+            rows.erase(rows.begin() + index);
+        } else if (action == "move"_L1 && index >= 0 && index < static_cast<int>(rows.size())) {
+            const int to = jsonqt::intField(args, "to", -1);
+            if (to < 0 || to >= static_cast<int>(rows.size())) return error(u"Invalid destination"_s);
+            auto row = std::move(rows[static_cast<size_t>(index)]);
+            rows.erase(rows.begin() + index);
+            rows.insert(rows.begin() + to, std::move(row));
         } else if (action == "add"_L1) {
-            if (args.contains("queue_index"_L1)) {
+            if (jsonqt::hasField(args, "queue_index")) {
                 const auto rowId = mint();
-                const int q = args["queue_index"_L1].toInt(-1);
+                const int q = jsonqt::intField(args, "queue_index", -1);
                 if (q < 0 || q >= m_player.queue().size()) return error(u"Invalid queue row"_s);
                 auto track = m_player.queue().at(q);
-                rows.append(fromTrack(track, rowId, m_serviceRouting ? m_serviceRouting().get() : nullptr));
+                rows.push_back(fromTrack(track, rowId, m_serviceRouting ? m_serviceRouting().get() : nullptr));
                 if (linked) {
                     track.queueOccurrenceId = mint();
                     track.queueOccurrenceBody.clear();
-                    auto tracks = draft.value("tracks"_L1).toObject(), links = draft.value("links"_L1).toObject();
-                    tracks.insert(rowId, snapshotTrackToJson(track, true, true));
-                    links.insert(track.queueOccurrenceId, rowId);
-                    draft.insert("tracks"_L1, tracks);
-                    draft.insert("links"_L1, links);
+                    auto tracks = jsonqt::fieldObject(draft, "tracks"), links = jsonqt::fieldObject(draft, "links");
+                    tracks[jsonqt::jstr(rowId)] = snapshotTrackToJson(track, true, true);
+                    links[jsonqt::jstr(track.queueOccurrenceId)] = jsonqt::jstr(rowId);
+                    draft["tracks"] = std::move(tracks);
+                    draft["links"] = std::move(links);
                 }
             } else if (directAddSupplied) {
                 QVector<Track> supplied;
-                const auto appendEntry = [&](const QJsonValue &val) -> bool {
+                const auto appendEntry = [&](const muzaiten::native::Json &val) -> bool {
                     Track t;
-                    if (val.isString()) {
-                        t.path = val.toString();
-                    } else if (val.isObject()) {
-                        const auto obj = val.toObject();
-                        t.path = obj.value("path"_L1).toString();
-                        t.title = obj.value("title"_L1).toString();
-                        t.artistName = obj.value("artist"_L1).toString();
-                        t.albumTitle = obj.value("album"_L1).toString();
-                        if (obj.contains("duration_ms"_L1)) {
-                            t.durationMs = obj.value("duration_ms"_L1).toInteger(0);
-                        } else if (obj.contains("duration_sec"_L1)) {
-                            t.durationMs = static_cast<qint64>(obj.value("duration_sec"_L1).toDouble(0.0) * 1000.0);
+                    if (val.is_string()) {
+                        t.path = jsonqt::qstrVal(val);
+                    } else if (val.is_object()) {
+                        t.path = jsonqt::qstr(val, "path");
+                        t.title = jsonqt::qstr(val, "title");
+                        t.artistName = jsonqt::qstr(val, "artist");
+                        t.albumTitle = jsonqt::qstr(val, "album");
+                        if (val.contains("duration_ms")) {
+                            t.durationMs = jsonqt::int64Field(val, "duration_ms", 0);
+                        } else if (val.contains("duration_sec")) {
+                            t.durationMs = static_cast<qint64>(jsonqt::doubleField(val, "duration_sec", 0.0) * 1000.0);
                         }
-                        t.extensionConnectionId = obj.value("extension_connection_id"_L1).toString();
+                        t.extensionConnectionId = jsonqt::qstr(val, "extension_connection_id");
                         if (t.extensionConnectionId.isEmpty())
-                            t.extensionConnectionId = obj.value("connection_id"_L1).toString();
-                        const QString recId = obj.value("recording_id"_L1).toString();
+                            t.extensionConnectionId = jsonqt::qstr(val, "connection_id");
+                        const QString recId = jsonqt::qstr(val, "recording_id");
                         if (!recId.isEmpty()) {
                             t.localCatalogue.emplace();
                             t.localCatalogue->recording = recId;
                         }
-                        t.extensionListingId = obj.value("listing_id"_L1).toString();
-                        const QString svc = obj.value("extension_service"_L1).toString();
-                        const QString key = obj.value("extension_key"_L1).toString();
+                        t.extensionListingId = jsonqt::qstr(val, "listing_id");
+                        const QString svc = jsonqt::qstr(val, "extension_service");
+                        const QString key = jsonqt::qstr(val, "extension_key");
                         if (!svc.isEmpty() && !key.isEmpty()) {
                             TrackListingIdentity lst;
                             lst.service = svc;
                             lst.key = key;
-                            lst.ownerExtension = obj.value("extension_owner"_L1).toString();
-                            lst.accountScoped = obj.value("extension_account_scoped"_L1).toBool(false);
+                            lst.ownerExtension = jsonqt::qstr(val, "extension_owner");
+                            lst.accountScoped = jsonqt::boolField(val, "extension_account_scoped", false);
                             t.extensionListing = std::move(lst);
                         }
                     } else {
@@ -853,69 +898,70 @@ QJsonObject QueueSession::observedDiff(const ObservedPlaylists &store, const Obj
                     supplied.push_back(std::move(t));
                     return true;
                 };
-                if (args.contains("items"_L1) || args.contains("tracks"_L1)) {
-                    const auto keyName = args.contains("items"_L1) ? "items"_L1 : "tracks"_L1;
-                    if (!args[keyName].isArray()) return error(u"Invalid track list"_s);
-                    for (const auto &v : args[keyName].toArray()) {
+                if (jsonqt::hasField(args, "items") || jsonqt::hasField(args, "tracks")) {
+                    const std::string_view keyName = jsonqt::hasField(args, "items") ? "items" : "tracks";
+                    const Object *arr = jsonqt::findField(args, keyName);
+                    if (!arr || !arr->is_array()) return error(u"Invalid track list"_s);
+                    for (const auto &v : *arr) {
                         if (!appendEntry(v)) return error(u"Invalid track entry"_s);
                     }
-                } else if (args.contains("paths"_L1)) {
-                    if (!args["paths"_L1].isArray()) return error(u"Invalid path list"_s);
-                    for (const auto &v : args["paths"_L1].toArray()) {
+                } else if (const Object *pathsArr = jsonqt::findField(args, "paths")) {
+                    if (!pathsArr->is_array()) return error(u"Invalid path list"_s);
+                    for (const auto &v : *pathsArr) {
                         if (!appendEntry(v)) return error(u"Invalid track path"_s);
                     }
-                } else if (args.contains("track"_L1)) {
-                    if (!appendEntry(args["track"_L1])) return error(u"Invalid track entry"_s);
-                } else if (args.contains("path"_L1)) {
-                    if (!appendEntry(args["path"_L1])) return error(u"Invalid track path"_s);
+                } else if (const Object *trackVal = jsonqt::findField(args, "track")) {
+                    if (!appendEntry(*trackVal)) return error(u"Invalid track entry"_s);
+                } else if (const Object *pathVal = jsonqt::findField(args, "path")) {
+                    if (!appendEntry(*pathVal)) return error(u"Invalid track path"_s);
                 }
                 if (supplied.isEmpty()) return error(u"No tracks supplied"_s);
                 const auto routing = m_serviceRouting ? m_serviceRouting() : std::shared_ptr<const ServiceRoutingTable>{};
-                auto tracks = draft.value("tracks"_L1).toObject();
-                auto links = draft.value("links"_L1).toObject();
+                auto tracks = jsonqt::fieldObject(draft, "tracks");
+                auto links = jsonqt::fieldObject(draft, "links");
                 for (Track &track : supplied) {
                     const auto rowId = mint();
-                    rows.append(fromTrack(track, rowId, routing.get()));
+                    rows.push_back(fromTrack(track, rowId, routing.get()));
                     if (linked) {
                         track.queueOccurrenceId = mint();
                         track.queueOccurrenceBody.clear();
-                        tracks.insert(rowId, snapshotTrackToJson(track, true, true));
-                        links.insert(track.queueOccurrenceId, rowId);
+                        tracks[jsonqt::jstr(rowId)] = snapshotTrackToJson(track, true, true);
+                        links[jsonqt::jstr(track.queueOccurrenceId)] = jsonqt::jstr(rowId);
                     }
                 }
                 if (linked) {
-                    draft.insert("tracks"_L1, tracks);
-                    draft.insert("links"_L1, links);
+                    draft["tracks"] = std::move(tracks);
+                    draft["links"] = std::move(links);
                 }
             } else {
                 const auto rowId = mint();
-                const auto source = store.read(args["source_id"_L1].toString());
-                const auto from = source["items"_L1].toArray();
-                if (index < 0 || index >= from.size()) return error(u"Invalid playlist row"_s);
-                auto row = from[index].toObject();
-                if (!row.contains("source_account"_L1) && !source["account"_L1].toString().isEmpty()) {
-                    row.insert("source_account"_L1, source["account"_L1]);
-                    row.insert("source_extension"_L1, source["extension"_L1]);
+                const auto source = store.read(jsonqt::qstr(args, "source_id"));
+                const auto from = jsonqt::fieldArray(source, "items");
+                if (index < 0 || index >= static_cast<int>(from.size())) return error(u"Invalid playlist row"_s);
+                auto row = from[static_cast<size_t>(index)];
+                if (!row.contains("source_account") && !jsonqt::qstr(source, "account").isEmpty()) {
+                    row["source_account"] = jsonqt::fieldValue(source, "account");
+                    row["source_extension"] = jsonqt::fieldValue(source, "extension");
                 }
-                row.remove("occurrence_key"_L1);
-                row.remove("added_at_ms"_L1);
-                row.insert("occurrence_id"_L1, rowId);
-                rows.append(row);
+                row.erase("occurrence_key");
+                row.erase("added_at_ms");
+                row["occurrence_id"] = jsonqt::jstr(rowId);
+                rows.push_back(std::move(row));
             }
         } else return error(u"Invalid draft operation or row"_s);
-        draft.insert("items"_L1, rows);
-        draft.insert("title"_L1, title);
-        if (action == "undo"_L1 || outdated) draft.remove("undo"_L1);
-        else draft.insert("undo"_L1, prior);
+        draft["items"] = std::move(rows);
+        draft["title"] = jsonqt::jstr(title);
+        if (action == "undo"_L1 || outdated) draft.erase("undo");
+        else draft["undo"] = prior;
     }
     if (linked) {
-        m_observed = draft;
+        m_observed = std::move(draft);
         if (project) projectObservedQueue(actor);
         scheduleQueueStateSave(true);
     } else if (!save(m_state, draftKey(target),
-                     version(draft) == version(draft.value("base"_L1).toObject()) && !draft.contains("undo"_L1)
-                         ? Object{} : draft)) {
+                     version(draft) == version(jsonqt::fieldObject(draft, "base")) && !draft.contains("undo")
+                         ? Object::object() : draft)) {
         return error(u"Could not save playlist draft"_s, u"playlist-error"_s);
     }
-    return observedDiff(store, {{"id"_L1, target}}, actor);
+    return observedDiff(store, Object{{"id", jsonqt::jstr(target)}}, actor);
 }

@@ -1,6 +1,7 @@
 #include "preview_caller.h"
 
 #include "app/RadioPreparation.h"
+#include "core/JsonQt.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
@@ -17,10 +18,6 @@
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "scrobble/ScrobbleSessions.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 
 #include <taglib/fileref.h>
 #include <taglib/tfilestream.h>
@@ -82,9 +79,12 @@ QString qstr(std::string_view text)
     return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size()));
 }
 
-void print(const QJsonObject &body)
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
+
+void print(const Json &body)
 {
-    std::cout << QJsonDocument(body).toJson(QJsonDocument::Compact).toStdString() << '\n';
+    std::cout << muzaiten::native::dumpJson(body) << '\n';
 }
 
 struct Named {
@@ -117,11 +117,11 @@ void seal()
         hash.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(raw.data()), raw.size()));
         writer.writeRecord(raw);
     }
-    QJsonObject counted;
-    for (const auto &[name, count] : counts) counted[name] = count;
-    QJsonObject trailer{{"trailer", QJsonObject{{"counts", counted},
-                                             {"sha256", QJsonObject{{"$bytes", QString::fromStdString(hash.finalizeHex())}}}}}};
-    auto line = QJsonDocument(trailer).toJson(QJsonDocument::Compact).toStdString() + '\n';
+    Json counted = Json::object();
+    for (const auto &[name, count] : counts) counted[jsonqt::jstr(name)] = count;
+    Json trailer{{"trailer", Json{{"counts", std::move(counted)},
+                                  {"sha256", Json{{"$bytes", hash.finalizeHex()}}}}}};
+    auto line = muzaiten::native::dumpJson(trailer) + '\n';
     writer.writeRecord(buildTwinRecord(line));
     writer.finish();
     std::cout.flush();
@@ -224,7 +224,7 @@ void restore(const char *root, const char *bundle, const char *localSource = nul
         }));
     }
     owner.reset();
-    print({{"generation", qstr(generation.text())}, {"source_generation", qstr(source)}});
+    print(Json{{"generation", generation.text()}, {"source_generation", source}});
 }
 
 void reopen(const char *root, const char *generationValue, const char *bundle)
@@ -260,12 +260,12 @@ void reopen(const char *root, const char *generationValue, const char *bundle)
             const auto selected = take(core.personalViews(listener, subjects, {}, inspect));
             const auto installed = take(core.personalViews(listener, subjects));
             const auto &view = selected.at(0);
-            QJsonArray heads;
-            for (const auto &head : view.ratings.heads) heads.append(qstr(head.id));
-            const auto active = view.active.score ? QJsonValue(static_cast<int>(*view.active.score)) : QJsonValue::Null;
-            print({{"subject", qstr(id)}, {"heads", heads}, {"value", active},
-                   {"cleared", view.active.state == PersonalState::Cleared}, {"conflict", view.ratings.conflict()},
-                   {"trusted_by_installation", !installed.at(0).ratings.heads.empty()}});
+            Json heads = Json::array();
+            for (const auto &head : view.ratings.heads) heads.push_back(head.id);
+            const Json active = view.active.score ? Json(static_cast<int>(*view.active.score)) : Json(nullptr);
+            print(Json{{"subject", std::string(id)}, {"heads", std::move(heads)}, {"value", active},
+                       {"cleared", view.active.state == PersonalState::Cleared}, {"conflict", view.ratings.conflict()},
+                       {"trusted_by_installation", !installed.at(0).ratings.heads.empty()}});
         }
     }
 }
@@ -333,21 +333,24 @@ void radioProjection(const char *root, const char *generationValue, const char *
         "Restored radio eligibility differs from the legacy oracle");
     const auto stats = radio.affinities(keys);
     require(radio.isOpen(), "Could not read restored radio inputs");
-    QJsonObject files;
+    Json files = Json::object();
     for (auto occurrence = keys.cbegin(); occurrence != keys.cend(); ++occurrence) {
         const auto track = radio.trackForPath(occurrence.key());
         require(track.localFile && track.localCatalogue, "Restored copy lost its file identity");
         const auto affinity = stats.value(track.path);
-        files[track.path] = QJsonObject{
-            {"file", track.localFile->id}, {"observed", track.localCatalogue->observedRecording},
+        files[jsonqt::jstr(track.path)] = Json{
+            {"file", jsonqt::jstr(track.localFile->id)},
+            {"observed", jsonqt::jstr(track.localCatalogue->observedRecording)},
             {"radio", radio.trackFlag(track.path, Database::TrackFlag::NeverRadio)},
             {"learn", radio.trackFlag(track.path, Database::TrackFlag::NoLearn)},
-            {"plays", affinity.playEvents}, {"listens", affinity.listenCount}};
+            {"plays", affinity.playEvents},
+            {"listens", affinity.listenCount},
+        };
     }
     const auto history = take(HistoryStore::open(path));
     int bridgePlays = 0;
     take(RadioHistory::visitPlays(history, [&](const RadioHistory::Play &) { ++bridgePlays; }));
-    print({{"files", files}, {"bridge_plays", bridgePlays}});
+    print(Json{{"files", std::move(files)}, {"bridge_plays", bridgePlays}});
 }
 
 void tags(const char *path)
@@ -356,15 +359,15 @@ void tags(const char *path)
     TagLib::FileRef file(&stream);
     require(!file.isNull(), "Unreadable synthetic media");
     const auto properties = file.properties();
-    QJsonObject output;
+    Json output = Json::object();
     for (const auto *key : {"RATING", "MUSICBRAINZ_TRACKID"}) {
         const auto values = properties.value(key);
-        if (!values.isEmpty()) output[qstr(key)] = qstr(values.front().to8Bit(true));
+        if (!values.isEmpty()) output[key] = values.front().to8Bit(true);
     }
     for (const auto *key : {"GENRE", "MEDIA"}) {
-        QJsonArray values;
-        for (const auto &value : properties.value(key)) values.append(qstr(value.to8Bit(true)));
-        if (!values.isEmpty()) output[qstr(key)] = values;
+        Json values = Json::array();
+        for (const auto &value : properties.value(key)) values.push_back(value.to8Bit(true));
+        if (!values.empty()) output[key] = std::move(values);
     }
     print(output);
 }
@@ -419,9 +422,12 @@ void scrobbleFixture(const char *root, const char *snapshot, std::string_view ac
             done({state, QString::fromStdString(hex)});
         });
     });
-    const auto backend = observed.backend ? QJsonValue(extensionSecretBackendName(*observed.backend)) : QJsonValue::Null;
-    print({{"retained", observed.legacy}, {"legacy_active", observed.legacyActive}, {"backend", backend},
-           {"available", result.first == Result::Ok}, {"digest", result.first == Result::Ok ? result.second : QString{}}});
+    const Json backend = observed.backend
+        ? Json(jsonqt::jstr(extensionSecretBackendName(*observed.backend)))
+        : Json(nullptr);
+    print(Json{{"retained", observed.legacy}, {"legacy_active", observed.legacyActive}, {"backend", backend},
+               {"available", result.first == Result::Ok},
+               {"digest", result.first == Result::Ok ? jsonqt::jstr(result.second) : std::string{}}});
 }
 
 void legacyFacts(const char *snapshot)
@@ -430,29 +436,34 @@ void legacyFacts(const char *snapshot)
     PlaylistDatabase lists(QStringLiteral("bridge-playlist-observer"));
     if (!lists.openReadOnly(dir + "/playlists.sqlite"))
         throw std::runtime_error(lists.lastError().toStdString());
-    QJsonArray memberships;
+    Json memberships = Json::array();
     for (const auto &list : lists.playlists()) {
         for (const auto &place : lists.items(list.id))
-            memberships.append(QJsonObject{{"row", place.id}, {"ordinal", place.ordinal},
-                                           {"path", place.trackPath}, {"title", place.titleSnapshot},
-                                           {"missing", place.status == PlaylistItemStatus::Missing}});
+            memberships.push_back(Json{{"row", place.id}, {"ordinal", place.ordinal},
+                                       {"path", jsonqt::jstr(place.trackPath)},
+                                       {"title", jsonqt::jstr(place.titleSnapshot)},
+                                       {"missing", place.status == PlaylistItemStatus::Missing}});
     }
     ListenHistoryStore history(dir + "/history.sqlite", ListenHistoryStore::Access::ReadOnly);
     if (!history.isOpen()) throw std::runtime_error(history.lastError().toStdString());
-    QJsonArray listens, playEvents;
+    Json listens = Json::array();
+    Json playEvents = Json::array();
     for (const auto &row : history.historyRows(20))
-        listens.append(QJsonObject{{"row", row.id}, {"at", row.listenedAtSecs}, {"path", row.track.path}});
+        listens.push_back(Json{{"row", row.id}, {"at", row.listenedAtSecs}, {"path", jsonqt::jstr(row.track.path)}});
     for (const auto &play : history.recentPlayEvents(20))
-        playEvents.append(QJsonObject{{"row", play.id}, {"at", play.startedAtSecs},
-                                     {"path", play.track.path}, {"source", play.source}, {"previous", play.previousTrackPath}});
+        playEvents.push_back(Json{{"row", play.id}, {"at", play.startedAtSecs},
+                                  {"path", jsonqt::jstr(play.track.path)}, {"source", jsonqt::jstr(play.source)},
+                                  {"previous", jsonqt::jstr(play.previousTrackPath)}});
     SettingsStore state(dir + "/state.sqlite");
     if (!state.isOpen()) throw std::runtime_error(state.lastError().toStdString());
     const auto stateValue = [&](const char *key) {
-        return QJsonDocument::fromJson(state.setting(QString::fromLatin1(key)).toUtf8()).object();
+        const auto parsed = jsonqt::parseJsonObject(state.setting(QString::fromLatin1(key)).toUtf8());
+        return parsed ? *parsed : Json::object();
     };
-    print({{"memberships", memberships}, {"listens", listens}, {"playback", playEvents},
-           {"queue", stateValue("queue.state")}, {"cursor", stateValue("queue.cursor")},
-           {"saved", stateValue("queue.snapshots")}});
+    print(Json{{"memberships", std::move(memberships)}, {"listens", std::move(listens)},
+               {"playback", std::move(playEvents)},
+               {"queue", stateValue("queue.state")}, {"cursor", stateValue("queue.cursor")},
+               {"saved", stateValue("queue.snapshots")}});
 }
 
 void legacyRatings(const char *snapshot, char **paths, char **end)
@@ -460,12 +471,13 @@ void legacyRatings(const char *snapshot, char **paths, char **end)
     Database library(QStringLiteral("bridge-rating-observer"));
     if (!library.openReadOnly(QString::fromUtf8(snapshot)))
         throw std::runtime_error(library.lastError().toStdString());
-    QJsonObject report;
+    Json report = Json::object();
     for (auto p = paths; p != end; ++p) {
         const auto path = QString::fromUtf8(*p);
         const auto rating = library.trackRatingSnapshot(path);
         require(rating.found, "Legacy rating observer could not find track");
-        report[path] = rating.effectiveRating0To100 < 0 ? QJsonValue::Null : QJsonValue(rating.effectiveRating0To100);
+        report[jsonqt::jstr(path)] = rating.effectiveRating0To100 < 0
+            ? Json(nullptr) : Json(rating.effectiveRating0To100);
     }
     print(report);
 }

@@ -7,8 +7,6 @@
 #include "native/Process.h"
 #include "native/Utf8.h"
 
-#include <QJsonDocument>
-
 #include <algorithm>
 #include <chrono>
 #include <csignal>
@@ -51,28 +49,6 @@ std::string toStdString(const QString &s)
 {
     const QByteArray utf8 = s.toUtf8();
     return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
-}
-
-Json qJsonToNative(const QJsonObject &obj)
-{
-    if (obj.isEmpty()) {
-        return Json::object();
-    }
-    const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
-    auto parsed = muzaiten::native::parseJson(
-        std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
-    return (parsed && parsed->is_object()) ? std::move(*parsed) : Json::object();
-}
-
-QJsonObject nativeToQJson(const Json &obj)
-{
-    if (!obj.is_object() || obj.empty()) {
-        return {};
-    }
-    const std::string dumped = muzaiten::native::dumpJson(obj);
-    const QJsonDocument doc = QJsonDocument::fromJson(
-        QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size())));
-    return doc.isObject() ? doc.object() : QJsonObject{};
 }
 
 bool isExecutableFile(const std::filesystem::path &path)
@@ -359,23 +335,23 @@ NativeInvocation invokeNative(const std::string &path,
 
 Invocation invoke(const QString &path,
                   const QString &operation,
-                  const QJsonObject &parameters,
+                  const Json &parameters,
                   bool relayJsonl,
                   const std::function<bool()> &canceled,
                   int operationTimeoutMs,
                   int idleTimeoutMs)
 {
-    const NativeInvocation native = invokeNative(
+    NativeInvocation native = invokeNative(
         toStdString(path),
         toStdString(operation),
-        qJsonToNative(parameters),
+        parameters.is_object() ? parameters : Json::object(),
         relayJsonl,
         canceled,
         operationTimeoutMs,
         idleTimeoutMs);
     Invocation out;
     out.exitCode = native.exitCode;
-    out.result = nativeToQJson(native.result);
+    out.result = native.result.is_object() ? std::move(native.result) : Json::object();
     out.errorCode = toQString(native.errorCode);
     out.errorMessage = toQString(native.errorMessage);
     return out;
@@ -386,7 +362,7 @@ std::optional<Resolved> resolveTrusted(const QString &explicitPath, const QStrin
     for (const Candidate &candidate : candidates(explicitPath, savedPath)) {
         const std::string path = executableAt(candidate.path);
         if (!path.empty()) {
-            return Resolved{toQString(path), toQString(candidate.source), {}};
+            return Resolved{toQString(path), toQString(candidate.source), Json::object()};
         }
     }
     return std::nullopt;
@@ -424,7 +400,7 @@ std::optional<Resolved> discover(const QString &explicitPath, const QString &sav
         if (!supportsV1) {
             continue;
         }
-        return Resolved{toQString(path), toQString(candidate.source), nativeToQJson(handshake.result)};
+        return Resolved{toQString(path), toQString(candidate.source), handshake.result.is_object() ? handshake.result : Json::object()};
     }
     return std::nullopt;
 }

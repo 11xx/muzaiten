@@ -1,17 +1,17 @@
 #include "app/AppCore.h"
 
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
 #include "native/Crypto.h"
+#include "native/Json.h"
 #include "player/PlayerCore.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "projections/HistoryAffinityProjection.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
 #include "native/ScopeGuard.h"
 
 #include <algorithm>
@@ -205,7 +205,7 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
         }
         if (!get<Value::Map>(&source)->empty()) command.source = encodeRecord(source);
     }
-    command.snapshot = QJsonDocument(ListenHistoryStore::trackSnapshot(track)).toJson(QJsonDocument::Compact);
+    command.snapshot = muzaiten::jsonqt::toJsonBytes(ListenHistoryStore::trackSnapshot(track));
     const auto id = QString::fromStdString(command.id);
     if (m_player && m_extensions && track.hasServiceSource()) {
         if (const auto scope = m_player->admittedReportScope(track)) {
@@ -265,13 +265,13 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
     m_playingListenId = id;
 }
 
-bool AppCore::recordSelectedHistoryEvent(std::string kind, const QJsonObject &body)
+bool AppCore::recordSelectedHistoryEvent(std::string kind, const muzaiten::native::Json &body)
 {
     using namespace muzaiten::domain;
     using muzaiten::musicdata::TypeId;
     if (!m_catalogueOwner) return false;
     auto sent = m_catalogueOwner->submit(m_alive.token(), HistoryRuntimeRecord{TypeId::mint("evidence").format(),
-        std::move(kind), QJsonDocument(body).toJson(QJsonDocument::Compact)}, [this](CoreResult<void> result) {
+        std::move(kind), muzaiten::jsonqt::toJsonBytes(body)}, [this](CoreResult<void> result) {
             if (!result) historyFailed(QString::fromStdString(result.error().detail));
         });
     if (!sent) historyFailed(QString::fromStdString(sent.error().detail));
@@ -280,11 +280,11 @@ bool AppCore::recordSelectedHistoryEvent(std::string kind, const QJsonObject &bo
 
 namespace {
 
-std::string backfillId(std::string_view prefix, const QJsonArray &coordinate)
+std::string backfillId(std::string_view prefix, const muzaiten::native::Json &coordinate)
 {
-    const auto json = QJsonDocument(coordinate).toJson(QJsonDocument::Compact);
+    const auto json = muzaiten::native::dumpJsonSafe(coordinate);
     const auto digest = muzaiten::native::sha256Bytes(
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(json.constData()), static_cast<size_t>(json.size())));
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(json.data()), json.size()));
     muzaiten::musicdata::TypeId::Entropy entropy{};
     std::copy_n(digest.data(), entropy.size(), entropy.begin());
     return muzaiten::musicdata::TypeId::mint(prefix, 0, entropy).format();
@@ -322,10 +322,12 @@ void AppCore::publishBackfillPage(const QString &account, ScrobbleBackfill::Obse
     if (!installation || !history) return reply(0, QStringLiteral("History installation is unavailable"));
     const auto historyInstallation = history->installation();
     if (!historyInstallation) return reply(0, QString::fromStdString(historyInstallation.error().detail));
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
     const auto listener = QString::fromStdString(installation->listener);
     const bool imports = std::holds_alternative<QList<ListenHistoryStore::ImportedListen>>(rows);
     const auto service = imports ? ListenHistoryStore::ListenBrainz : ListenHistoryStore::LastFm;
-    const auto lineageId = backfillId("history", {listener, service, account});
+    const auto lineageId = backfillId("history", Json::array({jsonqt::jstr(listener), jsonqt::jstr(service), jsonqt::jstr(account)}));
     auto lineage = object();
     setMember(lineage, "id", stringValue(lineageId));
     setMember(lineage, "listener", stringValue(installation->listener));
@@ -343,7 +345,7 @@ void AppCore::publishBackfillPage(const QString &account, ScrobbleBackfill::Obse
     };
     if (imports) {
         for (const auto &row : std::get<QList<ListenHistoryStore::ImportedListen>>(rows)) {
-            const QJsonArray coordinate{QString::fromStdString(lineageId), row.providerRow};
+            const Json coordinate = Json::array({lineageId, jsonqt::jstr(row.providerRow)});
             const auto id = backfillId("listen", coordinate);
             // An already imported observation retains its original matching
             // decision even if the catalogue has changed since the first read.
@@ -368,13 +370,17 @@ void AppCore::publishBackfillPage(const QString &account, ScrobbleBackfill::Obse
             if (const auto recording = match(row.matchedTrackPath, row.mbRecordingId); !recording.empty())
                 setMember(listen, "recording", stringValue(recording));
             batch.push_back({RecordKind::Listen, encodeRecord(listen)});
-            const auto providerJson = QJsonDocument(QJsonObject{
-                {QStringLiteral("provider"), service}, {QStringLiteral("account"), account},
-                {QStringLiteral("row"), row.providerRow}, {QStringLiteral("listened_at"), row.listenedAtSecs},
-                {QStringLiteral("title"), row.title}, {QStringLiteral("artist"), row.artist},
-                {QStringLiteral("album"), row.album}, {QStringLiteral("recording_mbid"), row.mbRecordingId},
-                {QStringLiteral("source_row"), QJsonDocument::fromJson(row.providerEvidence).object()}
-            }).toJson(QJsonDocument::Compact);
+            const auto providerJson = jsonqt::toJsonBytes(Json{
+                {"provider", jsonqt::jstr(service)},
+                {"account", jsonqt::jstr(account)},
+                {"row", jsonqt::jstr(row.providerRow)},
+                {"listened_at", row.listenedAtSecs},
+                {"title", jsonqt::jstr(row.title)},
+                {"artist", jsonqt::jstr(row.artist)},
+                {"album", jsonqt::jstr(row.album)},
+                {"recording_mbid", jsonqt::jstr(row.mbRecordingId)},
+                {"source_row", jsonqt::parseJsonObject(row.providerEvidence).value_or(Json::object())},
+            });
             const Bytes provider(providerJson.cbegin(), providerJson.cend());
             auto evidence = backfillEvidence(backfillId("evidence", coordinate), id, "provider-row/1",
                 row.listenedAtSecs, Value{provider});
@@ -391,8 +397,8 @@ void AppCore::publishBackfillPage(const QString &account, ScrobbleBackfill::Obse
             if (!row.mbRecordingId.isEmpty()) setMember(value, "recording_mbid", stringValue(row.mbRecordingId.toStdString()));
             if (const auto recording = match(row.matchedTrackPath, row.mbRecordingId); !recording.empty())
                 setMember(value, "recording", stringValue(recording));
-            const auto id = backfillId("evidence", {QString::fromStdString(lineageId), row.artist, row.title,
-                row.mbRecordingId, row.syncedAtSecs, row.count});
+            const auto id = backfillId("evidence", Json::array({lineageId, jsonqt::jstr(row.artist), jsonqt::jstr(row.title),
+                jsonqt::jstr(row.mbRecordingId), row.syncedAtSecs, row.count}));
             auto evidence = backfillEvidence(id, lineageId, "aggregate-count/1", row.syncedAtSecs, std::move(value));
             batch.push_back({RecordKind::Evidence, encodeRecord(evidence)});
         }

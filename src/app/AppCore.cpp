@@ -614,23 +614,24 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
                     return;
                 }
                 auto track = ListenHistoryStore::trackSnapshot(event.track);
-                if (event.track.localCatalogue) track.insert(QStringLiteral("recording"), event.track.localCatalogue->recording);
-                if (event.track.localFile) track.insert(QStringLiteral("file"), event.track.localFile->id);
-                if (recordSelectedHistoryEvent("play-event/1", {
-                        {QStringLiteral("started_at"), event.startedAtSecs},
-                        {QStringLiteral("ended_at"), event.endedAtSecs},
-                        {QStringLiteral("played_ms"), event.playedMs},
-                        {QStringLiteral("duration_ms"), event.durationMs},
-                        {QStringLiteral("completion"), event.completion < 0 ? QJsonValue() : QJsonValue(event.completion)},
-                        {QStringLiteral("outcome"), event.outcome},
-                        {QStringLiteral("user_initiated"), event.userInitiated},
-                        {QStringLiteral("source"), event.source},
-                        {QStringLiteral("shuffle_mode"), event.shuffleMode},
-                        {QStringLiteral("previous"), event.previousTrackPath},
-                        {QStringLiteral("previous_recording"), event.previousRecording},
-                        {QStringLiteral("session_id"), event.sessionId},
-                        {QStringLiteral("track"), track}
-                    })) {
+                if (event.track.localCatalogue) track["recording"] = muzaiten::jsonqt::jstr(event.track.localCatalogue->recording);
+                if (event.track.localFile) track["file"] = muzaiten::jsonqt::jstr(event.track.localFile->id);
+                muzaiten::native::Json body{
+                    {"started_at", event.startedAtSecs},
+                    {"ended_at", event.endedAtSecs},
+                    {"played_ms", event.playedMs},
+                    {"duration_ms", event.durationMs},
+                    {"completion", event.completion < 0 ? muzaiten::native::Json(nullptr) : muzaiten::native::Json(event.completion)},
+                    {"outcome", muzaiten::jsonqt::jstr(event.outcome)},
+                    {"user_initiated", event.userInitiated},
+                    {"source", muzaiten::jsonqt::jstr(event.source)},
+                    {"shuffle_mode", muzaiten::jsonqt::jstr(event.shuffleMode)},
+                    {"previous", muzaiten::jsonqt::jstr(event.previousTrackPath)},
+                    {"previous_recording", muzaiten::jsonqt::jstr(event.previousRecording)},
+                    {"session_id", muzaiten::jsonqt::jstr(event.sessionId)},
+                    {"track", std::move(track)},
+                };
+                if (recordSelectedHistoryEvent("play-event/1", body)) {
                     const QString projPath = muzaiten::projections::historyAffinityProjectionPath(*m_selectedHistory);
                     if (const auto delta = muzaiten::projections::HistoryAffinityRegistry::deltaFor(projPath)) {
                         const QByteArray pathUtf8 = event.track.path.toUtf8();
@@ -1535,13 +1536,12 @@ void AppCore::sweepOrphanScrobbleTokens()
 {
     Database &settings = scrobbleSettings();
     const QString document = settings.setting(ScrobbleDestinationConfig::documentSettingKey());
-    QJsonParseError parseError;
-    const QJsonDocument parsed = QJsonDocument::fromJson(document.toUtf8(), &parseError);
+    const auto parsed = muzaiten::jsonqt::parseJsonObject(document.toUtf8());
     // Only a parseable destinations document is authoritative about which
     // custom token rows lack an owner; missing or malformed JSON preserves
     // existing token rows so manual recovery stays possible.
-    const bool authoritative = parseError.error == QJsonParseError::NoError && parsed.isObject()
-        && parsed.object().value(QStringLiteral("destinations")).isArray();
+    const auto *destField = parsed ? muzaiten::jsonqt::findField(*parsed, "destinations") : nullptr;
+    const bool authoritative = destField != nullptr && destField->is_array();
     if (!authoritative) {
         return;
     }
@@ -2994,14 +2994,14 @@ void AppCore::recordUserQueueRemovals(const QVector<int> &rows)
         event.wasUnheard = !m_queueHeardPaths.contains(track.path);
         event.radioActive = radioActive;
         if (m_selectedHistory) {
-            recordSelectedHistoryEvent("org.muzaiten.queue-removal/1", {
-                {QStringLiteral("occurred_at"), event.occurredAtSecs},
-                {QStringLiteral("track"), ListenHistoryStore::trackSnapshot(track)},
-                {QStringLiteral("recording"), track.localCatalogue ? track.localCatalogue->recording : QString()},
-                {QStringLiteral("occurrence"), track.queueOccurrenceId},
-                {QStringLiteral("was_radio_pick"), event.wasRadioPick},
-                {QStringLiteral("was_unheard"), event.wasUnheard},
-                {QStringLiteral("radio_active"), event.radioActive}
+            recordSelectedHistoryEvent("org.muzaiten.queue-removal/1", muzaiten::native::Json{
+                {"occurred_at", static_cast<int64_t>(event.occurredAtSecs)},
+                {"track", ListenHistoryStore::trackSnapshot(track)},
+                {"recording", muzaiten::jsonqt::jstr(track.localCatalogue ? track.localCatalogue->recording : QString())},
+                {"occurrence", muzaiten::jsonqt::jstr(track.queueOccurrenceId)},
+                {"was_radio_pick", event.wasRadioPick},
+                {"was_unheard", event.wasUnheard},
+                {"radio_active", event.radioActive},
             });
         } else {
             m_historyWriter->recordQueueRemoval(event);

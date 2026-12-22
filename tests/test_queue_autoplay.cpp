@@ -1,9 +1,11 @@
+#include <any>
 #include <sstream>
 #define private public
 #include "app/AppCore.h"
 #include "runtime/QueueSession.h"
 #undef private
 #include "RuntimeFixture.h"
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
@@ -13,8 +15,32 @@
 #include "player/PlayerCore.h"
 #include "runtime/RuntimeIpcV2.h"
 
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTemporaryDir>
 #include <QUrl>
+
+namespace {
+QJsonObject toQObj(const muzaiten::native::Json &j)
+{
+    return QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(j)).object();
+}
+QJsonArray toQArr(const muzaiten::native::Json &j)
+{
+    return QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(j)).array();
+}
+muzaiten::native::Json fromQObj(const QJsonObject &o)
+{
+    return muzaiten::jsonqt::parseJsonObject(QJsonDocument(o).toJson(QJsonDocument::Compact))
+        .value_or(muzaiten::native::Json::object());
+}
+muzaiten::native::Json fromQArr(const QJsonArray &a)
+{
+    return muzaiten::jsonqt::parseJsonArray(QJsonDocument(a).toJson(QJsonDocument::Compact))
+        .value_or(muzaiten::native::Json::array());
+}
+} // namespace
 
 using namespace Qt::StringLiterals;
 
@@ -49,7 +75,7 @@ class QueueAutoplayTest final : public QObject {
 
     QJsonObject load(const QJsonObject &args = {})
     {
-        return runtime->core().m_runtimeIpcV2->dispatch(u"queue-load-more"_s, args, u"test"_s, 1).value();
+        return toQObj(runtime->core().m_runtimeIpcV2->dispatch(u"queue-load-more"_s, fromQObj(args), u"test"_s, 1).value());
     }
 
 private slots:
@@ -79,7 +105,7 @@ private slots:
         const auto playback = player->currentPlaybackSessionId();
         QVERIFY(!core.queueAutoplay());
         QCOMPARE(core.queueAutoplaySource(), u"Local Radio"_s);
-        const auto stBefore = core.ipcStatus();
+        const auto stBefore = toQObj(core.ipcStatus());
         QVERIFY(stBefore[u"queue_can_generate"_s].toBool());
         QCOMPARE(stBefore[u"queue"_s].toObject()[u"queue_autoplay_source"_s].toString(), u"Local Radio"_s);
         QVERIFY(!load({{u"paging"_s, true}})[u"loading"_s].toBool());
@@ -110,7 +136,7 @@ private slots:
         QVERIFY(!generated.contains(player->queue()[1].queueOccurrenceId));
         QCOMPARE(player->queue()[2].queueOccurrenceId, firstPick);
 
-        const auto queueResp = core.dispatchIpcCommand(u"queue"_s, {}, u"test"_s, 1);
+        const auto queueResp = toQObj(core.dispatchIpcCommand(u"queue"_s, muzaiten::native::Json::object(), u"test"_s, 1));
         QCOMPARE(queueResp[u"queue_autoplay_source"_s].toString(), u"Local Radio"_s);
         const auto tracksJson = queueResp[u"tracks"_s].toArray();
         QCOMPARE(tracksJson.size(), player->queue().size());
@@ -282,9 +308,9 @@ for line in sys.stdin:
         auto &core = runtime->core();
         auto *host = core.extensionHost();
         auto *player = core.player();
-        QTRY_VERIFY(host->handleIpc(u"extensions-status"_s, {})[u"storage_ready"_s].toBool());
+        QTRY_VERIFY(toQObj(host->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()))[u"storage_ready"_s].toBool());
         QVERIFY(host->setEnabled(id, true, false, {u"radio"_s}));
-        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}})[u"ok"_s].toBool());
+        QVERIFY(toQObj(host->handleIpc(u"extensions-connect"_s, fromQObj({{u"id"_s, id}})))[u"ok"_s].toBool());
         QTRY_VERIFY(!host->activeConnectionId(id).isEmpty());
         Track remote;
         remote.path = MediaRef{id, u"seed"_s}.toUri();
@@ -313,7 +339,7 @@ for line in sys.stdin:
         QCOMPARE(player->queue().last().title, u"One"_s);
         QCOMPARE(core.queueContinuationKind(), u"generated"_s);
         QCOMPARE(core.queueAutoplaySource(), u"Radio fixture"_s);
-        const auto extQueue = core.dispatchIpcCommand(u"queue"_s, {}, u"test"_s, 1);
+        const auto extQueue = toQObj(core.dispatchIpcCommand(u"queue"_s, muzaiten::native::Json::object(), u"test"_s, 1));
         QCOMPARE(extQueue[u"queue_autoplay_source"_s].toString(), u"Radio fixture"_s);
         QVERIFY(!extQueue[u"tracks"_s].toArray()[1].toObject().value(u"is_generated"_s).toBool());
         QVERIFY(extQueue[u"tracks"_s].toArray()[2].toObject().value(u"is_generated"_s).toBool());
@@ -454,9 +480,9 @@ for line in sys.stdin:
         auto &core = runtime->core();
         auto *host = core.extensionHost();
         auto *player = core.player();
-        QTRY_VERIFY(host->handleIpc(u"extensions-status"_s, {})[u"storage_ready"_s].toBool());
+        QTRY_VERIFY(toQObj(host->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()))[u"storage_ready"_s].toBool());
         QVERIFY(host->setEnabled(id, true, false));
-        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}})[u"ok"_s].toBool());
+        QVERIFY(toQObj(host->handleIpc(u"extensions-connect"_s, fromQObj({{u"id"_s, id}})))[u"ok"_s].toBool());
         QTRY_VERIFY(!host->activeConnectionId(id).isEmpty());
         const auto makeExt = [&](const QString &key, const QString &title) {
             Track t;
@@ -493,8 +519,8 @@ for line in sys.stdin:
         QTRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
         QVERIFY(!core.dynamicQueueLoading());
         QVERIFY(!QFile::exists(logPath));
-        core.dispatchIpcCommand(u"queue-append"_s, {{u"paths"_s, QJsonArray{library[0].path}}}, u"ui"_s, 1);
-        core.dispatchIpcCommand(u"queue-append"_s, {{u"paths"_s, QJsonArray{library[1].path}}}, u"ui"_s, 2);
+        core.dispatchIpcCommand(u"queue-append"_s, fromQObj({{u"paths"_s, QJsonArray{library[0].path}}}), u"ui"_s, 1);
+        core.dispatchIpcCommand(u"queue-append"_s, fromQObj({{u"paths"_s, QJsonArray{library[1].path}}}), u"ui"_s, 2);
         QCoreApplication::processEvents();
         QVERIFY(!core.dynamicQueueLoading());
         QCOMPARE(player->queue().size(), 6);
@@ -513,8 +539,8 @@ for line in sys.stdin:
         installPage1(u"p2"_s);
         QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
         QTRY_COMPARE(player->queue().size(), 6);
-        core.dispatchIpcCommand(u"queue-append"_s, {{u"paths"_s, QJsonArray{library[0].path}}}, u"ui"_s, 3);
-        core.dispatchIpcCommand(u"queue-append"_s, {{u"paths"_s, QJsonArray{library[1].path}}}, u"ui"_s, 4);
+        core.dispatchIpcCommand(u"queue-append"_s, fromQObj({{u"paths"_s, QJsonArray{library[0].path}}}), u"ui"_s, 3);
+        core.dispatchIpcCommand(u"queue-append"_s, fromQObj({{u"paths"_s, QJsonArray{library[1].path}}}), u"ui"_s, 4);
         QCOMPARE(queuePaths(), beforeArrivalPaths);
 
         // 3. Enqueue X, Y while Page 2 is in flight: consumed cursor delivers directly before X, Y.
@@ -522,8 +548,8 @@ for line in sys.stdin:
         installPage1(u"gated-p2"_s);
         QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
         QVERIFY(core.dynamicQueueLoading());
-        core.dispatchIpcCommand(u"queue-append"_s, {{u"paths"_s, QJsonArray{library[0].path}}}, u"ui"_s, 5);
-        core.dispatchIpcCommand(u"queue-append"_s, {{u"paths"_s, QJsonArray{library[1].path}}}, u"ui"_s, 6);
+        core.dispatchIpcCommand(u"queue-append"_s, fromQObj({{u"paths"_s, QJsonArray{library[0].path}}}), u"ui"_s, 5);
+        core.dispatchIpcCommand(u"queue-append"_s, fromQObj({{u"paths"_s, QJsonArray{library[1].path}}}), u"ui"_s, 6);
         QCOMPARE(player->queue().size(), 6);
         {
             QFile gate(gatePath);
@@ -608,9 +634,9 @@ for line in sys.stdin:
         auto &core = runtime->core();
         auto *host = core.extensionHost();
         auto *player = core.player();
-        QTRY_VERIFY(host->handleIpc(u"extensions-status"_s, {})[u"storage_ready"_s].toBool());
+        QTRY_VERIFY(toQObj(host->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()))[u"storage_ready"_s].toBool());
         QVERIFY(host->setEnabled(id, true, false));
-        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}})[u"ok"_s].toBool());
+        QVERIFY(toQObj(host->handleIpc(u"extensions-connect"_s, fromQObj({{u"id"_s, id}})))[u"ok"_s].toBool());
         QTRY_VERIFY(!host->activeConnectionId(id).isEmpty());
         const auto makeExt = [&](const QString &key, const QString &title) {
             Track t;
@@ -845,9 +871,9 @@ for line in sys.stdin:
         auto &core = runtime->core();
         auto *host = core.extensionHost();
         auto *player = core.player();
-        QTRY_VERIFY(host->handleIpc(u"extensions-status"_s, {})[u"storage_ready"_s].toBool());
+        QTRY_VERIFY(toQObj(host->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()))[u"storage_ready"_s].toBool());
         QVERIFY(host->setEnabled(id, true, false));
-        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}})[u"ok"_s].toBool());
+        QVERIFY(toQObj(host->handleIpc(u"extensions-connect"_s, fromQObj({{u"id"_s, id}})))[u"ok"_s].toBool());
         QTRY_VERIFY(!host->activeConnectionId(id).isEmpty());
         const auto makeExt = [&](const QString &key, const QString &title) {
             Track t;
@@ -875,7 +901,7 @@ for line in sys.stdin:
             cont.detailRef = ExtensionCatalogue::Reference{service, u"playlist"_s, u"pl-recovery"_s};
             cont.nextCursor = host->seedDetailContinuationCursor(core.m_dynamicQueueOwner, session,
                                                                  *cont.detailRef, cont.detailKind, cont.limit, cursor,
-                                                                 outcome);
+                                                                 fromQObj(outcome));
             QVERIFY(!cont.nextCursor.isNull());
             core.installDynamicQueueContinuation(std::move(cont));
         };
@@ -1029,10 +1055,10 @@ for line in sys.stdin:
         player->appendAndPlay(library[0]);
         QCOMPARE(core.queueGeneratedStartIndex(), -1);
         QCOMPARE(core.queueAutoplayRun(), QString{});
-        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), -1);
-        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), QString{});
-        QCOMPARE(core.dispatchIpcCommand(u"queue"_s, {}, u"test"_s, 1)[u"queue_generated_start_index"_s].toInt(), -1);
-        QCOMPARE(core.dispatchIpcCommand(u"queue"_s, {}, u"test"_s, 1)[u"queue_autoplay_run"_s].toString(), QString{});
+        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), -1);
+        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), QString{});
+        QCOMPARE(toQObj(core.dispatchIpcCommand(u"queue"_s, muzaiten::native::Json::object(), u"test"_s, 1))[u"queue_generated_start_index"_s].toInt(), -1);
+        QCOMPARE(toQObj(core.dispatchIpcCommand(u"queue"_s, muzaiten::native::Json::object(), u"test"_s, 1))[u"queue_autoplay_run"_s].toString(), QString{});
 
         // Load generated autoplay picks -> boundary at index 1 and run_... TypeID minted.
         const auto loadStart = load();
@@ -1044,14 +1070,14 @@ for line in sys.stdin:
         const QString runId = core.queueAutoplayRun();
         QVERIFY2(!runId.isEmpty(), "Expected opaque run_... TypeID after Autoplay generation");
         QCOMPARE(QString::fromStdString(muzaiten::musicdata::TypeId::parse(runId.toStdString()).prefix), u"run"_s);
-        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), 1);
-        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), runId);
-        QCOMPARE(core.ipcStatus()[u"queue_autoplay_run"_s].toString(), runId);
-        QCOMPARE(core.dispatchIpcCommand(u"queue"_s, {}, u"test"_s, 1)[u"queue_generated_start_index"_s].toInt(), 1);
-        QCOMPARE(core.dispatchIpcCommand(u"queue"_s, {}, u"test"_s, 1)[u"queue_autoplay_run"_s].toString(), runId);
-        QCOMPARE(core.dispatchIpcCommand(u"queue-slice"_s, {{u"offset"_s, 0}, {u"limit"_s, 2}}, u"test"_s, 1)
+        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), 1);
+        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), runId);
+        QCOMPARE(toQObj(core.ipcStatus())[u"queue_autoplay_run"_s].toString(), runId);
+        QCOMPARE(toQObj(core.dispatchIpcCommand(u"queue"_s, muzaiten::native::Json::object(), u"test"_s, 1))[u"queue_generated_start_index"_s].toInt(), 1);
+        QCOMPARE(toQObj(core.dispatchIpcCommand(u"queue"_s, muzaiten::native::Json::object(), u"test"_s, 1))[u"queue_autoplay_run"_s].toString(), runId);
+        QCOMPARE(toQObj(core.dispatchIpcCommand(u"queue-slice"_s, fromQObj({{u"offset"_s, 0}, {u"limit"_s, 2}}), u"test"_s, 1))
                      [u"queue_generated_start_index"_s].toInt(), 1);
-        QCOMPARE(core.dispatchIpcCommand(u"queue-slice"_s, {{u"offset"_s, 0}, {u"limit"_s, 2}}, u"test"_s, 1)
+        QCOMPARE(toQObj(core.dispatchIpcCommand(u"queue-slice"_s, fromQObj({{u"offset"_s, 0}, {u"limit"_s, 2}}), u"test"_s, 1))
                      [u"queue_autoplay_run"_s].toString(), runId);
 
         // markQueueAsSpontaneous() on an existing spontaneous queue must NOT mint a new UUID or wipe generated IDs.
@@ -1079,8 +1105,8 @@ for line in sys.stdin:
         QCOMPARE(player->queue().size(), 7);
         QCOMPARE(session->generatedOccurrenceIds().size(), 4);
         QCOMPARE(core.queueGeneratedStartIndex(), 3);
-        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), 3);
-        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), runId);
+        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), 3);
+        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), runId);
 
         // Replacing the queue DOES clear generated IDs and resets boundary and autoplay run.
         core.submitQueueTracks({library[12]}, AppCore::QueuePlacement::Replace);
@@ -1088,8 +1114,8 @@ for line in sys.stdin:
         QVERIFY(session->generatedOccurrenceIds().isEmpty());
         QCOMPARE(core.queueGeneratedStartIndex(), -1);
         QCOMPARE(core.queueAutoplayRun(), QString{});
-        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), -1);
-        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), QString{});
+        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), -1);
+        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), QString{});
     }
 
     void corruptPersistedAutoplayRunIsIgnored()
@@ -1108,7 +1134,7 @@ for line in sys.stdin:
         const QString liveOcc = player->queue().back().queueOccurrenceId;
         QVERIFY(!liveOcc.isEmpty());
 
-        const QJsonArray ids{liveOcc};
+        const auto ids = fromQArr(QJsonArray{liveOcc});
         // Non-TypeID string is discarded.
         session->restoreEphemeralIds(ids, ids, u"not-a-typeid"_s, u"autoplay"_s);
         QCOMPARE(session->autoplayRun(), QString{});
@@ -1158,12 +1184,12 @@ for line in sys.stdin:
         const auto omitted = readManifest(u"label.omitted"_s, {});
         QVERIFY(omitted.valid);
         QCOMPARE(omitted.status.recommendationLabel, QString{});
-        QCOMPARE(extensionStatusJson(omitted.status).value(u"recommendation_label"_s).toString(), QString{});
+        QCOMPARE(toQObj(extensionStatusJson(omitted.status)).value(u"recommendation_label"_s).toString(), QString{});
 
         const auto bounded = readManifest(u"label.valid"_s, {{u"recommendation_label"_s, u"  Similar tracks  "_s}});
         QVERIFY(bounded.valid);
         QCOMPARE(bounded.status.recommendationLabel, u"Similar tracks"_s);
-        QCOMPARE(extensionStatusJson(bounded.status).value(u"recommendation_label"_s).toString(), u"Similar tracks"_s);
+        QCOMPARE(toQObj(extensionStatusJson(bounded.status)).value(u"recommendation_label"_s).toString(), u"Similar tracks"_s);
 
         QVERIFY(!readManifest(u"label.nonstring"_s, {{u"recommendation_label"_s, 42}}).valid);
         QVERIFY(!readManifest(u"label.empty"_s, {{u"recommendation_label"_s, u"   "_s}}).valid);
@@ -1260,8 +1286,8 @@ for line in sys.stdin:
         auto *host = core.extensionHost();
         auto *player = core.player();
         auto setSource = [&](const QString &src) {
-            return core.m_runtimeIpcV2->dispatch(
-                u"queue-set-autoplay-source"_s, {{u"source"_s, src}}, u"test"_s, 1).value();
+            return toQObj(core.m_runtimeIpcV2->dispatch(
+                u"queue-set-autoplay-source"_s, fromQObj({{u"source"_s, src}}), u"test"_s, 1).value());
         };
         auto readLogLines = [](const QString &path) {
             QFile f(path);
@@ -1269,11 +1295,11 @@ for line in sys.stdin:
             return QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
         };
 
-        QTRY_VERIFY(host->handleIpc(u"extensions-status"_s, {})[u"storage_ready"_s].toBool());
+        QTRY_VERIFY(toQObj(host->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()))[u"storage_ready"_s].toBool());
         QVERIFY(host->setEnabled(idAlpha, true, false, {u"radio"_s}));
         QVERIFY(host->setEnabled(idBeta, true, false, {u"radio"_s}));
-        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, idAlpha}})[u"ok"_s].toBool());
-        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, idBeta}})[u"ok"_s].toBool());
+        QVERIFY(toQObj(host->handleIpc(u"extensions-connect"_s, fromQObj({{u"id"_s, idAlpha}})))[u"ok"_s].toBool());
+        QVERIFY(toQObj(host->handleIpc(u"extensions-connect"_s, fromQObj({{u"id"_s, idBeta}})))[u"ok"_s].toBool());
         QTRY_VERIFY(!host->activeConnectionId(idAlpha).isEmpty());
         QTRY_VERIFY(!host->activeConnectionId(idBeta).isEmpty());
 
@@ -1298,7 +1324,7 @@ for line in sys.stdin:
         player->resetQueue({library[1], beta1, alpha1}, 0);
         QCOMPARE(core.queueAutoplaySource(), u"Alpha Stream"_s);
         QCOMPARE(core.queueAutoplayLabel(), u"Similar tracks"_s);
-        const auto sources = core.queueAutoplaySourcesJson();
+        const auto sources = toQArr(core.queueAutoplaySourcesJson());
         QCOMPARE(sources.size(), 4);
         QCOMPARE(sources[0].toObject()[u"id"_s].toString(), u"auto"_s);
         QCOMPARE(sources[1].toObject()[u"id"_s].toString(), u"local"_s);
@@ -1397,7 +1423,7 @@ for line in sys.stdin:
 
         // 8. Explicit Start Radio stays explicit and finite pages run before Autoplay even with local preference pinned.
         QVERIFY(host->setEnabled(idAlpha, true, false, {u"radio"_s}));
-        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, idAlpha}})[u"ok"_s].toBool());
+        QVERIFY(toQObj(host->handleIpc(u"extensions-connect"_s, fromQObj({{u"id"_s, idAlpha}})))[u"ok"_s].toBool());
         QTRY_VERIFY(!host->activeConnectionId(idAlpha).isEmpty());
         alpha2.extensionConnectionId = host->activeConnectionId(idAlpha);
         QTRY_VERIFY(host->readyTrackSession(alpha2, u"radio"_s));
@@ -1412,7 +1438,7 @@ for line in sys.stdin:
         expTrack.title = u"Explicit Radio 1"_s;
         startPage.tracks = {alpha2, expTrack};
         const auto started = core.startServiceRadioQueue(alphaSession, alpha2, startPage, u"test"_s);
-        QVERIFY(!started.contains(u"error"_s));
+        QVERIFY(!started.contains("error"));
         QCOMPARE(core.queueAutoplaySource(), u"Alpha Stream"_s);
         QCOMPARE(core.queueAutoplayLabel(), u"Similar tracks"_s);
         QVERIFY(core.queueCanGenerate());
@@ -1440,8 +1466,8 @@ for line in sys.stdin:
         // Once finite pages finish, pinned Local Radio becomes eligible again.
         QVERIFY(core.queueCanGenerate());
         QCOMPARE(core.queueAutoplaySource(), u"Local Radio"_s);
-        QCOMPARE(core.m_runtimeIpcV2->dispatch(u"ui-legacy-settings-export"_s, {}, u"test"_s, 1)
-                     .value()[u"settings"_s].toObject()[u"queue.autoplay.source"_s].toString(),
+        QCOMPARE(toQObj(core.m_runtimeIpcV2->dispatch(u"ui-legacy-settings-export"_s, muzaiten::native::Json::object(), u"test"_s, 1)
+                     .value())[u"settings"_s].toObject()[u"queue.autoplay.source"_s].toString(),
                  u"local"_s);
     }
 
@@ -1591,8 +1617,8 @@ for line in sys.stdin:
         }
 
         // Verify legacy settings restore (no generated_provenance key): valid via, empty via default, and corrupt via.
-        const QJsonArray allEphemeral{radio1Occ, radio2Occ, detourOcc, auto1Occ, auto2Occ, deadOcc};
-        const QJsonArray allGenerated{radio1Occ, radio2Occ, auto1Occ, auto2Occ, deadOcc};
+        const auto allEphemeral = fromQArr(QJsonArray{radio1Occ, radio2Occ, detourOcc, auto1Occ, auto2Occ, deadOcc});
+        const auto allGenerated = fromQArr(QJsonArray{radio1Occ, radio2Occ, auto1Occ, auto2Occ, deadOcc});
         const QString legacyRun = QString::fromStdString(muzaiten::musicdata::TypeId::mint("run").format());
 
         session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, u"radio"_s);
@@ -1618,9 +1644,11 @@ for line in sys.stdin:
         }
 
         // Verify malformed generated_provenance shapes (non-object, bad run/via, manual/detour/dead rows).
-        session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, u"radio"_s, QJsonValue::Null);
+        const muzaiten::native::Json nullProv(nullptr);
+        session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, u"radio"_s, &nullProv);
         QVERIFY(session->autoplayRun().isEmpty());
-        session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, u"radio"_s, QJsonValue(u"corrupt"_s));
+        const muzaiten::native::Json corruptProv("corrupt");
+        session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, u"radio"_s, &corruptProv);
         QCOMPARE(session->autoplayRun(), QString{});
         {
             const auto qProv = session->queueEntryProvenanceForTrack(trackByOcc(radio1Occ));
@@ -1636,7 +1664,8 @@ for line in sys.stdin:
             {detourOcc, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, run1}}},
             {deadOcc, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, run1}}},
         };
-        session->restoreEphemeralIds(allEphemeral, allGenerated, run2, u"autoplay"_s, mixedProv);
+        const auto mixedProvJson = fromQObj(mixedProv);
+        session->restoreEphemeralIds(allEphemeral, allGenerated, run2, u"autoplay"_s, &mixedProvJson);
         QCOMPARE(session->autoplayRun(), run2);
         QVERIFY(!session->generatedOccurrenceIds().contains(manual0Occ));
         QVERIFY(!session->generatedOccurrenceIds().contains(detourOcc));

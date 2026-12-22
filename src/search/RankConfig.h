@@ -7,12 +7,11 @@
 // can place quality/library-order above or below it.
 
 #include "core/MusicSort.h"
+#include "native/Json.h"
 #include "search/Exclusion.h"
 
 #include <QString>
 #include <QVector>
-
-class QJsonObject;
 
 namespace Search {
 
@@ -41,8 +40,8 @@ struct RankConfig {
     // The built-in default: Relevance, then Audio quality, then library order.
     static RankConfig defaultConfig();
 
-    QJsonObject toJson() const;
-    static RankConfig fromJson(const QJsonObject &obj);
+    muzaiten::native::Json toJson() const;
+    static RankConfig fromJson(const muzaiten::native::Json &obj);
     static RankConfig fromJsonString(const QString &json); // falls back to defaultConfig()
     QString toJsonString() const;
 

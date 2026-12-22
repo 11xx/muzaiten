@@ -3,10 +3,10 @@
 #include "extensions/ServiceRouting.h"
 
 #include "core/AsyncResult.h"
+#include "core/JsonQt.h"
 #include "core/StreamRepresentation.h"
 #include "core/Track.h"
 
-#include <QJsonObject>
 #include <functional>
 #include <optional>
 
@@ -41,37 +41,38 @@ struct MediaRendition {
         if (required.bitrateKbps > 0 && bitrateKbps != required.bitrateKbps) return false;
         return true;
     }
-    QJsonObject toJson() const
+    muzaiten::native::Json toJson() const
     {
-        QJsonObject out;
-        if (!codec.isEmpty()) out.insert(QStringLiteral("codec"), codec);
-        if (bitDepth > 0) out.insert(QStringLiteral("bit_depth"), bitDepth);
-        if (sampleRateHz > 0) out.insert(QStringLiteral("sample_rate_hz"), sampleRateHz);
-        if (channels > 0) out.insert(QStringLiteral("channels"), channels);
-        if (bitrateKbps > 0) out.insert(QStringLiteral("bitrate_kbps"), bitrateKbps);
+        muzaiten::native::Json out = muzaiten::native::Json::object();
+        if (!codec.isEmpty()) out["codec"] = muzaiten::jsonqt::jstr(codec);
+        if (bitDepth > 0) out["bit_depth"] = bitDepth;
+        if (sampleRateHz > 0) out["sample_rate_hz"] = sampleRateHz;
+        if (channels > 0) out["channels"] = channels;
+        if (bitrateKbps > 0) out["bitrate_kbps"] = bitrateKbps;
         return out;
     }
-    static std::optional<MediaRendition> fromJson(const QJsonObject &obj)
+    static std::optional<MediaRendition> fromJson(const muzaiten::native::Json &obj)
     {
+        if (!obj.is_object()) return {};
         MediaRendition out;
-        if (obj.contains(QStringLiteral("codec"))) {
-            const auto v = obj.value(QStringLiteral("codec"));
-            if (!v.isString()) return {};
-            const QString s = v.toString();
+        if (const auto *v = muzaiten::native::findField(obj, "codec"); v != nullptr) {
+            if (!v->is_string()) return {};
+            const QString s = muzaiten::jsonqt::qstrVal(*v);
             if (s.isEmpty() || s.size() > 64 || s.contains(QChar::Null) || s.contains(QStringLiteral("://"))) return {};
             out.codec = s;
         }
-        const auto posInt = [&](QLatin1StringView key, int &target) {
-            if (!obj.contains(key)) return true;
-            const qint64 n = obj.value(key).toInteger(-1);
-            if (n <= 0 || n > 100000000) return false;
-            target = static_cast<int>(n);
+        const auto posInt = [&](std::string_view key, int &target) {
+            const auto *v = muzaiten::native::findField(obj, key);
+            if (v == nullptr) return true;
+            const auto n = muzaiten::native::getInt64(*v);
+            if (!n.has_value() || *n <= 0 || *n > 100000000) return false;
+            target = static_cast<int>(*n);
             return true;
         };
-        if (!posInt(QLatin1StringView("bit_depth"), out.bitDepth)
-            || !posInt(QLatin1StringView("sample_rate_hz"), out.sampleRateHz)
-            || !posInt(QLatin1StringView("channels"), out.channels)
-            || !posInt(QLatin1StringView("bitrate_kbps"), out.bitrateKbps))
+        if (!posInt("bit_depth", out.bitDepth)
+            || !posInt("sample_rate_hz", out.sampleRateHz)
+            || !posInt("channels", out.channels)
+            || !posInt("bitrate_kbps", out.bitrateKbps))
             return {};
         return out;
     }
@@ -83,11 +84,10 @@ struct QualityPolicy {
     Mode mode = Mode::BestAvailable;
     MediaRendition requested;
 
-    QJsonObject toJson() const
+    muzaiten::native::Json toJson() const
     {
-        QJsonObject out{{QStringLiteral("mode"),
-            mode == Mode::Strict ? QStringLiteral("strict") : QStringLiteral("best")}};
-        if (!requested.isEmpty()) out.insert(QStringLiteral("rendition"), requested.toJson());
+        muzaiten::native::Json out{{"mode", mode == Mode::Strict ? "strict" : "best"}};
+        if (!requested.isEmpty()) out["rendition"] = requested.toJson();
         return out;
     }
     bool operator==(const QualityPolicy &) const = default;
@@ -152,7 +152,7 @@ struct ResolvedTrackMetadata {
 struct PlayableSource {
     QString url;
     qint64 expiresAtMs = 0;
-    QJsonObject reportContext;
+    muzaiten::native::Json reportContext = muzaiten::native::Json::object();
     bool local = true;
     MediaLease lease;
     QString extensionId;

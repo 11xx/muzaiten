@@ -1,3 +1,4 @@
+#include "core/JsonQt.h"
 #include "ipc/IpcServer.h"
 #include "ipc/IpcSocket.h"
 #include "ipc/RuntimeIpcClient.h"
@@ -96,15 +97,15 @@ void IpcServerTest::init()
     m_server = new IpcServer();
     m_path = m_dir.filePath(QStringLiteral("ipc.sock"));
     m_deferred = {};
-    m_server->setHandler([this](const QString &command, const QJsonObject &args) -> QJsonObject {
+    m_server->setHandler([this](const QString &command, const muzaiten::native::Json &args) -> muzaiten::native::Json {
         if (command == QLatin1String("echo")) {
-            return {{QStringLiteral("echoed"), args}};
+            return muzaiten::native::Json{{"echoed", args}};
         }
         if (command == QLatin1String("later")) {
             m_deferred = m_server->deferReply();
-            return {{QStringLiteral("answered"), QStringLiteral("too early")}};
+            return muzaiten::native::Json{{"answered", "too early"}};
         }
-        return {{QStringLiteral("error"), QStringLiteral("unknown command \"%1\"").arg(command)}};
+        return muzaiten::native::Json{{"error", muzaiten::jsonqt::jstr(QStringLiteral("unknown command \"%1\"").arg(command))}};
     });
     if (!m_server->listen(m_path)) {
         if (localSocketBindBlocked(m_dir.filePath(QStringLiteral("probe.sock")))) {
@@ -309,8 +310,8 @@ void IpcServerTest::deferredReplyKeepsRequestOrder()
     data += socket.readAll();
     QVERIFY2(data.isEmpty(), data.constData());
 
-    m_deferred(QJsonObject{{QStringLiteral("answered"), QStringLiteral("later")}});
-    m_deferred(QJsonObject{{QStringLiteral("answered"), QStringLiteral("twice")}});
+    m_deferred(muzaiten::native::Json{{"answered", "later"}});
+    m_deferred(muzaiten::native::Json{{"answered", "twice"}});
     QVERIFY(QTest::qWaitFor([&] {
         data += socket.readAll();
         return data.count('\n') >= 2;
@@ -326,13 +327,13 @@ void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
     int disconnects = 0;
     quint64 requester = 0;
     IpcServer::Reply deferred;
-    m_server->setHandler([&](const QString &command, const QJsonObject &) -> QJsonObject {
+    m_server->setHandler([&](const QString &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
         if (command == QLatin1String("later")) {
             requester = m_server->requester();
             deferred = m_server->deferReply([&disconnects]() { ++disconnects; });
-            return {};
+            return muzaiten::native::Json::object();
         }
-        return {};
+        return muzaiten::native::Json::object();
     });
 
     // Disconnect before answering fires onDisconnect and immediately marks the
@@ -362,7 +363,7 @@ void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
         QVERIFY(QTest::qWaitFor([&] { return static_cast<bool>(deferred); }, 2000));
         QVERIFY(m_server->isRequesterConnected(requester));
 
-        deferred(QJsonObject{{QStringLiteral("answered"), QStringLiteral("now")}});
+        deferred(muzaiten::native::Json{{"answered", "now"}});
         QByteArray reply;
         QVERIFY(QTest::qWaitFor([&] {
             reply += socket.readAll();
@@ -380,18 +381,18 @@ void IpcServerTest::multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo()
 {
     QHash<QString, IpcServer::Reply> held;
     int disconnects = 0;
-    m_server->setHandler([&](const QString &command, const QJsonObject &args) -> QJsonObject {
+    m_server->setHandler([&](const QString &command, const muzaiten::native::Json &args) -> muzaiten::native::Json {
         if (command == QLatin1String("hold")) {
-            const QString tag = args.value(QStringLiteral("tag")).toString();
+            const QString tag = muzaiten::jsonqt::qstr(args, "tag");
             auto r = m_server->deferReply([&disconnects]() { ++disconnects; });
-            if (!r) return {{QStringLiteral("error"), QStringLiteral("refused")}};
+            if (!r) return muzaiten::native::Json{{"error", "refused"}};
             held.insert(tag, std::move(r));
-            return {};
+            return muzaiten::native::Json::object();
         }
         if (command == QLatin1String("echo")) {
-            return {{QStringLiteral("echoed"), args}};
+            return muzaiten::native::Json{{"echoed", args}};
         }
-        return {{QStringLiteral("error"), QStringLiteral("unknown command")}};
+        return muzaiten::native::Json{{"error", "unknown command"}};
     });
 
     // 1. Multiplexed requests with integer and string request_id reply immediately
@@ -427,7 +428,7 @@ void IpcServerTest::multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo()
 
         // Answer m4 BEFORE m1 -> m4 must arrive immediately without waiting for m1.
         data.clear();
-        held.value(QStringLiteral("m4"))({{QStringLiteral("tag"), QStringLiteral("m4")}});
+        held.value(QStringLiteral("m4"))(muzaiten::native::Json{{"tag", "m4"}});
         QVERIFY(QTest::qWaitFor([&] {
             data += socket.readAll();
             return data.count('\n') >= 1;
@@ -439,8 +440,8 @@ void IpcServerTest::multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo()
 
         // Answer m1 twice -> second call must be ignored.
         data.clear();
-        held.value(QStringLiteral("m1"))({{QStringLiteral("tag"), QStringLiteral("m1")}});
-        held.value(QStringLiteral("m1"))({{QStringLiteral("tag"), QStringLiteral("m1-dup")}});
+        held.value(QStringLiteral("m1"))(muzaiten::native::Json{{"tag", "m1"}});
+        held.value(QStringLiteral("m1"))(muzaiten::native::Json{{"tag", "m1-dup"}});
         QVERIFY(QTest::qWaitFor([&] {
             data += socket.readAll();
             return data.count('\n') >= 1;
@@ -481,7 +482,7 @@ void IpcServerTest::multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo()
         QCOMPARE(muxRep.value(QStringLiteral("request_id")).toInteger(), qint64{77});
 
         data.clear();
-        held.value(QStringLiteral("f0"))({{QStringLiteral("tag"), QStringLiteral("f0")}});
+        held.value(QStringLiteral("f0"))(muzaiten::native::Json{{"tag", "f0"}});
         QVERIFY(QTest::qWaitFor([&] {
             data += socket.readAll();
             return data.count('\n') >= 2;
@@ -535,15 +536,15 @@ void IpcServerTest::headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvic
     m_server->setLimits(tight);
 
     IpcServer::Reply held;
-    m_server->setHandler([&](const QString &command, const QJsonObject &) -> QJsonObject {
+    m_server->setHandler([&](const QString &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
         if (command == QLatin1String("hold")) {
             held = m_server->deferReply();
-            return {};
+            return muzaiten::native::Json::object();
         }
         if (command == QLatin1String("big")) {
-            return {{QStringLiteral("blob"), QString(4096, QLatin1Char('Z'))}};
+            return muzaiten::native::Json{{"blob", std::string(4096, 'Z')}};
         }
-        return {{QStringLiteral("ok_ping"), true}};
+        return muzaiten::native::Json{{"ok_ping", true}};
     });
 
     // Head-of-line large reply > 2048 bytes succeeds on a healthy empty socket.
@@ -569,17 +570,17 @@ void IpcServerTest::refusedDeferReplyReturnsEmptyCallable()
 
     QVector<IpcServer::Reply> replies;
     int sideEffects = 0;
-    m_server->setHandler([&](const QString &command, const QJsonObject &) -> QJsonObject {
+    m_server->setHandler([&](const QString &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
         if (command == QLatin1String("defer")) {
             auto r = m_server->deferReply();
             if (!r) {
-                return {{QStringLiteral("error"), QStringLiteral("refused")}};
+                return muzaiten::native::Json{{"error", "refused"}};
             }
             ++sideEffects;
             replies.push_back(std::move(r));
-            return {};
+            return muzaiten::native::Json::object();
         }
-        return {};
+        return muzaiten::native::Json::object();
     });
 
     muzaiten::test::NativeTestSocket socket;
@@ -590,8 +591,8 @@ void IpcServerTest::refusedDeferReplyReturnsEmptyCallable()
     QCOMPARE(sideEffects, 2);
     QCOMPARE(replies.size(), 2);
 
-    replies[0]({{QStringLiteral("n"), 0}});
-    replies[1]({{QStringLiteral("n"), 1}});
+    replies[0](muzaiten::native::Json{{"n", 0}});
+    replies[1](muzaiten::native::Json{{"n", 1}});
     QByteArray data;
     QVERIFY(QTest::qWaitFor([&] {
         data += socket.readAll();
@@ -614,20 +615,20 @@ void IpcServerTest::bulkArtworkDeferCapReservesInteractiveSlots()
 
     QVector<IpcServer::Reply> artReplies;
     QVector<IpcServer::Reply> interactiveReplies;
-    m_server->setHandler([this, &artReplies, &interactiveReplies](const QString &command, const QJsonObject &) -> QJsonObject {
+    m_server->setHandler([this, &artReplies, &interactiveReplies](const QString &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
         if (command == QLatin1String("art")) {
             auto reply = m_server->deferReply(IpcServer::DeferCategory::BulkArtwork);
-            if (!reply) return {};
+            if (!reply) return muzaiten::native::Json::object();
             artReplies.push_back(std::move(reply));
-            return {};
+            return muzaiten::native::Json::object();
         }
         if (command == QLatin1String("interactive")) {
             auto reply = m_server->deferReply(IpcServer::DeferCategory::Interactive);
-            if (!reply) return {};
+            if (!reply) return muzaiten::native::Json::object();
             interactiveReplies.push_back(std::move(reply));
-            return {};
+            return muzaiten::native::Json::object();
         }
-        return {};
+        return muzaiten::native::Json::object();
     });
 
     muzaiten::test::NativeTestSocket socket;
@@ -663,10 +664,10 @@ void IpcServerTest::bulkArtworkDeferCapReservesInteractiveSlots()
 
     // Answer all interactive & artwork replies; verify slots drain cleanly and bulk artwork works again.
     for (int i = 0; i < interactiveReplies.size(); ++i) {
-        interactiveReplies[i]({{QStringLiteral("kind"), QStringLiteral("interactive")}, {QStringLiteral("idx"), i}});
+        interactiveReplies[i](muzaiten::native::Json{{"kind", "interactive"}, {"idx", i}});
     }
     for (int i = 0; i < artReplies.size(); ++i) {
-        artReplies[i]({{QStringLiteral("kind"), QStringLiteral("art")}, {QStringLiteral("idx"), i}});
+        artReplies[i](muzaiten::native::Json{{"kind", "art"}, {"idx", i}});
     }
     QVERIFY(QTest::qWaitFor([&] {
         data += socket.readAll();
@@ -676,7 +677,7 @@ void IpcServerTest::bulkArtworkDeferCapReservesInteractiveSlots()
 
     socket.write(R"({"command":"art","request_id":99})" "\n");
     QVERIFY(QTest::qWaitFor([&] { return artReplies.size() == 1; }, 2000));
-    artReplies[0]({{QStringLiteral("kind"), QStringLiteral("art-after-drain")}});
+    artReplies[0](muzaiten::native::Json{{"kind", "art-after-drain"}});
     QVERIFY(QTest::qWaitFor([&] {
         data += socket.readAll();
         return data.count('\n') >= 10;
@@ -817,8 +818,8 @@ void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
         });
 
         IpcServer runtimeServer;
-        runtimeServer.setHandler([](const QString &cmd, const QJsonObject &) -> QJsonObject {
-            return {{QStringLiteral("cmd"), cmd}};
+        runtimeServer.setHandler([](const QString &cmd, const muzaiten::native::Json &) -> muzaiten::native::Json {
+            return muzaiten::native::Json{{"cmd", muzaiten::jsonqt::jstr(cmd)}};
         });
         QVERIFY2(runtimeServer.listenForRuntime(longState), qPrintable(runtimeServer.lastError()));
         QCOMPARE(runtimeServer.serverPath(), runtimeSock);
@@ -890,16 +891,16 @@ void IpcServerTest::argsTierDoesNotCollideWithEnvelopeTierAndHashesDistinctly()
 {
     QByteArray hash256;
     QByteArray hash512;
-    m_server->setHandler([this, &hash256, &hash512](const QString &command, const QJsonObject &args) -> QJsonObject {
+    m_server->setHandler([this, &hash256, &hash512](const QString &command, const muzaiten::native::Json &args) -> muzaiten::native::Json {
         if (command == QLatin1String("explain")) {
-            const int tier = args.value(QStringLiteral("tier")).toInt(-1);
+            const int tier = muzaiten::jsonqt::intField(args, "tier", -1);
             if (const auto *req = m_server->currentRequest()) {
                 if (tier == 256) hash256 = req->canonicalPayloadHash;
                 if (tier == 512) hash512 = req->canonicalPayloadHash;
             }
-            return {{QStringLiteral("received_tier"), tier}};
+            return muzaiten::native::Json{{"received_tier", tier}};
         }
-        return {{QStringLiteral("cmd"), command}};
+        return muzaiten::native::Json{{"cmd", muzaiten::jsonqt::jstr(command)}};
     });
 
     const QJsonObject rep256 = roundTrip("{\"command\":\"explain\",\"args\":{\"tier\":256}}\n");

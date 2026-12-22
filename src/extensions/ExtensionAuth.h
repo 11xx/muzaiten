@@ -63,7 +63,7 @@ public:
     bool active() const { return m_state == State::Pending; }
     bool ownedBy(const QString &owner) const { return m_owner == owner; }
     View view() const;
-    void request(const QJsonObject &params, const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
+    void request(const muzaiten::native::Json &params, const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
                  IncomingReply reply);
     void answer(const QString &ticket, const QString &value);
     std::shared_ptr<ExtensionSignIn::Launch> prepareLaunch(const QString &ticket);
@@ -76,8 +76,8 @@ private:
     Ticket *visible() const;
     bool live() const;
     void checkDeadline();
-    bool complete(const QString &id, const QString &outcome, QJsonObject answer = {});
-    void sendAnswer(const QString &id, const QString &outcome, const QJsonObject &answer,
+    bool complete(const QString &id, const QString &outcome, muzaiten::native::Json answer = muzaiten::native::Json::object());
+    void sendAnswer(const QString &id, const QString &outcome, const muzaiten::native::Json &answer,
                     ExtensionProcess::Reply done = {});
     void settle();
 

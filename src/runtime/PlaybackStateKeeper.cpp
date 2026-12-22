@@ -1,11 +1,10 @@
 #include "runtime/PlaybackStateKeeper.h"
 #include "runtime/QueueSession.h"
+#include "core/JsonQt.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "player/PlayerCore.h"
 #include "playback/PlaybackBackend.h"
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -25,14 +24,13 @@ QString stateName(PlaybackBackend::State state)
     return QStringLiteral("stopped");
 }
 
-bool parseStrictIntegralRange(const QJsonObject &obj, QLatin1String key, int minVal, int maxVal, int &out)
+bool parseStrictIntegralRange(const muzaiten::native::Json &obj, std::string_view key, int minVal, int maxVal, int &out)
 {
-    const QJsonValue value = obj.value(key);
-    if (!value.isDouble()) return false;
-    const double number = value.toDouble();
-    if (!std::isfinite(number) || std::floor(number) != number) return false;
-    if (number < static_cast<double>(minVal) || number > static_cast<double>(maxVal)) return false;
-    out = static_cast<int>(number);
+    const auto *value = muzaiten::native::findField(obj, key);
+    if (!value || !value->is_number()) return false;
+    const auto integer = muzaiten::native::getInt64(*value);
+    if (!integer || *integer < minVal || *integer > maxVal) return false;
+    out = static_cast<int>(*integer);
     return true;
 }
 }
@@ -43,9 +41,10 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
     , m_player(player), m_backend(backend), m_library(library), m_state(state), m_queue(queue)
     , m_saveTimer(*m_loop)
 {
-    const auto settings = QJsonDocument::fromJson(m_library.setting(QStringLiteral("playback.resumeSettings")).toUtf8()).object();
-    m_savePosition = settings.value(QStringLiteral("savePosition")).toBool(true);
-    m_restoreState = settings.value(QStringLiteral("restorePlaybackState")).toBool(true);
+    const auto parsedSettings = muzaiten::jsonqt::parseJsonObject(m_library.setting(QStringLiteral("playback.resumeSettings")).toUtf8());
+    const auto settings = parsedSettings ? *parsedSettings : muzaiten::native::Json::object();
+    m_savePosition = muzaiten::jsonqt::boolField(settings, "savePosition", true);
+    m_restoreState = muzaiten::jsonqt::boolField(settings, "restorePlaybackState", true);
     const auto alive = m_alive.token();
     m_saveTimer.setSingleShot(true);
     m_saveTimer.setInterval(5000);
@@ -112,9 +111,9 @@ void PlaybackStateKeeper::setResumeSettings(bool savePosition, bool restoreState
     if (m_stopping) return;
     m_savePosition = savePosition;
     m_restoreState = restoreState;
-    const QJsonObject settings{{QStringLiteral("savePosition"), savePosition},
-                               {QStringLiteral("restorePlaybackState"), restoreState}};
-    if (!m_library.setSetting(QStringLiteral("playback.resumeSettings"), QString::fromUtf8(QJsonDocument(settings).toJson(QJsonDocument::Compact))))
+    const muzaiten::native::Json settings = {{"savePosition", savePosition},
+                                             {"restorePlaybackState", restoreState}};
+    if (!m_library.setSetting(QStringLiteral("playback.resumeSettings"), muzaiten::jsonqt::toJsonQString(settings)))
         failed(m_library.lastError());
 }
 
@@ -171,25 +170,28 @@ void PlaybackStateKeeper::save(bool force)
         && listenReached == m_lastListenReached && listenPolicy == m_lastListenPolicy) {
         return;
     }
-    QJsonObject root{{QStringLiteral("queueIndex"), m_resume ? m_resume->index : m_player.queueIndex()},
-                     {QStringLiteral("trackPath"), track},
-                     {QStringLiteral("positionMs"), QString::number(position)},
-                     {QStringLiteral("state"), name}};
+    muzaiten::native::Json root = {
+        {"queueIndex", m_resume ? m_resume->index : m_player.queueIndex()},
+        {"trackPath", muzaiten::jsonqt::jstr(track)},
+        {"positionMs", muzaiten::jsonqt::jstr(QString::number(position))},
+        {"state", muzaiten::jsonqt::jstr(name)},
+    };
     if (listenState) {
-        root.insert(QStringLiteral("listenReached"), listenState->alreadyReached);
+        root["listenReached"] = listenState->alreadyReached;
         if (listenState->policy && listenState->policy->isValid()) {
-            root.insert(QStringLiteral("listenPolicyPercent"), listenState->policy->percent);
-            root.insert(QStringLiteral("listenPolicyMinSecs"), listenState->policy->minSecs);
+            root["listenPolicyPercent"] = listenState->policy->percent;
+            root["listenPolicyMinSecs"] = listenState->policy->minSecs;
         }
     }
     m_queue.scheduleQueueStateSave(true);
-    auto saved = QJsonDocument::fromJson(m_state.setting(QStringLiteral("playback.state")).toUtf8()).object();
-    saved.remove(QStringLiteral("savedAt"));
+    auto parsedSaved = muzaiten::jsonqt::parseJsonObject(m_state.setting(QStringLiteral("playback.state")).toUtf8());
+    auto saved = parsedSaved ? std::move(*parsedSaved) : muzaiten::native::Json::object();
+    saved.erase("savedAt");
     if (saved == root) return;
-    root.insert(QStringLiteral("savedAt"), static_cast<qint64>(
+    root["savedAt"] = static_cast<qint64>(
         std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count()));
-    if (!m_state.setSetting(QStringLiteral("playback.state"), QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)))) {
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    if (!m_state.setSetting(QStringLiteral("playback.state"), muzaiten::jsonqt::toJsonQString(root))) {
         failed(m_state.lastError());
         return;
     }
@@ -205,32 +207,33 @@ void PlaybackStateKeeper::restore()
     if (m_stopping) return;
     m_restored = true;
     if (!m_restoreState) return;
-    const auto root = QJsonDocument::fromJson(m_state.setting(QStringLiteral("playback.state")).toUtf8()).object();
-    const int index = root.value(QStringLiteral("queueIndex")).toInt(-1);
-    const QString path = root.value(QStringLiteral("trackPath")).toString();
-    const QString state = root.value(QStringLiteral("state")).toString();
+    const auto parsedRoot = muzaiten::jsonqt::parseJsonObject(m_state.setting(QStringLiteral("playback.state")).toUtf8());
+    const auto root = parsedRoot ? *parsedRoot : muzaiten::native::Json::object();
+    const int index = muzaiten::jsonqt::intField(root, "queueIndex", -1);
+    const QString path = muzaiten::jsonqt::qstr(root, "trackPath");
+    const QString state = muzaiten::jsonqt::qstr(root, "state");
     if (index < 0 || index >= m_player.queue().size() || path.isEmpty() || m_player.queue().at(index).path != path
         || (state != QStringLiteral("playing") && state != QStringLiteral("paused"))) return;
     const bool playing = state == QStringLiteral("playing") && !m_player.queue().at(index).hasServiceSource();
     std::optional<ListenTracker::ResumeState> listenState;
-    const QJsonValue reachedVal = root.value(QStringLiteral("listenReached"));
+    const auto *reachedVal = muzaiten::native::findField(root, "listenReached");
     int savedPct = 0;
     int savedSecs = 0;
-    const bool hasPolicy = parseStrictIntegralRange(root, QLatin1String("listenPolicyPercent"),
+    const bool hasPolicy = parseStrictIntegralRange(root, "listenPolicyPercent",
                                                     ListenTracker::Policy::kMinPercent,
                                                     ListenTracker::Policy::kMaxPercent, savedPct)
-        && parseStrictIntegralRange(root, QLatin1String("listenPolicyMinSecs"),
+        && parseStrictIntegralRange(root, "listenPolicyMinSecs",
                                     ListenTracker::Policy::kMinSeconds,
                                     ListenTracker::Policy::kMaxSeconds, savedSecs);
-    if (reachedVal.isBool() || hasPolicy) {
+    if ((reachedVal && reachedVal->is_boolean()) || hasPolicy) {
         ListenTracker::ResumeState parsed;
-        parsed.alreadyReached = reachedVal.isBool() && reachedVal.toBool();
+        parsed.alreadyReached = reachedVal && reachedVal->is_boolean() && reachedVal->get<bool>();
         if (hasPolicy) {
             parsed.policy = ListenTracker::Policy{savedPct, savedSecs};
         }
         listenState = parsed;
     }
-    resumeAtWithListenState(index, root.value(QStringLiteral("positionMs")).toString().toLongLong(),
+    resumeAtWithListenState(index, muzaiten::jsonqt::qstr(root, "positionMs").toLongLong(),
                             playing, 250, listenState);
 }
 

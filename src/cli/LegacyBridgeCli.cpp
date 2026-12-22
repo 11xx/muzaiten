@@ -3,13 +3,13 @@
 #include "app/LegacySource.h"
 #include "app/LegacyConversion.h"
 #include "app/StoreGeneration.h"
+#include "core/JsonQt.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "domain/HistoryStore.h"
 #include "native/Crypto.h"
+#include "native/Json.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
 #include "core/ConsoleWriter.h"
 
 #include <csignal>
@@ -59,8 +59,8 @@ int refuse(const StartupStorage::Report &report, bool json)
 {
     if (json) {
         auto result = report.json();
-        result.insert(QStringLiteral("schema"), QStringLiteral("muzaiten-legacy-source/1"));
-        muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(result).toJson(QJsonDocument::Compact) << '\n';
+        result["schema"] = "muzaiten-legacy-source/1";
+        muzaiten::core::ConsoleWriter(stdout) << muzaiten::jsonqt::toJsonBytes(result) << '\n';
     } else {
         muzaiten::core::ConsoleWriter(stderr) << report.summary() << '\n';
     }
@@ -69,6 +69,8 @@ int refuse(const StartupStorage::Report &report, bool json)
 
 int runRelink(const QString &verb, QStringList arguments, bool json, const std::function<bool()> &stopped)
 {
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
     const bool confirm = verb == QLatin1String("relink-confirm");
     const auto digest = confirm && !arguments.isEmpty() ? arguments.takeFirst() : QString();
     const bool includeDiffering = arguments == QStringList{QStringLiteral("--include-differing")};
@@ -93,8 +95,11 @@ int runRelink(const QString &verb, QStringList arguments, bool json, const std::
             case Unopened: code = "Unopened"; break;
             default: break;
             }
-            muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(QJsonObject{{"schema", "muzaiten-legacy-relink/1"},
-                {"code", code}, {"error", message}}).toJson(QJsonDocument::Compact) << '\n';
+            muzaiten::core::ConsoleWriter(stdout) << jsonqt::toJsonBytes(Json{
+                {"schema", "muzaiten-legacy-relink/1"},
+                {"code", code},
+                {"error", error.detail},
+            }) << '\n';
         } else {
             muzaiten::core::ConsoleWriter(stderr) << message << '\n';
         }
@@ -103,25 +108,25 @@ int runRelink(const QString &verb, QStringList arguments, bool json, const std::
 
     muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
-        out << QJsonDocument(*result).toJson(QJsonDocument::Compact) << '\n';
+        out << jsonqt::toJsonBytes(*result) << '\n';
         return 0;
     }
     if (confirm) {
-        out << "Confirmed relinks: " << result->value("confirmed").toInteger() << '\n';
+        out << "Confirmed relinks: " << jsonqt::int64Field(*result, "confirmed") << '\n';
         return 0;
     }
-    const auto summary = result->value("summary").toObject();
-    out << "Eligible pairs: " << summary.value("eligible").toInteger()
-        << ". Already linked: " << summary.value("already_linked").toInteger()
-        << ". Absent or unscanned: " << summary.value("absent_or_unscanned").toInteger()
-        << ". Changed on disk: " << summary.value("disk_changed").toInteger()
-        << ". Differing and excluded: " << summary.value("differing_excluded").toInteger() << ".\n";
-    for (const auto entry : result->value("candidates").toArray()) {
-        const auto row = entry.toObject();
+    const auto summary = jsonqt::fieldObject(*result, "summary");
+    out << "Eligible pairs: " << jsonqt::int64Field(summary, "eligible")
+        << ". Already linked: " << jsonqt::int64Field(summary, "already_linked")
+        << ". Absent or unscanned: " << jsonqt::int64Field(summary, "absent_or_unscanned")
+        << ". Changed on disk: " << jsonqt::int64Field(summary, "disk_changed")
+        << ". Differing and excluded: " << jsonqt::int64Field(summary, "differing_excluded") << ".\n";
+    for (const auto &row : jsonqt::fieldArray(*result, "candidates")) {
         const auto value = [&](const char *key) {
-            const auto field = row.value(QLatin1String(key));
-            if (field.isDouble()) return QString::number(field.toInteger());
-            if (field.isString()) return field.toString();
+            const Json *field = jsonqt::findField(row, key);
+            if (!field) return QStringLiteral("(unknown)");
+            if (field->is_number()) return QString::number(jsonqt::int64Val(*field));
+            if (field->is_string()) return jsonqt::qstrVal(*field);
             return QStringLiteral("(unknown)");
         };
         out << "\n" << value("classification") << "\t" << value("path") << '\n'
@@ -135,12 +140,14 @@ int runRelink(const QString &verb, QStringList arguments, bool json, const std::
             out << "  " << field << '\t' << value(legacy.constData()) << '\t' << value(current.constData()) << '\n';
         }
     }
-    out << "\nReview digest: " << result->value("review_digest").toString() << '\n';
+    out << "\nReview digest: " << jsonqt::qstr(*result, "review_digest") << '\n';
     return 0;
 }
 
 int runReconcileIdentities(const QStringList &arguments, bool json, const std::function<bool()> &stopped)
 {
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
     if (!arguments.isEmpty()) {
         muzaiten::core::ConsoleWriter(stderr) << "Usage: muzaiten [--json] legacy-bridge reconcile-identities\n";
         return 1;
@@ -159,10 +166,11 @@ int runReconcileIdentities(const QStringList &arguments, bool json, const std::f
             case Unopened: code = "Unopened"; break;
             default: break;
             }
-            muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(QJsonObject{
-                {QStringLiteral("schema"), QStringLiteral("muzaiten-legacy-identity-reconcile/1")},
-                {QStringLiteral("code"), QString::fromLatin1(code)},
-                {QStringLiteral("error"), message}}).toJson(QJsonDocument::Compact) << '\n';
+            muzaiten::core::ConsoleWriter(stdout) << jsonqt::toJsonBytes(Json{
+                {"schema", "muzaiten-legacy-identity-reconcile/1"},
+                {"code", code},
+                {"error", error.detail},
+            }) << '\n';
         } else {
             muzaiten::core::ConsoleWriter(stderr) << message << '\n';
         }
@@ -171,14 +179,15 @@ int runReconcileIdentities(const QStringList &arguments, bool json, const std::f
 
     muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
-        const QJsonObject payload{
-            {QStringLiteral("schema"), QStringLiteral("muzaiten-legacy-identity-reconcile/1")},
-            {QStringLiteral("checked"), qint64(result->checked)},
-            {QStringLiteral("matched"), qint64(result->matched)},
-            {QStringLiteral("already_linked"), qint64(result->alreadyLinked)},
-            {QStringLiteral("linked"), qint64(result->linked)},
-            {QStringLiteral("skipped"), qint64(result->skipped)}};
-        out << QJsonDocument(payload).toJson(QJsonDocument::Compact) << '\n';
+        const Json payload{
+            {"schema", "muzaiten-legacy-identity-reconcile/1"},
+            {"checked", static_cast<int64_t>(result->checked)},
+            {"matched", static_cast<int64_t>(result->matched)},
+            {"already_linked", static_cast<int64_t>(result->alreadyLinked)},
+            {"linked", static_cast<int64_t>(result->linked)},
+            {"skipped", static_cast<int64_t>(result->skipped)},
+        };
+        out << jsonqt::toJsonBytes(payload) << '\n';
         return 0;
     }
     out << "Reconciled legacy identities: checked " << result->checked
@@ -255,7 +264,7 @@ int runLegacyBridge(QStringList arguments, bool json)
             if (!facts)
                 return refuse({{{verb, {}, QString::fromStdString(facts.error().detail), true}},
                     QStringLiteral("legacy-source")}, json);
-            muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(*facts).toJson(json ? QJsonDocument::Compact : QJsonDocument::Indented) << '\n';
+            muzaiten::core::ConsoleWriter(stdout) << muzaiten::jsonqt::toJsonBytes(*facts, json ? -1 : 4) << '\n';
             return 0;
         }
         if (generation.selectedHistory()) {
@@ -306,7 +315,7 @@ int runLegacyBridge(QStringList arguments, bool json)
             options.retainOwners = action.has_value();
             const auto source = LegacySource::capture(generation, options);
             if (action != LegacyCutover::Rollback &&
-                source->preview().value("source_digest").toString() != (resumedDigest.isEmpty() ? digest : resumedDigest))
+                muzaiten::jsonqt::qstr(source->preview(), "source_digest") != (resumedDigest.isEmpty() ? digest : resumedDigest))
                 return abort(QStringLiteral("Legacy source cut changed. Inspect it again and review the current source."));
             const LegacyPreparation command{directory, operation.toStdString(),
                 source->originIdentity().toStdString(), digest.toStdString(), media.toStdString(), profile};
@@ -354,27 +363,29 @@ int runLegacyBridge(QStringList arguments, bool json)
                         LegacySource::visitPlaylistMatches(*source, command, options, origin, sourceGeneration, visit);
                     }, options.stopped);
             if (!prepared) return abort(QString::fromStdString(prepared.error().detail));
-            muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(*prepared).toJson(json ? QJsonDocument::Compact : QJsonDocument::Indented)
+            muzaiten::core::ConsoleWriter(stdout) << muzaiten::jsonqt::toJsonBytes(*prepared, json ? -1 : 4)
                 << '\n';
             return 0;
         }
         const auto source = LegacySource::capture(generation, options);
         const auto &preview = source->preview();
+        namespace jsonqt = muzaiten::jsonqt;
         muzaiten::core::ConsoleWriter out(stdout);
         if (json) {
-            out << QJsonDocument(preview).toJson(QJsonDocument::Compact) << '\n';
+            out << jsonqt::toJsonBytes(preview) << '\n';
         } else {
-            out << "Legacy source is eligible for inspection (" << preview.value(QStringLiteral("copy_bytes")).toInteger()
+            out << "Legacy source is eligible for inspection (" << jsonqt::int64Field(preview, "copy_bytes")
                 << " bytes copied).\n";
-            const auto versions = preview.value(QStringLiteral("stores")).toObject();
-            const auto counts = preview.value(QStringLiteral("rows")).toObject();
-            for (auto it = versions.constBegin(); it != versions.constEnd(); ++it) {
-                out << it.key() << " schema " << it.value().toInt() << '\n';
-                const auto rows = counts.value(it.key()).toObject();
-                for (auto row = rows.constBegin(); row != rows.constEnd(); ++row)
-                    out << "  " << row.key() << ": " << row.value().toInteger() << '\n';
+            const auto versions = jsonqt::fieldObject(preview, "stores");
+            const auto counts = jsonqt::fieldObject(preview, "rows");
+            for (auto it = versions.begin(); it != versions.end(); ++it) {
+                const QString key = QString::fromStdString(it.key());
+                out << key << " schema " << jsonqt::intVal(it.value()) << '\n';
+                const auto rows = jsonqt::fieldObject(counts, it.key());
+                for (auto row = rows.begin(); row != rows.end(); ++row)
+                    out << "  " << QString::fromStdString(row.key()) << ": " << jsonqt::int64Val(row.value()) << '\n';
             }
-            out << preview.value(QStringLiteral("mpd")).toString() << '\n';
+            out << jsonqt::qstr(preview, "mpd") << '\n';
         }
         return 0;
     } catch (const StartupStorage::Failure &failure) {

@@ -1,9 +1,8 @@
 #pragma once
 
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "core/Track.h"
-
-#include <QJsonObject>
 
 namespace TrackJson {
 
@@ -43,20 +42,20 @@ inline QString publicPath(const QString &path)
     return path;
 }
 
-inline QJsonObject portable(const Track &track)
+inline muzaiten::native::Json portable(const Track &track)
 {
-    QJsonObject keys;
-    const auto put = [&](const QString &key, const QString &value) {
-        if (!value.isEmpty()) keys.insert(key, value);
+    muzaiten::native::Json keys = muzaiten::native::Json::object();
+    const auto put = [&](std::string_view key, const QString &value) {
+        if (!value.isEmpty()) keys[std::string(key)] = muzaiten::jsonqt::jstr(value);
     };
-    put(QStringLiteral("occurrence_id"), track.queueOccurrenceId);
-    if (track.localFile) put(QStringLiteral("file_id"), track.localFile->id);
+    put("occurrence_id", track.queueOccurrenceId);
+    if (track.localFile) put("file_id", track.localFile->id);
     if (track.localCatalogue) {
         const auto &identity = *track.localCatalogue;
-        put(QStringLiteral("recording_id"), identity.recording);
-        put(QStringLiteral("canonical_recording_id"), identity.canonicalRecording);
-        put(QStringLiteral("release_id"), identity.release);
-        put(QStringLiteral("slot_id"), identity.slot);
+        put("recording_id", identity.recording);
+        put("canonical_recording_id", identity.canonicalRecording);
+        put("release_id", identity.release);
+        put("slot_id", identity.slot);
     }
     return keys;
 }

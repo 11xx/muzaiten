@@ -1,4 +1,5 @@
 #include "runtime/ScanService.h"
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
@@ -8,7 +9,6 @@
 #include "scanner/ScanPipeline.h"
 #include <algorithm>
 #include <filesystem>
-#include <QJsonDocument>
 #include <utility>
 
 namespace {
@@ -492,27 +492,25 @@ std::vector<std::string> ScanService::excludedDirectories(const SettingsStore &s
     if (raw.isEmpty()) {
         return muzaiten::scanner::defaultExcludedDirectories();
     }
-    QJsonParseError err{};
-    const QJsonDocument doc = QJsonDocument::fromJson(raw.toUtf8(), &err);
-    if (err.error != QJsonParseError::NoError || !doc.isArray()) {
+    const auto parsedArr = muzaiten::jsonqt::parseJsonArray(raw.toUtf8());
+    if (!parsedArr) {
         return muzaiten::scanner::defaultExcludedDirectories();
     }
     std::vector<std::string> parsed;
-    const QJsonArray arr = doc.array();
-    parsed.reserve(static_cast<std::size_t>(arr.size()));
-    for (const QJsonValue &val : arr) {
-        if (val.isString()) {
-            parsed.push_back(val.toString().toUtf8().toStdString());
+    parsed.reserve(parsedArr->size());
+    for (const auto &val : *parsedArr) {
+        if (val.is_string()) {
+            parsed.push_back(val.get<std::string>());
         }
     }
     return muzaiten::scanner::normalizeExcludedDirectories(parsed);
 }
 
-QJsonArray ScanService::excludedDirectoriesJson(const SettingsStore &settings)
+muzaiten::native::Json ScanService::excludedDirectoriesJson(const SettingsStore &settings)
 {
-    QJsonArray out;
+    muzaiten::native::Json out = muzaiten::native::Json::array();
     for (const std::string &pattern : excludedDirectories(settings)) {
-        out.append(QString::fromUtf8(pattern.data(), static_cast<qsizetype>(pattern.size())));
+        out.push_back(pattern);
     }
     return out;
 }
@@ -521,11 +519,11 @@ void ScanService::saveExcludedDirectories(SettingsStore &settings, const std::ve
                                           Database *library)
 {
     const auto normalized = muzaiten::scanner::normalizeExcludedDirectories(patterns);
-    QJsonArray arr;
+    muzaiten::native::Json arr = muzaiten::native::Json::array();
     for (const std::string &pattern : normalized) {
-        arr.append(QString::fromUtf8(pattern.data(), static_cast<qsizetype>(pattern.size())));
+        arr.push_back(pattern);
     }
-    const QString json = QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+    const QString json = muzaiten::jsonqt::toJsonQString(arr);
     settings.setSetting(QStringLiteral("scan.excludedDirectories"), json);
     if (library != nullptr) {
         library->setSetting(QStringLiteral("scan.excludedDirectories"), json);

@@ -2,9 +2,9 @@
 
 #include "domain/CheckpointSurvivor.h"
 #include "domain/CheckpointSurvivorJson.h"
+#include "native/Json.h"
 
 #include <QByteArray>
-#include <QJsonDocument>
 #include <QString>
 
 #include <algorithm>
@@ -154,6 +154,6 @@ int runCheckpointSurvivor(const QStringList &args, const fs::path &checkpointDir
     if (stopped()) return survivorError({CoreErrorCode::Cancelled, "Survivor inspection cancelled"});
 
     const auto output = checkpointSurvivorReportJson(*result);
-    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    std::printf("%s\n", muzaiten::native::dumpJsonSafe(output).c_str());
     return 0;
 }

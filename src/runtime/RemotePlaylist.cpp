@@ -1,4 +1,5 @@
 #include "runtime/RemotePlaylist.h"
+#include "core/JsonQt.h"
 
 #include <QHash>
 #include <QSet>
@@ -6,18 +7,20 @@
 
 namespace RemotePlaylist {
 using namespace Qt::StringLiterals;
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 
 static Row rowOf(const ExtensionPlaylistItem &entry)
 {
     return {entry.item, entry.occurrenceKey, entry.track.title, entry.addedAtMs};
 }
 
-QJsonArray editableTargets(const ExtensionPlaylistList &list, const QString &only)
+Json editableTargets(const ExtensionPlaylistList &list, const QString &only)
 {
-    QJsonArray result;
+    Json result = Json::array();
     for (const auto &row : list.playlists) {
         if (row.editable && (only.isEmpty() || only == row.id))
-            result.append(QJsonObject{{u"id"_s, row.id}, {u"title"_s, row.title}, {u"track_count"_s, row.itemCount}});
+            result.push_back(Json{{"id", jsonqt::jstr(row.id)}, {"title", jsonqt::jstr(row.title)}, {"track_count", row.itemCount}});
     }
     return result;
 }
@@ -50,10 +53,10 @@ bool Plan::switchOnly() const { return mode == u"switch-manual"; }
 
 bool Plan::isCreate() const { return mode == u"create"; }
 
-bool Plan::confirmed(const QJsonObject &args) const
+bool Plan::confirmed(const Json &args) const
 {
-    return error.isEmpty() && !ops.isEmpty() && args.value(u"confirmed"_s).toBool()
-        && (!readded || args.value(u"confirm_readd"_s).toBool());
+    return error.isEmpty() && !ops.isEmpty() && jsonqt::boolField(args, "confirmed", false)
+        && (!readded || jsonqt::boolField(args, "confirm_readd", false));
 }
 
 static bool offersManual(const ExtensionPlaylistDetail &before)
@@ -61,7 +64,7 @@ static bool offersManual(const ExtensionPlaylistDetail &before)
     return before.ordering != u"manual" && before.availableOrderings.contains(u"manual"_s);
 }
 
-QJsonObject Plan::createPreview(int skipped) const
+Json Plan::createPreview(int skipped) const
 {
     QString summary;
     if (added == 0) summary = u"Create an empty playlist \"%1\" on the service."_s.arg(newTitle);
@@ -70,22 +73,22 @@ QJsonObject Plan::createPreview(int skipped) const
     QString warning;
     if (skipped == 1) warning = u"1 track is local or from another account and will be skipped."_s;
     else if (skipped > 1) warning = u"%1 tracks are local or from another account and will be skipped."_s.arg(skipped);
-    QJsonArray items;
+    Json items = Json::array();
     for (const auto &row : expected) {
-        items.append(QJsonObject{{u"item"_s, row.item}, {u"title"_s, row.title.isEmpty() ? row.item : row.title}});
+        items.push_back(Json{{"item", jsonqt::jstr(row.item)}, {"title", jsonqt::jstr(row.title.isEmpty() ? row.item : row.title)}});
     }
-    return {{u"create"_s, true}, {u"remote_playlist"_s, QString{}}, {u"title"_s, newTitle},
-            {u"new_title"_s, newTitle}, {u"description"_s, description},
-            {u"remote_revision"_s, QString{}}, {u"ordering"_s, QString{}}, {u"mode"_s, u"create"_s},
-            {u"added"_s, added}, {u"add_count"_s, added}, {u"moved"_s, 0}, {u"readded"_s, 0},
-            {u"removed"_s, 0}, {u"skipped"_s, skipped}, {u"skipped_count"_s, skipped},
-            {u"items"_s, items}, {u"can_commit"_s, !ops.isEmpty() && error.isEmpty()},
-            {u"can_sync"_s, false}, {u"can_readd"_s, false}, {u"can_switch_manual"_s, false},
-            {u"can_manual"_s, false}, {u"summary"_s, summary}, {u"warning"_s, warning},
-            {u"affected"_s, QJsonArray{}}, {u"confirmation_required"_s, false}};
+    return Json{{"create", true}, {"remote_playlist", ""}, {"title", jsonqt::jstr(newTitle)},
+            {"new_title", jsonqt::jstr(newTitle)}, {"description", jsonqt::jstr(description)},
+            {"remote_revision", ""}, {"ordering", ""}, {"mode", "create"},
+            {"added", added}, {"add_count", added}, {"moved", 0}, {"readded", 0},
+            {"removed", 0}, {"skipped", skipped}, {"skipped_count", skipped},
+            {"items", std::move(items)}, {"can_commit", !ops.isEmpty() && error.isEmpty()},
+            {"can_sync", false}, {"can_readd", false}, {"can_switch_manual", false},
+            {"can_manual", false}, {"summary", jsonqt::jstr(summary)}, {"warning", jsonqt::jstr(warning)},
+            {"affected", Json::array()}, {"confirmation_required", false}};
 }
 
-QJsonObject Plan::preview(const ExtensionPlaylistDetail &before) const
+Json Plan::preview(const ExtensionPlaylistDetail &before) const
 {
     if (isCreate()) return createPreview();
     QString summary;
@@ -139,15 +142,16 @@ QJsonObject Plan::preview(const ExtensionPlaylistDetail &before) const
         if (partialSource)
             warning = u"Partial local read: removals require a complete local read."_s;
     }
-    return {{u"remote_playlist"_s, before.playlistId}, {u"title"_s, before.title},
-            {u"remote_revision"_s, before.revision}, {u"ordering"_s, before.ordering}, {u"mode"_s, mode},
-            {u"added"_s, added}, {u"moved"_s, moved}, {u"readded"_s, readded},
-            {u"removed"_s, removed}, {u"new_title"_s, newTitle}, {u"partial_source"_s, partialSource},
-            {u"can_commit"_s, !ops.isEmpty() && error.isEmpty()}, {u"can_sync"_s, true},
-            {u"can_readd"_s, before.ordering == u"newest-first"},
-            {u"can_switch_manual"_s, offersManual(before)}, {u"can_manual"_s, before.ordering == u"manual"},
-            {u"summary"_s, summary}, {u"warning"_s, warning}, {u"affected"_s, affected},
-            {u"confirmation_required"_s, readded > 0}};
+    return Json{{"remote_playlist", jsonqt::jstr(before.playlistId)}, {"title", jsonqt::jstr(before.title)},
+            {"remote_revision", jsonqt::jstr(before.revision)}, {"ordering", jsonqt::jstr(before.ordering)},
+            {"mode", jsonqt::jstr(mode)},
+            {"added", added}, {"moved", moved}, {"readded", readded},
+            {"removed", removed}, {"new_title", jsonqt::jstr(newTitle)}, {"partial_source", partialSource},
+            {"can_commit", !ops.isEmpty() && error.isEmpty()}, {"can_sync", true},
+            {"can_readd", before.ordering == u"newest-first"},
+            {"can_switch_manual", offersManual(before)}, {"can_manual", before.ordering == u"manual"},
+            {"summary", jsonqt::jstr(summary)}, {"warning", jsonqt::jstr(warning)}, {"affected", affected},
+            {"confirmation_required", readded > 0}};
 }
 
 static bool editable(const ExtensionPlaylistDetail &before)
@@ -163,31 +167,34 @@ static Plan refuse(const QString &error)
     return invalid;
 }
 
-Plan planSelected(const ExtensionPlaylistDetail &before, const QJsonObject &basis,
-                  const QJsonObject &projection, const QJsonArray &hunkIds)
+Plan planSelected(const ExtensionPlaylistDetail &before, const Json &basis,
+                  const Json &projection, const Json &hunkIds)
 {
     const auto mismatch = u"The complete saved playlist must match the service. Refresh and review again."_s;
     const auto invalid = u"Choose exact removals or a rename. Review additions and moves separately."_s;
-    const auto items = basis[u"items"_s].toArray();
-    const auto total = basis[u"total_count"_s];
-    if (!editable(before) || !basis[u"complete"_s].toBool() || basis[u"independent"_s].toBool()
-        || basis[u"collection_kind"_s] != u"finite"_s || basis[u"key"_s] != before.playlistId
-        || basis[u"title"_s] != before.title || basis[u"ordering"_s] != before.ordering
-        || (basis.contains(u"provider_revision"_s) && basis[u"provider_revision"_s] != before.revision)
-        || !basis[u"items"_s].isArray() || items.size() != before.items.size()
-        || basis[u"count"_s].toInteger(-1) != items.size() || (!total.isNull() && total.toInteger(-1) != items.size())
-        || basis[u"revision"_s].toString().isEmpty() || basis[u"service"_s].toString().isEmpty()
-        || !projection[u"complete"_s].toBool() || projection[u"stale"_s].toBool(true))
+    const Json *itemsPtr = jsonqt::findField(basis, "items");
+    const Json *total = jsonqt::findField(basis, "total_count");
+    if (!editable(before) || !jsonqt::boolField(basis, "complete", false) || jsonqt::boolField(basis, "independent", false)
+        || jsonqt::qstr(basis, "collection_kind") != u"finite"_s || jsonqt::qstr(basis, "key") != before.playlistId
+        || jsonqt::qstr(basis, "title") != before.title || jsonqt::qstr(basis, "ordering") != before.ordering
+        || (jsonqt::hasField(basis, "provider_revision") && jsonqt::qstr(basis, "provider_revision") != before.revision)
+        || !itemsPtr || !itemsPtr->is_array() || static_cast<qsizetype>(itemsPtr->size()) != before.items.size()
+        || jsonqt::int64Field(basis, "count", -1) != static_cast<qint64>(itemsPtr->size())
+        || (total && !total->is_null() && jsonqt::int64Val(*total, -1) != static_cast<qint64>(itemsPtr->size()))
+        || jsonqt::qstr(basis, "revision").isEmpty() || jsonqt::qstr(basis, "service").isEmpty()
+        || !jsonqt::boolField(projection, "complete", false) || jsonqt::boolField(projection, "stale", true))
         return refuse(mismatch);
-    for (const auto &field : {u"id"_s, u"revision"_s, u"extension"_s, u"account"_s, u"generation"_s,
-                              u"service"_s, u"key"_s, u"ordering"_s, u"collection_kind"_s})
-        if (basis[field] != projection[field]) return refuse(mismatch);
+    const Json &items = *itemsPtr;
+    for (std::string_view field : {"id", "revision", "extension", "account", "generation",
+                                   "service", "key", "ordering", "collection_kind"})
+        if (jsonqt::fieldValue(basis, field) != jsonqt::fieldValue(projection, field)) return refuse(mismatch);
 
     // Only named removal hunks authorize deletion. The projection is an
     // independent check of the entire result, including unplayed entries.
     QSet<int> selected, removed;
+    if (!hunkIds.is_array()) return refuse(invalid);
     for (const auto &v : hunkIds) {
-        const int id = v.toInt(-1);
+        const int id = jsonqt::intVal(v, -1);
         if (id <= 0 || selected.contains(id)) return refuse(invalid);
         selected.insert(id);
     }
@@ -195,47 +202,51 @@ Plan planSelected(const ExtensionPlaylistDetail &before, const QJsonObject &basi
     Plan result;
     result.mode = u"selected"_s;
     QSet<int> seen;
-    for (const auto &v : projection[u"hunks"_s].toArray()) {
-        const auto h = v.toObject();
-        const int id = h[u"id"_s].toInt(-1);
+    for (const auto &h : jsonqt::fieldArray(projection, "hunks")) {
+        if (!h.is_object()) continue;
+        const int id = jsonqt::intField(h, "id", -1);
         if (!selected.contains(id)) continue;
-        if (seen.contains(id) || h[u"recommendation"_s].toBool()) return refuse(invalid);
+        if (seen.contains(id) || jsonqt::boolField(h, "recommendation", false)) return refuse(invalid);
         seen.insert(id);
-        if (h[u"kind"_s] == u"rename"_s) {
-            const auto title = h[u"title"_s].toString();
+        const QString kind = jsonqt::qstr(h, "kind");
+        if (kind == u"rename"_s) {
+            const auto title = jsonqt::qstr(h, "title");
             if (!result.newTitle.isEmpty() || title.trimmed().isEmpty() || title == before.title
                 || title.contains(QChar::Null)) return refuse(invalid);
             result.newTitle = title;
-        } else if (h[u"kind"_s] == u"remove"_s) {
-            const int index = h[u"from"_s].toInt(-1);
-            if (index < 0 || index >= items.size() || removed.contains(index) || h[u"to"_s].toInt(0) != -1
-                || h[u"occurrence_id"_s] != items[index].toObject()[u"occurrence_id"_s]) return refuse(invalid);
+        } else if (kind == u"remove"_s) {
+            const int index = jsonqt::intField(h, "from", -1);
+            if (index < 0 || index >= static_cast<int>(items.size()) || removed.contains(index)
+                || jsonqt::intField(h, "to", 0) != -1
+                || jsonqt::fieldValue(h, "occurrence_id") != jsonqt::fieldValue(items[static_cast<size_t>(index)], "occurrence_id"))
+                return refuse(invalid);
             removed.insert(index);
         } else return refuse(invalid);
     }
-    if (seen != selected || projection[u"title"_s] != (result.newTitle.isEmpty() ? before.title : result.newTitle))
+    if (seen != selected || jsonqt::qstr(projection, "title") != (result.newTitle.isEmpty() ? before.title : result.newTitle))
         return refuse(invalid);
 
     QSet<QString> ids;
-    QJsonArray retained;
-    for (int i = 0; i < items.size(); ++i) {
-        const auto local = items[i].toObject();
-        const auto id = local[u"occurrence_id"_s].toString();
-        const auto ref = (local.contains(u"listing"_s) ? local[u"listing"_s] : local[u"source"_s]).toObject();
+    Json retained = Json::array();
+    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+        const auto &local = items[static_cast<size_t>(i)];
+        const auto id = jsonqt::qstr(local, "occurrence_id");
+        const auto ref = jsonqt::hasField(local, "listing") ? jsonqt::fieldObject(local, "listing") : jsonqt::fieldObject(local, "source");
         auto row = rowOf(before.items[i]);
-        if (id.trimmed().isEmpty() || ids.contains(id) || ref[u"service"_s] != basis[u"service"_s]
-            || (local.contains(u"source_extension"_s) && local[u"source_extension"_s] != basis[u"extension"_s])
-            || (local.contains(u"source_account"_s) && local[u"source_account"_s] != basis[u"account"_s])
-            || (local.contains(u"source_generation"_s) && local[u"source_generation"_s] != basis[u"generation"_s])
-            || ref[u"key"_s] != row.item || local[u"occurrence_key"_s] != row.key) return refuse(mismatch);
+        if (id.trimmed().isEmpty() || ids.contains(id)
+            || jsonqt::fieldValue(ref, "service") != jsonqt::fieldValue(basis, "service")
+            || (jsonqt::hasField(local, "source_extension") && jsonqt::fieldValue(local, "source_extension") != jsonqt::fieldValue(basis, "extension"))
+            || (jsonqt::hasField(local, "source_account") && jsonqt::fieldValue(local, "source_account") != jsonqt::fieldValue(basis, "account"))
+            || (jsonqt::hasField(local, "source_generation") && jsonqt::fieldValue(local, "source_generation") != jsonqt::fieldValue(basis, "generation"))
+            || jsonqt::qstr(ref, "key") != row.item || jsonqt::qstr(local, "occurrence_key") != row.key) return refuse(mismatch);
         ids.insert(id);
-        if (local.contains(u"added_at_ms"_s)) {
-            const auto date = local[u"added_at_ms"_s].toInteger();
+        if (jsonqt::hasField(local, "added_at_ms")) {
+            const auto date = jsonqt::int64Field(local, "added_at_ms", 0);
             if (date <= 0 || (row.addedAtMs && row.addedAtMs != date)) return refuse(mismatch);
             row.addedAtMs = date;
         }
         if (!removed.contains(i)) {
-            retained.append(local);
+            retained.push_back(local);
             result.expected.append(row);
             continue;
         }
@@ -244,12 +255,14 @@ Plan planSelected(const ExtensionPlaylistDetail &before, const QJsonObject &basi
         op.item = row.item;
         op.occurrenceKey = row.key;
         ++result.removed;
-        QJsonObject affected{{u"item"_s, row.item}, {u"title"_s, row.title.isEmpty() ? row.item : row.title},
-                             {u"position"_s, i + 1}, {u"occurrence_key"_s, row.key}};
-        if (row.addedAtMs) affected.insert(u"added_at_ms"_s, *row.addedAtMs);
-        result.affected.append(affected);
+        Json affected = {{"item", jsonqt::jstr(row.item)},
+                         {"title", jsonqt::jstr(row.title.isEmpty() ? row.item : row.title)},
+                         {"position", i + 1}, {"occurrence_key", jsonqt::jstr(row.key)}};
+        if (row.addedAtMs) affected["added_at_ms"] = *row.addedAtMs;
+        result.affected.push_back(std::move(affected));
     }
-    if (projection[u"items"_s] != retained || projection[u"count"_s].toInteger(-1) != retained.size())
+    if (jsonqt::fieldArray(projection, "items") != retained
+        || jsonqt::int64Field(projection, "count", -1) != static_cast<qint64>(retained.size()))
         return refuse(invalid);
     if (!result.newTitle.isEmpty()) {
         auto &op = result.ops.emplaceBack();
@@ -361,9 +374,10 @@ Plan plan(const ExtensionPlaylistDetail &before, const QVector<Row> &desired, co
         op.item = row.item;
         op.occurrenceKey = row.key;
         result.ops.append(op);
-        QJsonObject affected{{u"item"_s, row.item}, {u"title"_s, row.title.isEmpty() ? row.item : row.title}};
-        if (row.addedAtMs) affected.insert(u"added_at_ms"_s, *row.addedAtMs);
-        result.affected.append(affected);
+        Json affected = {{"item", jsonqt::jstr(row.item)},
+                         {"title", jsonqt::jstr(row.title.isEmpty() ? row.item : row.title)}};
+        if (row.addedAtMs) affected["added_at_ms"] = *row.addedAtMs;
+        result.affected.push_back(std::move(affected));
         result.expected[i].key.clear();
         ++result.readded;
     }
@@ -460,11 +474,12 @@ Plan planSync(const ExtensionPlaylistDetail &before, const QVector<Row> &desired
         op.item = existing[j].item;
         op.occurrenceKey = existing[j].key;
         ++result.removed;
-        QJsonObject affected{{u"item"_s, existing[j].item},
-                             {u"title"_s, existing[j].title.isEmpty() ? existing[j].item : existing[j].title},
-                             {u"position"_s, j + 1}, {u"occurrence_key"_s, existing[j].key}};
-        if (existing[j].addedAtMs) affected.insert(u"added_at_ms"_s, *existing[j].addedAtMs);
-        result.affected.append(affected);
+        Json affected = {{"item", jsonqt::jstr(existing[j].item)},
+                         {"title", jsonqt::jstr(existing[j].title.isEmpty() ? existing[j].item : existing[j].title)},
+                         {"position", static_cast<qint64>(j + 1)},
+                         {"occurrence_key", jsonqt::jstr(existing[j].key)}};
+        if (existing[j].addedAtMs) affected["added_at_ms"] = *existing[j].addedAtMs;
+        result.affected.push_back(std::move(affected));
     }
 
     QVector<Row> desiredSurvivors;

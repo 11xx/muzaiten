@@ -1,15 +1,15 @@
 #pragma once
 
 #include "extensions/ExtensionTypes.h"
+#include "native/Json.h"
 #include "player/MediaResolver.h"
 
-#include <QJsonObject>
 #include <functional>
 #include <optional>
 
 struct ExtensionMediaHooks {
-    using Request = std::function<Async::RequestId(QString, QString, QJsonObject,
-                                                   std::function<void(Async::Result<QJsonObject>)>, quint64)>;
+    using Request = std::function<Async::RequestId(QString, QString, muzaiten::native::Json,
+                                                   std::function<void(Async::Result<muzaiten::native::Json>)>, quint64)>;
     Request request;
     std::function<std::shared_ptr<const ServiceRoutingTable>()> serviceRouting;
     std::function<ServiceRouteResult(const Track &, ServiceRoutingTable::TrackUse)> routeTrack;

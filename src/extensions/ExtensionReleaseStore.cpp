@@ -1,4 +1,5 @@
 #include "extensions/ExtensionReleaseStore.h"
+#include "core/JsonQt.h"
 #include "extensions/ExtensionReleaseWorkerEmbed.h"
 #include "core/Version.h"
 #include "native/EventLoop.h"
@@ -8,8 +9,6 @@
 #include "native/ThreadPool.h"
 
 #include <QHash>
-#include <QJsonArray>
-#include <QJsonDocument>
 #include <QSet>
 #include <algorithm>
 #include <array>
@@ -309,10 +308,9 @@ ExtensionReleaseStore::ExtensionReleaseStore(QString root) : m_root(std::move(ro
         if (!std::filesystem::exists(activePath, existsEc) || existsEc) continue;
         const auto content = muzaiten::native::readFileText(activePath, 256 * 1024);
         if (content) {
-            const auto record = QJsonDocument::fromJson(
-                QByteArray(content->data(), static_cast<qsizetype>(content->size()))).object();
-            if (!manifest(id, record).isEmpty()) {
-                m_records.insert(id, record);
+            const auto parsed = muzaiten::native::parseJson(*content);
+            if (parsed && parsed->is_object() && !manifest(id, *parsed).isEmpty()) {
+                m_records[muzaiten::jsonqt::jstr(id)] = *parsed;
                 continue;
             }
         }
@@ -320,9 +318,9 @@ ExtensionReleaseStore::ExtensionReleaseStore(QString root) : m_root(std::move(ro
     }
 }
 
-QString ExtensionReleaseStore::manifestInRoot(const QString &root, const QString &id, const QJsonObject &record)
+QString ExtensionReleaseStore::manifestInRoot(const QString &root, const QString &id, const muzaiten::native::Json &record)
 {
-    const auto directory = record.value("directory").toString();
+    const auto directory = muzaiten::jsonqt::qstr(record, "directory");
     if (root.isEmpty() || !isValidIdentifier(id) || !isValidVersionDir(directory))
         return {};
     const auto fsPath = std::filesystem::path(root.toStdString())
@@ -332,18 +330,20 @@ QString ExtensionReleaseStore::manifestInRoot(const QString &root, const QString
     return QString::fromStdString(expected);
 }
 
-QString ExtensionReleaseStore::manifest(const QString &id, const QJsonObject &record) const
+QString ExtensionReleaseStore::manifest(const QString &id, const muzaiten::native::Json &record) const
 {
     return manifestInRoot(m_root, id, record);
 }
 
-bool ExtensionReleaseStore::verifyManagedFiles(const QString &id, const QJsonObject &record) const
+bool ExtensionReleaseStore::verifyManagedFiles(const QString &id, const muzaiten::native::Json &record) const
 {
     return verifyManagedFilesInRoot(m_root, id, record);
 }
 
-bool ExtensionReleaseStore::verifyManagedFilesInRoot(const QString &root, const QString &id, const QJsonObject &record)
+bool ExtensionReleaseStore::verifyManagedFilesInRoot(const QString &root, const QString &id, const muzaiten::native::Json &record)
 {
+    namespace jsonqt = muzaiten::jsonqt;
+    using muzaiten::native::Json;
     constexpr qint64 metaLimit = 256LL << 10;
     constexpr qint64 entryLimit = 32LL << 20;
     constexpr int fileLimit = 256;
@@ -353,7 +353,7 @@ bool ExtensionReleaseStore::verifyManagedFilesInRoot(const QString &root, const 
     const auto versionDirFs = std::filesystem::path(manifestPath.toStdString()).parent_path();
     if (canonicalString(versionDirFs) != versionDirFs.string()) return false;
 
-    const QString expectedMetaDigest = record.value(u"installed_digest"_s).toString();
+    const QString expectedMetaDigest = jsonqt::qstr(record, "installed_digest");
     if (!isLowerHex64(expectedMetaDigest)) return false;
 
     ScopedFd versionDir(::open(versionDirFs.c_str(),
@@ -374,27 +374,27 @@ bool ExtensionReleaseStore::verifyManagedFilesInRoot(const QString &root, const 
         != expectedMetaDigest.toLatin1())
         return false;
 
-    QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(metaBytes, &parseError);
-    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return false;
-    const QJsonObject meta = doc.object();
-    const QString expectedVersion = record.value(u"version"_s).toString();
-    if (meta.value(u"format"_s).toString() != u"muzaiten-release/1"_s || meta.value(u"id"_s).toString() != id
-        || (!expectedVersion.isEmpty() && meta.value(u"version"_s).toString() != expectedVersion))
+    const auto parsedMeta = jsonqt::parseJsonObject(metaBytes);
+    if (!parsedMeta) return false;
+    const Json &meta = *parsedMeta;
+    const QString expectedVersion = jsonqt::qstr(record, "version");
+    if (muzaiten::native::getString(meta, "format") != "muzaiten-release/1" || jsonqt::qstr(meta, "id") != id
+        || (!expectedVersion.isEmpty() && jsonqt::qstr(meta, "version") != expectedVersion))
         return false;
 
-    const QJsonValue filesValue = meta.value(u"files"_s);
-    if (!filesValue.isObject()) return false;
-    const QJsonObject files = filesValue.toObject();
-    if (files.isEmpty() || files.size() > fileLimit || !files.contains(id + u".extension.json"_s))
+    const Json *filesPtr = muzaiten::native::getObject(meta, "files");
+    if (filesPtr == nullptr) return false;
+    const Json &files = *filesPtr;
+    if (files.empty() || static_cast<int>(files.size()) > fileLimit
+        || !files.contains(jsonqt::jstr(id + u".extension.json"_s)))
         return false;
 
     QSet<QString> expectedFiles;
     QSet<QString> expectedDirs{u".release"_s};
-    for (auto it = files.constBegin(); it != files.constEnd(); ++it) {
-        const QString relPath = it.key();
-        if (!validSafeRelativePath(relPath) || !it.value().isString()) return false;
-        const QString expectedDigest = it.value().toString();
+    for (auto it = files.begin(); it != files.end(); ++it) {
+        const QString relPath = QString::fromStdString(it.key());
+        if (!validSafeRelativePath(relPath) || !it.value().is_string()) return false;
+        const QString expectedDigest = jsonqt::qstrVal(it.value());
         if (!isLowerHex64(expectedDigest)) return false;
         expectedFiles.insert(relPath);
 
@@ -429,8 +429,9 @@ bool ExtensionReleaseStore::verifyManagedFilesInRoot(const QString &root, const 
 QStringList ExtensionReleaseStore::directories() const
 {
     QStringList result;
+    if (!m_records.is_object()) return result;
     for (auto it = m_records.begin(); it != m_records.end(); ++it) {
-        const auto path = manifest(it.key(), it.value().toObject());
+        const auto path = manifest(QString::fromStdString(it.key()), it.value());
         if (!path.isEmpty()) {
             result.append(QString::fromStdString(std::filesystem::path(path.toStdString()).parent_path().string()));
         }
@@ -438,36 +439,36 @@ QStringList ExtensionReleaseStore::directories() const
     return result;
 }
 
-bool ExtensionReleaseStore::save(const QString &id, const QJsonObject &record)
+bool ExtensionReleaseStore::save(const QString &id, const muzaiten::native::Json &record)
 {
+    namespace jsonqt = muzaiten::jsonqt;
+    using muzaiten::native::Json;
     if (manifest(id, record).isEmpty()) return false;
-    const auto prior = m_records.value(id).toObject();
-    const auto extDir = std::filesystem::path(m_root.toStdString()) / id.toStdString();
+    const std::string idKey = jsonqt::jstr(id);
+    const Json prior = jsonqt::fieldObject(m_records, idKey);
+    const auto extDir = std::filesystem::path(m_root.toStdString()) / idKey;
     const auto activeFs = extDir / "active.json";
     muzaiten::native::LockFile writer(extDir / "release.lock");
     writer.setStaleLockTimeMs(0);
     if (!writer.tryLock()) return false;
     std::error_code existsEc;
     if (std::filesystem::exists(activeFs, existsEc) && !existsEc) {
-        if (!m_records.contains(id)) return false;
+        if (!m_records.contains(idKey)) return false;
         const auto existing = muzaiten::native::readFileText(activeFs, 256 * 1024);
         if (!existing) return false;
-        const auto parsed = QJsonDocument::fromJson(
-            QByteArray(existing->data(), static_cast<qsizetype>(existing->size()))).object();
-        if (parsed != prior) return false;
-    } else if (m_records.contains(id)) return false;
+        const auto parsed = muzaiten::native::parseJson(*existing);
+        const Json parsedObj = (parsed && parsed->is_object()) ? *parsed : Json::object();
+        if (parsedObj != prior) return false;
+    } else if (m_records.contains(idKey)) return false;
     if (prior == record) return true;
-    const QByteArray data = QJsonDocument(record).toJson(QJsonDocument::Compact);
-    const bool durable = muzaiten::native::atomicWriteFile(
-        activeFs,
-        std::string_view(data.constData(), static_cast<size_t>(data.size())),
-        0644).has_value();
+    const std::string data = muzaiten::native::dumpJson(record);
+    const bool durable = muzaiten::native::atomicWriteFile(activeFs, std::string_view(data), 0644).has_value();
     if (!durable) return false;
-    m_records.insert(id, record);
-    const auto previous = prior.value("previous").toString();
-    if (!previous.isEmpty() && previous != record.value("previous").toString()
-        && previous != record.value("directory").toString()) {
-        const auto obsolete = manifest(id, {{"directory", previous}});
+    m_records[idKey] = record;
+    const auto previous = jsonqt::qstr(prior, "previous");
+    if (!previous.isEmpty() && previous != jsonqt::qstr(record, "previous")
+        && previous != jsonqt::qstr(record, "directory")) {
+        const auto obsolete = manifest(id, Json{{"directory", jsonqt::jstr(previous)}});
         if (!obsolete.isEmpty()) {
             std::error_code rmEc;
             std::filesystem::remove_all(std::filesystem::path(obsolete.toStdString()).parent_path(), rmEc);
@@ -484,26 +485,37 @@ void ExtensionReleaseStore::cancelDownload()
     }
 }
 
-void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, QString operation, const QJsonObject &choices,
-                                    const QStringList &local, std::function<void(QJsonObject)> done)
+void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, QString operation, const muzaiten::native::Json &choices,
+                                    const QStringList &local, std::function<void(muzaiten::native::Json)> done)
 {
+    namespace jsonqt = muzaiten::jsonqt;
+    using muzaiten::native::Json;
     const auto embedded = muzaiten::extensions::embeddedExtensionReleaseWorker();
     const QByteArray scriptBytes(reinterpret_cast<const char *>(embedded.data()),
                                  static_cast<qsizetype>(embedded.size()));
     if (m_root.isEmpty() || scriptBytes.isEmpty()) {
-        done({{"error", u"Managed extension installer unavailable"_s}});
+        done(Json{{"error", "Managed extension installer unavailable"}});
         return;
     }
-    QJsonObject req{{"operation", operation}, {"root", m_root}, {"records", m_records},
-                    {"host_version", QString::fromLatin1(muzaiten::buildVersion)},
-                    {"local", QJsonArray::fromStringList(local + m_unreadable)}};
-    for (const auto key : {"archive", "signature", "id", "confirm_key", "confirm_unsigned"})
-        if (choices.contains(key)) req.insert(key, choices.value(key));
+    Json req{
+        {"operation", jsonqt::jstr(operation)},
+        {"root", jsonqt::jstr(m_root)},
+        {"records", m_records},
+        {"host_version", std::string(muzaiten::buildVersion)},
+        {"local", jsonqt::toJsonStringArray(local + m_unreadable)},
+    };
+    for (const char *key : {"archive", "signature", "id", "confirm_key", "confirm_unsigned"}) {
+        if (const Json *val = muzaiten::native::findField(choices, key); val != nullptr) {
+            req[key] = *val;
+        }
+    }
 #ifdef MUZAITEN_RELEASE_FIXTURES
-    req.insert("policy", QJsonObject{{"key", qEnvironmentVariable("MUZAITEN_FIXTURE_CERTIFICATE")},
-                                    {"fingerprint", qEnvironmentVariable("MUZAITEN_FIXTURE_FINGERPRINT")},
-                                    {"test_origin", qEnvironmentVariable("MUZAITEN_FIXTURE_RELEASE_ORIGIN")},
-                                    {"interrupt_version", qEnvironmentVariable("MUZAITEN_FIXTURE_INTERRUPT_VERSION")}});
+    req["policy"] = Json{
+        {"key", jsonqt::jstr(qEnvironmentVariable("MUZAITEN_FIXTURE_CERTIFICATE"))},
+        {"fingerprint", jsonqt::jstr(qEnvironmentVariable("MUZAITEN_FIXTURE_FINGERPRINT"))},
+        {"test_origin", jsonqt::jstr(qEnvironmentVariable("MUZAITEN_FIXTURE_RELEASE_ORIGIN"))},
+        {"interrupt_version", jsonqt::jstr(qEnvironmentVariable("MUZAITEN_FIXTURE_INTERRUPT_VERSION"))},
+    };
 #endif
 
     m_workerCancels.removeIf([](const std::shared_ptr<std::atomic<bool>> &f) {
@@ -515,8 +527,7 @@ void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, QString 
     const bool hasOwner = !owner.isEmpty();
     auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
 
-    const QByteArray stdinJson = QJsonDocument(req).toJson();
-    std::string stdinStr(stdinJson.constData(), static_cast<size_t>(stdinJson.size()));
+    std::string stdinStr = muzaiten::native::dumpJson(req);
     std::string scriptStr(scriptBytes.constData(), static_cast<size_t>(scriptBytes.size()));
 
     muzaiten::native::ThreadPool::global().submitDetached(
@@ -539,16 +550,15 @@ void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, QString 
                     return cancelFlag->load(std::memory_order_acquire) || (hasOwner && !owner.alive());
                 });
 
-            QJsonObject reply;
+            Json reply;
             if (!res.error.empty()) {
-                reply = QJsonObject{{"error", u"Cannot start the isolated release verifier"_s}};
+                reply = Json{{"error", "Cannot start the isolated release verifier"}};
             } else {
-                const auto parsed = QJsonDocument::fromJson(
-                    QByteArray(res.stdoutData.data(), static_cast<qsizetype>(res.stdoutData.size()))).object();
-                if (!res.ok() || parsed.isEmpty()) {
-                    reply = QJsonObject{{"error", u"The isolated release verifier did not finish"_s}};
+                const auto parsed = muzaiten::native::parseJson(res.stdoutData);
+                if (!res.ok() || !parsed || !parsed->is_object() || parsed->empty()) {
+                    reply = Json{{"error", "The isolated release verifier did not finish"}};
                 } else {
-                    reply = parsed;
+                    reply = *parsed;
                 }
             }
 

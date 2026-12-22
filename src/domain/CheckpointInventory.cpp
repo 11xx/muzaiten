@@ -10,9 +10,6 @@
 #include "musicdata/TypeId.h"
 #include "native/Json.h"
 
-#include <QJsonArray>
-#include <QJsonObject>
-
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -1550,60 +1547,6 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
     }
 }
 
-namespace {
-
-native::Json qJsonValueToNative(const QJsonValue &val)
-{
-    if (val.isUndefined() || val.isNull()) return nullptr;
-    if (val.isBool()) return val.toBool();
-    if (val.isDouble()) {
-        const double d = val.toDouble();
-        const qint64 i = val.toInteger();
-        if (static_cast<double>(i) == d) return static_cast<std::int64_t>(i);
-        return d;
-    }
-    if (val.isString()) return val.toString().toStdString();
-    if (val.isArray()) {
-        native::Json arr = native::Json::array();
-        for (const auto &el : val.toArray()) arr.push_back(qJsonValueToNative(el));
-        return arr;
-    }
-    if (val.isObject()) {
-        native::Json obj = native::Json::object();
-        const QJsonObject qobj = val.toObject();
-        for (auto it = qobj.constBegin(); it != qobj.constEnd(); ++it) {
-            obj[it.key().toStdString()] = qJsonValueToNative(it.value());
-        }
-        return obj;
-    }
-    return nullptr;
-}
-
-QJsonValue nativeToQJsonValue(const native::Json &val)
-{
-    if (val.is_null()) return QJsonValue::Null;
-    if (val.is_boolean()) return QJsonValue(val.get<bool>());
-    if (val.is_number_integer()) return QJsonValue(static_cast<qint64>(val.get<std::int64_t>()));
-    if (val.is_number_unsigned()) return QJsonValue(static_cast<qint64>(val.get<std::uint64_t>()));
-    if (val.is_number_float()) return QJsonValue(val.get<double>());
-    if (val.is_string()) return QJsonValue(QString::fromStdString(val.get<std::string>()));
-    if (val.is_array()) {
-        QJsonArray arr;
-        for (const auto &el : val) arr.append(nativeToQJsonValue(el));
-        return arr;
-    }
-    if (val.is_object()) {
-        QJsonObject obj;
-        for (auto it = val.begin(); it != val.end(); ++it) {
-            obj.insert(QString::fromStdString(it.key()), nativeToQJsonValue(it.value()));
-        }
-        return obj;
-    }
-    return QJsonValue::Null;
-}
-
-} // namespace
-
 native::Json checkpointEventBodyJson(const native::Json &source)
 {
     const auto safePath = [](const native::Json &entry) {
@@ -1662,11 +1605,6 @@ native::Json checkpointEventBodyJson(const native::Json &source)
         body["components"] = std::move(kept);
     }
     return body;
-}
-
-QJsonObject checkpointEventBody(const QJsonObject &source)
-{
-    return nativeToQJsonValue(checkpointEventBodyJson(qJsonValueToNative(source))).toObject();
 }
 
 void CheckpointInventory::collectRuntime(const Database &history, const Check &check)

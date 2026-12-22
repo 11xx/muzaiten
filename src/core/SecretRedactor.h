@@ -1,11 +1,10 @@
 #pragma once
 
+#include "native/Json.h"
+
 #include <QByteArray>
 #include <QByteArrayView>
 #include <QHash>
-#include <QJsonArray>
-#include <QJsonObject>
-#include <QJsonValue>
 #include <QString>
 #include <QStringView>
 #include <QtTypes>
@@ -59,9 +58,9 @@ public:
     int registeredCount() const;
 
     QString redactString(QString text) const;
-    QJsonValue redactValue(const QJsonValue &value, int depth = 0) const;
-    QJsonObject redactJson(const QJsonObject &object, int depth = 0) const;
-    QJsonArray redactArray(const QJsonArray &array, int depth = 0) const;
+    native::Json redactValue(const native::Json &value, int depth = 0) const;
+    native::Json redactJson(const native::Json &object, int depth = 0) const;
+    native::Json redactArray(const native::Json &array, int depth = 0) const;
 
     static bool isSensitiveKey(QStringView key);
 

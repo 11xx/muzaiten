@@ -1,13 +1,12 @@
 #include "extensions/ExtensionOutbox.h"
 
 #include "native/EventLoop.h"
+#include "core/JsonQt.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/SqliteDb.h"
 
 #include <QHash>
-#include <QJsonArray>
-#include <QJsonDocument>
 
 #include <algorithm>
 #include <chrono>
@@ -150,13 +149,14 @@ public:
                 auto row = readEvents->step();
                 if (!row) return false;
                 if (!*row) break;
-                const auto obj = QJsonDocument::fromJson(fromBlob(readEvents->columnBlobView(1))).object();
-                const QString conn = obj.value(QStringLiteral("connection")).toString();
-                const qint64 gen = obj.value(QStringLiteral("generation")).toInteger(0);
-                QString occ = obj.value(QStringLiteral("occurrence")).toString();
-                if (occ.isEmpty()) occ = obj.value(QStringLiteral("occurrence_id")).toString();
-                const QString lease = obj.value(QStringLiteral("lease")).toString();
-                const QString listen = obj.value(QStringLiteral("listen_id")).toString();
+                const auto parsed = muzaiten::jsonqt::parseJsonObject(fromBlob(readEvents->columnBlobView(1)));
+                const muzaiten::native::Json obj = parsed ? *parsed : muzaiten::native::Json::object();
+                const QString conn = muzaiten::jsonqt::qstr(obj, "connection");
+                const qint64 gen = muzaiten::jsonqt::int64Field(obj, "generation", 0);
+                QString occ = muzaiten::jsonqt::qstr(obj, "occurrence");
+                if (occ.isEmpty()) occ = muzaiten::jsonqt::qstr(obj, "occurrence_id");
+                const QString lease = muzaiten::jsonqt::qstr(obj, "lease");
+                const QString listen = muzaiten::jsonqt::qstr(obj, "listen_id");
                 if (!conn.isEmpty() || gen > 0 || !occ.isEmpty() || !lease.isEmpty() || !listen.isEmpty())
                     eventRows.append({readEvents->columnInt64(0), conn, gen, occ, lease, listen});
             }
@@ -187,13 +187,14 @@ public:
                 auto row = readSessions->step();
                 if (!row) return false;
                 if (!*row) break;
-                const auto obj = QJsonDocument::fromJson(fromBlob(readSessions->columnBlobView(2))).object();
-                const QString conn = obj.value(QStringLiteral("connection")).toString();
-                const qint64 gen = obj.value(QStringLiteral("generation")).toInteger(0);
-                QString occ = obj.value(QStringLiteral("occurrence")).toString();
-                if (occ.isEmpty()) occ = obj.value(QStringLiteral("occurrence_id")).toString();
-                const QString lease = obj.value(QStringLiteral("lease")).toString();
-                const QString listen = obj.value(QStringLiteral("listen_id")).toString();
+                const auto parsed = muzaiten::jsonqt::parseJsonObject(fromBlob(readSessions->columnBlobView(2)));
+                const muzaiten::native::Json obj = parsed ? *parsed : muzaiten::native::Json::object();
+                const QString conn = muzaiten::jsonqt::qstr(obj, "connection");
+                const qint64 gen = muzaiten::jsonqt::int64Field(obj, "generation", 0);
+                QString occ = muzaiten::jsonqt::qstr(obj, "occurrence");
+                if (occ.isEmpty()) occ = muzaiten::jsonqt::qstr(obj, "occurrence_id");
+                const QString lease = muzaiten::jsonqt::qstr(obj, "lease");
+                const QString listen = muzaiten::jsonqt::qstr(obj, "listen_id");
                 if (!conn.isEmpty() || gen > 0 || !occ.isEmpty() || !lease.isEmpty() || !listen.isEmpty())
                     sessionRows.append({fromUtf8(readSessions->columnTextView(0)),
                                         fromUtf8(readSessions->columnTextView(1)),
@@ -310,7 +311,7 @@ public:
             }
         }
 
-        struct Recovered { QString extension; QJsonObject data; };
+        struct Recovered { QString extension; muzaiten::native::Json data; };
         QVector<Recovered> recovered;
         {
             auto sessions = db.prepare("SELECT extension_id,session,event_seq,payload FROM sessions WHERE ended=0");
@@ -319,18 +320,19 @@ public:
                 auto row = sessions->step();
                 if (!row) return false;
                 if (!*row) break;
-                auto data = QJsonDocument::fromJson(fromBlob(sessions->columnBlobView(3))).object();
-                if (data.isEmpty()) return false;
-                data.insert(QStringLiteral("event_seq"), static_cast<qint64>(sessions->columnInt64(2) + 1));
-                data.insert(QStringLiteral("kind"), QStringLiteral("ended"));
-                data.insert(QStringLiteral("reason"), QStringLiteral("interrupted"));
-                data.insert(QStringLiteral("recovered"), true);
-                data.insert(QStringLiteral("at_ms"), currentWallMs());
-                data.remove(QStringLiteral("error"));
-                data.remove(QStringLiteral("prospective"));
-                data.remove(QStringLiteral("user_initiated"));
-                data.remove(QStringLiteral("gapless_from"));
-                data.remove(QStringLiteral("from_ms"));
+                const auto parsed = muzaiten::jsonqt::parseJsonObject(fromBlob(sessions->columnBlobView(3)));
+                if (!parsed || parsed->empty()) return false;
+                muzaiten::native::Json data = *parsed;
+                data["event_seq"] = static_cast<qint64>(sessions->columnInt64(2) + 1);
+                data["kind"] = "ended";
+                data["reason"] = "interrupted";
+                data["recovered"] = true;
+                data["at_ms"] = static_cast<int64_t>(currentWallMs());
+                data.erase("error");
+                data.erase("prospective");
+                data.erase("user_initiated");
+                data.erase("gapless_from");
+                data.erase("from_ms");
                 recovered.append({fromUtf8(sessions->columnTextView(0)), std::move(data)});
             }
         }
@@ -437,12 +439,13 @@ public:
         return upd->exec().has_value() && db.changes() == group.count;
     }
 
-    bool insert(const QString &extension, const QJsonObject &data)
+    bool insert(const QString &extension, const muzaiten::native::Json &data)
     {
-        const QString session = data.value(QStringLiteral("session")).toString();
-        const qint64 eventSeq = data.value(QStringLiteral("event_seq")).toInteger(-1);
+        namespace jsonqt = muzaiten::jsonqt;
+        const QString session = jsonqt::qstr(data, "session");
+        const qint64 eventSeq = jsonqt::int64Field(data, "event_seq", -1);
         if (session.isEmpty() || eventSeq < 0) return false;
-        const QByteArray payload = QJsonDocument(data).toJson(QJsonDocument::Compact);
+        const QByteArray payload = jsonqt::toJsonBytes(data);
         {
             auto existing = db.prepare("SELECT payload FROM events WHERE extension_id=? AND session=? AND event_seq=?");
             if (!existing) return false;
@@ -453,12 +456,12 @@ public:
             if (!row) return false;
             if (*row) return fromBlob(existing->columnBlobView(0)) == payload;
         }
-        const QString connectionId = data.value(QStringLiteral("connection")).toString();
-        const qint64 connectionGeneration = data.value(QStringLiteral("generation")).toInteger(0);
-        QString occurrenceId = data.value(QStringLiteral("occurrence")).toString();
-        if (occurrenceId.isEmpty()) occurrenceId = data.value(QStringLiteral("occurrence_id")).toString();
-        const QString leaseId = data.value(QStringLiteral("lease")).toString();
-        const QString listenId = data.value(QStringLiteral("listen_id")).toString();
+        const QString connectionId = jsonqt::qstr(data, "connection");
+        const qint64 connectionGeneration = jsonqt::int64Field(data, "generation", 0);
+        QString occurrenceId = jsonqt::qstr(data, "occurrence");
+        if (occurrenceId.isEmpty()) occurrenceId = jsonqt::qstr(data, "occurrence_id");
+        const QString leaseId = jsonqt::qstr(data, "lease");
+        const QString listenId = jsonqt::qstr(data, "listen_id");
         {
             auto ins = db.prepare(
                 "INSERT INTO events(extension_id,session,event_seq,payload,created_ms,"
@@ -469,7 +472,7 @@ public:
             bindText(*ins, 2, session);
             ins->bind(3, eventSeq);
             ins->bindBlob(4, toSpan(payload));
-            ins->bind(5, data.value(QStringLiteral("at_ms")).toInteger());
+            ins->bind(5, jsonqt::int64Field(data, "at_ms", 0));
             bindOptionalText(*ins, 6, connectionId);
             if (connectionGeneration > 0) ins->bind(7, connectionGeneration); else ins->bindNull(7);
             bindOptionalText(*ins, 8, occurrenceId);
@@ -494,7 +497,7 @@ public:
             bindText(*upsert, 2, session);
             upsert->bind(3, eventSeq);
             upsert->bindBlob(4, toSpan(payload));
-            upsert->bind(5, data.value(QStringLiteral("kind")).toString() == QStringLiteral("ended") ? 1 : 0);
+            upsert->bind(5, muzaiten::native::getString(data, "kind") == "ended" ? 1 : 0);
             bindOptionalText(*upsert, 6, connectionId);
             if (connectionGeneration > 0) upsert->bind(7, connectionGeneration); else upsert->bindNull(7);
             bindOptionalText(*upsert, 8, occurrenceId);
@@ -569,8 +572,10 @@ public:
         row.accountHash = fromBlob(stmt.columnBlobView(8));
         row.legacyCredentials = stmt.columnInt(9) != 0;
         row.credentialFingerprint = fromBlob(stmt.columnBlobView(10));
-        for (const auto &slot : QJsonDocument::fromJson(fromBlob(stmt.columnBlobView(11))).array())
-            row.legacySlotNames.append(slot.toString());
+        if (const auto parsedSlots = muzaiten::jsonqt::parseJsonArray(fromBlob(stmt.columnBlobView(11)))) {
+            for (const auto &slot : *parsedSlots)
+                row.legacySlotNames.append(muzaiten::jsonqt::qstrVal(slot));
+        }
         return row;
     }
 
@@ -710,7 +715,7 @@ public:
         using Kind = ExtensionConnectionOperation::Kind;
         bool retired = false;
         bool legacy = false;
-        QJsonArray knownNames;
+        muzaiten::native::Json knownNames = muzaiten::native::Json::array();
         {
             auto query = db.prepare(
                 "SELECT retired,legacy_credentials,legacy_slot_names FROM connections WHERE extension_id=? AND id=? AND fingerprint=? AND generation=?");
@@ -724,7 +729,9 @@ public:
             if (!*row) return QStringLiteral("stale_connection");
             retired = query->columnInt(0) != 0;
             legacy = query->columnInt(1) != 0;
-            knownNames = QJsonDocument::fromJson(fromBlob(query->columnBlobView(2))).array();
+            if (const auto parsed = muzaiten::jsonqt::parseJsonArray(fromBlob(query->columnBlobView(2)))) {
+                knownNames = *parsed;
+            }
         }
         const bool forget = op.kind == Kind::ForgetCredential;
         if ((forget && !retired) || (op.kind == Kind::RegisterCredentials && retired))
@@ -743,13 +750,16 @@ public:
                 if (!stmt->exec()) return QStringLiteral("storage_unavailable");
             }
             if (op.kind == Kind::IndexLegacyCredentials) {
-                for (const auto &slot : op.credentials)
-                    if (!knownNames.contains(slot.name)) knownNames.append(slot.name);
+                for (const auto &slot : op.credentials) {
+                    const std::string name = muzaiten::jsonqt::jstr(slot.name);
+                    if (std::ranges::find(knownNames, muzaiten::native::Json(name)) == knownNames.end())
+                        knownNames.push_back(name);
+                }
                 auto upd = db.prepare("UPDATE connections SET legacy_credentials=?,legacy_slot_names=? WHERE id=?");
                 if (!upd) return QStringLiteral("storage_unavailable");
                 upd->bind(1, !op.completeLegacyIndex ? 1 : 0);
-                const QByteArray json = QJsonDocument(knownNames).toJson(QJsonDocument::Compact);
-                upd->bind(2, std::string_view(json.constData(), static_cast<size_t>(json.size())));
+                const std::string json = muzaiten::native::dumpJson(knownNames);
+                upd->bind(2, std::string_view(json));
                 bindText(*upd, 3, op.ref.id);
                 if (!upd->exec()) return QStringLiteral("storage_unavailable");
             }
@@ -862,7 +872,7 @@ void ExtensionOutbox::initialize(Completion done)
     });
 }
 
-void ExtensionOutbox::append(QString extension, QJsonObject data, Completion done)
+void ExtensionOutbox::append(QString extension, muzaiten::native::Json data, Completion done)
 {
     auto *ownerLoop = m_ownerLoop;
     const auto alive = m_alive.token();
@@ -927,9 +937,9 @@ void ExtensionOutbox::pendingForConnection(QString extension, QString connection
                     auto row = query->step();
                     if (!row) { ok = false; events.clear(); break; }
                     if (!*row) break;
-                    const auto document = QJsonDocument::fromJson(fromBlob(query->columnBlobView(1)));
-                    if (!document.isObject()) { ok = false; events.clear(); break; }
-                    events.append({query->columnInt64(0), document.object(),
+                    const auto parsed = muzaiten::jsonqt::parseJsonObject(fromBlob(query->columnBlobView(1)));
+                    if (!parsed) { ok = false; events.clear(); break; }
+                    events.append({query->columnInt64(0), std::move(*parsed),
                                    fromUtf8(query->columnTextView(2)), query->columnInt64(3),
                                    fromUtf8(query->columnTextView(4)), fromUtf8(query->columnTextView(5)),
                                    fromUtf8(query->columnTextView(6))});

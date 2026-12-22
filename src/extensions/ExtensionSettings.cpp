@@ -1,9 +1,9 @@
 #include "extensions/ExtensionSettings.h"
 
+#include "core/JsonQt.h"
 #include "native/Fs.h"
 #include "native/Utf8.h"
 
-#include <QJsonDocument>
 #include <QSet>
 #include <QStringList>
 
@@ -25,20 +25,17 @@ namespace ExtensionSettings {
 
 namespace {
 
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
+
 constexpr auto kStoreFormat = "muzaiten-extension-settings/1";
 
-bool readExactInt(const QJsonValue &value, int &out)
+bool readExactInt(const Json &value, int &out)
 {
-    if (!value.isDouble()) return false;
-    const double raw = value.toDouble();
-    if (!std::isfinite(raw)) return false;
-    const qint64 integer = value.toInteger(std::numeric_limits<qint64>::min());
-    if (static_cast<double>(integer) != raw) return false;
-    if (integer < static_cast<qint64>(std::numeric_limits<int>::min())
-        || integer > static_cast<qint64>(std::numeric_limits<int>::max())) {
-        return false;
-    }
-    out = static_cast<int>(integer);
+    if (!value.is_number()) return false;
+    const auto parsed = muzaiten::native::getInt(value);
+    if (!parsed.has_value()) return false;
+    out = *parsed;
     return true;
 }
 
@@ -117,10 +114,11 @@ bool isForbiddenSecretKey(const QString &key)
     return false;
 }
 
-bool hasOnlyKeys(const QJsonObject &obj, const QSet<QString> &allowed)
+bool hasOnlyKeys(const Json &obj, const QSet<QString> &allowed)
 {
-    for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
-        if (!allowed.contains(it.key())) return false;
+    if (!obj.is_object()) return false;
+    for (auto it = obj.begin(); it != obj.end(); ++it) {
+        if (!allowed.contains(QString::fromStdString(it.key()))) return false;
     }
     return true;
 }
@@ -189,15 +187,14 @@ bool isValidExtensionId(const QString &extensionId)
     return true;
 }
 
-std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSettings(const QJsonValue &raw)
+std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSettings(const Json &raw)
 {
     QVector<ExtensionSettingDefinition> result;
-    if (raw.isUndefined()) return result;
-    if (!raw.isArray()) {
+    if (raw.is_null()) return result;
+    if (!raw.is_array()) {
         return std::unexpected(QStringLiteral("Extension manifest settings must be an array"));
     }
-    const QJsonArray array = raw.toArray();
-    if (array.size() > kMaxFields) {
+    if (static_cast<qsizetype>(raw.size()) > kMaxFields) {
         return std::unexpected(QStringLiteral("Extension manifest declares more than 24 settings"));
     }
 
@@ -220,17 +217,16 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
     };
 
     QSet<QString> seenKeys;
-    result.reserve(array.size());
-    for (const QJsonValue &entryValue : array) {
-        if (!entryValue.isObject()) {
+    result.reserve(static_cast<qsizetype>(raw.size()));
+    for (const Json &obj : raw) {
+        if (!obj.is_object()) {
             return std::unexpected(QStringLiteral("Extension setting definition must be an object"));
         }
-        const QJsonObject obj = entryValue.toObject();
-        const QJsonValue keyVal = obj.value(QStringLiteral("key"));
-        if (!keyVal.isString()) {
+        const Json *keyVal = muzaiten::native::findField(obj, "key");
+        if (keyVal == nullptr || !keyVal->is_string()) {
             return std::unexpected(QStringLiteral("Extension setting key must be a string"));
         }
-        const QString key = keyVal.toString();
+        const QString key = jsonqt::qstrVal(*keyVal);
         if (key.size() > kKeyMaxLength || !isValidKeyToken(key)) {
             return std::unexpected(QStringLiteral("Invalid extension setting key"));
         }
@@ -242,35 +238,35 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
         }
         seenKeys.insert(key);
 
-        const QJsonValue labelVal = obj.value(QStringLiteral("label"));
-        if (!labelVal.isString() || !isValidPlainText(labelVal.toString(), kLabelMaxBytes, false)) {
+        const Json *labelVal = muzaiten::native::findField(obj, "label");
+        if (labelVal == nullptr || !labelVal->is_string() || !isValidPlainText(jsonqt::qstrVal(*labelVal), kLabelMaxBytes, false)) {
             return std::unexpected(QStringLiteral("Invalid extension setting label"));
         }
 
         QString description;
-        const QJsonValue descVal = obj.value(QStringLiteral("description"));
-        if (!descVal.isUndefined()) {
-            if (!descVal.isString() || !isValidPlainText(descVal.toString(), kDescriptionMaxBytes, true)) {
+        if (const Json *descVal = muzaiten::native::findField(obj, "description"); descVal != nullptr) {
+            const QString descText = jsonqt::qstrVal(*descVal);
+            if (!descVal->is_string() || !isValidPlainText(descText, kDescriptionMaxBytes, true)) {
                 return std::unexpected(QStringLiteral("Invalid extension setting description"));
             }
-            if (!descVal.toString().trimmed().isEmpty()) {
-                description = descVal.toString();
+            if (!descText.trimmed().isEmpty()) {
+                description = descText;
             }
         }
 
-        const QJsonValue typeVal = obj.value(QStringLiteral("type"));
-        if (!typeVal.isString()) {
+        const Json *typeVal = muzaiten::native::findField(obj, "type");
+        if (typeVal == nullptr || !typeVal->is_string()) {
             return std::unexpected(QStringLiteral("Extension setting type must be a string"));
         }
-        const QString typeStr = typeVal.toString();
-        const QJsonValue defaultVal = obj.value(QStringLiteral("default"));
-        if (defaultVal.isUndefined()) {
+        const QString typeStr = jsonqt::qstrVal(*typeVal);
+        const Json *defaultVal = muzaiten::native::findField(obj, "default");
+        if (defaultVal == nullptr) {
             return std::unexpected(QStringLiteral("Extension setting requires a default value"));
         }
 
         ExtensionSettingDefinition def;
         def.key = key;
-        def.label = labelVal.toString();
+        def.label = jsonqt::qstrVal(*labelVal);
         def.description = std::move(description);
 
         if (typeStr == QLatin1String("bool")) {
@@ -278,7 +274,7 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
                 return std::unexpected(QStringLiteral("Unknown field in boolean extension setting"));
             }
             def.type = ExtensionSettingType::Bool;
-            if (!isValidValue(def, defaultVal, &def.defaultValue)) {
+            if (!isValidValue(def, *defaultVal, &def.defaultValue)) {
                 return std::unexpected(QStringLiteral("Invalid default for boolean extension setting"));
             }
         } else if (typeStr == QLatin1String("choice")) {
@@ -286,28 +282,27 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
                 return std::unexpected(QStringLiteral("Unknown field in choice extension setting"));
             }
             def.type = ExtensionSettingType::Choice;
-            const QJsonValue optionsVal = obj.value(QStringLiteral("options"));
-            if (!optionsVal.isArray()) {
+            const Json *optionsVal = muzaiten::native::findField(obj, "options");
+            if (optionsVal == nullptr || !optionsVal->is_array()) {
                 return std::unexpected(QStringLiteral("Choice extension setting requires an options array"));
             }
-            const QJsonArray optionsArr = optionsVal.toArray();
-            if (optionsArr.isEmpty() || optionsArr.size() > kChoiceMaxOptions) {
+            if (optionsVal->empty() || static_cast<qsizetype>(optionsVal->size()) > kChoiceMaxOptions) {
                 return std::unexpected(QStringLiteral("Choice extension setting must declare 1 to 24 options"));
             }
             QSet<QString> seenOptionIds;
-            def.options.reserve(optionsArr.size());
-            for (const QJsonValue &optVal : optionsArr) {
-                if (!optVal.isObject()) {
+            def.options.reserve(static_cast<qsizetype>(optionsVal->size()));
+            for (const Json &optObj : *optionsVal) {
+                if (!optObj.is_object()) {
                     return std::unexpected(QStringLiteral("Choice option must be an object"));
                 }
-                const QJsonObject optObj = optVal.toObject();
-                const QJsonValue optIdVal = optObj.value(QStringLiteral("id"));
-                const QJsonValue optLabelVal = optObj.value(QStringLiteral("label"));
-                if (optObj.size() != 2 || !optIdVal.isString() || !optLabelVal.isString()) {
+                const Json *optIdVal = muzaiten::native::findField(optObj, "id");
+                const Json *optLabelVal = muzaiten::native::findField(optObj, "label");
+                if (optObj.size() != 2 || optIdVal == nullptr || optLabelVal == nullptr
+                    || !optIdVal->is_string() || !optLabelVal->is_string()) {
                     return std::unexpected(QStringLiteral("Choice option must contain only id and label strings"));
                 }
-                const QString optId = optIdVal.toString();
-                const QString optLabel = optLabelVal.toString();
+                const QString optId = jsonqt::qstrVal(*optIdVal);
+                const QString optLabel = jsonqt::qstrVal(*optLabelVal);
                 if (optId.size() > kChoiceIdMaxLength || !isValidChoiceIdToken(optId)
                     || seenOptionIds.contains(optId)
                     || !isValidPlainText(optLabel, kLabelMaxBytes, false)) {
@@ -316,7 +311,7 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
                 seenOptionIds.insert(optId);
                 def.options.append(ExtensionSettingChoice{optId, optLabel});
             }
-            if (!isValidValue(def, defaultVal, &def.defaultValue)) {
+            if (!isValidValue(def, *defaultVal, &def.defaultValue)) {
                 return std::unexpected(QStringLiteral("Choice extension setting default must match a declared option id"));
             }
         } else if (typeStr == QLatin1String("int")) {
@@ -324,18 +319,17 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
                 return std::unexpected(QStringLiteral("Unknown field in integer extension setting"));
             }
             def.type = ExtensionSettingType::Int;
-            if (!readExactInt(obj.value(QStringLiteral("min")), def.min)
-                || !readExactInt(obj.value(QStringLiteral("max")), def.max)
+            if (!readExactInt(jsonqt::fieldValue(obj, "min"), def.min)
+                || !readExactInt(jsonqt::fieldValue(obj, "max"), def.max)
                 || def.min > def.max) {
                 return std::unexpected(QStringLiteral("Integer extension setting requires valid min and max bounds"));
             }
-            const QJsonValue stepVal = obj.value(QStringLiteral("step"));
-            if (!stepVal.isUndefined()) {
-                if (!readExactInt(stepVal, def.step) || def.step < 1) {
+            if (const Json *stepVal = muzaiten::native::findField(obj, "step"); stepVal != nullptr) {
+                if (!readExactInt(*stepVal, def.step) || def.step < 1) {
                     return std::unexpected(QStringLiteral("Integer extension setting step must be a positive integer"));
                 }
             }
-            if (!isValidValue(def, defaultVal, &def.defaultValue)) {
+            if (!isValidValue(def, *defaultVal, &def.defaultValue)) {
                 return std::unexpected(QStringLiteral("Invalid default for integer extension setting"));
             }
         } else if (typeStr == QLatin1String("text")) {
@@ -343,14 +337,13 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
                 return std::unexpected(QStringLiteral("Unknown field in text extension setting"));
             }
             def.type = ExtensionSettingType::Text;
-            const QJsonValue maxLenVal = obj.value(QStringLiteral("max_length"));
-            if (!maxLenVal.isUndefined()) {
-                if (!readExactInt(maxLenVal, def.maxLength)
+            if (const Json *maxLenVal = muzaiten::native::findField(obj, "max_length"); maxLenVal != nullptr) {
+                if (!readExactInt(*maxLenVal, def.maxLength)
                     || def.maxLength < 1 || def.maxLength > kTextMaxBytes) {
                     return std::unexpected(QStringLiteral("Text extension setting max_length must be between 1 and 256"));
                 }
             }
-            if (!isValidValue(def, defaultVal, &def.defaultValue)) {
+            if (!isValidValue(def, *defaultVal, &def.defaultValue)) {
                 return std::unexpected(QStringLiteral("Invalid default for text extension setting"));
             }
         } else {
@@ -363,22 +356,22 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
     return result;
 }
 
-bool isValidValue(const ExtensionSettingDefinition &definition, const QJsonValue &value,
-                  QJsonValue *canonicalOut)
+bool isValidValue(const ExtensionSettingDefinition &definition, const Json &value,
+                  Json *canonicalOut)
 {
     switch (definition.type) {
     case ExtensionSettingType::Bool:
-        if (!value.isBool()) return false;
-        if (canonicalOut) *canonicalOut = QJsonValue(value.toBool());
+        if (!value.is_boolean()) return false;
+        if (canonicalOut) *canonicalOut = value.get<bool>();
         return true;
     case ExtensionSettingType::Choice: {
-        if (!value.isString()) return false;
-        const QString id = value.toString();
+        if (!value.is_string()) return false;
+        const QString id = jsonqt::qstrVal(value);
         const bool found = std::ranges::any_of(definition.options, [&](const ExtensionSettingChoice &choice) {
             return choice.id == id;
         });
         if (!found) return false;
-        if (canonicalOut) *canonicalOut = QJsonValue(id);
+        if (canonicalOut) *canonicalOut = jsonqt::jstr(id);
         return true;
     }
     case ExtensionSettingType::Int: {
@@ -387,106 +380,116 @@ bool isValidValue(const ExtensionSettingDefinition &definition, const QJsonValue
         if (n < definition.min || n > definition.max) return false;
         const qint64 offset = static_cast<qint64>(n) - static_cast<qint64>(definition.min);
         if (definition.step < 1 || (offset % static_cast<qint64>(definition.step)) != 0) return false;
-        if (canonicalOut) *canonicalOut = QJsonValue(n);
+        if (canonicalOut) *canonicalOut = n;
         return true;
     }
     case ExtensionSettingType::Text: {
-        if (!value.isString()) return false;
-        const QString text = value.toString();
+        if (!value.is_string()) return false;
+        const QString text = jsonqt::qstrVal(value);
         if (!isValidTextValue(text, definition.maxLength)) return false;
-        if (canonicalOut) *canonicalOut = QJsonValue(text);
+        if (canonicalOut) *canonicalOut = jsonqt::jstr(text);
         return true;
     }
     }
     return false;
 }
 
-std::expected<QJsonObject, QString> validateUpdate(const QVector<ExtensionSettingDefinition> &schema,
-                                                   const QJsonObject &updates)
+std::expected<Json, QString> validateUpdate(const QVector<ExtensionSettingDefinition> &schema,
+                                            const Json &updates)
 {
-    QJsonObject canonical;
-    for (auto it = updates.constBegin(); it != updates.constEnd(); ++it) {
-        const auto found = std::ranges::find(schema, it.key(), &ExtensionSettingDefinition::key);
+    Json canonical = Json::object();
+    if (!updates.is_object()) {
+        return canonical;
+    }
+    for (auto it = updates.begin(); it != updates.end(); ++it) {
+        const QString key = QString::fromStdString(it.key());
+        const auto found = std::ranges::find(schema, key, &ExtensionSettingDefinition::key);
         if (found == schema.end()) {
-            return std::unexpected(QStringLiteral("Unknown extension setting key: %1").arg(it.key()));
+            return std::unexpected(QStringLiteral("Unknown extension setting key: %1").arg(key));
         }
-        QJsonValue normalized;
+        Json normalized;
         if (!isValidValue(*found, it.value(), &normalized)) {
-            return std::unexpected(QStringLiteral("Invalid value for extension setting: %1").arg(it.key()));
+            return std::unexpected(QStringLiteral("Invalid value for extension setting: %1").arg(key));
         }
-        canonical.insert(found->key, normalized);
+        canonical[jsonqt::jstr(found->key)] = std::move(normalized);
     }
     return canonical;
 }
 
-QJsonObject effectiveValues(const QVector<ExtensionSettingDefinition> &schema, const QJsonObject &stored)
+Json effectiveValues(const QVector<ExtensionSettingDefinition> &schema, const Json &stored)
 {
-    QJsonObject effective;
+    Json effective = Json::object();
     for (const ExtensionSettingDefinition &def : schema) {
-        QJsonValue normalized;
-        if (stored.contains(def.key) && isValidValue(def, stored.value(def.key), &normalized)) {
-            effective.insert(def.key, normalized);
+        const std::string key = jsonqt::jstr(def.key);
+        Json normalized;
+        if (const Json *existing = muzaiten::native::findField(stored, key);
+            existing != nullptr && isValidValue(def, *existing, &normalized)) {
+            effective[key] = std::move(normalized);
         } else {
-            effective.insert(def.key, def.defaultValue);
+            effective[key] = def.defaultValue;
         }
     }
     return effective;
 }
 
-QJsonObject mergeStoredValues(const QVector<ExtensionSettingDefinition> &schema,
-                              const QJsonObject &existingStored,
-                              const QJsonObject &validatedUpdates)
+Json mergeStoredValues(const QVector<ExtensionSettingDefinition> &schema,
+                       const Json &existingStored,
+                       const Json &validatedUpdates)
 {
-    QJsonObject merged;
+    Json merged = Json::object();
     for (const ExtensionSettingDefinition &def : schema) {
-        QJsonValue normalized;
-        if (existingStored.contains(def.key) && isValidValue(def, existingStored.value(def.key), &normalized)) {
-            merged.insert(def.key, normalized);
+        const std::string key = jsonqt::jstr(def.key);
+        Json normalized;
+        if (const Json *existing = muzaiten::native::findField(existingStored, key);
+            existing != nullptr && isValidValue(def, *existing, &normalized)) {
+            merged[key] = std::move(normalized);
         }
     }
-    for (auto it = validatedUpdates.constBegin(); it != validatedUpdates.constEnd(); ++it) {
-        merged.insert(it.key(), it.value());
+    if (validatedUpdates.is_object()) {
+        for (auto it = validatedUpdates.begin(); it != validatedUpdates.end(); ++it) {
+            merged[it.key()] = it.value();
+        }
     }
     return merged;
 }
 
-QJsonArray schemaToJson(const QVector<ExtensionSettingDefinition> &schema)
+Json schemaToJson(const QVector<ExtensionSettingDefinition> &schema)
 {
-    QJsonArray out;
+    Json out = Json::array();
     for (const ExtensionSettingDefinition &def : schema) {
-        QJsonObject item{
-            {QStringLiteral("key"), def.key},
-            {QStringLiteral("type"), typeName(def.type)},
-            {QStringLiteral("label"), def.label},
-            {QStringLiteral("default"), def.defaultValue},
+        Json item{
+            {"key", jsonqt::jstr(def.key)},
+            {"type", jsonqt::jstr(typeName(def.type))},
+            {"label", jsonqt::jstr(def.label)},
+            {"default", def.defaultValue},
         };
         if (!def.description.isEmpty()) {
-            item.insert(QStringLiteral("description"), def.description);
+            item["description"] = jsonqt::jstr(def.description);
         }
         switch (def.type) {
         case ExtensionSettingType::Bool:
             break;
         case ExtensionSettingType::Choice: {
-            QJsonArray opts;
+            Json opts = Json::array();
             for (const ExtensionSettingChoice &choice : def.options) {
-                opts.append(QJsonObject{
-                    {QStringLiteral("id"), choice.id},
-                    {QStringLiteral("label"), choice.label},
+                opts.push_back(Json{
+                    {"id", jsonqt::jstr(choice.id)},
+                    {"label", jsonqt::jstr(choice.label)},
                 });
             }
-            item.insert(QStringLiteral("options"), opts);
+            item["options"] = std::move(opts);
             break;
         }
         case ExtensionSettingType::Int:
-            item.insert(QStringLiteral("min"), def.min);
-            item.insert(QStringLiteral("max"), def.max);
-            item.insert(QStringLiteral("step"), def.step);
+            item["min"] = def.min;
+            item["max"] = def.max;
+            item["step"] = def.step;
             break;
         case ExtensionSettingType::Text:
-            item.insert(QStringLiteral("max_length"), def.maxLength);
+            item["max_length"] = def.maxLength;
             break;
         }
-        out.append(item);
+        out.push_back(std::move(item));
     }
     return out;
 }
@@ -498,34 +501,33 @@ QString storeFilePath(const QString &settingsDir, const QString &extensionId)
     return QString::fromStdString(p.string());
 }
 
-QJsonObject loadStoredValues(const QString &settingsDir, const QString &extensionId)
+Json loadStoredValues(const QString &settingsDir, const QString &extensionId)
 {
     const QString path = storeFilePath(settingsDir, extensionId);
-    if (path.isEmpty()) return {};
+    if (path.isEmpty()) return Json::object();
     const std::filesystem::path dirFs(settingsDir.toStdString());
-    if (isPathSymlink(dirFs)) return {};
+    if (isPathSymlink(dirFs)) return Json::object();
     const std::filesystem::path fileFs(path.toStdString());
     struct stat st{};
     if (::lstat(fileFs.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > kMaxStoreFileBytes) {
-        return {};
+        return Json::object();
     }
     auto content = muzaiten::native::readFileText(fileFs, static_cast<size_t>(kMaxStoreFileBytes));
-    if (!content || !muzaiten::native::isValidUtf8(*content)) return {};
-    QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(
-        QByteArray(content->data(), static_cast<qsizetype>(content->size())), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return {};
-    const QJsonObject root = doc.object();
-    if (root.value(QStringLiteral("format")).toString() != QLatin1String(kStoreFormat)
-        || root.value(QStringLiteral("extension_id")).toString() != extensionId
-        || !root.value(QStringLiteral("values")).isObject()) {
-        return {};
+    if (!content || !muzaiten::native::isValidUtf8(*content)) return Json::object();
+    auto parsed = muzaiten::native::parseJson(*content);
+    if (!parsed || !parsed->is_object()) return Json::object();
+    const Json &root = *parsed;
+    const Json *values = muzaiten::native::getObject(root, "values");
+    if (muzaiten::native::getString(root, "format") != kStoreFormat
+        || jsonqt::qstr(root, "extension_id") != extensionId
+        || values == nullptr) {
+        return Json::object();
     }
-    return root.value(QStringLiteral("values")).toObject();
+    return *values;
 }
 
 bool saveStoredValues(const QString &settingsDir, const QString &extensionId,
-                      const QJsonObject &values, QString *errorOut)
+                      const Json &values, QString *errorOut)
 {
     const auto fail = [errorOut](const QString &message) {
         if (errorOut) *errorOut = message;
@@ -544,16 +546,13 @@ bool saveStoredValues(const QString &settingsDir, const QString &extensionId,
         return fail(QStringLiteral("Refusing non-regular extension settings file"));
     }
 
-    const QJsonObject payload{
-        {QStringLiteral("format"), QString::fromLatin1(kStoreFormat)},
-        {QStringLiteral("extension_id"), extensionId},
-        {QStringLiteral("values"), values},
+    const Json payload{
+        {"format", kStoreFormat},
+        {"extension_id", jsonqt::jstr(extensionId)},
+        {"values", values.is_object() ? values : Json::object()},
     };
-    const QByteArray bytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-    if (!muzaiten::native::atomicWriteFile(
-            fileFs,
-            std::string_view(bytes.constData(), static_cast<size_t>(bytes.size())),
-            0600)) {
+    const std::string bytes = muzaiten::native::dumpJson(payload);
+    if (!muzaiten::native::atomicWriteFile(fileFs, std::string_view(bytes), 0600)) {
         return fail(QStringLiteral("Cannot atomically commit extension settings file"));
     }
     return true;

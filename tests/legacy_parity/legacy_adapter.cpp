@@ -215,7 +215,10 @@ QJsonObject observeQueues(CoreClient &client, const QDir &music)
 {
     const auto queueId = client.snapshot().queue.id;
     const auto loadSnapshotsRoot = [&]() -> QJsonObject {
-        if (client.environment().localCatalogue) return client.queueSnapshots();
+        if (client.environment().localCatalogue) {
+            return QJsonDocument::fromJson(
+                QByteArray::fromStdString(muzaiten::native::dumpJsonSafe(client.queueSnapshots()))).object();
+        }
         return QJsonDocument::fromJson(
             client.environment().stateSettings->setting(QStringLiteral("queue.snapshots")).toUtf8()).object();
     };

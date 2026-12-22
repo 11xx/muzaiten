@@ -914,9 +914,9 @@ void TestScrobbleBackfill::lastFmCancelDoesNotPoisonListenBrainzAndResetClearsAl
     core.m_backfillRunning = false;
     core.m_backfillStatus.running = false;
     core.m_backfillCredentialPending = true;
-    const QJsonObject pendingJobs = core.ipcActiveJobsJson();
-    QCOMPARE(pendingJobs.value(QStringLiteral("backfill_running")).toBool(), true);
-    QCOMPARE(pendingJobs.value(QStringLiteral("backfill_text")).toString(),
+    const muzaiten::native::Json pendingJobs = core.ipcActiveJobsJson();
+    QCOMPARE(muzaiten::jsonqt::boolField(pendingJobs, "backfill_running"), true);
+    QCOMPARE(muzaiten::jsonqt::qstr(pendingJobs, "backfill_text"),
              QStringLiteral("Loading scrobble credentials..."));
     QCOMPARE(core.resetBackfill(QStringLiteral("listenbrainz")), QStringLiteral("already-running"));
 
@@ -983,14 +983,14 @@ void TestScrobbleBackfill::analysisServiceWaitingAndModelCancel()
     QVERIFY(service->running());
     QVERIFY(service->modelRunning());
     QCOMPARE(service->status().phase, QStringLiteral("model-download"));
-    QTRY_VERIFY_WITH_TIMEOUT(service->status().progress.value(QStringLiteral("completed")).toInt() == 50, 5000);
-    const QJsonObject jobsDuringDownload = core.ipcActiveJobsJson();
-    QCOMPARE(jobsDuringDownload.value(QStringLiteral("analysis_running")).toBool(), true);
-    QVERIFY(jobsDuringDownload.value(QStringLiteral("analysis_text")).toString().contains(QStringLiteral("Downloading semantic model")));
+    QTRY_VERIFY_WITH_TIMEOUT(muzaiten::jsonqt::intField(service->status().progress, "completed") == 50, 5000);
+    const muzaiten::native::Json jobsDuringDownload = core.ipcActiveJobsJson();
+    QCOMPARE(muzaiten::jsonqt::boolField(jobsDuringDownload, "analysis_running"), true);
+    QVERIFY(muzaiten::jsonqt::qstr(jobsDuringDownload, "analysis_text").contains(QStringLiteral("Downloading semantic model")));
 
     service->cancel();
     QVERIFY(service->status().cancelRequested);
-    QCOMPARE(core.ipcActiveJobsJson().value(QStringLiteral("analysis_text")).toString(),
+    QCOMPARE(muzaiten::jsonqt::qstr(core.ipcActiveJobsJson(), "analysis_text"),
              QStringLiteral("Canceling analysis..."));
     QTRY_VERIFY_WITH_TIMEOUT(!service->running() && !service->modelRunning() && modelFinishedMessages.size() == 1, 5000);
     QCOMPARE(modelFinishedMessages.first(), QStringLiteral("Semantic model download canceled"));

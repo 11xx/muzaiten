@@ -1,9 +1,9 @@
 #pragma once
 
 #include "native/EventLoop.h"
+#include "native/Json.h"
 
 #include <QByteArray>
-#include <QJsonArray>
 #include <QString>
 #include <QVector>
 
@@ -65,7 +65,7 @@ bool toolingAvailable();
 // One reading of PipeWire's graph, so several questions share one query.
 // Empty when the graph could not be read.
 struct Snapshot {
-    QJsonArray objects;
+    muzaiten::native::Json objects = muzaiten::native::Json::array();
 };
 
 // Reuses a short-lived graph snapshot, including empty answers. A cache miss

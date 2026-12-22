@@ -5,8 +5,6 @@
 #include "native/Crypto.h"
 #include "native/Json.h"
 
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QVarLengthArray>
 
 #include <algorithm>
@@ -1547,7 +1545,7 @@ QVector<RadioSession::PickReason> RadioSession::pickReasons() const
     return reasons;
 }
 
-QJsonObject RadioSession::constraintState() const
+Json RadioSession::constraintState() const
 {
     Json albumCounts = Json::object();
     QStringList albumKeys = m_albumCounts.keys();
@@ -1635,16 +1633,12 @@ QJsonObject RadioSession::constraintState() const
             {"profile", (parsedTaste && parsedTaste->is_object()) ? std::move(*parsedTaste) : Json::object()},
         };
     }
-    const std::string dumped = muzaiten::native::dumpJson(state);
-    return QJsonDocument::fromJson(QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size()))).object();
+    return state;
 }
 
-void RadioSession::restoreConstraintState(const QJsonObject &stateObj)
+void RadioSession::restoreConstraintState(const Json &stateObj)
 {
-    const QByteArray stateBytes = QJsonDocument(stateObj).toJson(QJsonDocument::Compact);
-    const auto parsedState = muzaiten::native::parseJson(
-        std::string_view(stateBytes.constData(), static_cast<std::size_t>(stateBytes.size())));
-    const Json state = (parsedState && parsedState->is_object()) ? *parsedState : Json::object();
+    const Json state = stateObj.is_object() ? stateObj : Json::object();
 
     if (const Json *taste = muzaiten::native::getObject(state, "tasteSeed")) {
         const QString name = toQString(muzaiten::native::getString(*taste, "name"));

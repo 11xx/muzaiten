@@ -84,9 +84,11 @@ int main(int argc, char **argv)
                                                         {}, args.value(0) == QLatin1String("relay"),
                                                         [] { return false; }, 0);
         if (invocation.exitCode != 0) return invocation.exitCode;
+        const QJsonObject providerObj = QJsonDocument::fromJson(
+            QByteArray::fromStdString(muzaiten::native::dumpJsonSafe(invocation.result))).object();
         emitObject({{QStringLiteral("semantic"), QJsonObject{
                         {QStringLiteral("state"), QStringLiteral("provider-ready")},
-                        {QStringLiteral("provider"), invocation.result}}}});
+                        {QStringLiteral("provider"), providerObj}}}});
         return 0;
     }
     if (args == QStringList{QStringLiteral("model"), QStringLiteral("download")}) {

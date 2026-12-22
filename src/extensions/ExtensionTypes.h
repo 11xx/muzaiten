@@ -1,10 +1,9 @@
 #pragma once
 
 #include "core/AsyncResult.h"
+#include "core/JsonQt.h"
 #include "core/Track.h"
 #include "extensions/ExtensionSettings.h"
-#include <QJsonArray>
-#include <QJsonObject>
 #include <QPair>
 #include <QStringList>
 #include <optional>
@@ -40,14 +39,14 @@ struct ExtensionStreamingCapacity {
     int minSpeculativeResolveIntervalMs = 0;
     int maxPrefetchDepth = 1;
     bool declared = false;
-    QJsonObject toJson() const;
+    muzaiten::native::Json toJson() const;
 };
 struct ExtensionConnectionRef {
     QString id;
     qint64 generation = 0;
     bool operator==(const ExtensionConnectionRef &) const = default;
-    QJsonObject toJson() const;
-    static std::optional<ExtensionConnectionRef> read(const QJsonObject &object);
+    muzaiten::native::Json toJson() const;
+    static std::optional<ExtensionConnectionRef> read(const muzaiten::native::Json &object);
 };
 struct ExtensionWorkStatus {
     int active = 0;
@@ -61,8 +60,8 @@ struct ExtensionArtworkDescriptor {
     bool provisional = false;
     bool operator==(const ExtensionArtworkDescriptor &) const = default;
     QString sha256Hex() const;
-    QJsonObject toJson() const;
-    static std::optional<ExtensionArtworkDescriptor> parse(const QJsonValue &value);
+    muzaiten::native::Json toJson() const;
+    static std::optional<ExtensionArtworkDescriptor> parse(const muzaiten::native::Json &value);
 };
 struct ExtensionConnectionStatus {
     ExtensionConnectionRef ref;
@@ -91,7 +90,7 @@ struct ExtensionReadiness {
     static std::optional<State> parseState(const QString &name);
 };
 QString extensionReadinessName(ExtensionReadiness::State state);
-bool extensionPositiveInteger(const QJsonValue &value, qint64 &out);
+bool extensionPositiveInteger(const muzaiten::native::Json &value, qint64 &out);
 inline constexpr qint64 extensionSafeInteger = 9007199254740991LL;
 enum class ExtensionSecretBackend { Keyring = 0, SessionMemory = 1, Passphrase = 2 };
 QString extensionSecretBackendName(ExtensionSecretBackend backend);
@@ -102,7 +101,7 @@ enum class ExtensionSecretHealth {
 struct ExtensionSecretStatus {
     ExtensionSecretBackend backend = ExtensionSecretBackend::Keyring;
     ExtensionSecretHealth health = ExtensionSecretHealth::Unchecked;
-    QJsonObject toJson() const;
+    muzaiten::native::Json toJson() const;
 };
 struct ExtensionStatus {
     QString releaseSource = QStringLiteral("local"), releaseTrust = QStringLiteral("Unverified");
@@ -126,7 +125,7 @@ struct ExtensionStatus {
     qint64 oldestUnackedMs = 0; // Unix time of the oldest retained event, zero when empty.
     QString lastError;
     QStringList missingRequirements;
-    QJsonObject compatibilityJson() const;
+    muzaiten::native::Json compatibilityJson() const;
     QString compatibilityMessage() const;
     int diagnosticCount = 0;
     bool signInAvailable = false;
@@ -194,20 +193,19 @@ struct ExtensionPlaylistDiffOp {
     QStringList items;
     QString ordering;
 
-    QJsonObject toJson() const
+    muzaiten::native::Json toJson() const
     {
-        QJsonObject obj{{QStringLiteral("op"), op}};
-        if (!ordering.isEmpty()) obj.insert(QStringLiteral("ordering"), ordering);
-        if (!item.isEmpty()) obj.insert(QStringLiteral("item"), item);
-        if (!occurrenceKey.isEmpty()) obj.insert(QStringLiteral("occurrence_key"), occurrenceKey);
-        if (!beforeOccurrenceKey.isEmpty()) obj.insert(QStringLiteral("before_occurrence_key"), beforeOccurrenceKey);
-        if (!afterOccurrenceKey.isEmpty()) obj.insert(QStringLiteral("after_occurrence_key"), afterOccurrenceKey);
-        if (!title.isEmpty()) obj.insert(QStringLiteral("title"), title);
-        if (!description.isEmpty()) obj.insert(QStringLiteral("description"), description);
+        namespace jsonqt = muzaiten::jsonqt;
+        muzaiten::native::Json obj{{"op", jsonqt::jstr(op)}};
+        if (!ordering.isEmpty()) obj["ordering"] = jsonqt::jstr(ordering);
+        if (!item.isEmpty()) obj["item"] = jsonqt::jstr(item);
+        if (!occurrenceKey.isEmpty()) obj["occurrence_key"] = jsonqt::jstr(occurrenceKey);
+        if (!beforeOccurrenceKey.isEmpty()) obj["before_occurrence_key"] = jsonqt::jstr(beforeOccurrenceKey);
+        if (!afterOccurrenceKey.isEmpty()) obj["after_occurrence_key"] = jsonqt::jstr(afterOccurrenceKey);
+        if (!title.isEmpty()) obj["title"] = jsonqt::jstr(title);
+        if (!description.isEmpty()) obj["description"] = jsonqt::jstr(description);
         if (!items.isEmpty()) {
-            QJsonArray arr;
-            for (const QString &entry : items) arr.append(entry);
-            obj.insert(QStringLiteral("items"), arr);
+            obj["items"] = jsonqt::toJsonStringArray(items);
         }
         return obj;
     }
@@ -236,17 +234,18 @@ struct ExtensionRadioSeed {
     QString isrc;
     qint64 durationMs = 0;
 
-    QJsonObject toJson() const
+    muzaiten::native::Json toJson() const
     {
-        QJsonObject obj{{QStringLiteral("kind"), kind}};
-        if (!id.isEmpty()) obj.insert(QStringLiteral("id"), id);
+        namespace jsonqt = muzaiten::jsonqt;
+        muzaiten::native::Json obj{{"kind", jsonqt::jstr(kind)}};
+        if (!id.isEmpty()) obj["id"] = jsonqt::jstr(id);
         if (kind == QStringLiteral("track")) {
-            QJsonObject trackObj{{QStringLiteral("title"), title}};
-            if (!artist.isEmpty()) trackObj.insert(QStringLiteral("artist"), artist);
-            if (!album.isEmpty()) trackObj.insert(QStringLiteral("album"), album);
-            if (!isrc.isEmpty()) trackObj.insert(QStringLiteral("isrc"), isrc);
-            if (durationMs > 0) trackObj.insert(QStringLiteral("duration_ms"), durationMs);
-            obj.insert(QStringLiteral("track"), trackObj);
+            muzaiten::native::Json trackObj{{"title", jsonqt::jstr(title)}};
+            if (!artist.isEmpty()) trackObj["artist"] = jsonqt::jstr(artist);
+            if (!album.isEmpty()) trackObj["album"] = jsonqt::jstr(album);
+            if (!isrc.isEmpty()) trackObj["isrc"] = jsonqt::jstr(isrc);
+            if (durationMs > 0) trackObj["duration_ms"] = durationMs;
+            obj["track"] = std::move(trackObj);
         }
         return obj;
     }
@@ -264,7 +263,7 @@ QString extensionStateName(ExtensionStatus::State state);
 // invoking one starts the helper. Disabled, unapproved, crashed and refused
 // entries cannot run actions.
 bool extensionCanInvokeActions(ExtensionStatus::State state);
-QJsonObject extensionStatusJson(const ExtensionStatus &status);
+muzaiten::native::Json extensionStatusJson(const ExtensionStatus &status);
 
 // Return the validated process-scoped token from a media resolution reply.
-QString extensionLeaseToken(const QJsonObject &reply);
+QString extensionLeaseToken(const muzaiten::native::Json &reply);

@@ -95,7 +95,7 @@ public:
     muzaiten::native::Signal<bool> scanBusyChanged;
     muzaiten::native::Signal<> libraryChanged;
     muzaiten::native::Signal<> playlistsChanged;
-    muzaiten::native::Signal<QJsonObject> queueSnapshotsChanged;
+    muzaiten::native::Signal<muzaiten::native::Json> queueSnapshotsChanged;
     muzaiten::native::Signal<QVector<Track>> tracksCommitted;
     muzaiten::native::Signal<QStringList> tracksMarkedMissing;
     muzaiten::native::Signal<int, int> importMpdProgress;
@@ -111,9 +111,9 @@ public:
     muzaiten::native::Signal<> albumRatingChanged;
     muzaiten::native::Signal<> coreRatingsChanged;
     muzaiten::native::Signal<AnalysisStatus> analysisStatusChanged;
-    muzaiten::native::Signal<QJsonObject, QString, bool> analysisFinished;
-    muzaiten::native::Signal<quint64, QJsonObject, QString> semanticStatusFinished;
-    muzaiten::native::Signal<QJsonObject> semanticModelProgress;
+    muzaiten::native::Signal<muzaiten::native::Json, QString, bool> analysisFinished;
+    muzaiten::native::Signal<quint64, muzaiten::native::Json, QString> semanticStatusFinished;
+    muzaiten::native::Signal<muzaiten::native::Json> semanticModelProgress;
     muzaiten::native::Signal<QString> semanticModelFinished;
     muzaiten::native::Signal<> backfillStatusChanged;
     muzaiten::native::Signal<> featureIndexMaintenanceFinished;
@@ -144,8 +144,8 @@ private:
     void enqueuePlaylist(muzaiten::native::AliveToken context, std::string id, muzaiten::domain::PlaylistCommand command,
         std::function<void(QString, QStringList, QString)> done);
     void enqueueWork(Async::RequestId request, muzaiten::native::AliveToken context,
-                     std::function<QJsonObject(AppCore &)> work,
-                     std::function<void(Async::Result<QJsonObject>)> done);
+                     std::function<muzaiten::native::Json(AppCore &)> work,
+                     std::function<void(Async::Result<muzaiten::native::Json>)> done);
     void enqueueReadPair(
         muzaiten::native::AliveToken context,
         std::function<muzaiten::domain::CoreResult<void>(const muzaiten::domain::PairedRead &,

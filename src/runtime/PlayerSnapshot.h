@@ -7,8 +7,6 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 
-#include <QJsonObject>
-
 struct RowRef {
     Async::Revision queueRevision = 0;
     int row = -1;

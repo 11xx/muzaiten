@@ -49,17 +49,16 @@
 #include "indexer/FeaturesMain.h"
 
 #include "core/ConsoleWriter.h"
+#include "core/JsonQt.h"
 #include "native/Crypto.h"
 #include "native/Deadline.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
+#include "native/Json.h"
 #include "native/Process.h"
 #include "native/ScopeGuard.h"
 #include "native/Sockets.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QMap>
 #include <QStringList>
 
@@ -96,6 +95,8 @@
 namespace {
 
 using namespace muzaiten::domain;
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 
 bool pathExists(const QString &p)
 {
@@ -425,19 +426,19 @@ QString starsText(int rating0To100)
     return out.isEmpty() ? QStringLiteral("unrated") : out;
 }
 
-void printStatus(const QJsonObject &status)
+void printStatus(const Json &status)
 {
     // Canonical track JSON: the player state lives under "playback", the tags
     // under "track", and ratings under "library".
-    const QJsonObject playback = status.value(QStringLiteral("playback")).toObject();
-    const QJsonObject track = status.value(QStringLiteral("track")).toObject();
-    const QJsonObject library = status.value(QStringLiteral("library")).toObject();
-    const QString title = track.value(QStringLiteral("title")).toString();
-    const QString artist = track.value(QStringLiteral("artist")).toString();
-    const QString album = track.value(QStringLiteral("album")).toString();
+    const Json playback = jsonqt::fieldObject(status, "playback");
+    const Json track = jsonqt::fieldObject(status, "track");
+    const Json library = jsonqt::fieldObject(status, "library");
+    const QString title = jsonqt::qstr(track, "title");
+    const QString artist = jsonqt::qstr(track, "artist");
+    const QString album = jsonqt::qstr(track, "album");
 
-    const QString errorCode = playback.value(QStringLiteral("error_code")).toString();
-    const QString errorText = playback.value(QStringLiteral("error")).toString();
+    const QString errorCode = jsonqt::qstr(playback, "error_code");
+    const QString errorText = jsonqt::qstr(playback, "error");
     const auto printErrorLine = [&]() {
         if (errorCode.isEmpty() && errorText.isEmpty()) return;
         if (!errorText.isEmpty() && !errorCode.isEmpty() && errorText != errorCode) {
@@ -448,34 +449,34 @@ void printStatus(const QJsonObject &status)
     };
 
     if (title.isEmpty() && artist.isEmpty()) {
-        std::printf("%s\n", qPrintable(playback.value(QStringLiteral("state")).toString(QStringLiteral("stopped"))));
+        std::printf("%s\n", qPrintable(jsonqt::qstr(playback, "state", QStringLiteral("stopped"))));
         printErrorLine();
         return;
     }
     std::printf("%s: %s - %s%s\n",
-                qPrintable(playback.value(QStringLiteral("state")).toString()),
+                qPrintable(jsonqt::qstr(playback, "state")),
                 qPrintable(artist.isEmpty() ? QStringLiteral("?") : artist),
                 qPrintable(title),
                 qPrintable(album.isEmpty() ? QString() : QStringLiteral(" [%1]").arg(album)));
     std::printf("%s/%s  vol %d%%  rating %s\n",
-                qPrintable(formatSeconds(playback.value(QStringLiteral("elapsed")).toDouble())),
-                qPrintable(formatSeconds(playback.value(QStringLiteral("duration")).toDouble())),
-                static_cast<int>(playback.value(QStringLiteral("volume")).toDouble()),
-                qPrintable(starsText(library.value(QStringLiteral("effective_rating")).toInt(-1))));
+                qPrintable(formatSeconds(jsonqt::doubleField(playback, "elapsed"))),
+                qPrintable(formatSeconds(jsonqt::doubleField(playback, "duration"))),
+                static_cast<int>(jsonqt::doubleField(playback, "volume")),
+                qPrintable(starsText(jsonqt::intField(library, "effective_rating", -1))));
 
     // Tech/quality line, when the scanned audio props are available (muzaiten
     // populates them; plain MPRIS sources leave them out).
-    const QJsonObject audio = status.value(QStringLiteral("audio")).toObject();
-    const QString codec = audio.value(QStringLiteral("codec")).toString();
-    const int bitDepth = audio.value(QStringLiteral("bit_depth")).toInt();
-    const int bitrate = audio.value(QStringLiteral("bitrate_kbps")).toInt();
+    const Json audio = jsonqt::fieldObject(status, "audio");
+    const QString codec = jsonqt::qstr(audio, "codec");
+    const int bitDepth = jsonqt::intField(audio, "bit_depth");
+    const int bitrate = jsonqt::intField(audio, "bitrate_kbps");
     QStringList quality;
-    if (!audio.value(QStringLiteral("verified")).toBool(true))
+    if (!jsonqt::boolField(audio, "verified", true))
         quality << QStringLiteral("Quality unverified");
     if (!codec.isEmpty()) {
         quality << codec;
     }
-    QString rateDepth = formatSampleRate(audio.value(QStringLiteral("sample_rate_hz")).toInt());
+    QString rateDepth = formatSampleRate(jsonqt::intField(audio, "sample_rate_hz"));
     if (bitDepth > 0) {
         rateDepth += (rateDepth.isEmpty() ? QString() : QStringLiteral("/")) + QStringLiteral("%1bit").arg(bitDepth);
     }
@@ -490,11 +491,11 @@ void printStatus(const QJsonObject &status)
     }
 
     // Only an output that needs attention earns a line.
-    const QJsonObject output = status.value(QStringLiteral("output")).toObject();
-    const QString route = output.value(QStringLiteral("route")).toString();
-    QString preferred = output.value(QStringLiteral("preferred_label")).toString();
+    const Json output = jsonqt::fieldObject(status, "output");
+    const QString route = jsonqt::qstr(output, "route");
+    QString preferred = jsonqt::qstr(output, "preferred_label");
     if (preferred.isEmpty()) {
-        preferred = output.value(QStringLiteral("preferred")).toString();
+        preferred = jsonqt::qstr(output, "preferred");
     }
     if (route == QStringLiteral("waiting")) {
         std::printf("output: waiting for %s\n", qPrintable(preferred));
@@ -502,7 +503,7 @@ void printStatus(const QJsonObject &status)
         std::printf("output: %s missing, playing through the system output\n", qPrintable(preferred));
     } else if (route == QStringLiteral("unsupported")) {
         std::printf("output: %s cannot use the chosen output\n",
-                    qPrintable(output.value(QStringLiteral("transport")).toString()));
+                    qPrintable(jsonqt::qstr(output, "transport")));
     }
     printErrorLine();
 }
@@ -541,16 +542,16 @@ bool parseTime(QString text, double &seconds, bool &relative)
     return std::isfinite(seconds);
 }
 
-QString trackLine(const QJsonObject &track)
+QString trackLine(const Json &track)
 {
-    const QString artist = track.value(QStringLiteral("artist")).toString();
-    const QString album = track.value(QStringLiteral("album")).toString();
+    const QString artist = jsonqt::qstr(track, "artist");
+    const QString album = jsonqt::qstr(track, "album");
     QString line = QStringLiteral("%1 - %2").arg(artist.isEmpty() ? QStringLiteral("?") : artist,
-                                                 track.value(QStringLiteral("title")).toString());
+                                                 jsonqt::qstr(track, "title"));
     if (!album.isEmpty()) {
         line += QStringLiteral(" [%1]").arg(album);
     }
-    const double duration = track.value(QStringLiteral("duration")).toDouble();
+    const double duration = jsonqt::doubleField(track, "duration");
     if (duration > 0) {
         line += QStringLiteral("  %1").arg(formatSeconds(duration));
     }
@@ -593,32 +594,32 @@ QString featuresDbPath()
     return StoreGeneration::process().features();
 }
 
-QJsonObject featureStatusJson(const QString &path, bool found, bool open, const FeatureStore::Status &status,
-                              int schemaVersion, const QString &message = {})
+Json featureStatusJson(const QString &path, bool found, bool open, const FeatureStore::Status &status,
+                       int schemaVersion, const QString &message = {})
 {
-    QJsonObject object{
-        {QStringLiteral("path"), path},
-        {QStringLiteral("found"), found},
-        {QStringLiteral("open"), open},
-        {QStringLiteral("files"), static_cast<double>(status.files)},
-        {QStringLiteral("ok"), static_cast<double>(status.ok)},
-        {QStringLiteral("failed"), static_cast<double>(status.failed)},
-        {QStringLiteral("groups"), static_cast<double>(status.groups)},
-        {QStringLiteral("featured"), static_cast<double>(status.featured)},
-        {QStringLiteral("featured_fresh"), static_cast<double>(status.featuredFresh)},
-        {QStringLiteral("featured_stale"), static_cast<double>(status.featuredStale)},
-        {QStringLiteral("dsp_version"), status.dspVersion},
-        {QStringLiteral("expected_dsp_version"), status.expectedDspVersion},
-        {QStringLiteral("embedded_groups"), static_cast<double>(status.embeddedGroups)},
-        {QStringLiteral("embedding_model"), status.embeddingModel},
-        {QStringLiteral("embedding_version"), status.embeddingVersion},
-        {QStringLiteral("neighbor_rows"), static_cast<double>(status.neighborRows)},
+    Json object{
+        {"path", jsonqt::jstr(path)},
+        {"found", found},
+        {"open", open},
+        {"files", static_cast<int64_t>(status.files)},
+        {"ok", static_cast<int64_t>(status.ok)},
+        {"failed", static_cast<int64_t>(status.failed)},
+        {"groups", static_cast<int64_t>(status.groups)},
+        {"featured", static_cast<int64_t>(status.featured)},
+        {"featured_fresh", static_cast<int64_t>(status.featuredFresh)},
+        {"featured_stale", static_cast<int64_t>(status.featuredStale)},
+        {"dsp_version", jsonqt::jstr(status.dspVersion)},
+        {"expected_dsp_version", jsonqt::jstr(status.expectedDspVersion)},
+        {"embedded_groups", static_cast<int64_t>(status.embeddedGroups)},
+        {"embedding_model", jsonqt::jstr(status.embeddingModel)},
+        {"embedding_version", jsonqt::jstr(status.embeddingVersion)},
+        {"neighbor_rows", static_cast<int64_t>(status.neighborRows)},
     };
     if (schemaVersion > 0) {
-        object.insert(QStringLiteral("schema_version"), schemaVersion);
+        object["schema_version"] = schemaVersion;
     }
     if (!message.isEmpty()) {
-        object.insert(QStringLiteral("message"), message);
+        object["message"] = jsonqt::jstr(message);
     }
     return object;
 }
@@ -698,17 +699,17 @@ QVector<DuplicateMember> duplicateMembers(Database &db, const FeatureStore &feat
     return members;
 }
 
-QJsonObject duplicateMemberJson(const DuplicateMember &member)
+Json duplicateMemberJson(const DuplicateMember &member)
 {
-    return QJsonObject{
-        {QStringLiteral("path"), member.track.path},
-        {QStringLiteral("codec"), member.track.codec},
-        {QStringLiteral("bit_depth"), member.track.bitDepth},
-        {QStringLiteral("sample_rate_hz"), member.track.sampleRateHz},
-        {QStringLiteral("bitrate_kbps"), member.track.bitrateKbps},
-        {QStringLiteral("quality_score"), member.qualityScore},
-        {QStringLiteral("pinned"), member.pinned},
-        {QStringLiteral("media"), QJsonArray::fromStringList(member.mediaTags)},
+    return Json{
+        {"path", jsonqt::jstr(member.track.path)},
+        {"codec", jsonqt::jstr(member.track.codec)},
+        {"bit_depth", member.track.bitDepth},
+        {"sample_rate_hz", member.track.sampleRateHz},
+        {"bitrate_kbps", member.track.bitrateKbps},
+        {"quality_score", member.qualityScore},
+        {"pinned", member.pinned},
+        {"media", jsonqt::toJsonStringArray(member.mediaTags)},
     };
 }
 
@@ -812,18 +813,18 @@ QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVec
     return results;
 }
 
-QJsonObject semanticResultJson(const SemanticSearchResult &result)
+Json semanticResultJson(const SemanticSearchResult &result)
 {
-    QJsonObject object = duplicateMemberJson(result.member);
-    object.insert(QStringLiteral("content_group_id"), static_cast<double>(result.groupId));
-    object.insert(QStringLiteral("score"), result.score);
-    object.insert(QStringLiteral("title"), result.member.track.title);
-    object.insert(QStringLiteral("artist"), result.member.track.artistName);
-    object.insert(QStringLiteral("album_artist"), result.member.track.albumArtistName);
-    object.insert(QStringLiteral("album"), result.member.track.albumTitle);
-    object.insert(QStringLiteral("date"), result.member.track.date);
-    object.insert(QStringLiteral("duration"), std::round(static_cast<double>(result.member.track.durationMs) / 10.0) / 100.0);
-    object.insert(QStringLiteral("rating"), result.member.track.rating0To100);
+    Json object = duplicateMemberJson(result.member);
+    object["content_group_id"] = static_cast<int64_t>(result.groupId);
+    object["score"] = result.score;
+    object["title"] = jsonqt::jstr(result.member.track.title);
+    object["artist"] = jsonqt::jstr(result.member.track.artistName);
+    object["album_artist"] = jsonqt::jstr(result.member.track.albumArtistName);
+    object["album"] = jsonqt::jstr(result.member.track.albumTitle);
+    object["date"] = jsonqt::jstr(result.member.track.date);
+    object["duration"] = std::round(static_cast<double>(result.member.track.durationMs) / 10.0) / 100.0;
+    object["rating"] = result.member.track.rating0To100;
     return object;
 }
 
@@ -874,26 +875,18 @@ bool hasNonAscii(const QString &s)
     return false;
 }
 
-QJsonArray genreRowsToJson(const QVector<GenreCuration::ReportRow> &rows)
+Json genreRowsToJson(const QVector<GenreCuration::ReportRow> &rows)
 {
-    QJsonArray array;
+    Json array = Json::array();
     for (const GenreCuration::ReportRow &row : rows) {
-        QJsonArray samples;
-        for (const QString &artist : row.sampleArtists) {
-            samples.append(artist);
-        }
-        QJsonArray flags;
-        for (const QString &flag : row.flags) {
-            flags.append(flag);
-        }
-        array.append(QJsonObject{
-            {QStringLiteral("genre"), row.genre},
-            {QStringLiteral("df"), row.df},
-            {QStringLiteral("idf"), row.idf},
-            {QStringLiteral("canonical"), row.canonical},
-            {QStringLiteral("status"), row.status},
-            {QStringLiteral("sample_artists"), samples},
-            {QStringLiteral("flags"), flags},
+        array.push_back(Json{
+            {"genre", jsonqt::jstr(row.genre)},
+            {"df", row.df},
+            {"idf", row.idf},
+            {"canonical", jsonqt::jstr(row.canonical)},
+            {"status", jsonqt::jstr(row.status)},
+            {"sample_artists", jsonqt::toJsonStringArray(row.sampleArtists)},
+            {"flags", jsonqt::toJsonStringArray(row.flags)},
         });
     }
     return array;
@@ -950,24 +943,24 @@ void printGenreReportTsv(const QVector<GenreCuration::ReportRow> &rows, int tagg
     out << "# end\tvocabulary_size\t" << rows.size() << "\ttagged_track_total\t" << taggedTrackTotal << '\n';
 }
 
-void printRadioReasons(const QJsonObject &response)
+void printRadioReasons(const Json &response)
 {
     muzaiten::core::ConsoleWriter out(stdout);
 
-    if (!response.value(QStringLiteral("active")).toBool()) {
+    if (!jsonqt::boolField(response, "active")) {
         out << "radio: inactive\n";
         return;
     }
 
-    const QString kind = response.value(QStringLiteral("kind")).toString(QStringLiteral("radio"));
-    const QJsonArray picks = response.value(QStringLiteral("picks")).toArray();
+    const QString kind = jsonqt::qstr(response, "kind", QStringLiteral("radio"));
+    const Json picks = jsonqt::fieldArray(response, "picks");
     out << "radio: " << (kind.isEmpty() ? QStringLiteral("active") : kind)
-        << " (" << picks.size() << " explained picks)\n";
-    for (qsizetype i = 0; i < picks.size(); ++i) {
-        const QJsonObject pick = picks.at(i).toObject();
-        const QString path = pick.value(QStringLiteral("path")).toString();
-        const QString artist = pick.value(QStringLiteral("artist")).toString();
-        const QString title = pick.value(QStringLiteral("title")).toString();
+        << " (" << static_cast<qsizetype>(picks.size()) << " explained picks)\n";
+    for (size_t i = 0; i < picks.size(); ++i) {
+        const Json &pick = picks.at(i);
+        const QString path = jsonqt::qstr(pick, "path");
+        const QString artist = jsonqt::qstr(pick, "artist");
+        const QString title = jsonqt::qstr(pick, "title");
         QString label = path;
         if (!artist.isEmpty() || !title.isEmpty()) {
             label = QStringLiteral("%1 - %2").arg(artist.isEmpty() ? QStringLiteral("?") : artist,
@@ -977,11 +970,11 @@ void printRadioReasons(const QJsonObject &response)
         if (label != path && !path.isEmpty()) {
             out << "    " << path << '\n';
         }
-        const QString sentence = pick.value(QStringLiteral("sentence")).toString();
+        const QString sentence = jsonqt::qstr(pick, "sentence");
         if (!sentence.isEmpty()) {
             out << "    " << sentence << '\n';
         }
-        const QString breakdown = pick.value(QStringLiteral("breakdown")).toString();
+        const QString breakdown = jsonqt::qstr(pick, "breakdown");
         if (!breakdown.isEmpty()) {
             out << "    " << breakdown << '\n';
         }
@@ -990,15 +983,15 @@ void printRadioReasons(const QJsonObject &response)
 
 constexpr const char kRadioScoringWeightsKey[] = "radio.scoringWeights";
 
-QJsonObject jsonObjectFromBytes(const QByteArray &json)
+Json jsonObjectFromBytes(const QByteArray &json)
 {
-    return QJsonDocument::fromJson(json).object();
+    return jsonqt::parseJsonObject(json).value_or(Json::object());
 }
 
 QString prettyJson(const QByteArray &json)
 {
-    const QJsonDocument document = QJsonDocument::fromJson(json);
-    return QString::fromUtf8(document.toJson(QJsonDocument::Indented)).trimmed();
+    const auto document = jsonqt::parseJsonBytes(json);
+    return document ? jsonqt::toJsonQString(*document, 4).trimmed() : QString();
 }
 
 bool parseWeightsForCli(const QByteArray &json, TrackScorer::Weights *weights, QString *error)
@@ -1070,59 +1063,65 @@ QByteArray activeWeightsJson(const RadioProfileStore &profiles)
     return TrackScorer::weightsToJson(profiles.activeProfile().weights);
 }
 
-QJsonObject weightsDiffJson(const QByteArray &activeJson, const QByteArray &suggestedJson)
+Json weightsDiffJson(const QByteArray &activeJson, const QByteArray &suggestedJson)
 {
-    const QJsonObject active = jsonObjectFromBytes(activeJson);
-    const QJsonObject suggested = jsonObjectFromBytes(suggestedJson);
-    QStringList keys = active.keys();
-    for (const QString &key : suggested.keys()) {
+    const Json active = jsonObjectFromBytes(activeJson);
+    const Json suggested = jsonObjectFromBytes(suggestedJson);
+    QStringList keys = jsonqt::objectKeys(active);
+    for (const QString &key : jsonqt::objectKeys(suggested)) {
         if (!keys.contains(key)) {
             keys.push_back(key);
         }
     }
     keys.sort(Qt::CaseInsensitive);
 
-    QJsonObject diff;
+    Json diff = Json::object();
     for (const QString &key : keys) {
-        const QJsonValue activeValue = active.value(key);
-        const QJsonValue suggestedValue = suggested.value(key);
-        const bool bothNumeric = activeValue.isDouble() && suggestedValue.isDouble();
-        const bool changed = bothNumeric
-            ? std::abs(activeValue.toDouble() - suggestedValue.toDouble()) > 0.000001
-            : activeValue != suggestedValue;
+        const std::string keyStr = jsonqt::jstr(key);
+        const Json *activePtr = jsonqt::findField(active, keyStr);
+        const Json *suggestedPtr = jsonqt::findField(suggested, keyStr);
+        bool changed = false;
+        if (activePtr && suggestedPtr) {
+            const bool bothNumeric = activePtr->is_number() && suggestedPtr->is_number();
+            changed = bothNumeric
+                ? std::abs(activePtr->get<double>() - suggestedPtr->get<double>()) > 0.000001
+                : *activePtr != *suggestedPtr;
+        } else {
+            changed = (activePtr != nullptr) != (suggestedPtr != nullptr);
+        }
         if (changed) {
-            diff.insert(key, QJsonObject{
-                {QStringLiteral("active"), activeValue},
-                {QStringLiteral("suggested"), suggestedValue},
-            });
+            diff[keyStr] = Json{
+                {"active", activePtr ? *activePtr : Json(nullptr)},
+                {"suggested", suggestedPtr ? *suggestedPtr : Json(nullptr)},
+            };
         }
     }
     return diff;
 }
 
-QJsonObject componentResultJson(const WeightLearner::ComponentResult &row,
-                                const TrackScorer::Weights &activeWeights)
+Json componentResultJson(const WeightLearner::ComponentResult &row,
+                         const TrackScorer::Weights &activeWeights)
 {
     double activeWeight = 0.0;
     WeightLearner::componentWeight(activeWeights, row.componentName, &activeWeight);
-    return QJsonObject{
-        {QStringLiteral("component"), row.componentName},
-        {QStringLiteral("weight_key"), row.weightKey},
-        {QStringLiteral("coefficient"), row.coefficient},
-        {QStringLiteral("multiplier"), row.multiplier},
-        {QStringLiteral("default_weight"), row.defaultWeight},
-        {QStringLiteral("active_weight"), activeWeight},
-        {QStringLiteral("suggested_weight"), row.suggestedWeight},
-        {QStringLiteral("non_zero_samples"), row.nonZeroSamples},
+    return Json{
+        {"component", jsonqt::jstr(row.componentName)},
+        {"weight_key", jsonqt::jstr(row.weightKey)},
+        {"coefficient", row.coefficient},
+        {"multiplier", row.multiplier},
+        {"default_weight", row.defaultWeight},
+        {"active_weight", activeWeight},
+        {"suggested_weight", row.suggestedWeight},
+        {"non_zero_samples", row.nonZeroSamples},
     };
 }
 
-QJsonArray componentResultsJson(const QVector<WeightLearner::ComponentResult> &components,
-                                const TrackScorer::Weights &activeWeights)
+Json componentResultsJson(const QVector<WeightLearner::ComponentResult> &components,
+                          const TrackScorer::Weights &activeWeights)
 {
-    QJsonArray array;
+    Json array = Json::array();
     for (const WeightLearner::ComponentResult &row : components) {
-        array.append(componentResultJson(row, activeWeights));
+        array.push_back(componentResultJson(row, activeWeights));
     }
     return array;
 }
@@ -1159,17 +1158,16 @@ void printRadioLearnPlain(const WeightLearner::Result &learned,
     }
 
     out << "suggested weights:\n" << prettyJson(learned.suggestedWeightsJson) << '\n';
-    const QJsonObject diff = weightsDiffJson(activeJson, learned.suggestedWeightsJson);
+    const Json diff = weightsDiffJson(activeJson, learned.suggestedWeightsJson);
     out << "diff vs active:\n";
-    if (diff.isEmpty()) {
+    if (diff.empty()) {
         out << "  (none)\n";
     } else {
-        for (auto it = diff.constBegin(); it != diff.constEnd(); ++it) {
-            const QJsonObject row = it.value().toObject();
-            out << "  " << it.key() << ": "
-                << QString::number(row.value(QStringLiteral("active")).toDouble(), 'f', 6)
+        for (const auto &[key, row] : diff.items()) {
+            out << "  " << QString::fromStdString(key) << ": "
+                << QString::number(jsonqt::doubleField(row, "active"), 'f', 6)
                 << " -> "
-                << QString::number(row.value(QStringLiteral("suggested")).toDouble(), 'f', 6)
+                << QString::number(jsonqt::doubleField(row, "suggested"), 'f', 6)
                 << '\n';
         }
     }
@@ -1253,26 +1251,25 @@ int runRadioLearn(QStringList arguments, bool json)
 
     if (json) {
         muzaiten::core::ConsoleWriter out(stdout);
-        out << QString::fromUtf8(QJsonDocument(QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("dry_run"), dryRun},
-            {QStringLiteral("profile"), profileName.isEmpty() ? QJsonValue(QJsonValue::Null)
-                                                              : QJsonValue(profileName)},
-            {QStringLiteral("sample_count"), learned.sampleCount},
-            {QStringLiteral("positive_labels"), learned.positiveLabels},
-            {QStringLiteral("play_samples"), load.playSamples},
-            {QStringLiteral("removal_samples"), load.removalSamples},
-            {QStringLiteral("removal_weight"), WeightLearnerData::kRemovalWeight},
-            {QStringLiteral("min_samples"), options.minSamples},
-            {QStringLiteral("min_positive_labels"), options.minPositiveLabels},
-            {QStringLiteral("join_window_seconds"), WeightLearnerData::kJoinWindowSecs},
-            {QStringLiteral("skipped_invalid_weights"), load.skippedInvalidWeights},
-            {QStringLiteral("skipped_no_signals"), load.skippedNoSignals},
-            {QStringLiteral("components"), componentResultsJson(learned.components, activeWeights)},
-            {QStringLiteral("active"), jsonObjectFromBytes(activeJson)},
-            {QStringLiteral("suggested"), jsonObjectFromBytes(learned.suggestedWeightsJson)},
-            {QStringLiteral("diff"), weightsDiffJson(activeJson, learned.suggestedWeightsJson)},
-        }).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(Json{
+            {"ok", true},
+            {"dry_run", dryRun},
+            {"profile", profileName.isEmpty() ? Json(nullptr) : Json(jsonqt::jstr(profileName))},
+            {"sample_count", learned.sampleCount},
+            {"positive_labels", learned.positiveLabels},
+            {"play_samples", load.playSamples},
+            {"removal_samples", load.removalSamples},
+            {"removal_weight", WeightLearnerData::kRemovalWeight},
+            {"min_samples", options.minSamples},
+            {"min_positive_labels", options.minPositiveLabels},
+            {"join_window_seconds", WeightLearnerData::kJoinWindowSecs},
+            {"skipped_invalid_weights", load.skippedInvalidWeights},
+            {"skipped_no_signals", load.skippedNoSignals},
+            {"components", componentResultsJson(learned.components, activeWeights)},
+            {"active", jsonObjectFromBytes(activeJson)},
+            {"suggested", jsonObjectFromBytes(learned.suggestedWeightsJson)},
+            {"diff", weightsDiffJson(activeJson, learned.suggestedWeightsJson)},
+        }) << '\n';
     } else {
         printRadioLearnPlain(learned, activeWeights, activeJson, load, profileName, dryRun);
     }
@@ -1455,14 +1452,14 @@ int runRadioProfileExchange(const QString &verb, QStringList arguments, bool jso
     RadioProfileExchange::encode(profile, true, &preview, &error);
     muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
-        out << QString::fromUtf8(QJsonDocument(QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("action"), verb},
-            {QStringLiteral("dry_run"), dryRun},
-            {QStringLiteral("requires_replace"), !exporting && exists},
-            {QStringLiteral("contents"), RadioProfileExchange::contentsDescription()},
-            {QStringLiteral("profile"), QJsonDocument::fromJson(preview).object()},
-        }).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(Json{
+            {"ok", true},
+            {"action", jsonqt::jstr(verb)},
+            {"dry_run", dryRun},
+            {"requires_replace", !exporting && exists},
+            {"contents", jsonqt::jstr(RadioProfileExchange::contentsDescription())},
+            {"profile", jsonqt::parseJsonObject(preview).value_or(Json::object())},
+        }) << '\n';
     } else {
         out << "radio-weights: " << (exporting ? "exported " : dryRun ? "preview " : "imported ")
             << profile.name << '\n' << RadioProfileExchange::contentsDescription() << '\n';
@@ -1521,11 +1518,11 @@ int runRadioWeights(QStringList arguments, bool json)
     if (verb == QLatin1String("get")) {
         const QByteArray active = activeWeightsJson(profiles);
         if (json) {
-            out << QString::fromUtf8(QJsonDocument(QJsonObject{
-                {QStringLiteral("profile"), profiles.activeProfileName()},
-                {QStringLiteral("active"), jsonObjectFromBytes(active)},
-                {QStringLiteral("effective"), jsonObjectFromBytes(active)},
-            }).toJson(QJsonDocument::Compact)) << '\n';
+            out << jsonqt::toJsonQString(Json{
+                {"profile", jsonqt::jstr(profiles.activeProfileName())},
+                {"active", jsonObjectFromBytes(active)},
+                {"effective", jsonObjectFromBytes(active)},
+            }) << '\n';
         } else {
             out << "active profile: " << profiles.activeProfileName() << '\n';
             out << "weights:\n" << prettyJson(active) << '\n';
@@ -1535,16 +1532,16 @@ int runRadioWeights(QStringList arguments, bool json)
 
     if (verb == QLatin1String("list")) {
         if (json) {
-            QJsonArray array;
+            Json array = Json::array();
             for (const RadioProfile &profile : profiles.profiles()) {
-                array.append(QJsonObject{
-                    {QStringLiteral("name"), profile.name},
-                    {QStringLiteral("weights"), jsonObjectFromBytes(TrackScorer::weightsToJson(profile.weights))},
-                    {QStringLiteral("updated_at"), profile.modifiedAtUtc},
-                    {QStringLiteral("active"), profile.name == profiles.activeProfileName()},
+                array.push_back(Json{
+                    {"name", jsonqt::jstr(profile.name)},
+                    {"weights", jsonObjectFromBytes(TrackScorer::weightsToJson(profile.weights))},
+                    {"updated_at", jsonqt::jstr(profile.modifiedAtUtc)},
+                    {"active", profile.name == profiles.activeProfileName()},
                 });
             }
-            out << QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)) << '\n';
+            out << jsonqt::toJsonQString(array) << '\n';
         } else {
             for (const RadioProfile &profile : profiles.profiles()) {
                 out << (profile.name == profiles.activeProfileName() ? "* " : "  ")
@@ -1570,13 +1567,13 @@ int runRadioWeights(QStringList arguments, bool json)
         }
         const QByteArray compact = TrackScorer::weightsToJson(weights);
         if (json) {
-            out << QString::fromUtf8(QJsonDocument(QJsonObject{
-                {QStringLiteral("ok"), true},
-                {QStringLiteral("action"), QStringLiteral("set")},
-                {QStringLiteral("active"), jsonObjectFromBytes(compact)},
-                {QStringLiteral("effective"), jsonObjectFromBytes(TrackScorer::weightsToJson(weights))},
-                {QStringLiteral("takes_effect"), QStringLiteral("next application launch")},
-            }).toJson(QJsonDocument::Compact)) << '\n';
+            out << jsonqt::toJsonQString(Json{
+                {"ok", true},
+                {"action", "set"},
+                {"active", jsonObjectFromBytes(compact)},
+                {"effective", jsonObjectFromBytes(TrackScorer::weightsToJson(weights))},
+                {"takes_effect", "next application launch"},
+            }) << '\n';
         } else {
             out << "radio-weights: set active profile weights; takes effect on next application launch\n";
         }
@@ -1594,12 +1591,12 @@ int runRadioWeights(QStringList arguments, bool json)
             return fail(QStringLiteral("could not save radio profile"));
         }
         if (json) {
-            out << QString::fromUtf8(QJsonDocument(QJsonObject{
-                {QStringLiteral("ok"), true},
-                {QStringLiteral("action"), QStringLiteral("save")},
-                {QStringLiteral("name"), profileName},
-                {QStringLiteral("weights"), jsonObjectFromBytes(snapshot)},
-            }).toJson(QJsonDocument::Compact)) << '\n';
+            out << jsonqt::toJsonQString(Json{
+                {"ok", true},
+                {"action", "save"},
+                {"name", jsonqt::jstr(profileName)},
+                {"weights", jsonObjectFromBytes(snapshot)},
+            }) << '\n';
         } else {
             out << "radio-weights: saved profile " << profileName << '\n';
         }
@@ -1614,13 +1611,13 @@ int runRadioWeights(QStringList arguments, bool json)
             return fail(QStringLiteral("could not save radio profile"));
         }
         if (json) {
-            out << QString::fromUtf8(QJsonDocument(QJsonObject{
-                {QStringLiteral("ok"), true},
-                {QStringLiteral("action"), QStringLiteral("apply")},
-                {QStringLiteral("name"), profileName},
-                {QStringLiteral("active"), jsonObjectFromBytes(activeWeightsJson(profiles))},
-                {QStringLiteral("takes_effect"), QStringLiteral("next application launch")},
-            }).toJson(QJsonDocument::Compact)) << '\n';
+            out << jsonqt::toJsonQString(Json{
+                {"ok", true},
+                {"action", "apply"},
+                {"name", jsonqt::jstr(profileName)},
+                {"active", jsonObjectFromBytes(activeWeightsJson(profiles))},
+                {"takes_effect", "next application launch"},
+            }) << '\n';
         } else {
             out << "radio-weights: selected profile " << profileName
                 << "; takes effect on next application launch\n";
@@ -1638,11 +1635,11 @@ int runRadioWeights(QStringList arguments, bool json)
         return fail(QStringLiteral("could not save radio profile"));
     }
     if (json) {
-        out << QString::fromUtf8(QJsonDocument(QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("action"), QStringLiteral("remove")},
-            {QStringLiteral("name"), profileName},
-        }).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(Json{
+            {"ok", true},
+            {"action", "remove"},
+            {"name", jsonqt::jstr(profileName)},
+        }) << '\n';
     } else {
         out << "radio-weights: removed profile " << profileName << '\n';
     }
@@ -1929,11 +1926,15 @@ int runSearch(QStringList arguments, bool json)
         return fail(load.error);
     }
     if (cacheInfo) {
-        const QJsonObject info{{QStringLiteral("schema"), QStringLiteral("muzaiten-search-cache/1")},
-            {QStringLiteral("reason"), load.cacheReason}, {QStringLiteral("used_cache"), load.usedCache},
-            {QStringLiteral("rebuilt"), load.rebuilt}, {QStringLiteral("source_revision"), load.sourceRevision},
-            {QStringLiteral("track_count"), load.trackCount}};
-        muzaiten::core::ConsoleWriter(stdout) << QJsonDocument(info).toJson(QJsonDocument::Compact) << '\n';
+        const Json info{
+            {"schema", "muzaiten-search-cache/1"},
+            {"reason", jsonqt::jstr(load.cacheReason)},
+            {"used_cache", load.usedCache},
+            {"rebuilt", load.rebuilt},
+            {"source_revision", static_cast<int64_t>(load.sourceRevision)},
+            {"track_count", load.trackCount},
+        };
+        muzaiten::core::ConsoleWriter(stdout) << jsonqt::toJsonBytes(info) << '\n';
         return 0;
     }
 
@@ -1960,22 +1961,22 @@ int runSearch(QStringList arguments, bool json)
     muzaiten::core::ConsoleWriter out(stdout);
 
     if (json) {
-        QJsonArray array;
+        Json array = Json::array();
         for (const Search::SearchRecord *r : records) {
-            QJsonObject row{
-                {QStringLiteral("path"), TrackJson::publicPath(r->path)},
-                {QStringLiteral("title"), r->title},
-                {QStringLiteral("artist"), r->artistName},
-                {QStringLiteral("album"), r->albumTitle},
-                {QStringLiteral("date"), r->date},
-                {QStringLiteral("duration"), std::round(static_cast<double>(r->durationMs) / 10.0) / 100.0},
-                {QStringLiteral("rating"), r->rating0To100},
+            Json row{
+                {"path", jsonqt::jstr(TrackJson::publicPath(r->path))},
+                {"title", jsonqt::jstr(r->title)},
+                {"artist", jsonqt::jstr(r->artistName)},
+                {"album", jsonqt::jstr(r->albumTitle)},
+                {"date", jsonqt::jstr(r->date)},
+                {"duration", std::round(static_cast<double>(r->durationMs) / 10.0) / 100.0},
+                {"rating", r->rating0To100},
             };
             const auto portable = TrackJson::portable(Search::trackFromRecord(*r));
-            if (!portable.isEmpty()) row.insert(QStringLiteral("portable"), portable);
-            array.append(row);
+            if (!portable.empty()) row["portable"] = portable;
+            array.push_back(std::move(row));
         }
-        out << QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(array) << '\n';
         return 0;
     }
 
@@ -2084,7 +2085,7 @@ int runSemanticSearch(QStringList arguments, bool json)
     }
 
     QString vectorError;
-    QJsonObject queryMetadata;
+    Json queryMetadata = Json::object();
     QVector<float> queryVector;
     bool fromCache = false;
     if (!queryVectorJson.isEmpty()) {
@@ -2108,13 +2109,11 @@ int runSemanticSearch(QStringList arguments, bool json)
     if (queryVectorJson.isEmpty() && !fromCache && features.schemaVersion() >= 5) {
         const auto generation = features.activeSemanticGeneration();
         const bool matches = generation.valid()
-            && queryMetadata.value(QStringLiteral("capability")).toString() == generation.capability
-            && queryMetadata.value(QStringLiteral("model")).toString() == generation.model
-            && queryMetadata.value(QStringLiteral("checkpoint_sha256")).toString()
-                == generation.checkpointSha256
-            && queryMetadata.value(QStringLiteral("feature_revision")).toString()
-                == generation.featureRevision
-            && queryMetadata.value(QStringLiteral("dim")).toInt() == generation.vectorDimension;
+            && jsonqt::qstr(queryMetadata, "capability") == generation.capability
+            && jsonqt::qstr(queryMetadata, "model") == generation.model
+            && jsonqt::qstr(queryMetadata, "checkpoint_sha256") == generation.checkpointSha256
+            && jsonqt::qstr(queryMetadata, "feature_revision") == generation.featureRevision
+            && jsonqt::intField(queryMetadata, "dim") == generation.vectorDimension;
         if (!matches) {
             return fail(QStringLiteral(
                 "semantic query generation does not match the active features.sqlite generation; refresh semantic features"));
@@ -2134,11 +2133,11 @@ int runSemanticSearch(QStringList arguments, bool json)
 
     muzaiten::core::ConsoleWriter out(stdout);
     if (jsonOut) {
-        QJsonArray array;
+        Json array = Json::array();
         for (const SemanticSearchResult &result : results) {
-            array.append(semanticResultJson(result));
+            array.push_back(semanticResultJson(result));
         }
-        out << QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(array) << '\n';
         return 0;
     }
 
@@ -2193,7 +2192,7 @@ int runGenreReport(QStringList arguments, bool json)
     }
     if (json) {
         muzaiten::core::ConsoleWriter out(stdout);
-        out << QString::fromUtf8(QJsonDocument(genreRowsToJson(rows)).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(genreRowsToJson(rows)) << '\n';
     } else if (plain) {
         printGenreReportTsv(rows, taggedTrackTotal);
     } else {
@@ -2213,8 +2212,7 @@ int runFeaturesStatus(QStringList arguments, bool json)
     if (!pathExists(path)) {
         const QString message = QStringLiteral("features.sqlite not found");
         if (json) {
-            out << QString::fromUtf8(QJsonDocument(
-                featureStatusJson(path, false, false, {}, -1, message)).toJson(QJsonDocument::Compact)) << '\n';
+            out << jsonqt::toJsonQString(featureStatusJson(path, false, false, {}, -1, message)) << '\n';
         } else {
             out << message << " at " << path << '\n';
         }
@@ -2225,16 +2223,14 @@ int runFeaturesStatus(QStringList arguments, bool json)
     if (!store.isOpen()) {
         const QString message = QStringLiteral("features.sqlite unsupported or unreadable");
         if (json) {
-            out << QString::fromUtf8(QJsonDocument(
-                featureStatusJson(path, true, false, {}, -1, message)).toJson(QJsonDocument::Compact)) << '\n';
+            out << jsonqt::toJsonQString(featureStatusJson(path, true, false, {}, -1, message)) << '\n';
         }
         return fail(QStringLiteral("%1 at %2").arg(message, path));
     }
 
     const FeatureStore::Status status = store.status();
     if (json) {
-        out << QString::fromUtf8(QJsonDocument(
-            featureStatusJson(path, true, true, status, store.schemaVersion())).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(featureStatusJson(path, true, true, status, store.schemaVersion())) << '\n';
         return 0;
     }
 
@@ -2318,7 +2314,7 @@ int runDuplicateGroups(QStringList arguments, bool json)
     }
     const auto qualified = core ? SelectedRadioLibrary::analysis(features, files) : nullptr;
     const auto &analysis = qualified ? *qualified : features;
-    QJsonArray groupsJson;
+    Json groupsJson = Json::array();
     int printed = 0;
     for (qint64 groupId : analysis.contentGroupIds(minSize)) {
         QString pinnedPath = pins.value(groupId);
@@ -2341,15 +2337,15 @@ int runDuplicateGroups(QStringList arguments, bool json)
         }
         const QString bestPath = QualityRank::bestPath(copies, pinnedPath);
         if (json) {
-            QJsonArray memberArray;
+            Json memberArray = Json::array();
             for (const DuplicateMember &member : members) {
-                memberArray.append(duplicateMemberJson(member));
+                memberArray.push_back(duplicateMemberJson(member));
             }
-            groupsJson.append(QJsonObject{
-                {QStringLiteral("content_group_id"), static_cast<double>(groupId)},
-                {QStringLiteral("pin"), pinnedPath},
-                {QStringLiteral("best_path"), bestPath},
-                {QStringLiteral("members"), memberArray},
+            groupsJson.push_back(Json{
+                {"content_group_id", static_cast<int64_t>(groupId)},
+                {"pin", jsonqt::jstr(pinnedPath)},
+                {"best_path", jsonqt::jstr(bestPath)},
+                {"members", std::move(memberArray)},
             });
         } else {
             out << "group " << groupId << " (" << members.size() << " copies";
@@ -2369,7 +2365,7 @@ int runDuplicateGroups(QStringList arguments, bool json)
     }
 
     if (json) {
-        out << QString::fromUtf8(QJsonDocument(groupsJson).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(groupsJson) << '\n';
     } else if (printed == 0) {
         out << "duplicate-groups: no groups with at least " << minSize << " library members\n";
     }
@@ -2419,85 +2415,87 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
     return error;
 }
 
-QJsonObject checkpointLineage(const CheckpointLineage &lineage)
+Json checkpointLineage(const CheckpointLineage &lineage)
 {
-    return {{QStringLiteral("installation"), QString::fromStdString(lineage.installation)},
-        {QStringLiteral("core_origin"), QString::fromStdString(lineage.coreOrigin)},
-        {QStringLiteral("history_origin"), QString::fromStdString(lineage.historyOrigin)}};
+    return Json{
+        {"installation", lineage.installation},
+        {"core_origin", lineage.coreOrigin},
+        {"history_origin", lineage.historyOrigin},
+    };
 }
 
-QJsonObject checkpointSegment(const muzaiten::musicdata::BundleRecoveryPoint &segment)
+Json checkpointSegment(const muzaiten::musicdata::BundleRecoveryPoint &segment)
 {
     const QByteArray digest(reinterpret_cast<const char *>(segment.digest.data()), segment.digest.size());
-    return {{QStringLiteral("generation"), QString::fromStdString(segment.generation)},
-        {QStringLiteral("sha256"), QString::fromLatin1(digest.toHex())}};
-}
-
-QJsonArray checkpointSegments(const std::vector<muzaiten::musicdata::BundleRecoveryPoint> &segments)
-{
-    QJsonArray output;
-    for (const auto &segment : segments) output.append(checkpointSegment(segment));
-    return output;
-}
-
-QJsonValue checkpointSuffix(const std::optional<std::vector<muzaiten::musicdata::BundleRecoveryPoint>> &suffix)
-{
-    return suffix ? QJsonValue(checkpointSegments(*suffix)) : QJsonValue::Null;
-}
-
-QJsonObject checkpointSummary(const CheckpointManifest &manifest)
-{
-    auto output = checkpointLineage(manifest.lineage);
-    const QJsonObject details{
-        {QStringLiteral("local_listener"), manifest.localListener.empty()
-            ? QJsonValue::Null : QJsonValue(QString::fromStdString(manifest.localListener))},
-        {QStringLiteral("core_frontier"), QString::number(manifest.cut.coreFrontier)},
-        {QStringLiteral("history_frontier"), QString::number(manifest.cut.historyFrontier)},
-        {QStringLiteral("pair_frontier"), QString::number(manifest.cut.applied)},
-        {QStringLiteral("captured_at_ms"), static_cast<qint64>(manifest.capturedAtMs)},
-        {QStringLiteral("completed_at_ms"), static_cast<qint64>(manifest.completedAtMs)},
-        {QStringLiteral("segments"), checkpointSegments(manifest.segments)}
+    return Json{
+        {"generation", segment.generation},
+        {"sha256", digest.toHex().toStdString()},
     };
-    for (auto entry = details.constBegin(); entry != details.constEnd(); ++entry)
-        output.insert(entry.key(), entry.value());
+}
+
+Json checkpointSegments(const std::vector<muzaiten::musicdata::BundleRecoveryPoint> &segments)
+{
+    Json output = Json::array();
+    for (const auto &segment : segments) output.push_back(checkpointSegment(segment));
     return output;
 }
 
-QJsonObject recoveryPointSummary(const CheckpointRecoveryPoint &point)
+Json checkpointSuffix(const std::optional<std::vector<muzaiten::musicdata::BundleRecoveryPoint>> &suffix)
 {
-    auto output = checkpointSummary(point.manifest);
+    return suffix ? checkpointSegments(*suffix) : Json(nullptr);
+}
+
+Json checkpointSummary(const CheckpointManifest &manifest)
+{
+    Json output = checkpointLineage(manifest.lineage);
+    output["local_listener"] = manifest.localListener.empty() ? Json(nullptr) : Json(manifest.localListener);
+    output["core_frontier"] = std::to_string(manifest.cut.coreFrontier);
+    output["history_frontier"] = std::to_string(manifest.cut.historyFrontier);
+    output["pair_frontier"] = std::to_string(manifest.cut.applied);
+    output["captured_at_ms"] = static_cast<int64_t>(manifest.capturedAtMs);
+    output["completed_at_ms"] = static_cast<int64_t>(manifest.completedAtMs);
+    output["segments"] = checkpointSegments(manifest.segments);
+    return output;
+}
+
+Json recoveryPointSummary(const CheckpointRecoveryPoint &point)
+{
+    Json output = checkpointSummary(point.manifest);
     constexpr const char *kinds[]{"current", "retained", "prefix"};
-    output.insert(QStringLiteral("kind"), QString::fromLatin1(kinds[static_cast<int>(point.kind)]));
-    output.insert(QStringLiteral("tip"), checkpointSegment(point.manifest.segments.back()));
-    output.insert(QStringLiteral("unrecovered_suffix"), point.suffixThrough
-        ? QJsonValue(checkpointSegments(point.unrecoveredSuffix)) : QJsonValue::Null);
-    output.insert(QStringLiteral("suffix_through"), point.suffixThrough
-        ? QJsonValue(checkpointSegment(*point.suffixThrough)) : QJsonValue::Null);
+    output["kind"] = kinds[static_cast<int>(point.kind)];
+    output["tip"] = checkpointSegment(point.manifest.segments.back());
+    output["unrecovered_suffix"] = point.suffixThrough
+        ? checkpointSegments(point.unrecoveredSuffix) : Json(nullptr);
+    output["suffix_through"] = point.suffixThrough
+        ? checkpointSegment(*point.suffixThrough) : Json(nullptr);
     if (point.kind == CheckpointPointKind::Prefix)
-        output.insert(QStringLiteral("completed_at_ms"), QJsonValue::Null);
+        output["completed_at_ms"] = nullptr;
     return output;
 }
 
-QJsonObject recoveryScanSummary(const CheckpointRecoveryScan &scan)
+Json recoveryScanSummary(const CheckpointRecoveryScan &scan)
 {
-    QJsonArray lineages;
+    Json lineages = Json::array();
     for (const auto &lineage : scan.lineages) {
         constexpr const char *states[]{"verified", "missing", "damaged"};
-        auto output = checkpointLineage(lineage.lineage);
-        output.insert(QStringLiteral("current"), QString::fromLatin1(states[static_cast<int>(lineage.current)]));
+        Json output = checkpointLineage(lineage.lineage);
+        output["current"] = states[static_cast<int>(lineage.current)];
         if (!lineage.currentIssue.empty())
-            output.insert(QStringLiteral("issue"), QString::fromStdString(lineage.currentIssue));
-        output.insert(QStringLiteral("unverified_current_suffix"), checkpointSuffix(lineage.unverifiedCurrentSuffix));
-        QJsonArray points;
-        for (const auto &point : lineage.points) points.append(recoveryPointSummary(point));
-        output.insert(QStringLiteral("points"), points);
-        lineages.append(output);
+            output["issue"] = lineage.currentIssue;
+        output["unverified_current_suffix"] = checkpointSuffix(lineage.unverifiedCurrentSuffix);
+        Json points = Json::array();
+        for (const auto &point : lineage.points) points.push_back(recoveryPointSummary(point));
+        output["points"] = std::move(points);
+        lineages.push_back(std::move(output));
     }
-    return {{QStringLiteral("lineages"), lineages}, {QStringLiteral("metrics"), QJsonObject{
-        {QStringLiteral("serialized_bytes"), static_cast<qint64>(scan.serializedBytes)},
-        {QStringLiteral("decoded_bytes"), static_cast<qint64>(scan.decodedBytes)},
-        {QStringLiteral("segments_verified"), static_cast<qint64>(scan.segmentsVerified)}
-    }}};
+    return Json{
+        {"lineages", std::move(lineages)},
+        {"metrics", Json{
+            {"serialized_bytes", static_cast<int64_t>(scan.serializedBytes)},
+            {"decoded_bytes", static_cast<int64_t>(scan.decodedBytes)},
+            {"segments_verified", static_cast<int64_t>(scan.segmentsVerified)},
+        }},
+    };
 }
 
 int checkpointError(const CoreError &error)
@@ -2548,7 +2546,7 @@ int runRecoveryInspection(const QStringList &args, const std::filesystem::path &
     if (!installRecoveryCancellation())
         return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
     const auto stopped = [] { return recoveryInterrupted != 0; };
-    QJsonObject output;
+    Json output = Json::object();
     if (args[0] == QLatin1String("discover")) {
         const auto scan = discoverCheckpoints(directory, {}, stopped);
         if (!scan) return recoveryInspectionError(scan.error());
@@ -2562,7 +2560,7 @@ int runRecoveryInspection(const QStringList &args, const std::filesystem::path &
         output = recoveryPointSummary(*point);
     }
     if (stopped()) return recoveryInspectionError({CoreErrorCode::Cancelled, "Checkpoint inspection cancelled"});
-    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    std::printf("%s\n", muzaiten::native::dumpJsonSafe(output).c_str());
     return 0;
 }
 
@@ -2588,15 +2586,15 @@ int runCheckpointRestore(QStringList args, const std::filesystem::path &source)
         args[8].toStdString(), std::move(listener), prefix == 1};
     const auto result = restoreCheckpoint(command, {}, [] { return recoveryInterrupted != 0; });
     if (!result) return recoveryInspectionError(result.error());
-    const QJsonObject output{
-        {QStringLiteral("operation"), QString::fromStdString(result->operation)},
-        {QStringLiteral("local_listener"), QString::fromStdString(result->listener)},
-        {QStringLiteral("source"), checkpointLineage(result->source)},
-        {QStringLiteral("tip"), checkpointSegment(result->point)},
-        {QStringLiteral("installed"), checkpointLineage(result->installed)},
-        {QStringLiteral("replayed"), result->replayed}
+    const Json output{
+        {"operation", result->operation},
+        {"local_listener", result->listener},
+        {"source", checkpointLineage(result->source)},
+        {"tip", checkpointSegment(result->point)},
+        {"installed", checkpointLineage(result->installed)},
+        {"replayed", result->replayed},
     };
-    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    std::printf("%s\n", muzaiten::native::dumpJsonSafe(output).c_str());
     return 0;
 }
 
@@ -2627,10 +2625,10 @@ QString ratingReasonName(RatingReason reason)
     return QStringLiteral("none");
 }
 
-QJsonValue preferenceValueJson(const std::optional<Preference> &value)
+Json preferenceValueJson(const std::optional<Preference> &value)
 {
-    if (!value) return QJsonValue::Null;
-    return *value == Preference::Like ? QJsonValue(QStringLiteral("like")) : QJsonValue(QStringLiteral("dislike"));
+    if (!value) return nullptr;
+    return *value == Preference::Like ? Json("like") : Json("dislike");
 }
 
 QString reconciliationJsonName(ListenerReconciliation value)
@@ -2643,16 +2641,16 @@ QString reconciliationJsonName(ListenerReconciliation value)
     return QStringLiteral("none");
 }
 
-QJsonArray restoreListenersJson(const std::vector<RestoreListenerSummary> &items)
+Json restoreListenersJson(const std::vector<RestoreListenerSummary> &items)
 {
-    QJsonArray out;
+    Json out = Json::array();
     for (const auto &item : items) {
-        out.append(QJsonObject{
-            {QStringLiteral("listener"), QString::fromStdString(item.listener)},
-            {QStringLiteral("role"), QString::fromStdString(item.role)},
-            {QStringLiteral("ratings"), static_cast<qint64>(item.ratings)},
-            {QStringLiteral("preferences"), static_cast<qint64>(item.preferences)},
-            {QStringLiteral("listens"), static_cast<qint64>(item.listens)},
+        out.push_back(Json{
+            {"listener", item.listener},
+            {"role", item.role},
+            {"ratings", static_cast<int64_t>(item.ratings)},
+            {"preferences", static_cast<int64_t>(item.preferences)},
+            {"listens", static_cast<int64_t>(item.listens)},
         });
     }
     return out;
@@ -2721,82 +2719,80 @@ int runCheckpointPreview(const QStringList &args, const std::filesystem::path &s
     if (!result) return recoveryInspectionError(result.error());
 
     constexpr const char *kinds[]{"current", "retained", "prefix"};
-    QJsonArray ratings;
+    Json ratings = Json::array();
     for (const auto &row : result->ratings) {
-        ratings.append(QJsonObject{
-            {QStringLiteral("subject"), QString::fromStdString(row.subject)},
-            {QStringLiteral("local_state"), personalStateName(row.localState)},
-            {QStringLiteral("local_score"), row.localScore ? QJsonValue(static_cast<int>(*row.localScore)) : QJsonValue::Null},
-            {QStringLiteral("source_state"), personalStateName(row.sourceState)},
-            {QStringLiteral("source_score"), row.sourceScore ? QJsonValue(static_cast<int>(*row.sourceScore)) : QJsonValue::Null},
-            {QStringLiteral("linked_active_state"), personalStateName(row.linkedActiveState)},
-            {QStringLiteral("linked_active_score"), row.linkedActiveScore ? QJsonValue(static_cast<int>(*row.linkedActiveScore)) : QJsonValue::Null},
-            {QStringLiteral("linked_reason"), ratingReasonName(row.linkedReason)},
-            {QStringLiteral("linked_conflict"), row.linkedConflict},
-            {QStringLiteral("linked_competing_heads"), static_cast<qint64>(row.linkedCompetingHeads)},
-            {QStringLiteral("equal_score"), row.equalScore},
-            {QStringLiteral("outcome"), QString::fromStdString(row.outcome)},
+        ratings.push_back(Json{
+            {"subject", row.subject},
+            {"local_state", jsonqt::jstr(personalStateName(row.localState))},
+            {"local_score", row.localScore ? Json(static_cast<int>(*row.localScore)) : Json(nullptr)},
+            {"source_state", jsonqt::jstr(personalStateName(row.sourceState))},
+            {"source_score", row.sourceScore ? Json(static_cast<int>(*row.sourceScore)) : Json(nullptr)},
+            {"linked_active_state", jsonqt::jstr(personalStateName(row.linkedActiveState))},
+            {"linked_active_score", row.linkedActiveScore ? Json(static_cast<int>(*row.linkedActiveScore)) : Json(nullptr)},
+            {"linked_reason", jsonqt::jstr(ratingReasonName(row.linkedReason))},
+            {"linked_conflict", row.linkedConflict},
+            {"linked_competing_heads", static_cast<int64_t>(row.linkedCompetingHeads)},
+            {"equal_score", row.equalScore},
+            {"outcome", row.outcome},
         });
     }
-    QJsonArray preferences;
+    Json preferences = Json::array();
     for (const auto &row : result->preferences) {
-        preferences.append(QJsonObject{
-            {QStringLiteral("subject"), QString::fromStdString(row.subject)},
-            {QStringLiteral("local_state"), personalStateName(row.localState)},
-            {QStringLiteral("local_value"), preferenceValueJson(row.localValue)},
-            {QStringLiteral("source_state"), personalStateName(row.sourceState)},
-            {QStringLiteral("source_value"), preferenceValueJson(row.sourceValue)},
-            {QStringLiteral("linked_state"), personalStateName(row.linkedState)},
-            {QStringLiteral("linked_value"), preferenceValueJson(row.linkedValue)},
-            {QStringLiteral("linked_conflict"), row.linkedConflict},
-            {QStringLiteral("linked_competing_heads"), static_cast<qint64>(row.linkedCompetingHeads)},
-            {QStringLiteral("outcome"), QString::fromStdString(row.outcome)},
+        preferences.push_back(Json{
+            {"subject", row.subject},
+            {"local_state", jsonqt::jstr(personalStateName(row.localState))},
+            {"local_value", preferenceValueJson(row.localValue)},
+            {"source_state", jsonqt::jstr(personalStateName(row.sourceState))},
+            {"source_value", preferenceValueJson(row.sourceValue)},
+            {"linked_state", jsonqt::jstr(personalStateName(row.linkedState))},
+            {"linked_value", preferenceValueJson(row.linkedValue)},
+            {"linked_conflict", row.linkedConflict},
+            {"linked_competing_heads", static_cast<int64_t>(row.linkedCompetingHeads)},
+            {"outcome", row.outcome},
         });
     }
-    QJsonArray foreign;
+    Json foreign = Json::array();
     for (const auto &row : result->foreignAnnotations) {
-        foreign.append(QJsonObject{
-            {QStringLiteral("listener"), QString::fromStdString(row.listener)},
-            {QStringLiteral("subject"), QString::fromStdString(row.subject)},
-            {QStringLiteral("kind"), QString::fromStdString(row.kind)},
-            {QStringLiteral("state"), personalStateName(row.state)},
-            {QStringLiteral("score"), row.score ? QJsonValue(static_cast<int>(*row.score)) : QJsonValue::Null},
-            {QStringLiteral("preference"), preferenceValueJson(row.preference)},
-            {QStringLiteral("origin"), QString::fromStdString(row.origin)},
+        foreign.push_back(Json{
+            {"listener", row.listener},
+            {"subject", row.subject},
+            {"kind", row.kind},
+            {"state", jsonqt::jstr(personalStateName(row.state))},
+            {"score", row.score ? Json(static_cast<int>(*row.score)) : Json(nullptr)},
+            {"preference", preferenceValueJson(row.preference)},
+            {"origin", row.origin},
         });
     }
 
     static constexpr const char *genreChoices[] = {"uncaptured", "keep_prior", "use_checkpoint", "replace_prior"};
-    QJsonObject output{
-        {QStringLiteral("genre_curation"), QString::fromLatin1(genreChoices[static_cast<int>(result->genreCuration)])},
-        {QStringLiteral("prior_generation"), QString::fromStdString(result->priorGeneration)},
-        {QStringLiteral("local_listener"), QString::fromStdString(result->localListener)},
-        {QStringLiteral("source_listener"), result->sourceListener
-            ? QJsonValue(QString::fromStdString(*result->sourceListener)) : QJsonValue::Null},
-        {QStringLiteral("source_listener_known"), result->sourceListenerKnown},
-        {QStringLiteral("selected_source_listener"), result->selectedSourceListener
-            ? QJsonValue(QString::fromStdString(*result->selectedSourceListener)) : QJsonValue::Null},
-        {QStringLiteral("already_linked"), result->alreadyLinked},
-        {QStringLiteral("requires_reconciliation_choice"), result->requiresReconciliationChoice},
-        {QStringLiteral("link_eligible"), result->linkEligible},
-        {QStringLiteral("source"), checkpointLineage(result->source)},
-        {QStringLiteral("tip"), checkpointSegment(result->point)},
-        {QStringLiteral("kind"), QString::fromLatin1(kinds[static_cast<int>(result->pointKind)])},
-        {QStringLiteral("unrecovered_suffix"), checkpointSegments(result->unrecoveredSuffix)},
-        {QStringLiteral("local_listeners"), restoreListenersJson(result->localListeners)},
-        {QStringLiteral("source_listeners"), restoreListenersJson(result->sourceListeners)},
-        {QStringLiteral("ratings"), ratings},
-        {QStringLiteral("preferences"), preferences},
-        {QStringLiteral("foreign_annotations"), foreign},
-        {QStringLiteral("listens"), QJsonObject{
-            {QStringLiteral("prior"), static_cast<qint64>(result->priorListens)},
-            {QStringLiteral("source"), static_cast<qint64>(result->sourceListens)},
-            {QStringLiteral("merged"), static_cast<qint64>(result->mergedListens)},
+    Json output{
+        {"genre_curation", genreChoices[static_cast<int>(result->genreCuration)]},
+        {"prior_generation", result->priorGeneration},
+        {"local_listener", result->localListener},
+        {"source_listener", result->sourceListener ? Json(*result->sourceListener) : Json(nullptr)},
+        {"source_listener_known", result->sourceListenerKnown},
+        {"selected_source_listener", result->selectedSourceListener ? Json(*result->selectedSourceListener) : Json(nullptr)},
+        {"already_linked", result->alreadyLinked},
+        {"requires_reconciliation_choice", result->requiresReconciliationChoice},
+        {"link_eligible", result->linkEligible},
+        {"source", checkpointLineage(result->source)},
+        {"tip", checkpointSegment(result->point)},
+        {"kind", kinds[static_cast<int>(result->pointKind)]},
+        {"unrecovered_suffix", checkpointSegments(result->unrecoveredSuffix)},
+        {"local_listeners", restoreListenersJson(result->localListeners)},
+        {"source_listeners", restoreListenersJson(result->sourceListeners)},
+        {"ratings", std::move(ratings)},
+        {"preferences", std::move(preferences)},
+        {"foreign_annotations", std::move(foreign)},
+        {"listens", Json{
+            {"prior", static_cast<int64_t>(result->priorListens)},
+            {"source", static_cast<int64_t>(result->sourceListens)},
+            {"merged", static_cast<int64_t>(result->mergedListens)},
         }},
     };
     if (!result->legacyAdoption.empty())
-        output.insert(QStringLiteral("legacy_adoption"), QString::fromStdString(result->legacyAdoption));
-    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+        output["legacy_adoption"] = result->legacyAdoption;
+    std::printf("%s\n", muzaiten::native::dumpJsonSafe(output).c_str());
     return 0;
 }
 
@@ -2860,19 +2856,18 @@ int runCheckpointActivate(const QStringList &args, const std::filesystem::path &
     const auto result = activateCheckpointRestore(command, {}, [] { return recoveryInterrupted != 0; });
     if (!result) return recoveryInspectionError(result.error());
 
-    const QJsonObject output{
-        {QStringLiteral("operation"), QString::fromStdString(result->operation)},
-        {QStringLiteral("prior_generation"), QString::fromStdString(result->priorGeneration)},
-        {QStringLiteral("local_listener"), QString::fromStdString(result->localListener)},
-        {QStringLiteral("reconciled_listener"), result->reconciledListener
-            ? QJsonValue(QString::fromStdString(*result->reconciledListener)) : QJsonValue::Null},
-        {QStringLiteral("reconciliation"), reconciliationJsonName(result->reconciliation)},
-        {QStringLiteral("source"), checkpointLineage(result->source)},
-        {QStringLiteral("tip"), checkpointSegment(result->point)},
-        {QStringLiteral("installed"), checkpointLineage(result->installed)},
-        {QStringLiteral("replayed"), result->replayed},
+    const Json output{
+        {"operation", result->operation},
+        {"prior_generation", result->priorGeneration},
+        {"local_listener", result->localListener},
+        {"reconciled_listener", result->reconciledListener ? Json(*result->reconciledListener) : Json(nullptr)},
+        {"reconciliation", jsonqt::jstr(reconciliationJsonName(result->reconciliation))},
+        {"source", checkpointLineage(result->source)},
+        {"tip", checkpointSegment(result->point)},
+        {"installed", checkpointLineage(result->installed)},
+        {"replayed", result->replayed},
     };
-    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    std::printf("%s\n", muzaiten::native::dumpJsonSafe(output).c_str());
     return 0;
 }
 
@@ -2887,7 +2882,7 @@ int runCheckpoint(const QStringList &args)
     if ((verb == QLatin1String("discover") && args.size() == 2)
         || (verb == QLatin1String("inspect") && args.size() == 7))
         return runRecoveryInspection(args, directory);
-    QJsonObject output;
+    Json output = Json::object();
     if (verb == QLatin1String("verify") && args.size() == 5) {
         const CheckpointLineage lineage{args[2].toStdString(), args[3].toStdString(), args[4].toStdString()};
         const auto manifest = verifyCheckpoint(directory, lineage);
@@ -2913,20 +2908,22 @@ int runCheckpoint(const QStringList &args)
         if (!written) return checkpointError(written.error());
         output = checkpointSummary(written->manifest);
         const auto &metrics = written->metrics;
-        output.insert(QStringLiteral("published"), written->published);
-        output.insert(QStringLiteral("metrics"), QJsonObject{
-            {QStringLiteral("drain_ms"), static_cast<qint64>(metrics.drain.count())}, {QStringLiteral("pin_ms"), static_cast<qint64>(metrics.pin.count())},
-            {QStringLiteral("snapshot_ms"), static_cast<qint64>(metrics.snapshot.count())},
-            {QStringLiteral("materialize_ms"), static_cast<qint64>(metrics.materialize.count())}, {QStringLiteral("verify_ms"), static_cast<qint64>(metrics.verify.count())},
-            {QStringLiteral("wal_growth_bytes"), static_cast<qint64>(metrics.walGrowthBytes)},
-            {QStringLiteral("scratch_bytes"), static_cast<qint64>(metrics.scratchBytes)},
-            {QStringLiteral("decoded_bytes"), static_cast<qint64>(metrics.decodedBytes)},
-            {QStringLiteral("serialized_bytes"), static_cast<qint64>(metrics.serializedBytes)}
-        });
+        output["published"] = written->published;
+        output["metrics"] = Json{
+            {"drain_ms", static_cast<int64_t>(metrics.drain.count())},
+            {"pin_ms", static_cast<int64_t>(metrics.pin.count())},
+            {"snapshot_ms", static_cast<int64_t>(metrics.snapshot.count())},
+            {"materialize_ms", static_cast<int64_t>(metrics.materialize.count())},
+            {"verify_ms", static_cast<int64_t>(metrics.verify.count())},
+            {"wal_growth_bytes", static_cast<int64_t>(metrics.walGrowthBytes)},
+            {"scratch_bytes", static_cast<int64_t>(metrics.scratchBytes)},
+            {"decoded_bytes", static_cast<int64_t>(metrics.decodedBytes)},
+            {"serialized_bytes", static_cast<int64_t>(metrics.serializedBytes)},
+        };
     } else {
         return fail(QStringLiteral("Use checkpoint advance, compact, verify, discover, inspect, restore, preview, activate or survivor with the required arguments"));
     }
-    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    std::printf("%s\n", muzaiten::native::dumpJsonSafe(output).c_str());
     return 0;
 }
 
@@ -2971,11 +2968,11 @@ int runPinCopy(QStringList arguments, bool json)
 
     muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
-        out << QString::fromUtf8(QJsonDocument(QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("content_group_id"), static_cast<double>(groupId)},
-            {QStringLiteral("pinned_path"), path},
-        }).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(Json{
+            {"ok", true},
+            {"content_group_id", static_cast<int64_t>(groupId)},
+            {"pinned_path", jsonqt::jstr(path)},
+        }) << '\n';
     } else {
         out << "pin-copy: group " << groupId << " -> " << path << '\n';
     }
@@ -3014,10 +3011,10 @@ int runUnpinCopy(QStringList arguments, bool json)
 
     muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
-        out << QString::fromUtf8(QJsonDocument(QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("content_group_id"), static_cast<double>(groupId)},
-        }).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(Json{
+            {"ok", true},
+            {"content_group_id", static_cast<int64_t>(groupId)},
+        }) << '\n';
     } else {
         out << "unpin-copy: removed pin for group " << groupId << '\n';
     }
@@ -3070,19 +3067,24 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
     const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), false)).toStdString();
     muzaiten::native::UnixClientSocket socket;
     if (socket.connect(encodedSock, connectTimeoutMs)) {
-        const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
-            {QStringLiteral("action"), action}, {QStringLiteral("term"), term}, {QStringLiteral("canonical"), canonical}};
-        const QJsonObject request{{QStringLiteral("command"), QStringLiteral("genre-settings-edit")}, {QStringLiteral("args"), args}};
-        const QByteArray encodedReq = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
-        if (!socket.writeAll(std::string_view(encodedReq.constData(), static_cast<size_t>(encodedReq.size())), replyTimeoutMs))
+        const Json args{
+            {"store_generation", selected->corePath().generationId().text()},
+            {"action", jsonqt::jstr(action)},
+            {"term", jsonqt::jstr(term)},
+            {"canonical", jsonqt::jstr(canonical)},
+        };
+        const Json request{{"command", "genre-settings-edit"}, {"args", args}};
+        const std::string encodedReq = muzaiten::native::dumpJsonSafe(request) + '\n';
+        if (!socket.writeAll(encodedReq, replyTimeoutMs))
             return std::unexpected(QStringLiteral("No genre settings reply from muzaiten"));
         const auto replyLine = socket.readLine(4 * 1024 * 1024, replyTimeoutMs);
         if (!replyLine.has_value())
             return std::unexpected(QStringLiteral("No genre settings reply from muzaiten"));
-        const auto reply = QJsonDocument::fromJson(QByteArray(replyLine->data(), static_cast<qsizetype>(replyLine->size()))).object();
-        if (!reply.value(QStringLiteral("ok")).toBool())
-            return std::unexpected(reply.value(QStringLiteral("error")).toString(QStringLiteral("Invalid genre settings reply")));
-        return reply.value(QStringLiteral("term")).toString();
+        const auto parsed = muzaiten::native::parseJson(*replyLine);
+        const Json reply = (parsed && parsed->is_object()) ? *parsed : Json::object();
+        if (!jsonqt::boolField(reply, "ok"))
+            return std::unexpected(jsonqt::qstr(reply, "error", QStringLiteral("Invalid genre settings reply")));
+        return jsonqt::qstr(reply, "term");
     }
     if (socket.lastError() != muzaiten::native::SocketError::NotFound
         && socket.lastError() != muzaiten::native::SocketError::Refused)
@@ -3128,11 +3130,7 @@ int runRadioGenre(QStringList arguments, bool json)
         QStringList ignored = settings->ignored.values();
         ignored.sort(Qt::CaseInsensitive);
         if (json) {
-            QJsonArray array;
-            for (const QString &genre : ignored) {
-                array.append(genre);
-            }
-            out << QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)) << '\n';
+            out << jsonqt::toJsonQString(jsonqt::toJsonStringArray(ignored)) << '\n';
         } else {
             for (const QString &genre : ignored) {
                 out << genre << '\n';
@@ -3148,11 +3146,11 @@ int runRadioGenre(QStringList arguments, bool json)
     if (!saved) return fail(saved.error());
     const auto &canonical = *saved;
     if (json) {
-        out << QString::fromUtf8(QJsonDocument(QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("action"), ignored ? QStringLiteral("ignore") : QStringLiteral("unignore")},
-            {QStringLiteral("genre"), canonical},
-        }).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(Json{
+            {"ok", true},
+            {"action", ignored ? "ignore" : "unignore"},
+            {"genre", jsonqt::jstr(canonical)},
+        }) << '\n';
     } else {
         out << "radio-genre: " << (ignored ? QStringLiteral("ignored ") : QStringLiteral("unignored "))
             << canonical << '\n';
@@ -3187,14 +3185,14 @@ int runGenreAlias(QStringList arguments, bool json)
         QStringList keys = aliases.keys();
         keys.sort(Qt::CaseInsensitive);
         if (json) {
-            QJsonArray array;
+            Json array = Json::array();
             for (const QString &alias : keys) {
-                array.append(QJsonObject{
-                    {QStringLiteral("alias"), alias},
-                    {QStringLiteral("canonical"), aliases.value(alias)},
+                array.push_back(Json{
+                    {"alias", jsonqt::jstr(alias)},
+                    {"canonical", jsonqt::jstr(aliases.value(alias))},
                 });
             }
-            out << QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)) << '\n';
+            out << jsonqt::toJsonQString(array) << '\n';
         } else {
             for (const QString &alias : keys) {
                 out << alias << '\t' << aliases.value(alias) << '\n';
@@ -3211,11 +3209,11 @@ int runGenreAlias(QStringList arguments, bool json)
         const auto saved = editGenreSettings(generation, EditGenreAlias{alias, std::nullopt}, verb, alias);
         if (!saved) return fail(saved.error());
         if (json) {
-            out << QString::fromUtf8(QJsonDocument(QJsonObject{
-                {QStringLiteral("ok"), true},
-                {QStringLiteral("action"), QStringLiteral("remove")},
-                {QStringLiteral("alias"), alias},
-            }).toJson(QJsonDocument::Compact)) << '\n';
+            out << jsonqt::toJsonQString(Json{
+                {"ok", true},
+                {"action", "remove"},
+                {"alias", jsonqt::jstr(alias)},
+            }) << '\n';
         } else {
             out << "genre-alias: removed " << alias << '\n';
         }
@@ -3230,12 +3228,12 @@ int runGenreAlias(QStringList arguments, bool json)
         verb, validation.aliasFolded, validation.canonicalFolded);
     if (!saved) return fail(saved.error());
     if (json) {
-        out << QString::fromUtf8(QJsonDocument(QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("action"), QStringLiteral("set")},
-            {QStringLiteral("alias"), validation.aliasFolded},
-            {QStringLiteral("canonical"), validation.canonicalFolded},
-        }).toJson(QJsonDocument::Compact)) << '\n';
+        out << jsonqt::toJsonQString(Json{
+            {"ok", true},
+            {"action", "set"},
+            {"alias", jsonqt::jstr(validation.aliasFolded)},
+            {"canonical", jsonqt::jstr(validation.canonicalFolded)},
+        }) << '\n';
     } else {
         out << "genre-alias: " << validation.aliasFolded << " -> " << validation.canonicalFolded << '\n';
     }
@@ -3279,7 +3277,7 @@ bool waitPidFdExit(int pidFd, const muzaiten::native::Deadline &deadline)
 
 namespace {
 
-bool takeRevision(QStringList &arguments, QJsonObject &args)
+bool takeRevision(QStringList &arguments, Json &args)
 {
     const auto index = arguments.indexOf(QStringLiteral("--revision"));
     if (index < 0) return true;
@@ -3289,21 +3287,21 @@ bool takeRevision(QStringList &arguments, QJsonObject &args)
     const auto revision = arguments.takeAt(index).toLongLong(&ok);
     if (!ok || revision < 0 || revision > 9007199254740991LL || arguments.contains(QStringLiteral("--revision")))
         return false;
-    args.insert(QStringLiteral("revision"), revision);
+    args["revision"] = static_cast<int64_t>(revision);
     return true;
 }
 
-bool takeTarget(QStringList &arguments, QJsonObject &args, const QStringList &allowed)
+bool takeTarget(QStringList &arguments, Json &args, const QStringList &allowed)
 {
     for (qsizetype pos = 0; pos < arguments.size(); ++pos) {
         const auto option = arguments[pos];
         if (!option.startsWith(QStringLiteral("--")) || !allowed.contains(option.mid(2))) continue;
         const auto key = option.mid(2);
-        for (const auto &other : allowed) if (args.contains(other)) return false;
+        for (const auto &other : allowed) if (args.contains(jsonqt::jstr(other))) return false;
         if (pos + 1 == arguments.size() || arguments[pos + 1].isEmpty()
             || arguments[pos + 1].startsWith(QStringLiteral("--"))) return false;
         arguments.removeAt(pos);
-        args.insert(key, arguments.takeAt(pos));
+        args[jsonqt::jstr(key)] = jsonqt::jstr(arguments.takeAt(pos));
         --pos;
     }
     return true;
@@ -3563,7 +3561,7 @@ int runStartupProbe(const QString &desktop, int argc, char **argv, int guiComman
         else forwarded.append(word);
     }
     if (!forwarded.contains(QStringLiteral("--no-tray"))) forwarded.append(QStringLiteral("--no-tray"));
-    QJsonArray measurements;
+    Json measurements = Json::array();
     QVector<double> times;
     for (int sample = 0; sample < samples; ++sample) {
         muzaiten::native::ProcessSpec spec;
@@ -3578,20 +3576,22 @@ int runStartupProbe(const QString &desktop, int argc, char **argv, int guiComman
             std::fputs("muzaiten: startup probe could not finish\n", stderr);
             return 1;
         }
-        const auto result = QJsonDocument::fromJson(QByteArray(child.stdoutData.data(), static_cast<qsizetype>(child.stdoutData.size()))).object();
-        if (child.termSignal != 0 || child.exitCode != 0 || !result.value(QStringLiteral("ok")).toBool()) {
-            const QJsonObject refusal{{QStringLiteral("ok"), false},
-                {QStringLiteral("error"), QStringLiteral("Startup probe failed or profile is already owned")},
-                {QStringLiteral("sample"), sample + 1}};
-            if (json) std::puts(QJsonDocument(refusal).toJson(QJsonDocument::Compact).constData());
+        const auto parsed = muzaiten::native::parseJson(child.stdoutData);
+        const Json result = (parsed && parsed->is_object()) ? *parsed : Json::object();
+        if (child.termSignal != 0 || child.exitCode != 0 || !jsonqt::boolField(result, "ok")) {
+            const Json refusal{
+                {"ok", false},
+                {"error", "Startup probe failed or profile is already owned"},
+                {"sample", sample + 1},
+            };
+            if (json) std::puts(muzaiten::native::dumpJsonSafe(refusal).c_str());
             else std::fputs("muzaiten: startup probe failed or profile is already owned\n", stderr);
             return 1;
         }
-        measurements.append(result);
-        for (const auto &value : result.value(QStringLiteral("phases")).toArray()) {
-            const auto row = value.toObject();
-            if (row.value(QStringLiteral("phase")) == QStringLiteral("runtime_ready") && row.value(QStringLiteral("ok")).toBool()) {
-                times.append(row.value(QStringLiteral("ms")).toDouble());
+        measurements.push_back(result);
+        for (const auto &row : jsonqt::fieldArray(result, "phases")) {
+            if (jsonqt::qstr(row, "phase") == QStringLiteral("runtime_ready") && jsonqt::boolField(row, "ok")) {
+                times.append(jsonqt::doubleField(row, "ms"));
                 break;
             }
         }
@@ -3601,23 +3601,26 @@ int runStartupProbe(const QString &desktop, int argc, char **argv, int guiComman
     const double median = samples % 2 ? times[samples / 2] : (times[samples / 2 - 1] + times[samples / 2]) / 2;
     QMap<QString, QVector<double>> phases;
     for (const auto &sample : measurements) {
-        for (const auto &value : sample.toObject().value(QStringLiteral("phases")).toArray()) {
-            const auto row = value.toObject();
-            if (row.value(QStringLiteral("ok")).toBool())
-                phases[row.value(QStringLiteral("phase")).toString()].append(row.value(QStringLiteral("ms")).toDouble());
+        for (const auto &row : jsonqt::fieldArray(sample, "phases")) {
+            if (jsonqt::boolField(row, "ok"))
+                phases[jsonqt::qstr(row, "phase")].append(jsonqt::doubleField(row, "ms"));
         }
     }
-    QJsonObject medians;
+    Json medians = Json::object();
     for (auto it = phases.begin(); it != phases.end(); ++it) {
         auto values = it.value();
         if (values.size() != samples) continue;
         std::sort(values.begin(), values.end());
-        medians.insert(it.key(), samples % 2 ? values[samples / 2]
-            : (values[samples / 2 - 1] + values[samples / 2]) / 2);
+        medians[jsonqt::jstr(it.key())] = samples % 2 ? values[samples / 2]
+            : (values[samples / 2 - 1] + values[samples / 2]) / 2;
     }
-    const QJsonObject result{{QStringLiteral("ok"), true}, {QStringLiteral("samples"), measurements},
-                             {QStringLiteral("median_ms"), median}, {QStringLiteral("median_phases_ms"), medians}};
-    if (json) std::puts(QJsonDocument(result).toJson(QJsonDocument::Compact).constData());
+    const Json result{
+        {"ok", true},
+        {"samples", std::move(measurements)},
+        {"median_ms", median},
+        {"median_phases_ms", std::move(medians)},
+    };
+    if (json) std::puts(muzaiten::native::dumpJsonSafe(result).c_str());
     else std::printf("%d launches, median runtime_ready %.3f ms\n", samples, median);
     return 0;
 }
@@ -3856,7 +3859,7 @@ int main(int argc, char **argv) try
     if (command == QLatin1String("proposals")) return runPortableProposals(arguments, json);
     if (command == QLatin1String("identity")) return runIdentityCli(arguments, json);
     if (command == QLatin1String("authority")) return runAuthorityCli(arguments, json);
-    QJsonObject args;
+    Json args = Json::object();
 
     if (command == QLatin1String("toggle")) {
         command = QStringLiteral("play-pause");
@@ -3920,53 +3923,53 @@ int main(int argc, char **argv) try
         if (verb == QLatin1String("list") || verb == QLatin1String("status")) {
             if (arguments.size() > (verb == QLatin1String("status") ? 1 : 0))
                 return fail(QStringLiteral("extensions list takes no arguments; status accepts an optional id"));
-            if (!arguments.isEmpty()) args.insert(QStringLiteral("id"), arguments.takeFirst());
+            if (!arguments.isEmpty()) args["id"] = jsonqt::jstr(arguments.takeFirst());
         } else if (verb == QLatin1String("check-updates")) {
             if (arguments.size() > 1) return fail(QStringLiteral("check-updates accepts an optional extension ID"));
-            if (!arguments.isEmpty()) args.insert("id", arguments.takeFirst());
+            if (!arguments.isEmpty()) args["id"] = jsonqt::jstr(arguments.takeFirst());
         } else if (verb == QLatin1String("auto-update")) {
             if (arguments.size() != 2 || (arguments[1] != QLatin1String("on") && arguments[1] != QLatin1String("off")))
                 return fail(QStringLiteral("Use extensions auto-update <id> on|off"));
-            args.insert("id", arguments.first());
-            args.insert("enabled", arguments[1] == QLatin1String("on"));
+            args["id"] = jsonqt::jstr(arguments.first());
+            args["enabled"] = (arguments[1] == QLatin1String("on"));
         } else if (verb == QLatin1String("online-checks")) {
             if (arguments != QStringList{"on"} && arguments != QStringList{"off"})
                 return fail(QStringLiteral("Choose online-checks on or off"));
-            args.insert("enabled", arguments.first() == QLatin1String("on"));
+            args["enabled"] = (arguments.first() == QLatin1String("on"));
         } else if (verb == QLatin1String("install") || verb == QLatin1String("install-update")) {
             const bool local = verb == QLatin1String("install");
             if (arguments.isEmpty()) return fail(QStringLiteral("Supply the release archive or extension ID"));
-            if (local) args.insert("archive", absoluteCleanPath(arguments.takeFirst()));
-            else args.insert("id", arguments.takeFirst());
+            if (local) args["archive"] = jsonqt::jstr(absoluteCleanPath(arguments.takeFirst()));
+            else args["id"] = jsonqt::jstr(arguments.takeFirst());
             while (!arguments.isEmpty()) {
                 const auto option = arguments.takeFirst();
-                if (local && option == QLatin1String("--confirm-unsigned")) args.insert("confirm_unsigned", true);
-                else if (local && option == QLatin1String("--adopt-local")) args.insert("adopt_local", true);
-                else if (option == QLatin1String("--allow-offline-activation")) args.insert("allow_offline_activation", true);
+                if (local && option == QLatin1String("--confirm-unsigned")) args["confirm_unsigned"] = true;
+                else if (local && option == QLatin1String("--adopt-local")) args["adopt_local"] = true;
+                else if (option == QLatin1String("--allow-offline-activation")) args["allow_offline_activation"] = true;
                 else if (local && option == QLatin1String("--signature") && !arguments.isEmpty())
-                    args.insert("signature", absoluteCleanPath(arguments.takeFirst()));
+                    args["signature"] = jsonqt::jstr(absoluteCleanPath(arguments.takeFirst()));
                 else if (option == QLatin1String("--confirm-key") && !arguments.isEmpty())
-                    args.insert("confirm_key", arguments.takeFirst().toUpper());
+                    args["confirm_key"] = jsonqt::jstr(arguments.takeFirst().toUpper());
                 else return fail(QStringLiteral("Invalid extension install option"));
             }
         } else if (verb == QLatin1String("enable") || verb == QLatin1String("update") || verb == QLatin1String("disable")) {
             const bool enable = verb != QLatin1String("disable");
             const bool acknowledge = !enable && arguments.removeAll(QStringLiteral("--acknowledge-backlog")) > 0;
             if (arguments.isEmpty()) return fail(QStringLiteral("Extension id is required"));
-            args.insert(QStringLiteral("id"), arguments.takeFirst());
-            args.insert(QStringLiteral("acknowledge_backlog"), acknowledge);
-            QJsonArray grants;
+            args["id"] = jsonqt::jstr(arguments.takeFirst());
+            args["acknowledge_backlog"] = acknowledge;
+            Json grants = Json::array();
             if (enable) {
                 while (arguments.size() >= 2 && arguments.first() == QLatin1String("--grant")) {
                     arguments.removeFirst();
-                    grants.append(arguments.takeFirst());
+                    grants.push_back(jsonqt::jstr(arguments.takeFirst()));
                 }
-                if (!grants.isEmpty()) args.insert(QStringLiteral("grants"), grants);
+                if (!grants.empty()) args["grants"] = std::move(grants);
             }
             if (!arguments.isEmpty()) return fail(QStringLiteral("Invalid extension approval or disable option"));
         } else if (verb == QLatin1String("connect")) {
             if (arguments.size() != 1) return fail(QStringLiteral("extensions connect needs an id"));
-            args.insert(QStringLiteral("id"), arguments.first());
+            args["id"] = jsonqt::jstr(arguments.first());
         } else if (verb == QLatin1String("remove-connection")) {
             if (arguments.size() != 3)
                 return fail(QStringLiteral("extensions remove-connection needs an id, connection and generation"));
@@ -3974,35 +3977,34 @@ int main(int argc, char **argv) try
             const qint64 generation = arguments.at(2).toLongLong(&valid);
             if (!valid || generation <= 0 || generation > 9007199254740991LL)
                 return fail(QStringLiteral("Invalid connection generation"));
-            args.insert(QStringLiteral("id"), arguments.at(0));
-            args.insert(QStringLiteral("connection"), arguments.at(1));
-            args.insert(QStringLiteral("generation"), generation);
+            args["id"] = jsonqt::jstr(arguments.at(0));
+            args["connection"] = jsonqt::jstr(arguments.at(1));
+            args["generation"] = static_cast<int64_t>(generation);
         } else if (verb == QLatin1String("invoke")) {
             if (arguments.size() < 2 || arguments.size() > 3)
                 return fail(QStringLiteral("extensions invoke needs an id, action and optional JSON object"));
-            args.insert(QStringLiteral("id"), arguments.takeFirst());
-            args.insert(QStringLiteral("action"), arguments.takeFirst());
-            QJsonObject input;
+            args["id"] = jsonqt::jstr(arguments.takeFirst());
+            args["action"] = jsonqt::jstr(arguments.takeFirst());
+            Json input = Json::object();
             if (!arguments.isEmpty()) {
-                QJsonParseError error;
-                const auto document = QJsonDocument::fromJson(arguments.first().toUtf8(), &error);
-                if (error.error != QJsonParseError::NoError || !document.isObject())
+                const auto parsed = jsonqt::parseJsonString(arguments.first());
+                if (!parsed || !parsed->is_object())
                     return fail(QStringLiteral("Extension input must be a JSON object"));
-                input = document.object();
+                input = *parsed;
             }
-            args.insert(QStringLiteral("input"), input);
+            args["input"] = std::move(input);
         } else return fail(QStringLiteral("Unknown extensions verb"));
         command = QStringLiteral("extensions-") + verb;
     }
     if (command == QLatin1String("extensions-log")) {
         if (arguments.size() != 1) return fail(QStringLiteral("extensions-log needs an extension ID"));
-        args.insert(QStringLiteral("id"), arguments.takeFirst());
+        args["id"] = jsonqt::jstr(arguments.takeFirst());
     }
 
     if (command == QLatin1String("play-extension")) {
         if (arguments.size() != 2) return fail(QStringLiteral("play-extension needs an extension ID and item ID"));
-        args.insert(QStringLiteral("extension"), arguments[0]);
-        args.insert(QStringLiteral("item"), arguments[1]);
+        args["extension"] = jsonqt::jstr(arguments[0]);
+        args["item"] = jsonqt::jstr(arguments[1]);
     }
     bool runtimeStopWait = false;
     int runtimeStopTimeoutMs = 15000;
@@ -4035,8 +4037,8 @@ int main(int argc, char **argv) try
             }
             const auto reportStartError = [json](const QString &message) {
                 if (json) {
-                    const QJsonObject out{{QStringLiteral("ok"), false}, {QStringLiteral("error"), message}};
-                    std::printf("%s\n", QJsonDocument(out).toJson(QJsonDocument::Compact).constData());
+                    const Json out{{"ok", false}, {"error", jsonqt::jstr(message)}};
+                    std::printf("%s\n", muzaiten::native::dumpJsonSafe(out).c_str());
                     return 1;
                 }
                 return fail(message);
@@ -4048,42 +4050,43 @@ int main(int argc, char **argv) try
             const QString stateDir = AppPaths::stateDir(generation.profile(), true);
             const QString serverPath = IpcSocket::serverPath(stateDir);
 
-            const auto probeRuntimeInfo = [&](QJsonObject &outInfo, int connectMs, int readMs) -> bool {
+            const auto probeRuntimeInfo = [&](Json &outInfo, int connectMs, int readMs) -> bool {
                 const std::string encodedServer = serverPath.toStdString();
                 muzaiten::native::UnixClientSocket probe;
                 if (!probe.connect(encodedServer, connectMs)) {
                     return false;
                 }
-                const QJsonObject req{{QStringLiteral("command"), QStringLiteral("runtime-info")}};
-                const QByteArray encodedReq = QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n';
-                if (!probe.writeAll(std::string_view(encodedReq.constData(), static_cast<size_t>(encodedReq.size())), readMs)) {
+                const Json req{{"command", "runtime-info"}};
+                const std::string encodedReq = muzaiten::native::dumpJsonSafe(req) + '\n';
+                if (!probe.writeAll(encodedReq, readMs)) {
                     return false;
                 }
                 const auto line = probe.readLine(4 * 1024 * 1024, readMs);
                 if (!line.has_value()) {
                     return false;
                 }
-                outInfo = QJsonDocument::fromJson(QByteArray(line->data(), static_cast<qsizetype>(line->size()))).object();
-                return outInfo.value(QStringLiteral("ok")).toBool();
+                const auto parsed = muzaiten::native::parseJson(*line);
+                outInfo = (parsed && parsed->is_object()) ? *parsed : Json::object();
+                return jsonqt::boolField(outInfo, "ok");
             };
 
-            QJsonObject existing;
+            Json existing = Json::object();
             if (probeRuntimeInfo(existing, 250, 1000)) {
-                const QString runningGen = existing.value(QStringLiteral("generation")).toString();
+                const QString runningGen = jsonqt::qstr(existing, "generation");
                 if (!expectedGen.isEmpty() && !runningGen.isEmpty() && runningGen != expectedGen) {
                     return reportStartError(QStringLiteral("The running instance has a different store generation"));
                 }
-                existing.insert(QStringLiteral("started"), false);
-                existing.insert(QStringLiteral("already_running"), true);
-                existing.insert(QStringLiteral("waited"), false);
+                existing["started"] = false;
+                existing["already_running"] = true;
+                existing["waited"] = false;
                 if (json) {
-                    std::printf("%s\n", QJsonDocument(existing).toJson(QJsonDocument::Compact).constData());
+                    std::printf("%s\n", muzaiten::native::dumpJsonSafe(existing).c_str());
                 } else {
                     std::printf("runtime already running (pid %lld, mode %s)\n",
-                                static_cast<long long>(existing.value(QStringLiteral("pid")).toInteger()),
-                                existing.value(QStringLiteral("headless")).toBool() ? "headless" : "desktop");
+                                static_cast<long long>(jsonqt::int64Field(existing, "pid")),
+                                jsonqt::boolField(existing, "headless") ? "headless" : "desktop");
                     std::printf("runtime_socket: %s\n",
-                                qPrintable(existing.value(QStringLiteral("runtime_socket")).toString(serverPath)));
+                                qPrintable(jsonqt::qstr(existing, "runtime_socket", serverPath)));
                 }
                 return 0;
             }
@@ -4105,16 +4108,16 @@ int main(int argc, char **argv) try
             }
 
             if (!wait) {
-                const QJsonObject out{
-                    {QStringLiteral("ok"), true},
-                    {QStringLiteral("started"), true},
-                    {QStringLiteral("already_running"), false},
-                    {QStringLiteral("waited"), false},
-                    {QStringLiteral("pid"), spawnedPid},
-                    {QStringLiteral("runtime_socket"), serverPath},
+                const Json out{
+                    {"ok", true},
+                    {"started", true},
+                    {"already_running", false},
+                    {"waited", false},
+                    {"pid", static_cast<int64_t>(spawnedPid)},
+                    {"runtime_socket", jsonqt::jstr(serverPath)},
                 };
                 if (json) {
-                    std::printf("%s\n", QJsonDocument(out).toJson(QJsonDocument::Compact).constData());
+                    std::printf("%s\n", muzaiten::native::dumpJsonSafe(out).c_str());
                 } else {
                     std::printf("runtime started (pid %lld)\n", static_cast<long long>(spawnedPid));
                     std::printf("runtime_socket: %s\n", qPrintable(serverPath));
@@ -4123,11 +4126,11 @@ int main(int argc, char **argv) try
             }
 
             muzaiten::native::Deadline waitDeadline(timeoutMs);
-            QJsonObject readyInfo;
+            Json readyInfo = Json::object();
             bool becameReady = false;
             while (!waitDeadline.hasExpired()) {
                 if (probeRuntimeInfo(readyInfo, 200, 1000)
-                    && readyInfo.value(QStringLiteral("startup_complete")).toBool()) {
+                    && jsonqt::boolField(readyInfo, "startup_complete")) {
                     becameReady = true;
                     break;
                 }
@@ -4139,21 +4142,21 @@ int main(int argc, char **argv) try
             if (!becameReady) {
                 return reportStartError(QStringLiteral("Timed out waiting for muzaiten-runtime to become ready"));
             }
-            const QString runningGen = readyInfo.value(QStringLiteral("generation")).toString();
+            const QString runningGen = jsonqt::qstr(readyInfo, "generation");
             if (!expectedGen.isEmpty() && !runningGen.isEmpty() && runningGen != expectedGen) {
                 return reportStartError(QStringLiteral("The running instance has a different store generation"));
             }
-            readyInfo.insert(QStringLiteral("started"), true);
-            readyInfo.insert(QStringLiteral("already_running"), false);
-            readyInfo.insert(QStringLiteral("waited"), true);
+            readyInfo["started"] = true;
+            readyInfo["already_running"] = false;
+            readyInfo["waited"] = true;
             if (json) {
-                std::printf("%s\n", QJsonDocument(readyInfo).toJson(QJsonDocument::Compact).constData());
+                std::printf("%s\n", muzaiten::native::dumpJsonSafe(readyInfo).c_str());
             } else {
                 std::printf("runtime started (pid %lld, mode %s)\n",
-                            static_cast<long long>(readyInfo.value(QStringLiteral("pid")).toInteger(spawnedPid)),
-                            readyInfo.value(QStringLiteral("headless")).toBool() ? "headless" : "desktop");
+                            static_cast<long long>(jsonqt::int64Field(readyInfo, "pid", spawnedPid)),
+                            jsonqt::boolField(readyInfo, "headless") ? "headless" : "desktop");
                 std::printf("runtime_socket: %s\n",
-                            qPrintable(readyInfo.value(QStringLiteral("runtime_socket")).toString(serverPath)));
+                            qPrintable(jsonqt::qstr(readyInfo, "runtime_socket", serverPath)));
             }
             return 0;
         } else if (verb == QLatin1String("status")) {
@@ -4183,7 +4186,7 @@ int main(int argc, char **argv) try
                 }
             }
             runtimeStopWait = wait;
-            args.insert(QStringLiteral("wait"), wait);
+            args["wait"] = wait;
             command = QStringLiteral("runtime-shutdown");
         } else {
             return fail(QStringLiteral("runtime needs a subcommand: start, status, or stop"));
@@ -4206,7 +4209,7 @@ int main(int argc, char **argv) try
             const QString opt = arguments.takeFirst();
             if (opt == QLatin1String("--around-current") && !sawAround) {
                 sawAround = true;
-                args.insert(QStringLiteral("around_current"), true);
+                args["around_current"] = true;
             } else if ((opt == QLatin1String("--offset") || opt.startsWith(QLatin1String("--offset="))) && !sawOffset) {
                 sawOffset = true;
                 QString value;
@@ -4223,7 +4226,7 @@ int main(int argc, char **argv) try
                 if (!ok || offset < 0 || offset > std::numeric_limits<int>::max()) {
                     return fail(QStringLiteral("queue --offset needs a non-negative integer"));
                 }
-                args.insert(QStringLiteral("offset"), offset);
+                args["offset"] = static_cast<int64_t>(offset);
             } else if ((opt == QLatin1String("--limit") || opt.startsWith(QLatin1String("--limit="))) && !sawLimit) {
                 sawLimit = true;
                 QString value;
@@ -4240,7 +4243,7 @@ int main(int argc, char **argv) try
                 if (!ok || limit < 0 || limit > std::numeric_limits<int>::max()) {
                     return fail(QStringLiteral("queue --limit needs a non-negative integer"));
                 }
-                args.insert(QStringLiteral("limit"), limit);
+                args["limit"] = static_cast<int64_t>(limit);
             } else {
                 return fail(QStringLiteral("queue slice accepts --offset N, --limit N, and --around-current"));
             }
@@ -4252,20 +4255,20 @@ int main(int argc, char **argv) try
         command = QStringLiteral("queue-jump");
         const auto target = arguments.first();
         if (target.startsWith(QStringLiteral("occurrence_"))) {
-            args.insert(QStringLiteral("occurrence"), target);
+            args["occurrence"] = jsonqt::jstr(target);
         } else {
             bool ok = false;
             const int index = target.toInt(&ok);
             if (!ok || index < 0) return fail(QStringLiteral("queue jump needs a row index or occurrence ID"));
-            args.insert(QStringLiteral("index"), index);
+            args["index"] = index;
         }
     } else if (command == QLatin1String("enqueue")) {
         if (!takeTarget(arguments, args, {QStringLiteral("recording"), QStringLiteral("file"),
                                           QStringLiteral("playlist"), QStringLiteral("occurrence")})
             || !takeRevision(arguments, args)) return fail(QStringLiteral("Invalid enqueue target or revision"));
-        const bool portable = args.contains(QStringLiteral("recording")) || args.contains(QStringLiteral("file"))
-            || args.contains(QStringLiteral("playlist")) || args.contains(QStringLiteral("occurrence"));
-        QJsonArray paths;
+        const bool portable = args.contains("recording") || args.contains("file")
+            || args.contains("playlist") || args.contains("occurrence");
+        Json paths = Json::array();
         bool play = false;
         bool next = false;
         bool stdin0 = false;
@@ -4280,10 +4283,10 @@ int main(int argc, char **argv) try
                 return fail(QStringLiteral("unknown enqueue option \"%1\"").arg(word));
             } else {
                 // Resolve against the client's cwd; the server has its own.
-                paths.append(absoluteCleanPath(word));
+                paths.push_back(jsonqt::jstr(absoluteCleanPath(word)));
             }
         }
-        if (portable && (stdin0 || !paths.isEmpty()))
+        if (portable && (stdin0 || !paths.empty()))
             return fail(QStringLiteral("Use a portable enqueue target or paths"));
         if (stdin0) {
             QByteArray raw;
@@ -4300,17 +4303,17 @@ int main(int argc, char **argv) try
             const QList<QByteArray> chunks = raw.split('\0');
             for (const QByteArray &chunk : chunks) {
                 if (!chunk.isEmpty()) {
-                    paths.append(QString::fromUtf8(chunk));
+                    paths.push_back(std::string(chunk.constData(), static_cast<size_t>(chunk.size())));
                 }
             }
         }
-        if (!portable && paths.isEmpty()) return fail(QStringLiteral("enqueue needs paths or a portable target"));
-        if (!portable) args.insert(QStringLiteral("paths"), paths);
+        if (!portable && paths.empty()) return fail(QStringLiteral("enqueue needs paths or a portable target"));
+        if (!portable) args["paths"] = std::move(paths);
         if (play) {
-            args.insert(QStringLiteral("play"), true);
+            args["play"] = true;
         }
         if (next) {
-            args.insert(QStringLiteral("next"), true);
+            args["next"] = true;
         }
     } else if (command == QLatin1String("scrobble-backfill")) {
         if (arguments.isEmpty()) {
@@ -4325,38 +4328,38 @@ int main(int argc, char **argv) try
             if (target != QLatin1String("listenbrainz") && target != QLatin1String("lastfm")) {
                 return fail(QStringLiteral("scrobble-backfill reset service must be listenbrainz or lastfm"));
             }
-            args.insert(QStringLiteral("service"), service);
-            args.insert(QStringLiteral("target"), target);
+            args["service"] = jsonqt::jstr(service);
+            args["target"] = jsonqt::jstr(target);
         } else if (service != QLatin1String("listenbrainz") && service != QLatin1String("lastfm")
                    && service != QLatin1String("status") && service != QLatin1String("cancel")) {
             return fail(QStringLiteral("scrobble-backfill service must be listenbrainz, lastfm, status, cancel, or reset"));
         } else {
-            args.insert(QStringLiteral("service"), service);
+            args["service"] = jsonqt::jstr(service);
         }
     } else if (command == QLatin1String("start-taste-radio")) {
         if (arguments.size() != 1 || !TasteProfiles::validName(arguments.first())) {
             return fail(QStringLiteral("start-taste-radio needs one local taste seed name."));
         }
-        args.insert(QStringLiteral("name"), arguments.first());
+        args["name"] = jsonqt::jstr(arguments.first());
     } else if (command == QLatin1String("start-radio") || command == QLatin1String("play-file")) {
         QStringList targets{QStringLiteral("recording"), QStringLiteral("file")};
         if (command == QLatin1String("play-file")) targets << QStringLiteral("occurrence") << QStringLiteral("playlist");
         if (!takeTarget(arguments, args, targets))
             return fail(QStringLiteral("Invalid portable playback target"));
-        const bool portable = !args.isEmpty();
+        const bool portable = !args.empty();
         if (!takeRevision(arguments, args) || (portable ? !arguments.isEmpty() : arguments.size() != 1))
             return fail(QStringLiteral("Use one library path or portable playback target"));
-        if (!portable) args.insert(QStringLiteral("path"), absoluteCleanPath(arguments.first()));
+        if (!portable) args["path"] = jsonqt::jstr(absoluteCleanPath(arguments.first()));
     } else if (command == QLatin1String("start-artist-radio")) {
         if (arguments.isEmpty()) {
             return fail(QStringLiteral("start-artist-radio needs an artist name"));
         }
-        args.insert(QStringLiteral("artist"), arguments.join(QLatin1Char(' ')));
+        args["artist"] = jsonqt::jstr(arguments.join(QLatin1Char(' ')));
     } else if (command == QLatin1String("start-mix")) {
         if (arguments.isEmpty()) {
             return fail(QStringLiteral("start-mix needs a mode: rediscovery or deepcuts"));
         }
-        args.insert(QStringLiteral("mode"), arguments.first().toLower());
+        args["mode"] = jsonqt::jstr(arguments.first().toLower());
     } else if (command == QLatin1String("radio-reasons")) {
         if (!arguments.isEmpty()) {
             return fail(QStringLiteral("radio-reasons does not take arguments"));
@@ -4367,7 +4370,7 @@ int main(int argc, char **argv) try
         if (arguments.isEmpty() || !parseTime(arguments.first(), seconds, relative)) {
             return fail(QStringLiteral("seek needs a position: seconds, mm:ss, or +/-seconds"));
         }
-        args.insert(relative ? QStringLiteral("offset_ms") : QStringLiteral("ms"), seconds * 1000.0);
+        args[relative ? "offset_ms" : "ms"] = seconds * 1000.0;
     } else if (command == QLatin1String("volume")) {
         if (arguments.isEmpty()) {
             return fail(QStringLiteral("volume needs a value: 0-100 or +/-N"));
@@ -4379,7 +4382,7 @@ int main(int argc, char **argv) try
             return fail(QStringLiteral("volume value \"%1\" is not a number").arg(value));
         }
         const bool relative = value.startsWith(QLatin1Char('+')) || value.startsWith(QLatin1Char('-'));
-        args.insert(relative ? QStringLiteral("delta_percent") : QStringLiteral("percent"), percent);
+        args[relative ? "delta_percent" : "percent"] = percent;
     } else if (command == QLatin1String("repeat")) {
         if (arguments.size() != 1) {
             return fail(QStringLiteral("repeat needs one mode: off, one, or all"));
@@ -4388,7 +4391,7 @@ int main(int argc, char **argv) try
         if (mode != QLatin1String("off") && mode != QLatin1String("one") && mode != QLatin1String("all")) {
             return fail(QStringLiteral("repeat mode must be off, one, or all"));
         }
-        args.insert(QStringLiteral("mode"), mode);
+        args["mode"] = jsonqt::jstr(mode);
     } else if (command == QLatin1String("shuffle")) {
         if (arguments.size() != 1) {
             return fail(QStringLiteral("shuffle needs one mode: off, queue, library, or radio"));
@@ -4398,7 +4401,7 @@ int main(int argc, char **argv) try
             && mode != QLatin1String("library") && mode != QLatin1String("radio")) {
             return fail(QStringLiteral("shuffle mode must be off, queue, library, or radio"));
         }
-        args.insert(QStringLiteral("mode"), mode);
+        args["mode"] = jsonqt::jstr(mode);
     } else if (command == QLatin1String("prefer") || command == QLatin1String("rate")) {
         if (!takeRevision(arguments, args)
             || !takeTarget(arguments, args, {QStringLiteral("recording"), QStringLiteral("file"), QStringLiteral("occurrence")}))
@@ -4408,14 +4411,14 @@ int main(int argc, char **argv) try
             if (arguments.size() != 1 || (arguments.first() != QLatin1String("like")
                 && arguments.first() != QLatin1String("dislike") && arguments.first() != QLatin1String("clear")))
                 return fail(QStringLiteral("prefer needs like, dislike, or clear"));
-            args.insert(QStringLiteral("preference"), arguments.takeFirst());
+            args["preference"] = jsonqt::jstr(arguments.takeFirst());
         } else {
             if (arguments.isEmpty()) {
                 return fail(QStringLiteral("rate needs a value: 0-5 stars, \"raw <0-100>\", or \"clear\""));
             }
             QString value = arguments.takeFirst();
             if (value == QLatin1String("clear")) {
-                args.insert(QStringLiteral("clear"), true);
+                args["clear"] = true;
             } else {
                 bool raw = false;
                 if (value == QLatin1String("raw")) {
@@ -4431,8 +4434,7 @@ int main(int argc, char **argv) try
                 if (!ok || !std::isfinite(number) || number < 0.0 || number > max) {
                     return fail(QStringLiteral("rate value \"%1\" must be 0-%2").arg(value).arg(max));
                 }
-                args.insert(QStringLiteral("rating"),
-                            static_cast<int>(std::lround(raw ? number : number * 20.0)));
+                args["rating"] = static_cast<int>(std::lround(raw ? number : number * 20.0));
             }
         }
         if (!arguments.isEmpty()) return fail(QStringLiteral("Unexpected annotation argument"));
@@ -4448,7 +4450,7 @@ int main(int argc, char **argv) try
             command = QStringLiteral("debug-telemetry-status");
         } else if (sub == QLatin1String("enable") || sub == QLatin1String("disable")) {
             const bool enable = (sub == QLatin1String("enable"));
-            args.insert(QStringLiteral("enabled"), enable);
+            args["enabled"] = enable;
             while (!arguments.isEmpty()) {
                 const QString opt = arguments.takeFirst();
                 if (enable && (opt == QLatin1String("--path") || opt.startsWith(QLatin1String("--path=")))) {
@@ -4464,7 +4466,7 @@ int main(int argc, char **argv) try
                     if (value.trimmed().isEmpty()) {
                         return fail(QStringLiteral("telemetry-query enable --path needs a non-empty file path"));
                     }
-                    args.insert(QStringLiteral("path"), absoluteCleanPath(value));
+                    args["path"] = jsonqt::jstr(absoluteCleanPath(value));
                 } else {
                     return fail(QStringLiteral("unknown telemetry-query option \"%1\"").arg(opt));
                 }
@@ -4474,7 +4476,7 @@ int main(int argc, char **argv) try
             while (!arguments.isEmpty()) {
                 const QString opt = arguments.takeFirst();
                 if (opt == QLatin1String("--missing")) {
-                    args.insert(QStringLiteral("only_missing"), true);
+                    args["only_missing"] = true;
                 } else if (opt == QLatin1String("--limit") || opt.startsWith(QLatin1String("--limit="))) {
                     QString value;
                     if (opt.startsWith(QLatin1String("--limit="))) {
@@ -4490,7 +4492,7 @@ int main(int argc, char **argv) try
                     if (!ok || limitVal < 1 || limitVal > 500) {
                         return fail(QStringLiteral("telemetry-query artwork --limit must be 1 to 500"));
                     }
-                    args.insert(QStringLiteral("limit"), limitVal);
+                    args["limit"] = static_cast<int64_t>(limitVal);
                 } else if (opt == QLatin1String("--offset") || opt.startsWith(QLatin1String("--offset="))) {
                     QString value;
                     if (opt.startsWith(QLatin1String("--offset="))) {
@@ -4506,7 +4508,7 @@ int main(int argc, char **argv) try
                     if (!ok || offsetVal < 0 || offsetVal > std::numeric_limits<int>::max()) {
                         return fail(QStringLiteral("telemetry-query artwork --offset needs a non-negative integer"));
                     }
-                    args.insert(QStringLiteral("offset"), offsetVal);
+                    args["offset"] = static_cast<int64_t>(offsetVal);
                 } else if (opt == QLatin1String("--view") || opt.startsWith(QLatin1String("--view="))) {
                     QString value;
                     if (opt.startsWith(QLatin1String("--view="))) {
@@ -4517,7 +4519,7 @@ int main(int argc, char **argv) try
                         }
                         value = arguments.takeFirst();
                     }
-                    args.insert(QStringLiteral("view"), value.trimmed().toLower());
+                    args["view"] = jsonqt::jstr(value.trimmed().toLower());
                 } else {
                     return fail(QStringLiteral("unknown telemetry-query artwork option \"%1\"").arg(opt));
                 }
@@ -4530,7 +4532,7 @@ int main(int argc, char **argv) try
 
     const auto generation = StoreGeneration::process();
     if (const auto core = generation.selectedCore())
-        args.insert(QStringLiteral("store_generation"), QString::fromStdString(core->generationId().text()));
+        args["store_generation"] = core->generationId().text();
     const QString stateDir = AppPaths::stateDir(generation.profile(), true);
     const QString serverPath = IpcSocket::serverPath(stateDir);
     const std::string encodedServerPath = serverPath.toStdString();
@@ -4545,8 +4547,7 @@ int main(int argc, char **argv) try
             if (!starting) return fail(QStringLiteral("cannot connect to %1 (is muzaiten running?)").arg(serverPath));
             const QString message = QStringLiteral("The desktop is starting. Wait for startup --wait runtime_ready.");
             if (!json) return fail(message);
-            std::puts(QJsonDocument(QJsonObject{{QStringLiteral("ok"), false},
-                                                {QStringLiteral("error"), message}}).toJson(QJsonDocument::Compact));
+            std::puts(muzaiten::native::dumpJsonSafe(Json{{"ok", false}, {"error", jsonqt::jstr(message)}}).c_str());
             return 1;
         }
     }
@@ -4554,8 +4555,8 @@ int main(int argc, char **argv) try
     const bool deferredRadioStart = command == QLatin1String("start-artist-radio")
         || command == QLatin1String("start-mix")
         || command == QLatin1String("start-taste-radio");
-    if (deferredRadioStart && !args.contains(QStringLiteral("timeout_ms"))) {
-        args.insert(QStringLiteral("timeout_ms"), radioStartServerTimeoutMs);
+    if (deferredRadioStart && !args.contains("timeout_ms")) {
+        args["timeout_ms"] = radioStartServerTimeoutMs;
     }
 
     int runtimePeerPidFd = -1;
@@ -4566,8 +4567,8 @@ int main(int argc, char **argv) try
         runtimePeerPidFd = openPeerPidFd(socket.fd());
     }
 
-    const QJsonObject request{{QStringLiteral("command"), command}, {QStringLiteral("args"), args}};
-    const QByteArray encodedRequest = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
+    const Json request{{"command", jsonqt::jstr(command)}, {"args", args}};
+    const std::string encodedRequest = muzaiten::native::dumpJsonSafe(request) + '\n';
 
     const bool releaseRequest = command == QLatin1String("extensions-install") || command == QLatin1String("extensions-install-update")
         || command == QLatin1String("extensions-check-updates");
@@ -4575,7 +4576,7 @@ int main(int argc, char **argv) try
         : (command == QLatin1String("runtime-shutdown") && runtimeStopWait) ? runtimeStopTimeoutMs
         : deferredRadioStart ? radioStartClientTimeoutMs : replyTimeoutMs;
     muzaiten::native::Deadline deadline(waitTimeoutMs);
-    if (!socket.writeAll(std::string_view(encodedRequest.constData(), static_cast<size_t>(encodedRequest.size())), waitTimeoutMs)) {
+    if (!socket.writeAll(encodedRequest, waitTimeoutMs)) {
         return fail(QStringLiteral("no reply from muzaiten"));
     }
     const auto replyLine = socket.readLine(64 * 1024 * 1024, static_cast<int>(deadline.remainingTimeMs()));
@@ -4583,201 +4584,197 @@ int main(int argc, char **argv) try
         return fail(QStringLiteral("no reply from muzaiten"));
     }
 
-    QJsonObject response = QJsonDocument::fromJson(QByteArray(replyLine->data(), static_cast<qsizetype>(replyLine->size()))).object();
-    if (command == QLatin1String("runtime-shutdown") && runtimeStopWait && response.value(QStringLiteral("ok")).toBool()) {
+    const auto parsedResponse = muzaiten::native::parseJson(*replyLine);
+    Json response = (parsedResponse && parsedResponse->is_object()) ? *parsedResponse : Json::object();
+    if (command == QLatin1String("runtime-shutdown") && runtimeStopWait && jsonqt::boolField(response, "ok")) {
         socket.close();
         if (runtimePeerPidFd >= 0) {
             if (!waitPidFdExit(runtimePeerPidFd, deadline)) {
                 return fail(QStringLiteral("timed out waiting for runtime process exit"));
             }
-            response.insert(QStringLiteral("exited"), true);
+            response["exited"] = true;
         }
     }
     if (json) {
-        std::printf("%s\n", QJsonDocument(response).toJson(QJsonDocument::Compact).constData());
-        return response.value(QStringLiteral("ok")).toBool() ? 0 : 1;
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(response).c_str());
+        return jsonqt::boolField(response, "ok") ? 0 : 1;
     }
-    if (!response.value(QStringLiteral("ok")).toBool()) {
-        return fail(response.value(QStringLiteral("error")).toString(QStringLiteral("unknown error")));
+    if (!jsonqt::boolField(response, "ok")) {
+        return fail(jsonqt::qstr(response, "error", QStringLiteral("unknown error")));
     }
     if (command == QLatin1String("extensions-log")) {
-        for (const auto &line : response.value(QStringLiteral("lines")).toArray())
-            std::puts(qPrintable(line.toString()));
+        for (const auto &line : jsonqt::fieldArray(response, "lines"))
+            std::puts(qPrintable(jsonqt::qstrVal(line)));
         return 0;
     }
     if (command.startsWith(QStringLiteral("extensions-"))) {
-        if (response.contains(QStringLiteral("extensions"))) {
-            const auto values = response.value(QStringLiteral("extensions")).toArray();
-            for (const auto &value : values) {
-                const auto extension = value.toObject();
-                const qint64 oldest = extension.value(QStringLiteral("oldest_unacked_ms")).toInteger();
+        if (response.contains("extensions")) {
+            const Json values = jsonqt::fieldArray(response, "extensions");
+            for (const auto &extension : values) {
+                const qint64 oldest = jsonqt::int64Field(extension, "oldest_unacked_ms");
                 const qint64 age = oldest > 0 ? std::max<qint64>(0, nowEpochMs() - oldest) / 1000 : 0;
-                QStringList granted;
-                for (const auto &item : extension.value(QStringLiteral("granted")).toArray()) granted.append(item.toString());
+                const QStringList granted = jsonqt::qstrList(extension, "granted");
                 std::printf("%s\t%s\tbacklog=%lld\toldest=%llds\tdiagnostics=%d\t%s\tgranted=%s\n",
-                    qPrintable(extension.value(QStringLiteral("id")).toString()),
-                    qPrintable(extension.value(QStringLiteral("state")).toString()),
-                    static_cast<long long>(extension.value(QStringLiteral("outbox_backlog")).toInteger()),
-                    static_cast<long long>(age), extension.value(QStringLiteral("diagnostic_count")).toInt(),
-                    qPrintable(extension.value(QStringLiteral("last_error")).toString()),
+                    qPrintable(jsonqt::qstr(extension, "id")),
+                    qPrintable(jsonqt::qstr(extension, "state")),
+                    static_cast<long long>(jsonqt::int64Field(extension, "outbox_backlog")),
+                    static_cast<long long>(age), jsonqt::intField(extension, "diagnostic_count"),
+                    qPrintable(jsonqt::qstr(extension, "last_error")),
                     qPrintable(granted.join(QLatin1Char(','))));
-                const auto compatibility = extension.value(QStringLiteral("compatibility")).toObject();
-                const auto missing = compatibility.value(QStringLiteral("missing")).toVariant().toStringList();
+                const Json compatibility = jsonqt::fieldObject(extension, "compatibility");
+                const QStringList missing = jsonqt::qstrList(compatibility, "missing");
                 if (!missing.isEmpty()) std::printf("  missing: %s\n", qPrintable(missing.join(QStringLiteral(", "))));
-                std::printf("  %s, %s\n", extension.value("source").toString() == QLatin1String("managed") ? "Managed" : "Locally managed",
-                            qPrintable(extension.value("trust").toString()));
-                if (!extension.value("remote_version").toString().isEmpty())
-                    std::printf("  Update available: %s %s\n", qPrintable(extension.value("remote_version").toString()),
-                                qPrintable(extension.value("release_hold").toString()));
+                std::printf("  %s, %s\n", jsonqt::qstr(extension, "source") == QLatin1String("managed") ? "Managed" : "Locally managed",
+                            qPrintable(jsonqt::qstr(extension, "trust")));
+                if (!jsonqt::qstr(extension, "remote_version").isEmpty())
+                    std::printf("  Update available: %s %s\n", qPrintable(jsonqt::qstr(extension, "remote_version")),
+                                qPrintable(jsonqt::qstr(extension, "release_hold")));
                 if (command != QLatin1String("extensions-status")) continue;
-                std::printf("  Auto-update: %s\n", extension.value("auto_update").toBool() ? "on" : "off");
-                if (!extension.value("auto_update_reason").toString().isEmpty())
-                    std::printf("  %s\n", qPrintable(extension.value("auto_update_reason").toString()));
-                if (!extension.value("failed_version").toString().isEmpty())
-                    std::printf("  Rolled back version: %s (%s)\n", qPrintable(extension.value("failed_version").toString()),
-                                qPrintable(extension.value("rollback_reason").toString()));
-                const auto pending = extension.value(QStringLiteral("credential_cleanup_pending")).toInteger();
-                const auto unindexed = extension.value(QStringLiteral("credential_cleanup_unindexed")).toInteger();
+                std::printf("  Auto-update: %s\n", jsonqt::boolField(extension, "auto_update") ? "on" : "off");
+                if (!jsonqt::qstr(extension, "auto_update_reason").isEmpty())
+                    std::printf("  %s\n", qPrintable(jsonqt::qstr(extension, "auto_update_reason")));
+                if (!jsonqt::qstr(extension, "failed_version").isEmpty())
+                    std::printf("  Rolled back version: %s (%s)\n", qPrintable(jsonqt::qstr(extension, "failed_version")),
+                                qPrintable(jsonqt::qstr(extension, "rollback_reason")));
+                const auto pending = jsonqt::int64Field(extension, "credential_cleanup_pending");
+                const auto unindexed = jsonqt::int64Field(extension, "credential_cleanup_unindexed");
                 if (pending || unindexed)
                     std::printf("  credential cleanup pending: %lld slots, %lld unindexed connections\n",
                                 static_cast<long long>(pending), static_cast<long long>(unindexed));
-                const auto cleanupError = extension.value(QStringLiteral("credential_cleanup_error")).toString();
+                const auto cleanupError = jsonqt::qstr(extension, "credential_cleanup_error");
                 if (!cleanupError.isEmpty()) std::printf("  %s\n", qPrintable(cleanupError));
-                if (extension.value(QStringLiteral("update_available")).toBool()) {
-                    const auto changed = extension.value(QStringLiteral("capabilities_changed"));
-                    const auto oldVersion = extension.value(QStringLiteral("approved_version")).toString();
+                if (jsonqt::boolField(extension, "update_available")) {
+                    const Json *changed = jsonqt::findField(extension, "capabilities_changed");
+                    const auto oldVersion = jsonqt::qstr(extension, "approved_version");
                     std::printf("  update: %s -> %s (capabilities %s)\n",
                         oldVersion.isEmpty() ? "unknown" : qPrintable(oldVersion),
-                        qPrintable(extension.value(QStringLiteral("version")).toString()),
-                        changed.isNull() ? "unknown" : changed.toBool() ? "changed" : "unchanged");
+                        qPrintable(jsonqt::qstr(extension, "version")),
+                        (!changed || changed->is_null()) ? "unknown" : jsonqt::boolVal(*changed) ? "changed" : "unchanged");
                 }
-                for (const auto &item : extension.value(QStringLiteral("readiness")).toArray()) {
-                    const auto status = item.toObject();
-                    std::printf("  %s\t%s\t%s\t%s\n", qPrintable(status.value(QStringLiteral("capability")).toString()),
-                        qPrintable(status.value(QStringLiteral("state")).toString()),
-                        qPrintable(status.value(QStringLiteral("connection")).toString()),
-                        qPrintable(status.value(QStringLiteral("reason")).toString()));
+                for (const auto &status : jsonqt::fieldArray(extension, "readiness")) {
+                    std::printf("  %s\t%s\t%s\t%s\n", qPrintable(jsonqt::qstr(status, "capability")),
+                        qPrintable(jsonqt::qstr(status, "state")),
+                        qPrintable(jsonqt::qstr(status, "connection")),
+                        qPrintable(jsonqt::qstr(status, "reason")));
                 }
-                for (const auto &item : extension.value(QStringLiteral("connections")).toArray()) {
-                    const auto connection = item.toObject();
-                    const auto work = connection.value(QStringLiteral("work")).toObject();
-                    const auto count = [&work](const QString &key) {
-                        const auto field = work.value(key);
-                        return field.isDouble() ? QString::number(field.toInteger()) : QStringLiteral("unknown");
+                for (const auto &connection : jsonqt::fieldArray(extension, "connections")) {
+                    const Json work = jsonqt::fieldObject(connection, "work");
+                    const auto count = [&work](std::string_view key) {
+                        const Json *field = jsonqt::findField(work, key);
+                        return (field && field->is_number()) ? QString::number(jsonqt::int64Val(*field)) : QStringLiteral("unknown");
                     };
-                    const auto wake = work.value(QStringLiteral("next_wake_ms"));
-                    const auto state = connection.value(QStringLiteral("retired")).toBool() ? "retired"
-                        : connection.value(QStringLiteral("connected")).toBool() ? "connected" : "disconnected";
+                    const Json *wake = jsonqt::findField(work, "next_wake_ms");
+                    const auto state = jsonqt::boolField(connection, "retired") ? "retired"
+                        : jsonqt::boolField(connection, "connected") ? "connected" : "disconnected";
                     std::printf("  connection=%s\tgeneration=%lld\t%s\tactive=%s\tpending=%s\tunknown=%s\tnext_wake_ms=%s\n",
-                        qPrintable(connection.value(QStringLiteral("connection")).toString()),
-                        static_cast<long long>(connection.value(QStringLiteral("generation")).toInteger()), state,
-                        qPrintable(count(QStringLiteral("active"))), qPrintable(count(QStringLiteral("pending"))),
-                        qPrintable(count(QStringLiteral("unknown"))), wake.isDouble() ? qPrintable(QString::number(wake.toInteger())) : "none");
+                        qPrintable(jsonqt::qstr(connection, "connection")),
+                        static_cast<long long>(jsonqt::int64Field(connection, "generation")), state,
+                        qPrintable(count("active")), qPrintable(count("pending")),
+                        qPrintable(count("unknown")), (wake && wake->is_number()) ? qPrintable(QString::number(jsonqt::int64Val(*wake))) : "none");
                 }
             }
-            const auto secrets = response.value(QStringLiteral("secret_storage")).toObject();
-            if (command == QLatin1String("extensions-status") && !secrets.isEmpty())
-                std::printf("Credential storage: %s (%s)\n", qPrintable(secrets.value(QStringLiteral("backend")).toString()),
-                            qPrintable(secrets.value(QStringLiteral("state")).toString()));
-            if (values.isEmpty()) std::printf("No extensions found\n");
-            if (!response.value(QStringLiteral("storage_ready")).toBool())
-                std::printf("Report storage is not ready: %s\n", qPrintable(response.value(QStringLiteral("storage_error")).toString()));
+            const Json secrets = jsonqt::fieldObject(response, "secret_storage");
+            if (command == QLatin1String("extensions-status") && !secrets.empty())
+                std::printf("Credential storage: %s (%s)\n", qPrintable(jsonqt::qstr(secrets, "backend")),
+                            qPrintable(jsonqt::qstr(secrets, "state")));
+            if (values.empty()) std::printf("No extensions found\n");
+            if (!jsonqt::boolField(response, "storage_ready"))
+                std::printf("Report storage is not ready: %s\n", qPrintable(jsonqt::qstr(response, "storage_error")));
         } else if (response.contains("trust")) {
-            std::printf("Installed %s %s (%s)\n", qPrintable(response.value("id").toString()),
-                        qPrintable(response.value("version").toString()), qPrintable(response.value("trust").toString()));
-            if (response.value(QStringLiteral("review_required")).toBool()) {
-                const auto added = response.value(QStringLiteral("added_capabilities")).toVariant().toStringList();
+            std::printf("Installed %s %s (%s)\n", qPrintable(jsonqt::qstr(response, "id")),
+                        qPrintable(jsonqt::qstr(response, "version")), qPrintable(jsonqt::qstr(response, "trust")));
+            if (jsonqt::boolField(response, "review_required")) {
+                const QStringList added = jsonqt::qstrList(response, "added_capabilities");
                 std::printf("  Review required before activation: %s\n", qPrintable(added.join(QStringLiteral(", "))));
             }
         } else if (command == QLatin1String("extensions-invoke")) {
-            std::printf("Action accepted: request %lld\n", static_cast<long long>(response.value(QStringLiteral("request")).toInteger()));
+            std::printf("Action accepted: request %lld\n", static_cast<long long>(jsonqt::int64Field(response, "request")));
         } else std::printf("Extension change accepted\n");
         return 0;
     }
     if (command == QLatin1String("debug-telemetry-status") || command == QLatin1String("debug-telemetry-set")) {
-        std::printf("enabled: %s\n", response.value(QStringLiteral("enabled")).toBool() ? "yes" : "no");
-        std::printf("session_id: %s\n", qPrintable(response.value(QStringLiteral("session_id")).toString()));
-        std::printf("trace_path: %s\n", qPrintable(response.value(QStringLiteral("trace_path")).toString()));
+        std::printf("enabled: %s\n", jsonqt::boolField(response, "enabled") ? "yes" : "no");
+        std::printf("session_id: %s\n", qPrintable(jsonqt::qstr(response, "session_id")));
+        std::printf("trace_path: %s\n", qPrintable(jsonqt::qstr(response, "trace_path")));
         std::printf("events_written: %lld\n",
-                    static_cast<long long>(response.value(QStringLiteral("events_written")).toInteger()));
+                    static_cast<long long>(jsonqt::int64Field(response, "events_written")));
         std::printf("events_dropped: %lld\n",
-                    static_cast<long long>(response.value(QStringLiteral("events_dropped")).toInteger()));
+                    static_cast<long long>(jsonqt::int64Field(response, "events_dropped")));
         std::printf("umber_clients_reporting: %d\n",
-                    response.value(QStringLiteral("umber_clients_reporting")).toInt());
+                    jsonqt::intField(response, "umber_clients_reporting"));
         return 0;
     }
     if (command == QLatin1String("debug-telemetry-explain-artwork")) {
         std::printf("session_id: %s  view: %s  tier: %d  inspected: %d  ready: %d  pending: %d  thumbhash_only: %d  fallback: %d\n",
-                    qPrintable(response.value(QStringLiteral("session_id")).toString()),
-                    qPrintable(response.value(QStringLiteral("view")).toString()),
-                    response.value(QStringLiteral("requested_tier")).toInt(),
-                    response.value(QStringLiteral("total_inspected")).toInt(),
-                    response.value(QStringLiteral("ready_count")).toInt(),
-                    response.value(QStringLiteral("pending_count")).toInt(),
-                    response.value(QStringLiteral("thumbhash_only_count")).toInt(),
-                    response.value(QStringLiteral("fallback_count")).toInt());
-        const QJsonArray rows = response.value(QStringLiteral("rows")).toArray();
-        for (const auto &v : rows) {
-            const QJsonObject row = v.toObject();
-            const int highestDiskTier = row.value(QStringLiteral("highest_disk_tier")).toInt();
-            const bool extSubjHit = row.value(QStringLiteral("ext_subject_hit")).toBool();
-            const int extSubjTier = row.value(QStringLiteral("ext_subject_tier")).toInt();
-            const bool provisional = row.value(QStringLiteral("ext_artwork_provisional")).toBool();
-            const QString subjUri = row.value(QStringLiteral("ext_subject_uri")).toString();
+                    qPrintable(jsonqt::qstr(response, "session_id")),
+                    qPrintable(jsonqt::qstr(response, "view")),
+                    jsonqt::intField(response, "requested_tier"),
+                    jsonqt::intField(response, "total_inspected"),
+                    jsonqt::intField(response, "ready_count"),
+                    jsonqt::intField(response, "pending_count"),
+                    jsonqt::intField(response, "thumbhash_only_count"),
+                    jsonqt::intField(response, "fallback_count"));
+        const Json rows = jsonqt::fieldArray(response, "rows");
+        for (const auto &row : rows) {
+            const int highestDiskTier = jsonqt::intField(row, "highest_disk_tier");
+            const bool extSubjHit = jsonqt::boolField(row, "ext_subject_hit");
+            const int extSubjTier = jsonqt::intField(row, "ext_subject_tier");
+            const bool provisional = jsonqt::boolField(row, "ext_artwork_provisional");
+            const QString subjUri = jsonqt::qstr(row, "ext_subject_uri");
             QStringList extras;
             if (highestDiskTier > 0) extras.append(QStringLiteral("disk=%1").arg(highestDiskTier));
             if (extSubjHit) extras.append(QStringLiteral("subj=%1").arg(extSubjTier));
             if (provisional) extras.append(QStringLiteral("provisional"));
             if (!subjUri.isEmpty()) extras.append(subjUri);
             std::printf("%4d\t%s\t%s\t%s\t%s%s%s\n",
-                        row.value(QStringLiteral("index")).toInt(-1),
-                        qPrintable(row.value(QStringLiteral("verdict")).toString()),
-                        qPrintable(row.value(QStringLiteral("reason_code")).toString()),
-                        qPrintable(row.value(QStringLiteral("title")).toString()),
-                        qPrintable(row.value(QStringLiteral("art_key")).toString()),
+                        jsonqt::intField(row, "index", -1),
+                        qPrintable(jsonqt::qstr(row, "verdict")),
+                        qPrintable(jsonqt::qstr(row, "reason_code")),
+                        qPrintable(jsonqt::qstr(row, "title")),
+                        qPrintable(jsonqt::qstr(row, "art_key")),
                         extras.isEmpty() ? "" : "\t",
                         qPrintable(extras.join(QLatin1Char(' '))));
         }
         return 0;
     }
     if (command == QLatin1String("runtime-info")) {
-        std::printf("pid: %lld\n", static_cast<long long>(response.value(QStringLiteral("pid")).toInteger()));
-        std::printf("mode: %s\n", response.value(QStringLiteral("headless")).toBool() ? "headless" : "desktop");
-        std::printf("version: %s\n", qPrintable(response.value(QStringLiteral("version")).toString()));
-        std::printf("profile: %s\n", qPrintable(response.value(QStringLiteral("profile")).toString()));
-        const QString gen = response.value(QStringLiteral("generation")).toString();
+        std::printf("pid: %lld\n", static_cast<long long>(jsonqt::int64Field(response, "pid")));
+        std::printf("mode: %s\n", jsonqt::boolField(response, "headless") ? "headless" : "desktop");
+        std::printf("version: %s\n", qPrintable(jsonqt::qstr(response, "version")));
+        std::printf("profile: %s\n", qPrintable(jsonqt::qstr(response, "profile")));
+        const QString gen = jsonqt::qstr(response, "generation");
         if (!gen.isEmpty()) {
             std::printf("generation: %s\n", qPrintable(gen));
         }
-        std::printf("incarnation: %lld\n", static_cast<long long>(response.value(QStringLiteral("incarnation")).toInteger()));
-        std::printf("startup_complete: %s\n", response.value(QStringLiteral("startup_complete")).toBool() ? "yes" : "no");
-        std::printf("runtime_socket: %s\n", qPrintable(response.value(QStringLiteral("runtime_socket")).toString()));
-        std::printf("connected_clients: %d\n", response.value(QStringLiteral("connected_clients")).toInt());
-        std::printf("queue_total_count: %d\n", response.value(QStringLiteral("queue_total_count")).toInt());
+        std::printf("incarnation: %lld\n", static_cast<long long>(jsonqt::int64Field(response, "incarnation")));
+        std::printf("startup_complete: %s\n", jsonqt::boolField(response, "startup_complete") ? "yes" : "no");
+        std::printf("runtime_socket: %s\n", qPrintable(jsonqt::qstr(response, "runtime_socket")));
+        std::printf("connected_clients: %d\n", jsonqt::intField(response, "connected_clients"));
+        std::printf("queue_total_count: %d\n", jsonqt::intField(response, "queue_total_count"));
         return 0;
     }
     if (command == QLatin1String("runtime-shutdown")) {
-        const long long pid = static_cast<long long>(response.value(QStringLiteral("pid")).toInteger());
-        if (response.value(QStringLiteral("drained")).toBool()) {
-            std::printf("runtime stopped (pid %lld, exit %d)\n", pid, response.value(QStringLiteral("exit_code")).toInt());
+        const long long pid = static_cast<long long>(jsonqt::int64Field(response, "pid"));
+        if (jsonqt::boolField(response, "drained")) {
+            std::printf("runtime stopped (pid %lld, exit %d)\n", pid, jsonqt::intField(response, "exit_code"));
         } else {
             std::printf("runtime shutdown requested (pid %lld)\n", pid);
         }
         return 0;
     }
     if (command == QLatin1String("queue")) {
-        const QJsonArray tracks = response.value(QStringLiteral("tracks")).toArray();
-        const int current = response.value(QStringLiteral("index")).toInt(-1);
-        const int offset = response.value(QStringLiteral("offset")).toInt(0);
-        const int totalCount = response.value(QStringLiteral("total_count")).toInt(static_cast<int>(tracks.size()));
-        const bool sliced = response.value(QStringLiteral("sliced")).toBool(false);
-        for (qsizetype i = 0; i < tracks.size(); ++i) {
-            const QJsonObject track = tracks.at(i).toObject();
-            const int row = track.value(QStringLiteral("index")).toInt(offset + static_cast<int>(i));
+        const Json tracks = jsonqt::fieldArray(response, "tracks");
+        const int current = jsonqt::intField(response, "index", -1);
+        const int offset = jsonqt::intField(response, "offset", 0);
+        const int totalCount = jsonqt::intField(response, "total_count", static_cast<int>(tracks.size()));
+        const bool sliced = jsonqt::boolField(response, "sliced", false);
+        for (size_t i = 0; i < tracks.size(); ++i) {
+            const Json &track = tracks.at(i);
+            const int row = jsonqt::intField(track, "index", offset + static_cast<int>(i));
             std::printf("%c %3d  %s\n", row == current ? '>' : ' ', row,
                         qPrintable(trackLine(track)));
         }
-        if (tracks.isEmpty()) {
+        if (tracks.empty()) {
             if (sliced && totalCount > 0) {
                 std::printf("no queue rows in slice (%d total)\n", totalCount);
             } else {
@@ -4786,36 +4783,36 @@ int main(int argc, char **argv) try
         } else if (sliced) {
             const int endRow = offset + static_cast<int>(tracks.size()) - 1;
             std::printf("showing rows %d..%d of %d%s\n", offset, endRow, totalCount,
-                        response.value(QStringLiteral("has_more")).toBool() ? " (more available)" : "");
+                        jsonqt::boolField(response, "has_more") ? " (more available)" : "");
         }
         return 0;
     }
     if (command == QLatin1String("scrobble-backfill")) {
         // "status" replies carry BackfillStatus fields directly (no "backfill"
         // key); "cancel" and the service starters reply with {"backfill": ...}.
-        if (!response.contains(QStringLiteral("backfill"))) {
-            const QString service = response.value(QStringLiteral("service")).toString();
-            const bool running = response.value(QStringLiteral("running")).toBool();
+        if (!response.contains("backfill")) {
+            const QString service = jsonqt::qstr(response, "service");
+            const bool running = jsonqt::boolField(response, "running");
             std::printf("service: %s\n", qPrintable(service.isEmpty() ? QStringLiteral("(none)") : service));
             std::printf("running: %s\n", running ? "yes" : "no");
-            std::printf("processed: %s\n", qPrintable(QString::number(response.value(QStringLiteral("processed")).toDouble(), 'f', 0)));
-            std::printf("stored: %s\n", qPrintable(QString::number(response.value(QStringLiteral("inserted")).toDouble(), 'f', 0)));
-            const qint64 reachedTs = static_cast<qint64>(response.value(QStringLiteral("reachedTs")).toDouble());
+            std::printf("processed: %s\n", qPrintable(QString::number(jsonqt::doubleField(response, "processed"), 'f', 0)));
+            std::printf("stored: %s\n", qPrintable(QString::number(jsonqt::doubleField(response, "inserted"), 'f', 0)));
+            const qint64 reachedTs = static_cast<qint64>(jsonqt::doubleField(response, "reachedTs"));
             if (reachedTs > 0) {
                 std::printf("reached: %s\n", qPrintable(formatLocalIsoDateTime(reachedTs)));
             }
-            const qint64 total = static_cast<qint64>(response.value(QStringLiteral("totalListens")).toDouble());
+            const qint64 total = static_cast<qint64>(jsonqt::doubleField(response, "totalListens"));
             if (total > 0) {
                 std::printf("total: %s\n", qPrintable(QString::number(total)));
             }
-            const QString message = response.value(QStringLiteral("message")).toString();
+            const QString message = jsonqt::qstr(response, "message");
             if (!message.isEmpty()) {
                 std::printf("message: %s\n", qPrintable(message));
             }
             return 0;
         }
-        const QString service = response.value(QStringLiteral("service")).toString();
-        const QString state = response.value(QStringLiteral("backfill")).toString(QStringLiteral("started"));
+        const QString service = jsonqt::qstr(response, "service");
+        const QString state = jsonqt::qstr(response, "backfill", QStringLiteral("started"));
         if (service.isEmpty()) {
             std::printf("%s\n", qPrintable(state));
         } else {
@@ -4825,11 +4822,11 @@ int main(int argc, char **argv) try
     }
     if (command == QLatin1String("start-radio") || command == QLatin1String("start-artist-radio")
         || command == QLatin1String("stop-radio") || command == QLatin1String("start-taste-radio")) {
-        std::printf("radio: %s\n", qPrintable(response.value(QStringLiteral("radio")).toString()));
+        std::printf("radio: %s\n", qPrintable(jsonqt::qstr(response, "radio")));
         return 0;
     }
     if (command == QLatin1String("start-mix")) {
-        std::printf("mix: %s\n", qPrintable(response.value(QStringLiteral("mix")).toString()));
+        std::printf("mix: %s\n", qPrintable(jsonqt::qstr(response, "mix")));
         return 0;
     }
     if (command == QLatin1String("radio-reasons")) {
@@ -4838,10 +4835,10 @@ int main(int argc, char **argv) try
     }
     // Plain "status" replies carry the canonical track JSON at the top level,
     // while command replies wrap it under response["status"].
-    QJsonObject statusObject = response;
-    const QJsonObject nestedStatus = response.value(QStringLiteral("status")).toObject();
-    if (nestedStatus.value(QStringLiteral("playback")).isObject()
-        || nestedStatus.value(QStringLiteral("track")).isObject()) {
+    Json statusObject = response;
+    const Json nestedStatus = jsonqt::fieldObject(response, "status");
+    if (jsonqt::fieldValue(nestedStatus, "playback").is_object()
+        || jsonqt::fieldValue(nestedStatus, "track").is_object()) {
         statusObject = nestedStatus;
     }
     printStatus(statusObject);

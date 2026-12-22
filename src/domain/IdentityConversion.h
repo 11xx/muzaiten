@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QJsonObject>
+#include "native/Json.h"
 
 #include <cstdint>
 #include <optional>
@@ -253,7 +253,7 @@ struct ConversionReceipt {
 };
 
 [[nodiscard]] bool isValidConversionDigest(std::string_view digest);
-[[nodiscard]] QJsonObject extensionConversionReportJson(const ExtensionConversionReport &report);
+[[nodiscard]] native::Json extensionConversionReportJson(const ExtensionConversionReport &report);
 [[nodiscard]] std::string serializeBoundedConversionReportJson(
     const ExtensionConversionReport &report,
     std::size_t maxBytes = conversionReceiptMaxTotalReportBytes);

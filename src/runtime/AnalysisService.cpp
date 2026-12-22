@@ -1,8 +1,8 @@
 #include "runtime/AnalysisService.h"
+#include "core/JsonQt.h"
 #include "features/FeatureStoreLock.h"
 #include "native/Fs.h"
 #include "native/SqliteDb.h"
-#include <QJsonDocument>
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -171,7 +171,7 @@ void AnalysisService::start(const QString &binary, int power)
         notice(QStringLiteral("Starting audio analysis..."), 0);
         return;
     }
-    m_stdout.clear(); m_stderr.clear(); m_diagnostics.clear(); m_result = {}; m_status = {};
+    m_stdout.clear(); m_stderr.clear(); m_diagnostics.clear(); m_result = muzaiten::native::Json::object(); m_status = {};
     static const char *const powers[] = {"background", "balanced", "turbo"};
     m_status.running = true; m_status.phase = QStringLiteral("files"); m_status.power = QString::fromLatin1(powers[m_power]);
     m_clock.start();
@@ -195,7 +195,7 @@ void AnalysisService::start(const QString &binary, int power)
         if (process == m_process) {
             const QString failure = QStringLiteral("Audio analysis failed to start: %1").arg(err);
             m_process = nullptr; m_status = {}; m_restart = false;
-            statusChanged(status()); finished({}, failure, false); notice(failure, 10000);
+            statusChanged(status()); finished(muzaiten::native::Json::object(), failure, false); notice(failure, 10000);
         }
         retireProcess(process);
     };
@@ -256,13 +256,11 @@ void AnalysisService::readOutput(SemanticStatusProcess *process, QByteArray &buf
 void AnalysisService::handleLine(const QByteArray &line, bool analysis)
 {
     if (line.trimmed().isEmpty()) return;
-    QJsonParseError error;
-    const auto doc = QJsonDocument::fromJson(line, &error);
-    if (error.error == QJsonParseError::NoError && doc.isObject()) {
-        const auto event = doc.object();
+    if (const auto parsed = muzaiten::jsonqt::parseJsonObject(line); parsed.has_value()) {
+        const auto &event = *parsed;
         if (!analysis) {
             if (m_model != nullptr) {
-                const QString phase = event.value(QStringLiteral("phase")).toString().trimmed().toLower();
+                const QString phase = muzaiten::jsonqt::qstr(event, "phase").trimmed().toLower();
                 if (phase == QLatin1String("model-convert") || phase == QLatin1String("convert")) {
                     m_modelStatus.phase = QStringLiteral("model-convert");
                 } else if (phase == QLatin1String("model-download") || phase == QLatin1String("download")) {
@@ -276,10 +274,10 @@ void AnalysisService::handleLine(const QByteArray &line, bool analysis)
             semanticModelProgress(event);
             return;
         }
-        const auto kind = event.value(QStringLiteral("event")).toString();
-        if (kind == QStringLiteral("result")) { m_result = event.value(QStringLiteral("result")).toObject(); return; }
+        const auto kind = muzaiten::jsonqt::qstr(event, "event");
+        if (kind == QStringLiteral("result")) { m_result = muzaiten::jsonqt::fieldObject(event, "result"); return; }
         if (kind == QStringLiteral("progress") || kind == QStringLiteral("phase")) {
-            m_status.phase = event.value(QStringLiteral("phase")).toString(m_status.phase);
+            m_status.phase = muzaiten::jsonqt::qstr(event, "phase", m_status.phase);
             m_status.progress = event;
             statusChanged(status()); return;
         }
@@ -290,13 +288,13 @@ void AnalysisService::handleLine(const QByteArray &line, bool analysis)
     bool hasRate = false, hasEta = false;
     double rate = 0.0, eta = 0.0;
     if (parseLegacyProgressLine(text, completed, total, hasRate, rate, hasEta, eta)) {
-        m_status.progress = {{QStringLiteral("completed"), completed}, {QStringLiteral("total"), total}};
-        if (hasRate) m_status.progress.insert(QStringLiteral("rate"), rate);
-        if (hasEta) m_status.progress.insert(QStringLiteral("eta_seconds"), eta);
+        m_status.progress = muzaiten::native::Json{{"completed", completed}, {"total", total}};
+        if (hasRate) m_status.progress["rate"] = rate;
+        if (hasEta) m_status.progress["eta_seconds"] = eta;
         statusChanged(status()); return;
     }
     if (text == QStringLiteral("phase grouping") || text == QStringLiteral("phase features")) {
-        m_status.phase = text.mid(6); m_status.progress = {}; statusChanged(status()); return;
+        m_status.phase = text.mid(6); m_status.progress = muzaiten::native::Json::object(); statusChanged(status()); return;
     }
     m_diagnostics += line + '\n';
     if (m_diagnostics.size() > maximumDiagnosticBytes) m_diagnostics = m_diagnostics.right(maximumDiagnosticBytes);
@@ -310,12 +308,12 @@ void AnalysisService::finishAnalysis(int exitCode, SemanticStatusProcess::ExitSt
     m_stderr += process->readAllStandardError();
     for (const auto &line : m_stderr.split('\n')) handleLine(line, true);
     if (!m_stdout.isEmpty()) handleLine(m_stdout, true);
-    const bool canceled = m_status.cancelRequested || m_result.value(QStringLiteral("canceled")).toBool();
+    const bool canceled = m_status.cancelRequested || muzaiten::jsonqt::boolField(m_result, "canceled", false);
     QString error;
     if (!canceled && (exitStatus != SemanticStatusProcess::NormalExit || exitCode != 0)) {
         error = QString::fromUtf8(m_diagnostics).trimmed().right(240);
         if (error.isEmpty()) error = QStringLiteral("exit code %1").arg(exitCode);
-    } else if (!canceled && m_result.isEmpty()) error = QStringLiteral("Audio analysis finished but returned invalid JSON");
+    } else if (!canceled && m_result.empty()) error = QStringLiteral("Audio analysis finished but returned invalid JSON");
     const bool restart = std::exchange(m_restart, false) && !m_stopping;
     if (!m_stopping && !restart && !canceled && error.isEmpty())
         checkpointFeaturesWalIfPresent(m_featuresPath);
@@ -330,7 +328,7 @@ bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
     cancelSemanticStatus();
     m_semanticGeneration = generation;
     if (binary.isEmpty()) {
-        semanticStatusFinished(generation, {}, QStringLiteral("muzaiten was not found"));
+        semanticStatusFinished(generation, muzaiten::native::Json::object(), QStringLiteral("muzaiten was not found"));
         return true;
     }
     auto *process = trackProcess(std::make_unique<SemanticStatusProcess>());
@@ -354,14 +352,14 @@ bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
             m_semanticTimeout.stop();
             m_semantic = nullptr;
             *bytes += process->readAllStandardOutput();
-            QJsonParseError parse;
-            const auto doc = QJsonDocument::fromJson(*bytes, &parse);
-            const auto semantic = doc.object().value(QStringLiteral("semantic")).toObject();
+            const auto parsed = muzaiten::jsonqt::parseJsonObject(*bytes);
+            const auto semantic = parsed ? muzaiten::jsonqt::fieldObject(*parsed, "semantic")
+                                         : muzaiten::native::Json::object();
             QString error = *failure;
             if (error.isEmpty() && (bytes->size() > maximumLineBytes || state != SemanticStatusProcess::NormalExit || code != 0
-                                   || parse.error != QJsonParseError::NoError || semantic.isEmpty()))
+                                   || !parsed.has_value() || semantic.empty()))
                 error = QStringLiteral("Semantic provider status check failed");
-            semanticStatusFinished(generation, error.isEmpty() ? semantic : QJsonObject{}, error);
+            semanticStatusFinished(generation, error.isEmpty() ? semantic : muzaiten::native::Json::object(), error);
         }
         retireProcess(process);
     };
@@ -369,7 +367,7 @@ bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
         if (m_semantic == process && m_semanticGeneration == generation) {
             m_semanticTimeout.stop();
             m_semantic = nullptr;
-            semanticStatusFinished(generation, {},
+            semanticStatusFinished(generation, muzaiten::native::Json::object(),
                 QStringLiteral("Could not start semantic provider status: %1").arg(err));
         }
         retireProcess(process);
@@ -378,7 +376,7 @@ bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
     m_semanticTimeout.onTimeout([this, alive, process, generation] {
         if (!alive.alive() || m_semantic != process || m_semanticGeneration != generation) return;
         cancelSemanticStatus(generation);
-        semanticStatusFinished(generation, {},
+        semanticStatusFinished(generation, muzaiten::native::Json::object(),
             QStringLiteral("Semantic provider status check timed out after 45 seconds"));
     });
     process->setProgram(binary);
@@ -453,7 +451,7 @@ void AnalysisService::downloadSemanticModel(const QString &binary, const QString
                            QStringLiteral("--features"), m_featuresPath, QStringLiteral("--components"), components, QStringLiteral("--progress=jsonl")});
     statusChanged(status());
     notice(QStringLiteral("Starting semantic model download..."), 0);
-    semanticModelProgress({});
+    semanticModelProgress(muzaiten::native::Json::object());
     process->start();
 }
 

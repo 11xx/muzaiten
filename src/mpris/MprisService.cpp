@@ -2,14 +2,11 @@
 
 #include "core/SdBusLoopDriver.h"
 #include "core/TrackJson.h"
+#include "core/JsonQt.h"
 #include "core/Version.h"
 #include "db/Database.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 
 #include <systemd/sd-bus.h>
 #include <unistd.h>
@@ -128,18 +125,18 @@ QString shuffleModeName(ShuffleMode mode)
     return QStringLiteral("off");
 }
 
-void insertString(QJsonObject &object, const QString &key, const QString &value)
+void insertString(muzaiten::native::Json &object, std::string_view key, const QString &value)
 {
     const QString trimmed = value.trimmed();
     if (!trimmed.isEmpty()) {
-        object.insert(key, trimmed);
+        object[std::string(key)] = muzaiten::jsonqt::jstr(trimmed);
     }
 }
 
-void insertPositive(QJsonObject &object, const QString &key, qint64 value)
+void insertPositive(muzaiten::native::Json &object, std::string_view key, qint64 value)
 {
     if (value > 0) {
-        object.insert(key, value);
+        object[std::string(key)] = value;
     }
 }
 
@@ -760,7 +757,7 @@ QString MprisService::playbackStatus() const
     return QStringLiteral("Stopped");
 }
 
-QJsonObject MprisService::metadata() const
+muzaiten::native::Json MprisService::metadata() const
 {
     return buildMetadata(m_track);
 }
@@ -967,44 +964,45 @@ void MprisService::emitSeeked(qlonglong positionUsec)
     m_bus->driver.flush();
 }
 
-QJsonObject MprisService::buildMetadata(const Track &track) const
+muzaiten::native::Json MprisService::buildMetadata(const Track &track) const
 {
-    QJsonObject map;
-    map.insert(QStringLiteral("mpris:trackid"), trackObjectPath(track));
+    namespace jsonqt = muzaiten::jsonqt;
+    using muzaiten::native::Json;
+    Json map = Json::object();
+    map["mpris:trackid"] = jsonqt::jstr(trackObjectPath(track));
     if (track.durationMs > 0 || m_durationMs > 0) {
-        map.insert(QStringLiteral("mpris:length"), static_cast<qint64>(msToUsec(track.durationMs > 0 ? track.durationMs : m_durationMs)));
+        map["mpris:length"] = static_cast<qint64>(msToUsec(track.durationMs > 0 ? track.durationMs : m_durationMs));
     }
     if (const auto path = TrackJson::publicPath(track.path); !path.isEmpty()) {
-        map.insert(QStringLiteral("xesam:url"),
-                   (track.hasServiceSource() || isExtensionMedia(path))
-                       ? path
-                       : QString::fromStdString(muzaiten::native::fileUrlFromLocalPath(path.toStdString())));
+        map["xesam:url"] = (track.hasServiceSource() || isExtensionMedia(path))
+            ? jsonqt::jstr(path)
+            : muzaiten::native::fileUrlFromLocalPath(path.toStdString());
     }
     const QString title = titleForTrack(track);
     if (!title.isEmpty()) {
-        map.insert(QStringLiteral("xesam:title"), title);
+        map["xesam:title"] = jsonqt::jstr(title);
     }
     const QString artist = artistForTrack(track);
     if (!artist.isEmpty()) {
-        map.insert(QStringLiteral("xesam:artist"), QJsonArray{artist});
+        map["xesam:artist"] = Json::array({jsonqt::jstr(artist)});
     }
     if (!track.albumArtistName.trimmed().isEmpty()) {
-        map.insert(QStringLiteral("xesam:albumArtist"), QJsonArray{track.albumArtistName.trimmed()});
+        map["xesam:albumArtist"] = Json::array({jsonqt::jstr(track.albumArtistName.trimmed())});
     }
     if (!track.albumTitle.trimmed().isEmpty()) {
-        map.insert(QStringLiteral("xesam:album"), track.albumTitle.trimmed());
+        map["xesam:album"] = jsonqt::jstr(track.albumTitle.trimmed());
     }
     if (track.trackNumber > 0) {
-        map.insert(QStringLiteral("xesam:trackNumber"), track.trackNumber);
+        map["xesam:trackNumber"] = track.trackNumber;
     }
     if (!track.date.trimmed().isEmpty()) {
-        map.insert(QStringLiteral("xesam:contentCreated"), track.date.trimmed());
+        map["xesam:contentCreated"] = jsonqt::jstr(track.date.trimmed());
     }
     if (track.effectiveRating0To100 >= 0) {
-        map.insert(QStringLiteral("xesam:userRating"), static_cast<double>(track.effectiveRating0To100) / 100.0);
+        map["xesam:userRating"] = static_cast<double>(track.effectiveRating0To100) / 100.0;
     }
     if (!m_artworkUrl.trimmed().isEmpty()) {
-        map.insert(QStringLiteral("mpris:artUrl"), m_artworkUrl.trimmed());
+        map["mpris:artUrl"] = jsonqt::jstr(m_artworkUrl.trimmed());
     }
     return map;
 }
@@ -1024,6 +1022,8 @@ void MprisService::setArtworkUrl(const QString &url)
 
 QString MprisService::currentTrackJson(PlaybackBackend::State state) const
 {
+    namespace jsonqt = muzaiten::jsonqt;
+    using muzaiten::native::Json;
     const Track &track = m_track;
     const qint64 durationMs = track.durationMs > 0 ? track.durationMs : m_durationMs;
     const qint64 elapsedMs = std::clamp(m_positionMs, qint64{0}, std::max<qint64>(0, durationMs));
@@ -1031,137 +1031,140 @@ QString MprisService::currentTrackJson(PlaybackBackend::State state) const
     const double elapsed = round2(secondsFromMs(elapsedMs));
     const double elapsedPercent = round2(duration > 0.0 ? (elapsed / duration) * 100.0 : 0.0);
 
-    QJsonObject player;
-    player.insert(QStringLiteral("name"), QStringLiteral("muzaiten"));
-    player.insert(QStringLiteral("identity"), QStringLiteral(MUZAITEN_APP_NAME));
-    player.insert(QStringLiteral("source"), QString::fromLatin1(muzaitenPlayerInterface));
+    Json player{
+        {"name", "muzaiten"},
+        {"identity", MUZAITEN_APP_NAME},
+        {"source", std::string(muzaitenPlayerInterface)},
+    };
 
-    QJsonObject playback;
-    playback.insert(QStringLiteral("state"), stateName(state));
-    playback.insert(QStringLiteral("duration"), duration);
-    playback.insert(QStringLiteral("elapsed"), elapsed);
-    playback.insert(QStringLiteral("elapsed_percent"), elapsedPercent);
-    playback.insert(QStringLiteral("volume"), static_cast<int>(std::lround(m_volume * 100.0)));
-    playback.insert(QStringLiteral("repeat"), repeatModeName(m_repeatMode));
-    playback.insert(QStringLiteral("shuffle"), shuffleModeName(m_shuffleMode));
-    playback.insert(QStringLiteral("can_go_next"), m_canGoNext);
-    playback.insert(QStringLiteral("can_go_previous"), m_canGoPrevious);
-    playback.insert(QStringLiteral("can_play"), m_canPlay);
-    playback.insert(QStringLiteral("can_pause"), canPause());
-    playback.insert(QStringLiteral("can_seek"), canSeek());
+    Json playback{
+        {"state", jsonqt::jstr(stateName(state))},
+        {"duration", duration},
+        {"elapsed", elapsed},
+        {"elapsed_percent", elapsedPercent},
+        {"volume", static_cast<int>(std::lround(m_volume * 100.0))},
+        {"repeat", jsonqt::jstr(repeatModeName(m_repeatMode))},
+        {"shuffle", jsonqt::jstr(shuffleModeName(m_shuffleMode))},
+        {"can_go_next", m_canGoNext},
+        {"can_go_previous", m_canGoPrevious},
+        {"can_play", m_canPlay},
+        {"can_pause", canPause()},
+        {"can_seek", canSeek()},
+    };
 
-    QJsonObject musicbrainz;
-    insertString(musicbrainz, QStringLiteral("artist_id"), track.musicBrainz.artistId);
-    insertString(musicbrainz, QStringLiteral("album_artist_id"), track.musicBrainz.albumArtistId);
-    insertString(musicbrainz, QStringLiteral("release_id"), track.musicBrainz.releaseId);
-    insertString(musicbrainz, QStringLiteral("release_group_id"), track.musicBrainz.releaseGroupId);
-    insertString(musicbrainz, QStringLiteral("recording_id"), track.musicBrainz.recordingId);
-    insertString(musicbrainz, QStringLiteral("track_id"), track.musicBrainz.trackId);
-    insertString(musicbrainz, QStringLiteral("work_id"), track.musicBrainz.workId);
+    Json musicbrainz = Json::object();
+    insertString(musicbrainz, "artist_id", track.musicBrainz.artistId);
+    insertString(musicbrainz, "album_artist_id", track.musicBrainz.albumArtistId);
+    insertString(musicbrainz, "release_id", track.musicBrainz.releaseId);
+    insertString(musicbrainz, "release_group_id", track.musicBrainz.releaseGroupId);
+    insertString(musicbrainz, "recording_id", track.musicBrainz.recordingId);
+    insertString(musicbrainz, "track_id", track.musicBrainz.trackId);
+    insertString(musicbrainz, "work_id", track.musicBrainz.workId);
 
-    QJsonObject trackObj;
-    insertString(trackObj, QStringLiteral("title"), titleForTrack(track));
-    insertString(trackObj, QStringLiteral("artist"), artistForTrack(track));
-    insertString(trackObj, QStringLiteral("album_artist"), track.albumArtistName);
-    insertString(trackObj, QStringLiteral("album"), track.albumTitle);
-    insertString(trackObj, QStringLiteral("date"), track.date);
-    insertString(trackObj, QStringLiteral("original_date"), track.originalDate);
-    insertPositive(trackObj, QStringLiteral("track_number"), track.trackNumber);
-    insertPositive(trackObj, QStringLiteral("track_total"), track.trackTotal);
-    insertPositive(trackObj, QStringLiteral("disc_number"), track.discNumber);
-    insertPositive(trackObj, QStringLiteral("disc_total"), track.discTotal);
+    Json trackObj = Json::object();
+    insertString(trackObj, "title", titleForTrack(track));
+    insertString(trackObj, "artist", artistForTrack(track));
+    insertString(trackObj, "album_artist", track.albumArtistName);
+    insertString(trackObj, "album", track.albumTitle);
+    insertString(trackObj, "date", track.date);
+    insertString(trackObj, "original_date", track.originalDate);
+    insertPositive(trackObj, "track_number", track.trackNumber);
+    insertPositive(trackObj, "track_total", track.trackTotal);
+    insertPositive(trackObj, "disc_number", track.discNumber);
+    insertPositive(trackObj, "disc_total", track.discTotal);
     // Rich scanned tags from the metadata blob (muzaiten-only; absent over plain MPRIS).
-    insertString(trackObj, QStringLiteral("genre"), metaJoined(m_currentMeta, QStringLiteral("GENRE")));
-    insertString(trackObj, QStringLiteral("composer"), metaJoined(m_currentMeta, QStringLiteral("COMPOSER")));
-    insertString(trackObj, QStringLiteral("conductor"), metaJoined(m_currentMeta, QStringLiteral("CONDUCTOR")));
-    insertString(trackObj, QStringLiteral("label"), metaFirst(m_currentMeta, QStringLiteral("LABEL")));
-    insertString(trackObj, QStringLiteral("catalog_number"), metaFirst(m_currentMeta, QStringLiteral("CATALOGNUMBER")));
-    insertString(trackObj, QStringLiteral("isrc"), metaFirst(m_currentMeta, QStringLiteral("ISRC")));
-    insertString(trackObj, QStringLiteral("work"), metaFirst(m_currentMeta, QStringLiteral("WORK")));
-    insertString(trackObj, QStringLiteral("movement"), metaFirst(m_currentMeta, QStringLiteral("MOVEMENTNAME")));
+    insertString(trackObj, "genre", metaJoined(m_currentMeta, QStringLiteral("GENRE")));
+    insertString(trackObj, "composer", metaJoined(m_currentMeta, QStringLiteral("COMPOSER")));
+    insertString(trackObj, "conductor", metaJoined(m_currentMeta, QStringLiteral("CONDUCTOR")));
+    insertString(trackObj, "label", metaFirst(m_currentMeta, QStringLiteral("LABEL")));
+    insertString(trackObj, "catalog_number", metaFirst(m_currentMeta, QStringLiteral("CATALOGNUMBER")));
+    insertString(trackObj, "isrc", metaFirst(m_currentMeta, QStringLiteral("ISRC")));
+    insertString(trackObj, "work", metaFirst(m_currentMeta, QStringLiteral("WORK")));
+    insertString(trackObj, "movement", metaFirst(m_currentMeta, QStringLiteral("MOVEMENTNAME")));
     bool bpmOk = false;
     const int bpm = metaFirst(m_currentMeta, QStringLiteral("BPM")).toInt(&bpmOk);
     if (bpmOk) {
-        insertPositive(trackObj, QStringLiteral("bpm"), bpm);
+        insertPositive(trackObj, "bpm", bpm);
     }
     // Sort/reading names: Latin transliterations (incl. Classical Extras *SORTEN)
     // for non-Latin scripts. The four primaries come from the (already-combined)
     // columns; composer sort from the blob.
-    QJsonObject sort;
-    insertString(sort, QStringLiteral("title"), track.titleSort);
-    insertString(sort, QStringLiteral("artist"), track.artistSort);
-    insertString(sort, QStringLiteral("album_artist"), track.albumArtistSort);
-    insertString(sort, QStringLiteral("album"), track.albumSort);
-    insertString(sort, QStringLiteral("composer"), metaSort(m_currentMeta, QStringLiteral("COMPOSERSORT")));
-    if (!sort.isEmpty()) {
-        trackObj.insert(QStringLiteral("sort"), sort);
+    Json sort = Json::object();
+    insertString(sort, "title", track.titleSort);
+    insertString(sort, "artist", track.artistSort);
+    insertString(sort, "album_artist", track.albumArtistSort);
+    insertString(sort, "album", track.albumSort);
+    insertString(sort, "composer", metaSort(m_currentMeta, QStringLiteral("COMPOSERSORT")));
+    if (!sort.empty()) {
+        trackObj["sort"] = std::move(sort);
     }
-    if (!musicbrainz.isEmpty()) {
-        trackObj.insert(QStringLiteral("musicbrainz"), musicbrainz);
+    if (!musicbrainz.empty()) {
+        trackObj["musicbrainz"] = std::move(musicbrainz);
     }
     if (!m_artworkUrl.trimmed().isEmpty()) {
-        insertString(trackObj, QStringLiteral("artwork_url"), m_artworkUrl.trimmed());
+        insertString(trackObj, "artwork_url", m_artworkUrl.trimmed());
     }
 
-    QJsonObject audio;
+    Json audio = Json::object();
     if (const auto rendition = (m_player != nullptr && m_playerAlive)
             ? m_player->activeSource().unverifiedRenditionFor(track) : std::nullopt) {
         audio = rendition->toJson();
-        audio.insert(QStringLiteral("verified"), false);
+        audio["verified"] = false;
     } else {
-        insertString(audio, QStringLiteral("codec"), track.codec);
-        insertPositive(audio, QStringLiteral("sample_rate_hz"), track.sampleRateHz);
-        insertPositive(audio, QStringLiteral("bitrate_kbps"), track.bitrateKbps);
-        insertPositive(audio, QStringLiteral("channels"), track.channels);
-        insertPositive(audio, QStringLiteral("bit_depth"), track.bitDepth);
+        insertString(audio, "codec", track.codec);
+        insertPositive(audio, "sample_rate_hz", track.sampleRateHz);
+        insertPositive(audio, "bitrate_kbps", track.bitrateKbps);
+        insertPositive(audio, "channels", track.channels);
+        insertPositive(audio, "bit_depth", track.bitDepth);
     }
-    QJsonObject replaygain;
-    insertString(replaygain, QStringLiteral("track_gain"), metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_TRACK_GAIN")));
-    insertString(replaygain, QStringLiteral("track_peak"), metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_TRACK_PEAK")));
-    insertString(replaygain, QStringLiteral("album_gain"), metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_ALBUM_GAIN")));
-    insertString(replaygain, QStringLiteral("album_peak"), metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_ALBUM_PEAK")));
-    if (!replaygain.isEmpty()) {
-        audio.insert(QStringLiteral("replaygain"), replaygain);
+    Json replaygain = Json::object();
+    insertString(replaygain, "track_gain", metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_TRACK_GAIN")));
+    insertString(replaygain, "track_peak", metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_TRACK_PEAK")));
+    insertString(replaygain, "album_gain", metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_ALBUM_GAIN")));
+    insertString(replaygain, "album_peak", metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_ALBUM_PEAK")));
+    if (!replaygain.empty()) {
+        audio["replaygain"] = std::move(replaygain);
     }
 
-    QJsonObject library;
+    Json library = Json::object();
     if (track.rating0To100 >= 0) {
-        library.insert(QStringLiteral("rating"), track.rating0To100);
-        library.insert(QStringLiteral("rating_stars"), round2(track.rating0To100 / 20.0));
+        library["rating"] = track.rating0To100;
+        library["rating_stars"] = round2(track.rating0To100 / 20.0);
     }
     if (track.effectiveRating0To100 >= 0) {
-        library.insert(QStringLiteral("effective_rating"), track.effectiveRating0To100);
-        library.insert(QStringLiteral("effective_rating_stars"), round2(track.effectiveRating0To100 / 20.0));
+        library["effective_rating"] = track.effectiveRating0To100;
+        library["effective_rating_stars"] = round2(track.effectiveRating0To100 / 20.0);
     }
-    library.insert(QStringLiteral("rating_source"), ratingSourceName(track.ratingSource));
-    library.insert(QStringLiteral("has_user_rating"), track.hasUserRating);
-    insertPositive(library, QStringLiteral("play_count"), track.playCount);
+    library["rating_source"] = jsonqt::jstr(ratingSourceName(track.ratingSource));
+    library["has_user_rating"] = track.hasUserRating;
+    insertPositive(library, "play_count", track.playCount);
 
-    QJsonObject file;
+    Json file = Json::object();
     const auto path = TrackJson::publicPath(track.path);
     if (!path.isEmpty()) {
         const bool serviceTrack = track.hasServiceSource() || isExtensionMedia(path);
-        insertString(file, QStringLiteral("path"), path);
-        insertString(file, QStringLiteral("url"),
+        insertString(file, "path", path);
+        insertString(file, "url",
                      serviceTrack ? path : QString::fromStdString(muzaiten::native::fileUrlFromLocalPath(path.toStdString())));
         if (!serviceTrack) {
-            insertString(file, QStringLiteral("parent_dir"), track.parentDir);
-            insertString(file, QStringLiteral("name"), track.filename);
+            insertString(file, "parent_dir", track.parentDir);
+            insertString(file, "name", track.filename);
         }
     }
-    insertPositive(file, QStringLiteral("size"), track.fileSize);
-    insertPositive(file, QStringLiteral("mtime"), track.fileMtime);
+    insertPositive(file, "size", track.fileSize);
+    insertPositive(file, "mtime", track.fileMtime);
 
-    QJsonObject root;
-    root.insert(QStringLiteral("player"), player);
-    root.insert(QStringLiteral("playback"), playback);
-    root.insert(QStringLiteral("track"), trackObj);
-    root.insert(QStringLiteral("audio"), audio);
-    root.insert(QStringLiteral("library"), library);
-    root.insert(QStringLiteral("file"), file);
+    Json root{
+        {"player", std::move(player)},
+        {"playback", std::move(playback)},
+        {"track", std::move(trackObj)},
+        {"audio", std::move(audio)},
+        {"library", std::move(library)},
+        {"file", std::move(file)},
+    };
     const auto portable = TrackJson::portable(track);
-    if (!portable.isEmpty()) root.insert(QStringLiteral("portable"), portable);
-    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    if (!portable.empty()) root["portable"] = portable;
+    return jsonqt::toJsonQString(root);
 }
 
 QString MprisService::trackObjectPath(const Track &track) const

@@ -1,14 +1,14 @@
 #pragma once
 
+#include "core/JsonQt.h"
 #include "musicdata/DocumentReader.h"
 #include "musicdata/TransformIO.h"
 
-#include <QJsonObject>
 #include <filesystem>
 #include <string>
 
 namespace ObservedExport {
-inline bool publish(const QJsonObject &result, const QString &file)
+inline bool publish(const muzaiten::native::Json &result, const QString &file)
 {
     using namespace Qt::StringLiterals;
     namespace md = muzaiten::musicdata;
@@ -24,7 +24,7 @@ inline bool publish(const QJsonObject &result, const QString &file)
     const std::filesystem::path canonicalParent = std::filesystem::canonical(parent, ec);
     if (ec || canonicalParent != parent) return false;
     try {
-        const auto bytes = QByteArray::fromBase64(result["mzt_base64"_L1].toString().toLatin1(),
+        const auto bytes = QByteArray::fromBase64(muzaiten::jsonqt::qstr(result, "mzt_base64").toLatin1(),
                                                  QByteArray::AbortOnBase64DecodingErrors);
         if (bytes.isEmpty()) return false;
         md::TransformContext context({});

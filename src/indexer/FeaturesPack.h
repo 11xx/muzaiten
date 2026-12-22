@@ -1,6 +1,7 @@
 #pragma once
 
-#include <QJsonObject>
+#include "native/Json.h"
+
 #include <QStringList>
 
 #include <stdexcept>
@@ -24,6 +25,6 @@ private:
 };
 
 QString contentsDescription();
-QJsonObject run(QStringList arguments);
+muzaiten::native::Json run(QStringList arguments);
 
 } // namespace FeaturesPack

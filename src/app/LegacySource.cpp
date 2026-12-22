@@ -2,15 +2,14 @@
 
 #include "app/StoreGeneration.h"
 #include "core/FileIdentity.h"
+#include "core/JsonQt.h"
 #include "domain/LegacyPreparation.h"
 #include "domain/SqliteWalHeader.h"
 #include "ipc/IpcSocket.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
+#include "native/Json.h"
 
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QJsonParseError>
 #include <QSet>
 #include "native/BinaryStream.h"
 #include "native/Log.h"
@@ -350,15 +349,15 @@ struct LockedStore {
         return main.size() + (wal ? wal->size() : 0);
     }
 
-    QJsonObject copy(const QString &destination, const CaptureOptions &options, bool computeHash = true) const
+    muzaiten::native::Json copy(const QString &destination, const CaptureOptions &options, bool computeHash = true) const
     {
-        QJsonObject result;
+        auto result = muzaiten::native::Json::object();
         const auto mainHash = main.copy(destination, options, computeHash);
-        if (computeHash) result.insert(QStringLiteral("main_sha256"), QString::fromLatin1(mainHash));
+        if (computeHash) result["main_sha256"] = mainHash.toStdString();
         if (wal) {
             const auto walPath = destination + QStringLiteral("-wal");
             const auto walHash = wal->copy(walPath, options, computeHash);
-            if (computeHash) result.insert(QStringLiteral("wal_sha256"), QString::fromLatin1(walHash));
+            if (computeHash) result["wal_sha256"] = walHash.toStdString();
             if (wal->size()) validateWal(SourceFile(store, walPath, false), *wal, pageSize, options);
         }
         return result;
@@ -630,7 +629,7 @@ public:
     }
 
     int version(bool allowEmpty, bool legacyStores = true) const;
-    QJsonObject counts(int version) const;
+    muzaiten::native::Json counts(int version) const;
 
     [[noreturn]] void fail(const QString &reason) const { refuse(m_store, m_source, reason); }
 
@@ -812,10 +811,10 @@ int ReadStore::version(bool allowEmpty, bool legacyStores) const
     return static_cast<int>(value);
 }
 
-QJsonObject ReadStore::counts(int version) const
+muzaiten::native::Json ReadStore::counts(int version) const
 {
-    QJsonObject result;
-    const auto add = [&](const char *key, const char *sql) { result.insert(QString::fromLatin1(key), count(sql)); };
+    auto result = muzaiten::native::Json::object();
+    const auto add = [&](const char *key, const char *sql) { result[key] = count(sql); };
     switch (m_store) {
     case Store::Library:
         add("local_tracks", "SELECT count(*) FROM tracks");
@@ -878,7 +877,7 @@ struct Capture::Data {
     std::unique_ptr<muzaiten::native::LockFile> instance;
     std::vector<LockedStore> locked;
     std::unique_ptr<Scratch> scratch;
-    QJsonObject preview;
+    muzaiten::native::Json preview = muzaiten::native::Json::object();
     QString originIdentity;
 };
 
@@ -886,7 +885,7 @@ Capture::Capture() : m_data(std::make_unique<Data>()) {}
 Capture::~Capture() = default;
 
 QString Capture::path(Store store) const { return m_data->scratch->path(store); }
-const QJsonObject &Capture::preview() const { return m_data->preview; }
+const muzaiten::native::Json &Capture::preview() const { return m_data->preview; }
 const QString &Capture::originIdentity() const { return m_data->originIdentity; }
 void Capture::recheck() const
 {
@@ -933,7 +932,7 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
     }
     auto cut = std::unique_ptr<Capture>(new Capture);
     cut->m_data->scratch = std::make_unique<Scratch>(parent, QStringLiteral("legacy-bridge"), bytes);
-    QJsonObject copies;
+    auto copies = muzaiten::native::Json::object();
     muzaiten::native::Sha256Hasher digest;
     muzaiten::native::Sha256Hasher identity;
     for (const auto &store : locked) {
@@ -944,11 +943,11 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
         const QByteArray mainId = store.main.identity();
         identity.update(std::string_view(mainId.constData(), static_cast<size_t>(mainId.size())));
         identity.update(std::string_view("\0", 1));
-        for (const auto &key : {QStringLiteral("main_sha256"), QStringLiteral("wal_sha256")}) {
-            const QByteArray h = hashes.value(key).toString(QString(64, QLatin1Char('-'))).toLatin1();
-            digest.update(std::string_view(h.constData(), static_cast<size_t>(h.size())));
+        for (const char *key : {"main_sha256", "wal_sha256"}) {
+            const std::string h = muzaiten::native::getString(hashes, key, std::string(64, '-'));
+            digest.update(h);
         }
-        copies.insert(name(store.store), hashes);
+        copies[muzaiten::jsonqt::jstr(name(store.store))] = hashes;
     }
     for (const auto &store : locked) store.checkUnchanged();
     if (options.retainOwners) {
@@ -957,22 +956,29 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
         cut->m_data->locked = std::move(locked);
     } else locked.clear();
 
-    QJsonObject versions, counts;
+    auto versions = muzaiten::native::Json::object();
+    auto counts = muzaiten::native::Json::object();
     for (Store store : stores) {
         checkCancel(options);
         ReadStore db(store, sourcePath(generation, store), cut->path(store), false, options);
         const auto version = db.version(false);
         db.checkIntegrity();
-        versions.insert(name(store), version);
-        counts.insert(name(store), db.counts(version));
+        const std::string storeKey = muzaiten::jsonqt::jstr(name(store));
+        versions[storeKey] = version;
+        counts[storeKey] = db.counts(version);
     }
     checkCancel(options);
     cut->m_data->originIdentity = QString::fromStdString(identity.finalizeHex());
-    cut->m_data->preview = {{QStringLiteral("schema"), QStringLiteral("muzaiten-legacy-source/1")},
-        {QStringLiteral("ok"), true}, {QStringLiteral("copy_bytes"), bytes},
-        {QStringLiteral("source_digest"), QString::fromStdString(digest.finalizeHex())},
-        {QStringLiteral("stores"), versions}, {QStringLiteral("rows"), counts}, {QStringLiteral("copies"), copies},
-        {QStringLiteral("mpd"), QStringLiteral("Rebuildable catalogue. Unpublished rows are counted separately from published rows.")}};
+    cut->m_data->preview = muzaiten::native::Json{
+        {"schema", "muzaiten-legacy-source/1"},
+        {"ok", true},
+        {"copy_bytes", bytes},
+        {"source_digest", digest.finalizeHex()},
+        {"stores", std::move(versions)},
+        {"rows", std::move(counts)},
+        {"copies", std::move(copies)},
+        {"mpd", "Rebuildable catalogue. Unpublished rows are counted separately from published rows."},
+    };
     return cut;
 }
 
@@ -1003,77 +1009,84 @@ namespace {
 
 constexpr qsizetype scrobbleCacheMaxBytes = 4 * 1024 * 1024;
 
-QJsonObject statWitnessJson(const SourceFile &file)
+muzaiten::native::Json statWitnessJson(const SourceFile &file)
 {
     const auto &info = file.statInfo();
     const auto dev = static_cast<std::uint64_t>(info.st_dev);
     const auto fsid = muzaiten::fs_identity::isAnonymousDevice(dev) ? file.filesystemId() : 0;
     const auto volume = muzaiten::fs_identity::stableVolumeToken(dev, fsid);
-    return {
-        {QStringLiteral("dev"), QString::fromLatin1(volume.data(), static_cast<qsizetype>(volume.size()))},
-        {QStringLiteral("ino"), QString::number(static_cast<qulonglong>(info.st_ino))},
-        {QStringLiteral("size"), QString::number(static_cast<qlonglong>(info.st_size))},
-        {QStringLiteral("mtime_sec"), QString::number(static_cast<qlonglong>(info.st_mtim.tv_sec))},
-        {QStringLiteral("mtime_nsec"), QString::number(static_cast<qlonglong>(info.st_mtim.tv_nsec))},
-        {QStringLiteral("ctime_sec"), QString::number(static_cast<qlonglong>(info.st_ctim.tv_sec))},
-        {QStringLiteral("ctime_nsec"), QString::number(static_cast<qlonglong>(info.st_ctim.tv_nsec))},
+    return muzaiten::native::Json{
+        {"dev", volume},
+        {"ino", std::to_string(static_cast<unsigned long long>(info.st_ino))},
+        {"size", std::to_string(static_cast<long long>(info.st_size))},
+        {"mtime_sec", std::to_string(static_cast<long long>(info.st_mtim.tv_sec))},
+        {"mtime_nsec", std::to_string(static_cast<long long>(info.st_mtim.tv_nsec))},
+        {"ctime_sec", std::to_string(static_cast<long long>(info.st_ctim.tv_sec))},
+        {"ctime_nsec", std::to_string(static_cast<long long>(info.st_ctim.tv_nsec))},
     };
 }
 
-bool statWitnessJsonMatches(const QJsonObject &stored, const QJsonObject &expected)
+bool statWitnessJsonMatches(const muzaiten::native::Json &stored, const muzaiten::native::Json &expected)
 {
+    if (!stored.is_object() || !expected.is_object()) return false;
     if (stored == expected) return true;
     if (stored.size() != expected.size()) return false;
-    for (const auto *key : {"ino", "size", "mtime_sec", "mtime_nsec", "ctime_sec", "ctime_nsec"}) {
-        const auto qkey = QString::fromLatin1(key);
-        if (!stored.contains(qkey) || stored.value(qkey) != expected.value(qkey)) return false;
+    for (const char *key : {"ino", "size", "mtime_sec", "mtime_nsec", "ctime_sec", "ctime_nsec"}) {
+        const auto *sv = muzaiten::jsonqt::findField(stored, key);
+        const auto *ev = muzaiten::jsonqt::findField(expected, key);
+        if (!sv || !ev || *sv != *ev) return false;
     }
-    const QByteArray storedDev = stored.value(QStringLiteral("dev")).toString().toLatin1();
-    const QByteArray expectedDev = expected.value(QStringLiteral("dev")).toString().toLatin1();
-    const std::string_view storedView(storedDev.constData(), static_cast<std::size_t>(storedDev.size()));
-    const std::string_view expectedView(expectedDev.constData(), static_cast<std::size_t>(expectedDev.size()));
-    if (muzaiten::fs_identity::deviceStringsMatchPersisted(storedView, expectedView)) return true;
+    const std::string storedDev = muzaiten::native::getString(stored, "dev");
+    const std::string expectedDev = muzaiten::native::getString(expected, "dev");
+    if (muzaiten::fs_identity::deviceStringsMatchPersisted(storedDev, expectedDev)) return true;
     // Accept pre-upgrade anonymous decimal st_dev cached before fsid tokens were written.
-    if (muzaiten::fs_identity::parseFsidToken(expectedView)) {
-        const auto parsedStored = muzaiten::fs_identity::parseDecimalU64(storedView);
+    if (muzaiten::fs_identity::parseFsidToken(expectedDev)) {
+        const auto parsedStored = muzaiten::fs_identity::parseDecimalU64(storedDev);
         return parsedStored.has_value() && muzaiten::fs_identity::isAnonymousDevice(*parsedStored);
     }
     return false;
 }
 
-bool scrobbleWitnessMatches(const QJsonObject &stored, const QJsonObject &expected)
+bool scrobbleWitnessMatches(const muzaiten::native::Json &stored, const muzaiten::native::Json &expected)
 {
+    namespace jsonqt = muzaiten::jsonqt;
+    if (!stored.is_object() || !expected.is_object()) return false;
     if (stored == expected) return true;
     if (stored.size() != expected.size()) return false;
-    if (stored.value(QStringLiteral("library")) != expected.value(QStringLiteral("library"))) return false;
-    if (stored.value(QStringLiteral("wal_present")) != expected.value(QStringLiteral("wal_present"))) return false;
-    if (!statWitnessJsonMatches(stored.value(QStringLiteral("main")).toObject(),
-                                expected.value(QStringLiteral("main")).toObject()))
+    const auto *sLib = jsonqt::findField(stored, "library");
+    const auto *eLib = jsonqt::findField(expected, "library");
+    if (!sLib || !eLib || *sLib != *eLib) return false;
+    const auto *sWalPres = jsonqt::findField(stored, "wal_present");
+    const auto *eWalPres = jsonqt::findField(expected, "wal_present");
+    if (!sWalPres || !eWalPres || *sWalPres != *eWalPres) return false;
+    if (!statWitnessJsonMatches(jsonqt::fieldObject(stored, "main"),
+                                jsonqt::fieldObject(expected, "main")))
         return false;
-    const bool hasWal = expected.contains(QStringLiteral("wal"));
-    if (stored.contains(QStringLiteral("wal")) != hasWal) return false;
-    if (hasWal && !statWitnessJsonMatches(stored.value(QStringLiteral("wal")).toObject(),
-                                          expected.value(QStringLiteral("wal")).toObject()))
+    const bool hasWal = jsonqt::hasField(expected, "wal");
+    if (jsonqt::hasField(stored, "wal") != hasWal) return false;
+    if (hasWal && !statWitnessJsonMatches(jsonqt::fieldObject(stored, "wal"),
+                                          jsonqt::fieldObject(expected, "wal")))
         return false;
     return true;
 }
 
-QJsonObject scrobbleSourceWitness(const QString &library, const LockedStore &source)
+muzaiten::native::Json scrobbleSourceWitness(const QString &library, const LockedStore &source)
 {
     std::error_code ec;
     std::string absLib = std::filesystem::absolute(std::filesystem::path(library.toStdString()), ec).lexically_normal().string();
     while (absLib.size() > 1 && absLib.back() == '/') absLib.pop_back();
-    QJsonObject witness{
-        {QStringLiteral("library"), QString::fromStdString(absLib)},
-        {QStringLiteral("main"), statWitnessJson(source.main)},
-        {QStringLiteral("wal_present"), source.walPresent},
+    muzaiten::native::Json witness{
+        {"library", absLib},
+        {"main", statWitnessJson(source.main)},
+        {"wal_present", source.walPresent},
     };
-    if (source.wal) witness.insert(QStringLiteral("wal"), statWitnessJson(*source.wal));
+    if (source.wal) witness["wal"] = statWitnessJson(*source.wal);
     return witness;
 }
 
-std::optional<QHash<QString, QString>> readScrobbleSettingsCache(const QString &cachePath, const QJsonObject &expectedWitness)
+std::optional<QHash<QString, QString>> readScrobbleSettingsCache(const QString &cachePath, const muzaiten::native::Json &expectedWitness)
 {
+    namespace jsonqt = muzaiten::jsonqt;
     if (cachePath.isEmpty()) return std::nullopt;
     const auto encoded = cachePath.toUtf8();
     const Fd fd(::open(encoded.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
@@ -1092,29 +1105,28 @@ std::optional<QHash<QString, QString>> readScrobbleSettingsCache(const QString &
     }
     char extra = 0;
     if (::read(fd.get(), &extra, 1) != 0) return std::nullopt;
-    QJsonParseError parseError;
-    const auto doc = QJsonDocument::fromJson(bytes, &parseError);
-    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return std::nullopt;
-    const auto root = doc.object();
-    if (root.value(QStringLiteral("version")).toInt() != 1) return std::nullopt;
-    if (!scrobbleWitnessMatches(root.value(QStringLiteral("witness")).toObject(), expectedWitness)) return std::nullopt;
-    const auto settingsVal = root.value(QStringLiteral("settings"));
-    if (!settingsVal.isObject()) return std::nullopt;
-    const auto settings = settingsVal.toObject();
+    const auto parsedRoot = jsonqt::parseJsonObject(bytes);
+    if (!parsedRoot) return std::nullopt;
+    const auto &root = *parsedRoot;
+    if (jsonqt::intField(root, "version", 0) != 1) return std::nullopt;
+    if (!scrobbleWitnessMatches(jsonqt::fieldObject(root, "witness"), expectedWitness)) return std::nullopt;
+    const auto *settingsVal = jsonqt::findField(root, "settings");
+    if (!settingsVal || !settingsVal->is_object()) return std::nullopt;
     QHash<QString, QString> result;
     qsizetype remaining = scrobbleCacheMaxBytes;
-    for (auto it = settings.constBegin(); it != settings.constEnd(); ++it) {
-        if (!it.value().isString()) return std::nullopt;
-        const auto keyBytes = it.key().toUtf8().size();
-        const auto valueBytes = it.value().toString().toUtf8().size();
+    for (auto it = settingsVal->begin(); it != settingsVal->end(); ++it) {
+        if (!it.value().is_string()) return std::nullopt;
+        const auto &valStr = it.value().get_ref<const std::string &>();
+        const auto keyBytes = static_cast<qsizetype>(it.key().size());
+        const auto valueBytes = static_cast<qsizetype>(valStr.size());
         if (keyBytes > 512 || valueBytes > 16 * 1024 || keyBytes + valueBytes > remaining) return std::nullopt;
         remaining -= keyBytes + valueBytes;
-        result.insert(it.key(), it.value().toString());
+        result.insert(QString::fromUtf8(it.key().data(), keyBytes), QString::fromUtf8(valStr.data(), valueBytes));
     }
     return result;
 }
 
-void writeScrobbleSettingsCache(const QString &cachePath, const QJsonObject &witness, const QHash<QString, QString> &settings)
+void writeScrobbleSettingsCache(const QString &cachePath, const muzaiten::native::Json &witness, const QHash<QString, QString> &settings)
 {
     if (cachePath.isEmpty()) return;
     std::error_code ec;
@@ -1126,15 +1138,15 @@ void writeScrobbleSettingsCache(const QString &cachePath, const QJsonObject &wit
         || dirInfo.st_uid != ::geteuid() || (dirInfo.st_mode & 077) != 0)
         return;
 
-    QJsonObject settingsObj;
+    auto settingsObj = muzaiten::native::Json::object();
     for (auto it = settings.constBegin(); it != settings.constEnd(); ++it)
-        settingsObj.insert(it.key(), it.value());
-    const QJsonObject payload{
-        {QStringLiteral("version"), 1},
-        {QStringLiteral("witness"), witness},
-        {QStringLiteral("settings"), settingsObj},
+        settingsObj[muzaiten::jsonqt::jstr(it.key())] = muzaiten::jsonqt::jstr(it.value());
+    const muzaiten::native::Json payload{
+        {"version", 1},
+        {"witness", witness},
+        {"settings", std::move(settingsObj)},
     };
-    const QByteArray bytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+    const QByteArray bytes = muzaiten::jsonqt::toJsonBytes(payload);
     if (bytes.size() > scrobbleCacheMaxBytes) return;
 
     const QByteArray baseName = QByteArray::fromStdString(targetFs.filename().string());
@@ -1163,7 +1175,7 @@ QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, con
     const QString &cachePath)
 {
     const LockedStore source(Store::Library, library);
-    const auto witness = cachePath.isEmpty() ? QJsonObject{} : scrobbleSourceWitness(library, source);
+    const auto witness = cachePath.isEmpty() ? muzaiten::native::Json::object() : scrobbleSourceWitness(library, source);
     if (!cachePath.isEmpty()) {
         if (auto cached = readScrobbleSettingsCache(cachePath, witness)) {
             source.checkUnchanged();

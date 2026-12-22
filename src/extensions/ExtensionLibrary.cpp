@@ -1,5 +1,6 @@
 #include "extensions/ExtensionLibrary.h"
 
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/ReaderRules.h"
@@ -7,8 +8,6 @@
 #include "musicdata/TypeId.h"
 #include "native/Crypto.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
 #include <QSet>
 
 #include <algorithm>
@@ -16,6 +15,8 @@
 #include <limits>
 
 using namespace Qt::StringLiterals;
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 
 namespace ExtensionLibrary {
 namespace {
@@ -73,66 +74,62 @@ bool validHex64(const QString &text)
     return true;
 }
 
-bool readNonNegativeInt(const QJsonValue &value, qint64 &out, qint64 maxVal = std::numeric_limits<qint64>::max())
+bool readNonNegativeInt(const Json &value, qint64 &out, qint64 maxVal = std::numeric_limits<qint64>::max())
 {
-    if (!value.isDouble()) return false;
-    const double d = value.toDouble();
-    if (!std::isfinite(d) || std::floor(d) != d || d < 0 || d > 9007199254740991.0) return false;
-    const auto integer = static_cast<qint64>(d);
-    if (integer > maxVal) return false;
-    out = integer;
+    if (!value.is_number()) return false;
+    const auto integer = muzaiten::native::getInt64(value);
+    if (!integer || *integer < 0 || *integer > 9007199254740991LL || *integer > maxVal) return false;
+    out = static_cast<qint64>(*integer);
     return true;
 }
 
-std::expected<Value, QString> jsonToCbor(const QJsonValue &input, int depth = 0)
+std::expected<Value, QString> jsonToCbor(const Json &input, int depth = 0)
 {
     if (depth > 8) return std::unexpected(u"invalid_library_request"_s);
-    switch (input.type()) {
-    case QJsonValue::Null:
-    case QJsonValue::Undefined:
+    if (input.is_null()) {
         return Value{};
-    case QJsonValue::Bool:
-        return Value{input.toBool()};
-    case QJsonValue::Double: {
-        const double d = input.toDouble();
-        if (!std::isfinite(d)) return std::unexpected(u"invalid_library_request"_s);
-        if (std::floor(d) == d && d >= -9007199254740991.0 && d <= 9007199254740991.0) {
-            const auto i = static_cast<qint64>(d);
-            if (i >= 0) return Value{static_cast<std::uint64_t>(i)};
-            return Value{Negative{static_cast<std::uint64_t>(-(i + 1))}};
+    }
+    if (input.is_boolean()) {
+        return Value{input.get<bool>()};
+    }
+    if (input.is_number()) {
+        if (const auto integer = muzaiten::native::getInt64(input);
+            integer && *integer >= -9007199254740991LL && *integer <= 9007199254740991LL) {
+            if (*integer >= 0) return Value{static_cast<std::uint64_t>(*integer)};
+            return Value{Negative{static_cast<std::uint64_t>(-(*integer + 1))}};
         }
+        const double d = input.get<double>();
+        if (!std::isfinite(d)) return std::unexpected(u"invalid_library_request"_s);
         return stringValue(QString::number(d, 'g', 17).toStdString());
     }
-    case QJsonValue::String: {
-        const QString s = input.toString();
+    if (input.is_string()) {
+        const QString s = jsonqt::qstrVal(input);
         if (!validPlainText(s, 2048, true)) return std::unexpected(u"invalid_library_request"_s);
         return stringValue(s.toStdString());
     }
-    case QJsonValue::Array: {
+    if (input.is_array()) {
         Value::Array array;
-        const auto source = input.toArray();
-        if (source.size() > 128) return std::unexpected(u"invalid_library_request"_s);
-        array.reserve(static_cast<std::size_t>(source.size()));
-        for (const auto &item : source) {
+        if (input.size() > 128) return std::unexpected(u"invalid_library_request"_s);
+        array.reserve(input.size());
+        for (const auto &item : input) {
             auto converted = jsonToCbor(item, depth + 1);
             if (!converted) return std::unexpected(converted.error());
             array.push_back(std::move(*converted));
         }
         return Value{std::move(array)};
     }
-    case QJsonValue::Object: {
+    if (input.is_object()) {
         auto map = object();
-        const auto obj = input.toObject();
-        if (obj.size() > 64) return std::unexpected(u"invalid_library_request"_s);
-        for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
-            if (!validPlainText(it.key(), 128, false) || isSecretFieldName(it.key()))
+        if (input.size() > 64) return std::unexpected(u"invalid_library_request"_s);
+        for (auto it = input.begin(); it != input.end(); ++it) {
+            const QString key = QString::fromStdString(it.key());
+            if (!validPlainText(key, 128, false) || isSecretFieldName(key))
                 return std::unexpected(u"invalid_library_request"_s);
             auto converted = jsonToCbor(it.value(), depth + 1);
             if (!converted) return std::unexpected(converted.error());
-            setMember(map, it.key().toStdString(), std::move(*converted));
+            setMember(map, it.key(), std::move(*converted));
         }
         return map;
-    }
     }
     return std::unexpected(u"invalid_library_request"_s);
 }
@@ -237,7 +234,7 @@ CoreResult<bool> ownsOccurrence(const QString &extensionId, const QString &conne
     return rowExtension == extensionId && connMatches(rowConnection);
 }
 
-CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const QString &extensionId,
+CoreResult<Json> occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const QString &extensionId,
                                    const QString &connectionId, const QSet<QString> &allowedConnections,
                                    std::span<const std::string> allowedServices,
                                    const ServiceRoutingTable *routing,
@@ -266,14 +263,14 @@ CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row
     const QString listingField = hintText("extension_listing");
     const QString effectiveListing = boundTo.startsWith(u"listing_"_s) ? boundTo : listingField;
     if (!hintText("local_hint").isEmpty()
-        || (!listingField.isEmpty() && listingField != effectiveListing)) return {};
+        || (!listingField.isEmpty() && listingField != effectiveListing)) return Json::object();
     const auto ref = MediaRef::fromUri(mediaUri);
-    if (!mediaUri.isEmpty() && (!ref || ref->extensionId != extensionId)) return {};
+    if (!mediaUri.isEmpty() && (!ref || ref->extensionId != extensionId)) return Json::object();
     const auto owned = ownsOccurrence(extensionId, connectionId, allowedConnections, allowedServices,
         extField.isEmpty() && ref ? ref->extensionId : extField,
         connField, effectiveListing, core);
     if (!owned) return std::unexpected(owned.error());
-    if (!*owned) return {};
+    if (!*owned) return Json::object();
     QString itemId = ref ? ref->item : QString{};
     if (itemId.isEmpty() && !effectiveListing.isEmpty()) {
         if (const auto held = core.find(effectiveListing.toStdString()); held && *held) {
@@ -309,35 +306,35 @@ CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row
     const auto safeDisplay = extensionFacingDisplayFields(
         displayTrack, extensionId, connectionId, allowedConnections,
         &core, routing, publicCacheLookup, &viewOptions);
-    QJsonObject entry{
-        {u"occurrence"_s, id},
-        {u"position"_s, static_cast<qint64>(row.place)},
-        {u"title"_s, safeDisplay.title},
-        {u"artist"_s, safeDisplay.artistName},
-        {u"album"_s, safeDisplay.albumTitle},
+    Json entry = {
+        {"occurrence", jsonqt::jstr(id)},
+        {"position", static_cast<qint64>(row.place)},
+        {"title", jsonqt::jstr(safeDisplay.title)},
+        {"artist", jsonqt::jstr(safeDisplay.artistName)},
+        {"album", jsonqt::jstr(safeDisplay.albumTitle)},
     };
     if (durationPtr || safeDisplay.durationMs > 0)
-        entry.insert(u"duration_ms"_s, safeDisplay.durationMs);
-    if (!recording.isEmpty()) entry.insert(u"recording"_s, recording);
-    if (!effectiveListing.isEmpty()) entry.insert(u"listing"_s, effectiveListing);
-    if (!itemId.isEmpty()) entry.insert(u"item"_s, itemId);
+        entry["duration_ms"] = safeDisplay.durationMs;
+    if (!recording.isEmpty()) entry["recording"] = jsonqt::jstr(recording);
+    if (!effectiveListing.isEmpty()) entry["listing"] = jsonqt::jstr(effectiveListing);
+    if (!itemId.isEmpty()) entry["item"] = jsonqt::jstr(itemId);
     const QString attribution = hintText("source_attribution");
-    if (!attribution.isEmpty()) entry.insert(u"source_attribution"_s, attribution);
+    if (!attribution.isEmpty()) entry["source_attribution"] = jsonqt::jstr(attribution);
     const QString artworkRef = hintText("artwork_ref");
     if (!artworkRef.isEmpty()) {
-        QJsonObject art{{u"ref"_s, artworkRef}};
+        Json art = {{"ref", jsonqt::jstr(artworkRef)}};
         const QString sha = hintText("artwork_sha256");
-        if (!sha.isEmpty()) art.insert(u"sha256"_s, sha);
+        if (!sha.isEmpty()) art["sha256"] = jsonqt::jstr(sha);
         if (const auto *w = hintUint("artwork_width"); w && *w > 0)
-            art.insert(u"width"_s, static_cast<qint64>(*w));
+            art["width"] = static_cast<qint64>(*w);
         if (const auto *h = hintUint("artwork_height"); h && *h > 0)
-            art.insert(u"height"_s, static_cast<qint64>(*h));
-        entry.insert(u"artwork"_s, art);
+            art["height"] = static_cast<qint64>(*h);
+        entry["artwork"] = std::move(art);
     }
     return entry;
 }
 
-CoreResult<QJsonObject> occurrenceJsonFromTrack(const Track &track, qsizetype position, const QString &extensionId,
+CoreResult<Json> occurrenceJsonFromTrack(const Track &track, qsizetype position, const QString &extensionId,
                                     const QString &connectionId, const QSet<QString> &allowedConnections,
                                     std::span<const std::string> allowedServices,
                                     const ServiceRoutingTable *routing, const CoreStore &core,
@@ -349,7 +346,7 @@ CoreResult<QJsonObject> occurrenceJsonFromTrack(const Track &track, qsizetype po
     QString rowConnection;
     if (routing) {
         const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
-        if (route.status != ServiceRouteResult::Status::Routed) return {};
+        if (route.status != ServiceRouteResult::Status::Routed) return Json::object();
         ref = MediaRef::fromUri(route.uri);
         rowExtension = route.extensionId;
         rowConnection = (track.isPublicExtensionListing() && !track.extensionListingId.isEmpty())
@@ -360,87 +357,87 @@ CoreResult<QJsonObject> occurrenceJsonFromTrack(const Track &track, qsizetype po
         rowExtension = ref ? ref->extensionId : QString{};
         rowConnection = track.extensionConnectionId;
     }
-    if (!ref) return {};
+    if (!ref) return Json::object();
     const auto owned = ownsOccurrence(extensionId, connectionId, allowedConnections, allowedServices,
         rowExtension, rowConnection, track.extensionListingId, core);
     if (!owned) return std::unexpected(owned.error());
-    if (!*owned) return {};
+    if (!*owned) return Json::object();
     const auto display = extensionFacingDisplayFields(
         track, extensionId, connectionId, allowedConnections,
         &core, routing, publicCacheLookup, &viewOptions);
-    QJsonObject entry{
-        {u"occurrence"_s, track.queueOccurrenceId},
-        {u"position"_s, static_cast<qint64>(position)},
-        {u"item"_s, ref->item},
-        {u"title"_s, display.title},
-        {u"artist"_s, display.artistName},
-        {u"album"_s, display.albumTitle},
-        {u"duration_ms"_s, display.durationMs},
+    Json entry = {
+        {"occurrence", jsonqt::jstr(track.queueOccurrenceId)},
+        {"position", static_cast<qint64>(position)},
+        {"item", jsonqt::jstr(ref->item)},
+        {"title", jsonqt::jstr(display.title)},
+        {"artist", jsonqt::jstr(display.artistName)},
+        {"album", jsonqt::jstr(display.albumTitle)},
+        {"duration_ms", display.durationMs},
     };
     if (track.localCatalogue && !track.localCatalogue->recording.isEmpty())
-        entry.insert(u"recording"_s, track.localCatalogue->recording);
-    if (!track.extensionListingId.isEmpty()) entry.insert(u"listing"_s, track.extensionListingId);
-    if (!track.sourceAttribution.isEmpty()) entry.insert(u"source_attribution"_s, track.sourceAttribution);
+        entry["recording"] = jsonqt::jstr(track.localCatalogue->recording);
+    if (!track.extensionListingId.isEmpty()) entry["listing"] = jsonqt::jstr(track.extensionListingId);
+    if (!track.sourceAttribution.isEmpty()) entry["source_attribution"] = jsonqt::jstr(track.sourceAttribution);
     if (!track.extensionArtworkRef.isEmpty()) {
-        QJsonObject art{{u"ref"_s, track.extensionArtworkRef}};
-        if (!track.extensionArtworkSha256.isEmpty()) art.insert(u"sha256"_s, track.extensionArtworkSha256);
-        if (track.extensionArtworkWidth > 0) art.insert(u"width"_s, track.extensionArtworkWidth);
-        if (track.extensionArtworkHeight > 0) art.insert(u"height"_s, track.extensionArtworkHeight);
-        entry.insert(u"artwork"_s, art);
+        Json art = {{"ref", jsonqt::jstr(track.extensionArtworkRef)}};
+        if (!track.extensionArtworkSha256.isEmpty()) art["sha256"] = jsonqt::jstr(track.extensionArtworkSha256);
+        if (track.extensionArtworkWidth > 0) art["width"] = track.extensionArtworkWidth;
+        if (track.extensionArtworkHeight > 0) art["height"] = track.extensionArtworkHeight;
+        entry["artwork"] = std::move(art);
     }
     return entry;
 }
 
 } // namespace
 
-std::expected<ReadRequest, QString> parseReadRequest(const QJsonObject &params, bool allowFileLocators)
+std::expected<ReadRequest, QString> parseReadRequest(const Json &params, bool allowFileLocators)
 {
+    if (!params.is_object()) return std::unexpected(u"invalid_library_request"_s);
     static const QSet<QString> allowedKeys{
         u"connection"_s, u"generation"_s, u"query"_s, u"limit"_s, u"cursor"_s,
         u"listings"_s, u"listing"_s, u"subjects"_s, u"include_file_locators"_s,
     };
-    for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
-        if (!allowedKeys.contains(it.key()))
+    for (auto it = params.begin(); it != params.end(); ++it) {
+        if (!allowedKeys.contains(QString::fromStdString(it.key())))
             return std::unexpected(u"invalid_library_request"_s);
     }
     ReadRequest req;
-    const QString query = params.value(u"query"_s).toString();
+    const QString query = jsonqt::qstr(params, "query");
     if (query == u"sources"_s) req.query = ReadRequest::Query::Sources;
     else if (query == u"personal"_s) req.query = ReadRequest::Query::Personal;
     else if (query == u"queue-occurrences"_s) req.query = ReadRequest::Query::QueueOccurrences;
     else return std::unexpected(u"invalid_library_request"_s);
 
-    if (params.contains(u"limit"_s)) {
+    if (const Json *limitVal = jsonqt::findField(params, "limit")) {
         qint64 limit = 0;
-        if (!readNonNegativeInt(params.value(u"limit"_s), limit, maxPageLimit) || limit < 1)
+        if (!readNonNegativeInt(*limitVal, limit, maxPageLimit) || limit < 1)
             return std::unexpected(u"invalid_library_request"_s);
         req.limit = static_cast<int>(limit);
     }
-    if (params.contains(u"cursor"_s) && !params.value(u"cursor"_s).isNull()) {
-        if (!params.value(u"cursor"_s).isString())
+    if (const Json *cursorVal = jsonqt::findField(params, "cursor"); cursorVal && !cursorVal->is_null()) {
+        if (!cursorVal->is_string())
             return std::unexpected(u"invalid_library_request"_s);
-        req.cursor = params.value(u"cursor"_s).toString();
+        req.cursor = jsonqt::qstrVal(*cursorVal);
         if (req.cursor.isEmpty() || req.cursor.size() > 128 || hasUnsafeCharacters(req.cursor))
             return std::unexpected(u"stale_cursor"_s);
     }
 
-    if (params.contains(u"include_file_locators"_s)) {
-        if (req.query != ReadRequest::Query::Sources || !params.value(u"include_file_locators"_s).isBool())
+    if (const Json *locVal = jsonqt::findField(params, "include_file_locators")) {
+        if (req.query != ReadRequest::Query::Sources || !locVal->is_boolean())
             return std::unexpected(u"invalid_library_request"_s);
-        req.includeFileLocators = params.value(u"include_file_locators"_s).toBool();
+        req.includeFileLocators = locVal->get<bool>();
         if (req.includeFileLocators && !allowFileLocators)
             return std::unexpected(u"capability_denied"_s);
     }
 
-    const auto parseIdList = [&](const QString &key, QStringList &target, std::string_view requiredPrefix) -> bool {
-        if (!params.contains(key)) return true;
-        const auto val = params.value(key);
-        if (!val.isArray()) return false;
-        const auto arr = val.toArray();
-        if (arr.size() > maxPageLimit) return false;
-        for (const auto &entry : arr) {
-            if (!entry.isString()) return false;
-            const QString id = entry.toString();
+    const auto parseIdList = [&](std::string_view key, QStringList &target, std::string_view requiredPrefix) -> bool {
+        const Json *val = jsonqt::findField(params, key);
+        if (!val) return true;
+        if (!val->is_array()) return false;
+        if (static_cast<qsizetype>(val->size()) > maxPageLimit) return false;
+        for (const auto &entry : *val) {
+            if (!entry.is_string()) return false;
+            const QString id = jsonqt::qstrVal(entry);
             if (id.isEmpty() || id.size() > 128 || hasUnsafeCharacters(id)) return false;
             if (!requiredPrefix.empty() && !validTypeId(id, requiredPrefix)) return false;
             target.append(id);
@@ -449,44 +446,43 @@ std::expected<ReadRequest, QString> parseReadRequest(const QJsonObject &params, 
     };
 
     if (req.query == ReadRequest::Query::Sources) {
-        if (params.contains(u"subjects"_s)) return std::unexpected(u"invalid_library_request"_s);
-        if (params.contains(u"listing"_s)) {
-            if (params.contains(u"listings"_s) || !params.value(u"listing"_s).isString())
+        if (jsonqt::hasField(params, "subjects")) return std::unexpected(u"invalid_library_request"_s);
+        if (const Json *listingVal = jsonqt::findField(params, "listing")) {
+            if (jsonqt::hasField(params, "listings") || !listingVal->is_string())
                 return std::unexpected(u"invalid_library_request"_s);
-            const QString id = params.value(u"listing"_s).toString();
+            const QString id = jsonqt::qstrVal(*listingVal);
             if (!validTypeId(id, "listing")) return std::unexpected(u"invalid_library_request"_s);
             req.listings.append(id);
-        } else if (!parseIdList(u"listings"_s, req.listings, "listing")) {
+        } else if (!parseIdList("listings", req.listings, "listing")) {
             return std::unexpected(u"invalid_library_request"_s);
         }
     } else if (req.query == ReadRequest::Query::Personal) {
-        if (params.contains(u"listing"_s)) {
-            if (params.contains(u"listings"_s) || !params.value(u"listing"_s).isString())
+        if (const Json *listingVal = jsonqt::findField(params, "listing")) {
+            if (jsonqt::hasField(params, "listings") || !listingVal->is_string())
                 return std::unexpected(u"invalid_library_request"_s);
-            const QString id = params.value(u"listing"_s).toString();
+            const QString id = jsonqt::qstrVal(*listingVal);
             if (!validTypeId(id, "listing")) return std::unexpected(u"invalid_library_request"_s);
             req.listings.append(id);
-        } else if (!parseIdList(u"listings"_s, req.listings, "listing")) {
+        } else if (!parseIdList("listings", req.listings, "listing")) {
             return std::unexpected(u"invalid_library_request"_s);
         }
-        if (!parseIdList(u"subjects"_s, req.subjects, {}))
+        if (!parseIdList("subjects", req.subjects, {}))
             return std::unexpected(u"invalid_library_request"_s);
         if (!req.listings.isEmpty() && !req.subjects.isEmpty())
             return std::unexpected(u"invalid_library_request"_s);
     } else {
-        if (params.contains(u"listings"_s) || params.contains(u"listing"_s) || params.contains(u"subjects"_s))
+        if (jsonqt::hasField(params, "listings") || jsonqt::hasField(params, "listing") || jsonqt::hasField(params, "subjects"))
             return std::unexpected(u"invalid_library_request"_s);
     }
 
-    QJsonObject digestObj{
-        {u"query"_s, query},
-        {u"listings"_s, QJsonArray::fromStringList(req.listings)},
-        {u"subjects"_s, QJsonArray::fromStringList(req.subjects)},
-        {u"include_file_locators"_s, req.includeFileLocators},
+    Json digestObj = {
+        {"query", jsonqt::jstr(query)},
+        {"listings", jsonqt::toJsonStringArray(req.listings)},
+        {"subjects", jsonqt::toJsonStringArray(req.subjects)},
+        {"include_file_locators", req.includeFileLocators},
     };
-    const QByteArray digestPayload = QJsonDocument(digestObj).toJson(QJsonDocument::Compact);
-    const auto digest = muzaiten::native::sha256Bytes(
-        std::string_view(digestPayload.constData(), static_cast<size_t>(digestPayload.size())));
+    const std::string digestPayload = muzaiten::native::dumpJson(digestObj);
+    const auto digest = muzaiten::native::sha256Bytes(digestPayload);
     req.queryDigest = QByteArray(reinterpret_cast<const char *>(digest.data()),
                                  static_cast<qsizetype>(digest.size()));
     return req;
@@ -540,12 +536,12 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
     response.next.revision = response.revision;
     qsizetype bytes = 0;
     bool oversized = false;
-    const auto append = [&](QJsonObject row) {
-        if (response.items.size() >= request.limit) return false;
-        const auto size = QJsonDocument(row).toJson(QJsonDocument::Compact).size() + 1;
+    const auto append = [&](Json row) {
+        if (static_cast<int>(response.items.size()) >= request.limit) return false;
+        const auto size = static_cast<qsizetype>(muzaiten::native::dumpJson(row).size()) + 1;
         if (size > maxRowBytes) { oversized = true; return false; }
         if (bytes + size > maxPageBytes) return false;
-        response.items.append(std::move(row));
+        response.items.push_back(std::move(row));
         bytes += size;
         return true;
     };
@@ -565,7 +561,7 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
                 auto item = occurrenceJsonFromCore(row, extensionId, connectionId, allowedConnections, allowedServices,
                                                    routing.get(), *core, options, publicCacheLookup);
                 if (!item) return std::unexpected(readError(item.error()));
-                if (!item->isEmpty() && !append(std::move(*item))) return continuation();
+                if (!item->empty() && !append(std::move(*item))) return continuation();
                 response.next.queuePlace = row.place + 1;
             }
         } else {
@@ -576,7 +572,7 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
                                                     allowedConnections, allowedServices, routing.get(), *core,
                                                     options, publicCacheLookup);
                 if (!item) return std::unexpected(readError(item.error()));
-                if (!item->isEmpty() && !append(std::move(*item))) return continuation();
+                if (!item->empty() && !append(std::move(*item))) return continuation();
                 response.next.queuePlace = i + 1;
             }
             if (end < liveQueueFallback.size()) return continuation();
@@ -585,19 +581,19 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
     }
 
     using SubjectPair = std::pair<std::string, std::string>;
-    const auto personal = [&](const SubjectPair &pair) -> std::expected<QJsonObject, QString> {
+    const auto personal = [&](const SubjectPair &pair) -> std::expected<Json, QString> {
         const auto views = core->personalViews(install->listener, std::span(&pair.second, 1), {}, options);
         if (!views) return std::unexpected(readError(views.error()));
         const auto &view = views->front();
-        QJsonObject rating{{u"state"_s, personalStateName(view.active.state)}};
-        if (view.active.score) rating.insert(u"score"_s, static_cast<int>(*view.active.score));
-        QJsonObject preference{{u"state"_s, personalStateName(view.preference.state)}};
+        Json rating = {{"state", jsonqt::jstr(personalStateName(view.active.state))}};
+        if (view.active.score) rating["score"] = static_cast<int>(*view.active.score);
+        Json preference = {{"state", jsonqt::jstr(personalStateName(view.preference.state))}};
         if (view.preference.value)
-            preference.insert(u"value"_s, *view.preference.value == Preference::Like ? u"like"_s : u"dislike"_s);
-        return QJsonObject{
-            {u"listing"_s, QString::fromStdString(pair.first)}, {u"subject"_s, QString::fromStdString(view.subject)},
-            {u"canonical_subject"_s, QString::fromStdString(view.ratings.canonicalSubject)},
-            {u"rating"_s, rating}, {u"preference"_s, preference},
+            preference["value"] = *view.preference.value == Preference::Like ? "like" : "dislike";
+        return Json{
+            {"listing", pair.first}, {"subject", view.subject},
+            {"canonical_subject", view.ratings.canonicalSubject},
+            {"rating", std::move(rating)}, {"preference", std::move(preference)},
         };
     };
 
@@ -642,7 +638,7 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
     int visited = 0;
     for (const auto &listing : candidates) {
         if (cancelled()) return std::unexpected(u"canceled"_s);
-        if (++visited > listingWindow || response.items.size() >= request.limit) return continuation();
+        if (++visited > listingWindow || static_cast<int>(response.items.size()) >= request.limit) return continuation();
         const auto owned = ownsListingForAccount(
             *core, extensionId, connectionId, allowedConnections, allowedServices, QString::fromStdString(listing));
         if (!owned) return std::unexpected(readError(owned.error()));
@@ -677,23 +673,24 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
                         if (count >= maxExpandedRows) return std::unexpected(u"resource_limit"_s);
                         if (count++ < response.next.offset) continue;
                         if (src.bindings.size() > maxPageLimit) return std::unexpected(u"resource_limit"_s);
-                        QJsonArray bindings;
+                        Json bindings = Json::array();
                         for (const auto &binding : src.bindings) {
-                            QJsonObject target{{u"target"_s, QString::fromStdString(binding.target)}};
-                            if (binding.release) target.insert(u"release"_s, QString::fromStdString(*binding.release));
-                            bindings.append(target);
+                            Json target = {{"target", binding.target}};
+                            if (binding.release) target["release"] = *binding.release;
+                            bindings.push_back(std::move(target));
                         }
-                        QJsonObject row{
-                            {u"listing"_s, QString::fromStdString(listing)},
-                            {u"recording"_s, QString::fromStdString(recording)},
-                            {u"source"_s, QString::fromStdString(src.id)},
-                            {u"kind"_s, src.kind == RecordingSourceKind::File ? u"file"_s : u"listing"_s},
-                            {u"private"_s, src.privateSource}, {u"bindings"_s, bindings},
+                        Json row = {
+                            {"listing", listing},
+                            {"recording", recording},
+                            {"source", src.id},
+                            {"kind", src.kind == RecordingSourceKind::File ? "file" : "listing"},
+                            {"private", src.privateSource},
+                            {"bindings", std::move(bindings)},
                         };
                         if (src.kind == RecordingSourceKind::File && allowFileLocators && request.includeFileLocators) {
                             const auto loc = core->fileLocator(src.id);
                             if (!loc) return std::unexpected(readError(loc.error()));
-                            if (*loc && !(*loc)->empty()) row.insert(u"locator"_s, QString::fromStdString(**loc));
+                            if (*loc && !(*loc)->empty()) row["locator"] = **loc;
                         }
                         if (!append(std::move(row))) return continuation();
                         ++response.next.offset;
@@ -709,9 +706,10 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
 
 std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensionId,
                                                           const QString &connectionId,
-                                                          const QJsonObject &params,
+                                                          const Json &params,
                                                           const QStringList &allowedServices)
 {
+    if (!params.is_object()) return std::unexpected(u"invalid_library_request"_s);
     if (connectionId == ExtensionCatalogue::extensionOwnerAccountToken)
         return std::unexpected(u"invalid_library_request"_s);
     std::vector<std::string> allowedServiceList;
@@ -721,21 +719,23 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
     static const QSet<QString> allowedTop{
         u"connection"_s, u"generation"_s, u"operation_id"_s, u"command"_s, u"expected_revision"_s, u"args"_s,
     };
-    for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
-        if (!allowedTop.contains(it.key()))
+    for (auto it = params.begin(); it != params.end(); ++it) {
+        if (!allowedTop.contains(QString::fromStdString(it.key())))
             return std::unexpected(u"invalid_library_request"_s);
     }
 
-    const QString operationId = params.value(u"operation_id"_s).toString();
-    const QString commandName = params.value(u"command"_s).toString();
+    const QString operationId = jsonqt::qstr(params, "operation_id");
+    const QString commandName = jsonqt::qstr(params, "command");
     if (operationId.isEmpty() || operationId.size() > 80 || hasUnsafeCharacters(operationId))
         return std::unexpected(u"invalid_library_request"_s);
     qint64 expectedRev = -1;
-    if (!params.contains(u"expected_revision"_s) || !readNonNegativeInt(params.value(u"expected_revision"_s), expectedRev))
+    const Json *expectedRevVal = jsonqt::findField(params, "expected_revision");
+    if (!expectedRevVal || !readNonNegativeInt(*expectedRevVal, expectedRev))
         return std::unexpected(u"invalid_library_request"_s);
-    if (!params.value(u"args"_s).isObject())
+    const Json *argsPtr = jsonqt::findField(params, "args");
+    if (!argsPtr || !argsPtr->is_object())
         return std::unexpected(u"invalid_library_request"_s);
-    const QJsonObject args = params.value(u"args"_s).toObject();
+    const Json &args = *argsPtr;
 
     const std::string clientId = "ext:" + extensionId.toStdString() + ":" + operationId.toStdString();
     if (clientId.size() > 128)
@@ -749,15 +749,16 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
 
     if (commandName == u"enqueue"_s) {
         static const QSet<QString> allowedArgs{u"items"_s, u"play_next"_s};
-        for (auto it = args.constBegin(); it != args.constEnd(); ++it)
-            if (!allowedArgs.contains(it.key())) return std::unexpected(u"invalid_library_request"_s);
-        if (args.contains(u"play_next"_s) && !args.value(u"play_next"_s).isBool())
+        for (auto it = args.begin(); it != args.end(); ++it)
+            if (!allowedArgs.contains(QString::fromStdString(it.key()))) return std::unexpected(u"invalid_library_request"_s);
+        if (const Json *playNextVal = jsonqt::findField(args, "play_next"); playNextVal && !playNextVal->is_boolean())
             return std::unexpected(u"invalid_library_request"_s);
-        parsed.playNext = args.value(u"play_next"_s).toBool(false);
-        if (!args.value(u"items"_s).isArray())
+        parsed.playNext = jsonqt::boolField(args, "play_next", false);
+        const Json *itemsPtr = jsonqt::findField(args, "items");
+        if (!itemsPtr || !itemsPtr->is_array())
             return std::unexpected(u"invalid_library_request"_s);
-        const auto items = args.value(u"items"_s).toArray();
-        if (items.isEmpty() || items.size() > maxEnqueueItems)
+        const Json &items = *itemsPtr;
+        if (items.empty() || static_cast<int>(items.size()) > maxEnqueueItems)
             return std::unexpected(u"invalid_library_request"_s);
 
         static const QSet<QString> allowedItemKeys{
@@ -770,24 +771,23 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
         cmd.connection = connectionId.toStdString();
         cmd.playNext = parsed.playNext;
         cmd.allowedServices = allowedServiceList;
-        cmd.occurrences.reserve(static_cast<std::size_t>(items.size()));
+        cmd.occurrences.reserve(items.size());
 
-        for (const auto &entryVal : items) {
-            if (!entryVal.isObject()) return std::unexpected(u"invalid_library_request"_s);
-            const auto obj = entryVal.toObject();
-            for (auto it = obj.constBegin(); it != obj.constEnd(); ++it)
-                if (!allowedItemKeys.contains(it.key())) return std::unexpected(u"invalid_library_request"_s);
+        for (const auto &obj : items) {
+            if (!obj.is_object()) return std::unexpected(u"invalid_library_request"_s);
+            for (auto it = obj.begin(); it != obj.end(); ++it)
+                if (!allowedItemKeys.contains(QString::fromStdString(it.key()))) return std::unexpected(u"invalid_library_request"_s);
 
-            const QString item = obj.value(u"item"_s).toString();
-            const QString listing = obj.value(u"listing"_s).toString();
-            const QString recording = obj.value(u"recording"_s).toString();
-            const QString title = obj.value(u"title"_s).toString();
-            const QString artist = obj.value(u"artist"_s).toString();
-            const QString albumArtist = obj.value(u"album_artist"_s).toString();
-            const QString album = obj.value(u"album"_s).toString();
-            const QString date = obj.value(u"date"_s).toString();
-            const QString codec = obj.value(u"codec"_s).toString();
-            const QString attribution = obj.value(u"source_attribution"_s).toString();
+            const QString item = jsonqt::qstr(obj, "item");
+            const QString listing = jsonqt::qstr(obj, "listing");
+            const QString recording = jsonqt::qstr(obj, "recording");
+            const QString title = jsonqt::qstr(obj, "title");
+            const QString artist = jsonqt::qstr(obj, "artist");
+            const QString albumArtist = jsonqt::qstr(obj, "album_artist");
+            const QString album = jsonqt::qstr(obj, "album");
+            const QString date = jsonqt::qstr(obj, "date");
+            const QString codec = jsonqt::qstr(obj, "codec");
+            const QString attribution = jsonqt::qstr(obj, "source_attribution");
 
             if ((item.isEmpty() && listing.isEmpty()) || title.isEmpty())
                 return std::unexpected(u"invalid_library_request"_s);
@@ -801,38 +801,38 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
                 return std::unexpected(u"invalid_library_request"_s);
 
             qint64 durationMs = 0, trackNumber = 0, discNumber = 0, sampleRate = 0, bitDepth = 0, channels = 0;
-            if (obj.contains(u"duration_ms"_s) && !readNonNegativeInt(obj.value(u"duration_ms"_s), durationMs))
+            if (const Json *v = jsonqt::findField(obj, "duration_ms"); v && !readNonNegativeInt(*v, durationMs))
                 return std::unexpected(u"invalid_library_request"_s);
-            if (obj.contains(u"track_number"_s) && !readNonNegativeInt(obj.value(u"track_number"_s), trackNumber, 9999))
+            if (const Json *v = jsonqt::findField(obj, "track_number"); v && !readNonNegativeInt(*v, trackNumber, 9999))
                 return std::unexpected(u"invalid_library_request"_s);
-            if (obj.contains(u"disc_number"_s) && !readNonNegativeInt(obj.value(u"disc_number"_s), discNumber, 999))
+            if (const Json *v = jsonqt::findField(obj, "disc_number"); v && !readNonNegativeInt(*v, discNumber, 999))
                 return std::unexpected(u"invalid_library_request"_s);
-            if (obj.contains(u"sample_rate_hz"_s) && !readNonNegativeInt(obj.value(u"sample_rate_hz"_s), sampleRate, 20000000))
+            if (const Json *v = jsonqt::findField(obj, "sample_rate_hz"); v && !readNonNegativeInt(*v, sampleRate, 20000000))
                 return std::unexpected(u"invalid_library_request"_s);
-            if (obj.contains(u"bit_depth"_s) && !readNonNegativeInt(obj.value(u"bit_depth"_s), bitDepth, 128))
+            if (const Json *v = jsonqt::findField(obj, "bit_depth"); v && !readNonNegativeInt(*v, bitDepth, 128))
                 return std::unexpected(u"invalid_library_request"_s);
-            if (obj.contains(u"channels"_s) && !readNonNegativeInt(obj.value(u"channels"_s), channels, 64))
+            if (const Json *v = jsonqt::findField(obj, "channels"); v && !readNonNegativeInt(*v, channels, 64))
                 return std::unexpected(u"invalid_library_request"_s);
 
             QString artRef, artSha;
             qint64 artW = 0, artH = 0;
-            if (obj.contains(u"artwork"_s) && !obj.value(u"artwork"_s).isNull()) {
-                if (!obj.value(u"artwork"_s).isObject())
+            if (const Json *artVal = jsonqt::findField(obj, "artwork"); artVal && !artVal->is_null()) {
+                if (!artVal->is_object())
                     return std::unexpected(u"invalid_library_request"_s);
-                const auto artObj = obj.value(u"artwork"_s).toObject();
+                const Json &artObj = *artVal;
                 static const QSet<QString> allowedArtKeys{u"ref"_s, u"sha256"_s, u"width"_s, u"height"_s, u"attribution"_s};
-                for (auto it = artObj.constBegin(); it != artObj.constEnd(); ++it)
-                    if (!allowedArtKeys.contains(it.key())) return std::unexpected(u"invalid_library_request"_s);
-                artRef = artObj.value(u"ref"_s).toString();
+                for (auto it = artObj.begin(); it != artObj.end(); ++it)
+                    if (!allowedArtKeys.contains(QString::fromStdString(it.key()))) return std::unexpected(u"invalid_library_request"_s);
+                artRef = jsonqt::qstr(artObj, "ref");
                 if (!validPlainText(artRef, 512, false))
                     return std::unexpected(u"invalid_library_request"_s);
-                if (artObj.contains(u"sha256"_s)) {
-                    artSha = artObj.value(u"sha256"_s).toString();
+                if (jsonqt::hasField(artObj, "sha256")) {
+                    artSha = jsonqt::qstr(artObj, "sha256");
                     if (!validHex64(artSha)) return std::unexpected(u"invalid_library_request"_s);
                 }
-                if (artObj.contains(u"width"_s) && (!readNonNegativeInt(artObj.value(u"width"_s), artW, 16384) || artW <= 0))
+                if (const Json *v = jsonqt::findField(artObj, "width"); v && (!readNonNegativeInt(*v, artW, 16384) || artW <= 0))
                     return std::unexpected(u"invalid_library_request"_s);
-                if (artObj.contains(u"height"_s) && (!readNonNegativeInt(artObj.value(u"height"_s), artH, 16384) || artH <= 0))
+                if (const Json *v = jsonqt::findField(artObj, "height"); v && (!readNonNegativeInt(*v, artH, 16384) || artH <= 0))
                     return std::unexpected(u"invalid_library_request"_s);
             }
 
@@ -895,17 +895,18 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
 
     if (commandName == u"propose-link"_s) {
         static const QSet<QString> allowedArgs{u"listing"_s, u"recording"_s, u"evidence"_s};
-        for (auto it = args.constBegin(); it != args.constEnd(); ++it)
-            if (!allowedArgs.contains(it.key())) return std::unexpected(u"invalid_library_request"_s);
+        for (auto it = args.begin(); it != args.end(); ++it)
+            if (!allowedArgs.contains(QString::fromStdString(it.key()))) return std::unexpected(u"invalid_library_request"_s);
 
-        const QString listing = args.value(u"listing"_s).toString();
-        const QString recording = args.value(u"recording"_s).toString();
+        const QString listing = jsonqt::qstr(args, "listing");
+        const QString recording = jsonqt::qstr(args, "recording");
         if (!validTypeId(listing, "listing") || !validTypeId(recording, "recording"))
             return std::unexpected(u"invalid_library_request"_s);
-        if (!args.value(u"evidence"_s).isObject() || args.value(u"evidence"_s).toObject().isEmpty())
+        const Json *evidenceVal = jsonqt::findField(args, "evidence");
+        if (!evidenceVal || !evidenceVal->is_object() || evidenceVal->empty())
             return std::unexpected(u"invalid_library_request"_s);
 
-        auto cbor = jsonToCbor(args.value(u"evidence"_s));
+        auto cbor = jsonToCbor(*evidenceVal);
         if (!cbor) return std::unexpected(cbor.error());
         auto encoded = encodeRecord(*cbor);
         if (encoded.empty() || encoded.size() > 16384)
@@ -944,24 +945,24 @@ QString mapCoreError(const CoreError &error)
     }
 }
 
-QJsonObject formatCommandReply(const ParsedCommand &parsed,
-                               const CoreCommandOutcome &outcome,
-                               const std::optional<ExtensionConnectionRef> &connection)
+Json formatCommandReply(const ParsedCommand &parsed,
+                        const CoreCommandOutcome &outcome,
+                        const std::optional<ExtensionConnectionRef> &connection)
 {
-    QJsonObject reply = connection ? connection->toJson() : QJsonObject{};
-    reply.insert(u"operation_id"_s, parsed.operationId);
+    Json reply = connection ? connection->toJson() : Json::object();
+    reply["operation_id"] = jsonqt::jstr(parsed.operationId);
     if (outcome.acceptedFrontier)
-        reply.insert(u"revision"_s, static_cast<qint64>(*outcome.acceptedFrontier));
-    reply.insert(u"replayed"_s, outcome.replayed);
+        reply["revision"] = static_cast<qint64>(*outcome.acceptedFrontier);
+    reply["replayed"] = outcome.replayed;
     if (parsed.commandName == u"enqueue"_s) {
-        QJsonArray occurrences;
+        Json occurrences = Json::array();
         for (const auto &id : outcome.occurrenceIds)
-            occurrences.append(QString::fromStdString(id));
-        reply.insert(u"occurrences"_s, occurrences);
+            occurrences.push_back(id);
+        reply["occurrences"] = std::move(occurrences);
     } else if (parsed.commandName == u"propose-link"_s && outcome.linkProposal) {
-        reply.insert(u"link"_s, QString::fromStdString(outcome.linkProposal->link));
-        reply.insert(u"evidence"_s, QString::fromStdString(outcome.linkProposal->evidence));
-        reply.insert(u"state"_s, QString::fromStdString(outcome.linkProposal->state));
+        reply["link"] = outcome.linkProposal->link;
+        reply["evidence"] = outcome.linkProposal->evidence;
+        reply["state"] = outcome.linkProposal->state;
     }
     return reply;
 }

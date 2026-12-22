@@ -23,10 +23,10 @@ inline constexpr int deadlineMs = 8000;
 
 struct Request {
     QString method;
-    QJsonObject params;
+    muzaiten::native::Json params = muzaiten::native::Json::object();
 };
-std::optional<CatalogueInvocation> invocation(const QJsonValue &value);
-bool validActionInput(const CatalogueInvocation &form, const QJsonObject &input);
+std::optional<CatalogueInvocation> invocation(const muzaiten::native::Json &value);
+bool validActionInput(const CatalogueInvocation &form, const muzaiten::native::Json &input);
 
 std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &connection);
 
@@ -41,7 +41,7 @@ struct Decoded {
     QString collectionKind = QStringLiteral("unknown");
     QString ordering;
 };
-std::optional<Decoded> decode(const QJsonObject &response, const Query &query);
+std::optional<Decoded> decode(const muzaiten::native::Json &response, const Query &query);
 
 // Only accepted pages advance this state. Forked cursors inherit the same prefix.
 struct Pagination {
@@ -60,7 +60,7 @@ struct Pagination {
     // Only Queue continuations need the source sequence independent of Queue edits.
     std::optional<QVector<Member>> queuePrefix;
     void forkQueue(const QVector<Item> &items);
-    void seedQueue(const QJsonArray &items, const ExtensionServiceItem &playable);
+    void seedQueue(const muzaiten::native::Json &items, const ExtensionServiceItem &playable);
     bool canRestart() const;
     QString accept(Decoded &page);
 };

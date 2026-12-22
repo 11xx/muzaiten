@@ -1,6 +1,7 @@
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
+#include "core/JsonQt.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
@@ -629,8 +630,9 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             QElapsedTimer t;
             t.start();
             while (t.elapsed() < 5000
-                   && !primeCore->extensionHost()->handleIpc(QStringLiteral("extensions-status"), {})
-                           .value(QStringLiteral("storage_ready")).toBool()) {
+                   && !muzaiten::jsonqt::boolField(
+                       primeCore->extensionHost()->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()),
+                       "storage_ready")) {
                 QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
             }
         }
@@ -1058,8 +1060,9 @@ private slots:
 
         // Wait for ExtensionHost startup beginApprovalChecks() -> storage_ready + serviceRoutingChanged!
         QVERIFY(QTest::qWaitFor([&] {
-            return core->extensionHost()->handleIpc(QStringLiteral("extensions-status"), {})
-                .value(QStringLiteral("storage_ready")).toBool();
+            return muzaiten::jsonqt::boolField(
+                core->extensionHost()->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()),
+                "storage_ready");
         }, 5000));
         QCoreApplication::processEvents();
 
@@ -1069,7 +1072,7 @@ private slots:
 
         // Explicit request lazily hydrates once and delivers all 3 saved queues to CoreClient.
         client.requestQueueSnapshots();
-        QTRY_COMPARE_WITH_TIMEOUT(client.queueSnapshots().value(QStringLiteral("saved")).toArray().size(),
+        QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(muzaiten::jsonqt::fieldArray(client.queueSnapshots(), "saved").size()),
                                   fixture.savedQueueCount, 5000);
         QCOMPARE(session->coreSnapshotsLoaded(), true);
         QCOMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{1});
@@ -1103,7 +1106,7 @@ private slots:
         extTrack.durationMs = 200000;
         core->player()->resetQueue({extTrack}, 0, 1);
         session->saveCurrentQueueAs(QStringLiteral("Extension Saved Queue"));
-        QTRY_COMPARE_WITH_TIMEOUT(client.queueSnapshots().value(QStringLiteral("saved")).toArray().size(),
+        QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(muzaiten::jsonqt::fieldArray(client.queueSnapshots(), "saved").size()),
                                   fixture.savedQueueCount + 1, 5000);
         const auto countAfterExtSave = session->coreSnapshotRefreshCount();
 
@@ -1289,15 +1292,16 @@ private slots:
             poll.setInterval(5);
             connect(&poll, &QTimer::timeout, this, [&] {
                 client.query(settleGuard.token(), [](AppCore &c) {
-                    const bool storageReady = c.extensionHost()->handleIpc(QStringLiteral("extensions-status"), {})
-                        .value(QStringLiteral("storage_ready")).toBool();
-                    return QJsonObject{
-                        {QStringLiteral("storage_ready"), storageReady},
-                        {QStringLiteral("refresh_count"), static_cast<qint64>(c.queueSession()->coreSnapshotRefreshCount())},
-                        {QStringLiteral("loaded"), c.queueSession()->coreSnapshotsLoaded()},
+                    const bool storageReady = muzaiten::jsonqt::boolField(
+                        c.extensionHost()->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()),
+                        "storage_ready");
+                    return muzaiten::native::Json{
+                        {"storage_ready", storageReady},
+                        {"refresh_count", static_cast<int64_t>(c.queueSession()->coreSnapshotRefreshCount())},
+                        {"loaded", c.queueSession()->coreSnapshotsLoaded()},
                     };
-                }, [&](Async::Result<QJsonObject> r) {
-                    if (r.ok() && r.value && r.value->value(QStringLiteral("storage_ready")).toBool()) {
+                }, [&](Async::Result<muzaiten::native::Json> r) {
+                    if (r.ok() && r.value && muzaiten::jsonqt::boolField(*r.value, "storage_ready")) {
                         settled = true;
                         poll.stop();
                         settleLoop.quit();
@@ -1311,18 +1315,18 @@ private slots:
             QVERIFY(settled);
 
             // Trigger unchanged serviceRoutingChanged() and read final startup refresh count.
-            std::optional<QJsonObject> routingCheck;
+            std::optional<muzaiten::native::Json> routingCheck;
             QEventLoop checkLoop;
             muzaiten::native::AliveGuard checkGuard;
             client.query(checkGuard.token(), [](AppCore &c) {
                 c.queueSession()->serviceRoutingChanged();
                 QCoreApplication::processEvents();
-                return QJsonObject{
-                    {QStringLiteral("refresh_count"), static_cast<qint64>(c.queueSession()->coreSnapshotRefreshCount())},
-                    {QStringLiteral("loaded"), c.queueSession()->coreSnapshotsLoaded()},
+                return muzaiten::native::Json{
+                    {"refresh_count", static_cast<int64_t>(c.queueSession()->coreSnapshotRefreshCount())},
+                    {"loaded", c.queueSession()->coreSnapshotsLoaded()},
                 };
-            }, [&](Async::Result<QJsonObject> r) {
-                if (r.ok() && r.value) routingCheck = *r.value;
+            }, [&](Async::Result<muzaiten::native::Json> r) {
+                if (r.ok() && r.value) routingCheck.emplace(*r.value);
                 checkLoop.quit();
             });
             if (!routingCheck.has_value()) {
@@ -1330,8 +1334,8 @@ private slots:
                 checkLoop.exec();
             }
             QVERIFY(routingCheck.has_value());
-            startupRefreshCount = static_cast<std::uint64_t>(routingCheck->value(QStringLiteral("refresh_count")).toInteger(-1));
-            QCOMPARE(routingCheck->value(QStringLiteral("loaded")).toBool(true), false);
+            startupRefreshCount = static_cast<std::uint64_t>(muzaiten::jsonqt::int64Field(*routingCheck, "refresh_count", -1));
+            QCOMPARE(muzaiten::jsonqt::boolField(*routingCheck, "loaded", true), false);
 
             startupSql = SqliteScaleProbe::summary();
             startupStmts = SqliteScaleProbe::statements();
@@ -1339,10 +1343,10 @@ private slots:
             // Verify lazy saved-queue hydration still works on demand after startup probe finishes.
             SqliteScaleProbe::setActive(false);
             client.requestQueueSnapshots();
-            QTRY_COMPARE_WITH_TIMEOUT(client.queueSnapshots().value(QStringLiteral("saved")).toArray().size(),
+            QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(muzaiten::jsonqt::fieldArray(client.queueSnapshots(), "saved").size()),
                                       fixture.savedQueueCount, 10000);
-            QCOMPARE(client.queueSnapshots().value(QStringLiteral("saved")).toArray().at(0).toObject()
-                         .value(QStringLiteral("tracks")).toArray().size(),
+            QCOMPARE(static_cast<int>(muzaiten::jsonqt::fieldArray(
+                         muzaiten::jsonqt::fieldArray(client.queueSnapshots(), "saved").at(0), "tracks").size()),
                      fixture.savedQueueSize);
 
             bool stopped = false;

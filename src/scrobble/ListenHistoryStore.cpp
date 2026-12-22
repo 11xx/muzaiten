@@ -1,14 +1,11 @@
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
+#include "core/JsonQt.h"
 #include "core/ThreadGuard.h"
 #include "db/WalCheckpointer.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/Json.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include "native/ScopeGuard.h"
 #include <QSet>
 #include <QStringList>
@@ -306,83 +303,90 @@ bool writeAdoptedQueueEpochInTx(SqliteDb &adoptedDb, const QString &destinationI
     return true;
 }
 
-void insertIfPresent(QJsonObject &object, const QString &key, const QString &value)
+void insertIfPresent(muzaiten::native::Json &object, std::string_view key, const QString &value)
 {
     if (!value.isEmpty()) {
-        object.insert(key, value);
+        object[std::string(key)] = muzaiten::jsonqt::jstr(value);
     }
 }
 
-void insertIfPositive(QJsonObject &object, const QString &key, qint64 value)
+void insertIfPositive(muzaiten::native::Json &object, std::string_view key, qint64 value)
 {
     if (value > 0) {
-        object.insert(key, value);
+        object[std::string(key)] = value;
     }
 }
 
 // Full track snapshot, so the history stays meaningful even if the file later
 // leaves the library (the row columns only carry the scrobble-relevant core).
-QJsonObject trackToJson(const Track &track)
+muzaiten::native::Json trackToJson(const Track &track)
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
-    QJsonObject json;
-    insertIfPresent(json, QStringLiteral("path"), track.path);
-    insertIfPresent(json, QStringLiteral("filename"), track.filename);
-    insertIfPresent(json, QStringLiteral("title"), display.title);
-    insertIfPresent(json, QStringLiteral("artist"), display.artistName);
-    insertIfPresent(json, QStringLiteral("albumArtist"), display.albumArtistName);
-    insertIfPresent(json, QStringLiteral("album"), display.albumTitle);
-    insertIfPresent(json, QStringLiteral("date"), track.date);
-    insertIfPresent(json, QStringLiteral("originalDate"), track.originalDate);
-    insertIfPositive(json, QStringLiteral("trackNumber"), track.trackNumber);
-    insertIfPositive(json, QStringLiteral("trackTotal"), track.trackTotal);
-    insertIfPositive(json, QStringLiteral("discNumber"), track.discNumber);
-    insertIfPositive(json, QStringLiteral("discTotal"), track.discTotal);
-    insertIfPositive(json, QStringLiteral("durationMs"), display.durationMs);
-    insertIfPresent(json, QStringLiteral("mbArtistId"), track.musicBrainz.artistId);
-    insertIfPresent(json, QStringLiteral("mbAlbumArtistId"), track.musicBrainz.albumArtistId);
-    insertIfPresent(json, QStringLiteral("mbReleaseId"), track.musicBrainz.releaseId);
-    insertIfPresent(json, QStringLiteral("mbReleaseGroupId"), track.musicBrainz.releaseGroupId);
-    insertIfPresent(json, QStringLiteral("mbRecordingId"), track.musicBrainz.recordingId);
-    insertIfPresent(json, QStringLiteral("mbTrackId"), track.musicBrainz.trackId);
-    insertIfPresent(json, QStringLiteral("mbWorkId"), track.musicBrainz.workId);
-    insertIfPresent(json, QStringLiteral("codec"), track.codec);
-    insertIfPositive(json, QStringLiteral("sampleRateHz"), track.sampleRateHz);
-    insertIfPositive(json, QStringLiteral("bitrateKbps"), track.bitrateKbps);
-    insertIfPositive(json, QStringLiteral("channels"), track.channels);
-    insertIfPositive(json, QStringLiteral("bitDepth"), track.bitDepth);
+    muzaiten::native::Json json = muzaiten::native::Json::object();
+    insertIfPresent(json, "path", track.path);
+    insertIfPresent(json, "filename", track.filename);
+    insertIfPresent(json, "title", display.title);
+    insertIfPresent(json, "artist", display.artistName);
+    insertIfPresent(json, "albumArtist", display.albumArtistName);
+    insertIfPresent(json, "album", display.albumTitle);
+    insertIfPresent(json, "date", track.date);
+    insertIfPresent(json, "originalDate", track.originalDate);
+    insertIfPositive(json, "trackNumber", track.trackNumber);
+    insertIfPositive(json, "trackTotal", track.trackTotal);
+    insertIfPositive(json, "discNumber", track.discNumber);
+    insertIfPositive(json, "discTotal", track.discTotal);
+    insertIfPositive(json, "durationMs", display.durationMs);
+    insertIfPresent(json, "mbArtistId", track.musicBrainz.artistId);
+    insertIfPresent(json, "mbAlbumArtistId", track.musicBrainz.albumArtistId);
+    insertIfPresent(json, "mbReleaseId", track.musicBrainz.releaseId);
+    insertIfPresent(json, "mbReleaseGroupId", track.musicBrainz.releaseGroupId);
+    insertIfPresent(json, "mbRecordingId", track.musicBrainz.recordingId);
+    insertIfPresent(json, "mbTrackId", track.musicBrainz.trackId);
+    insertIfPresent(json, "mbWorkId", track.musicBrainz.workId);
+    insertIfPresent(json, "codec", track.codec);
+    insertIfPositive(json, "sampleRateHz", track.sampleRateHz);
+    insertIfPositive(json, "bitrateKbps", track.bitrateKbps);
+    insertIfPositive(json, "channels", track.channels);
+    insertIfPositive(json, "bitDepth", track.bitDepth);
     return json;
 }
 
-Track trackFromJson(const QJsonObject &json)
+Track trackFromJson(const muzaiten::native::Json &json)
 {
+    namespace jsonqt = muzaiten::jsonqt;
     Track track;
-    track.path = json.value(QStringLiteral("path")).toString();
-    track.filename = json.value(QStringLiteral("filename")).toString();
-    track.title = json.value(QStringLiteral("title")).toString();
-    track.artistName = json.value(QStringLiteral("artist")).toString();
-    track.albumArtistName = json.value(QStringLiteral("albumArtist")).toString();
-    track.albumTitle = json.value(QStringLiteral("album")).toString();
-    track.date = json.value(QStringLiteral("date")).toString();
-    track.originalDate = json.value(QStringLiteral("originalDate")).toString();
-    track.trackNumber = json.value(QStringLiteral("trackNumber")).toInt();
-    track.trackTotal = json.value(QStringLiteral("trackTotal")).toInt();
-    track.discNumber = json.value(QStringLiteral("discNumber")).toInt();
-    track.discTotal = json.value(QStringLiteral("discTotal")).toInt();
-    track.durationMs = static_cast<qint64>(json.value(QStringLiteral("durationMs")).toDouble());
-    track.musicBrainz.artistId = json.value(QStringLiteral("mbArtistId")).toString();
-    track.musicBrainz.albumArtistId = json.value(QStringLiteral("mbAlbumArtistId")).toString();
-    track.musicBrainz.releaseId = json.value(QStringLiteral("mbReleaseId")).toString();
-    track.musicBrainz.releaseGroupId = json.value(QStringLiteral("mbReleaseGroupId")).toString();
-    track.musicBrainz.recordingId = json.value(QStringLiteral("mbRecordingId")).toString();
-    track.musicBrainz.trackId = json.value(QStringLiteral("mbTrackId")).toString();
-    track.musicBrainz.workId = json.value(QStringLiteral("mbWorkId")).toString();
-    track.codec = json.value(QStringLiteral("codec")).toString();
-    track.sampleRateHz = json.value(QStringLiteral("sampleRateHz")).toInt();
-    track.bitrateKbps = json.value(QStringLiteral("bitrateKbps")).toInt();
-    track.channels = json.value(QStringLiteral("channels")).toInt();
-    track.bitDepth = json.value(QStringLiteral("bitDepth")).toInt();
+    track.path = jsonqt::qstr(json, "path");
+    track.filename = jsonqt::qstr(json, "filename");
+    track.title = jsonqt::qstr(json, "title");
+    track.artistName = jsonqt::qstr(json, "artist");
+    track.albumArtistName = jsonqt::qstr(json, "albumArtist");
+    track.albumTitle = jsonqt::qstr(json, "album");
+    track.date = jsonqt::qstr(json, "date");
+    track.originalDate = jsonqt::qstr(json, "originalDate");
+    track.trackNumber = jsonqt::intField(json, "trackNumber");
+    track.trackTotal = jsonqt::intField(json, "trackTotal");
+    track.discNumber = jsonqt::intField(json, "discNumber");
+    track.discTotal = jsonqt::intField(json, "discTotal");
+    track.durationMs = static_cast<qint64>(jsonqt::doubleField(json, "durationMs"));
+    track.musicBrainz.artistId = jsonqt::qstr(json, "mbArtistId");
+    track.musicBrainz.albumArtistId = jsonqt::qstr(json, "mbAlbumArtistId");
+    track.musicBrainz.releaseId = jsonqt::qstr(json, "mbReleaseId");
+    track.musicBrainz.releaseGroupId = jsonqt::qstr(json, "mbReleaseGroupId");
+    track.musicBrainz.recordingId = jsonqt::qstr(json, "mbRecordingId");
+    track.musicBrainz.trackId = jsonqt::qstr(json, "mbTrackId");
+    track.musicBrainz.workId = jsonqt::qstr(json, "mbWorkId");
+    track.codec = jsonqt::qstr(json, "codec");
+    track.sampleRateHz = jsonqt::intField(json, "sampleRateHz");
+    track.bitrateKbps = jsonqt::intField(json, "bitrateKbps");
+    track.channels = jsonqt::intField(json, "channels");
+    track.bitDepth = jsonqt::intField(json, "bitDepth");
     return track;
+}
+
+Track trackFromJsonView(std::string_view jsonView)
+{
+    const auto parsed = muzaiten::native::parseJson(jsonView);
+    return (parsed && parsed->is_object()) ? trackFromJson(*parsed) : Track{};
 }
 
 std::string sqlPlaceholders(qsizetype count)
@@ -661,8 +665,8 @@ int deleteByPaths(SqliteDb &database, std::string_view table, std::string_view c
 const QString ListenHistoryStore::LastFm = QStringLiteral("lastfm");
 const QString ListenHistoryStore::ListenBrainz = QStringLiteral("listenbrainz");
 
-QJsonObject ListenHistoryStore::trackSnapshot(const Track &track) { return trackToJson(track); }
-Track ListenHistoryStore::trackFromSnapshot(const QJsonObject &snapshot) { return trackFromJson(snapshot); }
+muzaiten::native::Json ListenHistoryStore::trackSnapshot(const Track &track) { return trackToJson(track); }
+Track ListenHistoryStore::trackFromSnapshot(const muzaiten::native::Json &snapshot) { return trackFromJson(snapshot); }
 
 ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
     : m_readOnly(access == Access::ReadOnly)
@@ -1088,8 +1092,8 @@ qint64 ListenHistoryStore::recordListen(const Track &track, qint64 listenedAtSec
         bindText(*stmt, 4, display.albumTitle.trimmed());
         bindText(*stmt, 5, track.path);
         stmt->bind(6, display.durationMs);
-        const QByteArray json = QJsonDocument(trackToJson(track)).toJson(QJsonDocument::Compact);
-        stmt->bind(7, std::string_view(json.constData(), static_cast<size_t>(json.size())));
+        const std::string json = muzaiten::native::dumpJson(trackToJson(track));
+        stmt->bind(7, std::string_view(json));
         if (!execStmtChecked(*stmt) || m_db.changes() <= 0) {
             return -1;
         }
@@ -1213,9 +1217,7 @@ std::expected<ListenHistoryStore::UnsentBatch, QString> ListenHistoryStore::read
         Listen listen;
         listen.id = stmt->columnInt64(0);
         listen.listenedAtSecs = stmt->columnInt64(1);
-        const std::string_view jsonView = stmt->columnTextView(2);
-        listen.track = trackFromJson(
-            QJsonDocument::fromJson(QByteArray(jsonView.data(), static_cast<qsizetype>(jsonView.size()))).object());
+        listen.track = trackFromJsonView(stmt->columnTextView(2));
         result.rows.push_back(listen);
     }
     return result;
@@ -3646,9 +3648,7 @@ QList<ListenHistoryStore::HistoryRow> ListenHistoryStore::historyRows(int limit,
             HistoryRow entry;
             entry.id = stmt->columnInt64(0);
             entry.listenedAtSecs = stmt->columnInt64(1);
-            const std::string_view jsonView = stmt->columnTextView(2);
-            entry.track = trackFromJson(
-                QJsonDocument::fromJson(QByteArray(jsonView.data(), static_cast<qsizetype>(jsonView.size()))).object());
+            entry.track = trackFromJsonView(stmt->columnTextView(2));
             rowByListenId.insert(entry.id, rows.size());
             rows.push_back(entry);
         }
@@ -3752,8 +3752,8 @@ qint64 ListenHistoryStore::recordPlayEvent(const PlayEvent &event)
     bindText(*stmt, 11, event.track.musicBrainz.recordingId);
     bindText(*stmt, 12, event.previousTrackPath);
     bindText(*stmt, 13, event.sessionId);
-    const QByteArray json = QJsonDocument(trackToJson(event.track)).toJson(QJsonDocument::Compact);
-    stmt->bind(14, std::string_view(json.constData(), static_cast<size_t>(json.size())));
+    const std::string json = muzaiten::native::dumpJson(trackToJson(event.track));
+    stmt->bind(14, std::string_view(json));
     if (!execStmtChecked(*stmt) || m_db.changes() <= 0) {
         return -1;
     }
@@ -3796,9 +3796,7 @@ QList<ListenHistoryStore::PlayEvent> ListenHistoryStore::recentPlayEvents(int li
         event.shuffleMode = fromUtf8(stmt->columnTextView(9));
         event.previousTrackPath = fromUtf8(stmt->columnTextView(10));
         event.sessionId = fromUtf8(stmt->columnTextView(11));
-        const std::string_view jsonView = stmt->columnTextView(12);
-        event.track = trackFromJson(
-            QJsonDocument::fromJson(QByteArray(jsonView.data(), static_cast<qsizetype>(jsonView.size()))).object());
+        event.track = trackFromJsonView(stmt->columnTextView(12));
         events.push_back(event);
     }
     return events;
@@ -3839,8 +3837,8 @@ bool ListenHistoryStore::recordRatingEvent(const RatingEvent &event)
     bindOptionalText(*stmt, 8, event.playingTrackPath);
     bindOptionalText(*stmt, 9, event.playingSource);
     stmt->bind(10, event.radioActive ? 1 : 0);
-    const QByteArray json = QJsonDocument(trackToJson(event.track)).toJson(QJsonDocument::Compact);
-    stmt->bind(11, std::string_view(json.constData(), static_cast<size_t>(json.size())));
+    const std::string json = muzaiten::native::dumpJson(trackToJson(event.track));
+    stmt->bind(11, std::string_view(json));
     const bool ok = execStmtChecked(*stmt) && m_db.changes() > 0;
     if (ok && m_inBatch) {
         m_batchHasWrites = true;
@@ -3879,9 +3877,7 @@ QVector<ListenHistoryStore::RatingEvent> ListenHistoryStore::ratingEvents(int li
         event.playingTrackPath = fromUtf8(stmt->columnTextView(8));
         event.playingSource = fromUtf8(stmt->columnTextView(9));
         event.radioActive = stmt->columnInt(10) != 0;
-        const std::string_view jsonView = stmt->columnTextView(11);
-        event.track = trackFromJson(
-            QJsonDocument::fromJson(QByteArray(jsonView.data(), static_cast<qsizetype>(jsonView.size()))).object());
+        event.track = trackFromJsonView(stmt->columnTextView(11));
         if (event.track.path.isEmpty()) {
             event.track.path = fromUtf8(stmt->columnTextView(2));
         }

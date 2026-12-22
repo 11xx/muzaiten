@@ -6,7 +6,7 @@ namespace IpcSocket {
 using namespace muzaiten::domain;
 using muzaiten::musicdata::Carrier;
 
-QJsonObject portableError(const CoreError &error)
+muzaiten::native::Json portableError(const CoreError &error)
 {
     using enum CoreErrorCode;
     const char *code = "document";
@@ -23,23 +23,25 @@ QJsonObject portableError(const CoreError &error)
     case RecoveryRequired: code = "recovery-required"; break;
     default: break;
     }
-    auto message = QString::fromStdString(error.detail);
+    std::string message = error.detail;
     if (error.code == Rejected && error.detail == "FRAME-MAGIC") {
-        message += QStringLiteral(". Use Mahaf to convert foreign playlists to MZT.");
+        message += ". Use Mahaf to convert foreign playlists to MZT.";
     }
-    return {{QStringLiteral("code"), QString::fromLatin1(code)}, {QStringLiteral("error"), message}};
+    return {{"code", code}, {"error", std::move(message)}};
 }
 
-QJsonObject portableReceipt(const PortableImportOutcome &result)
+muzaiten::native::Json portableReceipt(const PortableImportOutcome &result)
 {
     const auto format = result.carrier == Carrier::Mzt ? "mzt" : result.carrier == Carrier::Mhm ? "mhm" : "mlb";
-    return {{QStringLiteral("format"), QString::fromLatin1(format)},
-        {QStringLiteral("playlists"), qint64(result.playlists)},
-        {QStringLiteral("proposals"), qint64(result.proposals)},
-        {QStringLiteral("listens"), qint64(result.listens)},
-        {QStringLiteral("core_frontier"), qint64(result.coreFrontier)},
-        {QStringLiteral("history_frontier"), qint64(result.historyFrontier)},
-        {QStringLiteral("replayed"), result.replayed}};
+    return {
+        {"format", format},
+        {"playlists", static_cast<std::int64_t>(result.playlists)},
+        {"proposals", static_cast<std::int64_t>(result.proposals)},
+        {"listens", static_cast<std::int64_t>(result.listens)},
+        {"core_frontier", static_cast<std::int64_t>(result.coreFrontier)},
+        {"history_frontier", static_cast<std::int64_t>(result.historyFrontier)},
+        {"replayed", result.replayed},
+    };
 }
 
 }

@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -42,6 +43,11 @@ inline constexpr size_t kDefaultMaxJsonBytes = 32 * 1024 * 1024;
     return value.dump(indent, ' ', false, Json::error_handler_t::replace);
 }
 
+[[nodiscard]] inline std::string dumpJsonSafe(const Json &value, int indent = -1)
+{
+    return dumpJson(value, indent);
+}
+
 [[nodiscard]] inline const Json *findField(const Json &obj, std::string_view key) noexcept
 {
     if (!obj.is_object()) {
@@ -52,6 +58,15 @@ inline constexpr size_t kDefaultMaxJsonBytes = 32 * 1024 * 1024;
         return nullptr;
     }
     return &(*it);
+}
+
+[[nodiscard]] inline const Json &getValue(const Json &obj, std::string_view key) noexcept
+{
+    static const Json kNull = nullptr;
+    if (const Json *field = findField(obj, key); field != nullptr) {
+        return *field;
+    }
+    return kNull;
 }
 
 [[nodiscard]] inline std::optional<std::string> getString(const Json &value)
@@ -84,6 +99,13 @@ inline constexpr size_t kDefaultMaxJsonBytes = 32 * 1024 * 1024;
             return static_cast<int64_t>(u);
         }
     }
+    if (value.is_number_float()) {
+        const double d = value.get<double>();
+        constexpr double kMaxExact = 9007199254740992.0; // 2^53
+        if (std::isfinite(d) && std::trunc(d) == d && d >= -kMaxExact && d <= kMaxExact) {
+            return static_cast<int64_t>(d);
+        }
+    }
     return std::nullopt;
 }
 
@@ -94,6 +116,29 @@ inline constexpr size_t kDefaultMaxJsonBytes = 32 * 1024 * 1024;
 {
     if (const Json *field = findField(obj, key); field != nullptr) {
         if (const auto parsed = getInt64(*field); parsed.has_value()) {
+            return *parsed;
+        }
+    }
+    return fallback;
+}
+
+[[nodiscard]] inline std::optional<int> getInt(const Json &value) noexcept
+{
+    if (const auto parsed = getInt64(value); parsed.has_value()
+        && *parsed >= std::numeric_limits<int>::min()
+        && *parsed <= std::numeric_limits<int>::max()) {
+        return static_cast<int>(*parsed);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline int getInt(
+    const Json &obj,
+    std::string_view key,
+    int fallback = 0) noexcept
+{
+    if (const Json *field = findField(obj, key); field != nullptr) {
+        if (const auto parsed = getInt(*field); parsed.has_value()) {
             return *parsed;
         }
     }
@@ -146,10 +191,26 @@ inline constexpr size_t kDefaultMaxJsonBytes = 32 * 1024 * 1024;
     return (field != nullptr && field->is_object()) ? field : nullptr;
 }
 
+[[nodiscard]] inline Json getObjectOrEmpty(const Json &obj, std::string_view key)
+{
+    if (const Json *field = getObject(obj, key); field != nullptr) {
+        return *field;
+    }
+    return Json::object();
+}
+
 [[nodiscard]] inline const Json *getArray(const Json &obj, std::string_view key) noexcept
 {
     const Json *field = findField(obj, key);
     return (field != nullptr && field->is_array()) ? field : nullptr;
+}
+
+[[nodiscard]] inline Json getArrayOrEmpty(const Json &obj, std::string_view key)
+{
+    if (const Json *field = getArray(obj, key); field != nullptr) {
+        return *field;
+    }
+    return Json::array();
 }
 
 } // namespace muzaiten::native

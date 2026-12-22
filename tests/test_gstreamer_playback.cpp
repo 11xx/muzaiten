@@ -206,11 +206,11 @@ private slots:
                       + QByteArray::number(bytes.size()) + "\r\n\r\n" + bytes.first(1024));
         socket->flush();
         const auto hasStage = [attempt](QStringView stage) {
-            const auto plays = TimingHistory::instance().playback(
-                QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false).value(QStringLiteral("plays")).toArray();
-            if (plays.isEmpty()) return false;
-            for (const auto &row : plays.first().toObject().value(QStringLiteral("rows")).toArray())
-                if (row.toObject().value(QStringLiteral("stage")).toString() == stage) return true;
+            const auto plays = muzaiten::jsonqt::fieldArray(TimingHistory::instance().playback(
+                QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false), "plays");
+            if (plays.empty()) return false;
+            for (const auto &row : muzaiten::jsonqt::fieldArray(plays.front(), "rows"))
+                if (muzaiten::jsonqt::qstr(row, "stage") == stage) return true;
             return false;
         };
         QTRY_VERIFY(hasStage(u"source-first-buffer"));
@@ -2008,14 +2008,12 @@ private slots:
             QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 5000);
 
             const auto hasOkStage = [attempt](QStringView stage) {
-                const auto plays = TimingHistory::instance().playback(
-                    QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false)
-                    .value(QStringLiteral("plays")).toArray();
-                if (plays.isEmpty()) return false;
-                for (const auto &row : plays.first().toObject().value(QStringLiteral("rows")).toArray()) {
-                    const auto obj = row.toObject();
-                    if (obj.value(QStringLiteral("stage")).toString() == stage
-                        && obj.value(QStringLiteral("ok")).toBool()) {
+                const auto plays = muzaiten::jsonqt::fieldArray(TimingHistory::instance().playback(
+                    QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false), "plays");
+                if (plays.empty()) return false;
+                for (const auto &row : muzaiten::jsonqt::fieldArray(plays.front(), "rows")) {
+                    if (muzaiten::jsonqt::qstr(row, "stage") == stage
+                        && muzaiten::jsonqt::boolField(row, "ok")) {
                         return true;
                     }
                 }

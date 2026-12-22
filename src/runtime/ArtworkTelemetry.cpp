@@ -1,10 +1,8 @@
 #include "runtime/ArtworkTelemetry.h"
 
+#include "core/JsonQt.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
-
-#include <QJsonDocument>
-#include <QJsonObject>
 
 #include <chrono>
 #include <ctime>
@@ -220,39 +218,41 @@ ArtworkTelemetryStatus ArtworkTelemetry::status() const
 
 QByteArray ArtworkTelemetry::serializeRecord(const QueuedRecord &rec) const
 {
-    QJsonObject fields;
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
+    Json fields = Json::object();
     const auto &e = rec.ev;
-    if (!e.source.isEmpty()) fields.insert(QStringLiteral("source"), e.source);
-    if (!e.extensionId.isEmpty()) fields.insert(QStringLiteral("extension_id"), e.extensionId);
-    if (!e.accountHash.isEmpty()) fields.insert(QStringLiteral("account_hash"), e.accountHash);
-    if (e.tier > 0) fields.insert(QStringLiteral("tier"), e.tier);
-    if (e.deliveredTier > 0) fields.insert(QStringLiteral("delivered_tier"), e.deliveredTier);
-    if (e.forceCheck) fields.insert(QStringLiteral("force_check"), true);
-    if (e.metaCacheHit) fields.insert(QStringLiteral("meta_cache_hit"), true);
-    if (e.metaCacheBlockedByPin) fields.insert(QStringLiteral("meta_cache_blocked_by_pin"), true);
-    if (e.coreFallback) fields.insert(QStringLiteral("core_fallback"), true);
-    if (e.batchCount > 0) fields.insert(QStringLiteral("batch_count"), e.batchCount);
-    if (e.bytes > 0) fields.insert(QStringLiteral("bytes"), e.bytes);
-    if (e.clientId > 0) fields.insert(QStringLiteral("client_id"), e.clientId);
+    if (!e.source.isEmpty()) fields["source"] = jsonqt::jstr(e.source);
+    if (!e.extensionId.isEmpty()) fields["extension_id"] = jsonqt::jstr(e.extensionId);
+    if (!e.accountHash.isEmpty()) fields["account_hash"] = jsonqt::jstr(e.accountHash);
+    if (e.tier > 0) fields["tier"] = e.tier;
+    if (e.deliveredTier > 0) fields["delivered_tier"] = e.deliveredTier;
+    if (e.forceCheck) fields["force_check"] = true;
+    if (e.metaCacheHit) fields["meta_cache_hit"] = true;
+    if (e.metaCacheBlockedByPin) fields["meta_cache_blocked_by_pin"] = true;
+    if (e.coreFallback) fields["core_fallback"] = true;
+    if (e.batchCount > 0) fields["batch_count"] = e.batchCount;
+    if (e.bytes > 0) fields["bytes"] = e.bytes;
+    if (e.clientId > 0) fields["client_id"] = e.clientId;
 
-    if (e.waitUs >= 0) fields.insert(QStringLiteral("wait_us"), e.waitUs);
-    if (e.dispatchUs >= 0) fields.insert(QStringLiteral("dispatch_us"), e.dispatchUs);
-    if (e.readyUs >= 0) fields.insert(QStringLiteral("ready_us"), e.readyUs);
+    if (e.waitUs >= 0) fields["wait_us"] = e.waitUs;
+    if (e.dispatchUs >= 0) fields["dispatch_us"] = e.dispatchUs;
+    if (e.readyUs >= 0) fields["ready_us"] = e.readyUs;
 
-    QJsonObject root{
-        {QStringLiteral("proc"), QStringLiteral("runtime")},
-        {QStringLiteral("subsystem"), e.subsystem.isEmpty() ? QStringLiteral("artwork") : e.subsystem},
-        {QStringLiteral("event"), e.event},
-        {QStringLiteral("ts_mono_us"), rec.tsMonoUs},
-        {QStringLiteral("ts_wall_ms"), rec.tsWallMs},
-        {QStringLiteral("session_id"), m_sessionId},
-        {QStringLiteral("req_id"), e.reqId},
-        {QStringLiteral("subject_key"), hashAccountId(e.subjectKey)},
-        {QStringLiteral("verdict"), e.verdict},
-        {QStringLiteral("reason_code"), e.reasonCode},
-        {QStringLiteral("fields"), fields},
+    Json root = {
+        {"proc", "runtime"},
+        {"subsystem", jsonqt::jstr(e.subsystem.isEmpty() ? QStringLiteral("artwork") : e.subsystem)},
+        {"event", jsonqt::jstr(e.event)},
+        {"ts_mono_us", rec.tsMonoUs},
+        {"ts_wall_ms", rec.tsWallMs},
+        {"session_id", jsonqt::jstr(m_sessionId)},
+        {"req_id", e.reqId},
+        {"subject_key", jsonqt::jstr(hashAccountId(e.subjectKey))},
+        {"verdict", jsonqt::jstr(e.verdict)},
+        {"reason_code", jsonqt::jstr(e.reasonCode)},
+        {"fields", std::move(fields)},
     };
-    QByteArray line = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    QByteArray line = jsonqt::toJsonBytes(root);
     line.append('\n');
     return line;
 }

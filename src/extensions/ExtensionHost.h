@@ -72,7 +72,7 @@ public:
     struct ExtensionSettingsSnapshot {
         QString extensionId;
         QVector<ExtensionSettingDefinition> settings;
-        QJsonObject values;
+        muzaiten::native::Json values = muzaiten::native::Json::object();
         bool restartRequired = false;
     };
     struct ExtensionSettingsResult {
@@ -95,7 +95,7 @@ public:
     std::shared_ptr<const ServiceRoutingTable> serviceRouting() const;
     bool setServiceRoute(const QString &service, const QString &extensionId);
     ExtensionSettingsResult extensionSettings(const QString &id) const;
-    ExtensionSettingsResult setExtensionSettings(const QString &id, const QJsonObject &values);
+    ExtensionSettingsResult setExtensionSettings(const QString &id, const muzaiten::native::Json &values);
     ExtensionSettingsResult resetExtensionSettings(const QString &id);
     bool setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog = false,
                     const QStringList &optionalGrants = {});
@@ -105,11 +105,11 @@ public:
                                   std::function<void(Async::Result<QVector<ExtensionAccountEntry>>)> done);
     Async::RequestId switchAccount(const QString &id, const QString &accountId,
                                    const QString &label, const QString &handle,
-                                   std::function<void(Async::Result<QJsonObject>)> done);
+                                   std::function<void(Async::Result<muzaiten::native::Json>)> done);
     bool onlineReleaseChecks() const;
     bool setOnlineReleaseChecks(bool enabled);
-    QJsonObject setAutoUpdate(const QString &id, bool enabled);
-    void releaseCommand(const QString &operation, QJsonObject args, std::function<void(QJsonObject)> done);
+    muzaiten::native::Json setAutoUpdate(const QString &id, bool enabled);
+    void releaseCommand(const QString &operation, muzaiten::native::Json args, std::function<void(muzaiten::native::Json)> done);
     QString lastError() const;
     ExtensionSecretStatus secretStatus() const;
     bool selectSecretBackend(ExtensionSecretBackend backend);
@@ -127,7 +127,7 @@ public:
     void answerSignIn(const QString &id, const QString &owner, const QString &ticket, const QString &value);
     std::shared_ptr<ExtensionSignIn::Launch> prepareSignInLaunch(const QString &id, const QString &owner, const QString &ticket);
     void signInLaunched(const QString &id, const QString &owner, const QString &ticket, bool opened);
-    Async::RequestId invokeAction(const QString &id, const QString &action, const QJsonObject &input,
+    Async::RequestId invokeAction(const QString &id, const QString &action, const muzaiten::native::Json &input,
                                   std::function<void(Async::Result<ActionResult>)> done);
     Async::RequestId listExtensionPlaylists(const QString &id, const QString &cursor,
                                             std::function<void(Async::Result<ExtensionPlaylistList>)> done,
@@ -237,7 +237,7 @@ public:
     ExtensionArtwork::PlaybackOffer playbackArtwork() const;
     void requestPlaybackArtwork(QString handle, std::optional<ExtensionArtwork::CachedRendition> cached);
     std::optional<ExtensionCatalogue::CheckedAction> checkedCatalogueAction(const ExtensionCatalogue::ActionSelection &selection);
-    void invokeCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
+    void invokeCatalogueAction(ExtensionCatalogue::ActionSelection selection, muzaiten::native::Json input,
                                ExtensionCatalogue::ActionReply reply);
     std::optional<QVector<ExtensionCatalogue::Item>> resolveDirectCatalogueItems(const ExtensionCatalogue::DirectActionSelection &selection);
     void invokeDirectCatalogueAction(ExtensionCatalogue::DirectActionSelection selection,
@@ -252,7 +252,7 @@ public:
                                                             const ExtensionCatalogue::Reference &detailRef,
                                                             ExtensionCatalogue::SubjectKind detailKind,
                                                             int limit, const QString &wireCursor,
-                                                            const QJsonObject &outcome = {});
+                                                            const muzaiten::native::Json &outcome = muzaiten::native::Json::object());
     void cancel(Async::RequestId request);
     MediaResolver &resolver();
     bool isStorageHealthy() const;
@@ -269,8 +269,8 @@ public:
                   CorrelationDrain drainCorrelations = {});
     bool maintenanceTimerActiveForTest() const;
     ExtensionProcess *processForTest(const QString &id) const;
-    void manageReports(const QJsonObject &args, std::function<void(QJsonObject)> done);
-    QJsonObject handleIpc(const QString &command, const QJsonObject &args);
+    void manageReports(const muzaiten::native::Json &args, std::function<void(muzaiten::native::Json)> done);
+    muzaiten::native::Json handleIpc(const QString &command, const muzaiten::native::Json &args);
 
     muzaiten::native::Signal<> extensionsChanged;
     muzaiten::native::Signal<QString> extensionSettingsChanged;

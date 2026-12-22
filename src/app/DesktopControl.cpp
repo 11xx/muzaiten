@@ -1,5 +1,6 @@
 #include "app/DesktopControl.h"
 #include "app/TimingControl.h"
+#include "core/JsonQt.h"
 #include "core/RuntimeIdentity.h"
 #include "core/TimingHistory.h"
 #include "core/Version.h"
@@ -7,21 +8,22 @@
 #include "ipc/IpcSocket.h"
 #include "native/EventLoop.h"
 #include "playback/SilentOutput.h"
-#include <QJsonArray>
 #include <memory>
 #include <optional>
 #include <unistd.h>
 
 using namespace Qt::StringLiterals;
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 
 namespace {
-QJsonObject error(const QString &message) { return {{u"error"_s, message}}; }
+Json error(const QString &message) { return Json{{"error", jsonqt::jstr(message)}}; }
 }
 
 DesktopControl::DesktopControl(QString stateDir, QString generation)
     : m_stateDir(std::move(stateDir)), m_generation(std::move(generation))
 {
-    m_server.setHandler([this](const QString &cmd, const QJsonObject &args) { return handle(cmd, args); });
+    m_server.setHandler([this](const QString &cmd, const Json &args) { return handle(cmd, args); });
 }
 
 bool DesktopControl::listen()
@@ -40,94 +42,98 @@ bool DesktopControl::listenRemote(QString runtimeSocket)
     return true;
 }
 
-QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &args)
+Json DesktopControl::handle(const QString &command, const Json &args)
 {
     const auto *req = m_server.currentRequest();
     const auto caps = req ? req->capabilities : muzaiten::ipc::ClientCapabilities::legacyDefault();
 
     if (command == u"hello"_s) {
         std::optional<muzaiten::ipc::ClientCapabilities> requestedCaps;
-        const bool hasTier = args.contains(u"access_tier"_s) || args.contains(u"tier"_s);
+        const bool hasTier = jsonqt::hasField(args, "access_tier") || jsonqt::hasField(args, "tier");
         if (hasTier) {
-            const QString tierText = args.contains(u"access_tier"_s)
-                ? args.value(u"access_tier"_s).toString()
-                : args.value(u"tier"_s).toString();
+            const QString tierText = jsonqt::hasField(args, "access_tier")
+                ? jsonqt::qstr(args, "access_tier")
+                : jsonqt::qstr(args, "tier");
             const auto parsed = muzaiten::parseAccessTier(tierText);
             if (!parsed.has_value()) {
-                return {{u"code"_s, u"invalid-tier"_s}, {u"error"_s, u"Unknown access tier"_s}};
+                return Json{{"code", "invalid-tier"}, {"error", "Unknown access tier"}};
             }
             std::optional<bool> interactiveOpt;
-            if (args.contains(u"interactive"_s)) interactiveOpt = args.value(u"interactive"_s).toBool();
+            if (jsonqt::hasField(args, "interactive")) interactiveOpt = jsonqt::boolField(args, "interactive");
             requestedCaps = muzaiten::ipc::ClientCapabilities::forTier(*parsed, interactiveOpt);
         }
         QString errCode, errMsg;
-        if (!m_server.configureCurrentClient(args.value(u"client_id"_s).toString().trimmed(),
-                                             args.value(u"actor_id"_s).toString().trimmed(),
+        if (!m_server.configureCurrentClient(jsonqt::qstr(args, "client_id").trimmed(),
+                                             jsonqt::qstr(args, "actor_id").trimmed(),
                                              requestedCaps, std::nullopt, &errCode, &errMsg)) {
-            return {{u"code"_s, errCode}, {u"error"_s, errMsg}};
+            return Json{{"code", jsonqt::jstr(errCode)}, {"error", jsonqt::jstr(errMsg)}};
         }
         const auto *updated = m_server.currentRequest();
         const auto effective = updated ? updated->capabilities : caps;
-        return {{u"client_id"_s, updated ? updated->clientId : QString{}},
-                {u"tier"_s, muzaiten::accessTierName(effective.tier)},
-                {u"capabilities"_s, effective.toJson()},
-                {u"pid"_s, static_cast<qint64>(::getpid())},
-                {u"profile"_s, IpcSocket::profileId(m_stateDir)},
-                {u"generation"_s, m_generation}};
+        return Json{
+            {"client_id", jsonqt::jstr(updated ? updated->clientId : QString{})},
+            {"tier", jsonqt::jstr(muzaiten::accessTierName(effective.tier))},
+            {"capabilities", effective.toJson()},
+            {"pid", static_cast<int64_t>(::getpid())},
+            {"profile", jsonqt::jstr(IpcSocket::profileId(m_stateDir))},
+            {"generation", jsonqt::jstr(m_generation)},
+        };
     }
 
     QString denial;
     if (!muzaiten::ipc::isDesktopCommandAllowed(caps, command, args, &denial)) {
-        return {{u"code"_s, u"unauthorized-tier"_s}, {u"error"_s, denial}};
+        return Json{{"code", "unauthorized-tier"}, {"error", jsonqt::jstr(denial)}};
     }
 
-    if (args.contains(u"store_generation"_s) && args.value(u"store_generation"_s).toString() != m_generation)
-        return {{u"code"_s, u"wrong-generation"_s},
-                {u"error"_s, u"The running instance has a different store generation"_s}};
+    if (jsonqt::hasField(args, "store_generation") && jsonqt::qstr(args, "store_generation") != m_generation)
+        return Json{{"code", "wrong-generation"},
+                    {"error", "The running instance has a different store generation"}};
     if (command == u"raise") {
         raiseRequested();
-        return {{u"status"_s, QJsonObject{{u"generation"_s, m_generation}}}};
+        return Json{{"status", Json{{"generation", jsonqt::jstr(m_generation)}}}};
     }
     auto &history = TimingHistory::instance();
     if (command == u"instance") {
-        QJsonObject out{{u"pid"_s, static_cast<qint64>(::getpid())}, {u"profile"_s, IpcSocket::profileId(m_stateDir)},
-            {u"version"_s, QString::fromLatin1(muzaiten::buildVersion)},
-            {u"startup_complete"_s, TimingControl::reached(history.timeline(), u"phase"_s, u"runtime_ready"_s).value_or(false)},
-            {u"null_sink"_s, clockedNullOutput()},
-            {u"tray_icon"_s, false},
-            {u"remote_runtime"_s, m_remoteRuntime}};
+        Json out{
+            {"pid", static_cast<int64_t>(::getpid())},
+            {"profile", jsonqt::jstr(IpcSocket::profileId(m_stateDir))},
+            {"version", std::string(muzaiten::buildVersion)},
+            {"startup_complete", TimingControl::reached(history.timeline(), "phase", u"runtime_ready"_s).value_or(false)},
+            {"null_sink", clockedNullOutput()},
+            {"tray_icon", false},
+            {"remote_runtime", m_remoteRuntime},
+        };
         if (m_remoteRuntime && !m_runtimeSocket.isEmpty()) {
-            out.insert(u"runtime_socket"_s, m_runtimeSocket);
+            out["runtime_socket"] = jsonqt::jstr(m_runtimeSocket);
         }
         return out;
     }
 
-    if (command == u"ui-state") return uiState ? uiState() : QJsonObject{{u"error"_s, u"Desktop view is unavailable"_s}};
+    if (command == u"ui-state") return uiState ? uiState() : Json{{"error", "Desktop view is unavailable"}};
     if (command == u"navigate") {
-        const QString target = args.value(u"target"_s).toString();
-        const bool wait = args.value(u"wait"_s).toBool();
-        const int timeout = args.value(u"timeout_ms"_s).toInt(5000);
+        const QString target = jsonqt::qstr(args, "target");
+        const bool wait = jsonqt::boolField(args, "wait");
+        const int timeout = jsonqt::intField(args, "timeout_ms", 5000);
         if (target.isEmpty() || timeout < 0 || timeout > 3600000)
             return error(u"Invalid navigation target or timeout"_s);
         auto viewState = [this, target]() -> std::optional<bool> {
-            const auto state = uiState ? uiState() : QJsonObject{};
-            const auto section = state.value(u"section"_s).toString();
-            const auto dialog = state.value(u"dialog"_s).toString();
+            const auto state = uiState ? uiState() : Json::object();
+            const auto section = jsonqt::qstr(state, "section");
+            const auto dialog = jsonqt::qstr(state, "dialog");
             const bool selected = target == u"extensions-dialog" ? dialog == u"extensions"
                 : target == u"history" ? dialog == u"history"
                 : dialog.isEmpty() && (target.startsWith(u"extension:") ? section == u"extensions" : section == target);
             if (!selected) return {};
-            for (const auto &item : state.value(u"views"_s).toArray()) {
-                const auto view = item.toObject();
-                if (view.value(u"target"_s).toString() != target) continue;
-                if (view.value(u"failed"_s).toBool()) return false;
-                if (view.value(u"ready"_s).toBool()) return true;
+            for (const auto &view : jsonqt::fieldArray(state, "views")) {
+                if (jsonqt::qstr(view, "target") != target) continue;
+                if (jsonqt::boolField(view, "failed")) return false;
+                if (jsonqt::boolField(view, "ready")) return true;
             }
             return {};
         };
         if (!wait) {
             if (!navigate || !navigate(target)) return error(u"Navigation target is unavailable"_s);
-            return {{u"target"_s, target}, {u"ready"_s, viewState().value_or(false)}};
+            return Json{{"target", jsonqt::jstr(target)}, {"ready", viewState().value_or(false)}};
         }
         auto &loop = muzaiten::native::EventLoop::requireCurrent();
         struct NavWaitState {
@@ -164,7 +170,7 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
             if (const auto outcome = viewState()) {
                 auto send = std::move(state->reply);
                 state->stop();
-                if (*outcome) send({{u"target"_s, target}, {u"ready"_s, true}});
+                if (*outcome) send(Json{{"target", jsonqt::jstr(target)}, {"ready", true}});
                 else send(error(u"Navigation target failed to load"_s));
             }
         };
@@ -183,21 +189,21 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
         loop.post([alive = state->alive.token(), attempt] {
             if (alive) attempt();
         });
-        return {};
+        return Json::object();
     }
 
     if (command == u"quit") {
-        if (args.value(u"wait"_s).toBool()) {
+        if (jsonqt::boolField(args, "wait")) {
             auto conn = std::make_shared<muzaiten::native::ScopedConnection>();
             const auto reply = m_server.deferReply([conn] { conn->disconnect(); });
             if (!reply) return error(u"Deferred IPC reply is unavailable"_s);
             *conn = finished.connectScoped(m_alive.token(), [conn, reply](int code) {
                 conn->disconnect();
-                reply({{u"exit_code"_s, code}, {u"pid"_s, static_cast<qint64>(::getpid())}});
+                reply(Json{{"exit_code", code}, {"pid", static_cast<int64_t>(::getpid())}});
             });
         }
         shutdownRequested();
-        return {{u"requested"_s, true}, {u"pid"_s, static_cast<qint64>(::getpid())}};
+        return Json{{"requested", true}, {"pid", static_cast<int64_t>(::getpid())}};
     }
     if (command != u"startup" && command != u"playback-timing") return error(u"Unknown desktop control command"_s);
 

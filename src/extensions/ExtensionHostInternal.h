@@ -27,14 +27,13 @@
 #include "player/PlaybackSessionEvent.h"
 #include "player/PlayerCore.h"
 #include "playback/PlaybackBackend.h"
+#include "core/JsonQt.h"
 #include "native/Deadline.h"
 #include "native/EventLoop.h"
 #include "native/ScopeGuard.h"
 #include "native/ThreadPool.h"
 #include "native/Utf8.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
 #include <QSet>
 #include <algorithm>
 #include <atomic>
@@ -62,14 +61,14 @@ struct Approval {
     bool enabled = false;
     bool legacy = false;
     QString version;
-    QJsonObject requested = {};
+    muzaiten::native::Json requested = muzaiten::native::Json::object();
 };
 
 Approval readApproval(const QString &setting);
 QStringList grantFor(const ExtensionManifest &manifest, const Approval &approval);
-QJsonObject failure(const QString &error);
+muzaiten::native::Json failure(const QString &error);
 QString plainText(const QString &text);
-bool parseExtensionTrackObject(const QString &extensionId, const QJsonObject &object, Track &out);
+bool parseExtensionTrackObject(const QString &extensionId, const muzaiten::native::Json &object, Track &out);
 
 using LibraryReadResult = std::expected<ExtensionLibrary::ReadResponse, QString>;
 
@@ -170,7 +169,7 @@ public:
     struct Entry {
         ExtensionManifest manifest;
         std::shared_ptr<ExtensionProcess> process;
-        std::optional<QJsonObject> deliveredSettings;
+        std::optional<muzaiten::native::Json> deliveredSettings;
         std::shared_ptr<ExtensionDiagnostics> diagnostics = std::make_shared<ExtensionDiagnostics>();
         std::shared_ptr<ExtensionAuth> signIn;
         Approval approval;
@@ -197,7 +196,7 @@ public:
         qint64 retryAt = 0, idleSince = 0, lastSent = 0, lastAck = 0, ackWanted = 0;
         int pendingWrites = 0, workWrites = 0;
         struct PendingReportAppend {
-            QJsonObject data;
+            muzaiten::native::Json data = muzaiten::native::Json::object();
         };
         QVector<PendingReportAppend> pendingReportAppends;
         bool reportAppendInFlight = false;
@@ -223,15 +222,15 @@ public:
             quint64 generation = 0;
             QString method;
             ExtensionConnectionRef connection;
-            QJsonObject params;
-            std::function<void(Async::Result<QJsonObject>)> done;
+            muzaiten::native::Json params = muzaiten::native::Json::object();
+            std::function<void(Async::Result<muzaiten::native::Json>)> done;
             qint64 deadlineMs = 0;
             quint64 timingAttempt = 0;
         };
         struct IdleMediaRequest {
             Async::RequestId id;
-            QJsonObject params;
-            std::function<void(Async::Result<QJsonObject>)> done;
+            muzaiten::native::Json params = muzaiten::native::Json::object();
+            std::function<void(Async::Result<muzaiten::native::Json>)> done;
             quint64 timingAttempt;
         };
         QVector<IdleMediaRequest> idleMediaRequests;
@@ -281,7 +280,7 @@ public:
         Async::RequestId id;
         ExtensionCatalogue::Query query;
         ExtensionCatalogue::Reply done;
-        std::optional<Async::Result<QJsonObject>> wireReply;
+        std::optional<Async::Result<muzaiten::native::Json>> wireReply;
         std::optional<ExtensionCatalogue::Wire::QueueReplay> replay = {};
         muzaiten::native::Deadline replayDeadline = {};
     };
@@ -291,7 +290,7 @@ public:
         CatalogueOwner *owner = nullptr;
         muzaiten::native::AliveToken ownerAlive;
         QString method;
-        QJsonObject params;
+        muzaiten::native::Json params = muzaiten::native::Json::object();
         ExtensionCatalogue::Cursor cursor;
         QString wireCursor;
         std::optional<CataloguePending> pending;
@@ -522,8 +521,8 @@ public:
     void failPendingScoped(Entry &entry, const QString &code, const QString &message);
     void failIdleMediaRequests(Entry &entry, const QString &code, const QString &message);
     void replaceProcess(Entry &entry, const QString &failMessage);
-    QJsonObject effectiveSettingsFor(const Entry &entry) const;
-    bool restartRequiredFor(const Entry &entry, const QJsonObject &effective) const;
+    muzaiten::native::Json effectiveSettingsFor(const Entry &entry) const;
+    bool restartRequiredFor(const Entry &entry, const muzaiten::native::Json &effective) const;
     void flushPendingScoped(Entry &entry);
     static bool reportable(const Entry *entry);
     bool canAdmitReportablePlayback(const QString &extensionId, QString *errorOut = nullptr) const;
@@ -546,22 +545,22 @@ public:
     void recordCredentials(const ExtensionStoredConnection &row, const QStringList &names,
                            ExtensionSecretBackend backend, std::function<void(bool)> done);
     void requestSecret(Entry &entry, quint64 generation, ExtensionSecrets::Operation operation,
-                       const QJsonObject &params, const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
+                       const muzaiten::native::Json &params, const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
                        ExtensionProcess::IncomingReply reply);
-    bool libraryRequestBinding(const Entry &entry, quint64 generation, const QJsonObject &params,
+    bool libraryRequestBinding(const Entry &entry, quint64 generation, const muzaiten::native::Json &params,
                                const QString &capability, std::optional<ExtensionConnectionRef> &scopedOut,
                                QString &errorOut) const;
     void clearCheckedProvenance(Entry &entry);
     PublicMetadataCacheLookup makePublicCacheLookup(std::shared_ptr<const ServiceRoutingTable> routing) const;
-    void requestLibraryRead(Entry &entry, quint64 generation, const QJsonObject &params,
+    void requestLibraryRead(Entry &entry, quint64 generation, const muzaiten::native::Json &params,
                             const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
                             ExtensionProcess::IncomingReply reply);
-    void requestLibraryCommand(Entry &entry, quint64 generation, const QJsonObject &params,
+    void requestLibraryCommand(Entry &entry, quint64 generation, const muzaiten::native::Json &params,
                                const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
                                ExtensionProcess::IncomingReply reply);
-    void requested(const QString &id, quint64 generation, const QString &method, const QJsonObject &params,
+    void requested(const QString &id, quint64 generation, const QString &method, const muzaiten::native::Json &params,
                    const std::shared_ptr<ExtensionProcess::Incoming> &incoming, ExtensionProcess::IncomingReply reply);
-    void notified(const QString &id, quint64 generation, const QString &name, const QJsonObject &data);
+    void notified(const QString &id, quint64 generation, const QString &name, const muzaiten::native::Json &data);
     void updateActive(Entry &entry, int active);
     bool removeConnection(Entry &entry, const ExtensionConnectionRef &ref);
     qint64 wakeNow() const { return timing.wakeClock ? timing.wakeClock() : muzaiten::extension_host_detail::now(); }
@@ -576,11 +575,11 @@ public:
     static QString artworkClearKey(const QString &id) { return QStringLiteral("extensions/artwork-clear/") + id; }
     bool dispatchArtworkClear(Entry &entry);
     bool start(Entry &entry, std::optional<ExtensionConnectionRef> reopenOnly = {});
-    Async::RequestId requestTrackAction(const QString &id, const QString &method, QJsonObject params,
-                                        const QString &accountPin, std::function<void(Async::Result<QJsonObject>)> done,
+    Async::RequestId requestTrackAction(const QString &id, const QString &method, muzaiten::native::Json params,
+                                        const QString &accountPin, std::function<void(Async::Result<muzaiten::native::Json>)> done,
                                         bool requireAccountPin = false);
-    Async::RequestId request(const QString &id, const QString &method, const QJsonObject &params,
-                             std::function<void(Async::Result<QJsonObject>)> done, quint64 timingAttempt = 0,
+    Async::RequestId request(const QString &id, const QString &method, const muzaiten::native::Json &params,
+                             std::function<void(Async::Result<muzaiten::native::Json>)> done, quint64 timingAttempt = 0,
                              Async::RequestId deferredId = 0);
     void cancel(Async::RequestId requestId);
     static std::optional<ExtensionReadiness> explicitCapabilityReadiness(const Entry &entry, const QString &capability);
@@ -595,7 +594,7 @@ public:
     void invalidateCatalogue(const Entry &entry, const QString &code, bool cancelWire = true,
                              bool preserveReadinessContext = false);
     void serviceReadinessChanged(Entry &entry, const QString &capability);
-    void sendCatalogue(Entry &entry, CatalogueNavigation &navigation, QJsonObject params);
+    void sendCatalogue(Entry &entry, CatalogueNavigation &navigation, muzaiten::native::Json params);
     void deliverCatalogue(const CatalogueOwner *owner, quint64 generation, Async::RequestId request);
     Async::RequestId requestCatalogue(CatalogueOwner &owner, const QString &id, const ExtensionConnectionRef &connection,
                                       ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done);
@@ -660,11 +659,11 @@ public:
             });
     }
     void artworkWireRequest(Async::RequestId request, const ArtworkPending &pending, const QString &method,
-                            QJsonObject params);
+                            muzaiten::native::Json params);
     void dispatchPinnedArtwork(ExtensionCatalogue::Session session);
     void artworkRootReady(Async::RequestId id, ArtworkPending &job, std::shared_ptr<const ExtensionArtwork::Root> root);
     void sendArtworkFetch(Async::RequestId id, ArtworkPending &job);
-    void artworkWireReply(Async::RequestId request, Async::Result<QJsonObject> reply);
+    void artworkWireReply(Async::RequestId request, Async::Result<muzaiten::native::Json> reply);
     Async::RequestId requestArtwork(CatalogueOwner &owner, const ExtensionCatalogue::Session &session,
                                     const ExtensionCatalogue::Artwork &descriptor, ExtensionArtwork::Reply done,
                                     std::optional<ExtensionArtwork::Size> rendition = {},
@@ -678,7 +677,7 @@ public:
     static bool reportWork(const Entry &entry);
     static bool canRetryReport(const Entry &entry, const ExtensionReportGroup &group);
     static QString reportTarget(const Entry &entry, const ExtensionReportGroup &group);
-    static QJsonArray reportGroups(const Entry &entry);
+    static muzaiten::native::Json reportGroups(const Entry &entry);
     void deliver(const QString &id);
     void acknowledge(const QString &id, quint64 generation, qint64 seq);
     void writeAck(const QString &id, quint64 generation);

@@ -3,15 +3,13 @@
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
 #include "authority/AuthorityClient.h"
+#include "core/JsonQt.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
 #include "musicdata/TypeId.h"
 #include "native/EventLoop.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
+#include "native/Json.h"
 
 #include <algorithm>
 #include <chrono>
@@ -32,15 +30,17 @@ std::int64_t nowEpochMs()
 using namespace muzaiten::authority;
 using namespace muzaiten::domain;
 using namespace muzaiten::musicdata;
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 
 int printError(const QString &message, bool json)
 {
     if (json) {
-        const QJsonObject payload{
-            {QStringLiteral("ok"), false},
-            {QStringLiteral("error"), message},
+        const Json payload{
+            {"ok", false},
+            {"error", jsonqt::jstr(message)},
         };
-        std::printf("%s\n", QJsonDocument(payload).toJson(QJsonDocument::Compact).constData());
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(payload).c_str());
     } else {
         std::fprintf(stderr, "muzaiten: %s\n", qPrintable(message));
     }
@@ -66,17 +66,17 @@ int runStatus(QStringList arguments, bool json)
         return printError(QString::fromStdString(status.error().detail), json);
     }
     if (json) {
-        const QJsonObject payload{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("pending_recording_mbids"), static_cast<qint64>(status->pendingRecordingMbids)},
-            {QStringLiteral("resolved_same"), static_cast<qint64>(status->resolvedSame)},
-            {QStringLiteral("resolved_redirect"), static_cast<qint64>(status->resolvedRedirect)},
-            {QStringLiteral("resolved_not_found"), static_cast<qint64>(status->resolvedNotFound)},
-            {QStringLiteral("resolved_unavailable"), static_cast<qint64>(status->resolvedUnavailable)},
-            {QStringLiteral("fingerprinted_files"), static_cast<qint64>(status->fingerprintedFiles)},
-            {QStringLiteral("candidate_acoustid_links"), static_cast<qint64>(status->candidateAcoustIdLinks)},
+        const Json payload{
+            {"ok", true},
+            {"pending_recording_mbids", static_cast<int64_t>(status->pendingRecordingMbids)},
+            {"resolved_same", static_cast<int64_t>(status->resolvedSame)},
+            {"resolved_redirect", static_cast<int64_t>(status->resolvedRedirect)},
+            {"resolved_not_found", static_cast<int64_t>(status->resolvedNotFound)},
+            {"resolved_unavailable", static_cast<int64_t>(status->resolvedUnavailable)},
+            {"fingerprinted_files", static_cast<int64_t>(status->fingerprintedFiles)},
+            {"candidate_acoustid_links", static_cast<int64_t>(status->candidateAcoustIdLinks)},
         };
-        std::printf("%s\n", QJsonDocument(payload).toJson(QJsonDocument::Compact).constData());
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(payload).c_str());
     } else {
         std::printf(
             "authority status: pending_mbids=%zu resolved_same=%zu resolved_redirect=%zu "
@@ -212,7 +212,7 @@ int runResolve(QStringList arguments, bool json)
     int countFailed = 0;
     int bindingAdditions = 0;
     int bindingWithdrawals = 0;
-    QJsonArray itemArray;
+    Json itemArray = Json::array();
     QString coordinatorError;
 
     if (!resolvedItems.empty()) {
@@ -284,7 +284,7 @@ int runResolve(QStringList arguments, bool json)
                 while (nextIndex < resolvedItems.size()) {
                     const std::size_t current = nextIndex++;
                     const auto &item = resolvedItems[current];
-                    const auto requested = QString::fromStdString(item.command.requested);
+                    const std::string requested = item.command.requested;
                     const bool fromCache = item.response.fromCache;
                     const int httpStatus = item.response.httpStatus;
                     const int retries = item.response.retries;
@@ -293,11 +293,10 @@ int runResolve(QStringList arguments, bool json)
                         [&, requested, fromCache, httpStatus, retries, submitNext](CoreResult<CoreCommandOutcome> res) {
                             if (!res || !res->authorityResolution) {
                                 ++countFailed;
-                                itemArray.append(QJsonObject{
-                                    {QStringLiteral("requested"), requested},
-                                    {QStringLiteral("status"), QStringLiteral("failed")},
-                                    {QStringLiteral("error"), res ? QStringLiteral("Missing authority resolution receipt")
-                                                                  : QString::fromStdString(res.error().detail)},
+                                itemArray.push_back(Json{
+                                    {"requested", requested},
+                                    {"status", "failed"},
+                                    {"error", res ? std::string("Missing authority resolution receipt") : res.error().detail},
                                 });
                             } else {
                                 const auto &out = *res->authorityResolution;
@@ -313,18 +312,18 @@ int runResolve(QStringList arguments, bool json)
                                     ++countUnavailable;
                                 }
                                 if (fromCache) ++countFromCache;
-                                itemArray.append(QJsonObject{
-                                    {QStringLiteral("requested"), requested},
-                                    {QStringLiteral("outcome"), QString::fromStdString(out.outcome)},
-                                    {QStringLiteral("requested_entity"), QString::fromStdString(out.requestedEntity)},
-                                    {QStringLiteral("resolved_entity"), out.resolvedEntity ? QString::fromStdString(*out.resolvedEntity) : QString()},
-                                    {QStringLiteral("evidence"), QString::fromStdString(out.evidenceId)},
-                                    {QStringLiteral("link"), out.linkId ? QString::fromStdString(*out.linkId) : QString()},
-                                    {QStringLiteral("redirect_link"), out.redirectLinkId ? QString::fromStdString(*out.redirectLinkId) : QString()},
-                                    {QStringLiteral("metadata_evidence"), out.metadataEvidenceId ? QString::fromStdString(*out.metadataEvidenceId) : QString()},
-                                    {QStringLiteral("from_cache"), fromCache},
-                                    {QStringLiteral("http_status"), httpStatus},
-                                    {QStringLiteral("retries"), retries},
+                                itemArray.push_back(Json{
+                                    {"requested", requested},
+                                    {"outcome", out.outcome},
+                                    {"requested_entity", out.requestedEntity},
+                                    {"resolved_entity", out.resolvedEntity.value_or(std::string())},
+                                    {"evidence", out.evidenceId},
+                                    {"link", out.linkId.value_or(std::string())},
+                                    {"redirect_link", out.redirectLinkId.value_or(std::string())},
+                                    {"metadata_evidence", out.metadataEvidenceId.value_or(std::string())},
+                                    {"from_cache", fromCache},
+                                    {"http_status", httpStatus},
+                                    {"retries", retries},
                                 });
                             }
                             (*submitNext)();
@@ -333,10 +332,10 @@ int runResolve(QStringList arguments, bool json)
                         return;
                     }
                     ++countFailed;
-                    itemArray.append(QJsonObject{
-                        {QStringLiteral("requested"), requested},
-                        {QStringLiteral("status"), QStringLiteral("failed")},
-                        {QStringLiteral("error"), QString::fromStdString(req.error().detail)},
+                    itemArray.push_back(Json{
+                        {"requested", requested},
+                        {"status", "failed"},
+                        {"error", req.error().detail},
                     });
                 }
                 auto nextStep = runBindingsStep;
@@ -353,21 +352,21 @@ int runResolve(QStringList arguments, bool json)
     }
 
     const bool ok = countFailed == 0;
-    const QJsonObject summary{
-        {QStringLiteral("ok"), ok},
-        {QStringLiteral("requested_count"), static_cast<qint64>(targets.size())},
-        {QStringLiteral("same"), countSame},
-        {QStringLiteral("redirect"), countRedirect},
-        {QStringLiteral("not_found"), countNotFound},
-        {QStringLiteral("unavailable"), countUnavailable},
-        {QStringLiteral("from_cache"), countFromCache},
-        {QStringLiteral("failed"), countFailed},
-        {QStringLiteral("binding_additions"), bindingAdditions},
-        {QStringLiteral("binding_withdrawals"), bindingWithdrawals},
-        {QStringLiteral("results"), itemArray},
+    const Json summary{
+        {"ok", ok},
+        {"requested_count", static_cast<int64_t>(targets.size())},
+        {"same", countSame},
+        {"redirect", countRedirect},
+        {"not_found", countNotFound},
+        {"unavailable", countUnavailable},
+        {"from_cache", countFromCache},
+        {"failed", countFailed},
+        {"binding_additions", bindingAdditions},
+        {"binding_withdrawals", bindingWithdrawals},
+        {"results", std::move(itemArray)},
     };
     if (json) {
-        std::printf("%s\n", QJsonDocument(summary).toJson(QJsonDocument::Compact).constData());
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(summary).c_str());
     } else {
         std::printf(
             "authority resolve: requested=%zu same=%d redirect=%d not_found=%d unavailable=%d "
@@ -465,7 +464,7 @@ int runLookupAcoustId(QStringList arguments, bool json)
         AdmitAcoustIdCandidates command;
     };
     std::vector<PendingCandidates> work;
-    QJsonArray itemArray;
+    Json itemArray = Json::array();
     int lookedUp = 0;
     int candidateLinksAdded = 0;
     int failed = 0;
@@ -475,18 +474,18 @@ int runLookupAcoustId(QStringList arguments, bool json)
         const auto looked = client.lookupAcoustId(entry.fingerprint, entry.durationMs, entry.algorithm, config);
         if (!looked) {
             ++failed;
-            itemArray.append(QJsonObject{
-                {QStringLiteral("file"), QString::fromStdString(entry.fileId)},
-                {QStringLiteral("status"), QStringLiteral("failed")},
-                {QStringLiteral("error"), QString::fromStdString(looked.error())},
+            itemArray.push_back(Json{
+                {"file", entry.fileId},
+                {"status", "failed"},
+                {"error", looked.error()},
             });
             continue;
         }
         if (looked->acoustIdTracks.empty() && looked->recordingMbids.empty()) {
-            itemArray.append(QJsonObject{
-                {QStringLiteral("file"), QString::fromStdString(entry.fileId)},
-                {QStringLiteral("status"), QStringLiteral("no-match")},
-                {QStringLiteral("best_score"), looked->bestScore},
+            itemArray.push_back(Json{
+                {"file", entry.fileId},
+                {"status", "no-match"},
+                {"best_score", looked->bestScore},
             });
             continue;
         }
@@ -514,29 +513,29 @@ int runLookupAcoustId(QStringList arguments, bool json)
                 while (nextIndex < work.size()) {
                     const std::size_t current = nextIndex++;
                     const auto &item = work[current];
-                    const auto fileId = QString::fromStdString(item.fileId);
+                    const std::string fileId = item.fileId;
                     const double bestScore = item.bestScore;
                     CoreCommand coreCmd{TypeId::mint("cmd").format(), item.command, std::nullopt};
                     const auto req = owner.submit({}, std::move(coreCmd),
                         [&, fileId, bestScore, submitNext](CoreResult<CoreCommandOutcome> res) {
                             if (!res) {
                                 ++failed;
-                                itemArray.append(QJsonObject{
-                                    {QStringLiteral("file"), fileId},
-                                    {QStringLiteral("status"), QStringLiteral("failed")},
-                                    {QStringLiteral("error"), QString::fromStdString(res.error().detail)},
+                                itemArray.push_back(Json{
+                                    {"file", fileId},
+                                    {"status", "failed"},
+                                    {"error", res.error().detail},
                                 });
                             } else {
                                 candidateLinksAdded += static_cast<int>(res->revisions.size());
-                                QJsonArray linkIds;
+                                Json linkIds = Json::array();
                                 for (const auto &id : res->revisions) {
-                                    linkIds.append(QString::fromStdString(id));
+                                    linkIds.push_back(id);
                                 }
-                                itemArray.append(QJsonObject{
-                                    {QStringLiteral("file"), fileId},
-                                    {QStringLiteral("status"), res->revisions.empty() ? QStringLiteral("unchanged") : QStringLiteral("candidates-added")},
-                                    {QStringLiteral("best_score"), bestScore},
-                                    {QStringLiteral("candidate_links"), linkIds},
+                                itemArray.push_back(Json{
+                                    {"file", fileId},
+                                    {"status", res->revisions.empty() ? "unchanged" : "candidates-added"},
+                                    {"best_score", bestScore},
+                                    {"candidate_links", std::move(linkIds)},
                                 });
                             }
                             (*submitNext)();
@@ -545,10 +544,10 @@ int runLookupAcoustId(QStringList arguments, bool json)
                         return;
                     }
                     ++failed;
-                    itemArray.append(QJsonObject{
-                        {QStringLiteral("file"), fileId},
-                        {QStringLiteral("status"), QStringLiteral("failed")},
-                        {QStringLiteral("error"), QString::fromStdString(req.error().detail)},
+                    itemArray.push_back(Json{
+                        {"file", fileId},
+                        {"status", "failed"},
+                        {"error", req.error().detail},
                     });
                 }
                 *submitNext = {};
@@ -564,15 +563,15 @@ int runLookupAcoustId(QStringList arguments, bool json)
     }
 
     const bool ok = failed == 0;
-    const QJsonObject summary{
-        {QStringLiteral("ok"), ok},
-        {QStringLiteral("looked_up"), lookedUp},
-        {QStringLiteral("candidate_links_added"), candidateLinksAdded},
-        {QStringLiteral("failed"), failed},
-        {QStringLiteral("results"), itemArray},
+    const Json summary{
+        {"ok", ok},
+        {"looked_up", lookedUp},
+        {"candidate_links_added", candidateLinksAdded},
+        {"failed", failed},
+        {"results", std::move(itemArray)},
     };
     if (json) {
-        std::printf("%s\n", QJsonDocument(summary).toJson(QJsonDocument::Compact).constData());
+        std::printf("%s\n", muzaiten::native::dumpJsonSafe(summary).c_str());
     } else {
         std::printf("authority lookup-acoustid: looked_up=%d candidate_links_added=%d failed=%d\n",
             lookedUp, candidateLinksAdded, failed);

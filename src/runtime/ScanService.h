@@ -5,8 +5,8 @@
 #include "core/ScanRoot.h"
 #include "core/Track.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Signal.h"
-#include <QJsonArray>
 #include <QStringList>
 #include <memory>
 #include <string>
@@ -68,7 +68,7 @@ public:
     void shutdown();
 
     static std::vector<std::string> excludedDirectories(const SettingsStore &settings);
-    static QJsonArray excludedDirectoriesJson(const SettingsStore &settings);
+    static muzaiten::native::Json excludedDirectoriesJson(const SettingsStore &settings);
     static void saveExcludedDirectories(SettingsStore &settings, const std::vector<std::string> &patterns,
                                         Database *library = nullptr);
     static void resetExcludedDirectories(SettingsStore &settings, Database *library = nullptr);

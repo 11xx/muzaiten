@@ -4,11 +4,11 @@
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
 #include "app/LegacySource.h"
+#include "core/JsonQt.h"
 #include "db/SqlUtil.h"
 #include "features/FeatureStore.h"
 #include "native/SqliteDb.h"
 
-#include <QJsonArray>
 #include <QMap>
 #include <QSet>
 
@@ -175,18 +175,26 @@ bool Report::ok() const
     return std::ranges::none_of(issues, [](const Issue &issue) { return issue.required; });
 }
 
-QJsonObject Report::json() const
+muzaiten::native::Json Report::json() const
 {
-    QJsonArray rows;
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
+    Json rows = Json::array();
     for (const auto &issue : issues) {
-        rows.append(QJsonObject{{QStringLiteral("store"), issue.store}, {QStringLiteral("path"), issue.path},
-            {QStringLiteral("error"), issue.error}, {QStringLiteral("required"), issue.required}});
+        rows.push_back(Json{
+            {"store", jsonqt::jstr(issue.store)},
+            {"path", jsonqt::jstr(issue.path)},
+            {"error", jsonqt::jstr(issue.error)},
+            {"required", issue.required},
+        });
     }
-    return {{QStringLiteral("schema"), QStringLiteral("muzaiten-storage-health/1")},
-        {QStringLiteral("phase"), phase},
-        {QStringLiteral("ok"), ok()}, {QStringLiteral("code"), !ok() ? QStringLiteral("storage_unavailable")
-            : issues.isEmpty() ? QStringLiteral("ready") : QStringLiteral("degraded")},
-        {QStringLiteral("issues"), rows}};
+    return Json{
+        {"schema", "muzaiten-storage-health/1"},
+        {"phase", jsonqt::jstr(phase)},
+        {"ok", ok()},
+        {"code", !ok() ? "storage_unavailable" : issues.isEmpty() ? "ready" : "degraded"},
+        {"issues", std::move(rows)},
+    };
 }
 
 QString Report::summary() const

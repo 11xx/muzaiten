@@ -182,7 +182,7 @@ public:
     void setAutoStampGeneration(bool enabled) { m_autoStampGeneration = enabled; }
     PlayerClient *player() const { return m_player.get(); }
     BackendClient *backend() const { return m_backend.get(); }
-    const QJsonObject &queueSnapshots() const { return m_queueSnapshots; }
+    const muzaiten::native::Json &queueSnapshots() const { return m_queueSnapshots; }
     bool queueSnapshotsLoaded() const { return m_queueSnapshotsLoaded; }
     void requestQueueSnapshots();
     const PlayerSnapshot &snapshot() const { return m_snapshot; }
@@ -215,8 +215,8 @@ public:
     bool scrobbleOffline() const { return m_snapshot.scrobbleOffline; }
     CommandAdmission submit(CoreCommand command);
     Async::RequestId post(CoreCommand command);
-    Async::RequestId query(muzaiten::native::AliveToken context, std::function<QJsonObject(AppCore &)> work,
-                           std::function<void(Async::Result<QJsonObject>)> done);
+    Async::RequestId query(muzaiten::native::AliveToken context, std::function<muzaiten::native::Json(AppCore &)> work,
+                           std::function<void(Async::Result<muzaiten::native::Json>)> done);
     template <typename Work, typename Done>
     Async::RequestId queryValue(muzaiten::native::AliveToken context, Work work, Done done)
     {
@@ -226,9 +226,9 @@ public:
         return query(std::move(context),
             [value, work = std::move(work)](AppCore &core) mutable {
                 value->emplace(std::invoke(work, core));
-                return QJsonObject{};
+                return muzaiten::native::Json::object();
             },
-            [value, done = std::move(done)](Async::Result<QJsonObject> result) mutable {
+            [value, done = std::move(done)](Async::Result<muzaiten::native::Json> result) mutable {
                 Async::Result<T> typed;
                 typed.request = result.request;
                 typed.revision = result.revision;
@@ -243,11 +243,11 @@ public:
     Async::RequestId post(std::function<void(AppCore &)> work);
     Async::RequestId barrier(muzaiten::native::AliveToken context, std::function<void()> done);
     void importPortable(muzaiten::native::AliveToken context, muzaiten::domain::ImportPortable command,
-        std::function<void(QJsonObject)> done);
+        std::function<void(muzaiten::native::Json)> done);
     void matchPortable(muzaiten::native::AliveToken context, muzaiten::domain::PortableMatch match,
-        std::function<void(QJsonObject)> done);
+        std::function<void(muzaiten::native::Json)> done);
     void exportPortable(muzaiten::native::AliveToken context, muzaiten::domain::ExportPortable command,
-        std::function<void(QJsonObject)> done);
+        std::function<void(muzaiten::native::Json)> done);
     void editGenreSettings(muzaiten::native::AliveToken context, muzaiten::domain::GenreSettingsEdit edit,
         std::function<void(QString)> done);
     void editContentGroupPin(muzaiten::native::AliveToken context, qint64 groupId, const QString &path,
@@ -279,13 +279,13 @@ public:
     void closeCatalogueDetail(QString route);
     void closeCatalogue(QString route);
     void submitDirectCatalogueAction(muzaiten::native::AliveToken context, ExtensionCatalogue::DirectActionSelection selection,
-                                     std::function<void(QJsonObject)> reply);
+                                     std::function<void(muzaiten::native::Json)> reply);
     void approveExtensionUpdate(muzaiten::native::AliveToken context, QString id, QStringList optionalGrants,
                                 std::function<void(bool, QString)> done);
     void listExtensionAccounts(muzaiten::native::AliveToken context, QString id,
                                std::function<void(Async::Result<QVector<ExtensionAccountEntry>>)> done);
     void switchExtensionAccount(muzaiten::native::AliveToken context, QString id, QString accountId, QString label, QString handle,
-                                std::function<void(Async::Result<QJsonObject>)> done);
+                                std::function<void(Async::Result<muzaiten::native::Json>)> done);
     void showWindow(); void releaseWindow(); void quit();
 
     muzaiten::native::Signal<QString> scrobbleCredentialsChanged;
@@ -320,9 +320,9 @@ public:
     muzaiten::native::Signal<> albumRatingChanged;
     muzaiten::native::Signal<> coreRatingsChanged;
     muzaiten::native::Signal<AnalysisStatus> analysisStatusChanged;
-    muzaiten::native::Signal<QJsonObject, QString, bool> analysisFinished;
-    muzaiten::native::Signal<quint64, QJsonObject, QString> semanticStatusFinished;
-    muzaiten::native::Signal<QJsonObject> semanticModelProgress;
+    muzaiten::native::Signal<muzaiten::native::Json, QString, bool> analysisFinished;
+    muzaiten::native::Signal<quint64, muzaiten::native::Json, QString> semanticStatusFinished;
+    muzaiten::native::Signal<muzaiten::native::Json> semanticModelProgress;
     muzaiten::native::Signal<QString> semanticModelFinished;
     muzaiten::native::Signal<> backfillStatusChanged;
     muzaiten::native::Signal<> featureIndexMaintenanceFinished;
@@ -363,7 +363,7 @@ private:
     std::unique_ptr<PlayerClient> m_player;
     std::unique_ptr<BackendClient> m_backend;
     PlayerSnapshot m_snapshot;
-    QJsonObject m_queueSnapshots;
+    muzaiten::native::Json m_queueSnapshots = muzaiten::native::Json::object();
     bool m_queueSnapshotsLoaded = false;
     bool m_queueSnapshotsRequested = false;
     bool m_queueSnapshotsRequestPending = false;

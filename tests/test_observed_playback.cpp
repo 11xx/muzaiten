@@ -8,12 +8,17 @@
 #include "runtime/ObservedPlaylists.h"
 #include "runtime/QueueSession.h"
 
+#include "core/JsonQt.h"
+#include "native/Json.h"
+
 #include <QCoreApplication>
+#include <QFile>
 #include <QTemporaryDir>
 
 namespace {
-using Object = QJsonObject;
-using Array = QJsonArray;
+using Object = muzaiten::native::Json;
+using Array = muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
 
 class SilentBackend final : public PlaybackBackend {
 public:
@@ -48,12 +53,12 @@ int main(int argc, char **argv)
                  {"source_extension", "forged"}, {"source_account", "forged"}, {"source_generation", 99},
                  {"path", "/unverified"}, {"action", "stale"}};
     auto missing = track;
-    missing.insert("playable", "unplayable");
+    missing["playable"] = "unplayable";
     Object detail{{"kind", "item"}, {"collection_kind", "finite"}, {"ordering", "manual"},
                   {"session", Object{{"extension_id", "provider"}, {"connection_id", "connection"}, {"connection_generation", 2}}},
                   {"item", Object{{"kind", "playlist"}, {"title", "Mix"},
                                   {"source", Object{{"service", "music"}, {"item", "playlist"}, {"key", "PL"}}}}},
-                  {"items", Array{track, missing, track}}, {"total_count", 3}, {"has_more", false}};
+                  {"items", Array::array({track, missing, track})}, {"total_count", 3}, {"has_more", false}};
     ExtensionRouteEntry provider;
     provider.id = "provider";
     provider.valid = provider.enabled = provider.usesConnections = provider.grantedMediaResolve = true;
@@ -62,25 +67,26 @@ int main(int argc, char **argv)
     provider.activeAccountId = "account";
     provider.accountPinsByConnection.insert("connection", "account");
     auto routing = ServiceRoutingTable::build({provider});
-    CHECK(store.observe(detail).isEmpty());
-    detail.insert("account_pin", "forged");
+    CHECK(store.observe(detail).empty());
+    detail["account_pin"] = "forged";
     CHECK(ObservedPlayback::bindObservation(detail, *routing));
     const auto saved = store.observe(detail);
-    const auto rows = saved["items"].toArray();
-    CHECK(rows.size() == 3 && !rows[0].toObject().contains("path") && !rows[0].toObject().contains("action"));
-    const auto edited = store.commit(saved["id"].toString(), saved["revision"].toString(), {rows[2], rows[1], rows[0]});
-    const auto copy = store.fork("Restored", edited["items"].toArray());
-    CHECK(copy["independent"].toBool() && copy["account"].toString().isEmpty());
-    CHECK(saved["account"] == "account" && rows[0].toObject()["source_account"] == "account");
+    const auto rows = jsonqt::fieldArray(saved, "items");
+    CHECK(rows.size() == 3 && !rows[0].contains("path") && !rows[0].contains("action"));
+    const auto edited = store.commit(jsonqt::qstr(saved, "id"), jsonqt::qstr(saved, "revision"),
+                                     Array::array({rows[2], rows[1], rows[0]}));
+    const auto copy = store.fork("Restored", jsonqt::fieldArray(edited, "items"));
+    CHECK(jsonqt::boolField(copy, "independent") && jsonqt::qstr(copy, "account").isEmpty());
+    CHECK(jsonqt::qstr(saved, "account") == "account" && jsonqt::qstr(rows[0], "source_account") == "account");
     std::optional<ExtensionCatalogue::Session> live = ExtensionCatalogue::Session{"provider", "fingerprint", 4, {"connection", 2}};
     auto ready = [&](const Track &) { return live; };
     const auto play = [&](const Object &record, QString occurrence = {}) {
-        return ObservedPlayback::select(record, record["revision"].toString(), occurrence, *routing, ready);
+        return ObservedPlayback::select(record, jsonqt::qstr(record, "revision"), occurrence, *routing, ready);
     };
     CHECK(play(saved) && play(edited));
-    CHECK(!ObservedPlayback::select(edited, saved["revision"].toString(), {}, *routing, ready));
-    const auto items = copy["items"].toArray();
-    const auto id = [&](int i) { return items[i].toObject()["occurrence_id"].toString(); };
+    CHECK(!ObservedPlayback::select(edited, jsonqt::qstr(saved, "revision"), {}, *routing, ready));
+    const auto items = jsonqt::fieldArray(copy, "items");
+    const auto id = [&](size_t i) { return jsonqt::qstr(items[i], "occurrence_id"); };
     CHECK(!play(copy, id(1)) && !play(copy, "missing"));
     const auto selected = play(copy, id(2));
     CHECK(selected && selected->tracks.size() == 2 && selected->start == 1);
@@ -99,19 +105,19 @@ int main(int argc, char **argv)
     provider.accountPinsByConnection.clear();
     routing = ServiceRoutingTable::build({provider});
     CHECK(!play(copy) && !ObservedPlayback::bindObservation(detail, *routing));
-    auto detached = items.at(0).toObject();
-    detached.remove("source_generation");
+    auto detached = items.at(0);
+    detached.erase("source_generation");
     provider.accountPinsByConnection.insert("connection", "account");
     routing = ServiceRoutingTable::build({provider});
-    CHECK(!play(store.fork("Detached", {detached})));
+    CHECK(!play(store.fork("Detached", Array::array({detached}))));
     auto queued = detached;
-    queued.remove("listing");
-    queued.insert("item", "subject");
-    queued.insert("queue_source", true);
-    CHECK(play(store.fork("Queue addition", {queued})));
-    queued.insert("source_account", "other");
-    CHECK(!play(store.fork("Other account", {queued})));
-    CHECK(!play(store.fork("File", {Object{{"kind", "track"}, {"path", "/unverified"}, {"title", "File"}}})));
+    queued.erase("listing");
+    queued["item"] = "subject";
+    queued["queue_source"] = true;
+    CHECK(play(store.fork("Queue addition", Array::array({queued}))));
+    queued["source_account"] = "other";
+    CHECK(!play(store.fork("Other account", Array::array({queued}))));
+    CHECK(!play(store.fork("File", Array::array({Object{{"kind", "track"}, {"path", "/unverified"}, {"title", "File"}}}))));
 
     const auto reconnect = [&](QString connection, QString account) {
         provider.activeConnectionId = connection;
@@ -119,8 +125,8 @@ int main(int argc, char **argv)
         provider.accountPinsByConnection.insert(connection, account);
         routing = ServiceRoutingTable::build({provider});
         live->connection = {connection, 1};
-        detail.insert("session", Object{{"extension_id", "provider"}, {"connection_id", connection},
-                                         {"connection_generation", 1}});
+        detail["session"] = Object{{"extension_id", "provider"}, {"connection_id", jsonqt::jstr(connection)},
+                                   {"connection_generation", 1}};
     };
     auto retired = detail;
     reconnect("c2", "other");
@@ -135,10 +141,10 @@ int main(int argc, char **argv)
     CHECK(ObservedPlayback::bindObservation(detail, *routing));
     CHECK(store.observe(detail)["id"] == saved["id"] && store.list().size() == count);
     CHECK(store.lookup("music", "account", "PL")["revision"] == edited["revision"]);
-    CHECK(store.read(saved["id"].toString(), saved["revision"].toString())["items"].toArray() == rows);
-    CHECK(!play(store.fork("Mixed", {rows[0], other["items"].toArray()[0]})));
+    CHECK(jsonqt::fieldArray(store.read(jsonqt::qstr(saved, "id"), jsonqt::qstr(saved, "revision")), "items") == rows);
+    CHECK(!play(store.fork("Mixed", Array::array({rows[0], jsonqt::fieldArray(other, "items")[0]}))));
     auto mismatched = other;
-    mismatched.insert("items", rows);
+    mismatched["items"] = rows;
     CHECK(!play(mismatched));
     provider.grantedMediaResolve = false;
     routing = ServiceRoutingTable::build({provider});
@@ -158,23 +164,23 @@ int main(int argc, char **argv)
     session.linkObserved(copy, selected->occurrences, {2, 0}, true);
     CHECK(!session.hasObservedLink());
     session.linkObserved(copy, selected->occurrences, selected->rows, true);
-    CHECK(session.observedId() == copy["id"].toString());
+    CHECK(session.observedId() == jsonqt::qstr(copy, "id"));
     player.removeRows({0});
-    const auto diff = session.observedDiff(store, {});
-    CHECK(diff["items"].toArray() == Array{items[1], items[2]});
-    CHECK(diff["hunks"].toArray().size() == 1 && diff["hunks"].toArray()[0].toObject()["occurrence_id"] == id(0));
+    const auto diff = session.observedDiff(store, Object::object());
+    CHECK(jsonqt::fieldArray(diff, "items") == Array::array({items[1], items[2]}));
+    CHECK(jsonqt::fieldArray(diff, "hunks").size() == 1 && jsonqt::qstr(jsonqt::fieldArray(diff, "hunks")[0], "occurrence_id") == id(0));
 
-    const auto exported = store.exportMzt(copy["id"].toString(), copy["revision"].toString());
+    const auto exported = store.exportMzt(jsonqt::qstr(copy, "id"), jsonqt::qstr(copy, "revision"));
     const auto path = dir.filePath("saved.mzt");
     CHECK(!ObservedExport::publish(exported, "relative.mzt"));
     CHECK(!ObservedExport::publish(exported, dir.filePath("saved.txt")));
-    CHECK(!ObservedExport::publish({{"mzt_base64", "YWJj"}}, path) && !QFile::exists(path));
+    CHECK(!ObservedExport::publish(Object{{"mzt_base64", "YWJj"}}, path) && !QFile::exists(path));
     CHECK(ObservedExport::publish(exported, path));
     CHECK(!ObservedExport::publish(exported, path));
     CHECK(QFile::link(path, dir.filePath("link.mzt")) && !ObservedExport::publish(exported, dir.filePath("link.mzt")));
     QFile file(path);
     CHECK(file.open(QIODevice::ReadOnly));
-    CHECK(file.readAll() == QByteArray::fromBase64(exported["mzt_base64"].toString().toLatin1()));
+    CHECK(file.readAll() == QByteArray::fromBase64(jsonqt::qstr(exported, "mzt_base64").toLatin1()));
     CHECK(!(file.permissions() & (QFile::ReadGroup | QFile::ReadOther)));
     qInfo("Observed playback and export checks passed");
 }

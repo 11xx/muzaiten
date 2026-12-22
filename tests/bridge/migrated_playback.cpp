@@ -910,7 +910,7 @@ private slots:
             auto *session = runtime.core().queueSession();
             const auto key = QString::fromStdString(saved.id);
             const auto snapshot = session->queueSnapshotByKey(key);
-            QVERIFY(!snapshot.isEmpty());
+            QVERIFY(!snapshot.empty());
             session->restoreSnapshot(snapshot, key, 1);
         } else {
             const auto reply = request(stores.profile(), u"queue-jump"_s, {{u"occurrence"_s, occurrence}});

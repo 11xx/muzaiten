@@ -15,13 +15,13 @@ std::optional<Database::TrackFlag> trackFlagFromName(const QString &flag)
     return std::nullopt;
 }
 
-QSet<QString> stringSetFromJson(const QJsonValue &value)
+QSet<QString> stringSetFromJson(const muzaiten::native::Json &value)
 {
     QSet<QString> strings;
-    const QJsonArray array = value.toArray();
-    strings.reserve(array.size());
-    for (const QJsonValue &item : array) {
-        const QString text = item.toString();
+    if (!value.is_array()) return strings;
+    strings.reserve(static_cast<qsizetype>(value.size()));
+    for (const auto &item : value) {
+        const QString text = muzaiten::jsonqt::qstrVal(item);
         if (!text.isEmpty()) {
             strings.insert(text);
         }
@@ -306,20 +306,22 @@ void AppCore::recordRadioPicks(const QVector<Track> &picks)
         events.append(std::move(event));
     }
     if (m_selectedHistory) {
+        using muzaiten::native::Json;
+        namespace jsonqt = muzaiten::jsonqt;
         for (const auto &event : events) {
-            QJsonArray components;
+            Json components = Json::array();
             for (const auto &component : event.components)
-                components.append(QJsonObject{{QStringLiteral("name"), component.name}, {QStringLiteral("value"), component.value}});
-            recordSelectedHistoryEvent("org.muzaiten.radio-pick/1", {
-                {QStringLiteral("occurred_at"), event.occurredAtSecs},
-                {QStringLiteral("track"), ListenHistoryStore::trackSnapshot(event.track)},
-                {QStringLiteral("recording"), event.track.localCatalogue ? event.track.localCatalogue->recording : QString()},
-                {QStringLiteral("occurrence"), event.track.queueOccurrenceId},
-                {QStringLiteral("session_kind"), event.sessionKind},
-                {QStringLiteral("exploration"), event.exploration0To100},
-                {QStringLiteral("weights"), QJsonDocument::fromJson(event.weightsJson).object()},
-                {QStringLiteral("components"), components},
-                {QStringLiteral("score"), event.score}
+                components.push_back(Json{{"name", jsonqt::jstr(component.name)}, {"value", component.value}});
+            recordSelectedHistoryEvent("org.muzaiten.radio-pick/1", Json{
+                {"occurred_at", event.occurredAtSecs},
+                {"track", ListenHistoryStore::trackSnapshot(event.track)},
+                {"recording", jsonqt::jstr(event.track.localCatalogue ? event.track.localCatalogue->recording : QString())},
+                {"occurrence", jsonqt::jstr(event.track.queueOccurrenceId)},
+                {"session_kind", jsonqt::jstr(event.sessionKind)},
+                {"exploration", event.exploration0To100},
+                {"weights", jsonqt::parseJsonObject(event.weightsJson).value_or(Json::object())},
+                {"components", std::move(components)},
+                {"score", event.score},
             });
         }
         return;
@@ -345,28 +347,20 @@ void AppCore::saveRadioSessionState()
         return;
     }
 
-    QJsonObject root = m_radioSession->constraintState();
-    root.insert(QStringLiteral("active"), true);
-    root.insert(QStringLiteral("kind"), m_radioSessionKind.isEmpty() ? QStringLiteral("anchorless")
-                                                                     : m_radioSessionKind);
-    root.insert(QStringLiteral("seedPath"), m_radioSessionSeedPath);
-    QJsonArray seedPaths;
-    for (const QString &path : m_radioSessionSeedPaths) {
-        seedPaths.append(path);
-    }
-    root.insert(QStringLiteral("seedPaths"), seedPaths);
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
+    Json root = m_radioSession->constraintState();
+    root["active"] = true;
+    root["kind"] = jsonqt::jstr(m_radioSessionKind.isEmpty() ? QStringLiteral("anchorless") : m_radioSessionKind);
+    root["seedPath"] = jsonqt::jstr(m_radioSessionSeedPath);
+    root["seedPaths"] = jsonqt::toJsonStringArray(m_radioSessionSeedPaths);
     QStringList sortedRadioPickPaths = m_radioPickPaths.values();
     sortedRadioPickPaths.sort();
-    QJsonArray radioPickPaths;
-    for (const QString &path : sortedRadioPickPaths) {
-        radioPickPaths.append(path);
-    }
-    root.insert(QStringLiteral("radioPickPaths"), radioPickPaths);
-    root.insert(QStringLiteral("anchorMode"), m_radioSessionAnchorMode);
-    root.insert(QStringLiteral("artistName"), m_radioSessionArtistName);
-    root.insert(QStringLiteral("exploration"), m_radioSessionExploration);
-    m_state->setSetting(QStringLiteral("radio.session.state"),
-                        QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
+    root["radioPickPaths"] = jsonqt::toJsonStringArray(sortedRadioPickPaths);
+    root["anchorMode"] = jsonqt::jstr(m_radioSessionAnchorMode);
+    root["artistName"] = jsonqt::jstr(m_radioSessionArtistName);
+    root["exploration"] = m_radioSessionExploration;
+    m_state->setSetting(QStringLiteral("radio.session.state"), jsonqt::toJsonQString(root));
 }
 
 void AppCore::clearRadioSessionState()
@@ -411,26 +405,26 @@ void AppCore::maybeRestoreRadioSession()
     if (rawState.isEmpty()) {
         return;
     }
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(rawState.toUtf8(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+    namespace jsonqt = muzaiten::jsonqt;
+    const auto parsedRoot = jsonqt::parseJsonObject(rawState.toUtf8());
+    if (!parsedRoot) {
         muzaiten::native::logInfof("radio-restore: clearing malformed session state JSON");
         clearRadioSessionState();
         return;
     }
-    const QJsonObject root = document.object();
-    if (!root.value(QStringLiteral("active")).toBool(false)) {
+    const auto &root = *parsedRoot;
+    if (!jsonqt::boolField(root, "active", false)) {
         clearRadioSessionState();
         return;
     }
 
     RestoredRadioRequest request;
     request.state = root;
-    request.kind = root.value(QStringLiteral("kind")).toString();
-    request.anchorMode = root.value(QStringLiteral("anchorMode")).toString() == QLatin1String("drift")
+    request.kind = jsonqt::qstr(root, "kind");
+    request.anchorMode = jsonqt::qstr(root, "anchorMode") == QLatin1String("drift")
         ? QStringLiteral("drift")
         : QStringLiteral("pinned");
-    request.exploration = std::clamp(root.value(QStringLiteral("exploration")).toInt(kDefaultRadioExploration),
+    request.exploration = std::clamp(jsonqt::intField(root, "exploration", kDefaultRadioExploration),
                                      0, 100);
     request.nowSecs = nowEpochSecs();
     request.weights = radioScoringWeights();
@@ -519,7 +513,8 @@ void AppCore::finishRestoredRadioSession(const RestoredRadioRequest &request, Re
         return;
     }
 
-    const QJsonObject &root = request.state;
+    const muzaiten::native::Json &root = request.state;
+    namespace jsonqt = muzaiten::jsonqt;
     replaceRadioSession(std::make_unique<RadioSession>(std::move(*restored.session)));
     if (!restored.groupPeers.isEmpty()) {
         m_radioGroupPeers = std::make_shared<const QHash<qint64, QStringList>>(std::move(restored.groupPeers));
@@ -535,11 +530,11 @@ void AppCore::finishRestoredRadioSession(const RestoredRadioRequest &request, Re
     m_radioAdventurous = false;
     m_radioShuffleSessionActive = false;
     m_radioPickPaths.clear();
-    const QSet<QString> persistedRadioPickPaths = root.contains(QStringLiteral("radioPickPaths"))
-        ? stringSetFromJson(root.value(QStringLiteral("radioPickPaths")))
-        : root.contains(QStringLiteral("pendingPaths"))
-            ? stringSetFromJson(root.value(QStringLiteral("pendingPaths")))
-            : stringSetFromJson(root.value(QStringLiteral("usedPaths")));
+    const QSet<QString> persistedRadioPickPaths = jsonqt::hasField(root, "radioPickPaths")
+        ? stringSetFromJson(jsonqt::fieldArray(root, "radioPickPaths"))
+        : jsonqt::hasField(root, "pendingPaths")
+            ? stringSetFromJson(jsonqt::fieldArray(root, "pendingPaths"))
+            : stringSetFromJson(jsonqt::fieldArray(root, "usedPaths"));
     const QSet<QString> anchorPaths(restored.seedPaths.cbegin(), restored.seedPaths.cend());
     for (const Track &track : m_player->queue()) {
         if (!anchorPaths.contains(track.path) && persistedRadioPickPaths.contains(track.path)) {
@@ -895,7 +890,7 @@ void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install i
                 report(RadioStartOutcome::Unavailable);
                 return;
             }
-            const QJsonObject backlogSnapshot = m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio"));
+            const muzaiten::native::Json backlogSnapshot = m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio"));
             if (m_radioPreparationBeforeCommitHook) {
                 m_radioPreparationBeforeCommitHook();
             }
@@ -1899,19 +1894,19 @@ int AppCore::forgetTrackBehaviorForSong(const QString &trackPath, bool includeIm
     if (m_selectedHistory) {
         const auto track = radioSources().trackForPath(trackPath);
         const qint64 occurredAt = nowEpochSecs();
-        QJsonObject body{
-            {QStringLiteral("occurred_at"), occurredAt},
-            {QStringLiteral("paths"), QJsonArray::fromStringList(paths)},
-            {QStringLiteral("include_imported"), includeImportedListens}
+        muzaiten::native::Json body{
+            {"occurred_at", occurredAt},
+            {"paths", muzaiten::jsonqt::toJsonStringArray(paths)},
+            {"include_imported", includeImportedListens},
         };
         std::vector<std::string> recsUtf8;
         if (track.localCatalogue) {
             const auto &identity = *track.localCatalogue;
-            body.insert(QStringLiteral("recording"), identity.recording);
+            body["recording"] = muzaiten::jsonqt::jstr(identity.recording);
             if (!identity.canonicalRecording.isEmpty()) recsUtf8.push_back(identity.canonicalRecording.toStdString());
             if (!identity.recording.isEmpty()) recsUtf8.push_back(identity.recording.toStdString());
             if (identity.observedRecording != identity.recording) {
-                body.insert(QStringLiteral("observed_recording"), identity.observedRecording);
+                body["observed_recording"] = muzaiten::jsonqt::jstr(identity.observedRecording);
                 if (!identity.observedRecording.isEmpty()) recsUtf8.push_back(identity.observedRecording.toStdString());
             }
         }
@@ -2179,11 +2174,11 @@ Track AppCore::ipcPathTrack(const RadioSources &sources, const QString &input) c
     return track;
 }
 
-QString AppCore::queuePrecondition(const QJsonObject &args) const
+QString AppCore::queuePrecondition(const muzaiten::native::Json &args) const
 {
-    const auto expected = args.value(QStringLiteral("revision"));
-    if (expected.isUndefined()) return {};
-    const auto revision = expected.toInteger(-1);
+    const auto *expected = muzaiten::jsonqt::findField(args, "revision");
+    if (!expected) return {};
+    const auto revision = muzaiten::jsonqt::int64Val(*expected, -1);
     if (revision < 0 || static_cast<quint64>(revision) != m_player->queueRevision())
         return QStringLiteral("Queue revision is stale or invalid");
     return {};
@@ -2258,8 +2253,8 @@ int AppCore::appendIntendedTracks(const QVector<Track> &tracks, const QString &a
     return row;
 }
 
-QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play,
-                                       int replaceStartIndex, const QString &actorId)
+muzaiten::native::Json AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play,
+                                                  int replaceStartIndex, const QString &actorId)
 {
     QVector<Track> hydrated = tracks;
     hydrateExtensionTracks(hydrated);
@@ -2301,9 +2296,11 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
         m_player->playAt(startIndex, true, false, /*explicitJump=*/true, true, ResolvePurpose::Play, attempt);
     }
     scheduleExtensionQueueBackfill();
-    QJsonObject receipt{{QStringLiteral("status"), ipcStatus()},
-        {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())}};
-    if (attempt) receipt.insert(QStringLiteral("correlation"), QString::fromLatin1(PlaybackTiming::attemptToken(attempt)));
+    muzaiten::native::Json receipt{
+        {"status", ipcStatus()},
+        {"revision", static_cast<int64_t>(m_player->queueRevision())},
+    };
+    if (attempt) receipt["correlation"] = PlaybackTiming::attemptToken(attempt).toStdString();
     return receipt;
 }
 
@@ -2889,25 +2886,27 @@ QString AppCore::queueAutoplayReason() const
     return resolved.canGenerate ? QString{} : resolved.reason;
 }
 
-QJsonArray AppCore::queueAutoplaySourcesJson() const
+muzaiten::native::Json AppCore::queueAutoplaySourcesJson() const
 {
-    QJsonArray out;
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
+    Json out = Json::array();
     const QString &pref = m_queueAutoplaySourcePref;
-    out.append(QJsonObject{
-        {QStringLiteral("id"), QStringLiteral("auto")},
-        {QStringLiteral("label"), QStringLiteral("Automatic")},
-        {QStringLiteral("recommendation_label"), QString{}},
-        {QStringLiteral("available"), true},
-        {QStringLiteral("selected"), pref.isEmpty() || pref == QLatin1String("auto")},
-        {QStringLiteral("reason"), QString{}},
+    out.push_back(Json{
+        {"id", "auto"},
+        {"label", "Automatic"},
+        {"recommendation_label", ""},
+        {"available", true},
+        {"selected", pref.isEmpty() || pref == QLatin1String("auto")},
+        {"reason", ""},
     });
-    out.append(QJsonObject{
-        {QStringLiteral("id"), QStringLiteral("local")},
-        {QStringLiteral("label"), QStringLiteral("Local Radio")},
-        {QStringLiteral("recommendation_label"), QString{}},
-        {QStringLiteral("available"), true},
-        {QStringLiteral("selected"), pref == QLatin1String("local")},
-        {QStringLiteral("reason"), QString{}},
+    out.push_back(Json{
+        {"id", "local"},
+        {"label", "Local Radio"},
+        {"recommendation_label", ""},
+        {"available", true},
+        {"selected", pref == QLatin1String("local")},
+        {"reason", ""},
     });
     const QString prefExtId = pref.startsWith(QLatin1String("extension:")) ? pref.mid(10) : QString{};
     bool prefIncluded = pref.isEmpty() || pref == QLatin1String("auto") || pref == QLatin1String("local");
@@ -2955,25 +2954,25 @@ QJsonArray AppCore::queueAutoplaySourcesJson() const
                     reason = QStringLiteral("Not connected");
                 }
             }
-            out.append(QJsonObject{
-                {QStringLiteral("id"), QStringLiteral("extension:") + st.id},
-                {QStringLiteral("label"), name},
-                {QStringLiteral("recommendation_label"), st.recommendationLabel},
-                {QStringLiteral("available"), reason.isEmpty()},
-                {QStringLiteral("selected"), isSelected},
-                {QStringLiteral("reason"), reason},
+            out.push_back(Json{
+                {"id", jsonqt::jstr(QStringLiteral("extension:") + st.id)},
+                {"label", jsonqt::jstr(name)},
+                {"recommendation_label", jsonqt::jstr(st.recommendationLabel)},
+                {"available", reason.isEmpty()},
+                {"selected", isSelected},
+                {"reason", jsonqt::jstr(reason)},
             });
             if (isSelected) prefIncluded = true;
         }
     }
     if (!prefIncluded && !prefExtId.isEmpty()) {
-        out.append(QJsonObject{
-            {QStringLiteral("id"), pref},
-            {QStringLiteral("label"), prefExtId},
-            {QStringLiteral("recommendation_label"), QString{}},
-            {QStringLiteral("available"), false},
-            {QStringLiteral("selected"), true},
-            {QStringLiteral("reason"), QStringLiteral("Not installed")},
+        out.push_back(Json{
+            {"id", jsonqt::jstr(pref)},
+            {"label", jsonqt::jstr(prefExtId)},
+            {"recommendation_label", ""},
+            {"available", false},
+            {"selected", true},
+            {"reason", "Not installed"},
         });
     }
     return out;
@@ -3340,12 +3339,13 @@ void AppCore::requestLocalRecommendations(const Track &seed, quint64 request)
         });
 }
 
-QJsonObject AppCore::installServiceRadio(QVector<Track> tracks, QString seedPath,
-                                         const ExtensionCatalogue::Session &session,
-                                         std::optional<DynamicQueueContinuation> cursor,
-                                         const QString &actor)
+muzaiten::native::Json AppCore::installServiceRadio(QVector<Track> tracks, QString seedPath,
+                                                    const ExtensionCatalogue::Session &session,
+                                                    std::optional<DynamicQueueContinuation> cursor,
+                                                    const QString &actor)
 {
-    if (tracks.isEmpty() || m_shutdownStarted) return {{QStringLiteral("error"), QStringLiteral("Empty radio")}};
+    using muzaiten::native::Json;
+    if (tracks.isEmpty() || m_shutdownStarted) return Json{{"error", "Empty radio"}};
     muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, true);
     clearDynamicQueueContinuation();
     const Track current = m_player->currentTrack();
@@ -3353,10 +3353,10 @@ QJsonObject AppCore::installServiceRadio(QVector<Track> tracks, QString seedPath
         && (current.path == seedPath || current.path == tracks.first().path)
         && (m_extensions->readyTrackSession(current, QStringLiteral("radio")) == session
             || m_extensions->readyTrackSession(current, QStringLiteral("catalogue")) == session);
-    QJsonObject receipt;
+    Json receipt = Json::object();
     if (keep) {
         if (!m_queueSession->detachObservedQueue())
-            return {{QStringLiteral("error"), QStringLiteral("Could not save the playlist draft.")}};
+            return Json{{"error", "Could not save the playlist draft."}};
         stopRadio();
         m_queueSession->pushQueueSnapshotToBacklog(
             m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio")));
@@ -3379,19 +3379,20 @@ QJsonObject AppCore::installServiceRadio(QVector<Track> tracks, QString seedPath
     }
     startRadioAutoplay();
     dynamicQueueStateChanged();
-    receipt.insert(QStringLiteral("status"), ipcStatus());
-    receipt.insert(QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision()));
+    receipt["status"] = ipcStatus();
+    receipt["revision"] = static_cast<int64_t>(m_player->queueRevision());
     muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] { maybeTopUpDynamicQueue(m_player->queueIndex()); });
     return receipt;
 }
 
-QJsonObject AppCore::startServiceRadioQueue(const ExtensionCatalogue::Session &session, const Track &seed,
-                                            const ExtensionRadioPage &page, const QString &actor)
+muzaiten::native::Json AppCore::startServiceRadioQueue(const ExtensionCatalogue::Session &session, const Track &seed,
+                                                       const ExtensionRadioPage &page, const QString &actor)
 {
+    using muzaiten::native::Json;
     if (page.accountPin != session.connection.id)
-        return {{QStringLiteral("error"), QStringLiteral("Radio account changed")}};
+        return Json{{"error", "Radio account changed"}};
     auto receipt = installServiceRadio(page.tracks, seed.path, session, {}, actor);
-    if (!receipt.contains(QStringLiteral("error")) && !m_player->queue().isEmpty()) {
+    if (!muzaiten::jsonqt::hasField(receipt, "error") && !m_player->queue().isEmpty()) {
         const auto tail = m_player->queue().last().queueOccurrenceId;
         if (!page.nextCursor.isEmpty())
             m_serviceRadio = ServiceRadioContinuation{session, page.sessionId, page.nextCursor, tail};
@@ -3401,7 +3402,7 @@ QJsonObject AppCore::startServiceRadioQueue(const ExtensionCatalogue::Session &s
             m_exhaustedOrigin = QStringLiteral("extension:") + session.extension;
         }
         dynamicQueueStateChanged();
-        receipt.insert(QStringLiteral("status"), ipcStatus());
+        receipt["status"] = ipcStatus();
     }
     return receipt;
 }
@@ -3674,21 +3675,25 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
     int rating, AnnotationReply reply, std::optional<muzaiten::QueueRevision::Fence> queueRevision)
 {
     using namespace muzaiten::domain;
-    const auto reject = [reply](const QString &why) { reply({{QStringLiteral("error"), why}}); };
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
+    const auto reject = [reply](const QString &why) { reply(Json{{"error", jsonqt::jstr(why)}}); };
     if (!m_catalogueOwner || !m_selectedHistory) return reject(QStringLiteral("Core annotations are unavailable"));
     const auto stillCurrent = [queueRevision] { return !queueRevision || queueRevision->stillCurrent(); };
     if (!stillCurrent()) return reject(QStringLiteral("Queue revision is stale or invalid"));
     if (preference.isEmpty() && recording.isEmpty() && track.localFile && !track.localFile->adHoc) {
         m_ratingSyncService->applyIsolatedRating(track, rating, [this, reply, reject, track](RatingEditAck result) {
             if (!result.error.isEmpty()) return reject(result.error);
-            QJsonObject receipt{
-                {QStringLiteral("id"), result.edit}, {QStringLiteral("file"), result.file},
-                {QStringLiteral("recording"), result.recording},
-                {QStringLiteral("value"), result.rating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(result.rating)}};
-            if (!track.path.isEmpty()) receipt.insert(QStringLiteral("path"), TrackJson::publicPath(track.path));
+            Json receipt{
+                {"id", jsonqt::jstr(result.edit)},
+                {"file", jsonqt::jstr(result.file)},
+                {"recording", jsonqt::jstr(result.recording)},
+                {"value", result.rating < 0 ? Json(nullptr) : Json(result.rating)},
+            };
+            if (!track.path.isEmpty()) receipt["path"] = jsonqt::jstr(TrackJson::publicPath(track.path));
             if (!track.extensionConnectionId.isEmpty())
-                receipt.insert(QStringLiteral("extension_connection_id"), track.extensionConnectionId);
-            reply({{QStringLiteral("status"), ipcStatus()}, {QStringLiteral("ratingEdit"), receipt}});
+                receipt["extension_connection_id"] = jsonqt::jstr(track.extensionConnectionId);
+            reply(Json{{"status", ipcStatus()}, {"ratingEdit", std::move(receipt)}});
         }, QStringLiteral("ipc"), stillCurrent);
         return;
     }
@@ -3711,16 +3716,18 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
                 m_runtimeIpcV2->notifyRatingChanged(target.path, rating, subject, target.extensionConnectionId);
             }
         }
-        const auto value = isRating ? (rating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(rating))
-            : (preference == QLatin1String("clear") ? QJsonValue(QJsonValue::Null) : QJsonValue(preference));
-        QJsonObject receipt{{QStringLiteral("id"), id},
-            {isRating ? QStringLiteral("recording") : QStringLiteral("subject"), subject},
-            {QStringLiteral("value"), value}};
-        if (!target.path.isEmpty()) receipt.insert(QStringLiteral("path"), TrackJson::publicPath(target.path));
+        const Json value = isRating ? (rating < 0 ? Json(nullptr) : Json(rating))
+            : (preference == QLatin1String("clear") ? Json(nullptr) : Json(jsonqt::jstr(preference)));
+        Json receipt{
+            {"id", jsonqt::jstr(id)},
+            {isRating ? "recording" : "subject", jsonqt::jstr(subject)},
+            {"value", value},
+        };
+        if (!target.path.isEmpty()) receipt["path"] = jsonqt::jstr(TrackJson::publicPath(target.path));
         if (!target.extensionConnectionId.isEmpty())
-            receipt.insert(QStringLiteral("extension_connection_id"), target.extensionConnectionId);
-        reply({{QStringLiteral("status"), ipcStatus()},
-            {isRating ? QStringLiteral("ratingEdit") : QStringLiteral("preferenceEdit"), receipt}});
+            receipt["extension_connection_id"] = jsonqt::jstr(target.extensionConnectionId);
+        reply(Json{{"status", ipcStatus()},
+            {isRating ? "ratingEdit" : "preferenceEdit", std::move(receipt)}});
     };
 
     Track target = track;

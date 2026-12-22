@@ -116,7 +116,9 @@ private slots:
         QElapsedTimer clock;
         clock.start();
         fixture.replaced().dumpAsync(context.token(), [&answer](std::optional<QByteArray> out) {
-            answer = AudioDeviceControl::Snapshot{out ? QJsonDocument::fromJson(*out).array() : QJsonArray()};
+            const auto parsed = out ? muzaiten::native::parseJson(std::string_view(out->constData(), static_cast<size_t>(out->size())))
+                                    : std::expected<muzaiten::native::Json, std::string>(std::unexpected("empty"));
+            answer = AudioDeviceControl::Snapshot{(parsed && parsed->is_array()) ? *parsed : muzaiten::native::Json::array()};
         });
         QVERIFY(clock.elapsed() < 200);
         QVERIFY(!answer);
@@ -127,11 +129,13 @@ private slots:
         answer.reset();
         clock.restart();
         fixture.replaced().dumpAsync(context.token(), [&answer](std::optional<QByteArray> out) {
-            answer = AudioDeviceControl::Snapshot{out ? QJsonDocument::fromJson(*out).array() : QJsonArray()};
+            const auto parsed = out ? muzaiten::native::parseJson(std::string_view(out->constData(), static_cast<size_t>(out->size())))
+                                    : std::expected<muzaiten::native::Json, std::string>(std::unexpected("empty"));
+            answer = AudioDeviceControl::Snapshot{(parsed && parsed->is_array()) ? *parsed : muzaiten::native::Json::array()};
         });
         QVERIFY(clock.elapsed() < 200);
         QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 6000);
-        QVERIFY(answer->objects.isEmpty());
+        QVERIFY(answer->objects.empty());
 
         // A caller that goes away mid-read is not held up by the process and
         // gets no answer; the process is killed and released after it exits.

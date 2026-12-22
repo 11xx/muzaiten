@@ -1,3 +1,4 @@
+#include "core/JsonQt.h"
 #include "ipc/IpcSocket.h"
 #include "ipc/RuntimeIpcClient.h"
 
@@ -159,7 +160,7 @@ struct IsolatedRuntimeFixture {
             opts.clientId = QStringLiteral("readiness-probe");
             opts.autoSubscribe = false;
             probe.setOptions(opts);
-            std::optional<QJsonObject> info;
+            std::optional<muzaiten::native::Json> info;
             probe.connectToRuntime(stateDir);
             if (!QTest::qWaitFor([&] { return probe.isReady() || probe.state() == RuntimeIpcClient::State::Disconnected; }, 1000)) {
                 return false;
@@ -167,13 +168,13 @@ struct IsolatedRuntimeFixture {
             if (!probe.isReady()) {
                 return false;
             }
-            probe.requestRuntimeInfo([&](const QJsonObject &reply) { info = reply; });
+            probe.requestRuntimeInfo([&](const muzaiten::native::Json &reply) { info.emplace(reply); });
             if (!QTest::qWaitFor([&] { return info.has_value(); }, 1000)) {
                 return false;
             }
             probe.disconnectFromRuntime();
-            return info->value(QStringLiteral("ok")).toBool()
-                && info->value(QStringLiteral("startup_complete")).toBool();
+            return muzaiten::jsonqt::boolField(*info, "ok")
+                && muzaiten::jsonqt::boolField(*info, "startup_complete");
         }, timeoutMs);
     }
 
@@ -199,13 +200,13 @@ struct IsolatedRuntimeFixture {
     }
 };
 
-std::optional<QJsonObject> waitCommand(RuntimeIpcClient &client,
-                                       const QString &command,
-                                       const QJsonObject &args = {},
-                                       int timeoutMs = 5000)
+std::optional<muzaiten::native::Json> waitCommand(RuntimeIpcClient &client,
+                                                  const QString &command,
+                                                  const muzaiten::native::Json &args = muzaiten::native::Json::object(),
+                                                  int timeoutMs = 5000)
 {
-    std::optional<QJsonObject> out;
-    if (!client.sendCommand(command, args, [&](const QJsonObject &reply) { out = reply; })) {
+    std::optional<muzaiten::native::Json> out;
+    if (!client.sendCommand(command, args, [&](const muzaiten::native::Json &reply) { out.emplace(reply); })) {
         (void)QTest::qWaitFor([&] { return out.has_value(); }, 500);
         return out;
     }
@@ -239,15 +240,18 @@ private slots:
         opts.subscribeDomains = {QStringLiteral("queue"), QStringLiteral("playback"), QStringLiteral("milestones")};
         RuntimeIpcClient client(opts);
 
-        QVector<QJsonObject> events;
-        client.eventReceived.connect([&](const QJsonObject &ev) {
+        using muzaiten::native::Json;
+        namespace jsonqt = muzaiten::jsonqt;
+
+        QVector<Json> events;
+        client.eventReceived.connect([&](const Json &ev) {
             events.append(ev);
         });
 
         // Queue a command before ready to verify queued-during-handshake flushing.
-        std::optional<QJsonObject> earlyInfo;
+        std::optional<Json> earlyInfo;
         client.connectToRuntime(fx.stateDir);
-        QVERIFY(client.requestRuntimeInfo([&](const QJsonObject &reply) { earlyInfo = reply; }));
+        QVERIFY(client.requestRuntimeInfo([&](const Json &reply) { earlyInfo.emplace(reply); }));
 
         QTRY_VERIFY_WITH_TIMEOUT(client.isReady(), 5000);
         QVERIFY(client.isSubscribed());
@@ -256,107 +260,107 @@ private slots:
         QVERIFY(client.incarnation() >= 1);
 
         QTRY_VERIFY_WITH_TIMEOUT(earlyInfo.has_value(), 5000);
-        QVERIFY(earlyInfo->value(QStringLiteral("ok")).toBool());
-        QVERIFY(earlyInfo->value(QStringLiteral("headless")).toBool());
-        QVERIFY(earlyInfo->value(QStringLiteral("startup_complete")).toBool());
+        QVERIFY(jsonqt::boolField(*earlyInfo, "ok"));
+        QVERIFY(jsonqt::boolField(*earlyInfo, "headless"));
+        QVERIFY(jsonqt::boolField(*earlyInfo, "startup_complete"));
 
         // Pipelined multi-command batch: 5 x 50 tracks (= 250 rows) + jump to 125.
-        QVector<QJsonObject> pipelinedReplies;
+        QVector<Json> pipelinedReplies;
         constexpr int kBatches = 5;
         constexpr int kBatchSize = 50;
         for (int b = 0; b < kBatches; ++b) {
-            QJsonArray batch;
+            Json batch = Json::array();
             for (int i = 0; i < kBatchSize; ++i) {
                 const int idx = b * kBatchSize + i;
-                batch.append(QJsonObject{
-                    {QStringLiteral("path"), wav},
-                    {QStringLiteral("title"), QStringLiteral("Track-%1").arg(idx, 3, 10, QLatin1Char('0'))},
-                    {QStringLiteral("artist"), QStringLiteral("ClientArtist")},
-                    {QStringLiteral("duration_ms"), 4000},
+                batch.push_back(Json{
+                    {"path", jsonqt::jstr(wav)},
+                    {"title", jsonqt::jstr(QStringLiteral("Track-%1").arg(idx, 3, 10, QLatin1Char('0')))},
+                    {"artist", "ClientArtist"},
+                    {"duration_ms", 4000},
                 });
             }
             QVERIFY(client.sendCommand(QStringLiteral("queue-append"),
-                                       {{QStringLiteral("tracks"), batch}},
-                                       [&](const QJsonObject &reply) { pipelinedReplies.append(reply); }));
+                                       Json{{"tracks", batch}},
+                                       [&](const Json &reply) { pipelinedReplies.append(reply); }));
         }
         QVERIFY(client.sendCommand(QStringLiteral("queue-jump"),
-                                   {{QStringLiteral("index"), 125}},
-                                   [&](const QJsonObject &reply) { pipelinedReplies.append(reply); }));
+                                   Json{{"index", 125}},
+                                   [&](const Json &reply) { pipelinedReplies.append(reply); }));
 
         QTRY_COMPARE_WITH_TIMEOUT(pipelinedReplies.size(), kBatches + 1, 10000);
-        for (const QJsonObject &r : pipelinedReplies) {
-            QVERIFY2(r.value(QStringLiteral("ok")).toBool(),
-                     qPrintable(QString::fromUtf8(QJsonDocument(r).toJson(QJsonDocument::Compact))));
+        for (const Json &r : pipelinedReplies) {
+            QVERIFY2(jsonqt::boolField(r, "ok"),
+                     qPrintable(jsonqt::toJsonQString(r)));
         }
 
         // Verify server push events arrived separately without corrupting FIFO replies.
         QTRY_VERIFY_WITH_TIMEOUT(!events.isEmpty(), 5000);
         bool sawQueueDelta = false;
-        for (const QJsonObject &ev : events) {
-            QVERIFY(!ev.contains(QStringLiteral("ok")));
-            if (ev.value(QStringLiteral("type")).toString() == QLatin1String("delta")
-                && ev.value(QStringLiteral("actor_id")).toString() == QLatin1String("actor-main")) {
+        for (const Json &ev : events) {
+            QVERIFY(!jsonqt::hasField(ev, "ok"));
+            if (jsonqt::qstr(ev, "type") == QLatin1String("delta")
+                && jsonqt::qstr(ev, "actor_id") == QLatin1String("actor-main")) {
                 sawQueueDelta = true;
             }
         }
         QVERIFY(sawQueueDelta);
 
         // Sliced queue by offset + limit.
-        std::optional<QJsonObject> sliceReply;
+        std::optional<Json> sliceReply;
         QVERIFY(client.requestQueueSlice(10, 20, /*aroundCurrent=*/false,
-                                         [&](const QJsonObject &r) { sliceReply = r; }));
+                                         [&](const Json &r) { sliceReply.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(sliceReply.has_value(), 5000);
-        QVERIFY(sliceReply->value(QStringLiteral("ok")).toBool());
-        QVERIFY(sliceReply->value(QStringLiteral("sliced")).toBool());
-        QCOMPARE(sliceReply->value(QStringLiteral("total_count")).toInt(), 250);
-        QCOMPARE(sliceReply->value(QStringLiteral("offset")).toInt(), 10);
-        QCOMPARE(sliceReply->value(QStringLiteral("limit")).toInt(), 20);
-        QVERIFY(sliceReply->value(QStringLiteral("has_more")).toBool());
-        const QJsonArray sliceTracks = sliceReply->value(QStringLiteral("tracks")).toArray();
-        QCOMPARE(sliceTracks.size(), 20);
-        QCOMPARE(sliceTracks.first().toObject().value(QStringLiteral("index")).toInt(), 10);
-        QCOMPARE(sliceTracks.first().toObject().value(QStringLiteral("title")).toString(), QStringLiteral("Track-010"));
-        QCOMPARE(sliceTracks.last().toObject().value(QStringLiteral("index")).toInt(), 29);
+        QVERIFY(jsonqt::boolField(*sliceReply, "ok"));
+        QVERIFY(jsonqt::boolField(*sliceReply, "sliced"));
+        QCOMPARE(jsonqt::intField(*sliceReply, "total_count"), 250);
+        QCOMPARE(jsonqt::intField(*sliceReply, "offset"), 10);
+        QCOMPARE(jsonqt::intField(*sliceReply, "limit"), 20);
+        QVERIFY(jsonqt::boolField(*sliceReply, "has_more"));
+        const Json sliceTracks = jsonqt::fieldArray(*sliceReply, "tracks");
+        QCOMPARE(static_cast<int>(sliceTracks.size()), 20);
+        QCOMPARE(jsonqt::intField(sliceTracks.front(), "index"), 10);
+        QCOMPARE(jsonqt::qstr(sliceTracks.front(), "title"), QStringLiteral("Track-010"));
+        QCOMPARE(jsonqt::intField(sliceTracks.back(), "index"), 29);
 
         // Sliced queue around_current=true (current index = 125 -> offset 115..134).
-        std::optional<QJsonObject> aroundReply;
+        std::optional<Json> aroundReply;
         QVERIFY(client.requestQueueSlice(0, 20, /*aroundCurrent=*/true,
-                                         [&](const QJsonObject &r) { aroundReply = r; }));
+                                         [&](const Json &r) { aroundReply.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(aroundReply.has_value(), 5000);
-        QVERIFY(aroundReply->value(QStringLiteral("ok")).toBool());
-        QVERIFY(aroundReply->value(QStringLiteral("sliced")).toBool());
-        QCOMPARE(aroundReply->value(QStringLiteral("offset")).toInt(), 115);
-        QCOMPARE(aroundReply->value(QStringLiteral("index")).toInt(), 125);
-        QCOMPARE(aroundReply->value(QStringLiteral("tracks")).toArray().size(), 20);
+        QVERIFY(jsonqt::boolField(*aroundReply, "ok"));
+        QVERIFY(jsonqt::boolField(*aroundReply, "sliced"));
+        QCOMPARE(jsonqt::intField(*aroundReply, "offset"), 115);
+        QCOMPARE(jsonqt::intField(*aroundReply, "index"), 125);
+        QCOMPARE(static_cast<int>(jsonqt::fieldArray(*aroundReply, "tracks").size()), 20);
 
         // Sliced sync around_current=true.
-        std::optional<QJsonObject> syncReply;
+        std::optional<Json> syncReply;
         QVERIFY(client.requestSyncSlice(0, 20, /*aroundCurrent=*/true,
-                                        [&](const QJsonObject &r) { syncReply = r; }));
+                                        [&](const Json &r) { syncReply.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(syncReply.has_value(), 5000);
-        QVERIFY(syncReply->value(QStringLiteral("ok")).toBool());
-        QVERIFY(syncReply->value(QStringLiteral("rebased")).toBool());
-        QVERIFY(syncReply->value(QStringLiteral("sliced")).toBool());
-        QVERIFY(syncReply->value(QStringLiteral("status")).isObject());
-        QCOMPARE(syncReply->value(QStringLiteral("tracks")).toArray().size(), 20);
+        QVERIFY(jsonqt::boolField(*syncReply, "ok"));
+        QVERIFY(jsonqt::boolField(*syncReply, "rebased"));
+        QVERIFY(jsonqt::boolField(*syncReply, "sliced"));
+        QVERIFY(jsonqt::fieldValue(*syncReply, "status").is_object());
+        QCOMPARE(static_cast<int>(jsonqt::fieldArray(*syncReply, "tracks").size()), 20);
 
         // Explicit revision ack.
         const quint64 revToAck = client.lastSeenRevision();
         QVERIFY(revToAck > 0);
-        std::optional<QJsonObject> ackReply;
-        QVERIFY(client.acknowledgeRevision(revToAck, [&](const QJsonObject &r) { ackReply = r; }));
+        std::optional<Json> ackReply;
+        QVERIFY(client.acknowledgeRevision(revToAck, [&](const Json &r) { ackReply.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(ackReply.has_value(), 5000);
-        QVERIFY(ackReply->value(QStringLiteral("ok")).toBool());
-        QCOMPARE(ackReply->value(QStringLiteral("rebase_required")).toBool(true), false);
+        QVERIFY(jsonqt::boolField(*ackReply, "ok"));
+        QCOMPARE(jsonqt::boolField(*ackReply, "rebase_required", true), false);
         QVERIFY(client.lastAcknowledgedRevision() >= revToAck);
 
         // Clean admin shutdown with wait=true.
-        std::optional<QJsonObject> shutdownReply;
-        QVERIFY(client.requestRuntimeShutdown(/*wait=*/true, [&](const QJsonObject &r) { shutdownReply = r; }));
+        std::optional<Json> shutdownReply;
+        QVERIFY(client.requestRuntimeShutdown(/*wait=*/true, [&](const Json &r) { shutdownReply.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(shutdownReply.has_value(), 10000);
-        QVERIFY(shutdownReply->value(QStringLiteral("ok")).toBool());
-        QVERIFY(shutdownReply->value(QStringLiteral("drained")).toBool());
-        QVERIFY(shutdownReply->value(QStringLiteral("clean")).toBool());
+        QVERIFY(jsonqt::boolField(*shutdownReply, "ok"));
+        QVERIFY(jsonqt::boolField(*shutdownReply, "drained"));
+        QVERIFY(jsonqt::boolField(*shutdownReply, "clean"));
         if (fx.process.state() != QProcess::NotRunning) {
             QVERIFY(fx.process.waitForFinished(10000));
         }
@@ -388,8 +392,11 @@ private slots:
         optsB.accessTier = muzaiten::AccessTier::Interactive;
         RuntimeIpcClient clientB(optsB);
 
-        QVector<QJsonObject> eventsB;
-        clientB.eventReceived.connect([&](const QJsonObject &ev) {
+        using muzaiten::native::Json;
+        namespace jsonqt = muzaiten::jsonqt;
+
+        QVector<Json> eventsB;
+        clientB.eventReceived.connect([&](const Json &ev) {
             eventsB.append(ev);
         });
 
@@ -398,26 +405,26 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(clientA.isReady() && clientB.isReady(), 5000);
 
         // Non-admin tier must be refused on runtime-shutdown.
-        std::optional<QJsonObject> refusedShutdown;
-        QVERIFY(clientA.requestRuntimeShutdown(false, [&](const QJsonObject &r) { refusedShutdown = r; }));
+        std::optional<Json> refusedShutdown;
+        QVERIFY(clientA.requestRuntimeShutdown(false, [&](const Json &r) { refusedShutdown.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(refusedShutdown.has_value(), 5000);
-        QCOMPARE(refusedShutdown->value(QStringLiteral("ok")).toBool(true), false);
-        QCOMPARE(refusedShutdown->value(QStringLiteral("code")).toString(), QStringLiteral("unauthorized-tier"));
+        QCOMPARE(jsonqt::boolField(*refusedShutdown, "ok", true), false);
+        QCOMPARE(jsonqt::qstr(*refusedShutdown, "code"), QStringLiteral("unauthorized-tier"));
 
         // Seed base track, then clientA appends AlphaSong and clientB appends BetaSong.
-        const auto addA = waitCommand(clientA, QStringLiteral("queue-append"), {{QStringLiteral("tracks"), QJsonArray{
-            QJsonObject{{QStringLiteral("path"), wav}, {QStringLiteral("title"), QStringLiteral("AlphaSong")}, {QStringLiteral("duration_ms"), 3000}}
-        }}});
-        QVERIFY(addA && addA->value(QStringLiteral("ok")).toBool());
+        const auto addA = waitCommand(clientA, QStringLiteral("queue-append"), Json{{"tracks", Json::array({
+            Json{{"path", jsonqt::jstr(wav)}, {"title", "AlphaSong"}, {"duration_ms", 3000}}
+        })}});
+        QVERIFY(addA && jsonqt::boolField(*addA, "ok"));
 
-        const auto addB = waitCommand(clientB, QStringLiteral("queue-append"), {{QStringLiteral("tracks"), QJsonArray{
-            QJsonObject{{QStringLiteral("path"), wav}, {QStringLiteral("title"), QStringLiteral("BetaSong")}, {QStringLiteral("duration_ms"), 3000}}
-        }}});
-        QVERIFY(addB && addB->value(QStringLiteral("ok")).toBool());
+        const auto addB = waitCommand(clientB, QStringLiteral("queue-append"), Json{{"tracks", Json::array({
+            Json{{"path", jsonqt::jstr(wav)}, {"title", "BetaSong"}, {"duration_ms", 3000}}
+        })}});
+        QVERIFY(addB && jsonqt::boolField(*addB, "ok"));
 
-        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(eventsB, [](const QJsonObject &ev) {
-            return ev.value(QStringLiteral("type")).toString() == QLatin1String("delta")
-                && ev.value(QStringLiteral("actor_id")).toString() == QLatin1String("actor-alpha");
+        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(eventsB, [](const Json &ev) {
+            return jsonqt::qstr(ev, "type") == QLatin1String("delta")
+                && jsonqt::qstr(ev, "actor_id") == QLatin1String("actor-alpha");
         }), 5000);
 
         // Disconnect clientA completely, then reconnect preserving persistent (client_id, actor_id).
@@ -437,25 +444,25 @@ private slots:
 
         // Reconnected clientA undoes ONLY its own edit (AlphaSong), leaving BetaSong intact (I12).
         const auto undoA = waitCommand(clientA, QStringLiteral("queue-undo"));
-        QVERIFY(undoA && undoA->value(QStringLiteral("ok")).toBool());
-        QVERIFY(undoA->value(QStringLiteral("applied")).toBool());
+        QVERIFY(undoA && jsonqt::boolField(*undoA, "ok"));
+        QVERIFY(jsonqt::boolField(*undoA, "applied"));
 
-        std::optional<QJsonObject> afterUndoA;
-        QVERIFY(clientB.requestQueueSlice(0, 50, false, [&](const QJsonObject &r) { afterUndoA = r; }));
+        std::optional<Json> afterUndoA;
+        QVERIFY(clientB.requestQueueSlice(0, 50, false, [&](const Json &r) { afterUndoA.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(afterUndoA.has_value(), 5000);
-        const QJsonArray remainingA = afterUndoA->value(QStringLiteral("tracks")).toArray();
-        QCOMPARE(remainingA.size(), 1);
-        QCOMPARE(remainingA.first().toObject().value(QStringLiteral("title")).toString(), QStringLiteral("BetaSong"));
+        const Json remainingA = jsonqt::fieldArray(*afterUndoA, "tracks");
+        QCOMPARE(static_cast<int>(remainingA.size()), 1);
+        QCOMPARE(jsonqt::qstr(remainingA.front(), "title"), QStringLiteral("BetaSong"));
 
         // clientB undoes its own edit (BetaSong).
         const auto undoB = waitCommand(clientB, QStringLiteral("queue-undo"));
-        QVERIFY(undoB && undoB->value(QStringLiteral("ok")).toBool());
-        QVERIFY(undoB->value(QStringLiteral("applied")).toBool());
+        QVERIFY(undoB && jsonqt::boolField(*undoB, "ok"));
+        QVERIFY(jsonqt::boolField(*undoB, "applied"));
 
-        std::optional<QJsonObject> afterUndoB;
-        QVERIFY(clientA.requestQueueSlice(0, 50, false, [&](const QJsonObject &r) { afterUndoB = r; }));
+        std::optional<Json> afterUndoB;
+        QVERIFY(clientA.requestQueueSlice(0, 50, false, [&](const Json &r) { afterUndoB.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(afterUndoB.has_value(), 5000);
-        QCOMPARE(afterUndoB->value(QStringLiteral("total_count")).toInt(), 0);
+        QCOMPARE(jsonqt::intField(*afterUndoB, "total_count"), 0);
     }
 
     void rebaseRequiredTriggersAutomaticSlicedSyncRecovery()
@@ -492,38 +499,41 @@ private slots:
         slowClient.connectToRuntime(fx.stateDir);
         QTRY_VERIFY_WITH_TIMEOUT(writer.isReady() && slowClient.isReady(), 5000);
 
+        using muzaiten::native::Json;
+        namespace jsonqt = muzaiten::jsonqt;
+
         // Seed 40 queue rows so the automatic rebase sync returns a 15-row slice.
-        QJsonArray rows;
+        Json rows = Json::array();
         for (int i = 0; i < 40; ++i) {
-            rows.append(QJsonObject{
-                {QStringLiteral("path"), wav},
-                {QStringLiteral("title"), QStringLiteral("Rebase-%1").arg(i, 2, 10, QLatin1Char('0'))},
-                {QStringLiteral("duration_ms"), 2000},
+            rows.push_back(Json{
+                {"path", jsonqt::jstr(wav)},
+                {"title", jsonqt::jstr(QStringLiteral("Rebase-%1").arg(i, 2, 10, QLatin1Char('0')))},
+                {"duration_ms", 2000},
             });
         }
-        const auto seeded = waitCommand(writer, QStringLiteral("queue-append"), {{QStringLiteral("tracks"), rows}});
-        QVERIFY(seeded && seeded->value(QStringLiteral("ok")).toBool());
+        const auto seeded = waitCommand(writer, QStringLiteral("queue-append"), Json{{"tracks", rows}});
+        QVERIFY(seeded && jsonqt::boolField(*seeded, "ok"));
 
         int rebaseReqCount = 0;
         slowClient.rebaseRequired.connect([&](quint64, quint64, quint64) { ++rebaseReqCount; });
-        std::optional<QJsonObject> rebasedSync;
-        slowClient.rebased.connect([&](const QJsonObject &reply) {
-            rebasedSync = reply;
+        std::optional<Json> rebasedSync;
+        slowClient.rebased.connect([&](const Json &reply) {
+            rebasedSync.emplace(reply);
         });
 
         // Drive enough mutations without acks to exceed the server's configured max_delta_backlog.
         const auto diag = waitCommand(writer, QStringLiteral("ipc-diagnostics"));
-        QVERIFY(diag && diag->value(QStringLiteral("ok")).toBool());
-        const int maxBacklog = diag->value(QStringLiteral("ipc")).toObject()
-            .value(QStringLiteral("limits")).toObject()
-            .value(QStringLiteral("max_delta_backlog")).toInt(64);
+        QVERIFY(diag && jsonqt::boolField(*diag, "ok"));
+        const int maxBacklog = jsonqt::intField(
+            jsonqt::fieldObject(jsonqt::fieldObject(*diag, "ipc"), "limits"),
+            "max_delta_backlog", 64);
         const int mutationBurst = std::max(45, maxBacklog);
         int completedWrites = 0;
         for (int i = 0; i < mutationBurst; ++i) {
             QVERIFY(writer.sendCommand(QStringLiteral("volume"),
-                                       {{QStringLiteral("percent"), 20 + (i % 60)}},
-                                       [&](const QJsonObject &r) {
-                                           if (r.value(QStringLiteral("ok")).toBool()) {
+                                       Json{{"percent", 20 + (i % 60)}},
+                                       [&](const Json &r) {
+                                           if (jsonqt::boolField(r, "ok")) {
                                                ++completedWrites;
                                            }
                                        }));
@@ -533,26 +543,26 @@ private slots:
         // Slow client must emit rebaseRequired AND automatically recover via sliced sync.
         QTRY_VERIFY_WITH_TIMEOUT(rebaseReqCount >= 1, 10000);
         QTRY_VERIFY_WITH_TIMEOUT(rebasedSync.has_value(), 10000);
-        QVERIFY(rebasedSync->value(QStringLiteral("ok")).toBool());
-        QVERIFY(rebasedSync->value(QStringLiteral("rebased")).toBool());
-        QCOMPARE(rebasedSync->value(QStringLiteral("rebase_required")).toBool(true), false);
-        QVERIFY(rebasedSync->value(QStringLiteral("dropped_deltas")).toInteger(0) >= 1);
-        QVERIFY(rebasedSync->value(QStringLiteral("sliced")).toBool());
-        QCOMPARE(rebasedSync->value(QStringLiteral("total_count")).toInt(), 40);
-        QCOMPARE(rebasedSync->value(QStringLiteral("limit")).toInt(), 15);
-        QCOMPARE(rebasedSync->value(QStringLiteral("tracks")).toArray().size(), 15);
+        QVERIFY(jsonqt::boolField(*rebasedSync, "ok"));
+        QVERIFY(jsonqt::boolField(*rebasedSync, "rebased"));
+        QCOMPARE(jsonqt::boolField(*rebasedSync, "rebase_required", true), false);
+        QVERIFY(jsonqt::int64Field(*rebasedSync, "dropped_deltas", 0) >= 1);
+        QVERIFY(jsonqt::boolField(*rebasedSync, "sliced"));
+        QCOMPARE(jsonqt::intField(*rebasedSync, "total_count"), 40);
+        QCOMPARE(jsonqt::intField(*rebasedSync, "limit"), 15);
+        QCOMPARE(static_cast<int>(jsonqt::fieldArray(*rebasedSync, "tracks").size()), 15);
 
         // Confirm live events resume flowing cleanly after automatic rebase recovery.
-        QVector<QJsonObject> postRebaseEvents;
-        slowClient.eventReceived.connect([&](const QJsonObject &ev) {
+        QVector<Json> postRebaseEvents;
+        slowClient.eventReceived.connect([&](const Json &ev) {
             postRebaseEvents.append(ev);
         });
-        const auto postMut = waitCommand(writer, QStringLiteral("volume"), {{QStringLiteral("percent"), 77}});
-        QVERIFY(postMut && postMut->value(QStringLiteral("ok")).toBool());
-        const quint64 targetWm = static_cast<quint64>(postMut->value(QStringLiteral("effect_watermark")).toInteger(0));
-        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(postRebaseEvents, [targetWm](const QJsonObject &ev) {
-            return ev.value(QStringLiteral("type")).toString() == QLatin1String("delta")
-                && static_cast<quint64>(ev.value(QStringLiteral("revision")).toInteger(0)) >= targetWm;
+        const auto postMut = waitCommand(writer, QStringLiteral("volume"), Json{{"percent", 77}});
+        QVERIFY(postMut && jsonqt::boolField(*postMut, "ok"));
+        const quint64 targetWm = static_cast<quint64>(jsonqt::int64Field(*postMut, "effect_watermark", 0));
+        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(postRebaseEvents, [targetWm](const Json &ev) {
+            return jsonqt::qstr(ev, "type") == QLatin1String("delta")
+                && static_cast<quint64>(jsonqt::int64Field(ev, "revision", 0)) >= targetWm;
         }), 5000);
     }
 
@@ -601,25 +611,26 @@ private slots:
         client.connectToRuntime(fx.stateDir);
         QTRY_VERIFY_WITH_TIMEOUT(client.isReady(), 5000);
 
-        const auto playRep = waitCommand(client, QStringLiteral("play-file"), {{QStringLiteral("path"), wav}});
-        QVERIFY(playRep && playRep->value(QStringLiteral("ok")).toBool());
+        const auto playRep = waitCommand(client, QStringLiteral("play-file"),
+                                         muzaiten::native::Json{{"path", muzaiten::jsonqt::jstr(wav)}});
+        QVERIFY(playRep && muzaiten::jsonqt::boolField(*playRep, "ok"));
 
         bool playing = false;
-        QJsonObject lastStatus;
+        muzaiten::native::Json lastStatus = muzaiten::native::Json::object();
         for (int attempt = 0; attempt < 80; ++attempt) {
-            const auto st = waitCommand(client, QStringLiteral("status"), {}, 2000);
+            const auto st = waitCommand(client, QStringLiteral("status"), muzaiten::native::Json::object(), 2000);
             if (st) {
                 lastStatus = *st;
-                if (st->value(QStringLiteral("ok")).toBool()
-                    && st->value(QStringLiteral("playback")).toObject()
-                           .value(QStringLiteral("state")).toString() == QLatin1String("playing")) {
+                if (muzaiten::jsonqt::boolField(*st, "ok")
+                    && muzaiten::jsonqt::qstr(muzaiten::jsonqt::fieldObject(*st, "playback"), "state")
+                           == QLatin1String("playing")) {
                     playing = true;
                     break;
                 }
             }
             QTest::qWait(50);
         }
-        QVERIFY2(playing, qPrintable(QString::fromUtf8(QJsonDocument(lastStatus).toJson(QJsonDocument::Compact))));
+        QVERIFY2(playing, qPrintable(muzaiten::jsonqt::toJsonQString(lastStatus)));
     }
 
     void repeatShuffleAndHeadlessRaiseSemantics()
@@ -640,56 +651,55 @@ private slots:
         admin.connectToRuntime(fx.stateDir);
         QTRY_VERIFY_WITH_TIMEOUT(admin.isReady(), 5000);
 
-        QVector<QJsonObject> events;
-        admin.eventReceived.connect([&](const QJsonObject &ev) {
+        using muzaiten::native::Json;
+        namespace jsonqt = muzaiten::jsonqt;
+
+        QVector<Json> events;
+        admin.eventReceived.connect([&](const Json &ev) {
             events.append(ev);
         });
 
         // 1. Headless raise returns coded error headless-runtime instead of pretending a window was raised.
         const auto raiseRep = waitCommand(admin, QStringLiteral("raise"));
         QVERIFY(raiseRep.has_value());
-        QCOMPARE(raiseRep->value(QStringLiteral("ok")).toBool(), false);
-        QCOMPARE(raiseRep->value(QStringLiteral("code")).toString(), QStringLiteral("headless-runtime"));
+        QCOMPARE(jsonqt::boolField(*raiseRep, "ok"), false);
+        QCOMPARE(jsonqt::qstr(*raiseRep, "code"), QStringLiteral("headless-runtime"));
 
         // 2. Valid repeat and shuffle modes update status and publish playback deltas.
         for (const QString &mode : {QStringLiteral("one"), QStringLiteral("all"), QStringLiteral("off")}) {
-            std::optional<QJsonObject> rep;
-            QVERIFY(admin.setRepeatMode(mode, [&](const QJsonObject &r) { rep = r; }));
+            std::optional<Json> rep;
+            QVERIFY(admin.setRepeatMode(mode, [&](const Json &r) { rep.emplace(r); }));
             QTRY_VERIFY_WITH_TIMEOUT(rep.has_value(), 5000);
-            QVERIFY(rep->value(QStringLiteral("ok")).toBool());
-            QCOMPARE(rep->value(QStringLiteral("status")).toObject()
-                         .value(QStringLiteral("playback")).toObject()
-                         .value(QStringLiteral("repeat")).toString(),
+            QVERIFY(jsonqt::boolField(*rep, "ok"));
+            QCOMPARE(jsonqt::qstr(jsonqt::fieldObject(jsonqt::fieldObject(*rep, "status"), "playback"), "repeat"),
                      mode);
         }
         for (const QString &mode : {QStringLiteral("queue"), QStringLiteral("library"), QStringLiteral("radio"), QStringLiteral("off")}) {
-            std::optional<QJsonObject> rep;
-            QVERIFY(admin.setShuffleMode(mode, [&](const QJsonObject &r) { rep = r; }));
+            std::optional<Json> rep;
+            QVERIFY(admin.setShuffleMode(mode, [&](const Json &r) { rep.emplace(r); }));
             QTRY_VERIFY_WITH_TIMEOUT(rep.has_value(), 5000);
-            QVERIFY(rep->value(QStringLiteral("ok")).toBool());
-            QCOMPARE(rep->value(QStringLiteral("status")).toObject()
-                         .value(QStringLiteral("playback")).toObject()
-                         .value(QStringLiteral("shuffle")).toString(),
+            QVERIFY(jsonqt::boolField(*rep, "ok"));
+            QCOMPARE(jsonqt::qstr(jsonqt::fieldObject(jsonqt::fieldObject(*rep, "status"), "playback"), "shuffle"),
                      mode);
         }
-        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(events, [](const QJsonObject &ev) {
-            return ev.value(QStringLiteral("type")).toString() == QLatin1String("delta")
-                && ev.value(QStringLiteral("domain")).toString() == QLatin1String("playback");
+        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(events, [](const Json &ev) {
+            return jsonqt::qstr(ev, "type") == QLatin1String("delta")
+                && jsonqt::qstr(ev, "domain") == QLatin1String("playback");
         }), 5000);
 
         // 3. Invalid repeat and shuffle modes fail with coded error invalid-mode.
         {
-            std::optional<QJsonObject> badRepeat;
-            QVERIFY(admin.setRepeatMode(QStringLiteral("bogus"), [&](const QJsonObject &r) { badRepeat = r; }));
+            std::optional<Json> badRepeat;
+            QVERIFY(admin.setRepeatMode(QStringLiteral("bogus"), [&](const Json &r) { badRepeat.emplace(r); }));
             QTRY_VERIFY_WITH_TIMEOUT(badRepeat.has_value(), 5000);
-            QCOMPARE(badRepeat->value(QStringLiteral("ok")).toBool(), false);
-            QCOMPARE(badRepeat->value(QStringLiteral("code")).toString(), QStringLiteral("invalid-mode"));
+            QCOMPARE(jsonqt::boolField(*badRepeat, "ok"), false);
+            QCOMPARE(jsonqt::qstr(*badRepeat, "code"), QStringLiteral("invalid-mode"));
 
-            std::optional<QJsonObject> badShuffle;
-            QVERIFY(admin.setShuffleMode(QStringLiteral("bogus"), [&](const QJsonObject &r) { badShuffle = r; }));
+            std::optional<Json> badShuffle;
+            QVERIFY(admin.setShuffleMode(QStringLiteral("bogus"), [&](const Json &r) { badShuffle.emplace(r); }));
             QTRY_VERIFY_WITH_TIMEOUT(badShuffle.has_value(), 5000);
-            QCOMPARE(badShuffle->value(QStringLiteral("ok")).toBool(), false);
-            QCOMPARE(badShuffle->value(QStringLiteral("code")).toString(), QStringLiteral("invalid-mode"));
+            QCOMPARE(jsonqt::boolField(*badShuffle, "ok"), false);
+            QCOMPARE(jsonqt::qstr(*badShuffle, "code"), QStringLiteral("invalid-mode"));
         }
 
         // 4. Diagnostic-tier client is denied repeat and shuffle writes.
@@ -701,17 +711,17 @@ private slots:
         diag.connectToRuntime(fx.stateDir);
         QTRY_VERIFY_WITH_TIMEOUT(diag.isReady(), 5000);
 
-        std::optional<QJsonObject> deniedRepeat;
-        QVERIFY(diag.setRepeatMode(QStringLiteral("one"), [&](const QJsonObject &r) { deniedRepeat = r; }));
+        std::optional<Json> deniedRepeat;
+        QVERIFY(diag.setRepeatMode(QStringLiteral("one"), [&](const Json &r) { deniedRepeat.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(deniedRepeat.has_value(), 5000);
-        QCOMPARE(deniedRepeat->value(QStringLiteral("ok")).toBool(), false);
-        QCOMPARE(deniedRepeat->value(QStringLiteral("code")).toString(), QStringLiteral("unauthorized-tier"));
+        QCOMPARE(jsonqt::boolField(*deniedRepeat, "ok"), false);
+        QCOMPARE(jsonqt::qstr(*deniedRepeat, "code"), QStringLiteral("unauthorized-tier"));
 
-        std::optional<QJsonObject> deniedShuffle;
-        QVERIFY(diag.setShuffleMode(QStringLiteral("queue"), [&](const QJsonObject &r) { deniedShuffle = r; }));
+        std::optional<Json> deniedShuffle;
+        QVERIFY(diag.setShuffleMode(QStringLiteral("queue"), [&](const Json &r) { deniedShuffle.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(deniedShuffle.has_value(), 5000);
-        QCOMPARE(deniedShuffle->value(QStringLiteral("ok")).toBool(), false);
-        QCOMPARE(deniedShuffle->value(QStringLiteral("code")).toString(), QStringLiteral("unauthorized-tier"));
+        QCOMPARE(jsonqt::boolField(*deniedShuffle, "ok"), false);
+        QCOMPARE(jsonqt::qstr(*deniedShuffle, "code"), QStringLiteral("unauthorized-tier"));
     }
 };
 

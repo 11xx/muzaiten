@@ -10,12 +10,9 @@
 #include <memory>
 #include <set>
 
-class QJsonObject;
-
 namespace muzaiten::domain::detail {
 
 native::Json checkpointEventBodyJson(const native::Json &source);
-QJsonObject checkpointEventBody(const QJsonObject &source);
 
 inline constexpr auto checkpointListenerMember = "org.muzaiten.recovery-listener.v1";
 inline constexpr auto checkpointArchiveManifestKind = "org.muzaiten.recovery-section-archive/1";

@@ -9,7 +9,6 @@
 #include "native/SqliteDb.h"
 #include "native/Utf8.h"
 
-#include <QJsonDocument>
 #include <QSet>
 
 #include <array>
@@ -524,7 +523,7 @@ QString contentsDescription()
                           "No taste, history, paths, filenames, ratings, timestamps or embeddings.");
 }
 
-QJsonObject run(QStringList arguments)
+muzaiten::native::Json run(QStringList arguments)
 {
     if (arguments.size() < 2) {
         fail(2, QStringLiteral("pack requires export|import FILE [--features PATH] [--dry-run] [--replace] [--json]."));
@@ -721,7 +720,7 @@ QJsonObject run(QStringList arguments)
             writeStdoutLine(destLine);
         }
     }
-    return QJsonDocument::fromJson(QByteArray(reportJson.data(), static_cast<qsizetype>(reportJson.size()))).object();
+    return report;
 }
 
 } // namespace FeaturesPack

@@ -1,11 +1,14 @@
 #include "domain/CheckpointSurvivorJson.h"
 
 #include <QByteArray>
-#include <QJsonArray>
 #include <QString>
+
+#include <string>
 
 namespace muzaiten::domain {
 namespace {
+
+using native::Json;
 
 const char *storeName(SurvivorStoreKind kind)
 {
@@ -90,184 +93,178 @@ const char *uncertaintyName(SurvivorUncertaintyKind kind)
     return "unknown";
 }
 
-QJsonObject segmentJson(const musicdata::BundleRecoveryPoint &segment)
+Json segmentJson(const musicdata::BundleRecoveryPoint &segment)
 {
     const QByteArray digest(reinterpret_cast<const char *>(segment.digest.data()),
         static_cast<qsizetype>(segment.digest.size()));
     return {
-        {QStringLiteral("generation"), QString::fromStdString(segment.generation)},
-        {QStringLiteral("sha256"), QString::fromLatin1(digest.toHex())},
+        {"generation", segment.generation},
+        {"sha256", digest.toHex().toStdString()},
     };
 }
 
-QJsonArray segmentsJson(const std::vector<musicdata::BundleRecoveryPoint> &segments)
+Json segmentsJson(const std::vector<musicdata::BundleRecoveryPoint> &segments)
 {
-    QJsonArray out;
-    for (const auto &seg : segments) out.append(segmentJson(seg));
+    Json out = Json::array();
+    for (const auto &seg : segments) out.push_back(segmentJson(seg));
     return out;
 }
 
-QJsonObject cutJson(const CheckpointRecoveryPoint &point)
+Json cutJson(const CheckpointRecoveryPoint &point)
 {
     const auto &m = point.manifest;
     constexpr const char *kinds[]{"current", "retained", "prefix"};
-    QJsonObject output{
-        {QStringLiteral("installation"), QString::fromStdString(m.lineage.installation)},
-        {QStringLiteral("core_origin"), QString::fromStdString(m.lineage.coreOrigin)},
-        {QStringLiteral("history_origin"), QString::fromStdString(m.lineage.historyOrigin)},
-        {QStringLiteral("local_listener"), m.localListener.empty()
-            ? QJsonValue::Null : QJsonValue(QString::fromStdString(m.localListener))},
-        {QStringLiteral("core_frontier"), QString::number(m.cut.coreFrontier)},
-        {QStringLiteral("history_frontier"), QString::number(m.cut.historyFrontier)},
-        {QStringLiteral("pair_frontier"), QString::number(m.cut.applied)},
-        {QStringLiteral("captured_at_ms"), static_cast<qint64>(m.capturedAtMs)},
-        {QStringLiteral("completed_at_ms"), point.kind == CheckpointPointKind::Prefix
-            ? QJsonValue::Null : QJsonValue(static_cast<qint64>(m.completedAtMs))},
-        {QStringLiteral("kind"), QString::fromLatin1(kinds[static_cast<int>(point.kind)])},
-        {QStringLiteral("segments"), segmentsJson(m.segments)},
-        {QStringLiteral("tip"), m.segments.empty() ? QJsonValue::Null : QJsonValue(segmentJson(m.segments.back()))},
-        {QStringLiteral("unrecovered_suffix"), point.suffixThrough
-            ? QJsonValue(segmentsJson(point.unrecoveredSuffix)) : QJsonValue::Null},
-        {QStringLiteral("suffix_through"), point.suffixThrough
-            ? QJsonValue(segmentJson(*point.suffixThrough)) : QJsonValue::Null},
+    Json output{
+        {"installation", m.lineage.installation},
+        {"core_origin", m.lineage.coreOrigin},
+        {"history_origin", m.lineage.historyOrigin},
+        {"local_listener", m.localListener.empty() ? Json(nullptr) : Json(m.localListener)},
+        {"core_frontier", std::to_string(m.cut.coreFrontier)},
+        {"history_frontier", std::to_string(m.cut.historyFrontier)},
+        {"pair_frontier", std::to_string(m.cut.applied)},
+        {"captured_at_ms", static_cast<std::int64_t>(m.capturedAtMs)},
+        {"completed_at_ms", point.kind == CheckpointPointKind::Prefix
+            ? Json(nullptr) : Json(static_cast<std::int64_t>(m.completedAtMs))},
+        {"kind", kinds[static_cast<int>(point.kind)]},
+        {"segments", segmentsJson(m.segments)},
+        {"tip", m.segments.empty() ? Json(nullptr) : segmentJson(m.segments.back())},
+        {"unrecovered_suffix", point.suffixThrough
+            ? segmentsJson(point.unrecoveredSuffix) : Json(nullptr)},
+        {"suffix_through", point.suffixThrough
+            ? segmentJson(*point.suffixThrough) : Json(nullptr)},
     };
     return output;
 }
 
 } // namespace
 
-QJsonObject checkpointSurvivorReportJson(const SurvivorInspectionReport &r)
+native::Json checkpointSurvivorReportJson(const SurvivorInspectionReport &r)
 {
-    const QJsonObject survivor{
-        {QStringLiteral("store"), QString::fromLatin1(storeName(r.survivor.store))},
-        {QStringLiteral("installation"), QString::fromStdString(r.survivor.installation)},
-        {QStringLiteral("local_listener"), QString::fromStdString(r.survivor.localListener)},
-        {QStringLiteral("core_origin"), QString::fromStdString(r.survivor.coreOrigin)},
-        {QStringLiteral("history_origin"), r.survivor.historyOrigin
-            ? QJsonValue(QString::fromStdString(*r.survivor.historyOrigin)) : QJsonValue::Null},
-        {QStringLiteral("frontier"), QString::number(r.survivor.frontier)},
-        {QStringLiteral("schema_version"), r.survivor.schemaVersion},
+    const Json survivor{
+        {"store", storeName(r.survivor.store)},
+        {"installation", r.survivor.installation},
+        {"local_listener", r.survivor.localListener},
+        {"core_origin", r.survivor.coreOrigin},
+        {"history_origin", r.survivor.historyOrigin ? Json(*r.survivor.historyOrigin) : Json(nullptr)},
+        {"frontier", std::to_string(r.survivor.frontier)},
+        {"schema_version", r.survivor.schemaVersion},
     };
 
     // Private acknowledgement tokens stay out of serialized output.
-    QJsonObject witness{
-        {QStringLiteral("status"), QString::fromLatin1(witnessName(r.witness.status))},
-        {QStringLiteral("file_present"), r.witness.filePresent},
-        {QStringLiteral("committed_stamp_serial"), static_cast<qint64>(r.witness.committedStampSerial)},
-        {QStringLiteral("acknowledged_serial"), r.witness.acknowledgedSerial
-            ? QJsonValue(static_cast<qint64>(*r.witness.acknowledgedSerial)) : QJsonValue::Null},
-        {QStringLiteral("detail"), QString::fromStdString(r.witness.detail)},
+    Json witness{
+        {"status", witnessName(r.witness.status)},
+        {"file_present", r.witness.filePresent},
+        {"committed_stamp_serial", static_cast<std::int64_t>(r.witness.committedStampSerial)},
+        {"acknowledged_serial", r.witness.acknowledgedSerial
+            ? Json(static_cast<std::int64_t>(*r.witness.acknowledgedSerial)) : Json(nullptr)},
+        {"detail", r.witness.detail},
     };
     if (r.witness.peerPin) {
-        witness.insert(QStringLiteral("peer_pin"), QJsonObject{
-            {QStringLiteral("origin"), QString::fromStdString(r.witness.peerPin->origin)},
-            {QStringLiteral("serial"), static_cast<qint64>(r.witness.peerPin->serial)},
-        });
+        witness["peer_pin"] = Json{
+            {"origin", r.witness.peerPin->origin},
+            {"serial", static_cast<std::int64_t>(r.witness.peerPin->serial)},
+        };
     }
 
-    const QJsonObject wal{
-        {QStringLiteral("wal_present"), r.wal.walPresent},
-        {QStringLiteral("wal_bytes"), static_cast<qint64>(r.wal.walBytes)},
-        {QStringLiteral("shm_present"), r.wal.shmPresent},
-        {QStringLiteral("journal_present"), r.wal.journalPresent},
-        {QStringLiteral("journal_bytes"), static_cast<qint64>(r.wal.journalBytes)},
-        {QStringLiteral("committed_wal_frames"), static_cast<qint64>(r.wal.committedWalFrames)},
-        {QStringLiteral("committed_wal_transactions"), static_cast<qint64>(r.wal.committedWalTransactions)},
-        {QStringLiteral("uncommitted_wal_tail"), r.wal.uncommittedWalTail},
-        {QStringLiteral("hot_journal_rolled_back"), r.wal.hotJournalRolledBack},
+    const Json wal{
+        {"wal_present", r.wal.walPresent},
+        {"wal_bytes", static_cast<std::int64_t>(r.wal.walBytes)},
+        {"shm_present", r.wal.shmPresent},
+        {"journal_present", r.wal.journalPresent},
+        {"journal_bytes", static_cast<std::int64_t>(r.wal.journalBytes)},
+        {"committed_wal_frames", static_cast<std::int64_t>(r.wal.committedWalFrames)},
+        {"committed_wal_transactions", static_cast<std::int64_t>(r.wal.committedWalTransactions)},
+        {"uncommitted_wal_tail", r.wal.uncommittedWalTail},
+        {"hot_journal_rolled_back", r.wal.hotJournalRolledBack},
     };
 
-    const QJsonObject pair{
-        {QStringLiteral("admitted"), r.pair.admitted
-            ? QJsonValue(static_cast<qint64>(*r.pair.admitted)) : QJsonValue::Null},
-        {QStringLiteral("settled"), r.pair.settled
-            ? QJsonValue(static_cast<qint64>(*r.pair.settled)) : QJsonValue::Null},
-        {QStringLiteral("quarantined"), r.pair.quarantined
-            ? QJsonValue(static_cast<qint64>(*r.pair.quarantined)) : QJsonValue::Null},
-        {QStringLiteral("applied"), r.pair.applied
-            ? QJsonValue(static_cast<qint64>(*r.pair.applied)) : QJsonValue::Null},
-        {QStringLiteral("max_receipt_core_frontier"), r.pair.maxReceiptCoreFrontier
-            ? QJsonValue(static_cast<qint64>(*r.pair.maxReceiptCoreFrontier)) : QJsonValue::Null},
-        {QStringLiteral("receipt_quarantined"), r.pair.receiptQuarantined
-            ? QJsonValue(static_cast<qint64>(*r.pair.receiptQuarantined)) : QJsonValue::Null},
-        {QStringLiteral("receipt_sequence_broken"), r.pair.receiptSequenceBroken},
-        {QStringLiteral("counts_dirty"), r.pair.countsDirty},
+    const Json pair{
+        {"admitted", r.pair.admitted ? Json(static_cast<std::int64_t>(*r.pair.admitted)) : Json(nullptr)},
+        {"settled", r.pair.settled ? Json(static_cast<std::int64_t>(*r.pair.settled)) : Json(nullptr)},
+        {"quarantined", r.pair.quarantined ? Json(static_cast<std::int64_t>(*r.pair.quarantined)) : Json(nullptr)},
+        {"applied", r.pair.applied ? Json(static_cast<std::int64_t>(*r.pair.applied)) : Json(nullptr)},
+        {"max_receipt_core_frontier", r.pair.maxReceiptCoreFrontier
+            ? Json(static_cast<std::int64_t>(*r.pair.maxReceiptCoreFrontier)) : Json(nullptr)},
+        {"receipt_quarantined", r.pair.receiptQuarantined
+            ? Json(static_cast<std::int64_t>(*r.pair.receiptQuarantined)) : Json(nullptr)},
+        {"receipt_sequence_broken", r.pair.receiptSequenceBroken},
+        {"counts_dirty", r.pair.countsDirty},
     };
 
     // Raw client commands and request payloads stay out of serialized output.
-    QJsonArray pendingEvents;
+    Json pendingEvents = Json::array();
     for (const auto &ev : r.inFlight.pendingPairEvents) {
-        QJsonArray listens;
-        for (const auto &id : ev.pendingListenIds) listens.append(QString::fromStdString(id));
-        pendingEvents.append(QJsonObject{
-            {QStringLiteral("sequence"), static_cast<qint64>(ev.sequence)},
-            {QStringLiteral("core_frontier"), static_cast<qint64>(ev.coreFrontier)},
-            {QStringLiteral("has_mixed_observation"), ev.hasMixedObservation},
-            {QStringLiteral("pending_history_records"), static_cast<qint64>(ev.pendingHistoryRecords)},
-            {QStringLiteral("pending_listen_count"), static_cast<qint64>(ev.pendingListenCount)},
-            {QStringLiteral("pending_listen_ids_truncated"), ev.pendingListenIdsTruncated},
-            {QStringLiteral("pending_listen_ids"), listens},
+        Json listens = Json::array();
+        for (const auto &id : ev.pendingListenIds) listens.push_back(id);
+        pendingEvents.push_back(Json{
+            {"sequence", static_cast<std::int64_t>(ev.sequence)},
+            {"core_frontier", static_cast<std::int64_t>(ev.coreFrontier)},
+            {"has_mixed_observation", ev.hasMixedObservation},
+            {"pending_history_records", static_cast<std::int64_t>(ev.pendingHistoryRecords)},
+            {"pending_listen_count", static_cast<std::int64_t>(ev.pendingListenCount)},
+            {"pending_listen_ids_truncated", ev.pendingListenIdsTruncated},
+            {"pending_listen_ids", std::move(listens)},
         });
     }
-    const QJsonObject inFlight{
-        {QStringLiteral("pending_pair_event_count"), static_cast<qint64>(r.inFlight.pendingPairEventCount)},
-        {QStringLiteral("pending_pair_events_truncated"), r.inFlight.pendingPairEventsTruncated},
-        {QStringLiteral("max_pending_pair_events"), static_cast<qint64>(r.inFlight.maxPendingPairEvents)},
-        {QStringLiteral("max_pending_listens_per_event"), static_cast<qint64>(r.inFlight.maxPendingListensPerEvent)},
-        {QStringLiteral("pending_pair_events"), pendingEvents},
-        {QStringLiteral("unsettled_rating_publications"), static_cast<qint64>(r.inFlight.unsettledRatingPublications)},
-        {QStringLiteral("pending_delivery_associations"), static_cast<qint64>(r.inFlight.pendingDeliveryAssociations)},
+    const Json inFlight{
+        {"pending_pair_event_count", static_cast<std::int64_t>(r.inFlight.pendingPairEventCount)},
+        {"pending_pair_events_truncated", r.inFlight.pendingPairEventsTruncated},
+        {"max_pending_pair_events", static_cast<std::int64_t>(r.inFlight.maxPendingPairEvents)},
+        {"max_pending_listens_per_event", static_cast<std::int64_t>(r.inFlight.maxPendingListensPerEvent)},
+        {"pending_pair_events", std::move(pendingEvents)},
+        {"unsettled_rating_publications", static_cast<std::int64_t>(r.inFlight.unsettledRatingPublications)},
+        {"pending_delivery_associations", static_cast<std::int64_t>(r.inFlight.pendingDeliveryAssociations)},
     };
 
-    QJsonArray changes;
+    Json changes = Json::array();
     for (const auto &ch : r.changes) {
-        changes.append(QJsonObject{
-            {QStringLiteral("category"), QString::fromLatin1(categoryName(ch.category))},
-            {QStringLiteral("kind"), QString::fromLatin1(changeKindName(ch.kind))},
-            {QStringLiteral("record_type"), QString::fromStdString(ch.recordType)},
-            {QStringLiteral("id"), QString::fromStdString(ch.id)},
-            {QStringLiteral("detail"), QString::fromStdString(ch.detail)},
+        changes.push_back(Json{
+            {"category", categoryName(ch.category)},
+            {"kind", changeKindName(ch.kind)},
+            {"record_type", ch.recordType},
+            {"id", ch.id},
+            {"detail", ch.detail},
         });
     }
 
-    QJsonArray uncertainties;
+    Json uncertainties = Json::array();
     for (const auto &u : r.uncertainties) {
-        uncertainties.append(QJsonObject{
-            {QStringLiteral("kind"), QString::fromLatin1(uncertaintyName(u.kind))},
-            {QStringLiteral("detail"), QString::fromStdString(u.detail)},
+        uncertainties.push_back(Json{
+            {"kind", uncertaintyName(u.kind)},
+            {"detail", u.detail},
         });
     }
 
-    QJsonArray mismatches;
-    for (const auto &s : r.lineageMismatches) mismatches.append(QString::fromStdString(s));
-    QJsonArray divergences;
-    for (const auto &s : r.divergenceReasons) divergences.append(QString::fromStdString(s));
+    Json mismatches = Json::array();
+    for (const auto &s : r.lineageMismatches) mismatches.push_back(s);
+    Json divergences = Json::array();
+    for (const auto &s : r.divergenceReasons) divergences.push_back(s);
 
     return {
-        {QStringLiteral("survivor"), survivor},
-        {QStringLiteral("cut"), cutJson(r.cut)},
-        {QStringLiteral("relation"), QString::fromLatin1(relationName(r.relation))},
-        {QStringLiteral("lineage_mismatches"), mismatches},
-        {QStringLiteral("divergence_reasons"), divergences},
-        {QStringLiteral("splice_permitted"), r.splicePermitted},
-        {QStringLiteral("peer_file_present"), r.peerFilePresent},
-        {QStringLiteral("closed_working_copy_used"), r.closedWorkingCopyUsed},
-        {QStringLiteral("witness"), witness},
-        {QStringLiteral("wal"), wal},
-        {QStringLiteral("pair"), pair},
-        {QStringLiteral("in_flight"), inFlight},
-        {QStringLiteral("summary"), QJsonObject{
-            {QStringLiteral("added"), static_cast<qint64>(r.summary.added)},
-            {QStringLiteral("disclosed"), static_cast<qint64>(r.summary.disclosed)},
-            {QStringLiteral("changed"), static_cast<qint64>(r.summary.changed)},
-            {QStringLiteral("removed"), static_cast<qint64>(r.summary.removed)},
-            {QStringLiteral("missing_from_survivor"), static_cast<qint64>(r.summary.missingFromSurvivor)},
-            {QStringLiteral("older_in_survivor"), static_cast<qint64>(r.summary.olderInSurvivor)},
-            {QStringLiteral("truncated"), r.summary.truncated},
-            {QStringLiteral("max_reported_changes"), static_cast<qint64>(r.summary.maxReportedChanges)},
+        {"survivor", survivor},
+        {"cut", cutJson(r.cut)},
+        {"relation", relationName(r.relation)},
+        {"lineage_mismatches", std::move(mismatches)},
+        {"divergence_reasons", std::move(divergences)},
+        {"splice_permitted", r.splicePermitted},
+        {"peer_file_present", r.peerFilePresent},
+        {"closed_working_copy_used", r.closedWorkingCopyUsed},
+        {"witness", std::move(witness)},
+        {"wal", wal},
+        {"pair", pair},
+        {"in_flight", inFlight},
+        {"summary", Json{
+            {"added", static_cast<std::int64_t>(r.summary.added)},
+            {"disclosed", static_cast<std::int64_t>(r.summary.disclosed)},
+            {"changed", static_cast<std::int64_t>(r.summary.changed)},
+            {"removed", static_cast<std::int64_t>(r.summary.removed)},
+            {"missing_from_survivor", static_cast<std::int64_t>(r.summary.missingFromSurvivor)},
+            {"older_in_survivor", static_cast<std::int64_t>(r.summary.olderInSurvivor)},
+            {"truncated", r.summary.truncated},
+            {"max_reported_changes", static_cast<std::int64_t>(r.summary.maxReportedChanges)},
         }},
-        {QStringLiteral("changes"), changes},
-        {QStringLiteral("uncertainties"), uncertainties},
+        {"changes", std::move(changes)},
+        {"uncertainties", std::move(uncertainties)},
     };
 }
 

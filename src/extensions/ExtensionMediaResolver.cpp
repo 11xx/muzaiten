@@ -1,10 +1,9 @@
 #include "extensions/ExtensionMediaResolver.h"
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "native/NetAddr.h"
 #include "native/Url.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
 #include <chrono>
 #include <filesystem>
 #ifdef Q_OS_UNIX
@@ -92,33 +91,36 @@ bool confinedRegularLocalFile(const QString &localPath, const QStringList &allow
     return false;
 }
 
-std::optional<StreamRepresentation> parseRepresentation(const QJsonObject &handle)
+std::optional<StreamRepresentation> parseRepresentation(const muzaiten::native::Json &handle)
 {
+    namespace jsonqt = muzaiten::jsonqt;
+    using muzaiten::native::Json;
     StreamRepresentation representation;
-    const auto mode = handle.value(QStringLiteral("stream_mode"));
-    if (mode.isUndefined() || mode == QJsonValue(QStringLiteral("sequential"))) {
-        if (handle.contains(QStringLiteral("content_length")) || handle.contains(QStringLiteral("etag"))
-            || handle.contains(QStringLiteral("representation_id"))) return std::nullopt;
+    const Json *mode = muzaiten::native::findField(handle, "stream_mode");
+    if (mode == nullptr || (mode->is_string() && mode->get_ref<const std::string &>() == "sequential")) {
+        if (jsonqt::hasField(handle, "content_length") || jsonqt::hasField(handle, "etag")
+            || jsonqt::hasField(handle, "representation_id")) return std::nullopt;
         return representation;
     }
-    if (mode != QJsonValue(QStringLiteral("ranged"))) return std::nullopt;
+    if (!mode->is_string() || mode->get_ref<const std::string &>() != "ranged") return std::nullopt;
     qint64 length = 0;
-    if (!extensionPositiveInteger(handle.value(QStringLiteral("content_length")), length)) return std::nullopt;
-    const auto tag = handle.value(QStringLiteral("etag"));
-    const auto identity = handle.value(QStringLiteral("representation_id"));
-    if (tag.isUndefined() == identity.isUndefined()) return std::nullopt;
-    if (!tag.isUndefined()) {
-        if (!tag.isString()) return std::nullopt;
-        const QString value = tag.toString();
+    if (!extensionPositiveInteger(jsonqt::fieldValue(handle, "content_length"), length)) return std::nullopt;
+    const Json *tag = muzaiten::native::findField(handle, "etag");
+    const Json *identity = muzaiten::native::findField(handle, "representation_id");
+    if ((tag == nullptr) == (identity == nullptr)) return std::nullopt;
+    if (tag != nullptr) {
+        if (!tag->is_string()) return std::nullopt;
+        const QString value = jsonqt::qstrVal(*tag);
         if (value.toUtf8().size() > 256 || value.size() < 2 || !value.startsWith(QLatin1Char('"'))
             || !value.endsWith(QLatin1Char('"')) || value.contains(QChar::Null)
             || value.contains(QLatin1Char('\n')) || value.contains(QLatin1Char('\r')))
             return std::nullopt;
         representation.etag = value;
     } else {
-        if (!identity.isString()) return std::nullopt;
-        if (!isValidRepresentationIdentity(identity.toString())) return std::nullopt;
-        representation.identity = identity.toString();
+        if (!identity->is_string()) return std::nullopt;
+        const QString idStr = jsonqt::qstrVal(*identity);
+        if (!isValidRepresentationIdentity(idStr)) return std::nullopt;
+        representation.identity = idStr;
     }
     representation.mode = StreamRepresentation::Mode::Ranged;
     representation.contentLength = length;
@@ -132,20 +134,20 @@ bool safeReportText(const QString &text, const QString &wireToken)
     return !text.contains(QChar::Null) && !text.contains(QStringLiteral("://"));
 }
 
-bool safeReportContextValue(const QJsonValue &value, int depth, const QString &wireToken = {})
+bool safeReportContextValue(const muzaiten::native::Json &value, int depth, const QString &wireToken = {})
 {
     if (depth > 8) return false;
-    if (value.isString()) return safeReportText(value.toString(), wireToken);
-    if (value.isArray()) {
-        for (const auto &entry : value.toArray())
+    if (value.is_string()) return safeReportText(muzaiten::jsonqt::qstrVal(value), wireToken);
+    if (value.is_array()) {
+        for (const auto &entry : value)
             if (!safeReportContextValue(entry, depth + 1, wireToken)) return false;
         return true;
     }
-    if (value.isObject()) {
-        const auto obj = value.toObject();
-        for (auto it = obj.begin(); it != obj.end(); ++it) {
-            if (!safeReportText(it.key(), wireToken)) return false;
-            const QString key = it.key().toLower();
+    if (value.is_object()) {
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            const QString keyOrig = QString::fromStdString(it.key());
+            if (!safeReportText(keyOrig, wireToken)) return false;
+            const QString key = keyOrig.toLower();
             if (key == QStringLiteral("token") || key == QStringLiteral("access_token")
                 || key == QStringLiteral("refresh_token") || key == QStringLiteral("password")
                 || key == QStringLiteral("authorization") || key == QStringLiteral("credentials")
@@ -166,34 +168,37 @@ bool safePlainText(const QString &text, qsizetype maxBytes)
         && !text.contains(QChar::Null) && !text.contains(QStringLiteral("://"));
 }
 
-bool parseArtwork(const QJsonObject &obj, MediaArtworkRef &out)
+bool parseArtwork(const muzaiten::native::Json &obj, MediaArtworkRef &out)
 {
-    if (!obj.contains(QStringLiteral("ref")) || !obj.value(QStringLiteral("ref")).isString()) return false;
-    out.ref = obj.value(QStringLiteral("ref")).toString();
+    namespace jsonqt = muzaiten::jsonqt;
+    using muzaiten::native::Json;
+    const Json *refPtr = muzaiten::native::findField(obj, "ref");
+    if (refPtr == nullptr || !refPtr->is_string()) return false;
+    out.ref = jsonqt::qstrVal(*refPtr);
     if (!safePlainText(out.ref, 512)) return false;
-    if (obj.contains(QStringLiteral("sha256"))) {
-        const QString sha = obj.value(QStringLiteral("sha256")).toString();
+    if (jsonqt::hasField(obj, "sha256")) {
+        const QString sha = jsonqt::qstr(obj, "sha256");
         if (!isLowerHex64(sha)) return false;
         out.sha256 = sha;
     }
-    for (const auto &[key, target] : {std::pair{QStringLiteral("w"), &out.width},
-                                      std::pair{QStringLiteral("h"), &out.height},
-                                      std::pair{QStringLiteral("width"), &out.width},
-                                      std::pair{QStringLiteral("height"), &out.height}}) {
-        if (!obj.contains(key)) continue;
-        const qint64 n = obj.value(key).toInteger(-1);
+    for (const auto &[key, target] : {std::pair{std::string_view("w"), &out.width},
+                                      std::pair{std::string_view("h"), &out.height},
+                                      std::pair{std::string_view("width"), &out.width},
+                                      std::pair{std::string_view("height"), &out.height}}) {
+        if (!jsonqt::hasField(obj, key)) continue;
+        const qint64 n = jsonqt::int64Field(obj, key, -1);
         if (n <= 0 || n > 32768) return false;
         *target = static_cast<int>(n);
     }
-    if (obj.contains(QStringLiteral("attribution"))) {
-        const QString attr = obj.value(QStringLiteral("attribution")).toString();
+    if (jsonqt::hasField(obj, "attribution")) {
+        const QString attr = jsonqt::qstr(obj, "attribution");
         if (!safePlainText(attr, 256)) return false;
         out.attribution = attr;
     }
-    if (const auto provVal = obj.value(QStringLiteral("provisional"));
-        !provVal.isUndefined() && !provVal.isNull()) {
-        if (!provVal.isBool()) return false;
-        out.provisional = provVal.toBool();
+    if (const Json *provVal = muzaiten::native::findField(obj, "provisional");
+        provVal != nullptr && !provVal->is_null()) {
+        if (!provVal->is_boolean()) return false;
+        out.provisional = provVal->get<bool>();
     }
     return true;
 }
@@ -316,19 +321,21 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
         return 0;
     }
 
-    QJsonObject params{
-        {QStringLiteral("item"), ref->item},
-        {QStringLiteral("purpose"), purposeName(purpose, leaseGranted)},
+    namespace jsonqt = muzaiten::jsonqt;
+    using muzaiten::native::Json;
+    Json params{
+        {"item", jsonqt::jstr(ref->item)},
+        {"purpose", jsonqt::jstr(purposeName(purpose, leaseGranted))},
     };
     if (!connection.isEmpty())
-        params.insert(QStringLiteral("connection"), connection);
+        params["connection"] = jsonqt::jstr(connection);
     if (!track.extensionListingId.isEmpty())
-        params.insert(QStringLiteral("listing"), track.extensionListingId);
+        params["listing"] = jsonqt::jstr(track.extensionListingId);
     if (!track.queueOccurrenceId.isEmpty())
-        params.insert(QStringLiteral("occurrence"), track.queueOccurrenceId);
+        params["occurrence"] = jsonqt::jstr(track.queueOccurrenceId);
     if (leaseGranted)
-        params.insert(QStringLiteral("policy"), policy.toJson());
-    if (purpose == ResolvePurpose::Prefetch) params.insert(QStringLiteral("prefetch_depth"), depth);
+        params["policy"] = policy.toJson();
+    if (purpose == ResolvePurpose::Prefetch) params["prefetch_depth"] = depth;
 
     const QString extensionId = ref->extensionId;
     const QString expectedOccurrence = track.queueOccurrenceId;
@@ -336,41 +343,41 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
     return m_hooks.request(extensionId, QStringLiteral("media.resolve"), std::move(params),
                            [this, extensionId, expectedOccurrence, listingId, path = ref->toUri(), account = connection,
                             requiresConn, leaseGranted, purpose, policy,
-                            done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+                            done = std::move(done)](Async::Result<Json> reply) mutable {
         Async::Result<PlayableSource> result;
         result.request = reply.request;
         result.status = reply.status;
         result.error = reply.error;
         if (reply.ok()) {
-            const auto &body = *reply.value;
-            const auto handle = body.contains(QStringLiteral("handle")) && body.value(QStringLiteral("handle")).isObject()
-                ? body.value(QStringLiteral("handle")).toObject()
-                : body.value(QStringLiteral("delivery")).toObject();
-            const auto delivery = body.value(QStringLiteral("delivery")).toObject();
-            const QString deliveryKind = !delivery.value(QStringLiteral("kind")).toString().isEmpty()
-                ? delivery.value(QStringLiteral("kind")).toString()
-                : handle.value(QStringLiteral("delivery_kind")).toString();
-            const QString text = handle.value(QStringLiteral("url")).toString();
+            const Json &body = *reply.value;
+            const Json *handlePtr = muzaiten::native::getObject(body, "handle");
+            const Json handle = handlePtr != nullptr ? *handlePtr : jsonqt::fieldObject(body, "delivery");
+            const Json delivery = jsonqt::fieldObject(body, "delivery");
+            const QString deliveryKind = !jsonqt::qstr(delivery, "kind").isEmpty()
+                ? jsonqt::qstr(delivery, "kind")
+                : jsonqt::qstr(handle, "delivery_kind");
+            const QString text = jsonqt::qstr(handle, "url");
             const std::string rawText = text.toStdString();
             auto parsedUrl = muzaiten::native::parseUrl(rawText);
             QString url = parsedUrl ? QString::fromStdString(parsedUrl->toString()) : QString();
-            const auto contextVal = handle.contains(QStringLiteral("report_context"))
-                ? handle.value(QStringLiteral("report_context"))
-                : body.value(QStringLiteral("report_context"));
-            const auto context = contextVal.toObject();
+            const Json *contextPtr = muzaiten::native::findField(handle, "report_context");
+            if (contextPtr == nullptr) contextPtr = muzaiten::native::findField(body, "report_context");
+            const bool contextIsObject = contextPtr != nullptr && contextPtr->is_object();
+            const Json context = contextIsObject ? *contextPtr : Json::object();
             const auto representation = parseRepresentation(handle);
 
-            qint64 expiry = handle.value(QStringLiteral("expires_at_ms")).toInteger(0);
-            if (expiry <= 0 && body.value(QStringLiteral("lease")).isObject()) {
-                const auto leaseObj = body.value(QStringLiteral("lease")).toObject();
-                expiry = leaseObj.value(QStringLiteral("expires_at_ms")).toInteger(0);
-                if (expiry <= 0) {
-                    const qint64 ttl = leaseObj.value(QStringLiteral("ttl_ms")).toInteger(0);
-                    if (ttl > 0 && ttl <= 86400000LL) expiry = currentWallMs() + ttl;
+            qint64 expiry = jsonqt::int64Field(handle, "expires_at_ms", 0);
+            if (expiry <= 0) {
+                if (const Json *leaseObj = muzaiten::native::getObject(body, "lease"); leaseObj != nullptr) {
+                    expiry = jsonqt::int64Field(*leaseObj, "expires_at_ms", 0);
+                    if (expiry <= 0) {
+                        const qint64 ttl = jsonqt::int64Field(*leaseObj, "ttl_ms", 0);
+                        if (ttl > 0 && ttl <= 86400000LL) expiry = currentWallMs() + ttl;
+                    }
                 }
             }
             if (expiry <= 0) {
-                const qint64 ttl = handle.value(QStringLiteral("ttl_ms")).toInteger(0);
+                const qint64 ttl = jsonqt::int64Field(handle, "ttl_ms", 0);
                 if (ttl > 0 && ttl <= 86400000LL) expiry = currentWallMs() + ttl;
             }
 
@@ -403,8 +410,8 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
                 && parsedUrl->authority.find('@') == std::string::npos
                 && !((parsedUrl->scheme == "https" || parsedUrl->scheme == "http") && parsedUrl->host.empty())
                 && expiry > nowMs + kLeaseSafetyMarginMs
-                && contextVal.isObject()
-                && QJsonDocument(context).toJson(QJsonDocument::Compact).size() <= 4096
+                && contextIsObject
+                && muzaiten::native::dumpJson(context).size() <= 4096
                 && safeReportContextValue(context, 0);
 
             // Parse per-track actual rendition strictly from track-level rendition/format
@@ -412,78 +419,82 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
             bool renditionValid = true;
             MediaRendition actualRendition;
             std::optional<bool> renditionVerified;
-            if (body.contains(QStringLiteral("rendition"))) {
-                if (!body.value(QStringLiteral("rendition")).isObject()) {
+            if (const Json *rendPtr = muzaiten::native::findField(body, "rendition"); rendPtr != nullptr) {
+                if (!rendPtr->is_object()) {
                     renditionValid = false;
                 } else {
-                    const auto rObj = body.value(QStringLiteral("rendition")).toObject();
-                    const auto verified = rObj.value(QStringLiteral("verified"));
-                    if (verified.isBool()) renditionVerified = verified.toBool();
-                    else if (!verified.isUndefined()) renditionValid = false;
-                    if (rObj.contains(QStringLiteral("actual"))) {
-                        if (!rObj.value(QStringLiteral("actual")).isObject()) renditionValid = false;
-                        else if (const auto parsed = MediaRendition::fromJson(rObj.value(QStringLiteral("actual")).toObject()))
+                    const Json &rObj = *rendPtr;
+                    if (const Json *verified = muzaiten::native::findField(rObj, "verified"); verified != nullptr) {
+                        if (verified->is_boolean()) renditionVerified = verified->get<bool>();
+                        else renditionValid = false;
+                    }
+                    if (const Json *actual = muzaiten::native::findField(rObj, "actual"); actual != nullptr) {
+                        if (!actual->is_object()) renditionValid = false;
+                        else if (const auto parsed = MediaRendition::fromJson(*actual))
                             actualRendition = *parsed;
                         else renditionValid = false;
                     }
                 }
             }
-            if (renditionValid && handle.contains(QStringLiteral("format"))) {
-                if (!handle.value(QStringLiteral("format")).isObject()) renditionValid = false;
-                else if (const auto parsed = MediaRendition::fromJson(handle.value(QStringLiteral("format")).toObject())) {
-                    if (actualRendition.isEmpty()) actualRendition = *parsed;
-                } else renditionValid = false;
+            if (renditionValid) {
+                if (const Json *fmt = muzaiten::native::findField(handle, "format"); fmt != nullptr) {
+                    if (!fmt->is_object()) renditionValid = false;
+                    else if (const auto parsed = MediaRendition::fromJson(*fmt)) {
+                        if (actualRendition.isEmpty()) actualRendition = *parsed;
+                    } else renditionValid = false;
+                }
             }
 
             // Optional artwork ref and plain-text source attribution (non-secret, no URLs).
             bool metaValid = true;
             MediaArtworkRef artworkRef;
-            if (body.contains(QStringLiteral("artwork")) || handle.contains(QStringLiteral("artwork"))) {
-                const auto artVal = body.contains(QStringLiteral("artwork"))
-                    ? body.value(QStringLiteral("artwork")) : handle.value(QStringLiteral("artwork"));
-                if (!artVal.isObject() || !parseArtwork(artVal.toObject(), artworkRef)) metaValid = false;
+            if (jsonqt::hasField(body, "artwork") || jsonqt::hasField(handle, "artwork")) {
+                const Json *artVal = muzaiten::native::findField(body, "artwork");
+                if (artVal == nullptr) artVal = muzaiten::native::findField(handle, "artwork");
+                if (artVal == nullptr || !artVal->is_object() || !parseArtwork(*artVal, artworkRef)) metaValid = false;
             }
             QString sourceAttribution = artworkRef.attribution;
-            if (body.contains(QStringLiteral("source_attribution"))) {
-                const QString attr = body.value(QStringLiteral("source_attribution")).toString();
+            if (jsonqt::hasField(body, "source_attribution")) {
+                const QString attr = jsonqt::qstr(body, "source_attribution");
                 if (!safePlainText(attr, 256)) metaValid = false;
                 else sourceAttribution = attr;
             }
             ResolvedTrackMetadata resolvedMeta;
-            const qint64 topDurationMs = body.value(QStringLiteral("duration_ms")).toInteger(0);
+            const qint64 topDurationMs = jsonqt::int64Field(body, "duration_ms", 0);
             if (topDurationMs > 0 && topDurationMs <= 86400000LL) {
                 resolvedMeta.durationMs = topDurationMs;
             }
-            if (body.contains(QStringLiteral("metadata")) && body.value(QStringLiteral("metadata")).isObject()) {
-                const auto m = body.value(QStringLiteral("metadata")).toObject();
-                const auto readTextField = [&](const QString &key, QString &out, qsizetype maxLen = 512) {
-                    if (!m.contains(key) || !m.value(key).isString()) return;
-                    const QString val = m.value(key).toString().trimmed();
+            if (const Json *mPtr = muzaiten::native::getObject(body, "metadata"); mPtr != nullptr) {
+                const Json &m = *mPtr;
+                const auto readTextField = [&](std::string_view key, QString &out, qsizetype maxLen = 512) {
+                    const Json *v = muzaiten::native::findField(m, key);
+                    if (v == nullptr || !v->is_string()) return;
+                    const QString val = jsonqt::qstrVal(*v).trimmed();
                     if (!val.isEmpty() && safePlainText(val, maxLen)) out = val;
                 };
-                readTextField(QStringLiteral("title"), resolvedMeta.title);
-                readTextField(QStringLiteral("artist"), resolvedMeta.artist);
-                readTextField(QStringLiteral("album"), resolvedMeta.album);
-                readTextField(QStringLiteral("album_artist"), resolvedMeta.albumArtist);
-                readTextField(QStringLiteral("date"), resolvedMeta.date, 32);
+                readTextField("title", resolvedMeta.title);
+                readTextField("artist", resolvedMeta.artist);
+                readTextField("album", resolvedMeta.album);
+                readTextField("album_artist", resolvedMeta.albumArtist);
+                readTextField("date", resolvedMeta.date, 32);
                 if (resolvedMeta.date.isEmpty()) {
-                    readTextField(QStringLiteral("released"), resolvedMeta.date, 32);
+                    readTextField("released", resolvedMeta.date, 32);
                 }
-                readTextField(QStringLiteral("isrc"), resolvedMeta.isrc, 32);
+                readTextField("isrc", resolvedMeta.isrc, 32);
                 QString like;
-                readTextField(QStringLiteral("like_status"), like, 32);
+                readTextField("like_status", like, 32);
                 like = like.toLower();
                 if (like == QLatin1String("like") || like == QLatin1String("dislike")
                     || like == QLatin1String("indifferent")) {
                     resolvedMeta.likeStatus = like;
                 }
-                readTextField(QStringLiteral("album_key"), resolvedMeta.albumKey, 512);
-                readTextField(QStringLiteral("artist_key"), resolvedMeta.artistKey, 512);
-                const qint64 metaDur = m.value(QStringLiteral("duration_ms")).toInteger(0);
+                readTextField("album_key", resolvedMeta.albumKey, 512);
+                readTextField("artist_key", resolvedMeta.artistKey, 512);
+                const qint64 metaDur = jsonqt::int64Field(m, "duration_ms", 0);
                 if (metaDur > 0 && metaDur <= 86400000LL) resolvedMeta.durationMs = metaDur;
-                const int tn = m.value(QStringLiteral("track_number")).toInt(0);
+                const int tn = jsonqt::intField(m, "track_number", 0);
                 if (tn > 0 && tn <= 9999) resolvedMeta.trackNumber = tn;
-                const int dn = m.value(QStringLiteral("disc_number")).toInt(0);
+                const int dn = jsonqt::intField(m, "disc_number", 0);
                 if (dn > 0 && dn <= 999) resolvedMeta.discNumber = dn;
             }
 
@@ -492,7 +503,7 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
             bool leaseValid = true;
             if (leaseGranted) {
                 if (!expectedOccurrence.isEmpty()
-                    && body.value(QStringLiteral("occurrence")).toString() != expectedOccurrence) {
+                    && jsonqt::qstr(body, "occurrence") != expectedOccurrence) {
                     leaseValid = false;
                 }
                 leaseId = extensionLeaseToken(body);

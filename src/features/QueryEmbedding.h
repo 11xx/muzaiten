@@ -1,8 +1,8 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "native/Json.h"
 
-#include <QJsonObject>
 #include <QString>
 #include <QVector>
 #include <functional>
@@ -14,7 +14,7 @@ namespace QueryEmbedding {
 
 struct Result {
     QVector<float> vector;
-    QJsonObject metadata; // provider result: model identity + revision
+    muzaiten::native::Json metadata = muzaiten::native::Json::object(); // provider result: model identity + revision
     QString error;        // empty on success
 
     bool ok() const { return !vector.isEmpty(); }

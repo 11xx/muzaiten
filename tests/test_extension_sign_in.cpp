@@ -223,13 +223,15 @@ printf '%s\n' synthetic-url-sentinel >&2
         qputenv("PATH", bin.toUtf8());
         qputenv("MUZAITEN_STATE_ROOT", root.path().toUtf8());
         return runtime.start() && QTest::qWaitFor([this] {
-            return host()->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+            return muzaiten::jsonqt::boolField(
+                host()->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_ready");
         });
     }
     bool approveConnect(const QString &id, bool grant)
     {
         return host()->setEnabled(id, true, false, grant ? QStringList{u"auth.interaction"_s} : QStringList{})
-            && host()->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool();
+            && muzaiten::jsonqt::boolField(
+                host()->handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}}), "ok");
     }
     ExtensionStatus status(const QString &id = u"fixture.auth"_s)
     {
@@ -239,8 +241,8 @@ printf '%s\n' synthetic-url-sentinel >&2
     }
     bool cleanDiagnostics()
     {
-        const auto status = host()->handleIpc(u"extensions-status"_s, {});
-        if (protectedValue(QString::fromUtf8(QJsonDocument(status).toJson()))) return false;
+        const auto status = host()->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object());
+        if (protectedValue(muzaiten::jsonqt::toJsonQString(status))) return false;
         for (const auto &extension : host()->extensions()) {
             QFile diagnostic(root.filePath(u"cache/extensions/"_s + extension.id + u"/host.log"_s));
             if (diagnostic.open(QIODevice::ReadOnly) && protectedValue(QString::fromUtf8(diagnostic.readAll()))) return false;
@@ -287,7 +289,8 @@ private slots:
         QVERIFY(fixture.approveConnect(id, false));
         QTRY_VERIFY(fixture.checks().contains(u"capability_denied"_s));
         QVERIFY(!fixture.status(id).signInAvailable);
-        QVERIFY(!fixture.host()->handleIpc(u"extensions-sign-in"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
+        QVERIFY(!muzaiten::jsonqt::boolField(
+            fixture.host()->handleIpc(u"extensions-sign-in"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}}), "ok"));
         QVERIFY(!fixture.checks().contains(u"begun"_s));
         QVERIFY(fixture.approveConnect(id, true));
         QTRY_VERIFY(fixture.checks().contains(u"interaction_unavailable"_s));
@@ -472,11 +475,12 @@ private slots:
                 QTRY_VERIFY(driver.waitingForCallback());
             }
             if (mode == u"reopen"_s || mode == u"replace"_s || mode == u"exit"_s)
-                QVERIFY(fixture.host()->handleIpc(u"extensions-invoke"_s, {{u"id"_s, id}, {u"action"_s, u"change"_s}}).value(u"ok"_s).toBool());
+                QVERIFY(muzaiten::jsonqt::boolField(fixture.host()->handleIpc(u"extensions-invoke"_s,
+                    muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}, {"action", "change"}}), "ok"));
             if (mode == u"remove"_s) {
                 auto args = original.toJson();
-                args.insert(u"id"_s, id);
-                QVERIFY(fixture.host()->handleIpc(u"extensions-remove-connection"_s, args).value(u"ok"_s).toBool());
+                args["id"] = muzaiten::jsonqt::jstr(id);
+                QVERIFY(muzaiten::jsonqt::boolField(fixture.host()->handleIpc(u"extensions-remove-connection"_s, args), "ok"));
             }
             if (mode == u"disable"_s) QVERIFY(fixture.host()->setEnabled(id, false));
             if (mode == u"reapproval"_s) {

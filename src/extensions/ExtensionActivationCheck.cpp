@@ -1,12 +1,11 @@
 #include "extensions/ExtensionActivationCheck.h"
 
+#include "core/JsonQt.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Process.h"
 #include "native/Utf8.h"
 
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QSet>
 
 #include <atomic>
@@ -256,31 +255,31 @@ ExtensionActivationCheckResult ExtensionActivationCheckRunner::parseOutput(
         return protocolFailure(exitCode);
     }
 
-    QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(
-        QByteArray::fromRawData(stdoutBytes.data(), stdoutBytes.size()), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !doc.isObject())
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
+    const auto parsed = jsonqt::parseJsonObject(stdoutBytes);
+    if (!parsed)
         return protocolFailure(exitCode);
 
-    const QJsonObject obj = doc.object();
-    const QJsonValue versionVal = obj.value(u"v"_s);
-    if (!versionVal.isDouble() || versionVal.toDouble() != 1.0)
+    const Json &obj = *parsed;
+    const Json *versionVal = muzaiten::native::findField(obj, "v");
+    if (versionVal == nullptr || !versionVal->is_number() || versionVal->get<double>() != 1.0)
         return protocolFailure(exitCode);
 
-    const QJsonValue statusVal = obj.value(u"status"_s);
-    const QJsonValue reasonVal = obj.value(u"reason"_s);
-    if (!statusVal.isString() || !reasonVal.isString())
+    const Json *statusVal = muzaiten::native::findField(obj, "status");
+    const Json *reasonVal = muzaiten::native::findField(obj, "reason");
+    if (statusVal == nullptr || !statusVal->is_string() || reasonVal == nullptr || !reasonVal->is_string())
         return protocolFailure(exitCode);
 
-    const QString status = statusVal.toString();
-    const QString reason = reasonVal.toString();
+    const QString status = jsonqt::qstrVal(*statusVal);
+    const QString reason = jsonqt::qstrVal(*reasonVal);
     if (!isValidReasonToken(reason))
         return protocolFailure(exitCode);
 
     QString playerRevision;
-    const QJsonValue revisionVal = obj.value(u"player_revision"_s);
-    if (revisionVal.isString()) {
-        const QString rev = revisionVal.toString();
+    if (const Json *revisionVal = muzaiten::native::findField(obj, "player_revision");
+        revisionVal != nullptr && revisionVal->is_string()) {
+        const QString rev = jsonqt::qstrVal(*revisionVal);
         if (isValidRevisionToken(rev)) playerRevision = rev;
     }
 

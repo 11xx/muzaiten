@@ -1,4 +1,5 @@
 #include "extensions/ExtensionManifest.h"
+#include "core/JsonQt.h"
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionSecrets.h"
@@ -8,9 +9,6 @@
 #include "native/Utf8.h"
 
 #include <QHash>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QSet>
 #include <algorithm>
 #include <array>
@@ -188,43 +186,48 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         return fail(QStringLiteral("Cannot read extension manifest within size limit"));
     if (!muzaiten::native::isValidUtf8(*fileContent)) return fail(QStringLiteral("Invalid extension manifest UTF-8"));
     const QByteArray bytes(fileContent->data(), static_cast<qsizetype>(fileContent->size()));
-    QJsonParseError parse;
-    const auto document = QJsonDocument::fromJson(bytes, &parse);
-    if (parse.error != QJsonParseError::NoError || !document.isObject())
+    using muzaiten::native::Json;
+    namespace jsonqt = muzaiten::jsonqt;
+    const auto parsedDoc = muzaiten::native::parseJson(*fileContent);
+    if (!parsedDoc || !parsedDoc->is_object())
         return fail(QStringLiteral("Invalid extension manifest JSON"));
-    const auto object = document.object();
-    const QString id = object.value(QStringLiteral("id")).toString();
+    const Json &object = *parsedDoc;
+    const QString id = jsonqt::qstr(object, "id");
     if (!matchesIdPattern(id)) return fail(QStringLiteral("Invalid extension identifier"));
     result.status.id = id;
-    if (object.value(QStringLiteral("manifest_version")) != QJsonValue(1))
+    if (const Json *mv = muzaiten::native::findField(object, "manifest_version");
+        mv == nullptr || !mv->is_number() || muzaiten::native::getInt(*mv) != 1)
         return fail(QStringLiteral("Unsupported extension manifest version"));
-    const auto versions = object.value(QStringLiteral("protocol_versions")).toArray();
-    if (versions.isEmpty() || versions.size() > 16)
+    const Json *versionsPtr = muzaiten::native::getArray(object, "protocol_versions");
+    if (versionsPtr == nullptr || versionsPtr->empty() || versionsPtr->size() > 16)
         return fail(QStringLiteral("Invalid extension protocol versions"));
     QStringList protocols;
-    for (const auto &value : versions) {
-        const int version = value.toInt();
-        if (version < 1 || version > 65535 || result.protocolVersions.contains(value))
+    QSet<int> seenProtocolVersions;
+    for (const Json &value : *versionsPtr) {
+        const auto versionOpt = muzaiten::native::getInt(value);
+        if (!versionOpt.has_value() || *versionOpt < 1 || *versionOpt > 65535
+            || seenProtocolVersions.contains(*versionOpt))
             return fail(QStringLiteral("Invalid or duplicate extension protocol version"));
-        result.protocolVersions.append(value);
-        protocols.append(QStringLiteral("protocol-%1").arg(version));
+        seenProtocolVersions.insert(*versionOpt);
+        result.protocolVersions.push_back(*versionOpt);
+        protocols.append(QStringLiteral("protocol-%1").arg(*versionOpt));
     }
 
     QSet<QString> declaredFeatures;
     QStringList missing;
-    for (const auto &key : {QStringLiteral("requires_features"), QStringLiteral("optional_features")}) {
-        const auto field = object.value(key);
-        if (field.isUndefined()) continue;
-        if (!field.isArray() || field.toArray().size() > 64)
+    for (const char *key : {"requires_features", "optional_features"}) {
+        const Json *field = muzaiten::native::findField(object, key);
+        if (field == nullptr) continue;
+        if (!field->is_array() || field->size() > 64)
             return fail(QStringLiteral("Invalid extension host feature list"));
-        for (const auto &value : field.toArray()) {
-            const QString name = value.toString();
+        for (const Json &value : *field) {
+            const QString name = jsonqt::qstrVal(value);
             if (!matchesIdPattern(name) || declaredFeatures.contains(name))
                 return fail(QStringLiteral("Invalid or duplicate extension host feature"));
             declaredFeatures.insert(name);
             if (ExtensionProtocol::features.contains(name))
                 result.negotiatedFeatures.append(name);
-            else if (key == QStringLiteral("requires_features")) {
+            else if (std::string_view(key) == "requires_features") {
                 const QString diagnostic = ExtensionProtocol::unavailableFeatures.contains(name)
                     ? name : QStringLiteral("unknown-feature");
                 if (!missing.contains(diagnostic)) missing.append(diagnostic);
@@ -232,7 +235,10 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         }
     }
     const bool commonProtocol = std::ranges::any_of(ExtensionProtocol::versions,
-        [&](const auto &version) { return result.protocolVersions.contains(version); });
+        [&](const Json &version) {
+            const auto v = muzaiten::native::getInt(version);
+            return v.has_value() && seenProtocolVersions.contains(*v);
+        });
     if (!commonProtocol || !missing.isEmpty()) {
         auto &status = result.status;
         status.name = id;
@@ -241,22 +247,21 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         status.missingRequirements = commonProtocol ? missing : protocols + missing;
         return result;
     }
-    for (const auto &key : {QStringLiteral("args"), QStringLiteral("capabilities"),
-                            QStringLiteral("optional_capabilities"), QStringLiteral("actions")}) {
-        if (object.contains(key) && !object.value(key).isArray())
+    for (const char *key : {"args", "capabilities", "optional_capabilities", "actions"}) {
+        if (const Json *v = muzaiten::native::findField(object, key); v != nullptr && !v->is_array())
             return fail(QStringLiteral("Extension manifest lists must be arrays"));
     }
-    result.status.name = object.value(QStringLiteral("name")).toString();
-    result.status.version = object.value(QStringLiteral("version")).toString();
-    result.status.publisher = object.value(QStringLiteral("publisher")).toString();
+    result.status.name = jsonqt::qstr(object, "name");
+    result.status.version = jsonqt::qstr(object, "version");
+    result.status.publisher = jsonqt::qstr(object, "publisher");
     if (result.status.name.isEmpty() || result.status.name.size() > 80
         || result.status.version.isEmpty() || result.status.version.size() > 80
         || result.status.publisher.size() > 256)
         return fail(QStringLiteral("Invalid extension name, version or publisher"));
-    if (const auto recLabelVal = object.value(QStringLiteral("recommendation_label")); !recLabelVal.isUndefined()) {
-        if (!recLabelVal.isString())
+    if (const Json *recLabelVal = muzaiten::native::findField(object, "recommendation_label"); recLabelVal != nullptr) {
+        if (!recLabelVal->is_string())
             return fail(QStringLiteral("Extension recommendation_label must be a string"));
-        const QString rawLabel = recLabelVal.toString();
+        const QString rawLabel = jsonqt::qstrVal(*recLabelVal);
         const QString trimmedLabel = rawLabel.trimmed();
         const auto hasForbiddenChar = [](const QString &text) {
             return std::ranges::any_of(text, [](QChar ch) {
@@ -273,7 +278,7 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
             return fail(QStringLiteral("Invalid extension recommendation_label"));
         result.status.recommendationLabel = trimmedLabel;
     }
-    const QString executable = object.value(QStringLiteral("executable")).toString();
+    const QString executable = jsonqt::qstr(object, "executable");
     const std::filesystem::path manifestParentDir = manifestFsPath.parent_path();
     const std::filesystem::path execCandidate = executable.isEmpty()
         ? std::filesystem::path{}
@@ -292,12 +297,13 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         || (execStat.st_mode & S_IWOTH) != 0)
         return fail(QStringLiteral("Extension executable must be a non-world-writable executable file"));
     result.status.executable = QString::fromStdString(canonicalExec.string());
-    const auto args = object.value(QStringLiteral("args")).toArray();
+    const Json args = jsonqt::fieldArray(object, "args");
     if (args.size() > 64) return fail(QStringLiteral("Too many extension arguments"));
-    for (const auto &arg : args) {
-        if (!arg.isString() || arg.toString().size() > 4096 || arg.toString().contains(QChar::Null))
+    for (const Json &arg : args) {
+        const QString s = jsonqt::qstrVal(arg);
+        if (!arg.is_string() || s.size() > 4096 || s.contains(QChar::Null))
             return fail(QStringLiteral("Invalid extension argument"));
-        result.arguments.append(arg.toString());
+        result.arguments.append(s);
     }
     const QStringList supported{QStringLiteral("actions"), QStringLiteral("media.resolve"),
         QStringLiteral("playback.report"), QStringLiteral("connections"), QStringLiteral("work.status"),
@@ -306,12 +312,12 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         QStringLiteral("playlists.write"), QStringLiteral("radio")};
     const QStringList optionalOnly{ExtensionSecrets::capability, QStringLiteral("library.files")};
     QSet<QString> declared;
-    for (const auto &key : {QStringLiteral("capabilities"), QStringLiteral("optional_capabilities")}) {
-        const bool required = key == QStringLiteral("capabilities");
-        const auto list = object.value(key).toArray();
+    for (const char *key : {"capabilities", "optional_capabilities"}) {
+        const bool required = std::string_view(key) == "capabilities";
+        const Json list = jsonqt::fieldArray(object, key);
         if (list.size() > 64) return fail(QStringLiteral("Too many extension capabilities"));
-        for (const auto &capability : list) {
-            const QString token = capability.toString();
+        for (const Json &capability : list) {
+            const QString token = jsonqt::qstrVal(capability);
             if (!matchesIdPattern(token) || declared.contains(token))
                 return fail(QStringLiteral("Invalid or duplicate extension capability"));
             declared.insert(token);
@@ -325,56 +331,54 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
             }
         }
     }
-    const auto slotsValue = object.value(QStringLiteral("secret_slots"));
+    const Json *slotsValue = muzaiten::native::findField(object, "secret_slots");
     if (result.status.optionalCapabilities.contains(ExtensionSecrets::capability)) {
-        const auto registered = slotsValue.toArray();
-        if (!declared.contains(QStringLiteral("connections")) || registered.isEmpty() || registered.size() > 16)
+        const Json registered = (slotsValue != nullptr && slotsValue->is_array()) ? *slotsValue : Json::array();
+        if (!declared.contains(QStringLiteral("connections")) || registered.empty() || registered.size() > 16)
             return fail(QStringLiteral("Extension secrets require connections and one to sixteen registered slots"));
-        for (const auto &value : registered) {
-            const auto slot = value.toString();
+        for (const Json &value : registered) {
+            const QString slot = jsonqt::qstrVal(value);
             if (!matchesIdPattern(slot) || result.secretSlots.contains(slot))
                 return fail(QStringLiteral("Invalid or duplicate secret slot"));
             result.secretSlots.append(slot);
         }
-    } else if (!slotsValue.isUndefined()) {
+    } else if (slotsValue != nullptr) {
         return fail(QStringLiteral("Secret slots require the optional secrets capability"));
     }
     QSet<QString> actionIds;
-    const auto actions = object.value(QStringLiteral("actions")).toArray();
+    const Json actions = jsonqt::fieldArray(object, "actions");
     if (actions.size() > 100) return fail(QStringLiteral("Too many extension actions"));
-    for (const auto &value : actions) {
-        const auto action = value.toObject();
-        ExtensionAction a{action.value(QStringLiteral("id")).toString(),
-                          action.value(QStringLiteral("label")).toString(),
-                          action.value(QStringLiteral("placement")).toString(),
-                          action.value(QStringLiteral("input")).toString()};
+    for (const Json &action : actions) {
+        ExtensionAction a{jsonqt::qstr(action, "id"),
+                          jsonqt::qstr(action, "label"),
+                          jsonqt::qstr(action, "placement"),
+                          jsonqt::qstr(action, "input")};
         if (!declared.contains(QStringLiteral("actions"))
             || !matchesIdPattern(a.id) || actionIds.contains(a.id)
             || a.label.isEmpty() || a.label.size() > 80 || a.label.contains(QLatin1Char('\n'))
             || (a.placement != QStringLiteral("extensions-menu") && a.placement != QStringLiteral("catalogue"))
             || (a.input != QStringLiteral("none") && a.input != QStringLiteral("text")))
             return fail(QStringLiteral("Invalid extension action"));
-        if (const auto catalogue = action.value(QStringLiteral("catalogue")); !catalogue.isUndefined()) {
-            a.catalogue = ExtensionCatalogue::Wire::invocation(catalogue);
+        if (const Json *catalogue = muzaiten::native::findField(action, "catalogue"); catalogue != nullptr) {
+            a.catalogue = ExtensionCatalogue::Wire::invocation(*catalogue);
             if (!declared.contains(ExtensionCatalogue::capability) || !a.catalogue)
                 return fail(QStringLiteral("Invalid native catalogue action declaration"));
         }
         actionIds.insert(a.id);
         result.status.actions.append(a);
     }
-    const auto destinations = object.value(QStringLiteral("destinations"));
+    const Json *destinations = muzaiten::native::findField(object, "destinations");
     if (declared.contains(ExtensionCatalogue::capability)) {
-        const auto rows = destinations.toArray();
-        if (destinations.isUndefined())
+        const Json rows = (destinations != nullptr && destinations->is_array()) ? *destinations : Json::array();
+        if (destinations == nullptr)
             result.status.destinations.append({QStringLiteral("library"), QStringLiteral("Catalogue")});
-        else if (!destinations.isArray() || rows.isEmpty() || rows.size() > 16)
+        else if (!destinations->is_array() || rows.empty() || rows.size() > 16)
             return fail(QStringLiteral("Catalogue requires one to sixteen destinations"));
         QSet<QString> ids;
-        for (const auto &row : rows) {
-            const auto entry = row.toObject();
-            const auto destinationId = entry.value(QStringLiteral("id")).toString();
-            const auto label = entry.value(QStringLiteral("label")).toString();
-            if (entry.size() != 2 || !matchesIdPattern(destinationId) || ids.contains(destinationId)
+        for (const Json &entry : rows) {
+            const auto destinationId = jsonqt::qstr(entry, "id");
+            const auto label = jsonqt::qstr(entry, "label");
+            if (!entry.is_object() || entry.size() != 2 || !matchesIdPattern(destinationId) || ids.contains(destinationId)
                 || label.trimmed().isEmpty() || label.size() > 80 || !label.isValidUtf16()
                 || std::ranges::any_of(label, [](QChar character) {
                     return character.category() == QChar::Other_Control
@@ -385,19 +389,18 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
             ids.insert(destinationId);
             result.status.destinations.append({destinationId, label});
         }
-    } else if (!destinations.isUndefined()) {
+    } else if (destinations != nullptr) {
         return fail(QStringLiteral("Catalogue destinations require the catalogue capability"));
     }
-    const auto servicesValue = object.value(QStringLiteral("services"));
-    if (!servicesValue.isUndefined()) {
-        const auto rows = servicesValue.toArray();
-        if (!servicesValue.isArray() || rows.isEmpty() || rows.size() > 16)
+    const Json *servicesValue = muzaiten::native::findField(object, "services");
+    if (servicesValue != nullptr) {
+        if (!servicesValue->is_array() || servicesValue->empty() || servicesValue->size() > 16)
             return fail(QStringLiteral("Extension manifest services must contain one to sixteen service tokens"));
         QSet<QString> seenServices;
-        for (const auto &row : rows) {
-            if (!row.isString())
+        for (const Json &row : *servicesValue) {
+            if (!row.is_string())
                 return fail(QStringLiteral("Invalid or duplicate extension service token"));
-            const QString token = row.toString();
+            const QString token = jsonqt::qstrVal(row);
             if (token.toUtf8().size() > 64 || token.contains(QChar::Null)
                 || !matchesServicePattern(token) || seenServices.contains(token))
                 return fail(QStringLiteral("Invalid or duplicate extension service token"));
@@ -405,46 +408,47 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
             result.status.services.append(token);
         }
     }
-    const auto capacityValue = object.value(QStringLiteral("streaming_capacity"));
-    if (!capacityValue.isUndefined()) {
-        if (!declared.contains(QStringLiteral("media.resolve")) || !capacityValue.isObject())
+    const Json *capacityValue = muzaiten::native::findField(object, "streaming_capacity");
+    if (capacityValue != nullptr) {
+        if (!declared.contains(QStringLiteral("media.resolve")) || !capacityValue->is_object())
             return fail(QStringLiteral("Streaming capacity requires media.resolve and an object"));
-        const auto capacity = capacityValue.toObject();
+        const Json &capacity = *capacityValue;
         if (capacity.size() < 3 || capacity.size() > 4)
             return fail(QStringLiteral("Invalid streaming capacity fields"));
-        const auto readInteger = [&](QLatin1StringView key, int min, int max, int &out) {
-            const auto value = capacity.value(key);
-            const qint64 n = value.toInteger(-1);
-            if (!value.isDouble() || n < min || n > max) return false;
-            out = static_cast<int>(n);
+        const auto readInteger = [&](std::string_view key, int min, int max, int &out) {
+            const Json *value = muzaiten::native::findField(capacity, key);
+            if (value == nullptr || !value->is_number()) return false;
+            const auto n = muzaiten::native::getInt64(*value);
+            if (!n.has_value() || *n < min || *n > max) return false;
+            out = static_cast<int>(*n);
             return true;
         };
         auto &caps = result.status.streamingCapacity;
-        if (!readInteger(QLatin1StringView("peak_live_leases"), 1, 32, caps.peakLiveLeases)
-            || !readInteger(QLatin1StringView("concurrent_reads"), 1, 16, caps.concurrentReads)
-            || !readInteger(QLatin1StringView("min_speculative_resolve_interval_ms"), 0, 60000,
+        if (!readInteger("peak_live_leases", 1, 32, caps.peakLiveLeases)
+            || !readInteger("concurrent_reads", 1, 16, caps.concurrentReads)
+            || !readInteger("min_speculative_resolve_interval_ms", 0, 60000,
                             caps.minSpeculativeResolveIntervalMs))
             return fail(QStringLiteral("Invalid streaming capacity limit"));
-        if (capacity.contains(QStringLiteral("max_prefetch_depth"))
-            && !readInteger(QLatin1StringView("max_prefetch_depth"), 1, 3, caps.maxPrefetchDepth))
+        if (capacity.contains("max_prefetch_depth")
+            && !readInteger("max_prefetch_depth", 1, 3, caps.maxPrefetchDepth))
             return fail(QStringLiteral("Invalid maximum prefetch depth"));
-        for (auto it = capacity.cbegin(); it != capacity.cend(); ++it) {
-            if (it.key() != QLatin1String("peak_live_leases")
-                && it.key() != QLatin1String("concurrent_reads")
-                && it.key() != QLatin1String("min_speculative_resolve_interval_ms")
-                && it.key() != QLatin1String("max_prefetch_depth"))
+        for (auto it = capacity.begin(); it != capacity.end(); ++it) {
+            if (it.key() != "peak_live_leases"
+                && it.key() != "concurrent_reads"
+                && it.key() != "min_speculative_resolve_interval_ms"
+                && it.key() != "max_prefetch_depth")
                 return fail(QStringLiteral("Unknown streaming capacity field"));
         }
         caps.declared = true;
-        if (!object.contains(QStringLiteral("requires_features")) && !object.contains(QStringLiteral("optional_features"))
-            && capacity.contains(QStringLiteral("max_prefetch_depth")))
+        if (!object.contains("requires_features") && !object.contains("optional_features")
+            && capacity.contains("max_prefetch_depth"))
             result.negotiatedFeatures.append(ExtensionProtocol::prefetch);
     }
-    const auto serviceItemsValue = object.value(QStringLiteral("service_items"));
-    if (!serviceItemsValue.isUndefined()) {
+    const Json *serviceItemsValue = muzaiten::native::findField(object, "service_items");
+    if (serviceItemsValue != nullptr) {
         if (result.status.services.isEmpty())
             return fail(QStringLiteral("Extension service_items require declared services"));
-        if (!serviceItemsValue.isObject())
+        if (!serviceItemsValue->is_object())
             return fail(QStringLiteral("Extension manifest service_items must be an object"));
         const QStringList validSubjectKinds{
             QStringLiteral("track"), QStringLiteral("recording"), QStringLiteral("release"),
@@ -463,8 +467,8 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
             if (item == QLatin1String("link")) return QStringLiteral("link");
             return {};
         };
-        const auto itemsObj = serviceItemsValue.toObject();
-        QStringList subjectKeys = itemsObj.keys();
+        const Json &itemsObj = *serviceItemsValue;
+        QStringList subjectKeys = jsonqt::objectKeys(itemsObj);
         subjectKeys.sort();
         bool hasRecording = false;
         bool hasTrack = false;
@@ -472,19 +476,18 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         for (const QString &subjectKey : subjectKeys) {
             if (!validSubjectKinds.contains(subjectKey))
                 return fail(QStringLiteral("Invalid subject kind in extension service_items"));
-            const auto entryValue = itemsObj.value(subjectKey);
-            if (!entryValue.isObject())
+            const Json *entryValue = muzaiten::native::findField(itemsObj, jsonqt::jstr(subjectKey));
+            if (entryValue == nullptr || !entryValue->is_object())
                 return fail(QStringLiteral("Invalid extension service_items entry"));
-            const auto entryObj = entryValue.toObject();
-            for (auto it = entryObj.constBegin(); it != entryObj.constEnd(); ++it) {
-                if (it.key() != QLatin1String("item") && it.key() != QLatin1String("service")
-                    && it.key() != QLatin1String("playable"))
+            const Json &entryObj = *entryValue;
+            for (auto it = entryObj.begin(); it != entryObj.end(); ++it) {
+                if (it.key() != "item" && it.key() != "service" && it.key() != "playable")
                     return fail(QStringLiteral("Unknown field in extension service_items entry"));
             }
-            const auto itemValue = entryObj.value(QStringLiteral("item"));
-            if (!itemValue.isString())
+            const Json *itemValue = muzaiten::native::findField(entryObj, "item");
+            if (itemValue == nullptr || !itemValue->is_string())
                 return fail(QStringLiteral("Invalid item token in extension service_items"));
-            const QString itemToken = itemValue.toString();
+            const QString itemToken = jsonqt::qstrVal(*itemValue);
             if (itemToken.toUtf8().size() > 64 || itemToken.contains(QChar::Null)
                 || !matchesItemPattern(itemToken))
                 return fail(QStringLiteral("Invalid item token in extension service_items"));
@@ -492,20 +495,19 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
             if (!wellKnown.isEmpty() && wellKnown != subjectKey)
                 return fail(QStringLiteral("Incompatible item token for subject kind in extension service_items"));
             QString serviceToken = result.status.services.first();
-            const auto serviceVal = entryObj.value(QStringLiteral("service"));
-            if (!serviceVal.isUndefined()) {
-                if (!serviceVal.isString() || !result.status.services.contains(serviceVal.toString()))
+            if (const Json *serviceVal = muzaiten::native::findField(entryObj, "service"); serviceVal != nullptr) {
+                const QString svc = jsonqt::qstrVal(*serviceVal);
+                if (!serviceVal->is_string() || !result.status.services.contains(svc))
                     return fail(QStringLiteral("Extension service_items entry references an undeclared service"));
-                serviceToken = serviceVal.toString();
+                serviceToken = svc;
             }
             std::optional<bool> playable;
-            const auto playableVal = entryObj.value(QStringLiteral("playable"));
-            if (!playableVal.isUndefined()) {
-                if (!playableVal.isBool())
+            if (const Json *playableVal = muzaiten::native::findField(entryObj, "playable"); playableVal != nullptr) {
+                if (!playableVal->is_boolean())
                     return fail(QStringLiteral("Extension service_items playable flag must be a boolean"));
                 if (subjectKey != QLatin1String("recording") && subjectKey != QLatin1String("track"))
                     return fail(QStringLiteral("Only recording and track service_items may set playable"));
-                playable = playableVal.toBool();
+                playable = playableVal->get<bool>();
             }
             if (subjectKey == QLatin1String("recording")) {
                 hasRecording = true;
@@ -519,54 +521,51 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         if (hasRecording && hasTrack && explicitPlayableCount != 1)
             return fail(QStringLiteral("Extension service_items declaring both recording and track must mark exactly one as playable"));
     }
-    const auto activationCheckValue = object.value(QStringLiteral("activation_check"));
-    if (!activationCheckValue.isUndefined()) {
-        if (!activationCheckValue.isObject())
+    const Json *activationCheckValue = muzaiten::native::findField(object, "activation_check");
+    if (activationCheckValue != nullptr) {
+        if (!activationCheckValue->is_object())
             return fail(QStringLiteral("Extension manifest activation_check must be an object"));
-        const auto checkObj = activationCheckValue.toObject();
-        for (auto it = checkObj.constBegin(); it != checkObj.constEnd(); ++it) {
-            if (it.key() != QLatin1String("mode") && it.key() != QLatin1String("args")
-                && it.key() != QLatin1String("timeout_ms") && it.key() != QLatin1String("requires_network"))
+        const Json &checkObj = *activationCheckValue;
+        for (auto it = checkObj.begin(); it != checkObj.end(); ++it) {
+            if (it.key() != "mode" && it.key() != "args"
+                && it.key() != "timeout_ms" && it.key() != "requires_network")
                 return fail(QStringLiteral("Unknown field in extension activation_check"));
         }
-        const auto modeVal = checkObj.value(QStringLiteral("mode"));
-        if (!modeVal.isString() || modeVal.toString() != QLatin1String("command"))
+        const Json *modeVal = muzaiten::native::findField(checkObj, "mode");
+        if (modeVal == nullptr || !modeVal->is_string() || modeVal->get_ref<const std::string &>() != "command")
             return fail(QStringLiteral("Unsupported extension activation_check mode"));
-        const auto argsVal = checkObj.value(QStringLiteral("args"));
-        const auto checkArgs = argsVal.toArray();
-        if (!argsVal.isArray() || checkArgs.isEmpty() || checkArgs.size() > 16)
+        const Json *argsVal = muzaiten::native::findField(checkObj, "args");
+        if (argsVal == nullptr || !argsVal->is_array() || argsVal->empty() || argsVal->size() > 16)
             return fail(QStringLiteral("Extension activation_check args must contain one to sixteen arguments"));
         ExtensionActivationCheck check;
-        for (const auto &argVal : checkArgs) {
-            if (!argVal.isString())
+        for (const Json &argVal : *argsVal) {
+            if (!argVal.is_string())
                 return fail(QStringLiteral("Invalid extension activation_check argument"));
-            const QString text = argVal.toString();
+            const QString text = jsonqt::qstrVal(argVal);
             const qsizetype utf8Size = text.toUtf8().size();
             if (utf8Size < 1 || utf8Size > 256 || text.contains(QChar::Null)
                 || text.contains(QLatin1Char('\r')) || text.contains(QLatin1Char('\n')))
                 return fail(QStringLiteral("Invalid extension activation_check argument"));
             check.arguments.append(text);
         }
-        const auto timeoutVal = checkObj.value(QStringLiteral("timeout_ms"));
-        if (!timeoutVal.isUndefined()) {
-            const qint64 ms = timeoutVal.toInteger(-1);
-            if (!timeoutVal.isDouble() || static_cast<double>(ms) != timeoutVal.toDouble()
-                || ms < 1000 || ms > 20000)
+        if (const Json *timeoutVal = muzaiten::native::findField(checkObj, "timeout_ms"); timeoutVal != nullptr) {
+            const auto ms = timeoutVal->is_number() ? muzaiten::native::getInt64(*timeoutVal) : std::nullopt;
+            if (!ms.has_value() || *ms < 1000 || *ms > 20000)
                 return fail(QStringLiteral("Extension activation_check timeout_ms must be an integer between 1000 and 20000"));
-            check.timeoutMs = static_cast<int>(ms);
+            check.timeoutMs = static_cast<int>(*ms);
         }
-        const auto networkVal = checkObj.value(QStringLiteral("requires_network"));
-        if (!networkVal.isUndefined()) {
-            if (!networkVal.isBool())
+        if (const Json *networkVal = muzaiten::native::findField(checkObj, "requires_network"); networkVal != nullptr) {
+            if (!networkVal->is_boolean())
                 return fail(QStringLiteral("Extension activation_check requires_network must be a boolean"));
-            check.requiresNetwork = networkVal.toBool();
+            check.requiresNetwork = networkVal->get<bool>();
         }
         check.declared = true;
         result.activationCheck = std::move(check);
     }
-    const auto settingsValue = object.value(QStringLiteral("settings"));
-    if (!settingsValue.isUndefined()) {
-        auto parsedSettings = ExtensionSettings::parseManifestSettings(settingsValue);
+    if (const Json *settingsValue = muzaiten::native::findField(object, "settings"); settingsValue != nullptr) {
+        if (settingsValue->is_null())
+            return fail(QStringLiteral("Extension manifest settings must be an array"));
+        auto parsedSettings = ExtensionSettings::parseManifestSettings(*settingsValue);
         if (!parsedSettings) return fail(parsedSettings.error());
         result.status.settings = std::move(*parsedSettings);
     }

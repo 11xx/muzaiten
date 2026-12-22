@@ -10,6 +10,9 @@ using muzaiten::extension_host_detail::parseExtensionTrackObject;
 using muzaiten::extension_host_detail::plainText;
 using muzaiten::extension_host_detail::readApproval;
 
+using muzaiten::native::Json;
+namespace jsonqt = muzaiten::jsonqt;
+
 bool validListingField(const QString &listing)
 {
     if (listing.isEmpty()) return true;
@@ -34,39 +37,37 @@ bool validBoundedToken(const QString &text, qsizetype maxUtf8Bytes)
 }
 
 bool parseRadioPageObject(const QString &extensionId, const ServiceRoutingTable *routing,
-                          const QJsonObject &reply, ExtensionRadioPage &out)
+                          const Json &reply, ExtensionRadioPage &out)
 {
-    out.sessionId = reply.value(QStringLiteral("session_id")).toString();
+    if (!reply.is_object()) return false;
+    out.sessionId = jsonqt::qstr(reply, "session_id");
     if (out.sessionId.isEmpty() || out.sessionId.toUtf8().size() > 512) {
         return false;
     }
-    out.title = plainText(reply.value(QStringLiteral("title")).toString());
-    out.nextCursor = reply.value(QStringLiteral("next_cursor")).isString()
-        ? reply.value(QStringLiteral("next_cursor")).toString()
-        : QString{};
+    out.title = plainText(jsonqt::qstr(reply, "title"));
+    out.nextCursor = jsonqt::qstr(reply, "next_cursor");
     if (!validBoundedToken(out.nextCursor, 4096)) {
         return false;
     }
-    if (!reply.value(QStringLiteral("tracks")).isArray()) {
+    const Json *tracksPtr = jsonqt::findField(reply, "tracks");
+    if (!tracksPtr || !tracksPtr->is_array()) {
         return false;
     }
-    const auto tracksArr = reply.value(QStringLiteral("tracks")).toArray();
-    if (tracksArr.size() > 500) {
+    if (tracksPtr->size() > 500) {
         return false;
     }
     const auto binding = ExtensionConnectionRef::read(reply);
     out.accountPin = binding ? binding->id : QString{};
-    out.tracks.reserve(tracksArr.size());
-    for (const auto &value : tracksArr) {
-        const auto obj = value.toObject();
+    out.tracks.reserve(static_cast<qsizetype>(tracksPtr->size()));
+    for (const auto &obj : *tracksPtr) {
         Track track;
         if (!parseExtensionTrackObject(extensionId, obj, track)) {
             return false;
         }
-        const QString item = obj.value(QStringLiteral("item")).toString();
-        const QString scope = obj.value(QStringLiteral("scope")).toString().trimmed();
-        const QString service = obj.value(QStringLiteral("service")).toString().trimmed();
-        const QString listing = obj.value(QStringLiteral("listing")).toString().trimmed();
+        const QString item = jsonqt::qstr(obj, "item");
+        const QString scope = jsonqt::qstr(obj, "scope").trimmed();
+        const QString service = jsonqt::qstr(obj, "service").trimmed();
+        const QString listing = jsonqt::qstr(obj, "listing").trimmed();
         if (!validListingField(listing)) {
             return false;
         }
@@ -74,58 +75,57 @@ bool parseRadioPageObject(const QString &extensionId, const ServiceRoutingTable 
         applyEffectiveActionItemScope(track, routing, extensionId, out.accountPin, scope, service, item, listing);
         out.tracks.append(std::move(track));
     }
-    if (reply.contains(QStringLiteral("chips"))) {
-        if (!reply.value(QStringLiteral("chips")).isArray()) {
+    if (const Json *chipsPtr = jsonqt::findField(reply, "chips")) {
+        if (!chipsPtr->is_array()) {
             return false;
         }
-        const auto chipsArr = reply.value(QStringLiteral("chips")).toArray();
-        if (chipsArr.size() > 32) {
+        if (chipsPtr->size() > 32) {
             return false;
         }
-        for (const auto &value : chipsArr) {
-            const auto obj = value.toObject();
-            const QString chipId = obj.value(QStringLiteral("id")).toString();
-            const QString label = plainText(obj.value(QStringLiteral("label")).toString());
+        for (const auto &obj : *chipsPtr) {
+            const QString chipId = jsonqt::qstr(obj, "id");
+            const QString label = plainText(jsonqt::qstr(obj, "label"));
             if (chipId.isEmpty() || chipId.toUtf8().size() > 512 || label.isEmpty() || label.size() > 80) {
                 return false;
             }
-            out.chips.append({chipId, label, obj.value(QStringLiteral("active")).toBool()});
+            out.chips.append({chipId, label, jsonqt::boolField(obj, "active", false)});
         }
     }
     return true;
 }
 
-static bool validPlaylistCursor(const QJsonValue &cursor)
+static bool validPlaylistCursor(const Json *cursor)
 {
-    return cursor.isNull() || cursor.isUndefined()
-        || (cursor.isString() && !cursor.toString().isEmpty() && validBoundedToken(cursor.toString(), 4096));
+    return cursor == nullptr || cursor->is_null()
+        || (cursor->is_string() && !jsonqt::qstrVal(*cursor).isEmpty() && validBoundedToken(jsonqt::qstrVal(*cursor), 4096));
 }
 } // namespace
 using namespace Qt::StringLiterals;
 
 namespace muzaiten::extension_host_detail {
 
-bool parseExtensionTrackObject(const QString &extensionId, const QJsonObject &object, Track &out)
+bool parseExtensionTrackObject(const QString &extensionId, const Json &object, Track &out)
 {
-    const QString item = object.value(QStringLiteral("item")).toString();
-    out.title = plainText(object.value(QStringLiteral("title")).toString());
+    if (!object.is_object()) return false;
+    const QString item = jsonqt::qstr(object, "item");
+    out.title = plainText(jsonqt::qstr(object, "title"));
     if (item.isEmpty() || item.toUtf8().size() > 512 || item.contains(QChar::Null) || out.title.isEmpty()) {
         return false;
     }
     out.path = MediaRef{extensionId, item}.toUri();
-    out.artistName = plainText(object.value(QStringLiteral("artist")).toString());
-    out.albumArtistName = plainText(object.value(QStringLiteral("album_artist")).toString());
-    out.albumTitle = plainText(object.value(QStringLiteral("album")).toString());
-    out.date = plainText(object.value(QStringLiteral("date")).toString());
-    out.codec = plainText(object.value(QStringLiteral("codec")).toString());
-    out.durationMs = std::max<qint64>(0, object.value(QStringLiteral("duration_ms")).toInteger());
-    out.trackNumber = std::max(0, object.value(QStringLiteral("track_number")).toInt());
-    out.discNumber = std::max(0, object.value(QStringLiteral("disc_number")).toInt());
-    out.sampleRateHz = std::max(0, object.value(QStringLiteral("sample_rate_hz")).toInt());
-    out.bitDepth = std::max(0, object.value(QStringLiteral("bit_depth")).toInt());
-    out.channels = std::max(0, object.value(QStringLiteral("channels")).toInt());
-    if (const auto artVal = object.value(QStringLiteral("artwork")); !artVal.isUndefined() && !artVal.isNull()) {
-        if (const auto parsed = ExtensionArtworkDescriptor::parse(artVal)) {
+    out.artistName = plainText(jsonqt::qstr(object, "artist"));
+    out.albumArtistName = plainText(jsonqt::qstr(object, "album_artist"));
+    out.albumTitle = plainText(jsonqt::qstr(object, "album"));
+    out.date = plainText(jsonqt::qstr(object, "date"));
+    out.codec = plainText(jsonqt::qstr(object, "codec"));
+    out.durationMs = std::max<qint64>(0, jsonqt::int64Field(object, "duration_ms", 0));
+    out.trackNumber = std::max(0, jsonqt::intField(object, "track_number", 0));
+    out.discNumber = std::max(0, jsonqt::intField(object, "disc_number", 0));
+    out.sampleRateHz = std::max(0, jsonqt::intField(object, "sample_rate_hz", 0));
+    out.bitDepth = std::max(0, jsonqt::intField(object, "bit_depth", 0));
+    out.channels = std::max(0, jsonqt::intField(object, "channels", 0));
+    if (const Json *artVal = jsonqt::findField(object, "artwork"); artVal && !artVal->is_null()) {
+        if (const auto parsed = ExtensionArtworkDescriptor::parse(*artVal)) {
             out.extensionArtworkRef = parsed->ref;
             out.extensionArtworkSha256 = parsed->sha256Hex();
             out.extensionArtworkWidth = parsed->width.value_or(0);
@@ -133,16 +133,16 @@ bool parseExtensionTrackObject(const QString &extensionId, const QJsonObject &ob
             out.extensionArtworkProvisional = parsed->provisional;
         }
     }
-    const QString likeStatus = plainText(object.value(QStringLiteral("like_status")).toString()).toLower();
+    const QString likeStatus = plainText(jsonqt::qstr(object, "like_status")).toLower();
     if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
         || likeStatus == QLatin1String("indifferent")) {
         out.extensionLikeStatus = likeStatus;
     }
-    const QString albumKey = plainText(object.value(QStringLiteral("album_key")).toString());
+    const QString albumKey = plainText(jsonqt::qstr(object, "album_key"));
     if (!albumKey.isEmpty() && albumKey.size() <= 512) out.extensionAlbumKey = albumKey;
-    const QString artistKey = plainText(object.value(QStringLiteral("artist_key")).toString());
+    const QString artistKey = plainText(jsonqt::qstr(object, "artist_key"));
     if (!artistKey.isEmpty() && artistKey.size() <= 512) out.extensionArtistKey = artistKey;
-    const QString isrc = plainText(object.value(QStringLiteral("isrc")).toString());
+    const QString isrc = plainText(jsonqt::qstr(object, "isrc"));
     if (!isrc.isEmpty() && isrc.size() <= 32 && !isrc.contains(QLatin1String("://")))
         out.isrc = isrc;
     return true;
@@ -206,19 +206,19 @@ void ExtensionHost::Impl::sendLeaseRelease(Entry &entry, const MediaLease &lease
     if (!entry.process || !entry.process->ready() || !entry.manifest.status.granted.contains(QStringLiteral("lease")))
         return;
     if (entry.generation != lease.processGeneration) return;
-    QJsonObject params{
-        {QStringLiteral("lease"), lease.leaseId},
-        {QStringLiteral("occurrence"), lease.occurrenceId},
+    Json params = {
+        {"lease", jsonqt::jstr(lease.leaseId)},
+        {"occurrence", jsonqt::jstr(lease.occurrenceId)},
     };
     if (!lease.connectionId.isEmpty() && lease.connectionGeneration > 0) {
-        params.insert(QStringLiteral("connection"), lease.connectionId);
-        params.insert(QStringLiteral("generation"), lease.connectionGeneration);
+        params["connection"] = jsonqt::jstr(lease.connectionId);
+        params["generation"] = lease.connectionGeneration;
     } else if (entry.binding) {
         const auto ctx = entry.binding->toJson();
-        for (auto it = ctx.begin(); it != ctx.end(); ++it) params.insert(it.key(), it.value());
+        for (auto it = ctx.begin(); it != ctx.end(); ++it) params[it.key()] = it.value();
     }
     const auto reqId = ++nextRequest;
-    entry.process->request(reqId, QStringLiteral("lease.release"), params, 2000, [](Async::Result<QJsonObject>) {}, 0, lease.speculative);
+    entry.process->request(reqId, QStringLiteral("lease.release"), params, 2000, [](Async::Result<Json>) {}, 0, lease.speculative);
 }
 
 void ExtensionHost::Impl::releaseLease(const MediaLease &lease)
@@ -274,13 +274,13 @@ Async::RequestId ExtensionHost::Impl::checkLease(const MediaLease &lease, MediaR
             || entry->binding->generation != lease.connectionGeneration)
             return failCheck(QStringLiteral("stale_connection"));
     }
-    QJsonObject params{
-        {QStringLiteral("lease"), lease.leaseId},
-        {QStringLiteral("occurrence"), lease.occurrenceId},
+    Json params = {
+        {"lease", jsonqt::jstr(lease.leaseId)},
+        {"occurrence", jsonqt::jstr(lease.occurrenceId)},
     };
     if (entry->binding) {
         const auto ctx = entry->binding->toJson();
-        for (auto it = ctx.begin(); it != ctx.end(); ++it) params.insert(it.key(), it.value());
+        for (auto it = ctx.begin(); it != ctx.end(); ++it) params[it.key()] = it.value();
     }
     requests.insert(reqId, lease.extensionId);
     entry->idleSince = now();
@@ -288,7 +288,7 @@ Async::RequestId ExtensionHost::Impl::checkLease(const MediaLease &lease, MediaR
     const QString leaseId = lease.leaseId;
     const quint64 generation = lease.processGeneration;
     entry->process->request(reqId, QStringLiteral("lease.check"), params, 4000,
-        [this, reqId, extId, leaseId, generation, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [this, reqId, extId, leaseId, generation, done = std::move(done)](Async::Result<Json> reply) mutable {
             requests.remove(reqId);
             auto *current = find(extId);
             if (!reply.ok()) {
@@ -299,7 +299,8 @@ Async::RequestId ExtensionHost::Impl::checkLease(const MediaLease &lease, MediaR
                 return;
             }
             qint64 expiresAtMs = 0;
-            const bool validExpiry = extensionPositiveInteger(reply.value->value(QStringLiteral("expires_at_ms")), expiresAtMs)
+            const Json *expiresField = jsonqt::findField(*reply.value, "expires_at_ms");
+            const bool validExpiry = expiresField && extensionPositiveInteger(*expiresField, expiresAtMs)
                 && expiresAtMs > now() + 30000;
             if (!current || !live(*current, generation) || !current->leases.contains(leaseId) || !validExpiry) {
                 if (current && current->generation == generation) current->leases.remove(leaseId);
@@ -335,7 +336,7 @@ void ExtensionHost::Impl::invalidateLeases(Entry &entry, const QString &leaseId,
     mediaResolver.notifyLeaseInvalidated(id, connectionId, leaseId, reason);
 }
 
-bool ExtensionHost::Impl::libraryRequestBinding(const Entry &entry, quint64 generation, const QJsonObject &params,
+bool ExtensionHost::Impl::libraryRequestBinding(const Entry &entry, quint64 generation, const Json &params,
                            const QString &capability, std::optional<ExtensionConnectionRef> &scopedOut,
                            QString &errorOut) const
 {
@@ -424,7 +425,7 @@ PublicMetadataCacheLookup ExtensionHost::Impl::makePublicCacheLookup(std::shared
     };
 }
 
-void ExtensionHost::Impl::requestLibraryRead(Entry &entry, quint64 generation, const QJsonObject &params,
+void ExtensionHost::Impl::requestLibraryRead(Entry &entry, quint64 generation, const Json &params,
                         const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
                         ExtensionProcess::IncomingReply reply)
 {
@@ -504,9 +505,9 @@ void ExtensionHost::Impl::requestLibraryRead(Entry &entry, quint64 generation, c
                 reply({}, result.error());
                 return;
             }
-            QJsonObject response = scoped ? scoped->toJson() : QJsonObject{};
-            response.insert(QStringLiteral("revision"), static_cast<qint64>(result->revision));
-            response.insert(QStringLiteral("items"), result->items);
+            Json response = scoped ? scoped->toJson() : Json::object();
+            response["revision"] = static_cast<qint64>(result->revision);
+            response["items"] = std::move(result->items);
             if (result->hasMore) {
                 const QString cursor = QString::fromStdString(muzaiten::native::randomUuidV4());
                 while (current->libraryCursorOrder.size() >= ExtensionLibrary::maxCursorsPerExtension) {
@@ -515,16 +516,16 @@ void ExtensionHost::Impl::requestLibraryRead(Entry &entry, quint64 generation, c
                 }
                 current->libraryCursors.insert(cursor, {generation, connId, connGen, queryDigest, result->next});
                 current->libraryCursorOrder.append(cursor);
-                response.insert(QStringLiteral("next"), cursor);
+                response["next"] = jsonqt::jstr(cursor);
             } else {
-                response.insert(QStringLiteral("next"), QJsonValue());
+                response["next"] = nullptr;
             }
             current->idleSince = now();
             reply(std::move(response), {});
         });
 }
 
-void ExtensionHost::Impl::requestLibraryCommand(Entry &entry, quint64 generation, const QJsonObject &params,
+void ExtensionHost::Impl::requestLibraryCommand(Entry &entry, quint64 generation, const Json &params,
                            const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
                            ExtensionProcess::IncomingReply reply)
 {
@@ -574,13 +575,13 @@ void ExtensionHost::Impl::requestLibraryCommand(Entry &entry, quint64 generation
     }
 }
 
-Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &action, const QJsonObject &input,
+Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &action, const Json &input,
                                             std::function<void(Async::Result<ActionResult>)> done)
 {
     const auto *entry = d->find(id);
     const bool exists = entry && std::any_of(entry->manifest.status.actions.cbegin(), entry->manifest.status.actions.cend(),
                                            [&](const auto &a) { return a.id == action; });
-    if (!exists || QJsonDocument(input).toJson(QJsonDocument::Compact).size() > 16384) {
+    if (!exists || muzaiten::native::dumpJson(input).size() > 16384) {
         const auto request = ++d->nextRequest;
         d->post([done = std::move(done), request]() mutable {
             done({request, 0, Async::Status::Failed, {}, {QStringLiteral("invalid_extension_action"), QStringLiteral("Invalid extension action or input")}});
@@ -588,67 +589,69 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
         return request;
     }
     const auto routing = serviceRouting();
-    return d->request(id, QStringLiteral("actions.invoke"), {{QStringLiteral("action"), action}, {QStringLiteral("input"), input}},
-        [id, routing, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+    return d->request(id, QStringLiteral("actions.invoke"), Json{{"action", jsonqt::jstr(action)}, {"input", input}},
+        [id, routing, done = std::move(done)](Async::Result<Json> reply) mutable {
             Async::Result<ActionResult> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
                 ActionResult actionResult;
-                actionResult.kind = reply.value->value(QStringLiteral("kind")).toString();
+                actionResult.kind = jsonqt::qstr(*reply.value, "kind");
                 bool valid = true;
                 if (actionResult.kind == QStringLiteral("message"))
-                    actionResult.message = plainText(reply.value->value(QStringLiteral("text")).toString());
+                    actionResult.message = plainText(jsonqt::qstr(*reply.value, "text"));
                 else if (actionResult.kind == QStringLiteral("enqueue") || actionResult.kind == QStringLiteral("play-next") || actionResult.kind == QStringLiteral("play-now")) {
-                    const auto items = reply.value->value(QStringLiteral("items")).toArray();
-                    valid = reply.value->value(QStringLiteral("items")).isArray() && items.size() <= 5000;
-                    const QString connId = reply.value->value(QStringLiteral("connection")).toString();
-                    for (const auto &value : items) {
-                        const auto object = value.toObject();
-                        const QString item = object.value(QStringLiteral("item")).toString();
-                        Track track;
-                        track.title = plainText(object.value(QStringLiteral("title")).toString());
-                        if (item.isEmpty() || item.toUtf8().size() > 512 || item.contains(QChar::Null) || track.title.isEmpty()) { valid = false; break; }
-                        track.path = MediaRef{id, item}.toUri();
-                        track.artistName = plainText(object.value(QStringLiteral("artist")).toString());
-                        track.albumArtistName = plainText(object.value(QStringLiteral("album_artist")).toString());
-                        track.albumTitle = plainText(object.value(QStringLiteral("album")).toString());
-                        track.date = plainText(object.value(QStringLiteral("date")).toString());
-                        track.codec = plainText(object.value(QStringLiteral("codec")).toString());
-                        track.durationMs = std::max<qint64>(0, object.value(QStringLiteral("duration_ms")).toInteger());
-                        track.trackNumber = std::max(0, object.value(QStringLiteral("track_number")).toInt());
-                        track.discNumber = std::max(0, object.value(QStringLiteral("disc_number")).toInt());
-                        track.sampleRateHz = std::max(0, object.value(QStringLiteral("sample_rate_hz")).toInt());
-                        track.bitDepth = std::max(0, object.value(QStringLiteral("bit_depth")).toInt());
-                        track.channels = std::max(0, object.value(QStringLiteral("channels")).toInt());
-                        const QString scope = object.value(QStringLiteral("scope")).toString().trimmed();
-                        const QString service = object.value(QStringLiteral("service")).toString().trimmed();
-                        const QString listing = object.value(QStringLiteral("listing")).toString().trimmed();
-                        if (!validListingField(listing)) { valid = false; break; }
-                        if (!listing.isEmpty()) track.extensionListingId = listing;
-                        applyEffectiveActionItemScope(track, routing.get(), id, connId, scope, service, item, listing);
-                        const QString likeStatus = plainText(object.value(QStringLiteral("like_status")).toString()).toLower();
-                        if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
-                            || likeStatus == QLatin1String("indifferent")) {
-                            track.extensionLikeStatus = likeStatus;
-                        }
-                        const QString albumKey = plainText(object.value(QStringLiteral("album_key")).toString());
-                        if (!albumKey.isEmpty() && albumKey.size() <= 512) track.extensionAlbumKey = albumKey;
-                        const QString artistKey = plainText(object.value(QStringLiteral("artist_key")).toString());
-                        if (!artistKey.isEmpty() && artistKey.size() <= 512) track.extensionArtistKey = artistKey;
-                        const QString isrc = plainText(object.value(QStringLiteral("isrc")).toString());
-                        if (!isrc.isEmpty() && isrc.size() <= 32 && !isrc.contains(QLatin1String("://")))
-                            track.isrc = isrc;
-                        if (const auto artVal = object.value(QStringLiteral("artwork"));
-                            !artVal.isUndefined() && !artVal.isNull()) {
-                            if (const auto parsed = ExtensionArtworkDescriptor::parse(artVal)) {
-                                track.extensionArtworkRef = parsed->ref;
-                                track.extensionArtworkSha256 = parsed->sha256Hex();
-                                track.extensionArtworkWidth = parsed->width.value_or(0);
-                                track.extensionArtworkHeight = parsed->height.value_or(0);
-                                track.extensionArtworkProvisional = parsed->provisional;
+                    const Json *itemsPtr = jsonqt::findField(*reply.value, "items");
+                    valid = itemsPtr && itemsPtr->is_array() && itemsPtr->size() <= 5000;
+                    const QString connId = jsonqt::qstr(*reply.value, "connection");
+                    if (valid) {
+                        for (const auto &object : *itemsPtr) {
+                            if (!object.is_object()) { valid = false; break; }
+                            const QString item = jsonqt::qstr(object, "item");
+                            Track track;
+                            track.title = plainText(jsonqt::qstr(object, "title"));
+                            if (item.isEmpty() || item.toUtf8().size() > 512 || item.contains(QChar::Null) || track.title.isEmpty()) { valid = false; break; }
+                            track.path = MediaRef{id, item}.toUri();
+                            track.artistName = plainText(jsonqt::qstr(object, "artist"));
+                            track.albumArtistName = plainText(jsonqt::qstr(object, "album_artist"));
+                            track.albumTitle = plainText(jsonqt::qstr(object, "album"));
+                            track.date = plainText(jsonqt::qstr(object, "date"));
+                            track.codec = plainText(jsonqt::qstr(object, "codec"));
+                            track.durationMs = std::max<qint64>(0, jsonqt::int64Field(object, "duration_ms", 0));
+                            track.trackNumber = std::max(0, jsonqt::intField(object, "track_number", 0));
+                            track.discNumber = std::max(0, jsonqt::intField(object, "disc_number", 0));
+                            track.sampleRateHz = std::max(0, jsonqt::intField(object, "sample_rate_hz", 0));
+                            track.bitDepth = std::max(0, jsonqt::intField(object, "bit_depth", 0));
+                            track.channels = std::max(0, jsonqt::intField(object, "channels", 0));
+                            const QString scope = jsonqt::qstr(object, "scope").trimmed();
+                            const QString service = jsonqt::qstr(object, "service").trimmed();
+                            const QString listing = jsonqt::qstr(object, "listing").trimmed();
+                            if (!validListingField(listing)) { valid = false; break; }
+                            if (!listing.isEmpty()) track.extensionListingId = listing;
+                            applyEffectiveActionItemScope(track, routing.get(), id, connId, scope, service, item, listing);
+                            const QString likeStatus = plainText(jsonqt::qstr(object, "like_status")).toLower();
+                            if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
+                                || likeStatus == QLatin1String("indifferent")) {
+                                track.extensionLikeStatus = likeStatus;
                             }
+                            const QString albumKey = plainText(jsonqt::qstr(object, "album_key"));
+                            if (!albumKey.isEmpty() && albumKey.size() <= 512) track.extensionAlbumKey = albumKey;
+                            const QString artistKey = plainText(jsonqt::qstr(object, "artist_key"));
+                            if (!artistKey.isEmpty() && artistKey.size() <= 512) track.extensionArtistKey = artistKey;
+                            const QString isrc = plainText(jsonqt::qstr(object, "isrc"));
+                            if (!isrc.isEmpty() && isrc.size() <= 32 && !isrc.contains(QLatin1String("://")))
+                                track.isrc = isrc;
+                            if (const Json *artVal = jsonqt::findField(object, "artwork");
+                                artVal && !artVal->is_null()) {
+                                if (const auto parsed = ExtensionArtworkDescriptor::parse(*artVal)) {
+                                    track.extensionArtworkRef = parsed->ref;
+                                    track.extensionArtworkSha256 = parsed->sha256Hex();
+                                    track.extensionArtworkWidth = parsed->width.value_or(0);
+                                    track.extensionArtworkHeight = parsed->height.value_or(0);
+                                    track.extensionArtworkProvisional = parsed->provisional;
+                                }
+                            }
+                            actionResult.tracks.append(std::move(track));
                         }
-                        actionResult.tracks.append(std::move(track));
                     }
                 } else valid = false;
                 if (valid) result.value = std::move(actionResult);
@@ -666,35 +669,35 @@ Async::RequestId ExtensionHost::listExtensionPlaylists(const QString &id, const 
                                                        std::function<void(Async::Result<ExtensionPlaylistList>)> done,
                                                       const QString &accountPin)
 {
-    QJsonObject params;
-    if (!cursor.isEmpty()) params.insert(QStringLiteral("cursor"), cursor);
+    Json params = Json::object();
+    if (!cursor.isEmpty()) params["cursor"] = jsonqt::jstr(cursor);
     return d->requestTrackAction(id, QStringLiteral("playlists.list"), std::move(params), accountPin,
-        [done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [done = std::move(done)](Async::Result<Json> reply) mutable {
             Async::Result<ExtensionPlaylistList> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
-                const auto arr = reply.value->value(QStringLiteral("playlists")).toArray();
-                bool valid = reply.value->value(QStringLiteral("playlists")).isArray() && arr.size() <= 500
-                    && validPlaylistCursor(reply.value->value(u"next"_s));
+                const Json *arrPtr = jsonqt::findField(*reply.value, "playlists");
+                bool valid = arrPtr && arrPtr->is_array() && arrPtr->size() <= 500
+                    && validPlaylistCursor(jsonqt::findField(*reply.value, "next"));
                 QSet<QString> ids;
                 ExtensionPlaylistList list;
-                list.nextCursor = reply.value->value(QStringLiteral("next")).isString()
-                    ? reply.value->value(QStringLiteral("next")).toString() : QString{};
-                for (const auto &val : arr) {
-                    const auto obj = val.toObject();
-                    ExtensionPlaylistSummary summary;
-                    summary.id = obj.value(QStringLiteral("id")).toString();
-                    summary.title = plainText(obj.value(QStringLiteral("title")).toString());
-                    summary.revision = obj.value(QStringLiteral("revision")).toString();
-                    summary.itemCount = obj.value(QStringLiteral("item_count")).toInt(-1);
-                    summary.editable = obj.value(QStringLiteral("editable")).toBool(false);
-                    if (summary.id.trimmed().isEmpty() || summary.id.toUtf8().size() > 512 || summary.title.isEmpty()
-                        || summary.id.contains(QChar::Null) || ids.contains(summary.id)) {
-                        valid = false;
-                        break;
+                list.nextCursor = jsonqt::qstr(*reply.value, "next");
+                if (valid) {
+                    for (const auto &obj : *arrPtr) {
+                        ExtensionPlaylistSummary summary;
+                        summary.id = jsonqt::qstr(obj, "id");
+                        summary.title = plainText(jsonqt::qstr(obj, "title"));
+                        summary.revision = jsonqt::qstr(obj, "revision");
+                        summary.itemCount = jsonqt::intField(obj, "item_count", -1);
+                        summary.editable = jsonqt::boolField(obj, "editable", false);
+                        if (summary.id.trimmed().isEmpty() || summary.id.toUtf8().size() > 512 || summary.title.isEmpty()
+                            || summary.id.contains(QChar::Null) || ids.contains(summary.id)) {
+                            valid = false;
+                            break;
+                        }
+                        ids.insert(summary.id);
+                        list.playlists.append(std::move(summary));
                     }
-                    ids.insert(summary.id);
-                    list.playlists.append(std::move(summary));
                 }
                 if (valid) result.value = std::move(list);
                 else {
@@ -710,78 +713,80 @@ Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const Q
                                                       std::function<void(Async::Result<ExtensionPlaylistDetail>)> done,
                                                       const QString &accountPin)
 {
-    QJsonObject params{{QStringLiteral("playlist_id"), playlistId}};
-    if (!cursor.isEmpty()) params.insert(QStringLiteral("cursor"), cursor);
+    Json params = {{"playlist_id", jsonqt::jstr(playlistId)}};
+    if (!cursor.isEmpty()) params["cursor"] = jsonqt::jstr(cursor);
     const auto routing = serviceRouting();
     return d->requestTrackAction(id, QStringLiteral("playlists.read"), std::move(params), accountPin,
-        [id, playlistId, routing, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [id, playlistId, routing, done = std::move(done)](Async::Result<Json> reply) mutable {
             Async::Result<ExtensionPlaylistDetail> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
                 ExtensionPlaylistDetail detail;
-                detail.playlistId = reply.value->value(QStringLiteral("playlist_id")).toString();
-                detail.title = plainText(reply.value->value(QStringLiteral("title")).toString());
-                detail.revision = reply.value->value(QStringLiteral("revision")).toString();
-                detail.editable = reply.value->value(QStringLiteral("editable")).toBool(false);
-                detail.complete = reply.value->value(u"complete"_s).toBool();
-                detail.collectionKind = reply.value->value(u"collection_kind"_s).toString();
-                detail.ordering = reply.value->value(u"ordering"_s).toString();
-                const auto total = reply.value->value(u"total_count"_s);
-                detail.totalCount = total.toInt(-1);
-                const auto orderingsVal = reply.value->value(u"available_orderings"_s);
-                const auto orderingsArr = orderingsVal.toArray();
-                bool orderingsValid = orderingsVal.isUndefined() || orderingsVal.isNull()
-                    || (orderingsVal.isArray() && orderingsArr.size() <= 32);
-                if (orderingsValid && orderingsVal.isArray()) {
-                    for (const auto &value : orderingsArr) {
-                        if (!value.isString() || value.toString().isEmpty()
-                            || !validBoundedToken(value.toString(), 64)) {
+                detail.playlistId = jsonqt::qstr(*reply.value, "playlist_id");
+                detail.title = plainText(jsonqt::qstr(*reply.value, "title"));
+                detail.revision = jsonqt::qstr(*reply.value, "revision");
+                detail.editable = jsonqt::boolField(*reply.value, "editable", false);
+                detail.complete = jsonqt::boolField(*reply.value, "complete", false);
+                detail.collectionKind = jsonqt::qstr(*reply.value, "collection_kind");
+                detail.ordering = jsonqt::qstr(*reply.value, "ordering");
+                const Json *total = jsonqt::findField(*reply.value, "total_count");
+                detail.totalCount = total ? jsonqt::intVal(*total, -1) : -1;
+                const Json *orderingsVal = jsonqt::findField(*reply.value, "available_orderings");
+                bool orderingsValid = !orderingsVal || orderingsVal->is_null()
+                    || (orderingsVal->is_array() && orderingsVal->size() <= 32);
+                if (orderingsValid && orderingsVal && orderingsVal->is_array()) {
+                    for (const auto &value : *orderingsVal) {
+                        const QString s = jsonqt::qstrVal(value);
+                        if (!value.is_string() || s.isEmpty() || !validBoundedToken(s, 64)) {
                             orderingsValid = false;
                             break;
                         }
-                        detail.availableOrderings.append(value.toString());
+                        detail.availableOrderings.append(s);
                     }
                 }
-                detail.nextCursor = reply.value->value(QStringLiteral("next")).isString()
-                    ? reply.value->value(QStringLiteral("next")).toString() : QString{};
-                const auto itemsVal = reply.value->value(QStringLiteral("items"));
-                const auto itemsArr = itemsVal.toArray();
+                detail.nextCursor = jsonqt::qstr(*reply.value, "next");
+                const Json *itemsVal = jsonqt::findField(*reply.value, "items");
                 bool valid = !playlistId.isEmpty() && detail.playlistId == playlistId
                     && !detail.revision.trimmed().isEmpty() && validBoundedToken(detail.revision, 512)
                     && validBoundedToken(detail.collectionKind, 64)
                     && validBoundedToken(detail.ordering, 64)
                     && orderingsValid
-                    && validPlaylistCursor(reply.value->value(u"next"_s))
-                    && (total.isUndefined() || total.isNull() || detail.totalCount >= 0)
-                    && itemsVal.isArray() && itemsArr.size() <= 5000;
+                    && validPlaylistCursor(jsonqt::findField(*reply.value, "next"))
+                    && (!total || total->is_null() || detail.totalCount >= 0)
+                    && itemsVal && itemsVal->is_array() && itemsVal->size() <= 5000;
                 QSet<QString> keys;
-                const QString connId = reply.value->value(QStringLiteral("connection")).toString();
-                for (const auto &val : itemsArr) {
-                    const auto obj = val.toObject();
-                    ExtensionPlaylistItem entry;
-                    entry.item = obj.value(QStringLiteral("item")).toString();
-                    entry.occurrenceKey = obj.value(QStringLiteral("occurrence_key")).toString();
-                    qint64 added = 0;
-                    if (extensionPositiveInteger(obj.value(u"added_at_ms"_s), added)) entry.addedAtMs = added;
-                    auto display = obj;
-                    if (display.value(u"title"_s).toString().isEmpty()) display.insert(u"title"_s, entry.item);
-                    if (entry.occurrenceKey.trimmed().isEmpty() || entry.occurrenceKey.contains(QChar::Null)
-                        || keys.contains(entry.occurrenceKey) || !parseExtensionTrackObject(id, display, entry.track)) {
-                        valid = false;
-                        break;
+                const QString connId = jsonqt::qstr(*reply.value, "connection");
+                if (valid) {
+                    for (const auto &obj : *itemsVal) {
+                        if (!obj.is_object()) { valid = false; break; }
+                        ExtensionPlaylistItem entry;
+                        entry.item = jsonqt::qstr(obj, "item");
+                        entry.occurrenceKey = jsonqt::qstr(obj, "occurrence_key");
+                        qint64 added = 0;
+                        if (const Json *addedVal = jsonqt::findField(obj, "added_at_ms");
+                            addedVal && extensionPositiveInteger(*addedVal, added)) {
+                            entry.addedAtMs = added;
+                        }
+                        Json display = obj;
+                        if (jsonqt::qstr(display, "title").isEmpty()) display["title"] = jsonqt::jstr(entry.item);
+                        if (entry.occurrenceKey.trimmed().isEmpty() || entry.occurrenceKey.contains(QChar::Null)
+                            || keys.contains(entry.occurrenceKey) || !parseExtensionTrackObject(id, display, entry.track)) {
+                            valid = false;
+                            break;
+                        }
+                        const QString scope = jsonqt::qstr(obj, "scope").trimmed();
+                        const QString service = jsonqt::qstr(obj, "service").trimmed();
+                        const QString listing = jsonqt::qstr(obj, "listing").trimmed();
+                        if (!validListingField(listing)) {
+                            valid = false;
+                            break;
+                        }
+                        if (!listing.isEmpty()) entry.track.extensionListingId = listing;
+                        applyEffectiveActionItemScope(entry.track, routing.get(), id, connId, scope, service, entry.item, listing);
+                        entry.track.queueOccurrenceId = entry.occurrenceKey;
+                        keys.insert(entry.occurrenceKey);
+                        detail.items.append(std::move(entry));
                     }
-                    const QString scope = obj.value(QStringLiteral("scope")).toString().trimmed();
-                    const QString service = obj.value(QStringLiteral("service")).toString().trimmed();
-                    const QString listing = obj.value(QStringLiteral("listing")).toString().trimmed();
-                    if (!validListingField(listing)) {
-                        valid = false;
-                        break;
-                    }
-                    if (!listing.isEmpty()) entry.track.extensionListingId = listing;
-                    applyEffectiveActionItemScope(entry.track, routing.get(), id, connId, scope, service, entry.item, listing);
-                    entry.track.queueOccurrenceId = entry.occurrenceKey;
-                    keys.insert(entry.occurrenceKey);
-                    detail.items.append(std::move(entry));
                 }
                 if (valid) result.value = std::move(detail);
                 else {
@@ -799,33 +804,31 @@ Async::RequestId ExtensionHost::applyExtensionPlaylistDiff(const QString &id, co
                                                            std::function<void(Async::Result<ExtensionPlaylistApplyResult>)> done,
                                                            const QString &accountPin, bool confirmedReadd)
 {
-    QJsonObject params;
-    if (confirmedReadd) params.insert(QStringLiteral("confirm_readd"), true);
-    if (!playlistId.isEmpty()) params.insert(QStringLiteral("playlist_id"), playlistId);
-    if (!expectedRevision.isEmpty()) params.insert(QStringLiteral("expected_revision"), expectedRevision);
-    QJsonArray opsArr;
-    for (const auto &op : ops) opsArr.append(op.toJson());
-    params.insert(QStringLiteral("ops"), opsArr);
+    Json params = Json::object();
+    if (confirmedReadd) params["confirm_readd"] = true;
+    if (!playlistId.isEmpty()) params["playlist_id"] = jsonqt::jstr(playlistId);
+    if (!expectedRevision.isEmpty()) params["expected_revision"] = jsonqt::jstr(expectedRevision);
+    Json opsArr = Json::array();
+    for (const auto &op : ops) opsArr.push_back(op.toJson());
+    params["ops"] = std::move(opsArr);
     return d->requestTrackAction(id, QStringLiteral("playlists.apply_diff"), std::move(params), accountPin,
-        [playlistId, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [playlistId, done = std::move(done)](Async::Result<Json> reply) mutable {
             Async::Result<ExtensionPlaylistApplyResult> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
                 ExtensionPlaylistApplyResult applied;
-                applied.playlistId = reply.value->value(QStringLiteral("playlist_id")).toString();
-                applied.revision = reply.value->value(QStringLiteral("revision")).toString();
+                applied.playlistId = jsonqt::qstr(*reply.value, "playlist_id");
+                applied.revision = jsonqt::qstr(*reply.value, "revision");
                 bool valid = !applied.playlistId.isEmpty() && !applied.revision.trimmed().isEmpty()
                     && (playlistId.isEmpty() || playlistId == applied.playlistId);
                 QSet<QString> seenKeys;
-                if (reply.value->contains(QStringLiteral("occurrence_keys"))) {
-                    const auto keysVal = reply.value->value(QStringLiteral("occurrence_keys"));
-                    if (!keysVal.isArray()) {
+                if (const Json *keysVal = jsonqt::findField(*reply.value, "occurrence_keys")) {
+                    if (!keysVal->is_array()) {
                         valid = false;
                     } else {
-                        for (const auto &val : keysVal.toArray()) {
-                            const auto obj = val.toObject();
-                            const QString item = obj.value(QStringLiteral("item")).toString();
-                            const QString occ = obj.value(QStringLiteral("occurrence_key")).toString();
+                        for (const auto &obj : *keysVal) {
+                            const QString item = jsonqt::qstr(obj, "item");
+                            const QString occ = jsonqt::qstr(obj, "occurrence_key");
                             if (item.isEmpty() || occ.isEmpty() || seenKeys.contains(occ)) { valid = false; break; }
                             seenKeys.insert(occ);
                             applied.occurrenceKeys.append({item, occ});
@@ -846,16 +849,16 @@ Async::RequestId ExtensionHost::sendTrackFeedback(const QString &id, const QStri
                                                   std::function<void(Async::Result<ExtensionTrackFeedbackResult>)> done,
                                                   const QString &connectionId)
 {
-    QJsonObject params{{QStringLiteral("item"), item}, {QStringLiteral("feedback"), feedback}};
-    if (!connectionId.isEmpty()) params.insert(QStringLiteral("connection"), connectionId);
+    Json params = {{"item", jsonqt::jstr(item)}, {"feedback", jsonqt::jstr(feedback)}};
+    if (!connectionId.isEmpty()) params["connection"] = jsonqt::jstr(connectionId);
     return d->request(id, QStringLiteral("track.feedback"), params,
-        [done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [done = std::move(done)](Async::Result<Json> reply) mutable {
             Async::Result<ExtensionTrackFeedbackResult> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
                 ExtensionTrackFeedbackResult fb{
-                    reply.value->value(QStringLiteral("item")).toString(),
-                    reply.value->value(QStringLiteral("feedback")).toString()
+                    jsonqt::qstr(*reply.value, "item"),
+                    jsonqt::qstr(*reply.value, "feedback")
                 };
                 if (!fb.item.isEmpty() && (fb.feedback == QStringLiteral("like")
                     || fb.feedback == QStringLiteral("dislike") || fb.feedback == QStringLiteral("clear"))) {
@@ -966,13 +969,13 @@ Async::RequestId ExtensionHost::startExtensionRadio(const QString &id, const Ext
                                                     std::function<void(Async::Result<ExtensionRadioPage>)> done,
                                                       const QString &accountPin)
 {
-    QJsonObject params{{QStringLiteral("seed"), seed.toJson()}};
-    if (!chip.isEmpty()) params.insert(QStringLiteral("chip"), chip);
+    Json params = {{"seed", seed.toJson()}};
+    if (!chip.isEmpty()) params["chip"] = jsonqt::jstr(chip);
     const auto routing = serviceRouting();
     const auto route = routing->extension(id);
     const auto pin = accountPin.isEmpty() && route ? route->activeConnectionId : accountPin;
     return d->requestTrackAction(id, QStringLiteral("radio.start"), std::move(params), pin,
-        [id, routing, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [id, routing, done = std::move(done)](Async::Result<Json> reply) mutable {
             Async::Result<ExtensionRadioPage> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
@@ -991,10 +994,10 @@ Async::RequestId ExtensionHost::nextExtensionRadio(const QString &id, const QStr
                                                    std::function<void(Async::Result<ExtensionRadioPage>)> done,
                                                    const QString &accountPin)
 {
-    QJsonObject params{{QStringLiteral("session_id"), sessionId}, {QStringLiteral("cursor"), cursor}};
+    Json params = {{"session_id", jsonqt::jstr(sessionId)}, {"cursor", jsonqt::jstr(cursor)}};
     const auto routing = serviceRouting();
     return d->requestTrackAction(id, QStringLiteral("radio.next"), std::move(params), accountPin,
-        [id, routing, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [id, routing, done = std::move(done)](Async::Result<Json> reply) mutable {
             Async::Result<ExtensionRadioPage> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
@@ -1013,10 +1016,10 @@ Async::RequestId ExtensionHost::tuneExtensionRadio(const QString &id, const QStr
                                                    std::function<void(Async::Result<ExtensionRadioPage>)> done,
                                                    const QString &accountPin)
 {
-    QJsonObject params{{QStringLiteral("session_id"), sessionId}, {QStringLiteral("chip"), chip}};
+    Json params = {{"session_id", jsonqt::jstr(sessionId)}, {"chip", jsonqt::jstr(chip)}};
     const auto routing = serviceRouting();
     return d->requestTrackAction(id, QStringLiteral("radio.tune"), std::move(params), accountPin,
-        [id, routing, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [id, routing, done = std::move(done)](Async::Result<Json> reply) mutable {
             Async::Result<ExtensionRadioPage> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {

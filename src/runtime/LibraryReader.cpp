@@ -4,6 +4,7 @@
 
 #include "app/LegacyConversion.h"
 #include "core/AllocatorTuning.h"
+#include "core/JsonQt.h"
 #include "core/MediaRef.h"
 #include "core/ScanReadWitness.h"
 #include "db/AsyncStoreWorker.h"
@@ -28,7 +29,6 @@
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QHash>
-#include <QJsonDocument>
 #include <QMap>
 #include <QSet>
 #include <QVarLengthArray>
@@ -422,11 +422,11 @@ std::expected<QList<ScrobbleDeliveryStore::Listen>, QString> LibraryReader::sele
     try {
         for (const auto &row : *rows) {
             const auto seconds = listenSeconds(muzaiten::musicdata::decodeRecord(row.listen.body));
-            const auto snapshot = QJsonDocument::fromJson(row.snapshot);
-            if (!seconds || !snapshot.isObject() || snapshot.object().isEmpty())
+            const auto snapshot = muzaiten::jsonqt::parseJsonObject(row.snapshot);
+            if (!seconds || !snapshot || snapshot->empty())
                 return std::unexpected(QStringLiteral("Selected listen is missing its time or track"));
             result.append({QString::fromStdString(*row.listen.id), *seconds,
-                           ListenHistoryStore::trackFromSnapshot(snapshot.object())});
+                           ListenHistoryStore::trackFromSnapshot(*snapshot)});
         }
     } catch (const muzaiten::musicdata::CodecError &) {
         return std::unexpected(QStringLiteral("Could not decode the selected listen"));
@@ -480,7 +480,9 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
             row.timeKnown = seconds.has_value();
             row.listenId = QString::fromStdString(*entry.listen.id);
             row.listenedAtSecs = seconds.value_or(0);
-            row.track = ListenHistoryStore::trackFromSnapshot(QJsonDocument::fromJson(entry.snapshot).object());
+            const auto parsedSnap = muzaiten::jsonqt::parseJsonObject(entry.snapshot);
+            row.track = ListenHistoryStore::trackFromSnapshot(
+                parsedSnap ? *parsedSnap : muzaiten::native::Json::object());
             if (entry.snapshot.isEmpty()) {
                 const auto *display = musicdata::member(body, "display");
                 const auto text = [display](const char *name) {

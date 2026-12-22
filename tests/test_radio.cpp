@@ -1,5 +1,6 @@
 #include "core/FoldKey.h"
 #include "core/GenreTags.h"
+#include "core/JsonQt.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
 #include "db/SqlUtil.h"
@@ -19,6 +20,7 @@
 #include "scrobble/ListenHistoryStore.h"
 
 #include <random>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
@@ -32,6 +34,17 @@
 #include <limits>
 
 namespace {
+
+QJsonObject toQObj(const muzaiten::native::Json &j)
+{
+    return QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(j)).object();
+}
+
+muzaiten::native::Json fromQObj(const QJsonObject &o)
+{
+    return muzaiten::jsonqt::parseJsonObject(QJsonDocument(o).toJson(QJsonDocument::Compact))
+        .value_or(muzaiten::native::Json::object());
+}
 
 TrackScorer::Candidate makeCandidate(const QString &path, const QString &artistFolded,
                                      const QStringList &genresFolded, int year = 0,
@@ -2154,7 +2167,7 @@ void RadioTest::resolvedPickStoresReasonUnderResolvedPath()
     QCOMPARE(reasons.size(), 1);
     QCOMPARE(reasons.first().path, QStringLiteral("/best-copy.flac"));
 
-    const QJsonArray usedPaths = session.constraintState().value(QStringLiteral("usedPaths")).toArray();
+    const QJsonArray usedPaths = toQObj(session.constraintState()).value(QStringLiteral("usedPaths")).toArray();
     QStringList used;
     used.reserve(usedPaths.size());
     for (const QJsonValue &value : usedPaths) {
@@ -2184,7 +2197,7 @@ void RadioTest::deferredResolutionAliasesWorkerPick()
 
     QVERIFY(!session.reasonComponentsFor(QStringLiteral("/preferred.flac")).isEmpty());
     QCOMPARE(session.pickReasons().first().path, QStringLiteral("/preferred.flac"));
-    const QJsonArray usedPaths = session.constraintState().value(QStringLiteral("usedPaths")).toArray();
+    const QJsonArray usedPaths = toQObj(session.constraintState()).value(QStringLiteral("usedPaths")).toArray();
     QVERIFY(usedPaths.contains(QJsonValue(QStringLiteral("/candidate.flac"))));
     QVERIFY(usedPaths.contains(QJsonValue(QStringLiteral("/preferred.flac"))));
 }
@@ -2386,8 +2399,8 @@ void RadioTest::movingBatchMatchesRepeatedSingles()
     }
 
     QCOMPARE(trackPaths(batchPicks), trackPaths(singlePicks));
-    QCOMPARE(QJsonDocument(batch.constraintState()).toJson(QJsonDocument::Compact),
-             QJsonDocument(singles.constraintState()).toJson(QJsonDocument::Compact));
+    QCOMPARE(QJsonDocument(toQObj(batch.constraintState())).toJson(QJsonDocument::Compact),
+             QJsonDocument(toQObj(singles.constraintState())).toJson(QJsonDocument::Compact));
 }
 
 void RadioTest::movingPendingArtistThrottlePersistsAcrossCalls()
@@ -2413,8 +2426,8 @@ void RadioTest::movingPendingArtistThrottlePersistsAcrossCalls()
     }
 
     QCOMPARE(trackPaths(batchPicks), trackPaths(singlePicks));
-    QCOMPARE(QJsonDocument(batch.constraintState()).toJson(QJsonDocument::Compact),
-             QJsonDocument(singles.constraintState()).toJson(QJsonDocument::Compact));
+    QCOMPARE(QJsonDocument(toQObj(batch.constraintState())).toJson(QJsonDocument::Compact),
+             QJsonDocument(toQObj(singles.constraintState())).toJson(QJsonDocument::Compact));
 }
 
 void RadioTest::retainPendingPathsReportsNoOpRemovalAndReorder()
@@ -2429,7 +2442,7 @@ void RadioTest::retainPendingPathsReportsNoOpRemovalAndReorder()
                          30, 1'000'000'000, &rng);
     QCOMPARE(session.nextTracks(2, {}, resolvePathToTrack).size(), 2);
 
-    const QJsonArray pendingJson = session.constraintState().value(QStringLiteral("pendingPaths")).toArray();
+    const QJsonArray pendingJson = toQObj(session.constraintState()).value(QStringLiteral("pendingPaths")).toArray();
     QStringList pending;
     for (const QJsonValue &value : pendingJson) {
         pending.push_back(value.toString());
@@ -2472,12 +2485,12 @@ void RadioTest::movingConfirmationReplacesPendingContext()
     QCOMPARE(trackPaths(started), trackPaths(pendingStarted));
     QCOMPARE(started.first().path, QStringLiteral("/started"));
 
-    const QJsonObject pendingBefore = confirmed.constraintState();
+    const QJsonObject pendingBefore = toQObj(confirmed.constraintState());
     QCOMPARE(pendingBefore.value(QStringLiteral("confirmedContext")).toArray().size(), 0);
     QCOMPARE(pendingBefore.value(QStringLiteral("pendingPaths")).toArray().size(), 1);
 
     confirmed.notePlayed(started.first());
-    const QJsonObject confirmedState = confirmed.constraintState();
+    const QJsonObject confirmedState = toQObj(confirmed.constraintState());
     QCOMPARE(confirmedState.value(QStringLiteral("pendingPaths")).toArray().size(), 0);
     const QJsonArray confirmedRows = confirmedState.value(QStringLiteral("confirmedContext")).toArray();
     QCOMPARE(confirmedRows.size(), 1);
@@ -2522,7 +2535,7 @@ void RadioTest::movingPendingInvalidationDoesNotConfirm()
     QCOMPARE(invalidated.nextTracks(1, holdFuture, resolvePathToTrack).size(), 1);
     invalidated.retainPendingPaths({QStringLiteral("/not-pending")});
 
-    const QJsonObject invalidatedState = invalidated.constraintState();
+    const QJsonObject invalidatedState = toQObj(invalidated.constraintState());
     QCOMPARE(invalidatedState.value(QStringLiteral("pendingPaths")).toArray().size(), 0);
     QCOMPARE(invalidatedState.value(QStringLiteral("confirmedContext")).toArray().size(), 0);
 
@@ -2561,7 +2574,7 @@ void RadioTest::movingConfirmedContextSurvivesPendingReconciliation()
     session.notePlayed(started.first());
     session.retainPendingPaths({});
 
-    const QJsonObject state = session.constraintState();
+    const QJsonObject state = toQObj(session.constraintState());
     QCOMPARE(state.value(QStringLiteral("pendingPaths")).toArray().size(), 0);
     QCOMPARE(state.value(QStringLiteral("confirmedContext")).toArray().size(), 1);
     const QVector<Track> future = session.nextTracks(1, {}, resolvePathToTrack);
@@ -2583,7 +2596,7 @@ void RadioTest::movingConfirmedWeightsOutliveArtistThrottle()
         session.notePlayed(playedTrack(pool.at(i).path, QStringLiteral("Artist %1").arg(i)));
     }
 
-    const QJsonObject state = session.constraintState();
+    const QJsonObject state = toQObj(session.constraintState());
     QCOMPARE(state.value(QStringLiteral("recentArtists")).toArray().size(), 3);
     const QJsonArray rows = state.value(QStringLiteral("confirmedContext")).toArray();
     QCOMPARE(rows.size(), 5);
@@ -2607,7 +2620,7 @@ void RadioTest::movingConfirmedContextPrunesAtBoundedSize()
         session.notePlayed(playedTrack(candidate.path, candidate.artistFolded));
     }
 
-    const QJsonObject state = session.constraintState();
+    const QJsonObject state = toQObj(session.constraintState());
     const QJsonArray rows = state.value(QStringLiteral("confirmedContext")).toArray();
     QVERIFY(rows.size() < 70);
     QVERIFY(rows.size() > 1);
@@ -2696,7 +2709,7 @@ void RadioTest::movingWeightedContextUsesDecayedFields()
                              30, 1'000'000'000, &rng, TrackScorer::defaultWeights(), embeddings);
         session.notePlayed(resolvePathToTrack(history.at(0).path));
         session.notePlayed(resolvePathToTrack(history.at(1).path));
-        return session.constraintState();
+        return toQObj(session.constraintState());
     };
     const auto componentFor = [](const QJsonObject &state, TrackScorer::Candidate target,
                                  const QHash<QString, double> &genreIdf,
@@ -2706,7 +2719,7 @@ void RadioTest::movingWeightedContextUsesDecayedFields()
         RadioSession session({std::move(target)}, {}, genreIdf, {},
                              RadioSession::ContextMode::MovingContext, 30, 1'000'000'000,
                              &rng, TrackScorer::defaultWeights(), embeddings);
-        session.restoreConstraintState(state);
+        session.restoreConstraintState(fromQObj(state));
         const QVector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
         if (picks.size() != 1) {
             return -1.0;
@@ -2810,7 +2823,7 @@ void RadioTest::movingRestoredStateValidatesSnapshots()
     RadioSession source({live}, {}, {{QStringLiteral("live"), 2.0}}, {},
                         RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &rng);
     source.notePlayed(resolvePathToTrack(live.path));
-    QJsonObject state = source.constraintState();
+    QJsonObject state = toQObj(source.constraintState());
 
     const QJsonArray originalCandidates = state.value(QStringLiteral("contextCandidates")).toArray();
     QCOMPARE(originalCandidates.size(), 1);
@@ -2850,8 +2863,8 @@ void RadioTest::movingRestoredStateValidatesSnapshots()
 
     RadioSession restored({live}, {}, {{QStringLiteral("live"), 2.0}}, {},
                           RadioSession::ContextMode::MovingContext, 30, 1'000'000'000);
-    restored.restoreConstraintState(state);
-    const QJsonObject restoredState = restored.constraintState();
+    restored.restoreConstraintState(fromQObj(state));
+    const QJsonObject restoredState = toQObj(restored.constraintState());
     const QJsonArray confirmed = restoredState.value(QStringLiteral("confirmedContext")).toArray();
     QCOMPARE(confirmed.size(), 1);
     QCOMPARE(confirmed.first().toObject().value(QStringLiteral("path")).toString(), live.path);
@@ -2872,7 +2885,7 @@ void RadioTest::movingRestoredHistoryIsBounded()
     std::mt19937_64 rng(504u);
     RadioSession session({}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
-    QJsonObject state = session.constraintState();
+    QJsonObject state = toQObj(session.constraintState());
     QJsonArray confirmed;
     QJsonArray candidates;
     for (int i = 0; i < 80; ++i) {
@@ -2896,14 +2909,14 @@ void RadioTest::movingRestoredHistoryIsBounded()
     state.insert(QStringLiteral("confirmedContext"), confirmed);
     state.insert(QStringLiteral("contextCandidates"), candidates);
 
-    session.restoreConstraintState(state);
-    const QJsonArray restored = session.constraintState().value(QStringLiteral("confirmedContext")).toArray();
+    session.restoreConstraintState(fromQObj(state));
+    const QJsonArray restored = toQObj(session.constraintState()).value(QStringLiteral("confirmedContext")).toArray();
     QCOMPARE(restored.size(), 60);
     QCOMPARE(restored.first().toObject().value(QStringLiteral("path")).toString(),
              QStringLiteral("/restored-history20"));
     QCOMPARE(restored.last().toObject().value(QStringLiteral("path")).toString(),
              QStringLiteral("/restored-history79"));
-    QCOMPARE(session.constraintState().value(QStringLiteral("contextCandidates")).toArray().size(), 60);
+    QCOMPARE(toQObj(session.constraintState()).value(QStringLiteral("contextCandidates")).toArray().size(), 60);
 }
 
 void RadioTest::movingRestoredConfirmedRowsFilterBeforeBound()
@@ -2911,7 +2924,7 @@ void RadioTest::movingRestoredConfirmedRowsFilterBeforeBound()
     std::mt19937_64 rng(506u);
     RadioSession session({}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
-    QJsonObject state = session.constraintState();
+    QJsonObject state = toQObj(session.constraintState());
     QJsonArray confirmed;
     QJsonArray candidates;
     for (int i = 0; i < 60; ++i) {
@@ -2937,8 +2950,8 @@ void RadioTest::movingRestoredConfirmedRowsFilterBeforeBound()
     state.insert(QStringLiteral("confirmedContext"), confirmed);
     state.insert(QStringLiteral("contextCandidates"), candidates);
 
-    session.restoreConstraintState(state);
-    const QJsonArray restored = session.constraintState().value(QStringLiteral("confirmedContext")).toArray();
+    session.restoreConstraintState(fromQObj(state));
+    const QJsonArray restored = toQObj(session.constraintState()).value(QStringLiteral("confirmedContext")).toArray();
     QCOMPARE(restored.size(), 60);
     QCOMPARE(restored.first().toObject().value(QStringLiteral("path")).toString(),
              QStringLiteral("/valid-confirmed0"));
@@ -2951,7 +2964,7 @@ void RadioTest::movingPendingOnlyGhostSnapshotIsRejected()
     std::mt19937_64 rng(507u);
     RadioSession session({}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
-    QJsonObject state = session.constraintState();
+    QJsonObject state = toQObj(session.constraintState());
     const QString path = QStringLiteral("/pending-ghost");
     state.insert(QStringLiteral("pendingPaths"), QJsonArray{path});
     state.insert(QStringLiteral("contextCandidates"), QJsonArray{QJsonObject{
@@ -2969,8 +2982,8 @@ void RadioTest::movingPendingOnlyGhostSnapshotIsRejected()
         {QStringLiteral("sourcePath"), path},
     }});
 
-    session.restoreConstraintState(state);
-    const QJsonObject restored = session.constraintState();
+    session.restoreConstraintState(fromQObj(state));
+    const QJsonObject restored = toQObj(session.constraintState());
     QCOMPARE(restored.value(QStringLiteral("pendingPaths")).toArray().size(), 0);
     QCOMPARE(restored.value(QStringLiteral("confirmedContext")).toArray().size(), 0);
     QCOMPARE(restored.value(QStringLiteral("contextCandidates")).toArray().size(), 0);
@@ -2987,7 +3000,7 @@ void RadioTest::movingAliasCollisionRejectsUnrelatedDestination()
     std::mt19937_64 rng(508u);
     RadioSession session({source, destination}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
-    QJsonObject state = session.constraintState();
+    QJsonObject state = toQObj(session.constraintState());
     state.insert(QStringLiteral("confirmedContext"), QJsonArray{
         QJsonObject{{QStringLiteral("path"), destination.path}, {QStringLiteral("weight"), 1.0}},
     });
@@ -3007,8 +3020,8 @@ void RadioTest::movingAliasCollisionRejectsUnrelatedDestination()
         {QStringLiteral("sourcePath"), source.path},
     }});
 
-    session.restoreConstraintState(state);
-    const QJsonObject restored = session.constraintState();
+    session.restoreConstraintState(fromQObj(state));
+    const QJsonObject restored = toQObj(session.constraintState());
     QCOMPARE(restored.value(QStringLiteral("confirmedContext")).toArray().size(), 0);
     QCOMPARE(restored.value(QStringLiteral("pendingPaths")).toArray().size(), 0);
     QCOMPARE(restored.value(QStringLiteral("contextCandidates")).toArray().size(), 0);
@@ -3035,7 +3048,7 @@ void RadioTest::movingSinglePermanentVectorPreservesLegacySequence()
     QCOMPARE(trackPaths(legacy.nextTracks(5, {}, resolvePathToTrack)),
              trackPaths(vector.nextTracks(5, {}, resolvePathToTrack)));
     QCOMPARE(legacyRng(), vectorRng());
-    const QJsonObject legacyState = legacy.constraintState();
+    const QJsonObject legacyState = toQObj(legacy.constraintState());
     QVERIFY(!legacyState.contains(QStringLiteral("pendingPaths")));
     QVERIFY(!legacyState.contains(QStringLiteral("rngState")));
     QVERIFY(!legacyState.contains(QStringLiteral("confirmedContext")));
@@ -3060,7 +3073,7 @@ void RadioTest::movingAnchorsRoundRobinIsReproducible()
                         30, 1'000'000'000, &rngB);
 
     const QVector<Track> firstRound = first.nextTracks(3, {}, resolvePathToTrack);
-    const QJsonObject firstState = first.constraintState();
+    const QJsonObject firstState = toQObj(first.constraintState());
     const QJsonArray firstOrder = firstState.value(QStringLiteral("anchorRoundOrder")).toArray();
     QCOMPARE(firstRound.size(), 3);
     QCOMPARE(firstOrder.size(), 3);
@@ -3074,7 +3087,7 @@ void RadioTest::movingAnchorsRoundRobinIsReproducible()
                                               QStringLiteral("path:/anchor2")}));
 
     const QVector<Track> secondRound = first.nextTracks(3, {}, resolvePathToTrack);
-    const QJsonObject secondState = first.constraintState();
+    const QJsonObject secondState = toQObj(first.constraintState());
     const QJsonArray secondOrder = secondState.value(QStringLiteral("anchorRoundOrder")).toArray();
     QCOMPARE(secondRound.size(), 3);
     QCOMPARE(secondOrder.size(), 3);
@@ -3123,7 +3136,7 @@ void RadioTest::multiAnchorSchedulingAndExclusion()
         RadioSession session(pool, {}, genreIdf, anchors, mode, 30, 1'000'000'000, &rng);
         const QVector<Track> picks = session.nextTracks(2, {}, resolvePathToTrack);
         QCOMPARE(picks.size(), 2);
-        const QJsonArray order = session.constraintState().value(QStringLiteral("anchorRoundOrder")).toArray();
+        const QJsonArray order = toQObj(session.constraintState()).value(QStringLiteral("anchorRoundOrder")).toArray();
         QCOMPARE(order.size(), 2);
         for (int i = 0; i < picks.size(); ++i) {
             const QString expectedGenre = order.at(i).toString().contains(QStringLiteral("rock"))
@@ -3172,19 +3185,19 @@ void RadioTest::movingConstraintStateRoundTrips()
     restored.notePlayed(restoredPrefix.first());
     QCOMPARE(trackPaths(original.nextTracks(1, {}, resolvePathToTrack)),
              trackPaths(restored.nextTracks(1, {}, resolvePathToTrack)));
-    const QJsonObject state = original.constraintState();
+    const QJsonObject state = toQObj(original.constraintState());
     QVERIFY(state.contains(QStringLiteral("generatedPickCount")));
     QVERIFY(state.contains(QStringLiteral("confirmedContext")));
     QVERIFY(state.contains(QStringLiteral("pendingPaths")));
     QVERIFY(state.contains(QStringLiteral("anchorRoundOrder")));
     QVERIFY(state.contains(QStringLiteral("anchorCursor")));
 
-    restored.restoreConstraintState(state);
+    restored.restoreConstraintState(fromQObj(state));
     const QVector<Track> originalContinuation = original.nextTracks(3, {}, resolvePathToTrack);
     const QVector<Track> restoredContinuation = restored.nextTracks(3, {}, resolvePathToTrack);
     QCOMPARE(trackPaths(originalContinuation), trackPaths(restoredContinuation));
-    QCOMPARE(QJsonDocument(original.constraintState()).toJson(QJsonDocument::Compact),
-             QJsonDocument(restored.constraintState()).toJson(QJsonDocument::Compact));
+    QCOMPARE(QJsonDocument(toQObj(original.constraintState())).toJson(QJsonDocument::Compact),
+             QJsonDocument(toQObj(restored.constraintState())).toJson(QJsonDocument::Compact));
 }
 
 void RadioTest::movingStateRestoresAliasesAndRngAcrossReorderedAnchors()
@@ -3203,7 +3216,7 @@ void RadioTest::movingStateRestoresAliasesAndRngAcrossReorderedAnchors()
     RadioSession original(pool, {}, {}, anchors, RadioSession::ContextMode::MovingContext,
                           30, 1'000'000'000, &originalRng);
     QCOMPARE(original.nextTracks(1, {}, resolvePathToTrack).size(), 1);
-    const QJsonObject state = original.constraintState();
+    const QJsonObject state = toQObj(original.constraintState());
     QVERIFY(state.value(QStringLiteral("rngState")).isString());
     QVERIFY(state.value(QStringLiteral("anchorRoundOrder")).toArray().first().isString());
 
@@ -3214,11 +3227,11 @@ void RadioTest::movingStateRestoresAliasesAndRngAcrossReorderedAnchors()
                           30, 1'000'000'000, &restoredRng);
 
     const QVector<Track> originalContinuation = original.nextTracks(4, {}, resolvePathToTrack);
-    restored.restoreConstraintState(state);
+    restored.restoreConstraintState(fromQObj(state));
     const QVector<Track> restoredContinuation = restored.nextTracks(4, {}, resolvePathToTrack);
     QCOMPARE(trackPaths(restoredContinuation), trackPaths(originalContinuation));
-    QCOMPARE(QJsonDocument(restored.constraintState()).toJson(QJsonDocument::Compact),
-             QJsonDocument(original.constraintState()).toJson(QJsonDocument::Compact));
+    QCOMPARE(QJsonDocument(toQObj(restored.constraintState())).toJson(QJsonDocument::Compact),
+             QJsonDocument(toQObj(original.constraintState())).toJson(QJsonDocument::Compact));
 }
 
 void RadioTest::movingUnresolvedAttemptsDoNotRecordState()
@@ -3243,7 +3256,7 @@ void RadioTest::movingUnresolvedAttemptsDoNotRecordState()
     QCOMPARE(attempts.size(), 2);
     QCOMPARE(picks.size(), 1);
     QVERIFY(attempts.first() != picks.first().path);
-    const QJsonObject state = session.constraintState();
+    const QJsonObject state = toQObj(session.constraintState());
     QCOMPARE(state.value(QStringLiteral("generatedPickCount")).toInt(), 1);
     QCOMPARE(state.value(QStringLiteral("pendingPaths")).toArray().size(), 1);
     QCOMPARE(state.value(QStringLiteral("confirmedContext")).toArray().size(), 0);
@@ -3268,7 +3281,7 @@ void RadioTest::movingUnresolvedAttemptsDoNotRecordState()
     });
     QCOMPARE(albumAttempts, 4);
     QCOMPARE(albumPicks.size(), 1);
-    QCOMPARE(albumSession.constraintState().value(QStringLiteral("albumGroupCounts"))
+    QCOMPARE(toQObj(albumSession.constraintState()).value(QStringLiteral("albumGroupCounts"))
                  .toObject().value(QStringLiteral("same-album")).toInt(), 1);
 }
 
@@ -3283,12 +3296,12 @@ void RadioTest::movingAliasRewritesPendingIdentity()
         return resolvePathToTrack(path);
     });
     QCOMPARE(picks.size(), 1);
-    const QJsonArray pending = session.constraintState().value(QStringLiteral("pendingPaths")).toArray();
+    const QJsonArray pending = toQObj(session.constraintState()).value(QStringLiteral("pendingPaths")).toArray();
     QCOMPARE(pending.size(), 1);
     QCOMPARE(pending.first().toString(), QStringLiteral("/worker"));
 
     session.aliasResolvedPath(QStringLiteral("/worker"), QStringLiteral("/resolved"));
-    const QJsonObject aliased = session.constraintState();
+    const QJsonObject aliased = toQObj(session.constraintState());
     const QJsonArray aliasedPending = aliased.value(QStringLiteral("pendingPaths")).toArray();
     QCOMPARE(aliasedPending.size(), 1);
     QCOMPARE(aliasedPending.first().toString(), QStringLiteral("/resolved"));
@@ -3299,10 +3312,10 @@ void RadioTest::movingAliasRewritesPendingIdentity()
 
     RadioSession fresh(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                        30, 1'000'000'000);
-    fresh.restoreConstraintState(aliased);
-    QCOMPARE(fresh.constraintState().value(QStringLiteral("pendingPaths")).toArray().size(), 1);
+    fresh.restoreConstraintState(fromQObj(aliased));
+    QCOMPARE(toQObj(fresh.constraintState()).value(QStringLiteral("pendingPaths")).toArray().size(), 1);
     fresh.notePlayed(resolvePathToTrack(QStringLiteral("/resolved")));
-    const QJsonArray confirmed = fresh.constraintState().value(QStringLiteral("confirmedContext")).toArray();
+    const QJsonArray confirmed = toQObj(fresh.constraintState()).value(QStringLiteral("confirmedContext")).toArray();
     QCOMPARE(confirmed.size(), 1);
     QCOMPARE(confirmed.first().toObject().value(QStringLiteral("path")).toString(), QStringLiteral("/resolved"));
 
@@ -3322,8 +3335,8 @@ void RadioTest::movingAliasRewritesPendingIdentity()
     RadioSession scoring({pool.first(), targetRock, targetJazz}, {},
                          {{QStringLiteral("rock"), 4.0}, {QStringLiteral("jazz"), 4.0}}, {},
                          RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &scoringRng);
-    scoring.restoreConstraintState(corruptedAlias);
-    const QJsonObject restoredAlias = scoring.constraintState().value(QStringLiteral("contextCandidates"))
+    scoring.restoreConstraintState(fromQObj(corruptedAlias));
+    const QJsonObject restoredAlias = toQObj(scoring.constraintState()).value(QStringLiteral("contextCandidates"))
                                           .toArray().first().toObject();
     QCOMPARE(restoredAlias.value(QStringLiteral("genresFolded")).toArray(),
              QJsonArray{QStringLiteral("rock")});
@@ -3350,7 +3363,7 @@ void RadioTest::movingForeignTrackSurvivesFreshRestore()
     foreign.hasUserRating = true;
     session.notePlayed(foreign);
 
-    const QJsonObject state = session.constraintState();
+    const QJsonObject state = toQObj(session.constraintState());
     QCOMPARE(state.value(QStringLiteral("confirmedContext")).toArray().size(), 1);
     const QJsonArray candidates = state.value(QStringLiteral("contextCandidates")).toArray();
     QCOMPARE(candidates.size(), 1);
@@ -3363,8 +3376,8 @@ void RadioTest::movingForeignTrackSurvivesFreshRestore()
 
     RadioSession restored({}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                           30, 1'000'000'000);
-    restored.restoreConstraintState(state);
-    const QJsonObject restoredState = restored.constraintState();
+    restored.restoreConstraintState(fromQObj(state));
+    const QJsonObject restoredState = toQObj(restored.constraintState());
     QCOMPARE(restoredState.value(QStringLiteral("confirmedContext")).toArray().size(), 1);
     QCOMPARE(restoredState.value(QStringLiteral("confirmedContext")).toArray().first()
                  .toObject().value(QStringLiteral("path")).toString(), foreign.path);
@@ -3544,7 +3557,7 @@ void RadioTest::artistConstraintStateMetadataRoundTrips()
                              QStringLiteral("The Artist"), {QStringLiteral("rock")}, 1999),
                          30, 1'000'000'000);
 
-    QJsonObject root = session.constraintState();
+    QJsonObject root = toQObj(session.constraintState());
     root.insert(QStringLiteral("active"), true);
     root.insert(QStringLiteral("kind"), QStringLiteral("artist"));
     root.insert(QStringLiteral("artistName"), QStringLiteral("The Artist"));

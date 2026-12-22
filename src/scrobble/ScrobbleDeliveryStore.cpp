@@ -1,12 +1,11 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 
+#include "core/JsonQt.h"
 #include "musicdata/TypeId.h"
 #include "native/Crypto.h"
 #include "native/Json.h"
 
 #include <QHash>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QSet>
 
 #include <algorithm>
@@ -171,7 +170,7 @@ QByteArray submissionSnapshot(const Track &track)
     clean.durationMs = display.durationMs;
     clean.trackNumber = track.trackNumber;
     clean.musicBrainz = track.musicBrainz;
-    return QJsonDocument(ListenHistoryStore::trackSnapshot(clean)).toJson(QJsonDocument::Compact);
+    return muzaiten::jsonqt::toJsonBytes(ListenHistoryStore::trackSnapshot(clean));
 }
 
 class ScopedSavepoint final {
@@ -585,8 +584,9 @@ std::expected<ScrobbleDeliveryStore::UnsentBatch, QString> ScrobbleDeliveryStore
             return std::unexpected(m_error);
         }
         if (!*row) break;
+        const auto parsedSnap = muzaiten::jsonqt::parseJsonObject(fromBlob(stmt->columnBlobView(2)));
         batch.rows.append({fromUtf8(stmt->columnTextView(0)), stmt->columnInt64(1),
-            ListenHistoryStore::trackFromSnapshot(QJsonDocument::fromJson(fromBlob(stmt->columnBlobView(2))).object())});
+            ListenHistoryStore::trackFromSnapshot(parsedSnap ? *parsedSnap : muzaiten::native::Json::object())});
     }
     return batch;
 }
