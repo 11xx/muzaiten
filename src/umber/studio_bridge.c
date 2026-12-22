@@ -150,6 +150,12 @@ struct mzt_studio_bridge {
     int iso_hit_count;
     umber_record isolate_last_rec;
     bool isolate_has_rec;
+    float isolate_targ_w;
+    float isolate_targ_h;
+    bool vk_overlay_prepared;
+    uint64_t vk_overlay_now_ms;
+    bool vk_overlay_pins_vis;
+    bool vk_overlay_show_refusal;
 
     /* Live 72x48 cropped thumbnail upload tracking */
     uint64_t thumb_uploaded_rev;
@@ -3295,7 +3301,7 @@ static void iso_record_hit(mzt_studio_bridge *b, mzt_iso_hit_kind kind, int arg,
 
 static void iso_draw_chip(mzt_studio_bridge *b, const umber_studio_canvas_ops *ops, float d,
                           umber_rect box, const char *label, bool active,
-                          mzt_iso_hit_kind hit_kind, int arg) {
+                          mzt_iso_hit_kind hit_kind, int arg, bool record_hits) {
     uint32_t bg = active ? MZT_RGBA(54, 72, 98, 255) : MZT_RGBA(34, 39, 49, 255);
     uint32_t bd = active ? MZT_RGBA(134, 178, 242, 255) : MZT_RGBA(66, 74, 88, 255);
     uint32_t fg = active ? MZT_RGBA(244, 248, 254, 255) : MZT_RGBA(206, 214, 228, 255);
@@ -3307,20 +3313,22 @@ static void iso_draw_chip(mzt_studio_bridge *b, const umber_studio_canvas_ops *o
     float tw = umber_studio_measure_ui(b->studio, sz, wt, label, -1);
     float tx = box.x + fmaxf(4.0f * d, (box.w - tw) * 0.5f);
     ops->text_ui(ops->user, tx, box.y, box.h, (float)sz, wt, fg, label, (uint32_t)strlen(label));
-    if (hit_kind != MZT_ISO_HIT_NONE) {
+    if (record_hits && hit_kind != MZT_ISO_HIT_NONE) {
         iso_record_hit(b, hit_kind, arg, box);
     }
 }
 
 static void draw_isolate_workbench(mzt_studio_bridge *b, const mzt_ui *ui,
                                    const umber_studio_canvas_ops *ops,
-                                   umber_rect canvas_log, float sx, float sy) {
+                                   umber_rect canvas_log, float sx, float sy, bool worker_ro) {
     if (b == NULL || b->isolate == NULL || ops == NULL || !umber_studio_isolate_active(b->isolate)) {
         return;
     }
     float d = sy > 0.0f ? sy : 1.0f;
     float hair = fmaxf(1.0f, roundf(d));
-    b->iso_hit_count = 0;
+    if (!worker_ro) {
+        b->iso_hit_count = 0;
+    }
 
     umber_rect cpx = {
         floorf(canvas_log.x * sx + 0.5f),
@@ -3332,7 +3340,7 @@ static void draw_isolate_workbench(mzt_studio_bridge *b, const mzt_ui *ui,
 
     int kind = umber_studio_isolate_backdrop(b->isolate);
     int playing = umber_studio_isolate_playing(b->isolate);
-    if (kind == UMBER_STUDIO_BG_SCROLLING && playing) {
+    if (!worker_ro && kind == UMBER_STUDIO_BG_SCROLLING && playing) {
         double now = mzt_now_ms();
         if (b->isolate_last_tick_ms > 0.0) {
             float dt = (float)((now - b->isolate_last_tick_ms) * 0.001);
@@ -3376,22 +3384,22 @@ static void draw_isolate_workbench(mzt_studio_bridge *b, const mzt_ui *ui,
     float rx = cpx.x + cpx.w - pad;
     float cw_close = roundf(46.0f * d);
     rx -= cw_close;
-    iso_draw_chip(b, ops, d, (umber_rect){rx, cpx.y + pad, cw_close, row_h}, "Close", false, MZT_ISO_HIT_CLOSE, 0);
+    iso_draw_chip(b, ops, d, (umber_rect){rx, cpx.y + pad, cw_close, row_h}, "Close", false, MZT_ISO_HIT_CLOSE, 0, !worker_ro);
 
     int show_boxes = 0, show_passes = 0;
     umber_studio_isolate_overlays(b->isolate, &show_boxes, &show_passes);
     float cw_pass = roundf(48.0f * d);
     rx -= cw_pass + gap;
-    iso_draw_chip(b, ops, d, (umber_rect){rx, cpx.y + pad, cw_pass, row_h}, "Pass", show_passes != 0, MZT_ISO_HIT_PASSES, 0);
+    iso_draw_chip(b, ops, d, (umber_rect){rx, cpx.y + pad, cw_pass, row_h}, "Pass", show_passes != 0, MZT_ISO_HIT_PASSES, 0, !worker_ro);
 
     float cw_box = roundf(44.0f * d);
     rx -= cw_box + gap;
-    iso_draw_chip(b, ops, d, (umber_rect){rx, cpx.y + pad, cw_box, row_h}, "Box", show_boxes != 0, MZT_ISO_HIT_BOXES, 0);
+    iso_draw_chip(b, ops, d, (umber_rect){rx, cpx.y + pad, cw_box, row_h}, "Box", show_boxes != 0, MZT_ISO_HIT_BOXES, 0, !worker_ro);
 
     float cw_play = roundf(46.0f * d);
     rx -= cw_play + gap;
     iso_draw_chip(b, ops, d, (umber_rect){rx, cpx.y + pad, cw_play, row_h},
-                  playing ? "Pause" : "Play", playing != 0, MZT_ISO_HIT_PLAY, 0);
+                  playing ? "Pause" : "Play", playing != 0, MZT_ISO_HIT_PLAY, 0, !worker_ro);
 
     int cur_zoom = umber_studio_isolate_zoom(b->isolate);
     static const char *const ZLABELS[3] = {"1x", "2x", "3x"};
@@ -3399,19 +3407,23 @@ static void draw_isolate_workbench(mzt_studio_bridge *b, const mzt_ui *ui,
     for (int zi = 2; zi >= 0; --zi) {
         rx -= cw_z + gap;
         iso_draw_chip(b, ops, d, (umber_rect){rx, cpx.y + pad, cw_z, row_h},
-                      ZLABELS[zi], cur_zoom == zi, MZT_ISO_HIT_ZOOM, zi);
+                      ZLABELS[zi], cur_zoom == zi, MZT_ISO_HIT_ZOOM, zi, !worker_ro);
     }
 
     (void)umber_studio_isolate_draw_swatches(b->isolate, b->studio, ops,
                                              cpx.x + pad, cpx.y + pad + row_h + roundf(6.0f * d),
                                              sw_avail, d, -1);
-    for (int bi = 0; bi < UMBER_STUDIO_BACKDROP_COUNT; ++bi) {
-        iso_record_hit(b, MZT_ISO_HIT_BACKDROP, bi, sw_rects[bi]);
+    if (!worker_ro) {
+        for (int bi = 0; bi < UMBER_STUDIO_BACKDROP_COUNT; ++bi) {
+            iso_record_hit(b, MZT_ISO_HIT_BACKDROP, bi, sw_rects[bi]);
+        }
     }
 
     /* Stage region below toolbar & swatches */
     umber_rect stage = {cpx.x, cpx.y + header_h, cpx.w, fmaxf(1.0f, cpx.h - header_h)};
-    b->isolate_stage_px = stage;
+    if (!worker_ro) {
+        b->isolate_stage_px = stage;
+    }
     int32_t sclip[4] = {(int32_t)stage.x, (int32_t)stage.y, (int32_t)stage.w, (int32_t)stage.h};
     ops->clip(ops->user, sclip);
 
@@ -3420,7 +3432,7 @@ static void draw_isolate_workbench(mzt_studio_bridge *b, const mzt_ui *ui,
     float stage_log_w = fmaxf(1.0f, stage.w / sx);
     float stage_log_h = fmaxf(1.0f, stage.h / sy);
 
-    bool need_bg = (b->isolate_bg == NULL ||
+    bool need_bg = !worker_ro && (b->isolate_bg == NULL ||
                     b->isolate_bg_kind != kind ||
                     fabsf(b->isolate_bg_w - stage_log_w) > 1.0f ||
                     fabsf(b->isolate_bg_h - stage_log_h) > 1.0f ||
@@ -3464,12 +3476,19 @@ static void draw_isolate_workbench(mzt_studio_bridge *b, const mzt_ui *ui,
     }
 
     /* Live zoomed/panned target preview centered on stage */
-    gishur_box nb = {0};
-    float targ_w = 180.0f, targ_h = 96.0f;
-    if (ui != NULL && mzt_ui_find_node_box(ui, b->selected_node_id != 0ULL ? b->selected_node_id : 1ULL, &nb) &&
-        nb.width >= 4.0f && nb.height >= 4.0f) {
-        targ_w = nb.width;
-        targ_h = nb.height;
+    float targ_w = b->isolate_targ_w >= 4.0f ? b->isolate_targ_w : 180.0f;
+    float targ_h = b->isolate_targ_h >= 4.0f ? b->isolate_targ_h : 96.0f;
+    if (!worker_ro) {
+        gishur_box nb = {0};
+        targ_w = 180.0f;
+        targ_h = 96.0f;
+        if (ui != NULL && mzt_ui_find_node_box(ui, b->selected_node_id != 0ULL ? b->selected_node_id : 1ULL, &nb) &&
+            nb.width >= 4.0f && nb.height >= 4.0f) {
+            targ_w = nb.width;
+            targ_h = nb.height;
+        }
+        b->isolate_targ_w = targ_w;
+        b->isolate_targ_h = targ_h;
     }
     float zoom = umber_studio_isolate_zoom_scale(b->isolate);
     float max_pw = stage.w * 0.82f;
@@ -3690,6 +3709,65 @@ bool mzt_studio_bridge_has_overlay(const mzt_studio_bridge *b) {
            umber_studio_pins_open_index(b->pins) >= 0;
 }
 
+static void noop_clip(void *u, const int32_t *r) { (void)u; (void)r; }
+static void noop_fill(void *u, float x, float y, float w, float h, float r, uint32_t c) {
+    (void)u; (void)x; (void)y; (void)w; (void)h; (void)r; (void)c;
+}
+static void noop_border(void *u, float x, float y, float w, float h, float b, float r, uint32_t c) {
+    (void)u; (void)x; (void)y; (void)w; (void)h; (void)b; (void)r; (void)c;
+}
+static void noop_shadow(void *u, float x, float y, float w, float h, float r, float bl, uint32_t c) {
+    (void)u; (void)x; (void)y; (void)w; (void)h; (void)r; (void)bl; (void)c;
+}
+static void noop_gradient(void *u, float x, float y, float w, float h, float r, uint32_t f, uint32_t t, float a) {
+    (void)u; (void)x; (void)y; (void)w; (void)h; (void)r; (void)f; (void)t; (void)a;
+}
+static void noop_text(void *u, float x, float y, float h, float sz, int wt, uint32_t c, const char *s, uint32_t l) {
+    (void)u; (void)x; (void)y; (void)h; (void)sz; (void)wt; (void)c; (void)s; (void)l;
+}
+static void noop_image(void *u, float x, float y, float w, float h, uint32_t ref, uint32_t tint) {
+    (void)u; (void)x; (void)y; (void)w; (void)h; (void)ref; (void)tint;
+}
+
+void mzt_studio_bridge_prepare_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui, int view_w, int view_h) {
+    if (b == NULL) return;
+    b->vk_overlay_prepared = false;
+    if (!mzt_studio_bridge_has_overlay(b)) return;
+    uint64_t now_ms = (uint64_t)mzt_now_ms();
+    bool sensitive = mzt_ui_surface_is_sensitive(ui);
+    bool pins_vis = !sensitive && pins_effective_visible(b);
+    bool show_refusal = pin_refusal_active(b, now_ms);
+    float sx = b->scale_x > 0.0f ? b->scale_x : 1.0f;
+    float d = b->scale_y > 0.0f ? b->scale_y : 1.0f;
+    int log_w = b->last_win_w > 0 ? b->last_win_w : (view_w > 0 ? (int)lroundf((float)view_w / sx) : 0);
+    int log_h = b->last_win_h > 0 ? b->last_win_h : (view_h > 0 ? (int)lroundf((float)view_h / d) : 0);
+    umber_rect canvas = mzt_studio_bridge_canvas_rect(b, log_w, log_h);
+    if (ui != NULL && pins_vis) {
+        int cw = (int)lroundf(canvas.w > 1.0f ? canvas.w : (float)log_w);
+        int ch = (int)lroundf(canvas.h > 1.0f ? canvas.h : (float)log_h);
+        mzt_studio_bridge_resolve_pins(b, ui, cw, ch);
+    }
+    if (b->active && b->isolate != NULL && umber_studio_isolate_active(b->isolate)) {
+        umber_studio_canvas_ops noop_ops = {
+            .clip = noop_clip,
+            .fill = noop_fill,
+            .border = noop_border,
+            .shadow = noop_shadow,
+            .gradient = noop_gradient,
+            .text_ui = noop_text,
+            .text_mono = noop_text,
+            .image = noop_image,
+            .user = NULL,
+        };
+        draw_isolate_workbench(b, ui, &noop_ops, canvas, sx, d, false);
+    }
+    umber_studio_set_clock_and_density(b->studio, now_ms, d);
+    b->vk_overlay_now_ms = now_ms;
+    b->vk_overlay_pins_vis = pins_vis;
+    b->vk_overlay_show_refusal = show_refusal;
+    b->vk_overlay_prepared = true;
+}
+
 void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
                                        const umber_overlay_view *view, umber_overlay_sink *sink) {
     if (b == NULL || view == NULL || sink == NULL) return;
@@ -3697,16 +3775,16 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
     if (b->overlay_target != NULL && view->target != b->overlay_target) return;
     if (!mzt_studio_bridge_has_overlay(b)) return;
 
-    uint64_t now_ms = (uint64_t)mzt_now_ms();
-    bool sensitive = mzt_ui_surface_is_sensitive(ui);
-    bool pins_vis = !sensitive && pins_effective_visible(b);
-    bool show_refusal = pin_refusal_active(b, now_ms);
+    bool worker_ro = b->vk_overlay_prepared;
+    uint64_t now_ms = worker_ro ? b->vk_overlay_now_ms : (uint64_t)mzt_now_ms();
+    bool pins_vis = worker_ro ? b->vk_overlay_pins_vis : (!mzt_ui_surface_is_sensitive(ui) && pins_effective_visible(b));
+    bool show_refusal = worker_ro ? b->vk_overlay_show_refusal : pin_refusal_active(b, now_ms);
     float sx = b->scale_x > 0.0f ? b->scale_x : 1.0f;
     float d = b->scale_y > 0.0f ? b->scale_y : 1.0f;
     int log_w = b->last_win_w > 0 ? b->last_win_w : (int)lroundf((float)view->width / sx);
     int log_h = b->last_win_h > 0 ? b->last_win_h : (int)lroundf((float)view->height / d);
     umber_rect canvas = mzt_studio_bridge_canvas_rect(b, log_w, log_h);
-    if (ui != NULL && pins_vis) {
+    if (!worker_ro && ui != NULL && pins_vis) {
         int cw = (int)lroundf(canvas.w > 1.0f ? canvas.w : (float)log_w);
         int ch = (int)lroundf(canvas.h > 1.0f ? canvas.h : (float)log_h);
         mzt_studio_bridge_resolve_pins(b, ui, cw, ch);
@@ -3717,7 +3795,7 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
 
     /* Stage 0: Isolate Workbench backdrop + zoomed preview + toolbar UNDER panel. */
     if (b->active && b->isolate != NULL && umber_studio_isolate_active(b->isolate)) {
-        draw_isolate_workbench(b, ui, &ops, canvas, sx, d);
+        draw_isolate_workbench(b, worker_ro ? NULL : ui, &ops, canvas, sx, d, worker_ro);
     }
 
     /* Stage 1: Pin marks & edge tabs UNDER Studio panel. */
@@ -3726,7 +3804,9 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
     }
 
     /* Stage 2: Studio workspace + embedded Inspector (or standalone Inspector if Studio closed). */
-    umber_studio_set_clock_and_density(b->studio, now_ms, d);
+    if (!worker_ro) {
+        umber_studio_set_clock_and_density(b->studio, now_ms, d);
+    }
     if (b->active) {
         umber_studio_draw_overlay(b->studio, view, sink);
     } else if (mzt_studio_bridge_inspector_parts(b) != 0U) {
@@ -4033,7 +4113,7 @@ bool mzt_studio_bridge_emit_canvas_overlay(mzt_studio_bridge *b, const mzt_ui *u
     };
 
     if (b->active && b->isolate != NULL && umber_studio_isolate_active(b->isolate)) {
-        draw_isolate_workbench(b, ui, &ops, canvas, sx, d);
+        draw_isolate_workbench(b, ui, &ops, canvas, sx, d, false);
     }
     if (pins_vis && umber_studio_pins_count(b->pins) > 0) {
         umber_studio_pins_draw_marks(b->pins, b->studio, &ops, canvas, vw, vh, d);

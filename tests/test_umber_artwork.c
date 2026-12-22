@@ -541,6 +541,30 @@ static void account_avatar_sync_and_oneshot_probe(void) {
     mzt_renderer_destroy(r);
 }
 
+static void all_pending_eviction_bounds(void) {
+    mzt_ipc *local_ipc = mzt_ipc_create();
+    CHECK(local_ipc != NULL);
+    const mzt_ipc_state *lst = mzt_ipc_get_state(local_ipc);
+    CHECK(lst != NULL);
+    char key[64];
+    for (size_t i = 0U; i < (size_t)MZT_ART_CACHE_MAX_ENTRIES; ++i) {
+        snprintf(key, sizeof(key), "pend:%zu", i);
+        CHECK(mzt_ipc_artwork_apply_result(local_ipc, key, "", "pending", false, "", 0, 0, 1));
+    }
+    CHECK(lst->art_cache_count == (size_t)MZT_ART_CACHE_MAX_ENTRIES);
+    CHECK(lst->art_cache_count <= lst->art_cache_cap);
+
+    /* Inserting beyond capacity when all 16,384 slots are pending must evict oldest
+     * pending entries instead of writing past art_cache[MZT_ART_CACHE_MAX_ENTRIES]. */
+    CHECK(mzt_ipc_artwork_apply_result(local_ipc, "pend:overflow", "", "ready", true, "/ok", 64, 64, 1));
+    CHECK(lst->art_cache_count < (size_t)MZT_ART_CACHE_MAX_ENTRIES);
+    CHECK(lst->art_cache_count <= lst->art_cache_cap);
+    CHECK(mzt_ipc_artwork_entry(lst, "pend:0") == NULL);
+    const mzt_art_entry *added = mzt_ipc_artwork_entry(lst, "pend:overflow");
+    CHECK(added != NULL && added->status == MZT_ART_READY && strcmp(added->path, "/ok") == 0);
+    mzt_ipc_destroy(local_ipc);
+}
+
 int main(void) {
     int pair[2];
     ipc = mzt_ipc_create();
@@ -558,6 +582,7 @@ int main(void) {
     generations();
     pin7_menu_and_prefetch();
     account_avatar_sync_and_oneshot_probe();
+    all_pending_eviction_bounds();
     close(peer);
     mzt_ipc_destroy(ipc);
     puts("Umber artwork passed");

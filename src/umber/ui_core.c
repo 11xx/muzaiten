@@ -3258,6 +3258,10 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->ext_vis_order);
     free(ui->ext_vis_order_y);
     free(ui->ext_vis_order_h);
+    free(ui->ext_sort_cache_rows);
+    free(ui->ext_sort_cache_pos);
+    free(ui->ext_sort_cache_sec_off);
+    free(ui->ext_sort_cache_sec_cnt);
     free(ui->ext_vis_art);
     for (int i = 0; i < ui->ext_tab_pref_count; ++i) {
         free(ui->ext_tab_prefs[i].order);
@@ -3400,6 +3404,18 @@ bool mzt_ui_load_skin_name(mzt_ui *ui, const char *name, char *err, size_t err_c
     if (ui == NULL) return false;
     mzt_skin_init_defaults(&ui->skin);
     const char *sn = (name != NULL && name[0] != '\0') ? name : "classic";
+    if (!mzt_paths_is_safe_name(sn)) {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "Invalid skin name");
+        snprintf(ui->layout.skin_name, sizeof(ui->layout.skin_name), "%s", ui->skin.name);
+        mzt_refresh_active_theme(ui);
+        ui->skin_rev++;
+        ui->presolve_cache.valid = false;
+        ui->gishur_scroll_cache.valid = false;
+        if (ui->renderer_mut != NULL) {
+            mzt_icon_bank_sync(&ui->icon_bank, ui->renderer_mut, ui->theme);
+        }
+        return false;
+    }
     snprintf(ui->skin.name, sizeof(ui->skin.name), "%s", sn);
     /* The workspace loader can pass layout.skin_name as the input. */
     snprintf(ui->layout.skin_name, sizeof(ui->layout.skin_name), "%s", ui->skin.name);
@@ -3789,8 +3805,16 @@ bool mzt_ui_save_skin_to_config(mzt_ui *ui, char *err, size_t err_cap) {
     else out_skin.light = ui->active_theme;
 
     const char *sn = ui->layout.skin_name[0] ? ui->layout.skin_name : "classic";
+    if (!mzt_paths_is_safe_name(sn)) {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "Invalid skin name");
+        return false;
+    }
     char spath[PATH_MAX];
     mzt_paths_skin_file(&ui->paths, sn, spath, sizeof(spath));
+    if (spath[0] == '\0') {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "Invalid skin path");
+        return false;
+    }
     if (!mzt_skin_save_file(&out_skin, spath, err, err_cap)) {
         return false;
     }
@@ -6271,15 +6295,24 @@ bool mzt_ext_vis_order_push(mzt_ui *ui, int item_index, float content_y, float i
     if (ui == NULL || item_index < 0) return false;
     if (ui->ext_vis_order_count >= ui->ext_vis_order_cap) {
         int ncap = ui->ext_vis_order_cap == 0 ? 64 : ui->ext_vis_order_cap * 2;
-        int *oi = (int *)realloc(ui->ext_vis_order, (size_t)ncap * sizeof(*oi));
-        float *oy = (float *)realloc(ui->ext_vis_order_y, (size_t)ncap * sizeof(*oy));
-        float *oh = (float *)realloc(ui->ext_vis_order_h, (size_t)ncap * sizeof(*oh));
+        int *oi = (int *)malloc((size_t)ncap * sizeof(*oi));
+        float *oy = (float *)malloc((size_t)ncap * sizeof(*oy));
+        float *oh = (float *)malloc((size_t)ncap * sizeof(*oh));
         if (oi == NULL || oy == NULL || oh == NULL) {
-            if (oi != NULL) ui->ext_vis_order = oi;
-            if (oy != NULL) ui->ext_vis_order_y = oy;
-            if (oh != NULL) ui->ext_vis_order_h = oh;
+            free(oi);
+            free(oy);
+            free(oh);
             return false;
         }
+        if (ui->ext_vis_order_count > 0) {
+            size_t cnt = (size_t)ui->ext_vis_order_count;
+            memcpy(oi, ui->ext_vis_order, cnt * sizeof(*oi));
+            memcpy(oy, ui->ext_vis_order_y, cnt * sizeof(*oy));
+            memcpy(oh, ui->ext_vis_order_h, cnt * sizeof(*oh));
+        }
+        free(ui->ext_vis_order);
+        free(ui->ext_vis_order_y);
+        free(ui->ext_vis_order_h);
         ui->ext_vis_order = oi;
         ui->ext_vis_order_y = oy;
         ui->ext_vis_order_h = oh;

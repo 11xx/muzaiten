@@ -51,23 +51,25 @@ void mzt_access_destroy(mzt_access *a) {
     free(a);
 }
 
-static const char *copy(mzt_access *a, const char *s) {
-    if (a->failed || !s || !*s) return "";
-    size_t n = strlen(s);
+static char *slab_alloc(mzt_access *a, size_t n) {
+    if (a->failed) return NULL;
     page **p = a->cursor ? &a->cursor : &a->pages;
     while (*p && n >= (*p)->size - (*p)->used) p = &(*p)->next;
     if (!*p) {
         size_t size = n < 16384 ? 16384 : n + 1;
         if (size > SIZE_MAX - sizeof(page) || !(*p = malloc(sizeof(page) + size))) {
             a->failed = true;
-            return "";
+            return NULL;
         }
         **p = (page){.size = size};
     }
     a->cursor = *p;
     char *out = (*p)->data + (*p)->used;
     (*p)->used += n + 1;
-    memcpy(out, s, n + 1);
+    return out;
+}
+
+static void sanitize_utf8(char *out, size_t n) {
     /* Fixed-size IPC fields can end in an incomplete code point. */
     for (size_t i = 0; i < n;) {
         uint32_t cp;
@@ -76,17 +78,49 @@ static const char *copy(mzt_access *a, const char *s) {
         else if (p6_utf8_decode_next(out, n, i, &cp, &next)) i = next;
         else out[i++] = '?';
     }
+}
+
+static const char *copy(mzt_access *a, const char *s) {
+    if (a->failed || !s || !*s) return "";
+    size_t n = strlen(s);
+    char *out = slab_alloc(a, n);
+    if (!out) return "";
+    memcpy(out, s, n + 1);
+    sanitize_utf8(out, n);
     return out;
 }
 
 static const char *format(mzt_access *a, const char *fmt, ...) {
-    char buf[160];
-    va_list args;
+    if (a->failed || !fmt) return "";
+    char buf[256];
+    va_list args, again;
     va_start(args, fmt);
+    va_copy(again, args);
     int n = vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
-    if (n < 0 || (size_t)n >= sizeof(buf)) a->failed = true;
-    return copy(a, buf);
+    if (n < 0) {
+        va_end(again);
+        a->failed = true;
+        return "";
+    }
+    if ((size_t)n < sizeof(buf)) {
+        va_end(again);
+        return copy(a, buf);
+    }
+    char *out = slab_alloc(a, (size_t)n);
+    if (!out) {
+        va_end(again);
+        return "";
+    }
+    int written = vsnprintf(out, (size_t)n + 1U, fmt, again);
+    va_end(again);
+    if (written < 0) {
+        out[0] = '\0';
+        a->failed = true;
+        return "";
+    }
+    sanitize_utf8(out, (size_t)n);
+    return out;
 }
 
 static gishur_box box(mzt_access *a, uint64_t id) {

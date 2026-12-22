@@ -2,6 +2,7 @@
 
 #include <png.h>
 #include <stdio.h>
+#include <string.h>
 
 static SDL_Surface *desktop_icon(void) {
     static const unsigned char png[] = {
@@ -56,9 +57,15 @@ mzt_tray mzt_tray_create(SDL_Window *window, bool enabled, bool owns_runtime) {
 
 void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool playing,
                      const char *artist, const char *title) {
-    if (!tray->item) return;
+    if (!tray || !tray->item) return;
     if (tray->showing != showing) set_menu(tray, showing);
-    (void)ush_tray_set_status(tray->item, showing && !always_visible ? "Passive" : "Active");
+    bool active = !(showing && !always_visible);
+    if (!tray->status_set || tray->status_active != active) {
+        if (ush_tray_set_status(tray->item, active ? "Active" : "Passive") == USH_OK) {
+            tray->status_set = true;
+            tray->status_active = active;
+        }
+    }
     const char *heading = MZT_DESKTOP_NAME;
     char detail[512] = "";
     if (title && title[0]) {
@@ -66,11 +73,19 @@ void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool pla
         if (artist && artist[0]) snprintf(detail, sizeof(detail), "%s - %s", artist, title);
         else snprintf(detail, sizeof(detail), "%s", title);
     }
-    (void)ush_tray_set_tooltip(tray->item, heading, detail);
+    if (!tray->tooltip_set || strcmp(tray->last_heading, heading) != 0 ||
+        strcmp(tray->last_detail, detail) != 0) {
+        if (ush_tray_set_tooltip(tray->item, heading, detail) == USH_OK) {
+            tray->tooltip_set = true;
+            snprintf(tray->last_heading, sizeof(tray->last_heading), "%s", heading);
+            snprintf(tray->last_detail, sizeof(tray->last_detail), "%s", detail);
+        }
+    }
 }
 
 mzt_tray_action mzt_tray_poll(mzt_tray *tray, int *volume_delta) {
-    *volume_delta = 0;
+    if (volume_delta) *volume_delta = 0;
+    if (!tray || !tray->item) return MZT_TRAY_ACT_NONE;
     ush_tray_event event;
     for (int i = 0; i < 32 && ush_tray_poll(tray->item, &event); ++i) {
         switch (event.kind) {
@@ -83,7 +98,7 @@ mzt_tray_action mzt_tray_poll(mzt_tray *tray, int *volume_delta) {
                 return MZT_TRAY_ACT_DETACH_QUIT;
             break;
         case USH_TRAY_EVENT_SCROLL:
-            if (event.scroll_delta != 0) *volume_delta += event.scroll_delta > 0 ? 5 : -5;
+            if (volume_delta && event.scroll_delta != 0) *volume_delta += event.scroll_delta > 0 ? 5 : -5;
             break;
         case USH_TRAY_EVENT_NONE: break;
         }

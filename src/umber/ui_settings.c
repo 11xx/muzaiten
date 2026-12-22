@@ -587,7 +587,7 @@ static bool change_appearance(mzt_ui *ui, int action) {
         break;
     default: return false;
     }
-    if (!memcmp(&saved, cfg, sizeof(saved))) return true;
+    if (mzt_layout_equals(&saved, cfg)) return true;
     if (!mzt_ui_persist_workspace_runtime(ui)) {
         ui->layout = saved;
         snprintf(ui->hub.error, sizeof(ui->hub.error), "Could not save appearance. Check the workspace folder.");
@@ -614,6 +614,7 @@ bool mzt_settings_activate(mzt_ui *ui, int action, mzt_ipc *ipc, SDL_Window *win
             mzt_ui_commit_scrob_threshold(ui, ipc, win);
             mzt_ui_commit_scrob_inline(ui, ipc, win);
         }
+        mzt_dialogs_blur_inputs(ui);
         h->searching = true;
         h->result = (int)h->page;
         h->keyboard = -1;
@@ -720,5 +721,6 @@ bool mzt_settings_handle(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
         return true;
     }
-    return key != SDLK_F9 && key != SDLK_F12 && key != SDLK_COMMA;
+    return key != SDLK_F9 && key != SDLK_F12 && key != SDLK_COMMA &&
+           !(key == SDLK_A && (ev->key.mod & SDL_KMOD_CTRL) && (ev->key.mod & SDL_KMOD_SHIFT));
 }

@@ -56,6 +56,10 @@ bool mzt_paths_ensure_socket_dir(const char *socket_path, char *err, size_t err_
 /* Creates path and missing parent directories (mode applies to created dirs). */
 bool mzt_paths_mkdir_p(const char *path, mode_t mode);
 
+/* Validates a single-component config asset name (skin or named layout):
+ * non-empty, <= 63 bytes, no leading '.', no '/', '\\', '..', or control chars. */
+bool mzt_paths_is_safe_name(const char *name);
+
 /* Sub-paths owned by the Umber desktop client under resolved XDG/profile dirs. */
 void mzt_paths_vk_cache_dir(const mzt_paths *p, char *out, size_t cap);
 void mzt_paths_layout_file(const mzt_paths *p, char *out, size_t cap);

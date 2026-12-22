@@ -683,6 +683,60 @@ static bool validate_package(const usp_package_view *view, void *context) {
     return true;
 }
 
+char *mzt_now_library_splice_metadata(const char *source, size_t size,
+                                      usp_span id_span, const char *new_id,
+                                      usp_span title_span, const char *new_title,
+                                      size_t *out_size) {
+    if (!source || !new_id || !new_title || !out_size) {
+        return NULL;
+    }
+    *out_size = 0;
+    if (id_span.offset > size || id_span.length > size - id_span.offset ||
+        title_span.offset > size || title_span.length > size - title_span.offset) {
+        return NULL;
+    }
+    size_t id_size = strlen(new_id);
+    size_t title_size = strlen(new_title);
+    usp_span first = id_span, second = title_span;
+    const char *first_rep = new_id, *second_rep = new_title;
+    size_t first_rep_len = id_size, second_rep_len = title_size;
+    if (title_span.offset < id_span.offset) {
+        first = title_span;
+        second = id_span;
+        first_rep = new_title;
+        second_rep = new_id;
+        first_rep_len = title_size;
+        second_rep_len = id_size;
+    }
+    size_t first_end = first.offset + first.length;
+    size_t second_end = second.offset + second.length;
+    if (first_end > second.offset) {
+        return NULL;
+    }
+    size_t removed = first.length + second.length;
+    size_t added = first_rep_len + second_rep_len;
+    if (removed > size || added > USP_PACKAGE_SOURCE_MAX ||
+        size - removed > USP_PACKAGE_SOURCE_MAX - added) {
+        return NULL;
+    }
+    size_t total = size - removed + added;
+    char *text = malloc(total ? total : 1U);
+    if (!text) {
+        return NULL;
+    }
+    size_t offset = first.offset;
+    memcpy(text, source, offset);
+    memcpy(text + offset, first_rep, first_rep_len);
+    offset += first_rep_len;
+    size_t between = second.offset - first_end;
+    memcpy(text + offset, source + first_end, between);
+    offset += between;
+    memcpy(text + offset, second_rep, second_rep_len);
+    memcpy(text + offset + second_rep_len, source + second_end, size - second_end);
+    *out_size = total;
+    return text;
+}
+
 /* Replace just the two metadata spans, keeping comments, layout, numeric
    literals and expression source byte-for-byte. */
 static bool variant(mzt_now_library *lib, usp_package **out) {
@@ -701,7 +755,7 @@ static bool variant(mzt_now_library *lib, usp_package **out) {
     size_t keep = strlen(base->title);
     if (keep > USP_PACKAGE_TITLE_MAX - 9) {
         keep = USP_PACKAGE_TITLE_MAX - 9;
-        while (((unsigned char)base->title[keep] & 0xc0) == 0x80) {
+        while (keep > 0 && ((unsigned char)base->title[keep] & 0xc0) == 0x80) {
             --keep;
         }
     }
@@ -710,26 +764,11 @@ static bool variant(mzt_now_library *lib, usp_package **out) {
     if (n < 0 || (size_t)n >= sizeof copy->title) {
         return fail(lib, "Cannot create variant title");
     }
-    size_t id_size = strlen(copy->id);
-    size_t title_size = strlen(copy->title);
-    view.source_size = size - map->id.length - map->title.length + id_size + title_size;
-    if (view.source_size > USP_PACKAGE_SOURCE_MAX) {
-        return fail(lib, "Variant exceeds package size limit");
-    }
-    char *text = malloc(view.source_size);
+    char *text = mzt_now_library_splice_metadata(source, size, map->id, copy->id,
+                                                 map->title, copy->title, &view.source_size);
     if (!text) {
-        return fail(lib, "Cannot allocate variant source");
+        return fail(lib, "Cannot build variant source from design metadata spans");
     }
-    size_t middle = map->id.offset + map->id.length;
-    size_t tail = map->title.offset + map->title.length;
-    size_t offset = map->id.offset;
-    memcpy(text, source, offset);
-    memcpy(text + offset, copy->id, id_size);
-    offset += id_size;
-    memcpy(text + offset, source + middle, map->title.offset - middle);
-    offset += map->title.offset - middle;
-    memcpy(text + offset, copy->title, title_size);
-    memcpy(text + offset + title_size, source + tail, size - tail);
     view.source = text;
     usp_package_status status = usp_package_pack(&view, out);
     free(text);

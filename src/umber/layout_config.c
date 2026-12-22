@@ -1,5 +1,6 @@
 #include "layout_config.h"
 #include "json.h"
+#include "mzt_paths.h"
 #include "p6/p6_utf8.h"
 
 #include <errno.h>
@@ -641,7 +642,7 @@ bool mzt_layout_parse_json(mzt_layout_config *cfg, const char *json_str, size_t 
     }
 
     const char *sk = mzt_json_str(mzt_json_get(root, "skin"), NULL);
-    if (sk != NULL && sk[0] != '\0') {
+    if (sk != NULL && mzt_paths_is_safe_name(sk)) {
         snprintf(cfg->skin_name, sizeof(cfg->skin_name), "%s", sk);
     }
 

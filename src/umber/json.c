@@ -148,12 +148,14 @@ static char *parse_string_raw(parser *p, size_t *out_len) {
                 uint32_t cp = u1;
                 if (u1 >= 0xD800U && u1 <= 0xDBFFU) {
                     if (p->pos + 2U <= p->len && p->src[p->pos] == '\\' && p->src[p->pos + 1U] == 'u') {
+                        size_t saved_pos = p->pos;
                         p->pos += 2U;
                         uint32_t u2 = 0;
                         if (!parse_hex4(p, &u2)) goto fail;
                         if (u2 >= 0xDC00U && u2 <= 0xDFFFU) {
                             cp = 0x10000U + (((u1 - 0xD800U) << 10) | (u2 - 0xDC00U));
                         } else {
+                            p->pos = saved_pos;
                             cp = 0xFFFDU;
                         }
                     } else {
@@ -445,13 +447,17 @@ double mzt_json_num(const mzt_json *v, double fallback) {
 }
 
 int64_t mzt_json_i64(const mzt_json *v, int64_t fallback) {
-    if (v == NULL || v->type != MZT_JSON_NUMBER) return fallback;
-    return (int64_t)llround(v->u.num);
+    if (v == NULL || v->type != MZT_JSON_NUMBER || !isfinite(v->u.num)) return fallback;
+    double r = round(v->u.num);
+    if (r < -9223372036854775808.0 || r >= 9223372036854775808.0) return fallback;
+    return (int64_t)r;
 }
 
 uint64_t mzt_json_u64(const mzt_json *v, uint64_t fallback) {
-    if (v == NULL || v->type != MZT_JSON_NUMBER || v->u.num < 0.0) return fallback;
-    return (uint64_t)llround(v->u.num);
+    if (v == NULL || v->type != MZT_JSON_NUMBER || !isfinite(v->u.num) || v->u.num < 0.0) return fallback;
+    double r = round(v->u.num);
+    if (r < 0.0 || r >= 18446744073709551616.0) return fallback;
+    return (uint64_t)r;
 }
 
 size_t mzt_json_len(const mzt_json *v) {

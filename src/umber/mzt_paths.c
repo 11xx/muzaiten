@@ -516,27 +516,47 @@ void mzt_paths_keybindings_file(const mzt_paths *p, char *out, size_t cap) {
     copy_str(out, cap, "keybindings.dsl");
 }
 
+bool mzt_paths_is_safe_name(const char *name) {
+    if (name == NULL || name[0] == '\0' || name[0] == '.') return false;
+    size_t len = 0U;
+    for (const char *s = name; *s != '\0'; ++s) {
+        unsigned char c = (unsigned char)*s;
+        if (len >= 63U || c < 0x20U || c == 0x7fU || c == '/' || c == '\\') return false;
+        if (c == '.' && s[1] == '.') return false;
+        ++len;
+    }
+    return len > 0U;
+}
+
 void mzt_paths_named_layout_file(const mzt_paths *p, const char *name, char *out, size_t cap) {
     if (out == NULL || cap == 0U) return;
+    out[0] = '\0';
     const char *n = (name != NULL && name[0] != '\0') ? name : "classic";
+    if (!mzt_paths_is_safe_name(n)) return;
     char sub[128];
-    snprintf(sub, sizeof(sub), "layouts/%s.layout", n);
+    int sn = snprintf(sub, sizeof(sub), "layouts/%s.layout", n);
+    if (sn <= 0 || (size_t)sn >= sizeof(sub)) return;
     if (p != NULL && p->config_dir[0] != '\0') {
-        (void)join_path(p->config_dir, sub, out, cap);
+        if (!join_path(p->config_dir, sub, out, cap)) out[0] = '\0';
     } else {
-        snprintf(out, cap, "%s.layout", n);
+        int on = snprintf(out, cap, "%s.layout", n);
+        if (on <= 0 || (size_t)on >= cap) out[0] = '\0';
     }
 }
 
 void mzt_paths_skin_file(const mzt_paths *p, const char *name, char *out, size_t cap) {
     if (out == NULL || cap == 0U) return;
+    out[0] = '\0';
     const char *n = (name != NULL && name[0] != '\0') ? name : "classic";
+    if (!mzt_paths_is_safe_name(n)) return;
     char sub[128];
-    snprintf(sub, sizeof(sub), "skins/%s.skin", n);
+    int sn = snprintf(sub, sizeof(sub), "skins/%s.skin", n);
+    if (sn <= 0 || (size_t)sn >= sizeof(sub)) return;
     if (p != NULL && p->config_dir[0] != '\0') {
-        (void)join_path(p->config_dir, sub, out, cap);
+        if (!join_path(p->config_dir, sub, out, cap)) out[0] = '\0';
     } else {
-        snprintf(out, cap, "%s.skin", n);
+        int on = snprintf(out, cap, "%s.skin", n);
+        if (on <= 0 || (size_t)on >= cap) out[0] = '\0';
     }
 }
 

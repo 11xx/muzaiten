@@ -425,6 +425,91 @@ static void ext_sort_row_indices(const mzt_ext_item *items, size_t item_count,
     free(tmp_p);
 }
 
+static bool ext_ensure_sorted_cache(mzt_ui *ui, const mzt_ipc_state *ipc) {
+    if (ui == NULL || ipc == NULL) return false;
+    if (ui->ext_sort_cache_valid &&
+        ui->ext_sort_cache_content_id == ipc->ext_content_id &&
+        ui->ext_sort_cache_items_rev == ipc->ext_items_rev &&
+        ui->ext_sort_cache_item_count == ipc->ext_item_count &&
+        ui->ext_sort_cache_section_count == ipc->ext_section_count &&
+        ui->ext_sort_cache_col == ui->ext_sort_col &&
+        ui->ext_sort_cache_desc == ui->ext_sort_desc) {
+        return true;
+    }
+    ui->ext_sort_cache_valid = false;
+    size_t sec_cnt = ipc->ext_section_count;
+    if (sec_cnt > (size_t)INT_MAX) return false;
+    if ((int)sec_cnt > ui->ext_sort_cache_sec_cap) {
+        int ncap = ui->ext_sort_cache_sec_cap > 0 ? ui->ext_sort_cache_sec_cap : 16;
+        while (ncap < (int)sec_cnt) {
+            if (ncap > INT_MAX / 2) { ncap = (int)sec_cnt; break; }
+            ncap *= 2;
+        }
+        int *noff = (int *)malloc((size_t)ncap * sizeof(*noff));
+        int *ncnt = (int *)malloc((size_t)ncap * sizeof(*ncnt));
+        if (noff == NULL || ncnt == NULL) {
+            free(noff);
+            free(ncnt);
+            return false;
+        }
+        free(ui->ext_sort_cache_sec_off);
+        free(ui->ext_sort_cache_sec_cnt);
+        ui->ext_sort_cache_sec_off = noff;
+        ui->ext_sort_cache_sec_cnt = ncnt;
+        ui->ext_sort_cache_sec_cap = ncap;
+    }
+    size_t total = 0U;
+    for (size_t si = 0U; si < sec_cnt; ++si) {
+        int rc = ipc->ext_sections[si].row_count;
+        if (rc > 0) {
+            if (total > (size_t)INT_MAX - (size_t)rc) return false;
+            total += (size_t)rc;
+        }
+    }
+    if ((int)total > ui->ext_sort_cache_cap) {
+        int ncap = ui->ext_sort_cache_cap > 0 ? ui->ext_sort_cache_cap : 256;
+        while (ncap < (int)total) {
+            if (ncap > INT_MAX / 2) { ncap = (int)total; break; }
+            ncap *= 2;
+        }
+        int *nrows = (int *)malloc((size_t)ncap * sizeof(*nrows));
+        int *npos = (int *)malloc((size_t)ncap * sizeof(*npos));
+        if (nrows == NULL || npos == NULL) {
+            free(nrows);
+            free(npos);
+            return false;
+        }
+        free(ui->ext_sort_cache_rows);
+        free(ui->ext_sort_cache_pos);
+        ui->ext_sort_cache_rows = nrows;
+        ui->ext_sort_cache_pos = npos;
+        ui->ext_sort_cache_cap = ncap;
+    }
+    int off = 0;
+    for (size_t si = 0U; si < sec_cnt; ++si) {
+        const mzt_ext_section *sec = &ipc->ext_sections[si];
+        int rc = sec->row_count > 0 ? sec->row_count : 0;
+        ui->ext_sort_cache_sec_off[si] = off;
+        ui->ext_sort_cache_sec_cnt[si] = rc;
+        if (rc > 0 && sec->row_indices != NULL) {
+            ext_sort_row_indices(ipc->ext_items, ipc->ext_item_count,
+                                 sec->row_indices, rc,
+                                 ui->ext_sort_col, ui->ext_sort_desc,
+                                 ui->ext_sort_cache_rows + off,
+                                 ui->ext_sort_cache_pos + off);
+        }
+        off += rc;
+    }
+    ui->ext_sort_cache_content_id = ipc->ext_content_id;
+    ui->ext_sort_cache_items_rev = ipc->ext_items_rev;
+    ui->ext_sort_cache_item_count = ipc->ext_item_count;
+    ui->ext_sort_cache_section_count = sec_cnt;
+    ui->ext_sort_cache_col = ui->ext_sort_col;
+    ui->ext_sort_cache_desc = ui->ext_sort_desc;
+    ui->ext_sort_cache_valid = true;
+    return true;
+}
+
 /* In a sorted list, new rows can land above the last visible occurrence.
  * Absolute row numbers stay stable even for repeated tracks. */
 static void ext_anchor_append(mzt_ui *ui, const mzt_ipc_state *st) {
@@ -6395,7 +6480,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     ui->vis_drawer_row_count = 0;
     ui->ext_search_pill_box = (gishur_box){0};
     ui->ext_search_clear_box = (gishur_box){0};
-    ui->text_arena_has_revealed_secret = false;
+    mzt_ui_post_draw_scrub(ui);
     {
         mzt_overlay_scrollbar *all_sbs[11] = {
             &ui->list_sb, &ui->facet_sb, &ui->album_sb, &ui->rs_queue_sb, &ui->pl_sb_sb,
@@ -6749,12 +6834,18 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             }
         }
         if (expanded_album_idx >= 0) {
-            const char *exp_alb_title = ui->catalog.albums[expanded_album_idx].album;
+            const mzt_cat_album *exp_alb = &ui->catalog.albums[expanded_album_idx];
+            const char *exp_alb_title = exp_alb->album;
+            const char *exp_alb_artist = exp_alb->artist;
             for (int i = 0; i < ui->catalog.track_count; ++i) {
-                if (strcmp(ui->catalog.tracks[i].album, exp_alb_title) == 0) {
-                    if (!mzt_ui_ensure_tmp_drawer(ui, drawer_track_count + 1)) break;
-                    ui->tmp_drawer_indices[drawer_track_count++] = i;
+                const mzt_cat_track *tr = &ui->catalog.tracks[i];
+                if (strcmp(tr->album, exp_alb_title) != 0) continue;
+                if (exp_alb_artist[0] != '\0') {
+                    const char *tr_artist = tr->album_artist[0] != '\0' ? tr->album_artist : tr->artist;
+                    if (strcmp(tr_artist, exp_alb_artist) != 0) continue;
                 }
+                if (!mzt_ui_ensure_tmp_drawer(ui, drawer_track_count + 1)) break;
+                ui->tmp_drawer_indices[drawer_track_count++] = i;
             }
         }
     }
@@ -9356,12 +9447,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         uint16_t rclip = mzt_push_clip(ui, &rvp);
                         float tbl_scroll = (float)fmax(0.0, ui->ext_scroll_y - (double)hero_full_h);
 
-                        int *srows = (int *)malloc((size_t)sec->row_count * sizeof(*srows));
-                        int *spos = (int *)malloc((size_t)sec->row_count * sizeof(*spos));
-                        if (srows != NULL && spos != NULL) {
-                            ext_sort_row_indices(ipc->ext_items, ipc->ext_item_count,
-                                                 sec->row_indices, sec->row_count,
-                                                 ui->ext_sort_col, ui->ext_sort_desc, srows, spos);
+                        if (ext_ensure_sorted_cache(ui, ipc) && ipc->ext_section_count > 0U &&
+                            ui->ext_sort_cache_sec_cnt[0] == sec->row_count) {
+                            const int *srows = ui->ext_sort_cache_rows + ui->ext_sort_cache_sec_off[0];
+                            const int *spos = ui->ext_sort_cache_pos + ui->ext_sort_cache_sec_off[0];
                             int vis_slot = 0;
                             const char *prev_hdr = "";
                             for (int m = 0; m < sec->row_count; ++m) {
@@ -9391,8 +9480,6 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                                          &ctbl, &csolved, rel_xs, mouse_in_ext_vp, rclip);
                             }
                         }
-                        free(srows);
-                        free(spos);
                     }
 
                     /* Finite detail hides the clickable button while healthy; dynamic/unknown/recovery show controls. */
@@ -9640,13 +9727,11 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                 }
                                 cy += 26.0f;
 
-                                int *srows = (int *)malloc((size_t)sec->row_count * sizeof(*srows));
-                                int *spos = (int *)malloc((size_t)sec->row_count * sizeof(*spos));
                                 int vis_slot = 0;
-                                if (srows != NULL && spos != NULL) {
-                                    ext_sort_row_indices(ipc->ext_items, ipc->ext_item_count,
-                                                         sec->row_indices, sec->row_count,
-                                                         ui->ext_sort_col, ui->ext_sort_desc, srows, spos);
+                                if (ext_ensure_sorted_cache(ui, ipc) && si < ipc->ext_section_count &&
+                                    ui->ext_sort_cache_sec_cnt[si] == sec->row_count) {
+                                    const int *srows = ui->ext_sort_cache_rows + ui->ext_sort_cache_sec_off[si];
+                                    const int *spos = ui->ext_sort_cache_pos + ui->ext_sort_cache_sec_off[si];
                                     const char *prev_hdr = "";
                                     for (int m = 0; m < sec->row_count; ++m) {
                                         int ridx = srows[m];
@@ -9675,8 +9760,6 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                                                  mouse_in_ext_vp, eclip);
                                     }
                                 }
-                                free(srows);
-                                free(spos);
                                 cy += (float)(vis_slot > 0 ? vis_slot : sec->row_count) * ext_row_h + 6.0f;
                             } else if (multi_section) {
                                 /* Horizontal Single-Row Scrollable Carousel (Qt ExtensionCatalogueView.cpp:2993-3006) */

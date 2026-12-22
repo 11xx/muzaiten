@@ -1408,6 +1408,61 @@ static void interrupt_pending_actions(mzt_ipc *c) {
                         NULL, true, false, 7000);
 }
 
+static void clear_reader_queue(mzt_ipc *c);
+static void portable_transfer_free(portable_transfer *transfer);
+static bool is_reader_req(req_kind kind);
+
+static void scrub_tx_secret(mzt_ipc *c) {
+    if (c == NULL) return;
+    if (c->tx_has_secret && c->tx_buf != NULL && c->tx_cap > 0U) {
+        ipc_secure_zero(c->tx_buf, c->tx_cap);
+    }
+    c->tx_has_secret = false;
+}
+
+static void clear_pending_requests(mzt_ipc *c) {
+    if (c == NULL) return;
+    for (size_t i = 0U; i < c->pending_count; ++i) {
+        free(c->pending[i].backlog_ids);
+        c->pending[i].backlog_ids = NULL;
+    }
+    c->pending_count = 0U;
+    c->art_inflight = 0;
+    c->art_current_inflight = 0;
+    c->queue_slice_inflight = false;
+}
+
+static void disconnect_cleanup(mzt_ipc *c, mzt_conn_state state) {
+    if (c == NULL) return;
+    c->st.conn = state;
+    c->st.queue_generated_start_index = -1;
+    c->st.queue_generated_start_known = false;
+    c->st.queue_autoplay_run[0] = '\0';
+    c->st.scan_pending_fill_count = 0;
+    c->st.scan_fill_paused = false;
+    c->st.scan_settling = false;
+    clear_detail_owners(c);
+    interrupt_pending_actions(c);
+    if (c->portable != NULL) {
+        portable_transfer_free(c->portable);
+        c->portable = NULL;
+    }
+    c->st.portable_pending = false;
+    clear_reader_queue(c);
+    clear_pending_requests(c);
+    scrub_tx_secret(c);
+    c->tx_len = 0U;
+    c->tx_off = 0U;
+    c->rx_len = 0U;
+    c->st.lib_artists_loading = false;
+    c->st.lib_albums_loading = false;
+    c->st.lib_tracks_loading = false;
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+}
+
 static bool flush_tx(mzt_ipc *c) {
     if (c->fd < 0) return false;
     while (c->tx_off < c->tx_len) {
@@ -1420,23 +1475,12 @@ static bool flush_tx(mzt_ipc *c) {
             continue;
         } else {
             snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC write error: %s", strerror(errno));
-            c->st.conn = MZT_CONN_ERROR;
-            clear_detail_owners(c);
-            interrupt_pending_actions(c);
-            c->queue_slice_inflight = false;
-            c->st.lib_artists_loading = false;
-            c->st.lib_albums_loading = false;
-            c->st.lib_tracks_loading = false;
-            close(c->fd);
-            c->fd = -1;
+            disconnect_cleanup(c, MZT_CONN_ERROR);
             return false;
         }
     }
     if (c->tx_off == c->tx_len) {
-        if (c->tx_has_secret && c->tx_buf != NULL && c->tx_cap > 0U) {
-            ipc_secure_zero(c->tx_buf, c->tx_cap);
-            c->tx_has_secret = false;
-        }
+        scrub_tx_secret(c);
         c->tx_off = 0U;
         c->tx_len = 0U;
     } else if (c->tx_off > 4096U) {
@@ -1729,10 +1773,20 @@ static bool send_json_line_now(mzt_ipc *c, const char *line, req_kind kind, int 
     if (need > c->tx_cap) {
         size_t ncap = c->tx_cap == 0U ? 4096U : c->tx_cap * 2U;
         while (ncap < need) ncap *= 2U;
-        char *nb = (char *)realloc(c->tx_buf, ncap);
-        if (nb == NULL) return false;
-        c->tx_buf = nb;
-        c->tx_cap = ncap;
+        if (c->tx_has_secret && c->tx_buf != NULL) {
+            char *nb = (char *)malloc(ncap);
+            if (nb == NULL) return false;
+            if (c->tx_len > 0U) memcpy(nb, c->tx_buf, c->tx_len);
+            ipc_secure_zero(c->tx_buf, c->tx_cap);
+            free(c->tx_buf);
+            c->tx_buf = nb;
+            c->tx_cap = ncap;
+        } else {
+            char *nb = (char *)realloc(c->tx_buf, ncap);
+            if (nb == NULL) return false;
+            c->tx_buf = nb;
+            c->tx_cap = ncap;
+        }
     }
     char cmd_name[48];
     extract_cmd_name(line, cmd_name, sizeof(cmd_name));
@@ -3931,7 +3985,8 @@ static bool art_cache_evict_lru(mzt_ipc_state *s) {
             stamps[n++] = s->art_cache[i].stamp;
         }
     }
-    if (n == 0U) {
+    bool allow_pending = (n == 0U);
+    if (allow_pending) {
         for (size_t i = 0U; i < s->art_cache_count; ++i) {
             if (s->art_cache[i].occupied) stamps[n++] = s->art_cache[i].stamp;
         }
@@ -3949,8 +4004,9 @@ static bool art_cache_evict_lru(mzt_ipc_state *s) {
     size_t evicted = 0U;
     for (size_t i = 0U; i < s->art_cache_count; ++i) {
         mzt_art_entry *e = &s->art_cache[i];
+        bool eligible = allow_pending || e->status != MZT_ART_PENDING;
         bool drop = (!e->occupied) ||
-                    (evicted < target_evict && e->status != MZT_ART_PENDING && e->stamp <= cutoff);
+                    (evicted < target_evict && eligible && e->stamp <= cutoff);
         if (drop) {
             evicted++;
             continue;
@@ -3962,6 +4018,10 @@ static bool art_cache_evict_lru(mzt_ipc_state *s) {
         memset(&s->art_cache[w], 0, (s->art_cache_count - w) * sizeof(*s->art_cache));
     }
     s->art_cache_count = w;
+    if (s->art_cache_count >= (size_t)MZT_ART_CACHE_MAX_ENTRIES) {
+        (void)art_cache_rebuild_indices(s, s->art_cache_cap * 2U);
+        return false;
+    }
     return art_cache_rebuild_indices(s, s->art_cache_cap * 2U);
 }
 
@@ -4019,6 +4079,7 @@ static mzt_art_entry *art_cache_find_or_alloc(mzt_ipc_state *s, const char *req_
     } else if ((s->art_cache_count + 1U) * 10U >= s->art_hash_cap * 7U) {
         if (!art_cache_rebuild_indices(s, s->art_hash_cap * 2U)) return NULL;
     }
+    if (s->art_cache_count >= s->art_cache_cap) return NULL;
     size_t idx = s->art_cache_count++;
     mzt_art_entry *e = &s->art_cache[idx];
     memset(e, 0, sizeof(*e));
@@ -10751,8 +10812,13 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0 ||
             peer.pid != c->spawned_runtime_pid) reap_runtime(c, true);
     }
+    if (c->portable != NULL) {
+        portable_transfer_free(c->portable);
+        c->portable = NULL;
+    }
+    c->st.portable_pending = false;
     clear_reader_queue(c);
-    c->pending_count = 0U;
+    clear_pending_requests(c);
     c->st.play_next_boundary_known = false;
     c->st.dsd_prompt_id = 0ULL;
     c->st.dsd_deadline_ms = 0;
@@ -10806,6 +10872,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.lib_artists_loading = false;
     c->st.lib_albums_loading = false;
     c->st.lib_tracks_loading = false;
+    scrub_tx_secret(c);
     c->rx_len = 0U;
     c->tx_len = 0U;
     c->tx_off = 0U;
@@ -11396,34 +11463,38 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
         }
 
         if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
+            enum {
+                MZT_IPC_RX_MAX_BYTES = 64U * 1024U * 1024U,
+                MZT_IPC_RX_SHRINK_THRESHOLD = 262144U,
+                MZT_IPC_RX_SHRINK_TARGET = 65536U,
+            };
+            bool peer_closed = false;
+            mzt_conn_state close_state = MZT_CONN_DISCONNECTED;
             for (;;) {
-                if (c->rx_len + 16384U > c->rx_cap) {
+                if (c->rx_len >= MZT_IPC_RX_MAX_BYTES) {
+                    snprintf(c->st.last_error, sizeof(c->st.last_error),
+                             "IPC frame exceeded maximum size");
+                    disconnect_cleanup(c, MZT_CONN_ERROR);
+                    changed = true;
+                    break;
+                }
+                if (c->rx_len + 16384U > c->rx_cap && c->rx_cap < MZT_IPC_RX_MAX_BYTES) {
                     size_t ncap = c->rx_cap == 0U ? 32768U : c->rx_cap * 2U;
+                    if (ncap > MZT_IPC_RX_MAX_BYTES) ncap = MZT_IPC_RX_MAX_BYTES;
                     char *nb = (char *)realloc(c->rx_buf, ncap);
                     if (nb == NULL) break;
                     c->rx_buf = nb;
                     c->rx_cap = ncap;
                 }
-                ssize_t n = read(c->fd, c->rx_buf + c->rx_len, c->rx_cap - c->rx_len);
+                size_t room = c->rx_cap - c->rx_len;
+                if (room == 0U) break;
+                ssize_t n = read(c->fd, c->rx_buf + c->rx_len, room);
                 if (n > 0) {
                     c->rx_len += (size_t)n;
                 } else if (n == 0) {
                     snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC server closed connection");
-                    c->st.conn = MZT_CONN_DISCONNECTED;
-                    c->st.queue_generated_start_index = -1;
-                    c->st.queue_generated_start_known = false;
-                    c->st.queue_autoplay_run[0] = '\0';
-                    c->st.scan_pending_fill_count = 0;
-                    c->st.scan_fill_paused = false;
-                    c->st.scan_settling = false;
-                    clear_detail_owners(c);
-                    interrupt_pending_actions(c);
-                    c->queue_slice_inflight = false;
-                    c->st.lib_artists_loading = false;
-                    c->st.lib_albums_loading = false;
-                    c->st.lib_tracks_loading = false;
-                    close(c->fd);
-                    c->fd = -1;
+                    peer_closed = true;
+                    close_state = MZT_CONN_DISCONNECTED;
                     changed = true;
                     break;
                 } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -11432,21 +11503,8 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                     continue;
                 } else {
                     snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC read error: %s", strerror(errno));
-                    c->st.conn = MZT_CONN_ERROR;
-                    c->st.queue_generated_start_index = -1;
-                    c->st.queue_generated_start_known = false;
-                    c->st.queue_autoplay_run[0] = '\0';
-                    c->st.scan_pending_fill_count = 0;
-                    c->st.scan_fill_paused = false;
-                    c->st.scan_settling = false;
-                    clear_detail_owners(c);
-                    interrupt_pending_actions(c);
-                    c->queue_slice_inflight = false;
-                    c->st.lib_artists_loading = false;
-                    c->st.lib_albums_loading = false;
-                    c->st.lib_tracks_loading = false;
-                    close(c->fd);
-                    c->fd = -1;
+                    peer_closed = true;
+                    close_state = MZT_CONN_ERROR;
                     changed = true;
                     break;
                 }
@@ -11470,7 +11528,46 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                 memmove(c->rx_buf, c->rx_buf + consumed, c->rx_len - consumed);
                 c->rx_len -= consumed;
             }
+            if (peer_closed) {
+                disconnect_cleanup(c, close_state);
+            }
+            if (c->rx_len == 0U && c->rx_cap > MZT_IPC_RX_SHRINK_THRESHOLD) {
+                char *shrunk = (char *)realloc(c->rx_buf, MZT_IPC_RX_SHRINK_TARGET);
+                if (shrunk != NULL) {
+                    c->rx_buf = shrunk;
+                    c->rx_cap = MZT_IPC_RX_SHRINK_TARGET;
+                }
+            }
         }
+    }
+
+    if (c->pending_count > 0U) {
+        double now_ms = ipc_now_ms();
+        size_t w = 0U;
+        for (size_t i = 0U; i < c->pending_count; ++i) {
+            pending_req *req = &c->pending[i];
+            bool is_art = (req->kind == REQ_ARTWORK_LOCAL || req->kind == REQ_ARTWORK_CURRENT ||
+                           req->kind == REQ_ARTWORK_EXT || req->kind == REQ_ARTWORK_SYNC);
+            double limit_ms = is_art ? 45000.0 : 120000.0;
+            if (req->sent_ms > 0.0 && (now_ms - req->sent_ms) > limit_ms) {
+                if (req->kind == REQ_ARTWORK_CURRENT && c->art_current_inflight > 0) c->art_current_inflight--;
+                else if ((req->kind == REQ_ARTWORK_LOCAL || req->kind == REQ_ARTWORK_EXT) && c->art_inflight > 0) {
+                    c->art_inflight--;
+                }
+                if (req->kind == REQ_QUEUE) c->queue_slice_inflight = false;
+                if (is_reader_req(req->kind)) c->reader_inflight = false;
+                if (req->backlog_ids != NULL) {
+                    free(req->backlog_ids);
+                    req->backlog_ids = NULL;
+                    if (c->st.backlog_pending > 0) c->st.backlog_pending--;
+                }
+                changed = true;
+                continue;
+            }
+            if (w != i) c->pending[w] = *req;
+            w++;
+        }
+        c->pending_count = w;
     }
 
     pump_reader_queue(c);
@@ -11753,6 +11850,7 @@ static bool jbuf_append_quoted(mzt_jbuf *jb, const char *s) {
     }
     size_t qn = mzt_json_quote(src, q, qcap);
     bool ok = (qn > 0U) && jbuf_append_raw(jb, q);
+    ipc_secure_zero(q, qcap);
     free(q);
     if (!ok) jb->failed = true;
     return ok;
@@ -12116,7 +12214,10 @@ bool mzt_ipc_mpd_source(mzt_ipc *c, const char *action, const char *host, int po
         jbuf_append_quoted(&args, password);
     }
     jbuf_append_raw(&args, "}");
+    bool has_secret = (password != NULL && password[0] != '\0');
+    if (has_secret && c != NULL) c->tx_has_secret = true;
     const bool ok = !args.failed && mzt_ipc_workflow_request(c, MZT_WORKFLOW_MPD, "library-mpd", args.data);
+    if (!ok && has_secret && c != NULL && c->tx_len == 0U) scrub_tx_secret(c);
     if (args.data != NULL) ipc_secure_zero(args.data, args.cap);
     jbuf_free(&args);
     return ok;

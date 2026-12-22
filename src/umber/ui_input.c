@@ -13572,13 +13572,36 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return true;
         }
 
-        if (!contained && ctrl && !shift && key == SDLK_COMMA) {
+        bool settings_top = mzt_settings_hosted(ui) &&
+                            !ui->dlg.combo.open &&
+                            !(ui->dlg.active == MZT_DLG_KEYBINDINGS &&
+                              (ui->dlg.kb_capturing || ui->dlg.kb_find_key_mode || ui->dlg.kb_conflict_idx >= 0)) &&
+                            !ui->hist_dest_popover_open &&
+                            (overlay == MZT_OVERLAY_SHEET_BASE + MZT_SHEET_SETTINGS ||
+                             (overlay == MZT_OVERLAY_MODAL_BASE + MZT_MODAL_SCROBBLING && ui->dlg.active == MZT_DLG_NONE) ||
+                             (ui->dlg.active != MZT_DLG_NONE &&
+                              overlay == (uint64_t)(MZT_OVERLAY_DIALOG_BASE + ui->dlg.active)));
+        bool auth_top = (ui->active_sheet == MZT_SHEET_AUTH &&
+                         overlay == MZT_OVERLAY_SHEET_BASE + MZT_SHEET_AUTH &&
+                         !ui->ext_mgr_manage_open && !ui->ext_mgr_storage_open &&
+                         !ui->ext_mgr_install_open && ui->ext_mgr_prefs_choice_open < 0 &&
+                         !(st && st->ext_signin.active));
+        bool sheet_shortcut_ok = !contained || settings_top || auth_top;
+        if (sheet_shortcut_ok && ctrl && !shift && key == SDLK_COMMA) {
             if (ui->active_sheet == MZT_SHEET_AUTH) (void)mzt_ext_mgr_prefs_flush_active(ui, ipc, win, false);
-            if (ui->active_sheet == MZT_SHEET_SETTINGS) mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
-            else mzt_settings_open(ui, win);
+            if (settings_top || ui->active_sheet == MZT_SHEET_SETTINGS) {
+                if (ui->hub.open && ui->hub.page == MZT_SETTINGS_SCROBBLING) {
+                    mzt_ui_commit_scrob_threshold(ui, ipc, win);
+                    mzt_ui_commit_scrob_inline(ui, ipc, win);
+                }
+                mzt_close_all_popups(ui);
+                mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
+            } else {
+                mzt_settings_open(ui, win);
+            }
             return true;
         }
-        if (!contained && ctrl && shift && key == SDLK_A) {
+        if (sheet_shortcut_ok && ctrl && shift && key == SDLK_A) {
             if (ui->active_sheet == MZT_SHEET_AUTH) (void)mzt_ext_mgr_prefs_flush_active(ui, ipc, win, false);
             if (ui->active_sheet != MZT_SHEET_AUTH) mzt_ipc_clear_ext_manager_notice(ipc);
             mzt_ui_set_sheet(ui, ui->active_sheet == MZT_SHEET_AUTH ? MZT_SHEET_NONE : MZT_SHEET_AUTH, win);

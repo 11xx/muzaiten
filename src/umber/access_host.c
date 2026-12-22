@@ -100,12 +100,13 @@ bool mzt_access_host_open(mzt_access_host *host, mzt_ui *ui, mzt_ipc *ipc, SDL_W
 }
 
 void mzt_access_host_close(mzt_access_host *host) {
+    if (!host) return;
     stop_watch(host);
     if (host->protocol) ush_protocol_close(host->protocol);
     if (host->atspi) ush_atspi_close(host->atspi);
     if (host->model) mzt_access_destroy(host->model);
     mzt_now_access_destroy(host->now);
-    *host = (mzt_access_host){0};
+    *host = (mzt_access_host){.epoll_fd = -1, .stop_fd = -1, .watched_fd = -1};
 }
 
 void mzt_access_host_withdraw(mzt_access_host *host) {

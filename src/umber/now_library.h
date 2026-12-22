@@ -60,6 +60,13 @@ const char *mzt_now_library_error(const mzt_now_library *lib);
 const char *mzt_now_library_notice(const mzt_now_library *lib);
 const char *mzt_now_library_status(const mzt_now_library *lib);
 
+/* Splices replacement id and title strings into source for the two spans,
+   validating ordering, non-overlap, and bounds. Returns a malloc'd buffer. */
+char *mzt_now_library_splice_metadata(const char *source, size_t size,
+                                      usp_span id_span, const char *new_id,
+                                      usp_span title_span, const char *new_title,
+                                      size_t *out_size);
+
 #ifdef __cplusplus
 }
 #endif

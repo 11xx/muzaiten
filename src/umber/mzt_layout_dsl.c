@@ -485,6 +485,10 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                         return false;
                     }
                 } else if (strcmp(k, "skin") == 0) {
+                    if (!mzt_paths_is_safe_name(v)) {
+                        set_err(err, err_cap, source_name, line_no, "invalid skin name '%s'", v);
+                        return false;
+                    }
                     ccopy(out.skin_name, sizeof(out.skin_name), v);
                 } else if (strcmp(k, "default-view") == 0) {
                     if (!mzt_view_from_name(v, &out.default_view)) {
@@ -1170,7 +1174,7 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
               cfg->version > 0 ? cfg->version : 1,
               mzt_preset_name(cfg->preset),
               mzt_theme_name(cfg->theme),
-              cfg->skin_name[0] ? cfg->skin_name : "classic",
+              mzt_paths_is_safe_name(cfg->skin_name) ? cfg->skin_name : "classic",
               mzt_view_name(cfg->default_view),
               yesno(cfg->show_status_bar),
               cfg->album_art_resolution > 0 ? cfg->album_art_resolution : 512);

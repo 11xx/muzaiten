@@ -1,5 +1,6 @@
 #include "mzt_skin.h"
 #include "mzt_layout_dsl.h"
+#include "mzt_paths.h"
 
 #include <umber-shell/dsl.h>
 
@@ -364,17 +365,35 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
                 set_skin_err(err, err_cap, source_name, line_no, "invalid numeric value '%s'", v);
                 goto fail;
             }
+            if (!isfinite(fv)) {
+                set_skin_err(err, err_cap, source_name, line_no, "non-finite numeric value '%s'", v);
+                goto fail;
+            }
             if (sec == SEC_GEOMETRY) {
-                if (strcasecmp(k, "menu") == 0 && strcasecmp(pr, "height") == 0) out.geometry.menu_height = fv;
-                else if (strcasecmp(k, "player") == 0 && strcasecmp(pr, "height") == 0) out.geometry.player_height = fv;
-                else if (strcasecmp(k, "nav") == 0 && strcasecmp(pr, "height") == 0) out.geometry.nav_height = fv;
-                else if (strcasecmp(k, "header") == 0 && strcasecmp(pr, "height") == 0) out.geometry.header_height = fv;
-                else if (strcasecmp(k, "splitter") == 0 && strcasecmp(pr, "grip") == 0) out.geometry.splitter_grip = fv;
-                else {
+                if (strcasecmp(k, "menu") == 0 && strcasecmp(pr, "height") == 0) {
+                    if (fv < 12.0f || fv > 128.0f) { set_skin_err(err, err_cap, source_name, line_no, "out-of-range menu height '%s'", v); goto fail; }
+                    out.geometry.menu_height = fv;
+                } else if (strcasecmp(k, "player") == 0 && strcasecmp(pr, "height") == 0) {
+                    if (fv < 24.0f || fv > 256.0f) { set_skin_err(err, err_cap, source_name, line_no, "out-of-range player height '%s'", v); goto fail; }
+                    out.geometry.player_height = fv;
+                } else if (strcasecmp(k, "nav") == 0 && strcasecmp(pr, "height") == 0) {
+                    if (fv < 16.0f || fv > 128.0f) { set_skin_err(err, err_cap, source_name, line_no, "out-of-range nav height '%s'", v); goto fail; }
+                    out.geometry.nav_height = fv;
+                } else if (strcasecmp(k, "header") == 0 && strcasecmp(pr, "height") == 0) {
+                    if (fv < 12.0f || fv > 128.0f) { set_skin_err(err, err_cap, source_name, line_no, "out-of-range header height '%s'", v); goto fail; }
+                    out.geometry.header_height = fv;
+                } else if (strcasecmp(k, "splitter") == 0 && strcasecmp(pr, "grip") == 0) {
+                    if (fv < 1.0f || fv > 32.0f) { set_skin_err(err, err_cap, source_name, line_no, "out-of-range splitter grip '%s'", v); goto fail; }
+                    out.geometry.splitter_grip = fv;
+                } else {
                     set_skin_err(err, err_cap, source_name, line_no, "unknown [geometry] token '%s %s'", k, pr);
                     goto fail;
                 }
             } else if (sec == SEC_TYPE) {
+                if (fv < 6.0f || fv > 64.0f) {
+                    set_skin_err(err, err_cap, source_name, line_no, "out-of-range [type] value '%s'", v);
+                    goto fail;
+                }
                 if (strcasecmp(k, "body") == 0 && strcasecmp(pr, "size") == 0) out.type.body_size = fv;
                 else if (strcasecmp(k, "small") == 0 && strcasecmp(pr, "size") == 0) out.type.small_size = fv;
                 else if (strcasecmp(k, "mono") == 0 && strcasecmp(pr, "size") == 0) out.type.mono_size = fv;
@@ -384,6 +403,10 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
                     goto fail;
                 }
             } else if (sec == SEC_RADIUS) {
+                if (fv < 0.0f || fv > 64.0f) {
+                    set_skin_err(err, err_cap, source_name, line_no, "out-of-range [radius] value '%s'", v);
+                    goto fail;
+                }
                 if (strcasecmp(k, "control") == 0 && strcasecmp(pr, "r") == 0) out.radius.control_r = fv;
                 else if (strcasecmp(k, "card") == 0 && strcasecmp(pr, "r") == 0) out.radius.card_r = fv;
                 else if (strcasecmp(k, "sheet") == 0 && strcasecmp(pr, "r") == 0) out.radius.sheet_r = fv;
@@ -392,6 +415,10 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
                     goto fail;
                 }
             } else if (sec == SEC_BORDER) {
+                if (fv < 0.0f || fv > 16.0f) {
+                    set_skin_err(err, err_cap, source_name, line_no, "out-of-range [border] value '%s'", v);
+                    goto fail;
+                }
                 if (strcasecmp(k, "hairline") == 0 && strcasecmp(pr, "w") == 0) out.border.hairline_w = fv;
                 else if (strcasecmp(k, "focus") == 0 && strcasecmp(pr, "w") == 0) out.border.focus_w = fv;
                 else {
@@ -399,6 +426,10 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
                     goto fail;
                 }
             } else if (sec == SEC_SHADOW) {
+                if (fv < 0.0f || fv > 128.0f) {
+                    set_skin_err(err, err_cap, source_name, line_no, "out-of-range [shadow] value '%s'", v);
+                    goto fail;
+                }
                 if (strcasecmp(k, "popup") == 0 && strcasecmp(pr, "blur") == 0) out.shadow.popup_blur = fv;
                 else if (strcasecmp(k, "sheet") == 0 && strcasecmp(pr, "blur") == 0) out.shadow.sheet_blur = fv;
                 else {
@@ -406,9 +437,9 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
                     goto fail;
                 }
             } else if (sec == SEC_MOTION) {
-                if (strcasecmp(k, "scroll") == 0 && strcasecmp(pr, "friction") == 0 && fv > 0.1f) {
+                if (strcasecmp(k, "scroll") == 0 && strcasecmp(pr, "friction") == 0 && fv > 0.1f && fv <= 1000.0f) {
                     out.motion.scroll_friction = (double)fv;
-                } else if (strcasecmp(k, "scroll") == 0 && strcasecmp(pr, "stop") == 0 && fv > 0.01f) {
+                } else if (strcasecmp(k, "scroll") == 0 && strcasecmp(pr, "stop") == 0 && fv > 0.01f && fv <= 10.0f) {
                     out.motion.scroll_stop_sec = (double)fv;
                 } else {
                     set_skin_err(err, err_cap, source_name, line_no, "unknown [motion] token '%s %s'", k, pr);
@@ -568,6 +599,7 @@ size_t mzt_skin_list_available(const char *config_dir, char (*out_names)[64], si
         char stem[64];
         memcpy(stem, fn, stem_len);
         stem[stem_len] = '\0';
+        if (!mzt_paths_is_safe_name(stem)) continue;
         bool dup = false;
         for (size_t i = 0U; i < count; ++i) {
             if (strcasecmp(out_names[i], stem) == 0) {

@@ -1256,6 +1256,33 @@ static void account_avatars_and_go_to_artist_submenus(mzt_ipc *ipc) {
     mzt_ui_set_demo_mode(ui, saved_demo);
 }
 
+static void long_format_label_no_collapse(void) {
+    bool saved_known = state->queue_generated_start_known;
+    int saved_idx = state->queue_generated_start_index;
+    char saved_label[sizeof(state->queue_autoplay_label)];
+    char saved_source[sizeof(state->queue_autoplay_source)];
+    memcpy(saved_label, state->queue_autoplay_label, sizeof(saved_label));
+    memcpy(saved_source, state->queue_autoplay_source, sizeof(saved_source));
+
+    state->queue_generated_start_known = true;
+    state->queue_generated_start_index = 1;
+    memset(state->queue_autoplay_label, 'L', sizeof(state->queue_autoplay_label) - 1U);
+    state->queue_autoplay_label[sizeof(state->queue_autoplay_label) - 1U] = '\0';
+    memset(state->queue_autoplay_source, 'S', sizeof(state->queue_autoplay_source) - 1U);
+    state->queue_autoplay_source[sizeof(state->queue_autoplay_source) - 1U] = '\0';
+
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    build(800);
+    assert(tree != NULL && tree->count >= 2);
+    const ush_access_node *sep = find("queue/list-separator");
+    assert(sep != NULL && strlen(sep->name) > 180U);
+
+    state->queue_generated_start_known = saved_known;
+    state->queue_generated_start_index = saved_idx;
+    memcpy(state->queue_autoplay_label, saved_label, sizeof(saved_label));
+    memcpy(state->queue_autoplay_source, saved_source, sizeof(saved_source));
+}
+
 int main(void) {
     assert(getenv("MUZAITEN_STATE_ROOT"));
     mzt_paths paths;
@@ -1283,6 +1310,7 @@ int main(void) {
     extensions_chrome_access();
     submenus_and_context_menus(ipc);
     account_avatars_and_go_to_artist_submenus(ipc);
+    long_format_label_no_collapse();
     for (int i = MZT_VIEW_QUEUE; i <= MZT_VIEW_DIAGNOSTICS; ++i) {
         mzt_ui_set_view(ui, (mzt_view)i);
         build(800);

@@ -256,11 +256,13 @@ typedef struct {
     size_t used;
     const char *phase;
     bool navigating;
+    bool waiting_instance;
     mzt_view target;
     uint64_t connection;
 } client;
 
-static int quit_fd = -1;
+static int quit_fds[16];
+static size_t quit_fd_count = 0U;
 static int submitted_view = -1;
 
 static const char *boolean(bool value) {
@@ -278,12 +280,17 @@ static void reject(int fd, const char *reason) {
 }
 
 void mzt_desktop_finish(int exit_code) {
-    if (quit_fd < 0) return;
+    if (quit_fd_count == 0U) return;
     char line[128];
     snprintf(line, sizeof(line), "{\"ok\":true,\"pid\":%ld,\"exit_code\":%d}\n", (long)getpid(), exit_code);
-    reply(quit_fd, line);
-    close(quit_fd);
-    quit_fd = -1;
+    for (size_t i = 0U; i < quit_fd_count; ++i) {
+        if (quit_fds[i] >= 0) {
+            reply(quit_fds[i], line);
+            close(quit_fds[i]);
+            quit_fds[i] = -1;
+        }
+    }
+    quit_fd_count = 0U;
 }
 
 static void instance(int fd, const mzt_desktop_state *d) {
@@ -473,8 +480,12 @@ static mzt_desktop_action handle_request(client *c, const mzt_json *request, con
     c->until = SDL_GetTicks() + (Uint64)timeout;
     if (quitting) {
         if (wait) {
-            quit_fd = fd;
-            c->fd = -1;
+            if (quit_fd_count < SDL_arraysize(quit_fds)) {
+                quit_fds[quit_fd_count++] = fd;
+                c->fd = -1;
+            } else {
+                reject(fd, "Too many concurrent quit waiters");
+            }
         } else {
             char line[128];
             snprintf(line, sizeof(line), "{\"ok\":true,\"requested\":true,\"pid\":%ld}\n", (long)getpid());
@@ -483,8 +494,13 @@ static mzt_desktop_action handle_request(client *c, const mzt_json *request, con
         return MZT_DESKTOP_QUIT;
     }
     if (navigation) return navigate(c, d, target, wait != NULL);
-    if (identity) instance(fd, d);
-    else if (timing) startup(c, d->timings, wait);
+    if (identity) {
+        if (wait && d->timings->ipc_ready_ms <= 0.0) {
+            c->waiting_instance = true;
+        } else {
+            instance(fd, d);
+        }
+    } else if (timing) startup(c, d->timings, wait);
     else ui_state(fd, d);
     return MZT_DESKTOP_IDLE;
 }
@@ -493,13 +509,18 @@ static mzt_desktop_action handle_request(client *c, const mzt_json *request, con
  * Never act on a disconnected caller or accept another request on its fd. */
 static bool waiting(int fd) {
     char byte;
-    return recv(fd, &byte, 1, MSG_PEEK) < 0 && errno == EAGAIN;
+    ssize_t n;
+    do {
+        n = recv(fd, &byte, 1, MSG_PEEK);
+    } while (n < 0 && errno == EINTR);
+    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
 }
 
 mzt_desktop_action mzt_desktop_dispatch(const mzt_desktop_state *d) {
     if (listener < 0) return MZT_DESKTOP_IDLE;
     static client clients[16];
     bool accepting = true;
+    mzt_desktop_action result = MZT_DESKTOP_IDLE;
     Uint64 now = SDL_GetTicks();
     for (size_t i = 0; i < SDL_arraysize(clients); i++) {
         client *c = &clients[i];
@@ -519,11 +540,15 @@ mzt_desktop_action mzt_desktop_dispatch(const mzt_desktop_state *d) {
         mzt_desktop_action action = MZT_DESKTOP_IDLE;
         if (now >= c->until) {
             reject(c->fd, "Desktop request timed out");
-        } else if (c->phase || c->navigating) {
+        } else if (c->phase || c->navigating || c->waiting_instance) {
             if (waiting(c->fd) && c->connection == mzt_ipc_get_state(d->ipc)->connection_generation) {
                 if (c->phase) startup(c, d->timings, NULL);
-                else navigation_result(c, d, true);
-                if (c->phase || c->navigating) continue;
+                else if (c->navigating) navigation_result(c, d, true);
+                else if (d->timings->ipc_ready_ms > 0.0) {
+                    instance(c->fd, d);
+                    c->waiting_instance = false;
+                }
+                if (c->phase || c->navigating || c->waiting_instance) continue;
             }
         } else {
             ssize_t n = recv(c->fd, c->line + c->used, sizeof(c->line) - c->used, 0);
@@ -541,15 +566,23 @@ mzt_desktop_action mzt_desktop_dispatch(const mzt_desktop_state *d) {
                 } else {
                     reject(c->fd, "Invalid desktop request");
                 }
-                if (c->phase || c->navigating) {
-                    if (action != MZT_DESKTOP_IDLE) return action;
+                if (c->phase || c->navigating || c->waiting_instance) {
+                    if (action == MZT_DESKTOP_QUIT) return action;
+                    if (action != MZT_DESKTOP_IDLE &&
+                        (result == MZT_DESKTOP_IDLE || action == MZT_DESKTOP_SHOW)) {
+                        result = action;
+                    }
                     continue;
                 }
             }
         }
         if (c->fd >= 0) close(c->fd);
         c->until = 0;
-        if (action != MZT_DESKTOP_IDLE) return action;
+        if (action == MZT_DESKTOP_QUIT) return action;
+        if (action != MZT_DESKTOP_IDLE &&
+            (result == MZT_DESKTOP_IDLE || action == MZT_DESKTOP_SHOW)) {
+            result = action;
+        }
     }
-    return MZT_DESKTOP_IDLE;
+    return result;
 }

@@ -1,9 +1,12 @@
 #include "desktop_control.h"
 #include "ipc.h"
 #include "json.h"
+#include "mzt_layout_dsl.h"
 #include "mzt_paths.h"
+#include "renderer.h"
 #include "sha1.h"
 #include "sha256.h"
+#include "ui_internal.h"
 #include "ui_theme.h"
 
 #include <errno.h>
@@ -561,9 +564,141 @@ static void test_dark_theme_and_timebase(void) {
     mzt_ipc_destroy(ipc);
 }
 
+static void test_skin_path_traversal_rejection(void) {
+    CHECK(mzt_paths_is_safe_name("classic"));
+    CHECK(mzt_paths_is_safe_name("warm-dark_2"));
+    const char *bad_names[] = {
+        "", ".", "..", "../evil", "../../outside", "/etc/passwd",
+        "sub/dir", "sub\\dir", ".hidden", "foo..bar", "bad\nname",
+    };
+    mzt_paths paths;
+    CHECK(mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
+    char out[PATH_MAX];
+    for (size_t i = 0U; i < sizeof(bad_names) / sizeof(bad_names[0]); ++i) {
+        if (bad_names[i][0] != '\0') {
+            CHECK(!mzt_paths_is_safe_name(bad_names[i]));
+            mzt_paths_skin_file(&paths, bad_names[i], out, sizeof(out));
+            CHECK(out[0] == '\0');
+            mzt_paths_named_layout_file(&paths, bad_names[i], out, sizeof(out));
+            CHECK(out[0] == '\0');
+        }
+    }
+
+    mzt_layout_config cfg;
+    char err[256] = "";
+    const char *bad_dsl_rel =
+        "layout version=1 preset=classic theme=dark skin=../evil default-view=library status-bar=yes art-resolution=512\n";
+    CHECK(!mzt_layout_dsl_parse(&cfg, bad_dsl_rel, strlen(bad_dsl_rel), "<test>", err, sizeof(err)));
+    const char *bad_dsl_abs =
+        "layout version=1 preset=classic theme=dark skin=/etc/passwd default-view=library status-bar=yes art-resolution=512\n";
+    CHECK(!mzt_layout_dsl_parse(&cfg, bad_dsl_abs, strlen(bad_dsl_abs), "<test>", err, sizeof(err)));
+
+    mzt_layout_apply_preset(&cfg, MZT_PRESET_CLASSIC);
+    const char *bad_json = "{\"preset\":\"classic\",\"skin\":\"../evil\"}";
+    CHECK(mzt_layout_parse_json(&cfg, bad_json, strlen(bad_json)));
+    CHECK(strcmp(cfg.skin_name, "classic") == 0);
+
+    const char *bad_json_abs = "{\"preset\":\"classic\",\"skin\":\"/etc/passwd\"}";
+    CHECK(mzt_layout_parse_json(&cfg, bad_json_abs, strlen(bad_json_abs)));
+    CHECK(strcmp(cfg.skin_name, "classic") == 0);
+
+    /* UI load/save skin paths reject traversal names and never write outside <config>/skins. */
+    char rerr[512] = "";
+    mzt_renderer *rnd = mzt_renderer_create(MZT_BACKEND_CPU, 1280, 720, true, false, NULL, &paths, 0, rerr, sizeof(rerr));
+    CHECK(rnd != NULL);
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    CHECK(ui != NULL);
+    mzt_ui_set_paths(ui, &paths);
+    CHECK(!mzt_ui_load_skin_name(ui, "../evil", err, sizeof(err)));
+    CHECK(strcmp(ui->layout.skin_name, "classic") == 0);
+    snprintf(ui->layout.skin_name, sizeof(ui->layout.skin_name), "../evil");
+    CHECK(!mzt_ui_save_skin_to_config(ui, err, sizeof(err)));
+    snprintf(ui->layout.skin_name, sizeof(ui->layout.skin_name), "/etc/passwd");
+    CHECK(!mzt_ui_save_skin_to_config(ui, err, sizeof(err)));
+    mzt_ui_destroy(ui);
+    mzt_renderer_destroy(rnd);
+}
+
+static void send_shortcut(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, SDL_Keycode key, SDL_Keymod mod) {
+    SDL_Event ev = {0};
+    ev.type = SDL_EVENT_KEY_DOWN;
+    ev.key.key = key;
+    ev.key.mod = mod;
+    ev.key.down = true;
+    (void)mzt_ui_handle_event(ui, &ev, ipc, win);
+}
+
+static void test_sheet_toggle_shortcuts(void) {
+    mzt_paths paths;
+    CHECK(mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
+    char rerr[512] = "";
+    mzt_renderer *rnd = mzt_renderer_create(MZT_BACKEND_CPU, 1280, 720, true, false, NULL, &paths, 0, rerr, sizeof(rerr));
+    CHECK(rnd != NULL);
+    mzt_ipc *ipc = mzt_ipc_create();
+    CHECK(ipc != NULL);
+    mzt_ipc_load_demo_fixture(ipc);
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    CHECK(ui != NULL);
+    mzt_ui_attach_renderer(ui, rnd);
+    mzt_ui_set_demo_mode(ui, true);
+    mzt_ui_set_paths(ui, &paths);
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    umber_frame uf = {0};
+    mzt_ui_build_frame(ui, 1280, 720, mzt_ipc_get_state(ipc), rnd, &uf);
+
+    CHECK(ui->active_sheet == MZT_SHEET_NONE);
+    /* Ctrl+, opens Settings, pressing Ctrl+, again closes Settings. */
+    send_shortcut(ui, ipc, NULL, SDLK_COMMA, SDL_KMOD_LCTRL);
+    CHECK(ui->active_sheet == MZT_SHEET_SETTINGS && mzt_settings_hosted(ui));
+    mzt_ui_build_frame(ui, 1280, 720, mzt_ipc_get_state(ipc), rnd, &uf);
+    send_shortcut(ui, ipc, NULL, SDLK_COMMA, SDL_KMOD_LCTRL);
+    CHECK(ui->active_sheet == MZT_SHEET_NONE && !mzt_settings_hosted(ui));
+
+    /* Ctrl+Shift+A opens Extension Manager, pressing Ctrl+Shift+A again closes it. */
+    send_shortcut(ui, ipc, NULL, SDLK_A, (SDL_Keymod)(SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT));
+    CHECK(ui->active_sheet == MZT_SHEET_AUTH);
+    mzt_ui_build_frame(ui, 1280, 720, mzt_ipc_get_state(ipc), rnd, &uf);
+    send_shortcut(ui, ipc, NULL, SDLK_A, (SDL_Keymod)(SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT));
+    CHECK(ui->active_sheet == MZT_SHEET_NONE);
+
+    /* Direct switching: Settings -> Extension Manager -> Settings -> Closed. */
+    send_shortcut(ui, ipc, NULL, SDLK_COMMA, SDL_KMOD_LCTRL);
+    CHECK(ui->active_sheet == MZT_SHEET_SETTINGS);
+    send_shortcut(ui, ipc, NULL, SDLK_A, (SDL_Keymod)(SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT));
+    CHECK(ui->active_sheet == MZT_SHEET_AUTH);
+    send_shortcut(ui, ipc, NULL, SDLK_COMMA, SDL_KMOD_LCTRL);
+    CHECK(ui->active_sheet == MZT_SHEET_SETTINGS);
+    send_shortcut(ui, ipc, NULL, SDLK_COMMA, SDL_KMOD_LCTRL);
+    CHECK(ui->active_sheet == MZT_SHEET_NONE);
+
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    mzt_renderer_destroy(rnd);
+}
+
+static void test_ipc_disconnect_clears_pending(void) {
+    mzt_ipc *ipc = mzt_ipc_create();
+    CHECK(ipc != NULL);
+    int peer = connect_subscribed_peer(ipc);
+    CHECK(mzt_ipc_fetch_queue(ipc, 0, 64, false));
+    CHECK(mzt_ipc_queue_mutation_pending(ipc));
+    char wire[4096];
+    (void)peer_drain_raw(peer, ipc, wire, sizeof(wire));
+    close(peer);
+    (void)mzt_ipc_poll(ipc, 50);
+    mzt_conn_state cs = mzt_ipc_get_state(ipc)->conn;
+    CHECK(cs == MZT_CONN_DISCONNECTED || cs == MZT_CONN_ERROR);
+    CHECK(!mzt_ipc_queue_mutation_pending(ipc));
+    CHECK(mzt_ipc_drain(ipc, 10));
+    mzt_ipc_destroy(ipc);
+}
+
 int main(void) {
     test_shutdown_ack_suppression();
     test_socket_paths();
     test_dark_theme_and_timebase();
+    test_skin_path_traversal_rejection();
+    test_sheet_toggle_shortcuts();
+    test_ipc_disconnect_clears_pending();
     return 0;
 }

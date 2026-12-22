@@ -807,7 +807,7 @@ enum {
 enum {
     MAX_ACTIVE_COLS = MZT_MAX_TABLE_COLS,
     MAX_COMMANDS = 24576,
-    MAX_CLIPS = 512,
+    MAX_CLIPS = 2048,
     TEXT_ARENA_CAP = 393216,
     TABLE_ROW_H = 20,
     SEARCH_CARD_H = 74,
@@ -1883,6 +1883,19 @@ struct mzt_ui {
     bool ext_sort_desc;
     int ext_sort_prev_col;
     bool ext_sort_prev_desc;
+    bool ext_sort_cache_valid;
+    uint64_t ext_sort_cache_content_id;
+    uint64_t ext_sort_cache_items_rev;
+    size_t ext_sort_cache_item_count;
+    size_t ext_sort_cache_section_count;
+    int ext_sort_cache_col;
+    bool ext_sort_cache_desc;
+    int *ext_sort_cache_rows;
+    int *ext_sort_cache_pos;
+    int ext_sort_cache_cap;
+    int *ext_sort_cache_sec_off;
+    int *ext_sort_cache_sec_cnt;
+    int ext_sort_cache_sec_cap;
     mzt_ext_vis_art *ext_vis_art;
     int ext_vis_art_count;
     int ext_vis_art_cap;

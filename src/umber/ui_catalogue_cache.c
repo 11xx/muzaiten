@@ -172,6 +172,7 @@ static void save(const mzt_catalogue_cache *cache, const mzt_ipc_state *s) {
     if (n < 0 || (size_t)n >= sizeof(temp)) return;
     int fd = mkstemp(temp);
     if (fd < 0) return;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     FILE *file = fdopen(fd, "wb");
     bool ok = file && write_view(file, cache, s);
     if (file) ok = fclose(file) == 0 && ok;

@@ -379,6 +379,16 @@ static void fixtures(const char *root) {
                    header);
     CHECK(len > 0 && (size_t)len < sizeof variant);
     write_package("double.ushpack", variant);
+    char utf8_title[121];
+    for (int i = 0; i < 40; ++i) {
+        utf8_title[i * 3 + 0] = (char)0xe2;
+        utf8_title[i * 3 + 1] = (char)0x99;
+        utf8_title[i * 3 + 2] = (char)0xaa;
+    }
+    utf8_title[120] = '\0';
+    len = snprintf(variant, sizeof variant, "ushpar 1 player utf8long\ntitle %s\n%s", utf8_title, header);
+    CHECK(len > 0 && (size_t)len < sizeof variant);
+    write_package("utf8long.ushpack", variant);
 }
 
 static void recover(fixture *f, const mzt_paths *paths) {
@@ -416,6 +426,37 @@ static void recover(fixture *f, const mzt_paths *paths) {
     file = fopen(saved, "rb");
     CHECK(file && fread(recovered, 1, sizeof recovered, file) == 9 && !fclose(file) && !strcmp(recovered, "different"));
     mzt_now_picker_destroy(picker);
+    mzt_now_library_destroy(lib);
+}
+
+static void malformed_variant_bounds(fixture *f, const mzt_paths *paths) {
+    /* 1. Splice helper handles title-before-id cleanly without size_t underflow. */
+    const char *rev = "title OldTitle\nushpar 1 player old_id\nversion 1\n";
+    size_t rev_len = strlen(rev);
+    usp_span title_span = {.offset = 6, .length = 8};
+    usp_span id_span = {.offset = 31, .length = 6};
+    size_t out_len = 0;
+    char *spliced = mzt_now_library_splice_metadata(rev, rev_len, id_span, "mix_1234",
+                                                    title_span, "NewTitle (123456)", &out_len);
+    CHECK(spliced != NULL);
+    const char *expected = "title NewTitle (123456)\nushpar 1 player mix_1234\nversion 1\n";
+    CHECK(out_len == strlen(expected) && memcmp(spliced, expected, out_len) == 0);
+    free(spliced);
+
+    /* 2. Overlapping and out-of-bounds spans are rejected cleanly. */
+    usp_span overlap_a = {.offset = 4, .length = 10};
+    usp_span overlap_b = {.offset = 10, .length = 6};
+    CHECK(mzt_now_library_splice_metadata(rev, rev_len, overlap_a, "a", overlap_b, "b", &out_len) == NULL);
+    usp_span oob = {.offset = (uint32_t)rev_len + 1U, .length = 2};
+    CHECK(mzt_now_library_splice_metadata(rev, rev_len, id_span, "a", oob, "b", &out_len) == NULL);
+    usp_span oob_len = {.offset = (uint32_t)rev_len - 2U, .length = 10};
+    CHECK(mzt_now_library_splice_metadata(rev, rev_len, oob_len, "a", title_span, "b", &out_len) == NULL);
+
+    /* 3. End-to-end export with a 120-byte multi-byte UTF-8 title triggers UTF-8 keep truncation safely. */
+    mzt_now_library *lib = mzt_now_library_create(f->view, paths);
+    CHECK(lib != NULL);
+    CHECK(mzt_now_library_import(lib, "utf8long.ushpack"));
+    CHECK(mzt_now_library_export(lib, NULL));
     mzt_now_library_destroy(lib);
 }
 
@@ -468,6 +509,7 @@ int main(void) {
     mzt_now_studio_destroy(f.studio);
     mzt_now_library_destroy(f.library);
     recover(&f, &paths);
+    malformed_variant_bounds(&f, &paths);
     gw_close(f.view);
     SDL_DestroyWindow(f.dummy);
     SDL_Quit();

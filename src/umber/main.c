@@ -1852,6 +1852,11 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     SDL_Event waited_event;
     bool have_waited_event = false;
     bool post_draw_pending = false;
+    bool pending_trace = false;
+    int pending_pixel_w = 0, pending_pixel_h = 0;
+    bool pending_access_publish = false;
+    int pending_app_w = 0, pending_app_h = 0, pending_off_x = 0, pending_off_y = 0;
+    bool pending_at_rest = false;
     ush_host *host = mzt_renderer_host(rnd);
 
     mzt_wake_ctx wake_ctx;
@@ -1880,20 +1885,37 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             fprintf(stderr, "Startup readiness timed out\n");
             break;
         }
+        if (g_sig_quit) {
+            running = false;
+            stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
+            break;
+        }
         if (!mzt_renderer_studio_ready(rnd)) {
+            ush_host_stats hst;
+            if (mzt_renderer_host_stats(rnd, &hst) && hst.worker_failed) {
+                running = false;
+                stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
+                break;
+            }
             SDL_PumpEvents();
             SDL_Delay(1);
             continue;
         }
         if (post_draw_pending) {
+            if (pending_trace) {
+                mzt_icon_bank_trace_submission(&ui->icon_bank, &last_uf, pending_pixel_w, pending_pixel_h);
+                pending_trace = false;
+            }
+            if (pending_access_publish) {
+                if (!now_player.owns_access) {
+                    mzt_access_host_publish(&access_host, mzt_ipc_get_state(ipc), pending_app_w, pending_app_h,
+                                            pending_off_x, pending_off_y, pending_at_rest);
+                }
+                pending_access_publish = false;
+            }
             mzt_ui_post_draw_scrub(ui);
             mzt_studio_bridge_draw_popout(studio);
             post_draw_pending = false;
-        }
-        if (g_sig_quit) {
-            running = false;
-            stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
-            break;
         }
 
         /* Dispatch only before processing the next batch of input and runtime
@@ -2235,7 +2257,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 }
             }
             if (running) {
-                bool showing = window_visible && !(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED);
+                bool showing = window_visible && (win == NULL || !(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED));
                 mzt_tray_update(&tray, showing, st->tray_always_visible, st->is_playing,
                                 st->current_artist, st->current_title);
             }
@@ -2434,9 +2456,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                              !headless_video_driver(SDL_GetCurrentVideoDriver());
                 uint64_t submissions = trace ? mzt_renderer_window_submissions(rnd) : 0;
                 bool submitted = mzt_renderer_draw_for_geometry(rnd, &uf, &snap, false, meaningful);
-                if (trace && submitted && mzt_renderer_window_submissions(rnd) > submissions) {
-                    mzt_icon_bank_trace_submission(&ui->icon_bank, &uf, snap.pixel_w, snap.pixel_h);
-                }
+                bool trace_now = trace && submitted && mzt_renderer_window_submissions(rnd) > submissions;
                 if (opts.startup_probe) {
                     if (!submitted || !probe_presented(host, before.presented_frames)) {
                         fprintf(stderr, "Startup frame was not presented\n");
@@ -2457,19 +2477,38 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 }
                 draw_busy = mzt_renderer_last_was_busy(rnd);
                 mzt_desktop_frame(mzt_ui_get_view(ui), submitted && !draw_busy && meaningful);
-                if (!now_player.owns_access && submitted && !draw_busy) {
-                    mzt_access_host_publish(&access_host, st, (int)lroundf(app_w), (int)lroundf(app_h),
-                                            slay.is_framed ? (int)lroundf(slay.canvas_rect.x) : 0,
-                                            slay.is_framed ? (int)lroundf(slay.canvas_rect.y) : 0,
-                                            meaningful && !mzt_ui_needs_continuous_frames(ui) && !mzt_ui_has_pending_async_work(ui));
-                } else if (!now_player.owns_access) {
-                    mzt_access_host_withdraw(&access_host);
-                }
                 last_uf = uf;
+                bool want_access_pub = !now_player.owns_access && submitted && !draw_busy;
+                int pub_w = (int)lroundf(app_w);
+                int pub_h = (int)lroundf(app_h);
+                int pub_ox = slay.is_framed ? (int)lroundf(slay.canvas_rect.x) : 0;
+                int pub_oy = slay.is_framed ? (int)lroundf(slay.canvas_rect.y) : 0;
+                bool pub_rest = meaningful && !mzt_ui_needs_continuous_frames(ui) &&
+                                !mzt_ui_has_pending_async_work(ui);
                 if (mzt_renderer_studio_ready(rnd)) {
+                    if (trace_now) {
+                        mzt_icon_bank_trace_submission(&ui->icon_bank, &uf, snap.pixel_w, snap.pixel_h);
+                    }
+                    if (want_access_pub) {
+                        mzt_access_host_publish(&access_host, st, pub_w, pub_h, pub_ox, pub_oy, pub_rest);
+                    } else if (!now_player.owns_access) {
+                        mzt_access_host_withdraw(&access_host);
+                    }
                     mzt_ui_post_draw_scrub(ui);
                     mzt_studio_bridge_draw_popout(studio);
                 } else {
+                    if (!want_access_pub && !now_player.owns_access) {
+                        mzt_access_host_withdraw(&access_host);
+                    }
+                    pending_trace = trace_now;
+                    pending_pixel_w = snap.pixel_w;
+                    pending_pixel_h = snap.pixel_h;
+                    pending_access_publish = want_access_pub;
+                    pending_app_w = pub_w;
+                    pending_app_h = pub_h;
+                    pending_off_x = pub_ox;
+                    pending_off_y = pub_oy;
+                    pending_at_rest = pub_rest;
                     post_draw_pending = true;
                 }
                 if (!vk_kicked) {

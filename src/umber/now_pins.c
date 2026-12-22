@@ -99,6 +99,7 @@ static bool save(mzt_now_pins *p) {
     int n = snprintf(tmp, sizeof tmp, "%s.XXXXXX", p->json);
     int fd = n > 0 && (size_t)n < sizeof tmp ? mkstemp(tmp) : -1;
     if (fd >= 0) {
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
         close(fd);
         struct stat st;
         if (umber_studio_pins_save_json(p->pins, tmp, UMBER_STUDIO_PINS_FMT_UMBER, NULL, 0) && !lstat(tmp, &st) &&
@@ -274,7 +275,7 @@ static bool save_frame(const char *path, const uint8_t *rgba, int w, int h) {
 }
 
 static bool reserve(const char *path) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) {
         return false;
     }

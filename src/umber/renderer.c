@@ -617,6 +617,7 @@ struct mzt_renderer {
     /* Image slot table: UI icons keep straight-RGBA CPU mirrors; cover slots keep metadata
      * only (rgba == NULL) and rehydrate on demand via cover_rehydrate during replay/UMBF. */
     mzt_renderer_image images[MZT_RENDERER_MAX_IMAGES + 1];
+    bool host_slot_lost[MZT_RENDERER_MAX_IMAGES + 1];
     mzt_cover_rehydrate_fn cover_rehydrate;
     void *cover_rehydrate_ctx;
 
@@ -855,10 +856,25 @@ bool mzt_renderer_service_host(mzt_renderer *r) {
         while (ush_host_take_worker_failure(r->host, error, sizeof(error), &backend_lost, &surface_lost)) {
             fprintf(stderr, "muzaiten-umber: render worker failed (backend_lost=%d, surface_lost=%d): %s\n",
                     backend_lost, surface_lost, error);
+            if (backend_lost || surface_lost) {
+                for (uint32_t s = 1U; s <= (uint32_t)MZT_RENDERER_MAX_IMAGES; ++s) {
+                    if (r->images[s].valid &&
+                        (is_cover_image_slot(s) || (r->images[s].flags & (uint32_t)UMBER_IMAGE_VOLATILE) != 0U)) {
+                        r->images[s].valid = false;
+                        r->host_slot_lost[s] = true;
+                    }
+                }
+                redraw = true;
+            }
         }
         uint32_t slot;
         while (ush_host_take_image_error(r->host, &slot, error, sizeof(error))) {
             fprintf(stderr, "muzaiten-umber: image upload failed (slot=%u): %s\n", slot, error);
+            if (slot >= 1U && slot <= (uint32_t)MZT_RENDERER_MAX_IMAGES) {
+                r->images[slot].valid = false;
+                r->host_slot_lost[slot] = true;
+                redraw = true;
+            }
         }
     }
     return redraw || r->studio_retry;
@@ -1071,6 +1087,9 @@ static bool renderer_upload_slot_pixels(mzt_renderer *r, uint32_t slot, int w, i
     if (r->host != NULL) {
         ush_status status = ush_host_set_image(r->host, slot, w, h, rgba);
         if (status == USH_ERR_BUSY) r->image_backpressured = true;
+        if (status == USH_OK && slot <= (uint32_t)MZT_RENDERER_MAX_IMAGES) {
+            r->host_slot_lost[slot] = false;
+        }
         ok = status == USH_OK;
     } else {
         if (r->cpu != NULL) {
@@ -1085,7 +1104,10 @@ static bool renderer_upload_slot_pixels(mzt_renderer *r, uint32_t slot, int w, i
 
 bool mzt_renderer_image_was_lost(const mzt_renderer *r, uint32_t slot) {
     if (r == NULL || slot < 1U || slot > (uint32_t)MZT_RENDERER_MAX_IMAGES) return false;
-    if (r->host == NULL && r->vk_active && r->vk_core != NULL) {
+    if (r->host != NULL) {
+        return r->host_slot_lost[slot];
+    }
+    if (r->vk_active && r->vk_core != NULL) {
         return umber_image_was_lost(r->vk_core, slot) != 0;
     }
     return false;
@@ -1847,6 +1869,7 @@ void mzt_renderer_destroy(mzt_renderer *r) {
         r->measure_core = NULL;
         r->vk_core = NULL;
         r->cpu = NULL;
+        if (r->owns_sdl_video) SDL_QuitSubSystem(SDL_INIT_VIDEO);
     } else {
 #if MUZAITEN_UMBER_DEV_TOOLS
         if (r->vk_core != NULL) {
@@ -2429,7 +2452,10 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
 #if MUZAITEN_UMBER_DEV_TOOLS
             bool try_overlay = has_studio_ov && r->host_overlay != NULL;
             bool armed = try_overlay && ush_host_wait_idle_timeout(r->host, MZT_STUDIO_IDLE_NS) == USH_OK;
-            if (armed) atomic_store(&r->host_overlay->state, MZT_OVERLAY_ARMED);
+            if (armed) {
+                mzt_studio_bridge_prepare_vk_overlay(r->hook_studio, r->hook_ui, r->pixel_w, r->pixel_h);
+                atomic_store(&r->host_overlay->state, MZT_OVERLAY_ARMED);
+            }
 #endif
             ok = (ush_host_submit_frame_for_geometry(r->host, frame, submit_geom) == USH_OK);
 #if MUZAITEN_UMBER_DEV_TOOLS
@@ -2462,6 +2488,9 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
             if (capture) {
                 direct_gov_forget_pending(r);
                 umber_record *draw_rec = rec != NULL ? rec : &r->direct_wsi_record;
+                if (draw_rec == &r->last_record) {
+                    umber_forget_record(r->vk_core, &r->last_record);
+                }
                 memset(draw_rec, 0, sizeof(*draw_rec));
                 int cap_fmt = umber_vulkan_capture_presented(r->vk_target);
                 if (cap_fmt == 0) {
@@ -2495,14 +2524,19 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                 int gov_slot = -1;
                 if (want_gov) {
                     direct_gov_poll(r);
-                    for (int i = 0; i < 2; ++i) {
-                        int slot = (r->direct_gov_next + i) & 1;
-                        if (!r->direct_gov_pending[slot]) {
-                            gov_slot = slot;
-                            draw_rec = &r->direct_gov_records[slot];
-                            break;
+                    if (!want_rec) {
+                        for (int i = 0; i < 2; ++i) {
+                            int slot = (r->direct_gov_next + i) & 1;
+                            if (!r->direct_gov_pending[slot]) {
+                                gov_slot = slot;
+                                draw_rec = &r->direct_gov_records[slot];
+                                break;
+                            }
                         }
                     }
+                }
+                if (draw_rec == &r->last_record) {
+                    umber_forget_record(r->vk_core, &r->last_record);
                 }
                 memset(draw_rec, 0, sizeof(*draw_rec));
                 ok = umber_draw(r->vk_core, r->vk_target, frame, draw_rec) != 0;
@@ -2540,7 +2574,12 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
             }
         } else {
             umber_record *draw_rec = rec != NULL ? rec : (want_gov ? &r->direct_gov_records[0] : NULL);
-            if (draw_rec != NULL) memset(draw_rec, 0, sizeof(*draw_rec));
+            if (draw_rec != NULL) {
+                if (draw_rec == &r->last_record) {
+                    umber_forget_record(r->vk_core, &r->last_record);
+                }
+                memset(draw_rec, 0, sizeof(*draw_rec));
+            }
             if (need_readback) umber_target_capture(r->vk_target);
             ok = umber_draw(r->vk_core, r->vk_target, frame, draw_rec) != 0;
             if (ok && (need_readback || draw_rec != NULL)) {
@@ -2924,7 +2963,9 @@ bool mzt_renderer_save_png(const mzt_renderer *r, const char *path, char *why, s
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "png_create_info_struct failed");
         return false;
     }
+    png_bytep *volatile rows = NULL;
     if (setjmp(png_jmpbuf(png)) != 0) {
+        free(rows);
         png_destroy_write_struct(&png, &info);
         fclose(fp);
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "libpng write error");
@@ -2939,7 +2980,7 @@ bool mzt_renderer_save_png(const mzt_renderer *r, const char *path, char *why, s
                  PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     png_write_info(png, info);
 
-    png_bytep *rows = (png_bytep *)malloc((size_t)save_h * sizeof(*rows));
+    rows = (png_bytep *)malloc((size_t)save_h * sizeof(*rows));
     if (rows == NULL) {
         png_destroy_write_struct(&png, &info);
         fclose(fp);

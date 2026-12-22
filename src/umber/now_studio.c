@@ -789,7 +789,7 @@ static void activate(mzt_now_studio *s, SDL_Keycode key) {
         break;
     case SDLK_RETURN:
     case SDLK_KP_ENTER:
-        if (s->focus >= 0) {
+        if (s->focus >= 0 && s->focus < s->count) {
             row r = s->rows[s->focus];
             if (r.kind == TILE_LINK || r.kind == SECTION) {
                 select_site(s, r.site, false, NULL);
@@ -802,9 +802,13 @@ static void activate(mzt_now_studio *s, SDL_Keycode key) {
 }
 
 static void move_focus(mzt_now_studio *s, int step) {
-    int index = s->focus;
+    if (s->count <= 0) {
+        s->focus = -1;
+        return;
+    }
+    int index = (s->focus >= 0 && s->focus < s->count) ? s->focus : (step < 0 ? 0 : s->count - 1);
     for (int i = 0; i < s->count; ++i) {
-        index = (index + s->count + step) % s->count;
+        index = ((index + step) % s->count + s->count) % s->count;
         if (s->rows[index].kind != SECTION) {
             focus(s, index);
             return;
@@ -813,6 +817,9 @@ static void move_focus(mzt_now_studio *s, int step) {
 }
 
 static void nudge(mzt_now_studio *s, SDL_Keycode key, bool fine) {
+    if (s->focus < 0 || s->focus >= s->count) {
+        return;
+    }
     row r = s->rows[s->focus];
     if (r.kind != PARAMETER || s->before) {
         return;
@@ -876,8 +883,10 @@ static void keyboard(mzt_now_studio *s, const SDL_KeyboardEvent *e) {
             nudge(s, key, shift);
         }
     } else if (key == SDLK_HOME || key == SDLK_END) {
-        s->focus = key == SDLK_HOME ? s->count - 1 : 0;
-        move_focus(s, key == SDLK_HOME ? 1 : -1);
+        if (s->count > 0) {
+            s->focus = key == SDLK_HOME ? s->count - 1 : 0;
+            move_focus(s, key == SDLK_HOME ? 1 : -1);
+        }
     } else if (!e->repeat && key != SDLK_Z && key != SDLK_Y) {
         activate(s, shift && key == SDLK_B ? SDLK_BACKSLASH : key);
     }
@@ -1637,14 +1646,17 @@ static void draw_footer(canvas c, const mzt_now_studio *s) {
     } else if (s->tiles) {
         help = "Arrows  Select      Enter  Open      A  All controls";
         snprintf(info, sizeof info, "%u sites", (unsigned)p->site_count);
-    } else if (s->focus >= 0) {
+    } else if (s->focus >= 0 && s->focus < s->count) {
         row r = s->rows[s->focus];
         bool number = r.kind == PARAMETER;
-        const char *key = number ? p->params[r.index].name : p->bindings[r.index].name;
-        usp_span span = number ? map->params[r.index] : map->bindings[r.index];
-        snprintf(info, sizeof info, "L%u  %s.%s", span.line, p->sites[r.site].name, key);
-        if (!number) {
-            help = "Enter  Edit expression      S  Sites      D  Dock";
+        if ((number && r.index >= 0 && (size_t)r.index < p->param_count) ||
+            (!number && r.kind == EXPRESSION && r.index >= 0 && (size_t)r.index < p->binding_count)) {
+            const char *key = number ? p->params[r.index].name : p->bindings[r.index].name;
+            usp_span span = number ? map->params[r.index] : map->bindings[r.index];
+            snprintf(info, sizeof info, "L%u  %s.%s", span.line, p->sites[r.site].name, key);
+            if (!number) {
+                help = "Enter  Edit expression      S  Sites      D  Dock";
+            }
         }
     }
     if (s->before) {

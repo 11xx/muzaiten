@@ -119,6 +119,9 @@ bool mzt_studio_bridge_is_popout_event(const mzt_studio_bridge *b, const SDL_Eve
 void mzt_studio_bridge_cancel_interaction(mzt_studio_bridge *b);
 void mzt_studio_bridge_on_window_hidden(mzt_studio_bridge *b, mzt_ui *ui, SDL_Window *main_win);
 
+/* Main-thread preparation for Vulkan overlay callback (pins + isolate snapshot). */
+void mzt_studio_bridge_prepare_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui, int view_w, int view_h);
+
 /* Native Vulkan overlay callback body (draws marks -> Studio/Inspector -> open pin card). */
 void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
                                        const umber_overlay_view *view, umber_overlay_sink *sink);
@@ -508,6 +511,14 @@ static inline void mzt_studio_bridge_on_window_hidden(mzt_studio_bridge *b, mzt_
 
 static inline void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b) {
     (void)b;
+}
+
+static inline void mzt_studio_bridge_prepare_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
+                                                        int view_w, int view_h) {
+    (void)b;
+    (void)ui;
+    (void)view_w;
+    (void)view_h;
 }
 
 static inline void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,

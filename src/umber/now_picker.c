@@ -213,7 +213,10 @@ static uint8_t *render(gw_view *view, const gw_frame *frame, const usp_program *
 
 static int SDLCALL paint_gallery(void *data) {
     gallery *g = data;
-    uint8_t art[GW_TRACKS][PRINT * PRINT * 4];
+    uint8_t (*art)[PRINT * PRINT * 4] = malloc(sizeof(*art) * GW_TRACKS);
+    if (!art) {
+        return 0;
+    }
     gw_frame frame;
     fixture(&frame, art);
     SDL_LockMutex(g->mutex);
@@ -247,6 +250,7 @@ static int SDLCALL paint_gallery(void *data) {
         SDL_LockMutex(g->mutex);
     }
     SDL_UnlockMutex(g->mutex);
+    free(art);
     return 0;
 }
 

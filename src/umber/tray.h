@@ -23,6 +23,11 @@ typedef struct mzt_tray {
     ush_tray *item;
     bool owns_runtime;
     bool showing;
+    bool status_set;
+    bool status_active;
+    bool tooltip_set;
+    char last_heading[64];
+    char last_detail[512];
 } mzt_tray;
 
 /* Set the main window icon even when the tray is disabled. */
