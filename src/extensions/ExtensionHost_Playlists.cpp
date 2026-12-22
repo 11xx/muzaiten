@@ -483,12 +483,9 @@ void ExtensionHost::Impl::requestLibraryRead(Entry &entry, quint64 generation, c
     incoming->onRetired = [weak = std::weak_ptr(job)] {
         if (const auto active = weak.lock()) active->cancel();
     };
-    auto *watch = new QFutureWatcher<LibraryReadResult>(q);
-    QObject::connect(watch, &QFutureWatcher<LibraryReadResult>::finished, q,
+    job->start(q,
         [this, id, generation, scoped, connId, connGen, queryDigest = parsed->queryDigest,
-         incoming, job, watch, reply = std::move(reply)]() mutable {
-            watch->deleteLater();
-            auto result = watch->future().takeResult();
+         incoming, job, reply = std::move(reply)](LibraryReadResult result) mutable {
             auto *current = find(id);
             if (libraryRead == job) libraryRead.reset();
             if (current && current->libraryRead == job) current->libraryRead.reset();
@@ -525,7 +522,6 @@ void ExtensionHost::Impl::requestLibraryRead(Entry &entry, quint64 generation, c
             current->idleSince = now();
             reply(std::move(response), {});
         });
-    watch->setFuture(job->start());
 }
 
 void ExtensionHost::Impl::requestLibraryCommand(Entry &entry, quint64 generation, const QJsonObject &params,

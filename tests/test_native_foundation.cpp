@@ -269,6 +269,24 @@ void testThreadPool()
     loop.run();
     CHECK(!guardedCallbackRan.load());
 
+    // waitForIdle drains detached work cleanly.
+    std::atomic<int> detachedDone{0};
+    for (int i = 0; i < 8; ++i) {
+        pool.submitDetached([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            detachedDone.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+    pool.waitForIdle();
+    CHECK(detachedDone.load() == 8);
+    CHECK(pool.activeCount() == 0);
+    CHECK(pool.pendingCount() == 0);
+
+    // Process-wide global pool executes work and drains cleanly.
+    auto globalFut = ThreadPool::global().submit([]() { return 1337; });
+    CHECK(globalFut.get() == 1337);
+    ThreadPool::global().waitForIdle();
+
     // Explicit shutdown drains cleanly and rejects later submits.
     pool.shutdown(true);
     auto rejectedFut = pool.submit([]() { return 1; });

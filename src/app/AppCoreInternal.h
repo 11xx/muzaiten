@@ -13,12 +13,12 @@
 #include "app/TimingControl.h"
 #include "app/LegacyConversion.h"
 #include "app/LegacySource.h"
+#include "core/NativePoolQt.h"
 #include <QCryptographicHash>
 #include <QFile>
 #include <QPointer>
 #include <QScopedValueRollback>
 #include <QTextStream>
-#include <QFutureWatcher>
 #include <cstring>
 
 #include "app/AppPaths.h"
@@ -110,7 +110,6 @@
 #include <QThread>
 #include <QTimer>
 #include <QUuid>
-#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
 #include <ranges>

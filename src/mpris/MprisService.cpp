@@ -1,23 +1,25 @@
 #include "mpris/MprisService.h"
 
+#include "core/SdBusQtDriver.h"
+#include "core/TrackJson.h"
 #include "core/Version.h"
 #include "db/Database.h"
-#include "core/TrackJson.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
-#include <QDBusAbstractAdaptor>
-#include <QDBusConnection>
-#include <QDBusMessage>
-#include <QDBusObjectPath>
 #include <QFileInfo>
 #include <QIODevice>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QUrl>
 
+#include <systemd/sd-bus.h>
+
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
 
 namespace {
 constexpr auto objectPath = "/org/mpris/MediaPlayer2";
@@ -50,7 +52,7 @@ double secondsFromMs(qint64 value)
     return static_cast<double>(std::max<qint64>(0, value)) / 1000.0;
 }
 
-// Trim emitted doubles to 2 decimals — nothing in the status JSON (seconds,
+// Trim emitted doubles to 2 decimals; nothing in the status JSON (seconds,
 // percent, star ratings) is meaningful beyond centisecond / 0.01 precision.
 double round2(double value)
 {
@@ -182,183 +184,479 @@ QString metaSort(const MetadataBlob::FullMetadata &meta, const QString &key)
     return primary.isEmpty() ? latin : primary + QLatin1Char(' ') + latin;
 }
 
-class MprisRootAdaptor final : public QDBusAbstractAdaptor {
-    Q_OBJECT
-    Q_CLASSINFO("D-Bus Interface", "org.mpris.MediaPlayer2")
-    Q_PROPERTY(bool CanQuit READ CanQuit)
-    Q_PROPERTY(bool CanRaise READ CanRaise)
-    Q_PROPERTY(bool HasTrackList READ HasTrackList)
-    Q_PROPERTY(QString Identity READ Identity)
-    Q_PROPERTY(QString DesktopEntry READ DesktopEntry)
-    Q_PROPERTY(QStringList SupportedUriSchemes READ SupportedUriSchemes)
-    Q_PROPERTY(QStringList SupportedMimeTypes READ SupportedMimeTypes)
+int appendUtf8String(sd_bus_message *reply, const QString &value)
+{
+    const QByteArray utf8 = value.toUtf8();
+    return sd_bus_message_append_basic(reply, 's', utf8.constData());
+}
 
-public:
-    explicit MprisRootAdaptor(MprisService *service)
-        : QDBusAbstractAdaptor(service)
-        , m_service(service)
-    {
-        setAutoRelaySignals(true);
+int appendMetadataEntryString(sd_bus_message *reply, const char *key, const QString &value)
+{
+    const QByteArray utf8 = value.toUtf8();
+    return sd_bus_message_append(reply, "{sv}", key, "s", utf8.constData());
+}
+
+int appendMetadataEntryObjectPath(sd_bus_message *reply, const char *key, const QString &value)
+{
+    const QByteArray utf8 = value.toUtf8();
+    return sd_bus_message_append(reply, "{sv}", key, "o", utf8.constData());
+}
+
+int appendMetadataEntryStringArray(sd_bus_message *reply, const char *key, const QString &singleValue)
+{
+    const QByteArray utf8 = singleValue.toUtf8();
+    int r = sd_bus_message_open_container(reply, 'e', "sv");
+    if (r < 0) return r;
+    r = sd_bus_message_append_basic(reply, 's', key);
+    if (r < 0) return r;
+    r = sd_bus_message_open_container(reply, 'v', "as");
+    if (r < 0) return r;
+    r = sd_bus_message_open_container(reply, 'a', "s");
+    if (r < 0) return r;
+    r = sd_bus_message_append_basic(reply, 's', utf8.constData());
+    if (r < 0) return r;
+    r = sd_bus_message_close_container(reply);
+    if (r < 0) return r;
+    r = sd_bus_message_close_container(reply);
+    if (r < 0) return r;
+    return sd_bus_message_close_container(reply);
+}
+
+int onRootRaise(sd_bus_message *m, void *userdata, sd_bus_error *)
+{
+    auto *service = static_cast<MprisService *>(userdata);
+    emit service->raiseRequested();
+    return sd_bus_reply_method_return(m, "");
+}
+
+int onRootQuit(sd_bus_message *m, void *, sd_bus_error *)
+{
+    return sd_bus_reply_method_return(m, "");
+}
+
+int getRootCanQuit(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *, sd_bus_error *)
+{
+    const int value = 0;
+    return sd_bus_message_append_basic(reply, 'b', &value);
+}
+
+int getRootCanRaise(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *, sd_bus_error *)
+{
+    const int value = 1;
+    return sd_bus_message_append_basic(reply, 'b', &value);
+}
+
+int getRootHasTrackList(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *, sd_bus_error *)
+{
+    const int value = 0;
+    return sd_bus_message_append_basic(reply, 'b', &value);
+}
+
+int getRootIdentity(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *, sd_bus_error *)
+{
+    return sd_bus_message_append_basic(reply, 's', MUZAITEN_APP_NAME);
+}
+
+int getRootDesktopEntry(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *, sd_bus_error *)
+{
+    return sd_bus_message_append_basic(reply, 's', MUZAITEN_APP_ID);
+}
+
+int getRootSupportedUriSchemes(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *, sd_bus_error *)
+{
+    int r = sd_bus_message_open_container(reply, 'a', "s");
+    if (r < 0) return r;
+    r = sd_bus_message_append_basic(reply, 's', "file");
+    if (r < 0) return r;
+    return sd_bus_message_close_container(reply);
+}
+
+int getRootSupportedMimeTypes(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *, sd_bus_error *)
+{
+    int r = sd_bus_message_open_container(reply, 'a', "s");
+    if (r < 0) return r;
+    return sd_bus_message_close_container(reply);
+}
+
+int onPlayerNext(sd_bus_message *m, void *userdata, sd_bus_error *)
+{
+    auto *service = static_cast<MprisService *>(userdata);
+    emit service->nextRequested();
+    return sd_bus_reply_method_return(m, "");
+}
+
+int onPlayerPrevious(sd_bus_message *m, void *userdata, sd_bus_error *)
+{
+    auto *service = static_cast<MprisService *>(userdata);
+    emit service->previousRequested();
+    return sd_bus_reply_method_return(m, "");
+}
+
+int onPlayerPause(sd_bus_message *m, void *userdata, sd_bus_error *)
+{
+    auto *service = static_cast<MprisService *>(userdata);
+    emit service->pauseRequested();
+    return sd_bus_reply_method_return(m, "");
+}
+
+int onPlayerPlayPause(sd_bus_message *m, void *userdata, sd_bus_error *)
+{
+    auto *service = static_cast<MprisService *>(userdata);
+    emit service->playPauseRequested();
+    return sd_bus_reply_method_return(m, "");
+}
+
+int onPlayerStop(sd_bus_message *m, void *userdata, sd_bus_error *)
+{
+    auto *service = static_cast<MprisService *>(userdata);
+    emit service->stopRequested();
+    return sd_bus_reply_method_return(m, "");
+}
+
+int onPlayerPlay(sd_bus_message *m, void *userdata, sd_bus_error *)
+{
+    auto *service = static_cast<MprisService *>(userdata);
+    emit service->playRequested();
+    return sd_bus_reply_method_return(m, "");
+}
+
+int onPlayerOpenUri(sd_bus_message *m, void *, sd_bus_error *)
+{
+    const char *uri = nullptr;
+    const int r = sd_bus_message_read(m, "s", &uri);
+    if (r < 0) return r;
+    return sd_bus_reply_method_return(m, "");
+}
+
+int getPlayerPlaybackStatus(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    return appendUtf8String(reply, service->playbackStatus());
+}
+
+int getPlayerLoopStatus(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    return appendUtf8String(reply, service->loopStatus());
+}
+
+int setPlayerLoopStatus(sd_bus *, const char *, const char *, const char *, sd_bus_message *value, void *userdata, sd_bus_error *)
+{
+    const char *rawStatus = nullptr;
+    const int r = sd_bus_message_read(value, "s", &rawStatus);
+    if (r < 0) return r;
+    auto *service = static_cast<MprisService *>(userdata);
+    const QString status = QString::fromUtf8(rawStatus ? rawStatus : "");
+    if (status == QStringLiteral("Track")) {
+        emit service->repeatModeRequested(RepeatMode::One);
+    } else if (status == QStringLiteral("Playlist")) {
+        emit service->repeatModeRequested(RepeatMode::All);
+    } else if (status == QStringLiteral("None")) {
+        emit service->repeatModeRequested(RepeatMode::Off);
     }
+    return 0;
+}
 
-    bool CanQuit() const { return false; }
-    bool CanRaise() const { return true; }
-    bool HasTrackList() const { return false; }
-    QString Identity() const { return QStringLiteral(MUZAITEN_APP_NAME); }
-    QString DesktopEntry() const { return QStringLiteral(MUZAITEN_APP_ID); }
-    QStringList SupportedUriSchemes() const { return {QStringLiteral("file")}; }
-    QStringList SupportedMimeTypes() const { return {}; }
+int getPlayerRate(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *, sd_bus_error *)
+{
+    const double rate = 1.0;
+    return sd_bus_message_append_basic(reply, 'd', &rate);
+}
 
-public slots:
-    void Raise() { emit m_service->raiseRequested(); }
-    void Quit() {}
+int setPlayerRate(sd_bus *, const char *, const char *, const char *, sd_bus_message *value, void *, sd_bus_error *)
+{
+    double rate = 1.0;
+    return sd_bus_message_read(value, "d", &rate);
+}
 
-private:
-    MprisService *m_service = nullptr;
-};
+int getPlayerShuffle(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    const int value = service->shuffle() ? 1 : 0;
+    return sd_bus_message_append_basic(reply, 'b', &value);
+}
 
-class MprisPlayerAdaptor final : public QDBusAbstractAdaptor {
-    Q_OBJECT
-    Q_CLASSINFO("D-Bus Interface", "org.mpris.MediaPlayer2.Player")
-    Q_PROPERTY(QString PlaybackStatus READ PlaybackStatus)
-    Q_PROPERTY(QString LoopStatus READ LoopStatus WRITE SetLoopStatus)
-    Q_PROPERTY(double Rate READ Rate WRITE SetRate)
-    Q_PROPERTY(bool Shuffle READ Shuffle WRITE SetShuffle)
-    Q_PROPERTY(QVariantMap Metadata READ Metadata)
-    Q_PROPERTY(double Volume READ Volume WRITE SetVolume)
-    Q_PROPERTY(qlonglong Position READ Position)
-    Q_PROPERTY(double MinimumRate READ MinimumRate)
-    Q_PROPERTY(double MaximumRate READ MaximumRate)
-    Q_PROPERTY(bool CanGoNext READ CanGoNext)
-    Q_PROPERTY(bool CanGoPrevious READ CanGoPrevious)
-    Q_PROPERTY(bool CanPlay READ CanPlay)
-    Q_PROPERTY(bool CanPause READ CanPause)
-    Q_PROPERTY(bool CanSeek READ CanSeek)
-    Q_PROPERTY(bool CanControl READ CanControl)
+int setPlayerShuffle(sd_bus *, const char *, const char *, const char *, sd_bus_message *value, void *userdata, sd_bus_error *)
+{
+    int on = 0;
+    const int r = sd_bus_message_read(value, "b", &on);
+    if (r < 0) return r;
+    auto *service = static_cast<MprisService *>(userdata);
+    emit service->shuffleModeRequested(on != 0 ? ShuffleMode::Queue : ShuffleMode::Off);
+    return 0;
+}
 
-public:
-    explicit MprisPlayerAdaptor(MprisService *service)
-        : QDBusAbstractAdaptor(service)
-        , m_service(service)
-    {
-        setAutoRelaySignals(true);
-    }
+int getPlayerVolume(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    const double vol = service->volume();
+    return sd_bus_message_append_basic(reply, 'd', &vol);
+}
 
-    QString PlaybackStatus() const { return m_service->playbackStatus(); }
-    QString LoopStatus() const { return m_service->loopStatus(); }
-    void SetLoopStatus(const QString &status)
-    {
-        if (status == QStringLiteral("Track")) {
-            emit m_service->repeatModeRequested(RepeatMode::One);
-        } else if (status == QStringLiteral("Playlist")) {
-            emit m_service->repeatModeRequested(RepeatMode::All);
-        } else if (status == QStringLiteral("None")) {
-            emit m_service->repeatModeRequested(RepeatMode::Off);
-        }
-    }
-    double Rate() const { return 1.0; }
-    void SetRate(double) {}
-    bool Shuffle() const { return m_service->shuffle(); }
-    void SetShuffle(bool on) { emit m_service->shuffleModeRequested(on ? ShuffleMode::Queue : ShuffleMode::Off); }
-    QVariantMap Metadata() const { return m_service->metadata(); }
-    double Volume() const { return m_service->volume(); }
-    void SetVolume(double volume)
-    {
-        if (!std::isfinite(volume)) {
-            return;
-        }
-        emit m_service->volumeRequested(std::clamp(volume, 0.0, 1.0));
-    }
-    qlonglong Position() const { return m_service->positionUsec(); }
-    double MinimumRate() const { return 1.0; }
-    double MaximumRate() const { return 1.0; }
-    bool CanGoNext() const { return m_service->canGoNext(); }
-    bool CanGoPrevious() const { return m_service->canGoPrevious(); }
-    bool CanPlay() const { return m_service->canPlay(); }
-    bool CanPause() const { return m_service->canPause(); }
-    bool CanSeek() const { return m_service->canSeek(); }
-    bool CanControl() const { return true; }
+int setPlayerVolume(sd_bus *, const char *, const char *, const char *, sd_bus_message *value, void *userdata, sd_bus_error *)
+{
+    double volume = 0.0;
+    const int r = sd_bus_message_read(value, "d", &volume);
+    if (r < 0) return r;
+    if (!std::isfinite(volume)) return 0;
+    auto *service = static_cast<MprisService *>(userdata);
+    emit service->volumeRequested(std::clamp(volume, 0.0, 1.0));
+    return 0;
+}
 
-public slots:
-    void Next() { emit m_service->nextRequested(); }
-    void Previous() { emit m_service->previousRequested(); }
-    void Pause() { emit m_service->pauseRequested(); }
-    void PlayPause() { emit m_service->playPauseRequested(); }
-    void Stop() { emit m_service->stopRequested(); }
-    void Play() { emit m_service->playRequested(); }
-    void Seek(qlonglong offsetUsec)
-    {
-        if (!m_service->canSeek()) {
-            return;
-        }
-        const qlonglong current = m_service->positionUsec();
-        const qlonglong duration = m_service->durationUsec();
-        qlonglong target = 0;
-        if (offsetUsec > 0 && current > std::numeric_limits<qlonglong>::max() - offsetUsec) {
-            target = duration > 0 ? duration : std::numeric_limits<qlonglong>::max();
-        } else if (offsetUsec < 0 && current < std::numeric_limits<qlonglong>::min() - offsetUsec) {
-            target = 0;
-        } else {
-            target = std::max<qlonglong>(0, current + offsetUsec);
-            if (duration > 0 && target > duration) {
-                target = duration;
-            }
-        }
-        emit m_service->relativeSeekRequested(offsetUsec / 1000);
-        emit Seeked(target);
-    }
-    void SetPosition(const QDBusObjectPath &trackId, qlonglong positionUsec)
-    {
-        if (!m_service->canSeek() || trackId.path() != m_service->currentTrackObjectPath()) {
-            return;
-        }
-        const qlonglong duration = m_service->durationUsec();
-        if (positionUsec < 0 || (duration > 0 && positionUsec > duration)) {
-            return;
-        }
-        emit m_service->seekRequested(positionUsec / 1000);
-        emit Seeked(positionUsec);
-    }
-    void OpenUri(const QString &) {}
+int getPlayerPosition(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    const int64_t pos = static_cast<int64_t>(service->positionUsec());
+    return sd_bus_message_append_basic(reply, 'x', &pos);
+}
 
-signals:
-    void Seeked(qlonglong positionUsec);
+int getPlayerMinimumRate(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *, sd_bus_error *)
+{
+    const double rate = 1.0;
+    return sd_bus_message_append_basic(reply, 'd', &rate);
+}
 
-private:
-    MprisService *m_service = nullptr;
-};
+int getPlayerMaximumRate(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *, sd_bus_error *)
+{
+    const double rate = 1.0;
+    return sd_bus_message_append_basic(reply, 'd', &rate);
+}
 
-class MuzaitenPlayerAdaptor final : public QDBusAbstractAdaptor {
-    Q_OBJECT
-    Q_CLASSINFO("D-Bus Interface", "org.muzaiten.Player")
-    Q_PROPERTY(QString CurrentTrackJson READ CurrentTrackJson)
+int getPlayerCanGoNext(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    const int value = service->canGoNext() ? 1 : 0;
+    return sd_bus_message_append_basic(reply, 'b', &value);
+}
 
-public:
-    explicit MuzaitenPlayerAdaptor(MprisService *service)
-        : QDBusAbstractAdaptor(service)
-        , m_service(service)
-    {
-        setAutoRelaySignals(true);
-    }
+int getPlayerCanGoPrevious(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    const int value = service->canGoPrevious() ? 1 : 0;
+    return sd_bus_message_append_basic(reply, 'b', &value);
+}
 
-    QString CurrentTrackJson() const { return m_service->currentTrackJson(); }
+int getPlayerCanPlay(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    const int value = service->canPlay() ? 1 : 0;
+    return sd_bus_message_append_basic(reply, 'b', &value);
+}
 
-public slots:
-    QString GetCurrentTrackJson() const { return m_service->currentTrackJson(); }
+int getPlayerCanPause(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    const int value = service->canPause() ? 1 : 0;
+    return sd_bus_message_append_basic(reply, 'b', &value);
+}
 
-private:
-    MprisService *m_service = nullptr;
-};
+int getPlayerCanSeek(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    const int value = service->canSeek() ? 1 : 0;
+    return sd_bus_message_append_basic(reply, 'b', &value);
+}
+
+int getPlayerCanControl(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *, sd_bus_error *)
+{
+    const int value = 1;
+    return sd_bus_message_append_basic(reply, 'b', &value);
+}
+
+int getMuzaitenCurrentTrackJson(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    return appendUtf8String(reply, service->currentTrackJson());
+}
+
+int onMuzaitenGetCurrentTrackJson(sd_bus_message *m, void *userdata, sd_bus_error *)
+{
+    const auto *service = static_cast<const MprisService *>(userdata);
+    const QByteArray utf8 = service->currentTrackJson().toUtf8();
+    return sd_bus_reply_method_return(m, "s", utf8.constData());
+}
 
 } // namespace
+
+struct MprisService::BusState {
+    sd_bus *bus = nullptr;
+    sd_bus_slot *rootSlot = nullptr;
+    sd_bus_slot *playerSlot = nullptr;
+    sd_bus_slot *muzaitenSlot = nullptr;
+    muzaiten::native_qt::SdBusQtDriver driver;
+
+    static int onSeek(sd_bus_message *m, void *userdata, sd_bus_error *)
+    {
+        int64_t offsetUsec = 0;
+        const int r = sd_bus_message_read(m, "x", &offsetUsec);
+        if (r < 0) return r;
+        auto *service = static_cast<MprisService *>(userdata);
+        if (service->canSeek()) {
+            const qlonglong current = service->positionUsec();
+            const qlonglong duration = service->durationUsec();
+            qlonglong target = 0;
+            if (offsetUsec > 0 && current > std::numeric_limits<qlonglong>::max() - offsetUsec) {
+                target = duration > 0 ? duration : std::numeric_limits<qlonglong>::max();
+            } else if (offsetUsec < 0 && current < std::numeric_limits<qlonglong>::min() - offsetUsec) {
+                target = 0;
+            } else {
+                target = std::max<qlonglong>(0, current + static_cast<qlonglong>(offsetUsec));
+                if (duration > 0 && target > duration) {
+                    target = duration;
+                }
+            }
+            emit service->relativeSeekRequested(static_cast<qint64>(offsetUsec / 1000));
+            service->emitSeeked(target);
+        }
+        return sd_bus_reply_method_return(m, "");
+    }
+
+    static int onSetPosition(sd_bus_message *m, void *userdata, sd_bus_error *)
+    {
+        const char *trackId = nullptr;
+        int64_t positionUsec = 0;
+        const int r = sd_bus_message_read(m, "ox", &trackId, &positionUsec);
+        if (r < 0) return r;
+        auto *service = static_cast<MprisService *>(userdata);
+        const QString trackPath = QString::fromUtf8(trackId ? trackId : "");
+        if (service->canSeek() && trackPath == service->currentTrackObjectPath()) {
+            const qlonglong duration = service->durationUsec();
+            if (positionUsec >= 0 && (duration <= 0 || static_cast<qlonglong>(positionUsec) <= duration)) {
+                emit service->seekRequested(static_cast<qint64>(positionUsec / 1000));
+                service->emitSeeked(static_cast<qlonglong>(positionUsec));
+            }
+        }
+        return sd_bus_reply_method_return(m, "");
+    }
+
+    static int getMetadata(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
+    {
+        const auto *service = static_cast<const MprisService *>(userdata);
+        const Track &track = service->m_track;
+        int r = sd_bus_message_open_container(reply, 'a', "{sv}");
+        if (r < 0) return r;
+
+        r = appendMetadataEntryObjectPath(reply, "mpris:trackid", service->trackObjectPath(track));
+        if (r < 0) return r;
+
+        if (track.durationMs > 0 || service->m_durationMs > 0) {
+            const int64_t lengthUsec = static_cast<int64_t>(msToUsec(track.durationMs > 0 ? track.durationMs : service->m_durationMs));
+            r = sd_bus_message_append(reply, "{sv}", "mpris:length", "x", lengthUsec);
+            if (r < 0) return r;
+        }
+        if (const auto path = TrackJson::publicPath(track.path); !path.isEmpty()) {
+            const QString url = (track.hasServiceSource() || isExtensionMedia(path))
+                ? path : QUrl::fromLocalFile(path).toString();
+            r = appendMetadataEntryString(reply, "xesam:url", url);
+            if (r < 0) return r;
+        }
+        const QString title = titleForTrack(track);
+        if (!title.isEmpty()) {
+            r = appendMetadataEntryString(reply, "xesam:title", title);
+            if (r < 0) return r;
+        }
+        const QString artist = artistForTrack(track);
+        if (!artist.isEmpty()) {
+            r = appendMetadataEntryStringArray(reply, "xesam:artist", artist);
+            if (r < 0) return r;
+        }
+        if (!track.albumArtistName.trimmed().isEmpty()) {
+            r = appendMetadataEntryStringArray(reply, "xesam:albumArtist", track.albumArtistName.trimmed());
+            if (r < 0) return r;
+        }
+        if (!track.albumTitle.trimmed().isEmpty()) {
+            r = appendMetadataEntryString(reply, "xesam:album", track.albumTitle.trimmed());
+            if (r < 0) return r;
+        }
+        if (track.trackNumber > 0) {
+            const int32_t trackNum = static_cast<int32_t>(track.trackNumber);
+            r = sd_bus_message_append(reply, "{sv}", "xesam:trackNumber", "i", trackNum);
+            if (r < 0) return r;
+        }
+        if (!track.date.trimmed().isEmpty()) {
+            r = appendMetadataEntryString(reply, "xesam:contentCreated", track.date.trimmed());
+            if (r < 0) return r;
+        }
+        if (track.effectiveRating0To100 >= 0) {
+            const double rating = static_cast<double>(track.effectiveRating0To100) / 100.0;
+            r = sd_bus_message_append(reply, "{sv}", "xesam:userRating", "d", rating);
+            if (r < 0) return r;
+        }
+        if (service->m_artworkUrl.isValid() && !service->m_artworkUrl.isEmpty()) {
+            r = appendMetadataEntryString(reply, "mpris:artUrl", service->m_artworkUrl.toString());
+            if (r < 0) return r;
+        }
+        return sd_bus_message_close_container(reply);
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#endif
+
+    static constexpr sd_bus_vtable rootVtable[] = {
+        SD_BUS_VTABLE_START(0),
+        SD_BUS_METHOD("Raise", "", "", &onRootRaise, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("Quit", "", "", &onRootQuit, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_PROPERTY("CanQuit", "b", &getRootCanQuit, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_PROPERTY("CanRaise", "b", &getRootCanRaise, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_PROPERTY("HasTrackList", "b", &getRootHasTrackList, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_PROPERTY("Identity", "s", &getRootIdentity, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_PROPERTY("DesktopEntry", "s", &getRootDesktopEntry, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_PROPERTY("SupportedUriSchemes", "as", &getRootSupportedUriSchemes, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_PROPERTY("SupportedMimeTypes", "as", &getRootSupportedMimeTypes, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_VTABLE_END,
+    };
+
+    static constexpr sd_bus_vtable playerVtable[] = {
+        SD_BUS_VTABLE_START(0),
+        SD_BUS_METHOD("Next", "", "", &onPlayerNext, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("Previous", "", "", &onPlayerPrevious, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("Pause", "", "", &onPlayerPause, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("PlayPause", "", "", &onPlayerPlayPause, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("Stop", "", "", &onPlayerStop, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("Play", "", "", &onPlayerPlay, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("Seek", "x", "", &onSeek, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("SetPosition", "ox", "", &onSetPosition, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("OpenUri", "s", "", &onPlayerOpenUri, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_SIGNAL("Seeked", "x", 0),
+        SD_BUS_PROPERTY("PlaybackStatus", "s", &getPlayerPlaybackStatus, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        SD_BUS_WRITABLE_PROPERTY("LoopStatus", "s", &getPlayerLoopStatus, &setPlayerLoopStatus, 0,
+                                 SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE | SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_WRITABLE_PROPERTY("Rate", "d", &getPlayerRate, &setPlayerRate, 0, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_WRITABLE_PROPERTY("Shuffle", "b", &getPlayerShuffle, &setPlayerShuffle, 0,
+                                 SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE | SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_PROPERTY("Metadata", "a{sv}", &getMetadata, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        SD_BUS_WRITABLE_PROPERTY("Volume", "d", &getPlayerVolume, &setPlayerVolume, 0,
+                                 SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE | SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_PROPERTY("Position", "x", &getPlayerPosition, 0, 0),
+        SD_BUS_PROPERTY("MinimumRate", "d", &getPlayerMinimumRate, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_PROPERTY("MaximumRate", "d", &getPlayerMaximumRate, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_PROPERTY("CanGoNext", "b", &getPlayerCanGoNext, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        SD_BUS_PROPERTY("CanGoPrevious", "b", &getPlayerCanGoPrevious, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        SD_BUS_PROPERTY("CanPlay", "b", &getPlayerCanPlay, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        SD_BUS_PROPERTY("CanPause", "b", &getPlayerCanPause, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        SD_BUS_PROPERTY("CanSeek", "b", &getPlayerCanSeek, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        SD_BUS_PROPERTY("CanControl", "b", &getPlayerCanControl, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_VTABLE_END,
+    };
+
+    static constexpr sd_bus_vtable muzaitenVtable[] = {
+        SD_BUS_VTABLE_START(0),
+        SD_BUS_METHOD("GetCurrentTrackJson", "", "s", &onMuzaitenGetCurrentTrackJson, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_PROPERTY("CurrentTrackJson", "s", &getMuzaitenCurrentTrackJson, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+        SD_BUS_VTABLE_END,
+    };
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+};
 
 MprisService::MprisService(QObject *parent, bool registerImmediately, PlayerCore *player)
     : QObject(parent), m_player(player)
 {
-    new MprisRootAdaptor(this);
-    new MprisPlayerAdaptor(this);
-    new MuzaitenPlayerAdaptor(this);
-
     if (registerImmediately) registerService();
 }
 
@@ -369,10 +667,19 @@ MprisService::~MprisService()
 
 void MprisService::unregisterService()
 {
-    if (!m_objectRegistered && !m_serviceRegistered) return;
-    auto bus = QDBusConnection::sessionBus();
-    if (m_objectRegistered) bus.unregisterObject(QString::fromLatin1(objectPath));
-    if (m_serviceRegistered) bus.unregisterService(m_serviceName);
+    if (m_bus) {
+        m_bus->driver.detach();
+        if (m_serviceRegistered && m_bus->bus && !m_serviceName.isEmpty()) {
+            (void)sd_bus_release_name(m_bus->bus, m_serviceName.toUtf8().constData());
+        }
+        m_bus->rootSlot = sd_bus_slot_unref(m_bus->rootSlot);
+        m_bus->playerSlot = sd_bus_slot_unref(m_bus->playerSlot);
+        m_bus->muzaitenSlot = sd_bus_slot_unref(m_bus->muzaitenSlot);
+        if (m_bus->bus) {
+            m_bus->bus = sd_bus_flush_close_unref(m_bus->bus);
+        }
+        m_bus.reset();
+    }
     m_objectRegistered = false;
     m_serviceRegistered = false;
     m_registered = false;
@@ -381,17 +688,40 @@ void MprisService::unregisterService()
 void MprisService::registerService()
 {
     if (m_registered) return;
-    auto bus = QDBusConnection::sessionBus();
-    const QString baseName = QStringLiteral("org.mpris.MediaPlayer2.muzaiten");
-    m_serviceName = baseName;
-    m_serviceRegistered = bus.registerService(m_serviceName);
-    if (!m_serviceRegistered) {
-        m_serviceName = QStringLiteral("%1.instance%2").arg(baseName).arg(QCoreApplication::applicationPid());
-        m_serviceRegistered = bus.registerService(m_serviceName);
+
+    auto state = std::make_unique<BusState>();
+    if (sd_bus_open_user(&state->bus) < 0 || !state->bus) {
+        m_registered = false;
+        return;
     }
-    m_objectRegistered = bus.registerObject(QString::fromLatin1(objectPath), this, QDBusConnection::ExportAdaptors);
-    m_registered = bus.isConnected() && m_serviceRegistered && m_objectRegistered;
-    if (!m_registered) unregisterService();
+
+    const bool rootOk = sd_bus_add_object_vtable(
+        state->bus, &state->rootSlot, objectPath, rootInterface, BusState::rootVtable, this) >= 0;
+    const bool playerOk = rootOk && sd_bus_add_object_vtable(
+        state->bus, &state->playerSlot, objectPath, playerInterface, BusState::playerVtable, this) >= 0;
+    const bool muzaitenOk = playerOk && sd_bus_add_object_vtable(
+        state->bus, &state->muzaitenSlot, objectPath, muzaitenPlayerInterface, BusState::muzaitenVtable, this) >= 0;
+    m_objectRegistered = muzaitenOk;
+
+    if (m_objectRegistered) {
+        const QString baseName = QStringLiteral("org.mpris.MediaPlayer2.muzaiten");
+        m_serviceName = baseName;
+        m_serviceRegistered = sd_bus_request_name(state->bus, m_serviceName.toUtf8().constData(), 0) >= 0;
+        if (!m_serviceRegistered) {
+            m_serviceName = QStringLiteral("%1.instance%2").arg(baseName).arg(QCoreApplication::applicationPid());
+            m_serviceRegistered = sd_bus_request_name(state->bus, m_serviceName.toUtf8().constData(), 0) >= 0;
+        }
+    }
+
+    m_bus = std::move(state);
+    const bool driverOk = m_objectRegistered && m_serviceRegistered && m_bus->driver.attach(this, m_bus->bus);
+    m_registered = driverOk;
+    if (!m_registered) {
+        unregisterService();
+        return;
+    }
+    // Drain any incoming messages buffered during synchronous name acquisition.
+    m_bus->driver.process();
 }
 
 void MprisService::setDatabase(const Database *database)
@@ -504,12 +834,8 @@ void MprisService::setTrack(const Track &track, MetadataBlob::FullMetadata captu
     // the previous value left a stale mpris:length and CanSeek=true exposed to
     // MPRIS clients.
     m_durationMs = track.durationMs > 0 ? track.durationMs : 0;
-    emitPropertiesChanged(QString::fromLatin1(playerInterface),
-                          {{QStringLiteral("Metadata"), metadata()},
-                           {QStringLiteral("CanSeek"), canSeek()},
-                           {QStringLiteral("CanPlay"), canPlay()}});
-    emitPropertiesChanged(QString::fromLatin1(muzaitenPlayerInterface),
-                          {{QStringLiteral("CurrentTrackJson"), currentTrackJson()}});
+    emitPropertiesChanged(playerInterface, {"Metadata", "CanSeek", "CanPlay"});
+    emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
 
 void MprisService::setPlaybackState(PlaybackBackend::State state)
@@ -518,11 +844,8 @@ void MprisService::setPlaybackState(PlaybackBackend::State state)
         return;
     }
     m_state = state;
-    emitPropertiesChanged(QString::fromLatin1(playerInterface),
-                          {{QStringLiteral("PlaybackStatus"), playbackStatus()},
-                           {QStringLiteral("CanPause"), canPause()}});
-    emitPropertiesChanged(QString::fromLatin1(muzaitenPlayerInterface),
-                          {{QStringLiteral("CurrentTrackJson"), currentTrackJson()}});
+    emitPropertiesChanged(playerInterface, {"PlaybackStatus", "CanPause"});
+    emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
 
 void MprisService::setPositionMs(qint64 positionMs)
@@ -537,11 +860,8 @@ void MprisService::setDurationMs(qint64 durationMs)
         return;
     }
     m_durationMs = duration;
-    emitPropertiesChanged(QString::fromLatin1(playerInterface),
-                          {{QStringLiteral("Metadata"), metadata()},
-                           {QStringLiteral("CanSeek"), canSeek()}});
-    emitPropertiesChanged(QString::fromLatin1(muzaitenPlayerInterface),
-                          {{QStringLiteral("CurrentTrackJson"), currentTrackJson()}});
+    emitPropertiesChanged(playerInterface, {"Metadata", "CanSeek"});
+    emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
 
 void MprisService::setVolume(double volume0To1)
@@ -554,9 +874,8 @@ void MprisService::setVolume(double volume0To1)
         return;
     }
     m_volume = volume;
-    emitPropertiesChanged(QString::fromLatin1(playerInterface), {{QStringLiteral("Volume"), m_volume}});
-    emitPropertiesChanged(QString::fromLatin1(muzaitenPlayerInterface),
-                          {{QStringLiteral("CurrentTrackJson"), currentTrackJson()}});
+    emitPropertiesChanged(playerInterface, {"Volume"});
+    emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
 
 void MprisService::setQueueCapabilities(bool canGoPrevious, bool canGoNext, bool canPlay)
@@ -564,12 +883,8 @@ void MprisService::setQueueCapabilities(bool canGoPrevious, bool canGoNext, bool
     m_canGoPrevious = canGoPrevious;
     m_canGoNext = canGoNext;
     m_canPlay = canPlay;
-    emitPropertiesChanged(QString::fromLatin1(playerInterface),
-                          {{QStringLiteral("CanGoPrevious"), m_canGoPrevious},
-                           {QStringLiteral("CanGoNext"), m_canGoNext},
-                           {QStringLiteral("CanPlay"), m_canPlay}});
-    emitPropertiesChanged(QString::fromLatin1(muzaitenPlayerInterface),
-                          {{QStringLiteral("CurrentTrackJson"), currentTrackJson()}});
+    emitPropertiesChanged(playerInterface, {"CanGoPrevious", "CanGoNext", "CanPlay"});
+    emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
 
 QString MprisService::loopStatus() const
@@ -601,10 +916,8 @@ void MprisService::setRepeatMode(RepeatMode mode)
         return;
     }
     m_repeatMode = mode;
-    emitPropertiesChanged(QString::fromLatin1(playerInterface),
-                          {{QStringLiteral("LoopStatus"), loopStatus()}});
-    emitPropertiesChanged(QString::fromLatin1(muzaitenPlayerInterface),
-                          {{QStringLiteral("CurrentTrackJson"), currentTrackJson()}});
+    emitPropertiesChanged(playerInterface, {"LoopStatus"});
+    emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
 
 void MprisService::setShuffleMode(ShuffleMode mode)
@@ -618,30 +931,40 @@ void MprisService::setShuffleMode(ShuffleMode mode)
     // on/off state flips; the custom JSON distinguishes queue/library/radio, so
     // it refreshes on any mode change.
     if (wasShuffling != (m_shuffleMode != ShuffleMode::Off)) {
-        emitPropertiesChanged(QString::fromLatin1(playerInterface),
-                              {{QStringLiteral("Shuffle"), shuffle()}});
+        emitPropertiesChanged(playerInterface, {"Shuffle"});
     }
-    emitPropertiesChanged(QString::fromLatin1(muzaitenPlayerInterface),
-                          {{QStringLiteral("CurrentTrackJson"), currentTrackJson()}});
+    emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
 
-void MprisService::emitPropertiesChanged(const QString &interfaceName, const QVariantMap &changedProperties)
+void MprisService::emitPropertiesChanged(const char *interfaceName, std::initializer_list<const char *> names)
 {
-    if (!m_registered || changedProperties.isEmpty()) {
+    if (!m_registered || !m_bus || !m_bus->bus || names.size() == 0) {
         return;
     }
+    std::vector<char *> strv;
+    strv.reserve(names.size() + 1);
+    for (const char *name : names) {
+        strv.push_back(const_cast<char *>(name));
+    }
+    strv.push_back(nullptr);
+    (void)sd_bus_emit_properties_changed_strv(m_bus->bus, objectPath, interfaceName, strv.data());
+    m_bus->driver.flush();
+}
 
-    QDBusMessage message = QDBusMessage::createSignal(QString::fromLatin1(objectPath),
-                                                      QStringLiteral("org.freedesktop.DBus.Properties"),
-                                                      QStringLiteral("PropertiesChanged"));
-    message << interfaceName << changedProperties << QStringList{};
-    QDBusConnection::sessionBus().send(message);
+void MprisService::emitSeeked(qlonglong positionUsec)
+{
+    if (!m_registered || !m_bus || !m_bus->bus) {
+        return;
+    }
+    (void)sd_bus_emit_signal(m_bus->bus, objectPath, playerInterface, "Seeked", "x",
+                             static_cast<int64_t>(positionUsec));
+    m_bus->driver.flush();
 }
 
 QVariantMap MprisService::buildMetadata(const Track &track) const
 {
     QVariantMap map;
-    map.insert(QStringLiteral("mpris:trackid"), QVariant::fromValue(QDBusObjectPath(trackObjectPath(track))));
+    map.insert(QStringLiteral("mpris:trackid"), trackObjectPath(track));
     if (track.durationMs > 0 || m_durationMs > 0) {
         map.insert(QStringLiteral("mpris:length"), msToUsec(track.durationMs > 0 ? track.durationMs : m_durationMs));
     }
@@ -687,11 +1010,8 @@ void MprisService::setArtworkUrl(const QUrl &url)
     if (!m_registered) {
         return;
     }
-    QVariantMap changed;
-    changed.insert(QStringLiteral("Metadata"), buildMetadata(m_track));
-    emitPropertiesChanged(QString::fromLatin1(playerInterface), changed);
-    emitPropertiesChanged(QString::fromLatin1(muzaitenPlayerInterface),
-                          {{QStringLiteral("CurrentTrackJson"), currentTrackJson()}});
+    emitPropertiesChanged(playerInterface, {"Metadata"});
+    emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
 
 QString MprisService::currentTrackJson(PlaybackBackend::State state) const
@@ -756,7 +1076,7 @@ QString MprisService::currentTrackJson(PlaybackBackend::State state) const
     if (bpmOk) {
         insertPositive(trackObj, QStringLiteral("bpm"), bpm);
     }
-    // Sort/reading names — Latin transliterations (incl. Classical Extras *SORTEN)
+    // Sort/reading names: Latin transliterations (incl. Classical Extras *SORTEN)
     // for non-Latin scripts. The four primaries come from the (already-combined)
     // columns; composer sort from the blob.
     QJsonObject sort;
@@ -847,5 +1167,3 @@ QString MprisService::trackObjectPath(const Track &track) const
     const QByteArray hash = QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha1).toHex();
     return QStringLiteral("/org/mpris/MediaPlayer2/TrackList/%1").arg(QString::fromLatin1(hash));
 }
-
-#include "MprisService.moc"

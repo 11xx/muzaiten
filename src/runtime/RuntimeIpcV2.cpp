@@ -4537,8 +4537,10 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchQuery(const QJsonObject &args)
             const StoreFile settingsFile = m_core.m_stores.settings(false);
             const QString featuresPath = m_core.featuresPath();
             QPointer<RuntimeIpcV2> self(this);
+            auto targetGuard = muzaiten::native_qt::makeTargetGuard(this);
 
-            (void)QtConcurrent::run([self, query, limit, gen, settingsFile, featuresPath, sharedReply]() mutable {
+            muzaiten::native::ThreadPool::global().submitDetached(
+                [self, targetGuard = std::move(targetGuard), query, limit, gen, settingsFile, featuresPath, sharedReply]() mutable {
                 QVector<float> queryVec;
                 QueryVectorCache::Identity cacheId;
                 cacheId.capability = gen.capability;
@@ -4567,9 +4569,8 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchQuery(const QJsonObject &args)
                     }
                 }
 
-                if (self.isNull()) return;
-                QMetaObject::invokeMethod(
-                    self.data(),
+                muzaiten::native_qt::postToTarget(
+                    targetGuard,
                     [self, query, limit, queryVec = std::move(queryVec), embedErr, sharedReply]() mutable {
                         if (self.isNull() || !*sharedReply) return;
                         if (!embedErr.isEmpty() || queryVec.isEmpty()) {
@@ -4677,8 +4678,7 @@ QJsonObject RuntimeIpcV2::handleSemanticSearchQuery(const QJsonObject &args)
                                     {QStringLiteral("results"), arr},
                                 });
                             });
-                    },
-                    Qt::QueuedConnection);
+                    });
             });
         });
     return {};
@@ -4716,8 +4716,9 @@ void RuntimeIpcV2::replyWithCheckpointsList(const QString &folderOverride, IpcSe
     }
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    QPointer<RuntimeIpcV2> self(this);
-    (void)QtConcurrent::run([self, folder, recoveryStatus, sharedReply]() mutable {
+    auto targetGuard = muzaiten::native_qt::makeTargetGuard(this);
+    muzaiten::native::ThreadPool::global().submitDetached(
+        [targetGuard = std::move(targetGuard), folder, recoveryStatus, sharedReply]() mutable {
         QJsonArray checkpointsArr;
         QString discoveryError;
         const std::filesystem::path fsFolder = std::filesystem::path(QFile::encodeName(folder).constData());
@@ -4771,9 +4772,8 @@ void RuntimeIpcV2::replyWithCheckpointsList(const QString &folderOverride, IpcSe
             }
         }
 
-        if (self.isNull()) return;
-        QMetaObject::invokeMethod(
-            self.data(),
+        muzaiten::native_qt::postToTarget(
+            targetGuard,
             [folder, recoveryStatus, checkpointsArr = std::move(checkpointsArr), discoveryError, sharedReply]() mutable {
                 if (!*sharedReply) return;
                 QJsonObject out{
@@ -4783,8 +4783,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const QString &folderOverride, IpcSe
                 if (!recoveryStatus.isEmpty()) out.insert(QStringLiteral("recovery_status"), recoveryStatus);
                 if (!discoveryError.isEmpty()) out.insert(QStringLiteral("message"), discoveryError);
                 (*sharedReply)(out);
-            },
-            Qt::QueuedConnection);
+            });
     });
 }
 
@@ -4837,8 +4836,9 @@ QJsonObject RuntimeIpcV2::handleCheckpointRestore(const QJsonObject &args)
     }
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    QPointer<RuntimeIpcV2> self(this);
-    (void)QtConcurrent::run([self, id, folder, destination, acceptPrefix, sharedReply]() mutable {
+    auto targetGuard = muzaiten::native_qt::makeTargetGuard(this);
+    muzaiten::native::ThreadPool::global().submitDetached(
+        [targetGuard = std::move(targetGuard), id, folder, destination, acceptPrefix, sharedReply]() mutable {
         const std::filesystem::path sourceFs(QFile::encodeName(folder).constData());
         const auto scan = muzaiten::domain::discoverCheckpoints(
             sourceFs, {}, {}, muzaiten::domain::CheckpointDiscovery::IncludeEarlier);
@@ -4910,13 +4910,11 @@ QJsonObject RuntimeIpcV2::handleCheckpointRestore(const QJsonObject &args)
             }
         }
 
-        if (self.isNull()) return;
-        QMetaObject::invokeMethod(
-            self.data(),
+        muzaiten::native_qt::postToTarget(
+            targetGuard,
             [out = std::move(out), sharedReply]() mutable {
                 if (*sharedReply) (*sharedReply)(out);
-            },
-            Qt::QueuedConnection);
+            });
     });
     return {};
 }

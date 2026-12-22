@@ -1277,6 +1277,12 @@ muzaiten_require_qt_free(test_helper_paths "")
 add_test(NAME test_helper_paths COMMAND test_helper_paths)
 set_tests_properties(test_helper_paths PROPERTIES TIMEOUT 30)
 
+add_executable(test_mpris_service test_mpris_service.cpp)
+target_link_libraries(test_mpris_service PRIVATE testlib::mpris Qt6::Core Qt6::Test PkgConfig::SYSTEMD)
+target_compile_features(test_mpris_service PRIVATE cxx_std_26)
+add_test(NAME test_mpris_service COMMAND test_mpris_service)
+set_tests_properties(test_mpris_service PROPERTIES TIMEOUT 30)
+
 add_executable(test_native_foundation test_native_foundation.cpp)
 set_target_properties(test_native_foundation PROPERTIES
     AUTOMOC OFF

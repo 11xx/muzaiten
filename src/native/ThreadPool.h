@@ -28,6 +28,9 @@ public:
     explicit ThreadPool(size_t workerCount = 0, std::string namePrefix = "mzt-worker");
     ~ThreadPool();
 
+    // Process-wide shared worker pool for general background tasks.
+    static ThreadPool &global();
+
     ThreadPool(const ThreadPool &) = delete;
     ThreadPool &operator=(const ThreadPool &) = delete;
     ThreadPool(ThreadPool &&) = delete;
@@ -39,6 +42,10 @@ public:
 
     [[nodiscard]] size_t workerCount() const noexcept { return workers_.size(); }
     [[nodiscard]] size_t pendingCount() const;
+    [[nodiscard]] size_t activeCount() const;
+
+    // Blocks until all queued and currently executing tasks complete.
+    void waitForIdle();
 
     void submitDetached(Task task);
 
@@ -114,7 +121,9 @@ private:
     std::string namePrefix_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
+    std::condition_variable idleCv_;
     std::deque<Task> queue_;
+    size_t inFlight_ = 0;
     bool stopping_ = false;
     bool drainPending_ = true;
     std::vector<std::jthread> workers_;

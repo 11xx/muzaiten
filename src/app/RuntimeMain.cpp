@@ -24,6 +24,7 @@
 #include <QLoggingCategory>
 #include <QTextStream>
 #include <QThread>
+#include "native/ThreadPool.h"
 #include <QThreadPool>
 #include <QTimer>
 
@@ -296,7 +297,10 @@ int runMuzaitenRuntime(int argc, char *argv[])
                 }
                 if (poolStopping) return;
                 poolStopping = true;
-                auto *join = QThread::create([] { QThreadPool::globalInstance()->waitForDone(); });
+                auto *join = QThread::create([] {
+                    muzaiten::native::ThreadPool::global().waitForIdle();
+                    QThreadPool::globalInstance()->waitForDone();
+                });
                 QObject::connect(join, &QThread::finished, join, [join] { ThreadJoin::deleteWhenJoined(join); });
                 QObject::connect(join, &QObject::destroyed, &app, [&app, &shutdownTimer, &result, clean] {
                     shutdownTimer.stop();

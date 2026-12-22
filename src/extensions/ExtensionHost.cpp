@@ -277,8 +277,6 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
         ? QFileInfo(paths.outboxPath).absolutePath()
         : QFileInfo(paths.stateRoot).absolutePath();
     settingsRoot = QDir(hostStateDir).filePath(QStringLiteral("extension-settings"));
-    const int idealThreads = QThread::idealThreadCount();
-    artworkWorker.setMaxThreadCount(std::clamp(idealThreads > 0 ? idealThreads / 2 : 2, 2, 3));
     for (auto manifest : ExtensionManifestReader::discover(paths.manifestDirs + releases.directories())) {
         Entry entry;
         entry.manifest = std::move(manifest);
@@ -659,40 +657,39 @@ void ExtensionHost::Impl::loadConnections()
         if (!connectedPaths.isEmpty()) {
             ++approvalRunning;
             using Results = QMap<QString, ExtensionManifest>;
-            auto *watch = new QFutureWatcher<Results>(q);
-            QObject::connect(watch, &QFutureWatcher<Results>::finished, q, [this, watch] {
-                watch->deleteLater();
-                --approvalRunning;
-                if (shuttingDown) {
-                    checkShutdown();
-                    return;
-                }
-                auto results = watch->result();
-                for (auto [id, manifest] : results.asKeyValueRange()) {
-                    auto *entry = find(id);
-                    if (!entry || manifest.status.id != id) continue;
-                    const auto backlog = entry->manifest.status.outboxBacklog;
-                    const auto oldest = entry->manifest.status.oldestUnackedMs;
-                    entry->manifest = std::move(manifest);
-                    entry->manifest.status.outboxBacklog = backlog;
-                    entry->manifest.status.oldestUnackedMs = oldest;
-                    entry->manifest.status.granted = grantFor(entry->manifest, entry->approval);
-                    const auto *conn = currentConnection(*entry);
-                    if (entry->manifest.valid && !entry->manifest.fingerprint.isEmpty()
-                        && conn && !conn->fingerprint.isEmpty() && conn->fingerprint != entry->manifest.fingerprint) {
-                        entry->manifest.status.state = ExtensionStatus::State::NeedsApproval;
-                        entry->manifest.status.message =
-                            u"Local extension files changed since approval. Approve changes to keep your saved account."_s;
+            muzaiten::native_qt::runOnGlobalPool(
+                q,
+                [pathsById = std::move(connectedPaths)] {
+                    Results results;
+                    for (const auto &[id, path] : pathsById.asKeyValueRange())
+                        results.insert(id, ExtensionManifestReader::read(path));
+                    return results;
+                },
+                [this](Results results) {
+                    --approvalRunning;
+                    if (shuttingDown) {
+                        checkShutdown();
+                        return;
                     }
-                }
-                emit q->extensionsChanged();
-            });
-            watch->setFuture(QtConcurrent::run([pathsById = std::move(connectedPaths)] {
-                Results results;
-                for (const auto &[id, path] : pathsById.asKeyValueRange())
-                    results.insert(id, ExtensionManifestReader::read(path));
-                return results;
-            }));
+                    for (auto [id, manifest] : results.asKeyValueRange()) {
+                        auto *entry = find(id);
+                        if (!entry || manifest.status.id != id) continue;
+                        const auto backlog = entry->manifest.status.outboxBacklog;
+                        const auto oldest = entry->manifest.status.oldestUnackedMs;
+                        entry->manifest = std::move(manifest);
+                        entry->manifest.status.outboxBacklog = backlog;
+                        entry->manifest.status.oldestUnackedMs = oldest;
+                        entry->manifest.status.granted = grantFor(entry->manifest, entry->approval);
+                        const auto *conn = currentConnection(*entry);
+                        if (entry->manifest.valid && !entry->manifest.fingerprint.isEmpty()
+                            && conn && !conn->fingerprint.isEmpty() && conn->fingerprint != entry->manifest.fingerprint) {
+                            entry->manifest.status.state = ExtensionStatus::State::NeedsApproval;
+                            entry->manifest.status.message =
+                                u"Local extension files changed since approval. Approve changes to keep your saved account."_s;
+                        }
+                    }
+                    emit q->extensionsChanged();
+                });
         }
         refresh();
         scheduleCredentialCleanup();
@@ -825,63 +822,62 @@ void ExtensionHost::Impl::verifyApprovals()
         inputs.insert(id, ApprovalCheckInput{path, release, checkManaged});
     }
     using Results = QMap<QString, ApprovalCheckOutput>;
-    auto *watch = new QFutureWatcher<Results>(q);
-    QObject::connect(watch, &QFutureWatcher<Results>::finished, q, [this, watch] {
-        watch->deleteLater();
-        --approvalRunning;
-        if (shuttingDown) {
-            checkShutdown();
-            return;
-        }
-        auto results = watch->result();
-        for (auto [id, output] : results.asKeyValueRange()) {
-            auto &entry = entries.at(id);
-            auto &manifest = output.manifest;
-            if (manifest.status.id != id) {
-                entry.manifest.valid = false;
-                entry.manifest.status.state = ExtensionStatus::State::Refused;
-                entry.manifest.status.lastError = entry.manifest.status.message =
-                    QStringLiteral("Extension identifier changed during discovery");
-                continue;
+    muzaiten::native_qt::runOnGlobalPool(
+        q,
+        [inputs = std::move(inputs), managedRoot = paths.managedRoot] {
+            Results results;
+            for (const auto &[id, input] : inputs.asKeyValueRange()) {
+                auto manifest = ExtensionManifestReader::read(input.path);
+                const bool tampered = manifest.valid && input.checkManaged
+                    && !ExtensionReleaseStore::verifyManagedFilesInRoot(managedRoot, id, input.release);
+                results.insert(id, ApprovalCheckOutput{std::move(manifest), tampered});
             }
-            entry.manifest = std::move(manifest);
-            if (entry.manifest.valid && entry.approval.fingerprint == entry.manifest.fingerprint
-                && entry.approval.requested.isEmpty()) {
-                auto enriched = entry.approval;
-                enriched.requested = requestedCapabilities(entry.manifest.status);
-                enriched.version = entry.manifest.status.version;
-                if (enriched.legacy) enriched.capabilities = entry.manifest.status.capabilities;
-                enriched.legacy = false;
-                if (saveApproval(settings, id, enriched)) entry.approval = std::move(enriched);
+            return results;
+        },
+        [this](Results results) {
+            --approvalRunning;
+            if (shuttingDown) {
+                checkShutdown();
+                return;
             }
-            entry.enabled = entry.approval.enabled && entry.manifest.valid;
-            auto &status = entry.manifest.status;
-            status.granted = grantFor(entry.manifest, entry.approval);
-            if (output.managedTampered) {
-                status.granted.clear();
-                status.state = ExtensionStatus::State::NeedsApproval;
-                status.message = u"Managed files changed. Install a verified release again."_s;
-            } else if (entry.enabled) {
-                status.state = entry.approval.fingerprint == entry.manifest.fingerprint
-                    ? ExtensionStatus::State::Stopped : ExtensionStatus::State::NeedsApproval;
+            for (auto [id, output] : results.asKeyValueRange()) {
+                auto &entry = entries.at(id);
+                auto &manifest = output.manifest;
+                if (manifest.status.id != id) {
+                    entry.manifest.valid = false;
+                    entry.manifest.status.state = ExtensionStatus::State::Refused;
+                    entry.manifest.status.lastError = entry.manifest.status.message =
+                        QStringLiteral("Extension identifier changed during discovery");
+                    continue;
+                }
+                entry.manifest = std::move(manifest);
+                if (entry.manifest.valid && entry.approval.fingerprint == entry.manifest.fingerprint
+                    && entry.approval.requested.isEmpty()) {
+                    auto enriched = entry.approval;
+                    enriched.requested = requestedCapabilities(entry.manifest.status);
+                    enriched.version = entry.manifest.status.version;
+                    if (enriched.legacy) enriched.capabilities = entry.manifest.status.capabilities;
+                    enriched.legacy = false;
+                    if (saveApproval(settings, id, enriched)) entry.approval = std::move(enriched);
+                }
+                entry.enabled = entry.approval.enabled && entry.manifest.valid;
+                auto &status = entry.manifest.status;
+                status.granted = grantFor(entry.manifest, entry.approval);
+                if (output.managedTampered) {
+                    status.granted.clear();
+                    status.state = ExtensionStatus::State::NeedsApproval;
+                    status.message = u"Managed files changed. Install a verified release again."_s;
+                } else if (entry.enabled) {
+                    status.state = entry.approval.fingerprint == entry.manifest.fingerprint
+                        ? ExtensionStatus::State::Stopped : ExtensionStatus::State::NeedsApproval;
+                }
             }
-        }
-        checkingFingerprints = false;
-        if (!startupStorageError.isEmpty())
-            return failStartupStorage(std::exchange(startupStorageError, {}));
-        emit q->extensionsChanged();
-        loadConnections();
-    });
-    watch->setFuture(QtConcurrent::run([inputs = std::move(inputs), managedRoot = paths.managedRoot] {
-        Results results;
-        for (const auto &[id, input] : inputs.asKeyValueRange()) {
-            auto manifest = ExtensionManifestReader::read(input.path);
-            const bool tampered = manifest.valid && input.checkManaged
-                && !ExtensionReleaseStore::verifyManagedFilesInRoot(managedRoot, id, input.release);
-            results.insert(id, ApprovalCheckOutput{std::move(manifest), tampered});
-        }
-        return results;
-    }));
+            checkingFingerprints = false;
+            if (!startupStorageError.isEmpty())
+                return failStartupStorage(std::exchange(startupStorageError, {}));
+            emit q->extensionsChanged();
+            loadConnections();
+        });
 }
 
 ExtensionHost::Impl::Entry *ExtensionHost::Impl::find(const QString &id)

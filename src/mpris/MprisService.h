@@ -9,6 +9,9 @@
 #include <QPointer>
 #include <QVariantMap>
 
+#include <initializer_list>
+#include <memory>
+
 class Database;
 
 class MprisService final : public QObject {
@@ -70,13 +73,17 @@ signals:
     void volumeRequested(double volume0To1);
 
 private:
-    void emitPropertiesChanged(const QString &interfaceName, const QVariantMap &changedProperties);
+    struct BusState;
+
+    void emitPropertiesChanged(const char *interfaceName, std::initializer_list<const char *> names);
+    void emitSeeked(qlonglong positionUsec);
     QVariantMap buildMetadata(const Track &track) const;
 
     QString trackObjectPath(const Track &track) const;
 
     const Database *m_database = nullptr;
     QPointer<PlayerCore> m_player;
+    std::unique_ptr<BusState> m_bus;
     QString m_serviceName;
     bool m_registered = false;
     bool m_serviceRegistered = false;

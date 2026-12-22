@@ -1,5 +1,6 @@
 #include "app/AppCore.h"
 
+#include "core/NativePoolQt.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
 #include "domain/PortableMatch.h"
@@ -10,11 +11,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QTemporaryDir>
 #include <QTimer>
-#include <QtConcurrent/QtConcurrentRun>
 
 #include <cerrno>
 #include <sys/stat.h>
@@ -83,28 +82,27 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         auto reply = m_ipc->deferReply();
         if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
         using Matches = CoreResult<std::vector<PortableMatch>>;
-        auto *watcher = new QFutureWatcher<Matches>(this);
-        connect(watcher, &QFutureWatcher<Matches>::finished, this, [watcher, reply = std::move(reply)] {
-            const auto options = watcher->result();
-            watcher->deleteLater();
-            if (!options) {
-                reply(IpcSocket::portableError(options.error()));
-                return;
-            }
-            QJsonArray matches;
-            for (const auto &option : *options) {
-                matches.append(QJsonObject{
-                    {QStringLiteral("other"), QString::fromStdString(option.other)},
-                    {QStringLiteral("basis"), QString::fromStdString(option.basis)},
-                    {QStringLiteral("label"), QString::fromStdString(option.label)},
-                    {QStringLiteral("withdraw"), option.withdraw},
-                });
-            }
-            reply({{QStringLiteral("matches"), matches}});
-        });
-        watcher->setFuture(QtConcurrent::run([selected = m_selectedHistory, recording = recording.toStdString()] {
-            return portableMatches(selected->corePath(), recording);
-        }));
+        muzaiten::native_qt::runOnGlobalPool(
+            this,
+            [selected = m_selectedHistory, recording = recording.toStdString()]() -> Matches {
+                return portableMatches(selected->corePath(), recording);
+            },
+            [reply = std::move(reply)](Matches options) mutable {
+                if (!options) {
+                    reply(IpcSocket::portableError(options.error()));
+                    return;
+                }
+                QJsonArray matches;
+                for (const auto &option : *options) {
+                    matches.append(QJsonObject{
+                        {QStringLiteral("other"), QString::fromStdString(option.other)},
+                        {QStringLiteral("basis"), QString::fromStdString(option.basis)},
+                        {QStringLiteral("label"), QString::fromStdString(option.label)},
+                        {QStringLiteral("withdraw"), option.withdraw},
+                    });
+                }
+                reply({{QStringLiteral("matches"), matches}});
+            });
         return {};
     }
 

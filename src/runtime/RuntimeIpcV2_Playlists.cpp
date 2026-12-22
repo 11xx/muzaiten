@@ -3686,15 +3686,14 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 return;
             }
             const auto encoding = format == QLatin1String("csv") ? PlaylistExport::Format::Csv : PlaylistExport::Format::M3u8;
-            auto *watcher = new QFutureWatcher<QString>(this);
-            connect(watcher, &QFutureWatcher<QString>::finished, this, [watcher, reply] {
-                const auto error = watcher->result();
-                watcher->deleteLater();
-                reply(error.isEmpty() ? QJsonObject{{QStringLiteral("written"), true}} : makeError(error));
-            });
-            watcher->setFuture(QtConcurrent::run([path, items = std::move(before.items), encoding] {
-                return PlaylistExport::write(path, items, encoding);
-            }));
+            muzaiten::native_qt::runOnGlobalPool(
+                this,
+                [path, items = std::move(before.items), encoding] {
+                    return PlaylistExport::write(path, items, encoding);
+                },
+                [reply](const QString &error) {
+                    reply(error.isEmpty() ? QJsonObject{{QStringLiteral("written"), true}} : makeError(error));
+                });
             return;
         }
 

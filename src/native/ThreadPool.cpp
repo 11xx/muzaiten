@@ -41,6 +41,12 @@ ThreadPool::~ThreadPool()
     shutdown(true);
 }
 
+ThreadPool &ThreadPool::global()
+{
+    static ThreadPool instance(0, "mzt-pool");
+    return instance;
+}
+
 void ThreadPool::shutdown(bool drainPending)
 {
     {
@@ -61,6 +67,18 @@ size_t ThreadPool::pendingCount() const
 {
     std::scoped_lock lock(mutex_);
     return queue_.size();
+}
+
+size_t ThreadPool::activeCount() const
+{
+    std::scoped_lock lock(mutex_);
+    return inFlight_;
+}
+
+void ThreadPool::waitForIdle()
+{
+    std::unique_lock lock(mutex_);
+    idleCv_.wait(lock, [this]() { return queue_.empty() && inFlight_ == 0; });
 }
 
 void ThreadPool::submitDetached(Task task)
@@ -101,7 +119,20 @@ void ThreadPool::workerMain(size_t index)
             }
             task = std::move(queue_.front());
             queue_.pop_front();
+            ++inFlight_;
         }
+
+        struct InFlightGuard {
+            ThreadPool *self;
+            ~InFlightGuard()
+            {
+                std::scoped_lock lock(self->mutex_);
+                --self->inFlight_;
+                if (self->inFlight_ == 0 && self->queue_.empty()) {
+                    self->idleCv_.notify_all();
+                }
+            }
+        } guard{this};
 
         if (task) {
             task();

@@ -77,6 +77,7 @@
 #include "scanner/TagReader.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
+#include "core/NativePoolQt.h"
 #include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
@@ -96,7 +97,6 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QPointer>
-#include <QFutureWatcher>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QThread>
@@ -110,7 +110,6 @@
 #include <QUrl>
 #include <QUrlQuery>
 #include <QXmlStreamReader>
-#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
 #include <atomic>

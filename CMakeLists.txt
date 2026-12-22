@@ -78,7 +78,7 @@ check_pie_supported()
 
 option(BUILD_TESTING "Build the verification suite" OFF)
 include(CTest)
-find_package(Qt6 6.11 REQUIRED COMPONENTS Concurrent Core DBus Network Sql)
+find_package(Qt6 6.11 REQUIRED COMPONENTS Core Network Sql)
 if(BUILD_TESTING)
     find_package(Qt6 6.11 REQUIRED COMPONENTS Test)
 endif()
@@ -123,6 +123,9 @@ if(DEFINED MUZAITEN_BUILD_UMBER AND NOT MUZAITEN_BUILD_UMBER)
 endif()
 option(MUZAITEN_UMBER_DEV_TOOLS "Build Umber Studio, Inspector, and Spatial Pins dev tools" ON)
 include(cmake/UmberStack.cmake)
+if(NOT SYSTEMD_FOUND)
+    pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
+endif()
 
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
@@ -919,7 +922,7 @@ add_library(muzaiten_playback STATIC ${MUZAITEN_PLAYBACK_SOURCES})
 set_target_properties(muzaiten_playback PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_playback)
 muzaiten_use_qt_pch(muzaiten_playback)
-target_link_libraries(muzaiten_playback PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_audio_fingerprint Qt6::Network PkgConfig::GSTREAMER)
+target_link_libraries(muzaiten_playback PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_audio_fingerprint muzaiten_native Qt6::Network PkgConfig::GSTREAMER)
 if(PIPEWIRE_FOUND)
     target_link_libraries(muzaiten_playback PRIVATE PkgConfig::PIPEWIRE)
     target_compile_definitions(muzaiten_playback PRIVATE MUZAITEN_HAVE_PIPEWIRE=1)
@@ -954,7 +957,7 @@ add_library(muzaiten_mpris STATIC ${MUZAITEN_MPRIS_SOURCES})
 set_target_properties(muzaiten_mpris PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_mpris)
 muzaiten_use_qt_pch(muzaiten_mpris)
-target_link_libraries(muzaiten_mpris PUBLIC muzaiten_core muzaiten_player Qt6::Core Qt6::DBus PRIVATE muzaiten_db)
+target_link_libraries(muzaiten_mpris PUBLIC muzaiten_core muzaiten_player Qt6::Core PRIVATE muzaiten_db PkgConfig::SYSTEMD)
 
 add_library(muzaiten_catalogue_search STATIC
     src/projections/CatalogueCompiler.cpp
@@ -1075,9 +1078,9 @@ target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_core muzaiten_audio_fingerprint muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
     muzaiten_mpris muzaiten_native muzaiten_player muzaiten_playback muzaiten_playlist
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
-    Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
+    Qt6::Core Qt6::Network Qt6::Sql
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
-    PRIVATE muzaiten_version muzaiten_lastfm_credentials PkgConfig::SECRET PkgConfig::SODIUM
+    PRIVATE muzaiten_version muzaiten_lastfm_credentials PkgConfig::SECRET PkgConfig::SODIUM PkgConfig::SYSTEMD
             PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
 )
 muzaiten_require_headless(muzaiten_runtime "")

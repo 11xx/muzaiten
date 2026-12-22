@@ -895,9 +895,11 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
         LocalCatalogue::applyActivePreference(track, ActivePreference{pref.state, pref.value});
     };
 
-    (void)QtConcurrent::run([this, life = QPointer(this), corePath, enabledRoots, prepared,
-                             isCancelled, readWitness, applyPersonalRating,
-                             finishRequest = std::move(finishRequest)]() mutable {
+    auto targetGuard = muzaiten::native_qt::makeTargetGuard(this);
+    muzaiten::native::ThreadPool::global().submitDetached(
+        [this, targetGuard = std::move(targetGuard), life = QPointer(this), corePath, enabledRoots, prepared,
+         isCancelled, readWitness, applyPersonalRating,
+         finishRequest = std::move(finishRequest)]() mutable {
         std::optional<CoreStore> core;
         std::optional<CoreInstallation> install;
         if (auto opened = CoreStore::open(corePath)) {
@@ -994,10 +996,9 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
         }
 
         core.reset();
-        if (!life) return;
-        QMetaObject::invokeMethod(life.data(), [this, life, corePath, prepared, isCancelled,
-                                              applyPersonalRating,
-                                              finishRequest = std::move(finishRequest)]() mutable {
+        muzaiten::native_qt::postToTarget(targetGuard, [this, life, corePath, prepared, isCancelled,
+                                                        applyPersonalRating,
+                                                        finishRequest = std::move(finishRequest)]() mutable {
             if (!life) return;
             if (m_shutdownStarted || !m_catalogueOwner || isCancelled()) {
                 finishRequest({{}, QStringLiteral("Ad-hoc file admission cancelled")});
@@ -1094,7 +1095,7 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
                 }
             };
             (*pump)(0, 0);
-        }, Qt::QueuedConnection);
+        });
     });
 }
 

@@ -2,11 +2,11 @@
 #include "core/ScanReadWitness.h"
 
 #include "app/StorePathChecks.h"
+#include "core/SdBusQtDriver.h"
 #include "domain/CoreStore.h"
 #include "fs/FilePublish.h"
 
 #include <QCryptographicHash>
-#include <QDBusConnection>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -780,6 +780,34 @@ bool ensureTargetDirChain(const fs::path &dir, ScopedFd &outFd, QString *error)
 
 }
 
+struct RecoveryFolder::SleepMonitor {
+    sd_bus *bus = nullptr;
+    sd_bus_slot *slot = nullptr;
+    muzaiten::native_qt::SdBusQtDriver driver;
+
+    ~SleepMonitor() { stop(); }
+
+    void stop()
+    {
+        driver.detach();
+        slot = sd_bus_slot_unref(slot);
+        if (bus) {
+            bus = sd_bus_flush_close_unref(bus);
+        }
+    }
+
+    static int onPrepareForSleep(sd_bus_message *m, void *userdata, sd_bus_error *)
+    {
+        int sleeping = 0;
+        if (sd_bus_message_read(m, "b", &sleeping) < 0) {
+            return 0;
+        }
+        auto *folder = static_cast<RecoveryFolder *>(userdata);
+        folder->prepareForSleep(sleeping != 0);
+        return 0;
+    }
+};
+
 RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profile, QObject *parent)
     : QObject(parent), m_owner(owner), m_profile(std::move(profile)),
       m_choiceFile(QDir(m_profile.state).filePath(u"recovery-%1.json"_s.arg(
@@ -791,8 +819,24 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
     connect(&m_timer, &QTimer::timeout, this, &RecoveryFolder::start);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &RecoveryFolder::destinationChanged);
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &RecoveryFolder::destinationChanged);
-    QDBusConnection::systemBus().connect(u"org.freedesktop.login1"_s, u"/org/freedesktop/login1"_s,
-        u"org.freedesktop.login1.Manager"_s, u"PrepareForSleep"_s, this, SLOT(prepareForSleep(bool)));
+    {
+        auto monitor = std::make_unique<SleepMonitor>();
+        if (sd_bus_open_system(&monitor->bus) >= 0 && monitor->bus) {
+            const int matched = sd_bus_match_signal_async(
+                monitor->bus, &monitor->slot,
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "PrepareForSleep",
+                &SleepMonitor::onPrepareForSleep,
+                nullptr,
+                this);
+            if (matched >= 0 && monitor->driver.attach(this, monitor->bus)) {
+                m_sleepMonitor = std::move(monitor);
+                m_sleepMonitor->driver.process();
+            }
+        }
+    }
     try {
         if (StorePaths::privateFile(StorePaths::absolute(m_choiceFile))) {
             QFile file(m_choiceFile);
@@ -1220,6 +1264,7 @@ void RecoveryFolder::stop()
     m_mountWatch = nullptr;
     if (m_mounts >= 0) ::close(m_mounts);
     m_mounts = -1;
+    m_sleepMonitor.reset();
 }
 
 bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, const QString &recoveryFolder,

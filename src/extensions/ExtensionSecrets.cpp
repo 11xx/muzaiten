@@ -2,20 +2,20 @@
 #define SECRET_API_SUBJECT_TO_CHANGE
 #include <libsecret/secret.h>
 
+#include "core/NativePoolQt.h"
 #include "core/SecretRedactor.h"
 #include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionSecretVault.h"
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
-#include <QFutureWatcher>
 #include <QHash>
+#include <QPointer>
 #include <QQueue>
 #include <QSet>
 #include <QStringDecoder>
 #include <sodium.h>
 #include <QTimer>
-#include <QtConcurrentRun>
 #include <atomic>
 #include <cstring>
 #include <filesystem>
@@ -491,27 +491,30 @@ public:
         running = true;
         transferRunning = isTransfer;
         cancelOnExtensionSwitch = extensionRequest;
-        auto *watch = new QFutureWatcher<Output>(q);
         activeCancel = std::shared_ptr<GCancellable>(g_cancellable_new(), g_object_unref);
         const auto cancel = activeCancel;
         const auto stopCancel = shutdownCancel;
-        auto *timer = new QTimer(watch);
+        QPointer<QTimer> timer = new QTimer(q);
         timer->setSingleShot(true);
         timer->setTimerType(Qt::PreciseTimer);
-        QObject::connect(timer, &QTimer::timeout, watch, [cancel] { g_cancellable_cancel(cancel.get()); });
-        QObject::connect(watch, &QFutureWatcher<Output>::finished, q, [this, watch, done = std::move(done)] {
-            running = false;
-            transferRunning = false;
-            activeCancel.reset();
-            watch->deleteLater();
-            auto output = watch->future().takeResult();
-            if (!stopped) done(std::move(output));
-            dispatch();
-        });
+        QObject::connect(timer, &QTimer::timeout, timer, [cancel] { g_cancellable_cancel(cancel.get()); });
         timer->start(static_cast<int>(qMax<qint64>(1, deadline.remainingTime())));
-        watch->setFuture(QtConcurrent::run([work = std::move(work), cancel, stopCancel] {
-            return work(cancel.get(), stopCancel.get());
-        }));
+        muzaiten::native_qt::runOnGlobalPool(
+            q,
+            [work = std::move(work), cancel, stopCancel]() mutable {
+                return work(cancel.get(), stopCancel.get());
+            },
+            [this, timer, done = std::move(done)](Output output) mutable {
+                if (timer) {
+                    timer->stop();
+                    timer->deleteLater();
+                }
+                running = false;
+                transferRunning = false;
+                activeCancel.reset();
+                if (!stopped) done(std::move(output));
+                dispatch();
+            });
     }
 
     void dispatch()

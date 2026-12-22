@@ -19,6 +19,7 @@
 #include "extensions/ExtensionSettings.h"
 #include "app/AppPaths.h"
 #include "core/MediaRef.h"
+#include "core/NativePoolQt.h"
 #include "core/SecretRedactor.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
@@ -36,22 +37,20 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPointer>
-#include <QPromise>
 #include <QRegularExpression>
 #include <QSet>
 #include <QThread>
-#include <QThreadPool>
 #include <QTimer>
 #include <QStringDecoder>
-#include <QtConcurrentRun>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <mutex>
 #include <set>
 #include <limits>
 #include <map>
@@ -83,49 +82,88 @@ bool parseExtensionTrackObject(const QString &extensionId, const QJsonObject &ob
 
 using LibraryReadResult = std::expected<ExtensionLibrary::ReadResponse, QString>;
 
-// The queued owner belongs to whichever side takes the runnable out of the
-// pool. A running read keeps its slot until its bounded work has exited.
-class LibraryReadJob final : public QRunnable, public std::enable_shared_from_this<LibraryReadJob> {
+// A queued read can be removed before a worker claims it; a running read keeps
+// its slot until its bounded work has exited.
+class LibraryReadJob final : public std::enable_shared_from_this<LibraryReadJob> {
 public:
     using Work = std::function<LibraryReadResult(const std::atomic_bool &)>;
+    using Done = std::function<void(LibraryReadResult)>;
 
-    explicit LibraryReadJob(Work work) : m_work(std::move(work)) { setAutoDelete(false); }
+    explicit LibraryReadJob(Work work) : m_work(std::move(work)) {}
 
-    QFuture<LibraryReadResult> start()
+    void start(QObject *context, Done done)
     {
-        m_queuedOwner = shared_from_this();
-        m_result.start();
-        QThreadPool::globalInstance()->start(this);
-        return m_result.future();
-    }
-
-    void run() override
-    {
-        const auto running = std::move(m_queuedOwner);
-        m_result.addResult(m_work(m_permit));
-        m_result.finish();
+        auto guard = muzaiten::native_qt::makeTargetGuard(context);
+        {
+            std::scoped_lock lock(m_mutex);
+            m_guard = std::move(guard);
+            m_done = std::move(done);
+        }
+        auto self = shared_from_this();
+        muzaiten::native::ThreadPool::global().submitDetached([self = std::move(self)]() mutable {
+            int expected = StateQueued;
+            if (!self->m_state.compare_exchange_strong(expected, StateRunning, std::memory_order_acq_rel)) {
+                return;
+            }
+            Work work;
+            {
+                std::scoped_lock lock(self->m_mutex);
+                work = std::move(self->m_work);
+            }
+            LibraryReadResult result = work
+                ? work(self->m_permit)
+                : LibraryReadResult(std::unexpected(QStringLiteral("canceled")));
+            self->deliver(std::move(result));
+        });
     }
 
     void cancel()
     {
-        m_permit = false;
-        if (!QThreadPool::globalInstance()->tryTake(this)) return;
-        m_removed = true;
-        m_queuedOwner.reset();
-        m_work = {};
-        m_result.addResult(LibraryReadResult(std::unexpected(QStringLiteral("canceled"))));
-        m_result.finish();
+        m_permit.store(false, std::memory_order_release);
+        int expected = StateQueued;
+        if (!m_state.compare_exchange_strong(expected, StateRemoved, std::memory_order_acq_rel)) {
+            return;
+        }
+        m_removed.store(true, std::memory_order_release);
+        {
+            std::scoped_lock lock(m_mutex);
+            m_work = {};
+        }
+        deliver(LibraryReadResult(std::unexpected(QStringLiteral("canceled"))));
     }
 
-    bool permitted() const { return m_permit; }
-    bool removed() const { return m_removed; }
+    bool permitted() const { return m_permit.load(std::memory_order_acquire); }
+    bool removed() const { return m_removed.load(std::memory_order_acquire); }
 
 private:
+    static constexpr int StateQueued = 0;
+    static constexpr int StateRunning = 1;
+    static constexpr int StateRemoved = 2;
+
+    void deliver(LibraryReadResult result)
+    {
+        std::shared_ptr<muzaiten::native_qt::TargetGuard> guard;
+        Done done;
+        {
+            std::scoped_lock lock(m_mutex);
+            guard = std::move(m_guard);
+            done = std::move(m_done);
+        }
+        if (!done) {
+            return;
+        }
+        muzaiten::native_qt::postToTarget(guard, [done = std::move(done), result = std::move(result)]() mutable {
+            done(std::move(result));
+        });
+    }
+
+    std::mutex m_mutex;
     Work m_work;
-    QPromise<LibraryReadResult> m_result;
-    std::shared_ptr<LibraryReadJob> m_queuedOwner;
-    std::atomic_bool m_permit = true;
-    bool m_removed = false;
+    Done m_done;
+    std::shared_ptr<muzaiten::native_qt::TargetGuard> m_guard;
+    std::atomic<int> m_state{StateQueued};
+    std::atomic_bool m_permit{true};
+    std::atomic_bool m_removed{false};
 };
 
 } // namespace muzaiten::extension_host_detail
@@ -397,7 +435,9 @@ public:
         QVector<QString> cachedOrder;
     };
     std::shared_ptr<PublicCacheState> publicCache = std::make_shared<PublicCacheState>();
-    QThreadPool artworkWorker;
+    muzaiten::native::ThreadPool artworkWorker{
+        static_cast<size_t>(std::clamp(QThread::idealThreadCount() > 0 ? QThread::idealThreadCount() / 2 : 2, 2, 3)),
+        "mzt-ext-art"};
     int approvalRunning = 0;
     bool shutdownExpired = false;
     std::shared_ptr<LibraryReadJob> libraryRead;
@@ -580,23 +620,22 @@ public:
     {
         using Output = std::invoke_result_t<Work>;
         pending.worker = true;
-        auto *watch = new QFutureWatcher<Output>(q);
-        QObject::connect(watch, &QFutureWatcher<Output>::finished, q, [this, request, watch, done = std::move(done)] {
-            watch->deleteLater();
-            auto result = watch->future().takeResult();
-            auto it = artwork.find(request);
-            it->worker = false;
-            if (!it->done || !it->cancellation.isEmpty()) {
-                if (it->done) finishArtworkFailure(it, it->cancellation);
-                else releaseArtworkSlot(it);
-                if (shuttingDown) checkShutdown();
-                return;
-            }
-            auto code = artworkAdmission(*it);
-            if (!code.isEmpty()) abandonArtwork(request, code);
-            else done(request, *it, std::move(result));
-        });
-        watch->setFuture(QtConcurrent::run(&artworkWorker, std::move(work)));
+        muzaiten::native_qt::runOnPool(
+            artworkWorker, q, std::move(work),
+            [this, request, done = std::move(done)](Output result) mutable {
+                auto it = artwork.find(request);
+                if (it == artwork.end()) return;
+                it->worker = false;
+                if (!it->done || !it->cancellation.isEmpty()) {
+                    if (it->done) finishArtworkFailure(it, it->cancellation);
+                    else releaseArtworkSlot(it);
+                    if (shuttingDown) checkShutdown();
+                    return;
+                }
+                auto code = artworkAdmission(*it);
+                if (!code.isEmpty()) abandonArtwork(request, code);
+                else done(request, *it, std::move(result));
+            });
     }
     void artworkWireRequest(Async::RequestId request, const ArtworkPending &pending, const QString &method,
                             QJsonObject params);

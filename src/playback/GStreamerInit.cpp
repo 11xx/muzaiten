@@ -1,29 +1,37 @@
 #include "playback/GStreamerInit.h"
 
+#include "core/NativePoolQt.h"
 #include "core/StartupTiming.h"
 
-#include <QFuture>
-#include <QFutureWatcher>
 #include <QObject>
-#include <QPromise>
 
 #include <gst/gst.h>
 
 #include <atomic>
+#include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <system_error>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <pthread.h>
 
 namespace GStreamerInit {
 namespace {
 
+struct Waiter {
+    std::shared_ptr<muzaiten::native_qt::TargetGuard> guard;
+    std::function<void()> callback;
+};
+
 struct State {
     std::once_flag once;
     std::atomic<bool> ready{false};
-    QPromise<void> promise;
-    QFuture<void> future;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<Waiter> waiters;
 };
 
 // Never destroyed: process exit does not wait for a registry scan, so the
@@ -39,8 +47,16 @@ void initialize(State &s)
     StartupTiming::mark("gst_init_start");
     gst_init(nullptr, nullptr);
     StartupTiming::mark("gst_init_done");
-    s.ready.store(true, std::memory_order_release);
-    s.promise.finish();
+    std::vector<Waiter> pending;
+    {
+        std::scoped_lock lock(s.mutex);
+        s.ready.store(true, std::memory_order_release);
+        pending = std::move(s.waiters);
+    }
+    s.cv.notify_all();
+    for (auto &waiter : pending) {
+        muzaiten::native_qt::postToTarget(waiter.guard, std::move(waiter.callback));
+    }
 }
 
 } // namespace
@@ -49,8 +65,6 @@ void begin()
 {
     auto &s = state();
     std::call_once(s.once, [&s] {
-        s.future = s.promise.future();
-        s.promise.start();
         StartupTiming::mark("gst_init_thread_start");
         try {
             std::thread([&s] {
@@ -69,13 +83,10 @@ void ensureInitialized()
     if (s.ready.load(std::memory_order_acquire)) {
         return;
     }
-    std::call_once(s.once, [&s] {
-        s.future = s.promise.future();
-        s.promise.start();
-        initialize(s);
-    });
+    std::call_once(s.once, [&s] { initialize(s); });
     if (!s.ready.load(std::memory_order_acquire)) {
-        s.future.waitForFinished();
+        std::unique_lock lock(s.mutex);
+        s.cv.wait(lock, [&s] { return s.ready.load(std::memory_order_acquire); });
     }
 }
 
@@ -87,18 +98,23 @@ bool isReady()
 void whenReady(QObject *context, std::function<void()> ready)
 {
     begin();
-    if (isReady()) {
+    auto &s = state();
+    if (s.ready.load(std::memory_order_acquire)) {
         ready();
         return;
     }
-    // The watcher belongs to the context, so its destruction disconnects
-    // the pending notification.
-    auto *watcher = new QFutureWatcher<void>(context);
-    QObject::connect(watcher, &QFutureWatcherBase::finished, context, [watcher, ready = std::move(ready)] {
-        watcher->deleteLater();
-        ready();
-    });
-    watcher->setFuture(state().future);
+    if (!context) {
+        return;
+    }
+    auto guard = muzaiten::native_qt::makeTargetGuard(context);
+    {
+        std::scoped_lock lock(s.mutex);
+        if (!s.ready.load(std::memory_order_acquire)) {
+            s.waiters.push_back(Waiter{std::move(guard), std::move(ready)});
+            return;
+        }
+    }
+    ready();
 }
 
 } // namespace GStreamerInit

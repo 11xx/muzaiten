@@ -8,6 +8,8 @@
 #include <QJsonObject>
 #include <QTimer>
 
+#include <memory>
+
 class QSocketNotifier;
 
 // Runtime-thread owner for the explicitly selected installation's recovery job.
@@ -40,6 +42,7 @@ private slots:
     void prepareForSleep(bool sleeping);
 
 private:
+    struct SleepMonitor;
     using Cut = muzaiten::domain::PairedCut;
     void observe(const Cut &cut);
     void watchDestination();
@@ -80,4 +83,5 @@ private:
     std::map<std::filesystem::path, std::optional<ScanReadWitness>> m_fileVersions;
     int m_mounts = -1;
     QSocketNotifier *m_mountWatch = nullptr;
+    std::unique_ptr<SleepMonitor> m_sleepMonitor;
 };
