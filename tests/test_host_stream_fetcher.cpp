@@ -1392,8 +1392,8 @@ private slots:
     {
         const QByteArray wav = makeToneWavBytes(520.0, 30000); // 480,044 bytes (16 KB/s)
 
-        // A. Healthy server fills past the 10 s high watermark and fills Qt's 64 KiB
-        // reply read buffer: intentional backpressure must NOT be reported as a stall.
+        // A. Healthy server fills past the 10 s high watermark and fills the 64 KiB
+        // worker read buffer: intentional backpressure must NOT be reported as a stall.
         {
             QTcpServer server;
             QVERIFY(server.listen(QHostAddress::LocalHost));
@@ -1406,7 +1406,7 @@ private slots:
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     socket->readAll();
                     // Send 18 s (288 KB): fills the 10 s high watermark (160 KB) plus > 64 KiB
-                    // into QNetworkReply's read buffer, keeping the socket healthy and open.
+                    // into the worker read buffer, keeping the socket healthy and open.
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
                                   + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n"
                                   + wav.left(288044));
@@ -1434,7 +1434,7 @@ private slots:
             backend.stop();
         }
 
-        // B. Silent hold right after filling the 10 s high watermark (Qt's 64 KiB reply
+        // B. Silent hold right after filling the 10 s high watermark (the 64 KiB worker
         // buffer is not full): stall surfaces promptly while paused at high watermark.
         {
             QTcpServer server;
@@ -1486,7 +1486,7 @@ private slots:
         }
 
         // C. Premature socket close while paused at high watermark (even with > 64 KiB
-        // sitting unread in QNetworkReply): dead continuation surfaces immediately as terminal.
+        // sitting unread in the worker buffer): dead continuation surfaces immediately as terminal.
         {
             QTcpServer server;
             QVERIFY(server.listen(QHostAddress::LocalHost));

@@ -7,11 +7,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLoggingCategory>
-#include <QNetworkReply>
-#include <QNetworkRequest>
-#include <QUrl>
+#include <QMetaObject>
 
 #include <algorithm>
+#include <chrono>
 
 Q_LOGGING_CATEGORY(listenBrainzLog, "muzaiten.listenbrainz")
 
@@ -56,7 +55,6 @@ void addArrayIfPresent(QJsonObject &object, const QString &key, const QString &v
 ListenBrainzScrobbler::ListenBrainzScrobbler(QObject *parent)
     : QObject(parent)
 {
-    m_network = new QNetworkAccessManager(this);
     m_retryTimer = new QTimer(this);
     m_pendingAckRetryTimer = new QTimer(this);
     m_trackStartPlayingNowTimer = new QTimer(this);
@@ -70,6 +68,7 @@ ListenBrainzScrobbler::ListenBrainzScrobbler(QObject *parent)
 
 ListenBrainzScrobbler::~ListenBrainzScrobbler()
 {
+    m_http.shutdown();
     if (m_inFlightListen && m_inFlightListen->completed.has_value()
         && !m_inFlightListen->ackPersisted) {
         (void)persistPendingAck(m_inFlightListen->route, m_inFlightListen->queueEpoch,
@@ -140,7 +139,7 @@ PendingAckWriteResult ListenBrainzScrobbler::persistPendingAck(const RouteKey &r
                                                                const ScrobbleQueueEpoch &queueEpoch,
                                                                const CompletedListenOutcome &outcome)
 {
-    const bool ok = outcome.networkError == QNetworkReply::NoError
+    const bool ok = outcome.transportOk
         && outcome.status >= 200 && outcome.status < 300;
     if (!ok || !route.isValid()) {
         return PendingAckWriteResult::Saved;
@@ -278,7 +277,7 @@ bool ListenBrainzScrobbler::settlePersistedAck()
                 retained->queueEpoch = ack.queueEpoch;
                 CompletedListenOutcome partial;
                 partial.status = 200;
-                partial.networkError = QNetworkReply::NoError;
+                partial.transportOk = true;
                 partial.submittedIds = ack.acceptedIds;
                 partial.settledCount = ack.settledAcceptedCount;
                 retained->completed = std::move(partial);
@@ -329,7 +328,7 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
         || confirmedMissingCredentials;
 
     if (m_inFlightListen) {
-        if (!m_inFlightListen->reply && !m_inFlightListen->completed.has_value()) {
+        if (m_inFlightListen->requestId == 0 && !m_inFlightListen->completed.has_value()) {
             m_pendingAckRetryTimer->stop();
             m_inFlightListen.reset();
         } else if (preserveSameRouteInFlight && activeConfig && m_inFlightListen->route == newRoute) {
@@ -370,7 +369,7 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
     if (activeConfig) {
         m_hasHadActiveRoute = true;
     }
-    m_listenSubmissionInFlight = (m_inFlightListen && m_inFlightListen->reply != nullptr);
+    m_listenSubmissionInFlight = (m_inFlightListen && m_inFlightListen->requestId != 0);
 
     if (!canUpload()) {
         m_retryTimer->stop();
@@ -466,7 +465,7 @@ void ListenBrainzScrobbler::resendNowPlaying()
 void ListenBrainzScrobbler::uploadBacklog()
 {
     if (!canUpload() || m_listenSubmissionInFlight
-        || (m_inFlightListen && m_inFlightListen->reply)) {
+        || (m_inFlightListen && m_inFlightListen->requestId != 0)) {
         return;
     }
     if (m_inFlightListen && m_inFlightListen->completed.has_value()) {
@@ -558,26 +557,41 @@ void ListenBrainzScrobbler::validateToken(const QString &destinationId, quint64 
                                           const QString &token, ScrobblePermit permit)
 {
     if (!scrobbleCurrent(permit)) return;
-    QNetworkRequest request{QUrl(ListenBrainzUrl::validateTokenUrl(apiRoot))};
-    request.setTransferTimeout(30000);
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
-    request.setRawHeader("Accept", "application/json");
-    request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(token.trimmed()).toUtf8());
+    muzaiten::native::HttpRequest request;
+    request.method = "GET";
+    request.url = ListenBrainzUrl::validateTokenUrl(apiRoot).toStdString();
+    request.timeout = std::chrono::milliseconds(30000);
+    request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
+    request.headers.push_back({"Accept", "application/json"});
+    request.headers.push_back({"Authorization", "Token " + token.trimmed().toStdString()});
+    request.beforeStart = [permit]() { return scrobbleCurrent(permit); };
 
-    QNetworkReply *reply = nullptr;
+    muzaiten::native::HttpClient::RequestId httpReqId = 0;
     scrobbleDispatchIfCurrent(permit, [&] {
-        reply = m_network->get(request);
+        httpReqId = m_http.send(
+            std::move(request),
+            [this, destinationId, requestId, permit, token](muzaiten::native::HttpResponse resp) {
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, resp = std::move(resp), destinationId, requestId, permit, token]() {
+                        if (!scrobbleCurrent(permit)) return;
+                        const int status = resp.statusCode;
+                        const QByteArray rawBody = resp.body.empty()
+                            ? QByteArray()
+                            : QByteArray(reinterpret_cast<const char *>(resp.body.data()),
+                                         static_cast<qsizetype>(resp.body.size()));
+                        const QJsonObject body = QJsonDocument::fromJson(rawBody).object();
+                        const QString errCode = resp.timedOut
+                            ? QStringLiteral("timeout")
+                            : QString::number(resp.curlErrorCode);
+                        auto result = testResult(status, errCode, body);
+                        if (result.userName.contains(token)) result.userName.clear();
+                        emit tokenValidated(destinationId, requestId, result);
+                    },
+                    Qt::QueuedConnection);
+            });
     });
-    if (reply == nullptr) return;
-    connect(reply, &QNetworkReply::finished, this, [this, reply, destinationId, requestId, permit, token]() {
-        if (!scrobbleCurrent(permit)) { reply->deleteLater(); return; }
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const QJsonObject body = QJsonDocument::fromJson(reply->isOpen() ? reply->readAll() : QByteArray()).object();
-        auto result = testResult(status, QString::number(static_cast<int>(reply->error())), body);
-        if (result.userName.contains(token)) result.userName.clear();
-        emit tokenValidated(destinationId, requestId, result);
-        reply->deleteLater();
-    });
+    if (httpReqId == 0) return;
 }
 
 ScrobbleTestResult ListenBrainzScrobbler::testResult(int status, const QString &errorString, const QJsonObject &body)
@@ -658,19 +672,28 @@ void ListenBrainzScrobbler::submitPendingTrackStartPlayingNow()
 bool ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds,
                                           ScrobbleQueueEpoch submittedEpoch)
 {
-    QNetworkRequest request{QUrl(ListenBrainzUrl::submitListensUrl(m_apiRoot))};
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    request.setTransferTimeout(30000);
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
-    request.setRawHeader("Accept", "application/json");
-    request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(m_token).toUtf8());
     const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+
+    muzaiten::native::HttpRequest request;
+    request.method = "POST";
+    request.url = ListenBrainzUrl::submitListensUrl(m_apiRoot).toStdString();
+    request.timeout = std::chrono::milliseconds(30000);
+    request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
+    request.headers.push_back({"Content-Type", "application/json"});
+    request.headers.push_back({"Accept", "application/json"});
+    request.headers.push_back({"Authorization", "Token " + m_token.toStdString()});
+    if (!body.isEmpty()) {
+        const auto *bytes = reinterpret_cast<const uint8_t *>(body.constData());
+        request.body.assign(bytes, bytes + body.size());
+    }
 
     // Linearize permit revocation against HTTP dispatch so no POST can begin
     // after the issuing thread revokes the upload permit.
     const ScrobblePermit permit = m_sessionPermit;
+    request.beforeStart = [permit]() { return scrobbleCurrent(permit); };
+
     std::shared_ptr<InFlightListen> inFlight;
-    QNetworkReply *reply = nullptr;
+    muzaiten::native::HttpClient::RequestId httpReqId = 0;
     bool dispatched = false;
     scrobbleDispatchIfCurrent(permit, [&] {
         if (!canUpload()) {
@@ -685,46 +708,61 @@ bool ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, Submission
             inFlight->submittedIds = submittedIds;
             m_inFlightListen = inFlight;
         }
-        reply = m_network->post(request, body);
-        if (inFlight) {
-            inFlight->reply = reply;
-        }
-        dispatched = true;
-    });
-    if (!dispatched || reply == nullptr) {
-        return false;
-    }
-    connect(reply, &QNetworkReply::finished, this, [this, reply, kind, submittedIds, permit, inFlight]() {
-        if (kind == SubmissionKind::Listen) {
-            if (!inFlight || m_inFlightListen != inFlight || inFlight->reply != reply) {
-                reply->deleteLater();
-                return;
-            }
-            inFlight->reply = nullptr;
-            CompletedListenOutcome outcome;
-            outcome.submittedIds = inFlight->submittedIds;
-            outcome.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            outcome.networkError = reply->error();
-            bool parsedResetIn = false;
-            const qint64 resetInSecs = reply->rawHeader("X-RateLimit-Reset-In").toLongLong(&parsedResetIn);
-            if (parsedResetIn && resetInSecs > 0) {
-                outcome.hasRateLimitResetIn = true;
-                outcome.rateLimitResetInSecs = resetInSecs;
-            }
-            reply->deleteLater();
-            m_listenSubmissionInFlight = false;
-            inFlight->completed = std::move(outcome);
-            if (canUpload() && scrobbleCurrent(inFlight->permit) && currentRoute() == inFlight->route) {
-                settleCompletedListen();
-            } else {
-                retainUnpersistedAck(inFlight);
+        httpReqId = m_http.send(
+            std::move(request),
+            [this, kind, submittedIds, permit, inFlight](muzaiten::native::HttpResponse resp) {
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, resp = std::move(resp), kind, submittedIds, permit, inFlight]() {
+                        if (kind == SubmissionKind::Listen) {
+                            if (!inFlight || m_inFlightListen != inFlight || inFlight->requestId == 0) {
+                                return;
+                            }
+                            inFlight->requestId = 0;
+                            CompletedListenOutcome outcome;
+                            outcome.submittedIds = inFlight->submittedIds;
+                            outcome.status = resp.statusCode;
+                            outcome.transportOk = resp.transportOk();
+                            outcome.transportErrorCode = resp.curlErrorCode;
+                            if (const auto resetHeader = resp.header("X-RateLimit-Reset-In")) {
+                                bool parsedResetIn = false;
+                                const qint64 resetInSecs = QString::fromLatin1(
+                                    resetHeader->data(), static_cast<qsizetype>(resetHeader->size()))
+                                    .trimmed().toLongLong(&parsedResetIn);
+                                if (parsedResetIn && resetInSecs > 0) {
+                                    outcome.hasRateLimitResetIn = true;
+                                    outcome.rateLimitResetInSecs = resetInSecs;
+                                }
+                            }
+                            m_listenSubmissionInFlight = false;
+                            inFlight->completed = std::move(outcome);
+                            if (canUpload() && scrobbleCurrent(inFlight->permit) && currentRoute() == inFlight->route) {
+                                settleCompletedListen();
+                            } else {
+                                retainUnpersistedAck(inFlight);
+                            }
+                            return;
+                        }
+                        if (!scrobbleCurrent(permit) || !canUpload()) return;
+                        handleSubmissionFinished(resp, kind, submittedIds);
+                    },
+                    Qt::QueuedConnection);
+            });
+        if (httpReqId == 0) {
+            if (inFlight) {
+                m_listenSubmissionInFlight = false;
+                if (m_inFlightListen == inFlight) {
+                    m_inFlightListen.reset();
+                }
             }
             return;
         }
-        if (!scrobbleCurrent(permit) || !canUpload()) { reply->deleteLater(); return; }
-        handleSubmissionFinished(reply, kind, submittedIds);
+        if (inFlight) {
+            inFlight->requestId = httpReqId;
+        }
+        dispatched = true;
     });
-    return true;
+    return dispatched;
 }
 
 QJsonObject ListenBrainzScrobbler::listenObject(const Track &track, qint64 listenedAt) const
@@ -794,8 +832,10 @@ void ListenBrainzScrobbler::settleCompletedListen()
     }
     auto &outcome = *inFlight->completed;
     const int status = outcome.status;
-    const QString errorString = QString::number(static_cast<int>(outcome.networkError));
-    const bool ok = outcome.networkError == QNetworkReply::NoError && status >= 200 && status < 300;
+    const QString errorString = outcome.transportOk
+        ? QStringLiteral("0")
+        : QString::number(outcome.transportErrorCode);
+    const bool ok = outcome.transportOk && status >= 200 && status < 300;
     if (!ok) {
         const bool hasRateLimitResetIn = outcome.hasRateLimitResetIn;
         const qint64 rateLimitResetInSecs = outcome.rateLimitResetInSecs;
@@ -896,19 +936,21 @@ void ListenBrainzScrobbler::settleCompletedListen()
     }
 }
 
-void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, SubmissionKind kind, QStringList submittedIds)
+void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::HttpResponse &response,
+                                                     SubmissionKind kind, QStringList submittedIds)
 {
-    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QString errorString = QString::number(static_cast<int>(reply->error()));
+    const int status = response.statusCode;
+    const QString errorString = response.timedOut
+        ? QStringLiteral("timeout")
+        : QString::number(response.curlErrorCode);
     if (kind == SubmissionKind::Listen) {
         m_listenSubmissionInFlight = false;
     }
-    const bool ok = reply->error() == QNetworkReply::NoError && status >= 200 && status < 300;
+    const bool ok = response.transportOk() && status >= 200 && status < 300;
     if (!ok) {
         const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
         const QString message = QStringLiteral("%1 submission failed (%2): %3").arg(m_displayName, statusText, errorString);
         qCWarning(listenBrainzLog) << message;
-        reply->deleteLater();
         if (status == 401 || status == 403) {
             disableScrobbling(QStringLiteral("%1 rejected its token. Scrobbling to it has been disabled.").arg(m_displayName));
             return;
@@ -917,7 +959,12 @@ void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, Submi
             // Rate limited: back off for the window the server reports
             // (X-RateLimit-Reset-In, seconds) and don't count it as a failure.
             bool parsedResetIn = false;
-            const qint64 resetInSecs = reply->rawHeader("X-RateLimit-Reset-In").toLongLong(&parsedResetIn);
+            qint64 resetInSecs = 0;
+            if (const auto resetHeader = response.header("X-RateLimit-Reset-In")) {
+                resetInSecs = QString::fromLatin1(
+                    resetHeader->data(), static_cast<qsizetype>(resetHeader->size()))
+                    .trimmed().toLongLong(&parsedResetIn);
+            }
             m_retryTimer->start(parsedResetIn && resetInSecs > 0
                 ? static_cast<int>((std::min<qint64>(resetInSecs, 86400) + 1) * 1000) : 60000);
             return;
@@ -925,7 +972,7 @@ void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, Submi
         emit submissionFailed(m_destinationId, message);
         // Only real listen submissions count toward permanent disablement.
         // 'playing now' updates are best-effort (a transient 429/500 on a
-        // throttled ping must never disable scrobbling) — this mirrors
+        // throttled ping must never disable scrobbling): this mirrors
         // LastFmScrobbler, where only scrobble failures touch the counter.
         //
         // A submission that never reached the service does not count either.
@@ -951,7 +998,6 @@ void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, Submi
         int settledCount = 0;
         if (m_history.settleDelivered(m_destinationId, submittedIds, &settledCount) == DeliverySettlement::Failed) {
             emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
-            reply->deleteLater();
             return;
         }
         if (settledCount > 0) {
@@ -960,8 +1006,6 @@ void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, Submi
         // Keep draining until the backlog is empty.
         uploadBacklog();
     }
-
-    reply->deleteLater();
 }
 
 void ListenBrainzScrobbler::disableScrobbling(const QString &message)

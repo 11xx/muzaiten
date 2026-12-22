@@ -43,6 +43,15 @@ struct HttpRequest {
     std::string userAgent;
     // Maximum response body size for buffered send(). 0 disables the limit.
     size_t maxResponseBytes = 16 * 1024 * 1024;
+    // Preferred libcurl receive buffer size in bytes (0 = libcurl default).
+    size_t readBufferSize = 0;
+    // When true, disables proxy env vars (http_proxy/https_proxy/ALL_PROXY).
+    bool bypassProxy = false;
+    // When true, forces HTTP/1.1 instead of negotiating HTTP/2.
+    bool http1Only = false;
+    // Optional gate checked on the EventLoop thread immediately before opening
+    // the transfer. Returning false aborts with cancelled=true.
+    std::function<bool()> beforeStart;
 };
 
 struct HttpResponse {
@@ -51,6 +60,7 @@ struct HttpResponse {
     std::vector<HttpHeader> headers;
     std::vector<uint8_t> body;
     std::string error;
+    int curlErrorCode = 0;
     bool cancelled = false;
     bool timedOut = false;
 
@@ -105,8 +115,19 @@ public:
         ChunkCallback onChunk,
         CompleteCallback onComplete);
 
+    struct PausedPeerStatus {
+        bool paused = false;
+        bool peerClosed = false;
+        int64_t unreadKernelBytes = -1;
+    };
+
     // Resumes a paused streaming request. Safe to call from any thread.
     void resume(RequestId id);
+
+    // Must be called on the EventLoop thread. Inspects the active socket of a
+    // paused streaming transfer to detect peer half-close/reset and unread
+    // bytes still sitting in the kernel receive buffer.
+    [[nodiscard]] PausedPeerStatus inspectPausedPeer(RequestId id) const noexcept;
 
     // Cancels an in-flight request and delivers onComplete with cancelled=true.
     // Safe to call from any thread, including from inside stream callbacks.
@@ -118,6 +139,10 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Case-insensitive ASCII lookup for a header in a header list.
+[[nodiscard]] std::optional<std::string_view> findHttpHeader(
+    const std::vector<HttpHeader> &headers, std::string_view name) noexcept;
 
 // Redacts URL userinfo credentials and sensitive query parameter values
 // (api_key, sk, token, sig, key, auth, password, secret, and common variants).

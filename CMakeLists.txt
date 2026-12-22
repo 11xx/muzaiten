@@ -804,6 +804,7 @@ target_compile_definitions(muzaiten_helper_paths PRIVATE
 muzaiten_require_qt_free(muzaiten_helper_paths "")
 
 add_library(muzaiten_native STATIC
+    src/native/BackgroundHttpClient.cpp
     src/native/Crypto.cpp
     src/native/EventLoop.cpp
     src/native/Fs.cpp
@@ -886,7 +887,7 @@ target_link_libraries(muzaiten_audio_fingerprint PUBLIC Qt6::Core PRIVATE PkgCon
 add_library(muzaiten_authority STATIC src/authority/AuthorityClient.cpp)
 muzaiten_configure_library(muzaiten_authority)
 muzaiten_use_qt_pch(muzaiten_authority)
-target_link_libraries(muzaiten_authority PUBLIC muzaiten_domain muzaiten_audio_fingerprint Qt6::Core Qt6::Network PRIVATE muzaiten_version PkgConfig::GLIB)
+target_link_libraries(muzaiten_authority PUBLIC muzaiten_domain muzaiten_audio_fingerprint Qt6::Core PRIVATE muzaiten_native muzaiten_version PkgConfig::GLIB)
 
 add_library(muzaiten_reco STATIC ${MUZAITEN_RECO_SOURCES})
 muzaiten_configure_library(muzaiten_reco)
@@ -898,7 +899,7 @@ set_target_properties(muzaiten_scrobble PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_scrobble)
 muzaiten_use_qt_pch(muzaiten_scrobble)
 target_link_libraries(muzaiten_scrobble
-    PUBLIC muzaiten_core muzaiten_native Qt6::Core Qt6::Network
+    PUBLIC muzaiten_core muzaiten_native Qt6::Core
     PRIVATE muzaiten_version muzaiten_sql muzaiten_musicdata)
 
 add_library(muzaiten_playlist STATIC ${MUZAITEN_PLAYLIST_SOURCES})

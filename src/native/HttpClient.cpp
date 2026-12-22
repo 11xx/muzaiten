@@ -13,7 +13,9 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include <poll.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 
 namespace muzaiten::native {
 
@@ -155,7 +157,8 @@ bool isSensitiveQueryKey(std::string_view key) noexcept
 
 } // namespace
 
-std::optional<std::string_view> HttpResponse::header(std::string_view name) const noexcept
+std::optional<std::string_view> findHttpHeader(
+    const std::vector<HttpHeader> &headers, std::string_view name) noexcept
 {
     for (const auto &h : headers) {
         if (iequalsAscii(h.name, name)) {
@@ -163,6 +166,11 @@ std::optional<std::string_view> HttpResponse::header(std::string_view name) cons
         }
     }
     return std::nullopt;
+}
+
+std::optional<std::string_view> HttpResponse::header(std::string_view name) const noexcept
+{
+    return findHttpHeader(headers, name);
 }
 
 std::string redactUrl(std::string_view url)
@@ -361,6 +369,17 @@ struct HttpClient::Impl {
         if (!tr.request.userAgent.empty()) {
             ::curl_easy_setopt(eh, CURLOPT_USERAGENT, tr.request.userAgent.c_str());
         }
+        if (tr.request.bypassProxy) {
+            ::curl_easy_setopt(eh, CURLOPT_PROXY, "");
+        }
+        if (tr.request.http1Only) {
+            ::curl_easy_setopt(eh, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+        }
+        if (tr.request.readBufferSize > 0) {
+            const long clamped = static_cast<long>(std::clamp<size_t>(
+                tr.request.readBufferSize, 1024, CURL_MAX_READ_SIZE));
+            ::curl_easy_setopt(eh, CURLOPT_BUFFERSIZE, clamped);
+        }
 
         if (iequalsAscii(tr.currentMethod, "HEAD")) {
             ::curl_easy_setopt(eh, CURLOPT_NOBODY, 1L);
@@ -451,7 +470,8 @@ struct HttpClient::Impl {
     void startTransferOnLoop(std::unique_ptr<Transfer> tr)
     {
         const RequestId id = tr->id;
-        if (earlyCancelled_.erase(id) > 0) {
+        if (earlyCancelled_.erase(id) > 0
+            || (tr->request.beforeStart && !tr->request.beforeStart())) {
             HttpResponse resp;
             resp.effectiveUrl = tr->currentUrl;
             resp.cancelled = true;
@@ -610,6 +630,7 @@ struct HttpClient::Impl {
                 resp.statusCode = tr->statusCode;
                 resp.effectiveUrl = tr->currentUrl;
                 resp.headers = std::move(tr->responseHeaders);
+                resp.curlErrorCode = static_cast<int>(result);
                 resp.timedOut = (result == CURLE_OPERATION_TIMEDOUT);
                 if (tr->errorBuf[0] != '\0') {
                     resp.error = tr->errorBuf;
@@ -991,6 +1012,39 @@ void HttpClient::resume(RequestId id)
             impl_->resumeOnLoop(id);
         });
     }
+}
+
+HttpClient::PausedPeerStatus HttpClient::inspectPausedPeer(RequestId id) const noexcept
+{
+    PausedPeerStatus status;
+    auto it = impl_->transfers_.find(id);
+    if (it == impl_->transfers_.end()) {
+        return status;
+    }
+    const auto &tr = *it->second;
+    if (!tr.paused || tr.cancelled || tr.easy == nullptr) {
+        return status;
+    }
+    status.paused = true;
+
+    curl_socket_t sockfd = CURL_SOCKET_BAD;
+    if (::curl_easy_getinfo(tr.easy, CURLINFO_ACTIVESOCKET, &sockfd) != CURLE_OK
+        || sockfd == CURL_SOCKET_BAD) {
+        return status;
+    }
+
+    pollfd pfd{};
+    pfd.fd = static_cast<int>(sockfd);
+    pfd.events = POLLRDHUP | POLLERR | POLLHUP;
+    const int rc = ::poll(&pfd, 1, 0);
+    if (rc > 0 && (pfd.revents & (POLLRDHUP | POLLERR | POLLHUP)) != 0) {
+        status.peerClosed = true;
+        int unread = 0;
+        if (::ioctl(static_cast<int>(sockfd), FIONREAD, &unread) == 0 && unread >= 0) {
+            status.unreadKernelBytes = static_cast<int64_t>(unread);
+        }
+    }
+    return status;
 }
 
 void HttpClient::cancel(RequestId id)

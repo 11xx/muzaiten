@@ -6,15 +6,14 @@
 
 #include <QDateTime>
 #include <QLoggingCategory>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
-#include <QNetworkRequest>
+#include <QMetaObject>
 #include <QSet>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
 
 #include <algorithm>
+#include <chrono>
 
 Q_LOGGING_CATEGORY(scrobbleBackfillLog, "muzaiten.backfill")
 
@@ -53,7 +52,6 @@ bool ScrobbleBackfill::clearCompletedMarker(ListenHistoryStore &history, const Q
 ScrobbleBackfill::ScrobbleBackfill(QObject *parent)
     : QObject(parent)
 {
-    m_network = new QNetworkAccessManager(this);
     m_timer = new QTimer(this);
     m_timer->setSingleShot(true);
     connect(m_timer, &QTimer::timeout, this, [this]() {
@@ -68,7 +66,10 @@ ScrobbleBackfill::ScrobbleBackfill(QObject *parent)
     });
 }
 
-ScrobbleBackfill::~ScrobbleBackfill() = default;
+ScrobbleBackfill::~ScrobbleBackfill()
+{
+    m_http.shutdown();
+}
 
 QString ScrobbleBackfill::foldedArtistTitleKey(const QString &artist, const QString &title)
 {
@@ -147,7 +148,7 @@ void ScrobbleBackfill::endJob()
     m_timer->stop();
     m_job = Job::None;
     m_aborting = false;
-    m_reply = nullptr;
+    m_inFlightRequest = 0;
     m_history.reset();
     m_delivery.reset();
     m_index = LibraryIndex();
@@ -190,22 +191,49 @@ int ScrobbleBackfill::retryDelayMs(int attempt)
     return 5 * 60 * 1000;
 }
 
-int ScrobbleBackfill::rateLimitDelayMs(QNetworkReply *reply) const
+int ScrobbleBackfill::rateLimitDelayMs(const muzaiten::native::HttpResponse &response) const
 {
     int delay = kMinRequestGapMs;
-    if (reply != nullptr) {
-        bool haveRemaining = false;
-        const int remaining = reply->rawHeader("X-RateLimit-Remaining").toInt(&haveRemaining);
-        bool haveReset = false;
-        const qint64 resetIn = reply->rawHeader("X-RateLimit-Reset-In").toLongLong(&haveReset);
-        // Out of budget for this window: wait the clamped reset interval.
-        if (haveRemaining && remaining <= 0 && haveReset && resetIn > 0) {
-            constexpr qint64 kMaxResetSecs = 86400;
-            const qint64 clampedSecs = std::min(resetIn, kMaxResetSecs);
-            delay = std::max(delay, static_cast<int>((clampedSecs + 1) * 1000));
-        }
+    bool haveRemaining = false;
+    int remaining = 0;
+    if (const auto remHeader = response.header("X-RateLimit-Remaining")) {
+        remaining = QString::fromLatin1(
+            remHeader->data(), static_cast<qsizetype>(remHeader->size())).trimmed().toInt(&haveRemaining);
+    }
+    bool haveReset = false;
+    qint64 resetIn = 0;
+    if (const auto resetHeader = response.header("X-RateLimit-Reset-In")) {
+        resetIn = QString::fromLatin1(
+            resetHeader->data(), static_cast<qsizetype>(resetHeader->size())).trimmed().toLongLong(&haveReset);
+    }
+    // Out of budget for this window: wait the clamped reset interval.
+    if (haveRemaining && remaining <= 0 && haveReset && resetIn > 0) {
+        constexpr qint64 kMaxResetSecs = 86400;
+        const qint64 clampedSecs = std::min(resetIn, kMaxResetSecs);
+        delay = std::max(delay, static_cast<int>((clampedSecs + 1) * 1000));
     }
     return delay;
+}
+
+void ScrobbleBackfill::sendGet(muzaiten::native::HttpRequest request,
+                               std::function<void(const muzaiten::native::HttpResponse &)> handler)
+{
+    const quint64 jobId = m_jobId;
+    m_inFlightRequest = m_http.send(
+        std::move(request),
+        [this, jobId, handler = std::move(handler)](muzaiten::native::HttpResponse resp) mutable {
+            QMetaObject::invokeMethod(
+                this,
+                [this, jobId, resp = std::move(resp), handler = std::move(handler)]() {
+                    if (jobId != m_jobId || m_inFlightRequest == 0) return;
+                    m_inFlightRequest = 0;
+                    handler(resp);
+                },
+                Qt::QueuedConnection);
+        });
+    if (m_inFlightRequest == 0) {
+        finishFailed(QStringLiteral("aborted"));
+    }
 }
 
 void ScrobbleBackfill::abort()
@@ -215,8 +243,8 @@ void ScrobbleBackfill::abort()
     }
     m_aborting = true;
     m_timer->stop();
-    if (m_reply != nullptr) {
-        m_reply->abort();   // triggers the finished handler, which sees m_aborting
+    if (m_inFlightRequest != 0) {
+        m_http.cancel(m_inFlightRequest);
         return;
     }
     finishFailed(QStringLiteral("aborted"));
@@ -257,19 +285,22 @@ void ScrobbleBackfill::startListenBrainzImport(const QString &token, const Store
 
 void ScrobbleBackfill::validateListenBrainzToken()
 {
-    QNetworkRequest request{QUrl(m_listenBrainzEndpoint + QStringLiteral("/validate-token"))};
-    request.setTransferTimeout(30000);
-    request.setRawHeader("Accept", "application/json");
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
-    request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(m_token).toUtf8());
+    muzaiten::native::HttpRequest request;
+    request.method = "GET";
+    request.url = QUrl(m_listenBrainzEndpoint + QStringLiteral("/validate-token")).toEncoded().toStdString();
+    request.timeout = std::chrono::milliseconds(30000);
+    request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
+    request.headers.push_back({"Accept", "application/json"});
+    request.headers.push_back({"Authorization", "Token " + m_token.toStdString()});
+    const ScrobblePermit permit = m_permit;
+    request.beforeStart = [permit]() { return scrobbleCurrent(permit); };
 
-    m_reply = m_network->get(request);
-    connect(m_reply, &QNetworkReply::finished, this, [this]() {
-        QNetworkReply *reply = m_reply;
-        m_reply = nullptr;
-        const bool networkOk = reply->error() == QNetworkReply::NoError;
-        const QByteArray body = (networkOk && reply->isOpen()) ? reply->readAll() : QByteArray();
-        reply->deleteLater();
+    sendGet(std::move(request), [this](const muzaiten::native::HttpResponse &resp) {
+        const bool networkOk = resp.ok();
+        const QByteArray body = (networkOk && !resp.body.empty())
+            ? QByteArray(reinterpret_cast<const char *>(resp.body.data()),
+                         static_cast<qsizetype>(resp.body.size()))
+            : QByteArray();
         if (m_aborting || !scrobbleCurrent(m_permit)) {
             finishFailed(QStringLiteral("aborted"));
             return;
@@ -304,26 +335,30 @@ void ScrobbleBackfill::validateListenBrainzToken()
 
 void ScrobbleBackfill::requestListenBrainzListenCount()
 {
-    QNetworkRequest request(
-        QUrl((m_listenBrainzEndpoint + QStringLiteral("/user/%1/listen-count")).arg(QString::fromLatin1(QUrl::toPercentEncoding(m_username)))));
-    request.setTransferTimeout(30000);
-    request.setRawHeader("Accept", "application/json");
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
-    request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(m_token).toUtf8());
+    muzaiten::native::HttpRequest request;
+    request.method = "GET";
+    request.url = QUrl((m_listenBrainzEndpoint + QStringLiteral("/user/%1/listen-count"))
+                           .arg(QString::fromLatin1(QUrl::toPercentEncoding(m_username))))
+                      .toEncoded().toStdString();
+    request.timeout = std::chrono::milliseconds(30000);
+    request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
+    request.headers.push_back({"Accept", "application/json"});
+    request.headers.push_back({"Authorization", "Token " + m_token.toStdString()});
+    const ScrobblePermit permit = m_permit;
+    request.beforeStart = [permit]() { return scrobbleCurrent(permit); };
 
-    m_reply = m_network->get(request);
-    connect(m_reply, &QNetworkReply::finished, this, [this]() {
-        QNetworkReply *reply = m_reply;
-        m_reply = nullptr;
-        const bool networkOk = reply->error() == QNetworkReply::NoError;
-        const QByteArray body = (networkOk && reply->isOpen()) ? reply->readAll() : QByteArray();
-        reply->deleteLater();
+    sendGet(std::move(request), [this](const muzaiten::native::HttpResponse &resp) {
+        const bool networkOk = resp.ok();
+        const QByteArray body = (networkOk && !resp.body.empty())
+            ? QByteArray(reinterpret_cast<const char *>(resp.body.data()),
+                         static_cast<qsizetype>(resp.body.size()))
+            : QByteArray();
         if (m_aborting || !scrobbleCurrent(m_permit)) {
             finishFailed(QStringLiteral("aborted"));
             return;
         }
         // Non-fatal: a failed/malformed count just leaves the total unknown
-        // (0) and the import proceeds — it's a display nicety, not a
+        // (0) and the import proceeds; it is a display nicety, not a
         // correctness requirement.
         if (networkOk) {
             const BackfillParse::ListenCount count = BackfillParse::parseListenCount(body);
@@ -349,30 +384,35 @@ void ScrobbleBackfill::requestListenBrainzPage()
     }
     url.setQuery(query);
 
-    QNetworkRequest request(url);
+    muzaiten::native::HttpRequest request;
+    request.method = "GET";
+    request.url = url.toEncoded().toStdString();
     // Deep max_ts pagination is slow on ListenBrainz's side for old history;
     // a 30 s ceiling produced spurious timeouts partway through large imports.
-    request.setTransferTimeout(60000);
-    request.setRawHeader("Accept", "application/json");
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
-    request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(m_token).toUtf8());
+    request.timeout = std::chrono::milliseconds(60000);
+    request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
+    request.headers.push_back({"Accept", "application/json"});
+    request.headers.push_back({"Authorization", "Token " + m_token.toStdString()});
+    const ScrobblePermit permit = m_permit;
+    request.beforeStart = [permit]() { return scrobbleCurrent(permit); };
 
-    m_reply = m_network->get(request);
-    connect(m_reply, &QNetworkReply::finished, this, &ScrobbleBackfill::handleListenBrainzPage);
+    sendGet(std::move(request), [this](const muzaiten::native::HttpResponse &resp) {
+        handleListenBrainzPage(resp);
+    });
 }
 
-void ScrobbleBackfill::handleListenBrainzPage()
+void ScrobbleBackfill::handleListenBrainzPage(const muzaiten::native::HttpResponse &resp)
 {
-    QNetworkReply *reply = m_reply;
-    m_reply = nullptr;
-    const bool networkOk = reply->error() == QNetworkReply::NoError;
-    // Only read a healthy reply: readAll() on a timed-out/aborted reply's
-    // already-closed socket spams "QIODevice::read: device not open".
-    const QByteArray body = (networkOk && reply->isOpen()) ? reply->readAll() : QByteArray();
-    const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QString errorText = QString::number(static_cast<int>(reply->error()));
-    const int nextDelay = rateLimitDelayMs(reply);
-    reply->deleteLater();
+    const bool networkOk = resp.ok();
+    const QByteArray body = (networkOk && !resp.body.empty())
+        ? QByteArray(reinterpret_cast<const char *>(resp.body.data()),
+                     static_cast<qsizetype>(resp.body.size()))
+        : QByteArray();
+    const int httpStatus = resp.statusCode;
+    const QString errorText = resp.timedOut
+        ? QStringLiteral("timeout")
+        : QString::number(resp.curlErrorCode);
+    const int nextDelay = rateLimitDelayMs(resp);
 
     if (m_aborting || !scrobbleCurrent(m_permit)) {
         finishFailed(QStringLiteral("aborted"));
@@ -550,28 +590,32 @@ void ScrobbleBackfill::requestLastFmPage()
     query.addQueryItem(QStringLiteral("format"), QStringLiteral("json"));
     url.setQuery(query);
 
-    QNetworkRequest request(url);
-    request.setTransferTimeout(30000);
-    request.setRawHeader("Accept", "application/json");
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
+    muzaiten::native::HttpRequest request;
+    request.method = "GET";
+    request.url = url.toEncoded().toStdString();
+    request.timeout = std::chrono::milliseconds(30000);
+    request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
+    request.headers.push_back({"Accept", "application/json"});
 
-    m_reply = m_network->get(request);
-    connect(m_reply, &QNetworkReply::finished, this, &ScrobbleBackfill::handleLastFmPage);
+    sendGet(std::move(request), [this](const muzaiten::native::HttpResponse &resp) {
+        handleLastFmPage(resp);
+    });
 }
 
-void ScrobbleBackfill::handleLastFmPage()
+void ScrobbleBackfill::handleLastFmPage(const muzaiten::native::HttpResponse &resp)
 {
-    QNetworkReply *reply = m_reply;
-    m_reply = nullptr;
-    const bool networkOk = reply->error() == QNetworkReply::NoError;
-    const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const bool networkOk = resp.ok();
+    const int httpStatus = resp.statusCode;
     // Read body on healthy replies and HTTP error responses (Last.fm sends JSON
-    // error envelopes on HTTP 4xx); avoid reading closed sockets on transport aborts.
-    const QByteArray body = ((networkOk || httpStatus >= 400) && reply->isOpen()) ? reply->readAll() : QByteArray();
-    // Never log or surface reply->errorString(): Qt embeds the full request URL
-    // containing the Last.fm api_key query parameter.
-    const QString errorText = QStringLiteral("network error %1").arg(static_cast<int>(reply->error()));
-    reply->deleteLater();
+    // error envelopes on HTTP 4xx); skip body on transport aborts.
+    const QByteArray body = (resp.transportOk() && (networkOk || httpStatus >= 400) && !resp.body.empty())
+        ? QByteArray(reinterpret_cast<const char *>(resp.body.data()),
+                     static_cast<qsizetype>(resp.body.size()))
+        : QByteArray();
+    // Never log or surface raw transport error strings or URLs containing api_key.
+    const QString errorText = resp.timedOut
+        ? QStringLiteral("network error timeout")
+        : QStringLiteral("network error %1").arg(resp.curlErrorCode);
 
     if (m_aborting) {
         finishFailed(QStringLiteral("aborted"));

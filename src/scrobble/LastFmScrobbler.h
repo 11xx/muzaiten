@@ -4,20 +4,17 @@
 #include "scrobble/ScrobbleDestination.h"
 
 #include "core/Track.h"
+#include "native/BackgroundHttpClient.h"
 #include "scrobble/LastFmApi.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
 #include <QList>
-#include <QNetworkAccessManager>
 #include <QObject>
-#include <QPointer>
 #include <QTimer>
 #include <QUrl>
 
 #include <memory>
 #include <optional>
-
-class QNetworkReply;
 
 // Uploads the shared local listen history (ListenHistoryStore) to Last.fm and
 // sends rate-limited "now playing" updates, plus the browser-token auth flow.
@@ -108,7 +105,7 @@ private:
         QString transportMessage;
     };
     struct InFlightScrobble {
-        QPointer<QNetworkReply> reply;
+        muzaiten::native::HttpClient::RequestId requestId = 0;
         ScrobblePermit permit;
         RouteKey route;
         ScrobbleQueueEpoch queueEpoch;
@@ -142,7 +139,8 @@ private:
     void submitNowPlayingForTrackStart(const Track &track);
     bool postParams(LastFmApi::Params params, RequestKind kind, const QStringList &submittedIds = {},
                     ScrobbleQueueEpoch submittedEpoch = {});
-    void handleRequestFinished(QNetworkReply *reply, RequestKind kind, const QStringList &submittedIds);
+    void handleRequestFinished(const muzaiten::native::HttpResponse &httpResponse, RequestKind kind,
+                               const QStringList &submittedIds);
     void handleAuthTokenResponse(const LastFmApi::Response &response);
     void handleAuthSessionResponse(const LastFmApi::Response &response);
     void handleNowPlayingResponse(const LastFmApi::Response &response, const QString &transportMessage);
@@ -151,7 +149,7 @@ private:
     void disableScrobbling(const QString &message);
     bool hasCredentials() const;
 
-    QNetworkAccessManager *m_network = nullptr;
+    muzaiten::native::BackgroundHttpClient m_http{"mzt-lastfm"};
     QTimer *m_retryTimer = nullptr;
     QTimer *m_pendingAckRetryTimer = nullptr;
     QTimer *m_authPollTimer = nullptr;

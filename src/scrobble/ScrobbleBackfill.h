@@ -2,6 +2,7 @@
 
 #include "app/StoreFile.h"
 
+#include "native/BackgroundHttpClient.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
@@ -14,8 +15,6 @@
 #include <functional>
 #include <variant>
 
-class QNetworkAccessManager;
-class QNetworkReply;
 class QTimer;
 
 // Stage 0b scrobbler backfill worker. Pulls the user's historical listening
@@ -24,10 +23,10 @@ class QTimer;
 // the future recommendation engine.
 //
 // Designed to live on its own worker thread (see AppCore), mirroring the
-// scrobblers: it owns its QNetworkAccessManager and creates its own
-// ListenHistoryStore from the history path handed to each start slot — the store
-// documents one-instance-per-thread. All work is driven by network replies and
-// single-shot timers; nothing blocks.
+// scrobblers: it owns its BackgroundHttpClient and creates its own
+// ListenHistoryStore from the history path handed to each start slot (the store
+// documents one-instance-per-thread). All work is driven by async HTTP
+// responses and single-shot timers; nothing blocks.
 class ScrobbleBackfill final : public QObject {
     Q_OBJECT
 
@@ -109,28 +108,30 @@ private:
     // proceeds with total 0 (unknown), it's a display nicety only.
     void requestListenBrainzListenCount();
     void requestListenBrainzPage();
-    void handleListenBrainzPage();
+    void handleListenBrainzPage(const muzaiten::native::HttpResponse &response);
     void finishListenBrainzPage(int processed, int inserted, qint64 cursor, bool full, int nextDelay);
 
     // Last.fm flow.
     void requestLastFmPage();
-    void handleLastFmPage();
+    void handleLastFmPage(const muzaiten::native::HttpResponse &response);
     void finishLastFmPage(int processed, int inserted, qint64 now);
     QString metaValue(const QString &key) const;
     bool setMetaValue(const QString &key, const QString &value);
     void finishListenBrainzImport(bool reachedKnownHistory);
     void publishPage(Observations rows, std::function<void(int)> completed);
+    void sendGet(muzaiten::native::HttpRequest request,
+                 std::function<void(const muzaiten::native::HttpResponse &)> handler);
 
     // Rate-limit gap (ms) before the next request, honoring LB response headers
-    // with a floor; the reply is read for headers before it is deleted.
-    int rateLimitDelayMs(QNetworkReply *reply) const;
+    // with a floor.
+    int rateLimitDelayMs(const muzaiten::native::HttpResponse &response) const;
     // Backoff for the Nth consecutive page failure (0-based): 10s, 60s, 5min.
     static int retryDelayMs(int attempt);
     QString sourceName() const;
 
-    QNetworkAccessManager *m_network = nullptr;
+    muzaiten::native::BackgroundHttpClient m_http{"mzt-backfill"};
     QTimer *m_timer = nullptr;                // single-shot; chains the next page
-    QNetworkReply *m_reply = nullptr;         // in-flight request, if any
+    muzaiten::native::HttpClient::RequestId m_inFlightRequest = 0;
     std::unique_ptr<ListenHistoryStore> m_history;
     std::unique_ptr<ScrobbleDeliveryStore> m_delivery;
     ScrobbleDeliveryPath m_deliveryPath;

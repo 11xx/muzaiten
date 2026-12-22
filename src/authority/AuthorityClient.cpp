@@ -3,22 +3,19 @@
 #include "core/Version.h"
 #include "features/AudioFingerprint.h"
 #include "musicdata/ReaderRules.h"
+#include "native/EventLoop.h"
+#include "native/HttpClient.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
-#include <QEventLoop>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
-#include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QThread>
-#include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
 
@@ -68,69 +65,60 @@ struct HttpResponse {
     QString networkError;
 };
 
-HttpResponse sendSyncRequest(QNetworkAccessManager &nam, const QNetworkRequest &request,
+HttpResponse sendSyncRequest(native::EventLoop &loop, native::HttpClient &client,
+    const QUrl &url, const QString &userAgent, const std::vector<native::HttpHeader> &headers,
     const QByteArray *postBody, int timeoutMs)
 {
-    constexpr qsizetype kMaxResponseBytes = 16 * 1024 * 1024;
-    HttpResponse out;
-    QNetworkReply *reply = postBody != nullptr ? nam.post(request, *postBody) : nam.get(request);
-    QEventLoop loop;
-    QTimer timer;
-    timer.setSingleShot(true);
-    bool timedOut = false;
-    bool oversized = false;
-    QObject::connect(&timer, &QTimer::timeout, &loop, [&] {
-        timedOut = true;
-        reply->abort();
+    constexpr size_t kMaxResponseBytes = 16 * 1024 * 1024;
+    native::HttpRequest req;
+    req.method = postBody != nullptr ? "POST" : "GET";
+    req.url = url.toEncoded().toStdString();
+    req.userAgent = userAgent.toStdString();
+    req.headers = headers;
+    if (postBody != nullptr && !postBody->isEmpty()) {
+        const auto *bytes = reinterpret_cast<const uint8_t *>(postBody->constData());
+        req.body.assign(bytes, bytes + postBody->size());
+    }
+    const int effectiveTimeoutMs = std::max(1000, timeoutMs);
+    req.timeout = std::chrono::milliseconds(effectiveTimeoutMs);
+    req.connectTimeout = std::min(req.timeout, std::chrono::milliseconds(10000));
+    req.redirectPolicy = native::RedirectPolicy::Safe;
+    req.maxResponseBytes = kMaxResponseBytes;
+
+    native::HttpResponse nativeResp;
+    client.send(std::move(req), [&](native::HttpResponse resp) {
+        nativeResp = std::move(resp);
         loop.quit();
     });
-    QObject::connect(reply, &QNetworkReply::readyRead, &loop, [&] {
-        if (oversized) return;
-        const QByteArray chunk = reply->read(kMaxResponseBytes - out.body.size() + 1);
-        if (out.body.size() + chunk.size() > kMaxResponseBytes) {
-            oversized = true;
-            out.body.clear();
-            reply->abort();
-            loop.quit();
-            return;
-        }
-        out.body.append(chunk);
-    });
-    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    timer.start(std::max(1000, timeoutMs));
-    loop.exec();
-    timer.stop();
+    loop.run();
 
-    out.statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    if (!oversized && reply->bytesAvailable() > 0) {
-        const QByteArray tail = reply->read(kMaxResponseBytes - out.body.size() + 1);
-        if (out.body.size() + tail.size() > kMaxResponseBytes) {
-            oversized = true;
-            out.body.clear();
-        } else {
-            out.body.append(tail);
-        }
+    HttpResponse out;
+    out.statusCode = nativeResp.statusCode;
+    if (!nativeResp.body.empty()) {
+        out.body = QByteArray(
+            reinterpret_cast<const char *>(nativeResp.body.data()),
+            static_cast<qsizetype>(nativeResp.body.size()));
     }
-    const QByteArray etagHeader = reply->rawHeader("ETag");
-    if (!etagHeader.isEmpty()) {
-        out.etag = QString::fromUtf8(etagHeader).trimmed();
+    if (const auto etagHeader = nativeResp.header("ETag")) {
+        out.etag = QString::fromUtf8(etagHeader->data(), static_cast<qsizetype>(etagHeader->size())).trimmed();
     }
-    const QByteArray retryHeader = reply->rawHeader("Retry-After");
-    if (!retryHeader.isEmpty()) {
+    if (const auto retryHeader = nativeResp.header("Retry-After")) {
         bool ok = false;
-        const double seconds = QString::fromLatin1(retryHeader).trimmed().toDouble(&ok);
+        const double seconds = QString::fromLatin1(
+            retryHeader->data(), static_cast<qsizetype>(retryHeader->size())).trimmed().toDouble(&ok);
         if (ok && std::isfinite(seconds) && seconds >= 0.0) {
             out.retryAfterMs = static_cast<int>(std::llround(std::min(seconds, 60.0) * 1000.0));
         }
     }
-    if (oversized) {
-        out.networkError = QStringLiteral("HTTP response exceeded maximum size limit");
-    } else if (timedOut) {
+    if (nativeResp.timedOut) {
         out.networkError = QStringLiteral("HTTP request timed out");
-    } else if (reply->error() != QNetworkReply::NoError && out.statusCode == 0) {
-        out.networkError = reply->errorString();
+    } else if (!nativeResp.transportOk()) {
+        if (nativeResp.error == "response exceeded maxResponseBytes") {
+            out.networkError = QStringLiteral("HTTP response exceeded maximum size limit");
+        } else {
+            out.networkError = QString::fromStdString(nativeResp.error);
+        }
     }
-    reply->deleteLater();
     return out;
 }
 
@@ -249,7 +237,8 @@ MusicBrainzResolution AuthorityClient::resolveMusicBrainzRecording(
     query.addQueryItem(u"inc"_s, u"isrcs+artist-credits"_s);
     url.setQuery(query);
 
-    QNetworkAccessManager nam;
+    native::EventLoop loop;
+    native::HttpClient client(loop);
     const QString ua = config.userAgent.isEmpty() ? defaultUserAgent() : config.userAgent;
 
     const int attempts = std::max(1, config.maxRetries + 1);
@@ -257,14 +246,13 @@ MusicBrainzResolution AuthorityClient::resolveMusicBrainzRecording(
     for (int attempt = 0; attempt < attempts; ++attempt) {
         throttle(m_lastMbRequest, config.minIntervalMs);
 
-        QNetworkRequest request(url);
-        request.setHeader(QNetworkRequest::UserAgentHeader, ua);
-        request.setRawHeader("Accept", "application/json");
+        std::vector<native::HttpHeader> headers;
+        headers.push_back({"Accept", "application/json"});
         if (!cachedEtag.isEmpty() && !cacheJsonPath.isEmpty() && QFile::exists(cacheJsonPath)) {
-            request.setRawHeader("If-None-Match", cachedEtag.toUtf8());
+            headers.push_back({"If-None-Match", cachedEtag.toUtf8().toStdString()});
         }
 
-        const HttpResponse response = sendSyncRequest(nam, request, nullptr, config.timeoutMs);
+        const HttpResponse response = sendSyncRequest(loop, client, url, ua, headers, nullptr, config.timeoutMs);
         result.httpStatus = response.statusCode;
 
         if (response.statusCode == 304 && !cacheJsonPath.isEmpty()) {
@@ -354,14 +342,16 @@ std::expected<AcoustIdLookupResult, QString> AuthorityClient::lookupAcoustId(
     form.addQueryItem(u"meta"_s, u"recordings"_s);
     const QByteArray payload = form.toString(QUrl::FullyEncoded).toUtf8();
 
-    QNetworkAccessManager nam;
-    QNetworkRequest request(QUrl(config.baseUrl));
-    request.setHeader(QNetworkRequest::UserAgentHeader,
-        config.userAgent.isEmpty() ? defaultUserAgent() : config.userAgent);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, u"application/x-www-form-urlencoded"_s);
-    request.setRawHeader("Accept", "application/json");
+    native::EventLoop loop;
+    native::HttpClient client(loop);
+    const QString ua = config.userAgent.isEmpty() ? defaultUserAgent() : config.userAgent;
+    const std::vector<native::HttpHeader> headers = {
+        {"Content-Type", "application/x-www-form-urlencoded"},
+        {"Accept", "application/json"},
+    };
 
-    const HttpResponse response = sendSyncRequest(nam, request, &payload, config.timeoutMs);
+    const HttpResponse response = sendSyncRequest(
+        loop, client, QUrl(config.baseUrl), ua, headers, &payload, config.timeoutMs);
     if (!response.networkError.isEmpty()) {
         return std::unexpected(response.networkError);
     }

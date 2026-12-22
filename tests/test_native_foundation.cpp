@@ -1,3 +1,4 @@
+#include "native/BackgroundHttpClient.h"
 #include "native/Crypto.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
@@ -980,7 +981,77 @@ void testHttpClient()
         req.timeout = std::chrono::milliseconds(150);
         const auto resp = runOne(std::move(req));
         CHECK(resp.timedOut);
+        CHECK(resp.curlErrorCode != 0);
         CHECK(!resp.ok());
+    }
+
+    // beforeStart gate returns false -> aborted before opening network connection.
+    {
+        HttpRequest req;
+        req.url = server.baseUrl() + "/get";
+        req.beforeStart = []() { return false; };
+        const auto resp = runOne(std::move(req));
+        CHECK(resp.cancelled);
+        CHECK(!resp.ok());
+    }
+
+    // bypassProxy ignores http_proxy env var.
+    {
+        const char *oldProxy = std::getenv("http_proxy");
+        const std::string savedProxy = oldProxy ? std::string(oldProxy) : std::string();
+        const bool hadProxy = (oldProxy != nullptr);
+        ::setenv("http_proxy", "http://127.0.0.1:1", 1);
+
+        HttpRequest req;
+        req.url = server.baseUrl() + "/get";
+        req.bypassProxy = true;
+        req.http1Only = true;
+        const auto resp = runOne(std::move(req));
+
+        if (hadProxy) {
+            ::setenv("http_proxy", savedProxy.c_str(), 1);
+        } else {
+            ::unsetenv("http_proxy");
+        }
+        CHECK_MSG(resp.ok(), resp.error);
+        CHECK(resp.bodyAsStringView() == "hello-get");
+        CHECK(findHttpHeader(resp.headers, "x-test-header").value_or("") == "value-123");
+    }
+
+    // BackgroundHttpClient send + cancel + clean shutdown.
+    {
+        BackgroundHttpClient bg("mzt-test-bg");
+        std::promise<HttpResponse> p;
+        auto fut = p.get_future();
+        HttpRequest req;
+        req.url = server.baseUrl() + "/get";
+        const auto id = bg.send(std::move(req), [&](HttpResponse resp) {
+            p.set_value(std::move(resp));
+        });
+        CHECK(id != 0);
+        CHECK(fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        const auto resp = fut.get();
+        CHECK_MSG(resp.ok(), resp.error);
+        CHECK(resp.bodyAsStringView() == "hello-get");
+
+        // Cancel an in-flight drip request on BackgroundHttpClient.
+        std::promise<HttpResponse> cp;
+        auto cfut = cp.get_future();
+        HttpRequest slowReq;
+        slowReq.url = server.baseUrl() + "/slow";
+        const auto slowId = bg.send(std::move(slowReq), [&](HttpResponse cancelHttpResp) {
+            cp.set_value(std::move(cancelHttpResp));
+        });
+        CHECK(slowId != 0);
+        bg.cancel(slowId);
+        CHECK(cfut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        const auto cancelResp = cfut.get();
+        CHECK(cancelResp.cancelled);
+
+        bg.shutdown();
+        HttpRequest afterShutdownReq;
+        afterShutdownReq.url = server.baseUrl() + "/get";
+        CHECK(bg.send(std::move(afterShutdownReq), {}) == 0);
     }
 
     // redactUrl tests.

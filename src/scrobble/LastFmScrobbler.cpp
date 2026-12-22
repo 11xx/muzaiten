@@ -5,11 +5,11 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLoggingCategory>
-#include <QNetworkReply>
-#include <QNetworkRequest>
+#include <QMetaObject>
 #include <QUrlQuery>
 
 #include <algorithm>
+#include <chrono>
 
 Q_LOGGING_CATEGORY(lastFmLog, "muzaiten.lastfm")
 
@@ -123,7 +123,6 @@ void classifyScrobbleDispositions(const QStringList &submittedIds, const LastFmA
 LastFmScrobbler::LastFmScrobbler(QObject *parent)
     : QObject(parent)
 {
-    m_network = new QNetworkAccessManager(this);
     m_retryTimer = new QTimer(this);
     m_pendingAckRetryTimer = new QTimer(this);
     m_authPollTimer = new QTimer(this);
@@ -140,6 +139,7 @@ LastFmScrobbler::LastFmScrobbler(QObject *parent)
 
 LastFmScrobbler::~LastFmScrobbler()
 {
+    m_http.shutdown();
     if (m_inFlightScrobble && m_inFlightScrobble->completed.has_value()
         && !m_inFlightScrobble->ackPersisted) {
         (void)persistPendingAck(m_inFlightScrobble->route, m_inFlightScrobble->queueEpoch,
@@ -412,7 +412,7 @@ void LastFmScrobbler::applyConfiguration(ScrobblePermit permit, bool enabled, bo
         || confirmedMissingCredentials;
 
     if (m_inFlightScrobble) {
-        if (!m_inFlightScrobble->reply && !m_inFlightScrobble->completed.has_value()) {
+        if (m_inFlightScrobble->requestId == 0 && !m_inFlightScrobble->completed.has_value()) {
             m_pendingAckRetryTimer->stop();
             m_inFlightScrobble.reset();
         } else if (preserveSameRouteInFlight && activeConfig && m_inFlightScrobble->route == newRoute) {
@@ -451,7 +451,7 @@ void LastFmScrobbler::applyConfiguration(ScrobblePermit permit, bool enabled, bo
     if (activeConfig) {
         m_hasHadActiveRoute = true;
     }
-    m_scrobbleSubmissionInFlight = (m_inFlightScrobble && m_inFlightScrobble->reply != nullptr);
+    m_scrobbleSubmissionInFlight = (m_inFlightScrobble && m_inFlightScrobble->requestId != 0);
 
     if (!canUpload()) {
         m_retryTimer->stop();
@@ -607,7 +607,7 @@ void LastFmScrobbler::pollAuthSession()
 void LastFmScrobbler::uploadBacklog()
 {
     if (!canUpload() || m_scrobbleSubmissionInFlight
-        || (m_inFlightScrobble && m_inFlightScrobble->reply)) {
+        || (m_inFlightScrobble && m_inFlightScrobble->requestId != 0)) {
         return;
     }
     if (m_inFlightScrobble && m_inFlightScrobble->completed.has_value()) {
@@ -761,104 +761,134 @@ bool LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind, con
     const QString secret = auth ? m_pendingAuthSecret : m_sharedSecret;
     LastFmApi::addParam(params, QStringLiteral("api_sig"), LastFmApi::signature(params, secret));
 
-    QNetworkRequest request(m_apiEndpoint);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/x-www-form-urlencoded; charset=UTF-8"));
-    request.setTransferTimeout(30000);
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
-    request.setRawHeader("Accept", "application/xml");
     const QByteArray requestBody = LastFmApi::formBody(params);
+    muzaiten::native::HttpRequest request;
+    request.method = "POST";
+    request.url = m_apiEndpoint.toEncoded().toStdString();
+    request.timeout = std::chrono::milliseconds(30000);
+    request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
+    request.headers.push_back({"Content-Type", "application/x-www-form-urlencoded; charset=UTF-8"});
+    request.headers.push_back({"Accept", "application/xml"});
+    if (!requestBody.isEmpty()) {
+        const auto *bytes = reinterpret_cast<const uint8_t *>(requestBody.constData());
+        request.body.assign(bytes, bytes + requestBody.size());
+    }
 
     const ScrobblePermit permit = m_sessionPermit;
+    const quint64 generation = m_authGeneration;
     std::shared_ptr<InFlightScrobble> inFlight;
-    QNetworkReply *reply = nullptr;
+
+    auto dispatch = [&](muzaiten::native::HttpRequest req) -> muzaiten::native::HttpClient::RequestId {
+        return m_http.send(
+            std::move(req),
+            [this, kind, submittedIds, generation, permit, inFlight](muzaiten::native::HttpResponse httpResp) {
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, httpResp = std::move(httpResp), kind, submittedIds, generation, permit, inFlight]() {
+                        if (kind == RequestKind::Scrobble) {
+                            if (!inFlight || m_inFlightScrobble != inFlight || inFlight->requestId == 0) {
+                                return;
+                            }
+                            inFlight->requestId = 0;
+                            const int status = httpResp.statusCode;
+                            const QByteArray body = httpResp.body.empty()
+                                ? QByteArray()
+                                : QByteArray(reinterpret_cast<const char *>(httpResp.body.data()),
+                                             static_cast<qsizetype>(httpResp.body.size()));
+                            const LastFmApi::Response response = LastFmApi::parseXml(body);
+                            const QString errorString = httpResp.timedOut
+                                ? QStringLiteral("timeout")
+                                : QString::number(httpResp.curlErrorCode);
+                            const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
+                            const QString transportMessage = QStringLiteral("Last.fm request failed (%1): %2")
+                                                                 .arg(statusText, errorString);
+                            const bool networkError = (!httpResp.ok()) && !response.parsed;
+                            m_scrobbleSubmissionInFlight = false;
+                            CompletedScrobbleOutcome outcome;
+                            outcome.submittedIds = inFlight->submittedIds;
+                            outcome.response = response;
+                            outcome.networkError = networkError;
+                            outcome.transportMessage = transportMessage;
+                            if (response.parsed && response.ok) {
+                                classifyScrobbleDispositions(inFlight->submittedIds, response,
+                                                             outcome.remainingAcceptedIds, outcome.remainingSkippedIds);
+                            }
+                            inFlight->completed = std::move(outcome);
+                            if (canUpload() && scrobbleCurrent(inFlight->permit) && currentRoute() == inFlight->route) {
+                                settleCompletedScrobble();
+                            } else {
+                                retainUnpersistedAck(inFlight);
+                            }
+                            return;
+                        }
+                        const bool authRequest = kind == RequestKind::AuthToken || kind == RequestKind::AuthSession;
+                        if (authRequest ? generation != m_authGeneration : (!scrobbleCurrent(permit) || !canUpload())) {
+                            return;
+                        }
+                        handleRequestFinished(httpResp, kind, submittedIds);
+                    },
+                    Qt::QueuedConnection);
+            });
+    };
+
     if (auth) {
-        reply = m_network->post(request, requestBody);
-    } else {
-        // Linearize permit revocation against HTTP dispatch so no POST can
-        // begin after the issuing thread revokes the upload permit.
-        bool dispatched = false;
-        scrobbleDispatchIfCurrent(permit, [&] {
-            if (!canUpload()) {
-                return;
-            }
-            if (kind == RequestKind::Scrobble) {
-                m_scrobbleSubmissionInFlight = true;
-                inFlight = std::make_shared<InFlightScrobble>();
-                inFlight->permit = permit;
-                inFlight->route = currentRoute();
-                inFlight->queueEpoch = submittedEpoch;
-                inFlight->submittedIds = submittedIds;
-                m_inFlightScrobble = inFlight;
-            }
-            reply = m_network->post(request, requestBody);
-            if (inFlight) {
-                inFlight->reply = reply;
-            }
-            dispatched = true;
-        });
-        if (!dispatched || reply == nullptr) {
-            return false;
-        }
+        return dispatch(std::move(request)) != 0;
     }
-    connect(reply, &QNetworkReply::finished, this, [this, reply, kind, submittedIds, generation = m_authGeneration,
-                                                        permit, inFlight]() {
+
+    request.beforeStart = [permit]() { return scrobbleCurrent(permit); };
+    // Linearize permit revocation against HTTP dispatch so no POST can
+    // begin after the issuing thread revokes the upload permit.
+    bool dispatched = false;
+    scrobbleDispatchIfCurrent(permit, [&] {
+        if (!canUpload()) {
+            return;
+        }
         if (kind == RequestKind::Scrobble) {
-            if (!inFlight || m_inFlightScrobble != inFlight || inFlight->reply != reply) {
-                reply->deleteLater();
-                return;
-            }
-            inFlight->reply = nullptr;
-            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            const QByteArray body = reply->isOpen() ? reply->readAll() : QByteArray();
-            const LastFmApi::Response response = LastFmApi::parseXml(body);
-            const QString errorString = QString::number(static_cast<int>(reply->error()));
-            const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
-            const QString transportMessage = QStringLiteral("Last.fm request failed (%1): %2").arg(statusText, errorString);
-            const bool networkError = reply->error() != QNetworkReply::NoError && !response.parsed;
-            reply->deleteLater();
-            m_scrobbleSubmissionInFlight = false;
-            CompletedScrobbleOutcome outcome;
-            outcome.submittedIds = inFlight->submittedIds;
-            outcome.response = response;
-            outcome.networkError = networkError;
-            outcome.transportMessage = transportMessage;
-            if (response.parsed && response.ok) {
-                classifyScrobbleDispositions(inFlight->submittedIds, response,
-                                             outcome.remainingAcceptedIds, outcome.remainingSkippedIds);
-            }
-            inFlight->completed = std::move(outcome);
-            if (canUpload() && scrobbleCurrent(inFlight->permit) && currentRoute() == inFlight->route) {
-                settleCompletedScrobble();
-            } else {
-                retainUnpersistedAck(inFlight);
+            m_scrobbleSubmissionInFlight = true;
+            inFlight = std::make_shared<InFlightScrobble>();
+            inFlight->permit = permit;
+            inFlight->route = currentRoute();
+            inFlight->queueEpoch = submittedEpoch;
+            inFlight->submittedIds = submittedIds;
+            m_inFlightScrobble = inFlight;
+        }
+        const auto httpReqId = dispatch(std::move(request));
+        if (httpReqId == 0) {
+            if (inFlight) {
+                m_scrobbleSubmissionInFlight = false;
+                if (m_inFlightScrobble == inFlight) {
+                    m_inFlightScrobble.reset();
+                }
             }
             return;
         }
-        const bool authRequest = kind == RequestKind::AuthToken || kind == RequestKind::AuthSession;
-        if (authRequest ? generation != m_authGeneration : (!scrobbleCurrent(permit) || !canUpload())) {
-            reply->deleteLater();
-            return;
+        if (inFlight) {
+            inFlight->requestId = httpReqId;
         }
-        handleRequestFinished(reply, kind, submittedIds);
+        dispatched = true;
     });
-    return true;
+    return dispatched;
 }
 
-void LastFmScrobbler::handleRequestFinished(QNetworkReply *reply, RequestKind kind, const QStringList &submittedIds)
+void LastFmScrobbler::handleRequestFinished(const muzaiten::native::HttpResponse &httpResponse,
+                                            RequestKind kind, const QStringList &submittedIds)
 {
-    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QByteArray body = reply->isOpen() ? reply->readAll() : QByteArray();
+    const int status = httpResponse.statusCode;
+    const QByteArray body = httpResponse.body.empty()
+        ? QByteArray()
+        : QByteArray(reinterpret_cast<const char *>(httpResponse.body.data()),
+                     static_cast<qsizetype>(httpResponse.body.size()));
     const LastFmApi::Response response = LastFmApi::parseXml(body);
-    const QString errorString = QString::number(static_cast<int>(reply->error()));
+    const QString errorString = httpResponse.timedOut
+        ? QStringLiteral("timeout")
+        : QString::number(httpResponse.curlErrorCode);
     const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
     const QString transportMessage = QStringLiteral("Last.fm request failed (%1): %2").arg(statusText, errorString);
-    const bool networkError = reply->error() != QNetworkReply::NoError && !response.parsed;
+    const bool networkError = (!httpResponse.ok()) && !response.parsed;
 
     if (kind == RequestKind::Scrobble) {
         m_scrobbleSubmissionInFlight = false;
     }
-
-    reply->deleteLater();
 
     switch (kind) {
     case RequestKind::AuthToken:

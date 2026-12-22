@@ -1,26 +1,26 @@
 #include "playback/HostStreamFetcher.h"
 
 #include "core/PlaybackTiming.h"
+#include "native/EventLoop.h"
+#include "native/HttpClient.h"
 
 #include <QDateTime>
-#include <QHostAddress>
-#include <QMetaObject>
-#include <QNetworkAccessManager>
-#include <QNetworkProxy>
-#include <QNetworkReply>
-#include <QNetworkRequest>
-#include <QPointer>
-#include <QThread>
-#include <QTimer>
 
 #include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
 
+#include <arpa/inet.h>
+#include <pthread.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <optional>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -54,10 +54,33 @@ bool looksLikeAdaptiveManifest(const QByteArray &prefix)
     return false;
 }
 
-QString headerString(QNetworkReply *reply, const QByteArray &name)
+QString headerString(const std::vector<muzaiten::native::HttpHeader> &headers, std::string_view name)
 {
-    if (reply == nullptr) return {};
-    return QString::fromLatin1(reply->rawHeader(name)).trimmed();
+    const auto value = muzaiten::native::findHttpHeader(headers, name);
+    if (!value) return {};
+    return QString::fromLatin1(value->data(), static_cast<qsizetype>(value->size())).trimmed();
+}
+
+bool isLoopbackIpLiteral(const QString &host)
+{
+    QString raw = host.trimmed();
+    if (raw.startsWith(QLatin1Char('[')) && raw.endsWith(QLatin1Char(']')) && raw.size() >= 2) {
+        raw = raw.mid(1, raw.size() - 2);
+    }
+    const QByteArray utf8 = raw.toLatin1();
+    if (utf8.isEmpty()) return false;
+
+    in_addr v4{};
+    if (::inet_pton(AF_INET, utf8.constData(), &v4) == 1) {
+        return (ntohl(v4.s_addr) & 0xFF000000u) == 0x7F000000u;
+    }
+
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, utf8.constData(), &v6) == 1) {
+        if (IN6_IS_ADDR_LOOPBACK(&v6)) return true;
+        if (IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127) return true;
+    }
+    return false;
 }
 
 GQuark seekGenerationQuark()
@@ -125,17 +148,19 @@ qint64 resolveStreamBufferBytes(int profileStreamBufferMb)
 }
 
 struct HostStreamSession::WorkerContext {
-    QPointer<QNetworkReply> reply;
-    QPointer<QTimer> stallTimer;
+    muzaiten::native::HttpClient::RequestId requestId = 0;
+    muzaiten::native::EventLoop::TimerId stallTimerId = 0;
     bool headersValidated = false;
-    bool replyFinished = false;
-    QNetworkReply::NetworkError replyError = QNetworkReply::NoError;
+    bool requestFinished = false;
+    bool transferHadError = false;
+    bool httpPaused = false;
+    bool drainingClosedPeer = false;
+    bool drainScheduled = false;
     qint64 requestStartOffset = 0;
     bool isContinuationRequest = false;
     bool sentRangeHeader = false;
     quint64 replyGeneration = 0;
     quint64 streamEpoch = 0;
-    qint64 lastReplyBytesAvailable = 0;
     QByteArray pendingBytes;
     qsizetype pendingOffset = 0;
 
@@ -151,35 +176,32 @@ struct HostStreamSession::WorkerContext {
         pendingBytes.clear();
         pendingOffset = 0;
     }
+
+    void appendPending(std::span<const uint8_t> chunk)
+    {
+        if (chunk.empty()) return;
+        if (pendingOffset > 0) {
+            if (pendingOffset >= pendingBytes.size()) {
+                clearPendingBytes();
+            } else if (pendingOffset >= kReplyReadBufferBytes) {
+                pendingBytes.remove(0, pendingOffset);
+                pendingOffset = 0;
+            }
+        }
+        pendingBytes.append(reinterpret_cast<const char *>(chunk.data()),
+                            static_cast<qsizetype>(chunk.size()));
+    }
 };
 
-class HostStreamFetcher::Worker final : public QObject {
+class HostStreamFetcher::Worker final {
 public:
-    explicit Worker(QObject *parent = nullptr)
-        : QObject(parent)
+    Worker(muzaiten::native::EventLoop &loop, muzaiten::native::HttpClient &http)
+        : m_loop(loop)
+        , m_http(http)
     {
     }
 
-    ~Worker() override = default;
-
-    QNetworkAccessManager *managerFor(bool loopback)
-    {
-        if (loopback) {
-            if (m_loopbackNam == nullptr) {
-                m_loopbackNam = new QNetworkAccessManager(this);
-                m_loopbackNam->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
-                m_loopbackNam->setCache(nullptr);
-                m_loopbackNam->setRedirectPolicy(QNetworkRequest::ManualRedirectPolicy);
-            }
-            return m_loopbackNam;
-        }
-        if (m_directNam == nullptr) {
-            m_directNam = new QNetworkAccessManager(this);
-            m_directNam->setCache(nullptr);
-            m_directNam->setRedirectPolicy(QNetworkRequest::ManualRedirectPolicy);
-        }
-        return m_directNam;
-    }
+    ~Worker() = default;
 
     void startSession(const std::shared_ptr<HostStreamSession> &session)
     {
@@ -237,7 +259,7 @@ public:
         auto *ctx = session->m_workerCtx.get();
         if (ctx == nullptr) return;
         ensureStallTimer(session);
-        drainReply(session, ctx->replyGeneration);
+        drainPending(session, ctx->replyGeneration, /*allowResumeHttp=*/true);
     }
 
     void reopenRangeSession(const std::shared_ptr<HostStreamSession> &session, qint64 offset, quint64 epoch)
@@ -260,11 +282,6 @@ public:
     {
         if (!session) return;
         abortCurrentReply(session);
-        if (session->m_workerCtx && session->m_workerCtx->stallTimer) {
-            session->m_workerCtx->stallTimer->stop();
-            session->m_workerCtx->stallTimer->deleteLater();
-            session->m_workerCtx->stallTimer = nullptr;
-        }
         session->notifyReadFinishedOnce();
     }
 
@@ -274,19 +291,22 @@ private:
         auto *ctx = session->m_workerCtx.get();
         if (ctx == nullptr) return;
         ++ctx->replyGeneration;
-        if (ctx->stallTimer) ctx->stallTimer->stop();
-        if (ctx->reply) {
-            QNetworkReply *old = ctx->reply;
-            ctx->reply = nullptr;
+        if (ctx->stallTimerId != 0) {
+            m_loop.cancelTimer(ctx->stallTimerId);
+            ctx->stallTimerId = 0;
+        }
+        if (ctx->requestId != 0) {
+            const auto oldId = ctx->requestId;
+            ctx->requestId = 0;
             session->m_readerOpen.store(false, std::memory_order_release);
-            old->disconnect(this);
-            old->abort();
-            old->deleteLater();
+            m_http.cancel(oldId);
         }
         ctx->headersValidated = false;
-        ctx->replyFinished = false;
-        ctx->replyError = QNetworkReply::NoError;
-        ctx->lastReplyBytesAvailable = 0;
+        ctx->requestFinished = false;
+        ctx->transferHadError = false;
+        ctx->httpPaused = false;
+        ctx->drainingClosedPeer = false;
+        ctx->drainScheduled = false;
         ctx->clearPendingBytes();
     }
 
@@ -294,16 +314,13 @@ private:
     {
         auto *ctx = session->m_workerCtx.get();
         if (ctx == nullptr) return;
-        if (ctx->stallTimer == nullptr) {
-            ctx->stallTimer = new QTimer(this);
-            ctx->stallTimer->setInterval(kStallCheckIntervalMs);
+        if (ctx->stallTimerId == 0) {
             std::weak_ptr<HostStreamSession> weak = session;
-            connect(ctx->stallTimer, &QTimer::timeout, this, [this, weak]() {
-                if (auto live = weak.lock()) checkContinuationStall(live);
-            });
-        }
-        if (!ctx->stallTimer->isActive()) {
-            ctx->stallTimer->start();
+            ctx->stallTimerId = m_loop.scheduleEvery(
+                std::chrono::milliseconds(kStallCheckIntervalMs),
+                [this, weak]() {
+                    if (auto live = weak.lock()) checkContinuationStall(live);
+                });
         }
     }
 
@@ -315,34 +332,33 @@ private:
 
         const QUrl &url = session->m_request.url;
         const bool loopback = url.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) == 0;
-        QNetworkAccessManager *nam = managerFor(loopback);
 
-        QNetworkRequest req(url);
-        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-        req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
-        req.setAttribute(QNetworkRequest::CacheSaveControlAttribute, false);
-        req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
-        req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
-        req.setAttribute(QNetworkRequest::AutoDeleteReplyOnFinishAttribute, false);
-        req.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
-        if (loopback) {
-            req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
-        }
-        req.setRawHeader("Accept-Encoding", "identity");
+        muzaiten::native::HttpRequest req;
+        req.method = "GET";
+        req.url = url.toEncoded().toStdString();
+        req.redirectPolicy = muzaiten::native::RedirectPolicy::None;
+        req.connectTimeout = std::chrono::milliseconds(15000);
+        req.timeout = std::chrono::milliseconds(0);
+        req.bypassProxy = loopback;
+        req.http1Only = loopback;
+        req.readBufferSize = static_cast<size_t>(kReplyReadBufferBytes);
+        req.headers.push_back({"Accept-Encoding", "identity"});
 
         const bool isRanged = session->m_request.representation.mode == StreamRepresentation::Mode::Ranged;
         const bool sendRange = isRanged && (offset > 0 || isContinuation);
         if (sendRange) {
-            req.setRawHeader("Range", "bytes=" + QByteArray::number(offset) + "-");
+            req.headers.push_back({"Range", "bytes=" + std::to_string(offset) + "-"});
             std::lock_guard lock(session->m_mutex);
             ++session->m_rangeRequestsSent;
         }
 
         const quint64 gen = ++ctx->replyGeneration;
         ctx->headersValidated = false;
-        ctx->replyFinished = false;
-        ctx->replyError = QNetworkReply::NoError;
-        ctx->lastReplyBytesAvailable = 0;
+        ctx->requestFinished = false;
+        ctx->transferHadError = false;
+        ctx->httpPaused = false;
+        ctx->drainingClosedPeer = false;
+        ctx->drainScheduled = false;
         ctx->requestStartOffset = offset;
         ctx->isContinuationRequest = isContinuation;
         ctx->sentRangeHeader = sendRange;
@@ -354,50 +370,52 @@ private:
             session->m_watermarks.noteReadResumed(session->m_lastNetworkActivityMs);
         }
 
-        QNetworkReply *reply = nam->get(req);
-        reply->setReadBufferSize(kReplyReadBufferBytes);
-        ctx->reply = reply;
+        std::weak_ptr<HostStreamSession> weak = session;
+        ctx->requestId = m_http.sendStream(
+            std::move(req),
+            [this, weak, gen](int statusCode, const std::vector<muzaiten::native::HttpHeader> &headers) {
+                if (auto live = weak.lock()) {
+                    validateHeaders(live, gen, statusCode, headers);
+                }
+            },
+            [this, weak, gen](std::span<const uint8_t> chunk) -> muzaiten::native::ChunkAction {
+                if (auto live = weak.lock()) {
+                    return onChunkReceived(live, gen, chunk);
+                }
+                return muzaiten::native::ChunkAction::Continue;
+            },
+            [this, weak, gen](muzaiten::native::HttpResponse resp) {
+                if (auto live = weak.lock()) {
+                    onRequestFinished(live, gen, resp);
+                }
+            });
         session->m_readerOpen.store(true, std::memory_order_release);
         ensureStallTimer(session);
-
-        std::weak_ptr<HostStreamSession> weak = session;
-        connect(reply, &QNetworkReply::metaDataChanged, this, [this, weak, gen]() {
-            if (auto live = weak.lock()) validateHeadersIfNeeded(live, gen);
-        });
-        connect(reply, &QNetworkReply::readyRead, this, [this, weak, gen]() {
-            if (auto live = weak.lock()) drainReply(live, gen);
-        });
-        connect(reply, &QNetworkReply::finished, this, [this, weak, gen]() {
-            if (auto live = weak.lock()) onReplyFinished(live, gen);
-        });
     }
 
-    bool validateHeadersIfNeeded(const std::shared_ptr<HostStreamSession> &session, quint64 gen)
+    bool validateHeaders(const std::shared_ptr<HostStreamSession> &session, quint64 gen,
+                         int status, const std::vector<muzaiten::native::HttpHeader> &headers)
     {
         auto *ctx = session->m_workerCtx.get();
-        if (ctx == nullptr || ctx->replyGeneration != gen || ctx->reply == nullptr || session->isCancelled()) {
+        if (ctx == nullptr || ctx->replyGeneration != gen || session->isCancelled()) {
             return false;
         }
         if (ctx->headersValidated) return true;
+        if (status <= 0) return false;
 
-        QNetworkReply *reply = ctx->reply;
-        const QVariant statusAttr = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
-        if (!statusAttr.isValid()) return false;
-
-        const int status = statusAttr.toInt();
-        const QString contentType = headerString(reply, "Content-Type");
-        const QString contentRange = headerString(reply, "Content-Range");
-        const QString responseEtag = headerString(reply, "ETag");
-        const QString responseIdentity = headerString(reply, "X-Muzaiten-Representation-Id");
+        const QString contentType = headerString(headers, "Content-Type");
+        const QString contentRange = headerString(headers, "Content-Range");
+        const QString responseEtag = headerString(headers, "ETag");
+        const QString responseIdentity = headerString(headers, "X-Muzaiten-Representation-Id");
         qint64 responseContentLength = -1;
-        const QString clRaw = headerString(reply, "Content-Length");
+        const QString clRaw = headerString(headers, "Content-Length");
         if (!clRaw.isEmpty()) {
             bool ok = false;
             const qint64 parsed = clRaw.toLongLong(&ok);
             if (ok && parsed >= 0) responseContentLength = parsed;
         }
 
-        const bool redirect = (status >= 300 && status < 400) || !headerString(reply, "Location").isEmpty();
+        const bool redirect = (status >= 300 && status < 400) || !headerString(headers, "Location").isEmpty();
         const bool adaptive = isAdaptiveMimeType(contentType);
 
         const auto markInitialHeaders = [&](bool ok, const char *reason = nullptr) {
@@ -478,26 +496,67 @@ private:
         return true;
     }
 
-    void drainReply(const std::shared_ptr<HostStreamSession> &session, quint64 gen)
+    muzaiten::native::ChunkAction onChunkReceived(
+        const std::shared_ptr<HostStreamSession> &session, quint64 gen, std::span<const uint8_t> chunk)
+    {
+        auto *ctx = session->m_workerCtx.get();
+        if (ctx == nullptr || ctx->replyGeneration != gen || ctx->requestId == 0 || session->isCancelled()) {
+            return muzaiten::native::ChunkAction::Continue;
+        }
+        if (!ctx->headersValidated || chunk.empty()) {
+            return muzaiten::native::ChunkAction::Continue;
+        }
+
+        ctx->appendPending(chunk);
+        {
+            std::lock_guard lock(session->m_mutex);
+            session->m_lastNetworkActivityMs = HostStreamSession::monotonicMs();
+        }
+
+        // Coalesce sub-64 KiB libcurl write callbacks within the same socket
+        // read burst so the stream buffer receives 64 KiB chunks (matching
+        // socket read-buffer granularity) without exposing tiny partial writes
+        // that can trigger false preroll underruns before the rest of the
+        // burst is delivered. Smaller/trickle bursts flush immediately on the
+        // next event-loop tick right after curl_multi_socket_action returns.
+        if (ctx->pendingBytesRemaining() >= kReplyReadBufferBytes) {
+            drainPending(session, gen, /*allowResumeHttp=*/false);
+        } else if (!ctx->drainScheduled) {
+            ctx->drainScheduled = true;
+            std::weak_ptr<HostStreamSession> weak = session;
+            m_loop.post([this, weak, gen]() {
+                if (auto live = weak.lock()) {
+                    auto *c = live->m_workerCtx.get();
+                    if (c == nullptr || c->replyGeneration != gen) return;
+                    c->drainScheduled = false;
+                    drainPending(live, gen, /*allowResumeHttp=*/true);
+                }
+            });
+        }
+
+        const qint64 pauseLimit = ctx->drainingClosedPeer
+            ? std::max<qint64>(kReplyReadBufferBytes, 1024 * 1024)
+            : kReplyReadBufferBytes;
+        if (ctx->replyGeneration == gen && ctx->requestId != 0
+            && ctx->pendingBytesRemaining() >= pauseLimit) {
+            ctx->httpPaused = true;
+            return muzaiten::native::ChunkAction::Pause;
+        }
+        return muzaiten::native::ChunkAction::Continue;
+    }
+
+    void drainPending(const std::shared_ptr<HostStreamSession> &session, quint64 gen, bool allowResumeHttp)
     {
         auto *ctx = session->m_workerCtx.get();
         if (ctx == nullptr || ctx->replyGeneration != gen || session->isCancelled()) return;
-        if (ctx->reply == nullptr) return;
-        if (!validateHeadersIfNeeded(session, gen)) return;
+        if (!ctx->headersValidated) return;
 
-        while (ctx->reply != nullptr && ctx->replyGeneration == gen && !session->isCancelled()) {
-            const qint64 pendingAvail = ctx->pendingBytesRemaining();
-            qint64 available = pendingAvail;
-            if (pendingAvail == 0) {
+        while (ctx->replyGeneration == gen && !session->isCancelled()) {
+            const qint64 available = ctx->pendingBytesRemaining();
+            if (available <= 0) {
                 ctx->clearPendingBytes();
-                available = ctx->reply->bytesAvailable();
-                if (available > ctx->lastReplyBytesAvailable) {
-                    ctx->lastReplyBytesAvailable = available;
-                    std::lock_guard lock(session->m_mutex);
-                    session->m_lastNetworkActivityMs = HostStreamSession::monotonicMs();
-                }
+                break;
             }
-            if (available <= 0) break;
 
             qint64 maxTake = 0;
             bool shouldPause = false;
@@ -510,7 +569,8 @@ private:
                 }
                 if (session->m_forwardSkipTarget >= 0) {
                     maxTake = std::min<qint64>(available, kReplyReadBufferBytes);
-                } else if (session->m_watermarks.shouldPauseReading(session->m_buffer.bufferedAheadBytes())) {
+                } else if (session->m_pausedAtHighWatermark
+                           || session->m_watermarks.shouldPauseReading(session->m_buffer.bufferedAheadBytes())) {
                     shouldPause = true;
                     session->m_pausedAtHighWatermark = true;
                     if (session->m_continuationState != StreamContinuationState::Stalled
@@ -527,35 +587,31 @@ private:
                             pausedNotify = StreamContinuationState::PausedAtHighWatermark;
                         }
                     } else {
-                        maxTake = std::min<qint64>({available, kReplyReadBufferBytes, room});
+                        qint64 limit = std::min<qint64>({available, kReplyReadBufferBytes, room});
+                        if (session->m_buffer.capacityBytes() >= 2 * kReplyReadBufferBytes) {
+                            const double highBytesD = session->m_watermarks.highWatermarkSec()
+                                * session->m_watermarks.bytesPerSecond();
+                            if (std::isfinite(highBytesD) && highBytesD > 0.0) {
+                                const qint64 highBytes = static_cast<qint64>(std::ceil(highBytesD));
+                                const qint64 headroom = highBytes - session->m_buffer.bufferedAheadBytes();
+                                if (headroom > 0) {
+                                    limit = std::min<qint64>(limit, headroom);
+                                }
+                            }
+                        }
+                        maxTake = limit;
                     }
                 }
             }
 
             if (pausedNotify) session->notifyContinuationState(*pausedNotify);
             if (shouldPause) {
-                // Keep the stall timer active while paused so a silent hold
-                // (when the reply read buffer is not full) or premature close
-                // surfaces promptly without treating genuine backpressure as a stall.
                 return;
             }
             if (maxTake <= 0) break;
 
-            bool fromNetwork = false;
-            QByteArray freshChunk;
-            const char *srcData = nullptr;
-            qint64 srcLen = 0;
-            if (pendingAvail == 0) {
-                freshChunk = ctx->reply->read(maxTake);
-                ctx->lastReplyBytesAvailable = ctx->reply ? ctx->reply->bytesAvailable() : 0;
-                if (freshChunk.isEmpty()) break;
-                fromNetwork = true;
-                srcData = freshChunk.constData();
-                srcLen = freshChunk.size();
-            } else {
-                srcData = ctx->pendingBytes.constData() + ctx->pendingOffset;
-                srcLen = pendingAvail;
-            }
+            const char *srcData = ctx->pendingBytes.constData() + ctx->pendingOffset;
+            const qint64 srcLen = maxTake;
 
             bool adaptiveManifestDetected = false;
             bool emitFirstByte = false;
@@ -569,29 +625,25 @@ private:
                 if (session->m_fatalError || session->m_rejected || ctx->streamEpoch != session->m_streamEpoch) {
                     staleEpoch = true;
                 } else {
-                    if (fromNetwork) {
-                        // Sniff the initial bytes at offset 0 for adaptive manifests and WAV byteRate.
-                        if (!session->m_sniffChecked && session->m_streamWriteOffset < 128) {
-                            const qsizetype need = static_cast<qsizetype>(128 - session->m_sniffPrefix.size());
-                            if (need > 0) {
-                                session->m_sniffPrefix.append(freshChunk.left(need));
-                            }
-                            if (looksLikeAdaptiveManifest(session->m_sniffPrefix)) {
-                                adaptiveManifestDetected = true;
-                            } else if (session->m_sniffPrefix.size() >= 44) {
-                                session->m_watermarks.observeWavHeader(session->m_sniffPrefix);
-                                session->m_sniffChecked = true;
-                            }
+                    // Sniff the initial bytes at offset 0 for adaptive manifests and WAV byteRate.
+                    if (!session->m_sniffChecked && session->m_streamWriteOffset < 128) {
+                        const qint64 sniffHave = session->m_sniffPrefix.size();
+                        const qint64 skip = std::max<qint64>(0, sniffHave - session->m_streamWriteOffset);
+                        const qint64 need = 128 - sniffHave;
+                        if (need > 0 && skip < srcLen) {
+                            const qint64 copyLen = std::min<qint64>(need, srcLen - skip);
+                            session->m_sniffPrefix.append(srcData + skip, static_cast<qsizetype>(copyLen));
+                        }
+                        if (looksLikeAdaptiveManifest(session->m_sniffPrefix)) {
+                            adaptiveManifestDetected = true;
+                        } else if (session->m_sniffPrefix.size() >= 44) {
+                            session->m_watermarks.observeWavHeader(session->m_sniffPrefix);
+                            session->m_sniffChecked = true;
                         }
                     }
 
                     if (!adaptiveManifestDetected) {
                         const qint64 now = HostStreamSession::monotonicMs();
-                        if (fromNetwork) {
-                            session->m_watermarks.noteNetworkChunk(freshChunk.size(), now);
-                            session->m_lastNetworkActivityMs = now;
-                            session->m_totalBytesReceived += freshChunk.size();
-                        }
                         session->m_hasReadAnyBodyBytes = true;
                         session->m_waitingForInitialBytes = false;
                         session->m_reopeningForSeek = false;
@@ -637,21 +689,23 @@ private:
                             }
                         }
 
-                        if (consumed < srcLen) {
-                            if (fromNetwork) {
-                                ctx->pendingBytes = freshChunk.mid(static_cast<qsizetype>(consumed));
-                                ctx->pendingOffset = 0;
-                            } else {
-                                ctx->pendingOffset += static_cast<qsizetype>(consumed);
+                        if (consumed > 0) {
+                            session->m_watermarks.noteNetworkChunk(consumed, now);
+                            session->m_lastNetworkActivityMs = now;
+                            session->m_totalBytesReceived += consumed;
+                            ctx->pendingOffset += static_cast<qsizetype>(consumed);
+                            if (ctx->pendingOffset >= ctx->pendingBytes.size()) {
+                                ctx->clearPendingBytes();
                             }
+                        }
+
+                        if (consumed < srcLen) {
                             pausedAfterSpill = true;
                             session->m_pausedAtHighWatermark = true;
                             if (session->m_continuationState != StreamContinuationState::Stalled
                                 && session->setContinuationStateLocked(StreamContinuationState::PausedAtHighWatermark)) {
                                 activeNotify = StreamContinuationState::PausedAtHighWatermark;
                             }
-                        } else if (!fromNetwork) {
-                            ctx->clearPendingBytes();
                         }
 
                         if (!session->m_lowWatermarkMarked
@@ -686,32 +740,38 @@ private:
             if (emitLowWatermark) session->emitTimingStage("fetcher-low-watermark", true);
 
             session->pushToAppsrc();
-            if (pausedAfterSpill) return;
+            if (pausedAfterSpill) break;
         }
 
-        if (ctx->replyGeneration == gen && ctx->replyFinished
-            && ctx->pendingBytesRemaining() == 0
-            && (ctx->reply == nullptr || ctx->reply->bytesAvailable() == 0)) {
+        if (allowResumeHttp && ctx->replyGeneration == gen && ctx->httpPaused
+            && ctx->requestId != 0 && ctx->pendingBytesRemaining() < kReplyReadBufferBytes) {
+            ctx->httpPaused = false;
+            m_http.resume(ctx->requestId);
+        }
+
+        if (ctx->replyGeneration == gen && ctx->requestFinished && ctx->pendingBytesRemaining() == 0) {
             completeReply(session, gen);
         }
     }
 
-    void onReplyFinished(const std::shared_ptr<HostStreamSession> &session, quint64 gen)
+    void onRequestFinished(const std::shared_ptr<HostStreamSession> &session, quint64 gen,
+                           const muzaiten::native::HttpResponse &resp)
     {
         auto *ctx = session->m_workerCtx.get();
-        if (ctx == nullptr || ctx->replyGeneration != gen || ctx->reply == nullptr || session->isCancelled()) {
+        if (ctx == nullptr || ctx->replyGeneration != gen || session->isCancelled()) {
             return;
         }
+        ctx->requestId = 0;
+        ctx->httpPaused = false;
         session->m_readerOpen.store(false, std::memory_order_release);
-        ctx->replyFinished = true;
-        ctx->replyError = ctx->reply->error();
+        ctx->requestFinished = true;
+        ctx->transferHadError = !resp.transportOk();
 
-        if (!ctx->headersValidated && ctx->reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid()) {
-            if (!validateHeadersIfNeeded(session, gen)) return;
+        if (!ctx->headersValidated && resp.statusCode > 0) {
+            if (!validateHeaders(session, gen, resp.statusCode, resp.headers)) return;
         }
-        const qint64 bufferedInWorker = ctx->pendingBytesRemaining()
-            + (ctx->reply ? ctx->reply->bytesAvailable() : 0);
-        if (ctx->reply && bufferedInWorker > 0 && ctx->headersValidated) {
+        const qint64 bufferedInWorker = ctx->pendingBytesRemaining();
+        if (bufferedInWorker > 0 && ctx->headersValidated) {
             const bool isRanged = session->m_request.representation.mode == StreamRepresentation::Mode::Ranged;
             std::optional<StreamContinuationState> stalledNotify;
             bool emitStall = false;
@@ -726,7 +786,7 @@ private:
                         ? session->m_request.representation.contentLength
                         : session->m_declaredResponseTotal;
                     const qint64 finalOffset = session->m_buffer.windowEnd() + bufferedInWorker;
-                    const bool premature = (ctx->replyError != QNetworkReply::NoError)
+                    const bool premature = ctx->transferHadError
                         || (expectedTotal > 0 && finalOffset < expectedTotal);
                     if (premature && session->m_hasReadAnyBodyBytes) {
                         const bool canRetryRange = isRanged
@@ -756,7 +816,7 @@ private:
                 session->emitTimingStage("fetcher-continuation-stalled", false);
                 session->notifyContinuationStalled(emitTerminal);
             }
-            drainReply(session, gen);
+            drainPending(session, gen, /*allowResumeHttp=*/false);
             return;
         }
         completeReply(session, gen);
@@ -767,7 +827,7 @@ private:
         auto *ctx = session->m_workerCtx.get();
         if (ctx == nullptr || ctx->replyGeneration != gen || session->isCancelled()) return;
 
-        const QNetworkReply::NetworkError err = ctx->replyError;
+        const bool hadError = ctx->transferHadError;
         const bool headersOk = ctx->headersValidated;
         const quint64 replyEpoch = ctx->streamEpoch;
         abortCurrentReply(session);
@@ -791,7 +851,7 @@ private:
                                      : session->m_declaredResponseTotal;
             hadBody = session->m_hasReadAnyBodyBytes;
 
-            const bool premature = (err != QNetworkReply::NoError)
+            const bool premature = hadError
                 || (expectedTotal > 0 && windowEnd < expectedTotal);
 
             if (!premature && headersOk) {
@@ -886,16 +946,27 @@ private:
     void checkContinuationStall(const std::shared_ptr<HostStreamSession> &session)
     {
         auto *ctx = session->m_workerCtx.get();
-        if (ctx == nullptr || ctx->reply == nullptr || session->isCancelled()) return;
+        if (ctx == nullptr || (ctx->requestId == 0 && !ctx->requestFinished) || session->isCancelled()) return;
 
-        // While paused at the high watermark, a full reply read buffer (or an
-        // already-completed reply) proves backpressure is engaged rather than a
-        // silent upstream stall. Only open receive capacity that remains silent
-        // past the threshold counts as a stalled continuation.
-        const bool backpressured = ctx->replyFinished
-            || ctx->pendingBytesRemaining() > 0
-            || ctx->reply->bytesAvailable() >= kReplyReadBufferBytes;
+        // While libcurl is paused at backpressure, probe the underlying socket
+        // for peer half-close/reset. Once the peer has closed (TCP FIN/RST),
+        // resume libcurl briefly to drain the already-buffered tail and let
+        // libcurl deliver the exact CURLE_OK or CURLE_PARTIAL_FILE completion.
+        if (ctx->httpPaused && ctx->requestId != 0 && !ctx->drainingClosedPeer) {
+            const auto peer = m_http.inspectPausedPeer(ctx->requestId);
+            if (peer.peerClosed) {
+                ctx->drainingClosedPeer = true;
+                ctx->httpPaused = false;
+                m_http.resume(ctx->requestId);
+                return;
+            }
+        }
 
+        // While paused at the high watermark, a full 64 KiB read-ahead buffer
+        // (or a full stream buffer with spillover, or an already-completed
+        // transfer) proves backpressure is engaged rather than a silent
+        // upstream stall.
+        const qint64 pending = ctx->pendingBytesRemaining();
         bool stalledNow = false;
         bool tryRangeRetry = false;
         qint64 retryOffset = 0;
@@ -909,6 +980,11 @@ private:
                 || session->m_continuationStallMarkedForCurrentHold) {
                 return;
             }
+            const bool bufferFullWithSpill =
+                (session->m_buffer.bufferedAheadBytes() >= session->m_buffer.capacityBytes()) && pending > 0;
+            const bool backpressured = ctx->requestFinished
+                || pending >= kReplyReadBufferBytes
+                || bufferFullWithSpill;
             if (session->m_pausedAtHighWatermark && backpressured) {
                 return;
             }
@@ -979,49 +1055,108 @@ private:
         }
     }
 
-    QNetworkAccessManager *m_loopbackNam = nullptr;
-    QNetworkAccessManager *m_directNam = nullptr;
+    muzaiten::native::EventLoop &m_loop;
+    muzaiten::native::HttpClient &m_http;
 };
 
 struct HostStreamSession::WorkerBridge {
     std::mutex mutex;
+    std::condition_variable readyCv;
+    muzaiten::native::EventLoop *loop = nullptr;
     HostStreamFetcher::Worker *worker = nullptr;
+    bool ready = false;
     bool stopped = false;
+    std::jthread thread;
+
+    void start()
+    {
+        std::unique_lock lock(mutex);
+        if (thread.joinable() || stopped) return;
+        thread = std::jthread([this]() {
+            ::pthread_setname_np(::pthread_self(), "mzt-stream");
+            muzaiten::native::EventLoop evLoop;
+            muzaiten::native::HttpClient http(evLoop);
+            HostStreamFetcher::Worker w(evLoop, http);
+            bool shouldRun = false;
+            {
+                std::lock_guard guard(mutex);
+                loop = &evLoop;
+                worker = &w;
+                ready = true;
+                shouldRun = !stopped;
+                if (!shouldRun) {
+                    evLoop.quit();
+                }
+            }
+            readyCv.notify_all();
+
+            if (shouldRun) {
+                evLoop.run();
+            }
+
+            {
+                std::lock_guard guard(mutex);
+                stopped = true;
+                loop = nullptr;
+                worker = nullptr;
+            }
+        });
+        readyCv.wait(lock, [this]() { return ready || stopped; });
+    }
+
+    void stop()
+    {
+        std::jthread toJoin;
+        {
+            std::lock_guard lock(mutex);
+            stopped = true;
+            if (loop != nullptr) {
+                loop->quit();
+            }
+            readyCv.notify_all();
+            if (thread.joinable() && thread.get_id() != std::this_thread::get_id()) {
+                toJoin = std::move(thread);
+            }
+        }
+        if (toJoin.joinable()) {
+            toJoin.join();
+        }
+    }
 
     void dispatchStart(const std::shared_ptr<HostStreamSession> &session)
     {
         std::lock_guard lock(mutex);
-        if (stopped || worker == nullptr) return;
-        QMetaObject::invokeMethod(worker, [w = worker, session]() {
+        if (stopped || loop == nullptr || worker == nullptr) return;
+        loop->post([w = worker, session]() {
             w->startSession(session);
-        }, Qt::QueuedConnection);
+        });
     }
 
     void dispatchResume(const std::shared_ptr<HostStreamSession> &session)
     {
         std::lock_guard lock(mutex);
-        if (stopped || worker == nullptr) return;
-        QMetaObject::invokeMethod(worker, [w = worker, session]() {
+        if (stopped || loop == nullptr || worker == nullptr) return;
+        loop->post([w = worker, session]() {
             w->resumeSession(session);
-        }, Qt::QueuedConnection);
+        });
     }
 
     void dispatchReopenRange(const std::shared_ptr<HostStreamSession> &session, qint64 offset, quint64 epoch)
     {
         std::lock_guard lock(mutex);
-        if (stopped || worker == nullptr) return;
-        QMetaObject::invokeMethod(worker, [w = worker, session, offset, epoch]() {
+        if (stopped || loop == nullptr || worker == nullptr) return;
+        loop->post([w = worker, session, offset, epoch]() {
             w->reopenRangeSession(session, offset, epoch);
-        }, Qt::QueuedConnection);
+        });
     }
 
     void dispatchCancel(const std::shared_ptr<HostStreamSession> &session)
     {
         std::lock_guard lock(mutex);
-        if (stopped || worker == nullptr) return;
-        QMetaObject::invokeMethod(worker, [w = worker, session]() {
+        if (stopped || loop == nullptr || worker == nullptr) return;
+        loop->post([w = worker, session]() {
             w->cancelSession(session);
-        }, Qt::QueuedConnection);
+        });
     }
 };
 
@@ -1071,8 +1206,7 @@ bool HostStreamSession::validateUrlPolicy(QUrl &url, const QString &deliveryKind
         url.setHost(QStringLiteral("127.0.0.1"));
     }
 
-    QHostAddress addr;
-    const bool loopback = addr.setAddress(url.host()) && addr.isLoopback();
+    const bool loopback = isLoopbackIpLiteral(url.host());
     if (deliveryKind == QLatin1String("loopback-gateway")) {
         return scheme == QLatin1String("http") && loopback;
     }
@@ -2000,34 +2134,15 @@ HostStreamFetcher::~HostStreamFetcher()
 {
     cancelAll();
     if (m_bridge) {
-        std::lock_guard lock(m_bridge->mutex);
-        m_bridge->stopped = true;
-        m_bridge->worker = nullptr;
-    }
-    if (m_thread != nullptr) {
-        if (m_worker != nullptr) {
-            QMetaObject::invokeMethod(m_worker, [worker = m_worker]() {
-                delete worker;
-            }, Qt::BlockingQueuedConnection);
-            m_worker = nullptr;
-        }
-        m_thread->quit();
-        m_thread->wait();
-        delete m_thread;
-        m_thread = nullptr;
+        m_bridge->stop();
     }
 }
 
 void HostStreamFetcher::ensureWorkerStarted()
 {
-    if (m_thread != nullptr) return;
-    m_thread = new QThread;
-    m_thread->setObjectName(QStringLiteral("muzaiten-stream-fetcher"));
-    m_worker = new Worker;
-    m_worker->moveToThread(m_thread);
+    if (m_bridge) return;
     m_bridge = std::make_shared<HostStreamSession::WorkerBridge>();
-    m_bridge->worker = m_worker;
-    m_thread->start();
+    m_bridge->start();
 }
 
 std::shared_ptr<HostStreamSession> HostStreamFetcher::open(NetworkStreamRequest request)

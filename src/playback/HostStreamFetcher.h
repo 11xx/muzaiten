@@ -243,9 +243,9 @@ private:
     std::unique_ptr<WorkerContext> m_workerCtx;
 };
 
-// Owns a dedicated worker thread with its own Qt event loop and network access
-// managers so stream fetching and buffering run completely off the desktop and
-// playback runtime threads.
+// Owns a dedicated worker thread running a native EventLoop and libcurl
+// HttpClient so stream fetching and buffering run completely off the desktop
+// and playback runtime threads.
 class HostStreamFetcher final : public QObject {
     Q_OBJECT
 
@@ -265,8 +265,6 @@ private:
 
     void ensureWorkerStarted();
 
-    QThread *m_thread = nullptr;
-    Worker *m_worker = nullptr;
     std::shared_ptr<HostStreamSession::WorkerBridge> m_bridge;
     std::weak_ptr<HostStreamSession> m_activeSession;
 };

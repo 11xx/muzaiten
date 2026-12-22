@@ -3,21 +3,17 @@
 #include "app/StoreFile.h"
 
 #include "core/Track.h"
+#include "native/BackgroundHttpClient.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 
 #include <QJsonObject>
 #include <QList>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
 #include <QObject>
-#include <QPointer>
 #include <QTimer>
 
 #include <memory>
 #include <optional>
-
-class QNetworkReply;
 
 // Uploads the shared local listen history (ListenHistoryStore) to one
 // ListenBrainz-compatible destination and sends it rate-limited "playing now"
@@ -113,12 +109,13 @@ private:
         QStringList submittedIds;
         int settledCount = 0;
         int status = 0;
-        QNetworkReply::NetworkError networkError = QNetworkReply::NoError;
+        bool transportOk = true;
+        int transportErrorCode = 0;
         bool hasRateLimitResetIn = false;
         qint64 rateLimitResetInSecs = 0;
     };
     struct InFlightListen {
-        QPointer<QNetworkReply> reply;
+        muzaiten::native::HttpClient::RequestId requestId = 0;
         ScrobblePermit permit;
         RouteKey route;
         ScrobbleQueueEpoch queueEpoch;
@@ -154,13 +151,14 @@ private:
     QJsonObject metadataObject(const Track &track) const;
     QJsonObject additionalInfoObject(const Track &track) const;
     bool hasMinimumMetadata(const Track &track, bool warn = true) const;
-    void handleSubmissionFinished(QNetworkReply *reply, SubmissionKind kind, QStringList submittedIds);
+    void handleSubmissionFinished(const muzaiten::native::HttpResponse &response, SubmissionKind kind,
+                                  QStringList submittedIds);
     // Reads a validate-token reply. A status of 0 means no answer arrived, which
     // is an outcome of its own rather than a verdict on the token.
     static ScrobbleTestResult testResult(int status, const QString &errorString, const QJsonObject &body);
     void disableScrobbling(const QString &message);
 
-    QNetworkAccessManager *m_network = nullptr;
+    muzaiten::native::BackgroundHttpClient m_http{"mzt-lb"};
     QTimer *m_retryTimer = nullptr;
     QTimer *m_pendingAckRetryTimer = nullptr;
     QTimer *m_trackStartPlayingNowTimer = nullptr;
