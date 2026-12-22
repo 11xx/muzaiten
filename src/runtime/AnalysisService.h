@@ -1,12 +1,12 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "runtime/SemanticStatusProcess.h"
 
 #include <QElapsedTimer>
 #include <QJsonObject>
 #include <QObject>
 #include <QPointer>
-#include <QProcess>
 #include <QSet>
 
 struct AnalysisStatus {
@@ -49,25 +49,26 @@ signals:
     void notice(QString message, int timeoutMs);
     void stopped();
 private:
-    void readOutput(QProcess *process, QByteArray &buffer, bool analysis);
+    void readOutput(SemanticStatusProcess *process, QByteArray &buffer, bool analysis);
     void handleLine(const QByteArray &line, bool analysis);
-    void finishAnalysis(int exitCode, QProcess::ExitStatus status);
+    void finishAnalysis(int exitCode, SemanticStatusProcess::ExitStatus status);
     void maybeStopped();
-    void trackProcess(QProcess *process);
+    void trackProcess(SemanticStatusProcess *process);
+    void retireProcess(SemanticStatusProcess *process);
     StoreFile m_database;
     StoreFile m_settings;
     QString m_featuresPath;
     QString m_binary;
     int m_power = 0;
-    QProcess *m_process = nullptr;
-    QProcess *m_model = nullptr;
-    QPointer<QProcess> m_semantic;
+    SemanticStatusProcess *m_process = nullptr;
+    SemanticStatusProcess *m_model = nullptr;
+    QPointer<SemanticStatusProcess> m_semantic;
     QPointer<QTimer> m_semanticTimeout;
     quint64 m_semanticGeneration = 0;
     QByteArray m_stdout;
     QByteArray m_stderr;
     QByteArray m_diagnostics;
-    QSet<QProcess *> m_processes;
+    QSet<SemanticStatusProcess *> m_processes;
     QByteArray m_modelOutput;
     QByteArray m_modelError;
     QJsonObject m_result;

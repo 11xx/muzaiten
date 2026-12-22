@@ -4,11 +4,12 @@
 #include "domain/Checkpoint.h"
 
 #include <QElapsedTimer>
-#include <QFileSystemWatcher>
 #include <QJsonObject>
 #include <QTimer>
 
+#include <map>
 #include <memory>
+#include <string>
 
 class QSocketNotifier;
 
@@ -45,6 +46,9 @@ private:
     struct SleepMonitor;
     using Cut = muzaiten::domain::PairedCut;
     void observe(const Cut &cut);
+    void ensureInotify();
+    void closeInotify();
+    void handleInotifyReadable();
     void watchDestination();
     bool refreshFileVersions();
     void destinationChanged();
@@ -79,7 +83,10 @@ private:
     qint64 m_latestDirty = 0;
     qint64 m_retryAfter = 0;
     QTimer m_timer;
-    QFileSystemWatcher m_watcher;
+    int m_inotifyFd = -1;
+    QSocketNotifier *m_inotifyNotifier = nullptr;
+    std::map<std::string, int> m_watchedFiles;
+    std::map<std::string, int> m_watchedDirs;
     std::map<std::filesystem::path, std::optional<ScanReadWitness>> m_fileVersions;
     int m_mounts = -1;
     QSocketNotifier *m_mountWatch = nullptr;

@@ -5,14 +5,12 @@
 #include "domain/HistoryStore.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/SharingProjection.h"
+#include "native/Crypto.h"
 
-#include <QCryptographicHash>
-#include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
-#include <QRegularExpression>
-#include <QUrl>
+#include <filesystem>
 #include <map>
 
 namespace ObservedArtwork {
@@ -33,7 +31,8 @@ inline QByteArray encoded(const Object &object)
 
 inline QString digest(const QByteArray &bytes)
 {
-    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    return QString::fromStdString(muzaiten::native::sha256Hex(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(bytes.constData()), static_cast<size_t>(bytes.size()))));
 }
 
 inline Object coordinate(const Object &row)
@@ -49,9 +48,21 @@ inline bool safeKey(std::string_view spelling)
     const auto token = QString::fromUtf8(spelling).trimmed();
     if (token.isEmpty() || token.startsWith(u"//") || token.contains(u"://") || token.contains(QChar::Null))
         return false;
-    const auto scheme = QUrl(token).scheme();
-    return scheme != u"http" && scheme != u"https" && scheme != u"file" && scheme != u"data"
-        && scheme != u"blob" && scheme != u"ftp";
+    const qsizetype colon = token.indexOf(QLatin1Char(':'));
+    if (colon > 0) {
+        bool validScheme = token.at(0).isLetter();
+        for (qsizetype i = 1; validScheme && i < colon; ++i) {
+            const QChar c = token.at(i);
+            validScheme = c.isLetterOrNumber() || c == QLatin1Char('+') || c == QLatin1Char('-') || c == QLatin1Char('.');
+        }
+        if (validScheme) {
+            const QString scheme = token.left(colon).toLower();
+            if (scheme == u"http" || scheme == u"https" || scheme == u"file" || scheme == u"data"
+                || scheme == u"blob" || scheme == u"ftp")
+                return false;
+        }
+    }
+    return true;
 }
 
 inline QString pack(md::ByteView bytes)
@@ -73,8 +84,8 @@ struct Snapshot {
     Db db;
     explicit Snapshot(const domain::CorePath &path)
         : guard(sql::checkedResult(domain::CoreStore::open(path))),
-          db(QFile::encodeName(path.filePath()).constData(), false,
-             sql::privateFileExists(std::filesystem::path(QFile::encodeName(path.filePath()).constData())
+          db(std::filesystem::path(path.filePath().toStdString()), false,
+             sql::privateFileExists(std::filesystem::path(path.filePath().toStdString())
                                     .parent_path() / "history.sqlite"))
     {
         db.exec("BEGIN");
@@ -220,7 +231,14 @@ inline void capture(const AppPaths::Profile &profile, const Db &archive, const A
     const auto snapshot = Snapshot::open(profile);
     QHash<QByteArray, QString> receipts;
     bool ready = false;
-    static const QRegularExpression validSha(u"\\A[0-9a-f]{64}\\z"_s);
+    const auto isLowerHex64 = [](const QString &s) {
+        if (s.size() != 64) return false;
+        for (const QChar c : s) {
+            const ushort u = c.unicode();
+            if (!((u >= '0' && u <= '9') || (u >= 'a' && u <= 'f'))) return false;
+        }
+        return true;
+    };
     for (qsizetype i = 0; i < items.size(); ++i) {
         auto row = items.at(i).toObject();
         if (i < prefix.size()) {
@@ -232,7 +250,7 @@ inline void capture(const AppPaths::Profile &profile, const Db &archive, const A
         const auto image = input["artwork"_L1].toObject();
         const auto expected = image["sha256"_L1].toString().toLower();
         const bool excluded = input["exclude_artwork"_L1].toBool() || image["provisional"_L1].toBool()
-            || (image.contains("sha256"_L1) && !validSha.match(expected).hasMatch());
+            || (image.contains("sha256"_L1) && !isLowerHex64(expected));
         if (!snapshot && !excluded) continue;
         if (row["kind"_L1] != "track"_L1 && row["kind"_L1] != "recording"_L1) continue;
         const auto owner = coordinate(row);

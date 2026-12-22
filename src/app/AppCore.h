@@ -54,10 +54,11 @@ class MprisService;
 class PlaybackBackend;
 class PlayerCore;
 class PlaylistDatabase;
-class QProcess;
-class QLockFile;
-class QTemporaryDir;
 class RadioSession;
+namespace muzaiten::native {
+class LockFile;
+class ScopedTempDir;
+}
 class QueueSession;
 class OutputController;
 class PlaybackStateKeeper;
@@ -69,7 +70,6 @@ class ExtensionHost;
 struct ExtensionRadioPage;
 class HistoryWriter;
 class ServiceRoutingTable;
-class QRandomGenerator;
 class QThread;
 class SettingsStore;
 class WalCheckpointer;
@@ -579,8 +579,8 @@ private:
     void editPortableAnnotation(const Track &track, QString recording, const QString &preference,
                                 int rating, AnnotationReply reply, std::optional<muzaiten::QueueRevision::Fence> queueRevision = {});
     QJsonObject handlePortableIpc(const QString &command, const QJsonObject &args);
-    std::shared_ptr<QTemporaryDir> m_portableTransfer;
-    std::weak_ptr<QTemporaryDir> m_portableActive;
+    std::shared_ptr<muzaiten::native::ScopedTempDir> m_portableTransfer;
+    std::weak_ptr<muzaiten::native::ScopedTempDir> m_portableActive;
     QPointer<QObject> m_portableRequester;
     int m_portableAncestors = 0;
     QJsonObject handleIpcCommand(const QString &command, const QJsonObject &args);
@@ -711,7 +711,7 @@ private:
     std::unique_ptr<SettingsStore>     m_state;
     std::unique_ptr<FeatureStore>      m_features;
     std::unique_ptr<ListenHistoryStore> m_listenHistory;
-    std::unique_ptr<QLockFile> m_bridgeDeliveryLease;
+    std::unique_ptr<muzaiten::native::LockFile> m_bridgeDeliveryLease;
     std::shared_ptr<const muzaiten::domain::HistoryPath> m_selectedHistory;
     ScrobbleDeliveryPath m_deliveryPath;
     std::unique_ptr<ScrobbleDeliveryStore> m_delivery;
@@ -1089,7 +1089,8 @@ private:
     std::list<IpcDedupGlobalRef> m_ipcDedupGlobalEntries;
     QHash<QString, IpcTrackedPlayInstance> m_ipcTrackedPlayInstances;
     QVector<IpcDeferredMilestone> m_ipcDeferredMilestones;
-    QProcess         *m_featureIndexProcess = nullptr;
+    struct FeatureIndexJob;
+    std::shared_ptr<FeatureIndexJob> m_featureIndexJob;
     bool              m_featureIndexMaintenanceTried = false;
     QueueSession *m_queueSession = nullptr;
     bool              m_quitting = false;
@@ -1134,8 +1135,8 @@ private:
     bool              m_radioStartPreparing = false;
     quint64           m_radioRequestId = 0;
     quint64           m_radioStartPreparationId = 0;
-    // Generator for sessions built by radio starts; null means the global one.
-    QRandomGenerator *m_radioRng = nullptr;
+    // Optional test seam for deterministic RadioSession construction.
+    RadioSessionFactory m_radioSessionFactory;
     // Test seams: workerHook runs on the worker thread during preparation;
     // finishedHook runs on the runtime thread before completion is handled;
     // beforeCommitHook runs on the runtime thread after live usability checks

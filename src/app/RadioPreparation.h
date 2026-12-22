@@ -14,13 +14,13 @@
 #include <QStringList>
 #include <QVector>
 
+#include <functional>
 #include <memory>
 #include <optional>
 
 class Database;
 class FeatureStore;
 class ListenHistoryStore;
-class QRandomGenerator;
 class RadioSession;
 namespace muzaiten::domain { class HistoryPath; class HistoryStore; }
 
@@ -157,6 +157,19 @@ struct SeededRadioInputs {
 
 SeededRadioInputs prepareSeededRadio(const RadioSources &sources, const QStringList &requestedSeedPaths);
 
+// Optional test seam allowing callers to construct RadioSession instances with
+// a deterministic RNG without exposing Qt RNG types in app headers.
+struct RadioSessionFactory {
+    std::function<std::unique_ptr<RadioSession>(
+        QVector<TrackScorer::Candidate>, QHash<QString, TrackScorer::Affinity>, QHash<QString, double>,
+        TrackScorer::Candidate, int, qint64, TrackScorer::Weights, QHash<qint64, QVector<float>>,
+        TrackScorer::RadioSessionDecay)> makeSeeded;
+    std::function<std::shared_ptr<RadioSession>(
+        QVector<TrackScorer::Candidate>, QHash<QString, TrackScorer::Affinity>, QHash<QString, double>,
+        int, qint64, TrackScorer::Weights, QHash<qint64, QVector<float>>,
+        TrackScorer::RadioSessionDecay)> makeAnchorless;
+};
+
 // A mix or taste-seed (pool) start, fully decided by the runtime thread before the
 // preparation runs; the preparation draws the opening picks too.
 struct PoolRadioRequest {
@@ -168,7 +181,7 @@ struct PoolRadioRequest {
     TrackScorer::Weights weights;
     TrackScorer::RadioSessionDecay sessionDecay;
     qint64 nowSecs = 0;
-    QRandomGenerator *rng = nullptr;
+    RadioSessionFactory sessionFactory;
 };
 
 // An empty `session` means the request cannot start: the filtered pool, the

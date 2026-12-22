@@ -43,6 +43,7 @@ namespace {
 
 using muzaiten::runtime_ipc_detail::catalogueResultToJson;
 using muzaiten::runtime_ipc_detail::makeError;
+using muzaiten::runtime_ipc_detail::mintUuidString;
 using muzaiten::runtime_ipc_detail::parseClampedInt;
 using muzaiten::runtime_ipc_detail::parseVaultBackend;
 using muzaiten::runtime_ipc_detail::subjectKindName;
@@ -1113,7 +1114,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
     if (clientRoutes >= kMaxCatalogueRoutesPerClient || m_catalogueRoutes.size() >= kMaxTotalCatalogueRoutes) {
         return makeError(QStringLiteral("Too many open catalogue routes"), QStringLiteral("limit-exceeded"));
     }
-    const QString routeId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString routeId = mintUuidString();
     CatalogueRouteState state;
     state.routeId = routeId;
     state.clientId = clientId;
@@ -1305,7 +1306,7 @@ QJsonObject RuntimeIpcV2::handleTrackEntityDetail(const QJsonObject &args)
         return makeError(QStringLiteral("Too many open catalogue routes"), QStringLiteral("limit-exceeded"));
     }
 
-    const QString routeId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString routeId = mintUuidString();
     const QString destination = target.value(QStringLiteral("destination")).toString();
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
@@ -1901,7 +1902,7 @@ QJsonObject RuntimeIpcV2::handleExtensionSignInBegin(const QJsonObject &args)
 
     const QString owner = QStringLiteral("ipc:%1:%2")
         .arg(clientId)
-        .arg(QUuid::createUuid().toString(QUuid::Id128));
+        .arg(QString::fromStdString(muzaiten::native::randomHex(16)));
     const bool started = m_core.m_extensions->beginSignIn(id, *connRef, owner);
     if (!started) {
         ExtensionSignIn::View unavailable;

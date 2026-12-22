@@ -3,14 +3,11 @@
 #include "core/MediaRef.h"
 #include "core/TrackJson.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-
 #include <cerrno>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <linux/openat2.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -133,12 +130,14 @@ QString probePathReason(const QString &path,
     if (path.isEmpty() || TrackJson::publicPath(path) != path || isExtensionMedia(path)) {
         return {};
     }
-    const QString cleaned = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+    std::error_code ec;
+    std::string native = std::filesystem::absolute(std::filesystem::path(path.toStdString()), ec).lexically_normal().string();
+    while (native.size() > 1 && native.back() == '/') native.pop_back();
+    const QString cleaned = QString::fromStdString(native);
     if (cleaned.isEmpty() || !cleaned.startsWith(u'/') || cleaned.startsWith(QLatin1String("//"))
         || cleaned.contains(QChar::Null)) {
         return QStringLiteral("invalid local file path.");
     }
-    const std::string native = QFile::encodeName(cleaned).toStdString();
     if (native.empty() || native.size() > 4096) {
         return QStringLiteral("file path isn't supported.");
     }

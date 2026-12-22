@@ -3,14 +3,13 @@
 #include "core/MediaRef.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
+#include "native/Crypto.h"
 #include "player/PlayerCore.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "projections/HistoryAffinityProjection.h"
 
-#include <QCryptographicHash>
-#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QScopeGuard>
@@ -170,7 +169,7 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
                 setMember(source, "file", stringValue(file));
         }
         if (command.recording.empty() && !track.path.isEmpty()) {
-            const auto selected = core->ratingSelection(QFile::encodeName(track.path).toStdString());
+            const auto selected = core->ratingSelection(track.path.toStdString());
             if (selected && *selected) {
                 command.recording = (*selected)->recording;
                 if (get<Value::Map>(&source)->empty())
@@ -283,10 +282,11 @@ namespace {
 
 std::string backfillId(std::string_view prefix, const QJsonArray &coordinate)
 {
-    const auto digest = QCryptographicHash::hash(QJsonDocument(coordinate).toJson(QJsonDocument::Compact),
-        QCryptographicHash::Sha256);
+    const auto json = QJsonDocument(coordinate).toJson(QJsonDocument::Compact);
+    const auto digest = muzaiten::native::sha256Bytes(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(json.constData()), static_cast<size_t>(json.size())));
     muzaiten::musicdata::TypeId::Entropy entropy{};
-    std::copy_n(reinterpret_cast<const std::uint8_t *>(digest.constData()), entropy.size(), entropy.begin());
+    std::copy_n(digest.data(), entropy.size(), entropy.begin());
     return muzaiten::musicdata::TypeId::mint(prefix, 0, entropy).format();
 }
 
@@ -338,7 +338,7 @@ void AppCore::publishBackfillPage(const QString &account, ScrobbleBackfill::Obse
                 return result->matches.front().canonical;
         }
         if (path.isEmpty()) return {};
-        const auto selected = core->ratingSelection(QFile::encodeName(path).toStdString());
+        const auto selected = core->ratingSelection(path.toStdString());
         return selected && *selected ? (*selected)->recording : std::string();
     };
     if (imports) {

@@ -9,6 +9,7 @@
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
+#include "native/Crypto.h"
 #include "native/SqliteDb.h"
 #include "core/MetadataBlob.h"
 #include "domain/CoreStore.h"
@@ -25,8 +26,6 @@
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QCollator>
-#include <QDir>
-#include <QFileInfo>
 #include <QHash>
 #include <QJsonDocument>
 #include <QMap>
@@ -34,14 +33,15 @@
 #include <QMutexLocker>
 #include <QScopeGuard>
 #include <QSet>
-#include <QUuid>
 #include <QVarLengthArray>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -109,8 +109,9 @@ class ReadStores final {
 public:
     ReadStores(LibraryReader::Paths storePaths, const QString &coreFile)
         : importLane(coreFile.isEmpty() && storePaths.selectedHistory ? storePaths.selectedHistory->corePath().filePath() : coreFile,
-                     [this] { core.store.reset(); }), paths(std::move(storePaths)), library(QUuid::createUuid().toString()),
-          playlists(QUuid::createUuid().toString()), m_featuresStamp(featureStamp(this->paths.features))
+                     [this] { core.store.reset(); }), paths(std::move(storePaths)),
+          library(QString::fromStdString(muzaiten::native::randomUuidV4())),
+          playlists(QString::fromStdString(muzaiten::native::randomUuidV4())), m_featuresStamp(featureStamp(this->paths.features))
     {
     }
     bool open(QString &error)
@@ -193,8 +194,13 @@ public:
 private:
     static qint64 featureStamp(const QString &path)
     {
-        const QFileInfo info(path);
-        return info.exists() ? info.lastModified().toMSecsSinceEpoch() ^ info.size() : 0;
+        if (path.isEmpty()) return 0;
+        struct stat st{};
+        const std::string native = path.toStdString();
+        if (::stat(native.c_str(), &st) != 0) return 0;
+        const qint64 mtimeMs = static_cast<qint64>(st.st_mtim.tv_sec) * 1000
+            + static_cast<qint64>(st.st_mtim.tv_nsec) / 1'000'000;
+        return mtimeMs ^ static_cast<qint64>(st.st_size);
     }
     void refreshFeatures()
     {
@@ -598,15 +604,17 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
             return;
         }
         if (directories.contains(display)) return;
-        const QFileInfo info(display);
-        if (info.isSymLink() || !info.isDir()) return;
+        struct stat st{};
+        const std::string displayNative = display.toStdString();
+        if (::lstat(displayNative.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return;
         budget.accept(sizeof(QString) + display.size() * sizeof(QChar));
         directories.insert(display);
     };
-    const auto name = QFile::encodeName(directory);
-    const QFileInfo parent(directory);
-    const bool canOpen = directory.isEmpty() || (parent.isDir() && !parent.isSymLink());
-    if (canOpen) requireRead(core.visitLocalDirectory(name.toStdString(), scope, {addDirectory, [&](const LocalDirectoryFile &file) {
+    const std::string name = directory.toStdString();
+    struct stat parentSt{};
+    const bool canOpen = directory.isEmpty()
+        || (::lstat(name.c_str(), &parentSt) == 0 && !S_ISLNK(parentSt.st_mode) && S_ISDIR(parentSt.st_mode));
+    if (canOpen) requireRead(core.visitLocalDirectory(name, scope, {addDirectory, [&](const LocalDirectoryFile &file) {
         const auto display = representablePath(file.path);
         if (display.isEmpty()) {
             rows.hasUnrepresentableNames = true;
@@ -1070,7 +1078,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             if (expected && (!expected->localFile || expected->localFile->id.toUtf8() != source.file
                 || expected->path != source.path || expected->localCatalogue != album.identity(source))) return;
             const auto minVersion = expected ? expected->localFile->placementVersion : source.version;
-            requireRead(core.visitLocalFile(QFile::encodeName(source.path).toStdString(),
+            requireRead(core.visitLocalFile(source.path.toStdString(),
                 {source.file.toStdString(), minVersion}, [&](const LocalDirectoryFile &file) {
                     if (file.pending && query.oneFilePerSlot) return;
                     if (expected && !matchesSelectedFile(file, *expected)) return;
@@ -1170,7 +1178,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 }
                 continue;
             }
-            const auto native = QFile::encodeName(track.path).toStdString();
+            const auto native = track.path.toStdString();
             if (representablePath(native) != track.path
                 || (!track.localFile->adHoc && roots && std::ranges::none_of(*roots, [&](const auto &root) {
                     return native.starts_with(root == "/" ? root : root + '/');
@@ -2181,7 +2189,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             const auto &ref = refs[static_cast<std::size_t>(i)];
             const auto &album = *ref.album;
             const auto &source = album.sources[ref.sourceIdx];
-            requireRead(core.visitLocalFile(QFile::encodeName(source.path).toStdString(),
+            requireRead(core.visitLocalFile(source.path.toStdString(),
                 {source.file.toStdString(), source.version}, [&](const LocalDirectoryFile &file) {
                     if (file.pending && query.oneFilePerSlot) return;
                     auto track = projectBrowseFile(file, source, album);
@@ -2248,11 +2256,16 @@ template<class Visit>
 void readSelectedFile(const CorePath &path, ReadStores &owned, const Track &track, bool acceptCompletedCapture,
     const std::function<bool()> &cancelled, Visit visit)
 {
-    const auto native = QFile::encodeName(track.path).toStdString();
+    const auto native = track.path.toStdString();
     if (representablePath(native) != track.path) return;
-    const auto parentPath = QFileInfo(track.path).absolutePath();
-    const QFileInfo parent(parentPath);
-    if (!parent.isDir() || parent.isSymLink()) return;
+    std::error_code ec;
+    const auto parentFs = std::filesystem::absolute(std::filesystem::path(native), ec).lexically_normal().parent_path();
+    std::string parentStr = parentFs.string();
+    if (parentStr.empty()) parentStr = "/";
+    while (parentStr.size() > 1 && parentStr.back() == '/') parentStr.pop_back();
+    struct stat parentSt{};
+    if (::lstat(parentStr.c_str(), &parentSt) != 0 || S_ISLNK(parentSt.st_mode) || !S_ISDIR(parentSt.st_mode)) return;
+    const QString parentPath = QString::fromStdString(parentStr);
     if (!track.localFile->adHoc) {
         const auto scope = configuredLocalRoots(owned.library, parentPath);
         if (scope && std::ranges::none_of(*scope, [&](const auto &root) {
@@ -2989,8 +3002,10 @@ void LibraryReader::localPlaylistFiles(QObject *context, Async::Revision revisio
                     continue;
                 }
                 seen.insert(path, result->size());
-                const auto native = QFile::encodeName(path).toStdString();
-                if (!path.startsWith('/') || path.contains(QChar::Null) || QDir::cleanPath(path) != path
+                const auto native = path.toStdString();
+                std::string cleanedNative = std::filesystem::path(native).lexically_normal().string();
+                while (cleanedNative.size() > 1 && cleanedNative.back() == '/') cleanedNative.pop_back();
+                if (!path.startsWith('/') || path.contains(QChar::Null) || cleanedNative != native
                     || native.size() > muzaiten::domain::detail::maxScanPathBytes || representablePath(native) != path) {
                     if (complete) throw AsyncStoreRejection("Invalid playlist path");
                     continue;
@@ -3148,7 +3163,7 @@ void LibraryReader::personalAnnotations(QObject *context, Async::Revision revisi
                         throw AsyncStoreRejection("The selected Core file or binding has changed");
                     original = capture->recording;
                 } else {
-                    const auto native = QFile::encodeName(file.path).toStdString();
+                    const auto native = file.path.toStdString();
                     if (representablePath(native) != file.path) throw AsyncStoreRejection("The file has no Core recording");
                     const auto held = requireRead(core.ratingSelection(native));
                     const auto liveWitness = scanPathWitness(native);

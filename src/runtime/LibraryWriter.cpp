@@ -5,10 +5,10 @@
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
+#include "native/Crypto.h"
 #include "native/SqliteDb.h"
 #include "scrobble/ListenHistoryStore.h"
 
-#include <QUuid>
 #include <stdexcept>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -18,8 +18,8 @@ namespace {
 class WriteStores final {
 public:
     explicit WriteStores(LibraryWriter::Paths storePaths)
-        : paths(std::move(storePaths)), library(QUuid::createUuid().toString()),
-          playlists(QUuid::createUuid().toString()), history(this->paths.history.path()) {}
+        : paths(std::move(storePaths)), library(QString::fromStdString(muzaiten::native::randomUuidV4())),
+          playlists(QString::fromStdString(muzaiten::native::randomUuidV4())), history(this->paths.history.path()) {}
     bool open(QString &error)
     {
         if (ready) return true;

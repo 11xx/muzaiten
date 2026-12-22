@@ -16,25 +16,38 @@
 #include "reco/RadioHistory.h"
 #include "reco/WeightLearnerData.h"
 #include "musicdata/RecordShape.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
 #include "projections/CatalogueSnapshot.h"
 #include "projections/HistoryAffinityProjection.h"
 #include "reco/RadioSession.h"
 #include "runtime/LocalCatalogue.h"
 #include "scrobble/ListenHistoryStore.h"
 
-#include <QFile>
-#include <QFileInfo>
-#include <QRandomGenerator>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QUrl>
-#include <QUuid>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <random>
 #include <unordered_map>
 
 namespace {
+
+std::mt19937_64 &threadRng()
+{
+    thread_local std::mt19937_64 engine = [] {
+        const auto seedBytes = muzaiten::native::randomBytes(8);
+        std::uint64_t seed = 0x9E3779B97F4A7C15ULL;
+        if (seedBytes.size() == sizeof(seed)) {
+            std::memcpy(&seed, seedBytes.data(), sizeof(seed));
+        }
+        return std::mt19937_64(seed);
+    }();
+    return engine;
+}
 
 constexpr int kRadioNeighborAugmentLimit = 200;
 // The analyzer publishes a top-100 graph by default.
@@ -364,8 +377,7 @@ QVector<Track> RadioSources::randomTracks(int count, const QSet<QString> &exclud
             if (!excludePaths.isEmpty() && excludePaths.contains(snap.qstring(tr.path))) continue;
             indices.push_back(static_cast<std::uint32_t>(i));
         }
-        auto *rng = QRandomGenerator::global();
-        std::shuffle(indices.begin(), indices.end(), *rng);
+        std::shuffle(indices.begin(), indices.end(), threadRng());
         const std::size_t take = std::min<std::size_t>(static_cast<std::size_t>(count), indices.size());
         QVector<Track> tracks;
         tracks.reserve(static_cast<qsizetype>(take));
@@ -378,8 +390,7 @@ QVector<Track> RadioSources::randomTracks(int count, const QSet<QString> &exclud
     const auto &files = localFiles();
     for (auto it = files.cbegin(); it != files.cend(); ++it)
         if (!excludePaths.contains(it.key())) paths.push_back(it.key());
-    auto *rng = QRandomGenerator::global();
-    std::shuffle(paths.begin(), paths.end(), *rng);
+    std::shuffle(paths.begin(), paths.end(), threadRng());
     QVector<Track> tracks;
     for (const auto &path : paths.first(std::min<qsizetype>(count, paths.size())))
         tracks.push_back(files[path].track);
@@ -620,7 +631,7 @@ QVector<RadioCandidateRow> RadioSources::localCandidateRows(int limit, const QSt
         }
 
         if (limit > 0 && matched.size() > static_cast<std::size_t>(limit)) {
-            std::shuffle(matched.begin(), matched.end(), *QRandomGenerator::global());
+            std::shuffle(matched.begin(), matched.end(), threadRng());
             matched.resize(static_cast<std::size_t>(limit));
         } else {
             std::sort(matched.begin(), matched.end(), [&](std::uint32_t a, std::uint32_t b) {
@@ -655,7 +666,7 @@ QVector<RadioCandidateRow> RadioSources::localCandidateRows(int limit, const QSt
         })) rows.push_back(SelectedRadioLibrary::candidateRow(file));
     }
     if (limit > 0 && rows.size() > limit) {
-        std::shuffle(rows.begin(), rows.end(), *QRandomGenerator::global());
+        std::shuffle(rows.begin(), rows.end(), threadRng());
         rows.resize(limit);
     }
     return rows;
@@ -1252,9 +1263,10 @@ Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blo
         if (!m_selected->core || track.path.isEmpty() || track.hasServiceSource()) return {};
         const auto available = [&](const QString &path) {
             const auto *entry = localFile(path);
+            std::error_code ec;
             return entry != nullptr && !blockedPaths.contains(path)
                 && !entry->neverRadio && !entry->canonicalNeverRadio
-                && QFileInfo(path).isFile();
+                && std::filesystem::is_regular_file(std::filesystem::path(path.toStdString()), ec);
         };
         const auto best = [&](const QStringList &paths, bool usePin) -> Track {
             QVector<QualityRank::Copy> copies;
@@ -1343,7 +1355,7 @@ Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blo
         }
         const auto recording = track.localCatalogue
             ? track.localCatalogue->recording.toStdString()
-            : m_selected->core->observedRecordingForPath(QFile::encodeName(track.path).toStdString()).value_or("");
+            : m_selected->core->observedRecordingForPath(track.path.toStdString()).value_or("");
         if (recording.empty()) return {};
 
         // S06 fallback only ranks eligible local files with an accepted
@@ -1365,10 +1377,11 @@ Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blo
                 if (!locator || !*locator || (*locator)->empty()) continue;
                 QString peerPath;
                 if ((*locator)->starts_with("file:")) {
-                    const auto url = QUrl::fromEncoded(QByteArray::fromStdString(**locator), QUrl::StrictMode);
-                    if (url.isLocalFile() && url.host().isEmpty()) peerPath = url.toLocalFile();
+                    if (const auto local = muzaiten::native::localPathFromFileUrl(**locator)) {
+                        peerPath = QString::fromStdString(*local);
+                    }
                 } else {
-                    peerPath = QFile::decodeName(QByteArray::fromStdString(**locator));
+                    peerPath = QString::fromStdString(**locator);
                 }
                 if (!peerPath.isEmpty() && !paths.contains(peerPath)) paths.push_back(peerPath);
             }
@@ -1428,7 +1441,7 @@ Track RadioSources::resolvePick(const QString &path, const QSet<QString> &blocke
 
 RadioWorkerStores::RadioWorkerStores(const RadioStorePaths &paths)
 {
-    const QString connectionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString connectionId = QString::fromStdString(muzaiten::native::randomUuidV4());
     m_library = std::make_unique<Database>(QStringLiteral("radio-preparation-%1").arg(connectionId));
     if (!m_library->openReadOnly(paths.library.path())) {
         m_error = m_library->lastError();
@@ -1547,10 +1560,16 @@ PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequ
     }
 
     QHash<qint64, QVector<float>> embeddings = sources.embeddingsForSession(pool);
-    auto session = std::make_shared<RadioSession>(std::move(pool), std::move(affinities),
-                                                  sources.genreIdf(genreAliases, ignoredRadioGenres),
-                                                  request.exploration, request.nowSecs, request.rng, request.weights,
-                                                  std::move(embeddings), request.sessionDecay);
+    auto genreIdf = sources.genreIdf(genreAliases, ignoredRadioGenres);
+    auto session = request.sessionFactory.makeAnchorless
+        ? request.sessionFactory.makeAnchorless(
+              std::move(pool), std::move(affinities), std::move(genreIdf),
+              request.exploration, request.nowSecs, request.weights,
+              std::move(embeddings), request.sessionDecay)
+        : std::make_shared<RadioSession>(
+              std::move(pool), std::move(affinities), std::move(genreIdf),
+              request.exploration, request.nowSecs, nullptr, request.weights,
+              std::move(embeddings), request.sessionDecay);
     if (request.taste) {
         TasteProfile canonical = TasteProfiles::withAliases(*request.taste, genreAliases);
         QByteArray bytes;

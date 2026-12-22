@@ -10,15 +10,14 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QEventLoop>
-#include <QFileInfo>
-#include <QFile>
-#include <optional>
-#include <QFileSystemWatcher>
-#include <QTimer>
 #include <cerrno>
 #include <cstdio>
+#include <fcntl.h>
+#include <filesystem>
+#include <optional>
 #include <poll.h>
+#include <string>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -95,15 +94,25 @@ int peerProcess(int socket, pid_t &pid)
     return fd;
 }
 
-std::optional<int> exitStatus(int process, QFile &stat)
+std::optional<int> exitStatus(int process, int statFd)
 {
     const auto decode = [](int status) {
         return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     };
     // Procfs retains field 52 (the wait status) while the exited process is a zombie.
     // A masked field reads as zero, so only a nonzero value overrides the desktop receipt.
-    if (stat.isOpen()) {
-        const auto record = stat.readAll();
+    if (statFd >= 0) {
+        QByteArray record;
+        char buf[4096];
+        for (;;) {
+            const ssize_t n = ::read(statFd, buf, sizeof(buf));
+            if (n > 0) {
+                record.append(buf, static_cast<qsizetype>(n));
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
         const auto fields = record.mid(record.lastIndexOf(')') + 2).simplified().split(' ');
         bool valid = false;
         const int status = fields.value(49).toInt(&valid);
@@ -127,27 +136,46 @@ QString connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, const 
     const auto path = IpcSocket::controlPath(stateDir);
     QString socketError;
     if (!IpcSocket::validateSocketPath(path, &socketError)) return socketError;
-    const QByteArray encodedPath = QFile::encodeName(path);
-    const std::string_view pathView(encodedPath.constData(), static_cast<size_t>(encodedPath.size()));
-    QFileSystemWatcher watcher;
-    QEventLoop changes;
-    QTimer timer;
-    timer.setTimerType(Qt::PreciseTimer);
-    timer.setSingleShot(true);
+    const std::string encodedPath = path.toStdString();
+    int inotifyFd = -1;
+    const auto closeInotify = qScopeGuard([&] {
+        if (inotifyFd >= 0) ::close(inotifyFd);
+    });
     if (wait) {
         if (!IpcSocket::ensureSocketDirectory(path, &socketError)) return socketError;
-        watcher.addPath(QFileInfo(path).absolutePath());
-        QObject::connect(&watcher, &QFileSystemWatcher::directoryChanged, &changes, &QEventLoop::quit);
-        QObject::connect(&timer, &QTimer::timeout, &changes, &QEventLoop::quit);
-        timer.start(static_cast<int>(deadline.remainingTime()));
+        std::error_code ec;
+        const auto watchDir = std::filesystem::absolute(std::filesystem::path(encodedPath), ec).parent_path();
+        inotifyFd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (inotifyFd >= 0) {
+            constexpr uint32_t kDirMask = IN_CREATE | IN_MOVED_TO | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+            if (::inotify_add_watch(inotifyFd, watchDir.c_str(), kDirMask) < 0) {
+                ::close(inotifyFd);
+                inotifyFd = -1;
+            }
+        }
     }
     for (;;) {
-        if (socket.connect(pathView, static_cast<int>(deadline.remainingTime()))) return {};
+        if (socket.connect(encodedPath, static_cast<int>(deadline.remainingTime()))) return {};
         if (!wait) return u"No running desktop owns this profile"_s;
-        if (deadline.hasExpired() || !timer.isActive()) return u"Timed out waiting for the profile owner"_s;
-        if (watcher.directories().isEmpty()) return u"The profile runtime directory is unavailable"_s;
+        const auto remaining = deadline.remainingTime();
+        if (deadline.hasExpired() || remaining <= 0) return u"Timed out waiting for the profile owner"_s;
+        if (inotifyFd < 0) return u"The profile runtime directory is unavailable"_s;
         socket.close();
-        changes.exec();
+        pollfd pfd{inotifyFd, POLLIN, 0};
+        int ready = 0;
+        do {
+            const auto left = deadline.remainingTime();
+            if (left <= 0) return u"Timed out waiting for the profile owner"_s;
+            ready = ::poll(&pfd, 1, static_cast<int>(left));
+        } while (ready < 0 && errno == EINTR);
+        if (ready <= 0) return u"Timed out waiting for the profile owner"_s;
+        alignas(struct inotify_event) char buf[4096];
+        for (;;) {
+            const ssize_t n = ::read(inotifyFd, buf, sizeof(buf));
+            if (n > 0) continue;
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
     }
 }
 
@@ -202,24 +230,30 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
     const bool awaitOwner = wait && (command == u"instance" || command == u"startup");
     if (playback) {
         args.insert(u"profile"_s, IpcSocket::profileId(stateDir));
-        const QByteArray encodedServer = QFile::encodeName(IpcSocket::serverPath(stateDir));
-        if (!socket.connect(std::string_view(encodedServer.constData(), static_cast<size_t>(encodedServer.size())),
-                            static_cast<int>(deadline.remainingTime())))
+        const std::string encodedServer = IpcSocket::serverPath(stateDir).toStdString();
+        if (!socket.connect(encodedServer, static_cast<int>(deadline.remainingTime())))
             return fail(u"No running runtime owns this profile"_s);
     } else if (const auto error = connectToDesktopOwner(socket, stateDir, deadline, awaitOwner); !error.isEmpty()) {
         return fail(error);
     }
-    QFile stat;
+    int statFd = -1;
     pid_t pid = 0;
     int process = -1;
-    const auto closeProcess = qScopeGuard([&] { if (process >= 0) ::close(process); });
+    const auto closeFds = qScopeGuard([&] {
+        if (statFd >= 0) ::close(statFd);
+        if (process >= 0) ::close(process);
+    });
     if (command == u"quit" && wait) {
         process = peerProcess(socket.fd(), pid);
         if (process < 0) return fail(u"Could not identify the desktop process"_s);
-        stat.setFileName(u"/proc/%1/stat"_s.arg(pid));
-        if (stat.open(QIODevice::ReadOnly)) {
+        const std::string statPath = "/proc/" + std::to_string(pid) + "/stat";
+        statFd = ::open(statPath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (statFd >= 0) {
             pollfd alive{process, POLLIN, 0};
-            if (::poll(&alive, 1, 0) != 0) stat.close();
+            if (::poll(&alive, 1, 0) != 0) {
+                ::close(statFd);
+                statFd = -1;
+            }
         }
     }
     args.insert(u"timeout_ms"_s, deadline.remainingTime());
@@ -246,7 +280,7 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
             ready = ::poll(&event, 1, static_cast<int>(deadline.remainingTime()));
         } while (ready < 0 && errno == EINTR);
         if (ready <= 0 || !(event.revents & POLLIN)) return fail(u"Timed out waiting for process exit"_s);
-        const auto code = exitStatus(process, stat).value_or(result.value(u"exit_code"_s).toInt(-1));
+        const auto code = exitStatus(process, statFd).value_or(result.value(u"exit_code"_s).toInt(-1));
         result.insert(u"pid"_s, pid);
         result.insert(u"exit_code"_s, code >= 0 ? QJsonValue(code) : QJsonValue(QJsonValue::Null));
         result.insert(u"exited"_s, true);

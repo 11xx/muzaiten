@@ -48,18 +48,18 @@ private slots:
         elapsed.start();
         helper.cancel();
         while (elapsed.elapsed() < 1'500
-               && (!heartbeat || helper.state() != QProcess::NotRunning || !fixture.providerExited())) {
+               && (!heartbeat || helper.state() != SemanticStatusProcess::NotRunning || !fixture.providerExited())) {
             QTest::qWait(10);
         }
         const bool providerExited = fixture.providerExited();
-        QVERIFY(fixture.recordResult(elapsed.elapsed(), helper.state() == QProcess::NotRunning, heartbeat));
+        QVERIFY(fixture.recordResult(elapsed.elapsed(), helper.state() == SemanticStatusProcess::NotRunning, heartbeat));
         qInfo("Fixture %s: helper=%lld provider=%lld sentinel=%lld exit=%lldms reaped=%d status=%d",
               qPrintable(state.path()),
               fixture.read(QStringLiteral("helper")).value(QStringLiteral("pid")).toInteger(),
               fixture.read(QStringLiteral("provider")).value(QStringLiteral("pid")).toInteger(),
               fixture.read(QStringLiteral("sentinel")).value(QStringLiteral("pid")).toInteger(),
               elapsed.elapsed(), int(providerExited), fixture.providerWaitStatus);
-        QCOMPARE(helper.state(), QProcess::NotRunning);
+        QCOMPARE(helper.state(), SemanticStatusProcess::NotRunning);
         QVERIFY(heartbeat);
         QVERIFY2(providerExited, "The provider grandchild must exit and be reaped within 1500 ms");
         QVERIFY(WIFSIGNALED(fixture.providerWaitStatus));
@@ -94,8 +94,8 @@ private slots:
         helper.start(fixture.binary, {jsonl ? QStringLiteral("relay") : QStringLiteral("status")});
         QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(), 2'000);
         QVERIFY(fixture.release());
-        QTRY_COMPARE_WITH_TIMEOUT(helper.state(), QProcess::NotRunning, 2'000);
-        QCOMPARE(helper.exitStatus(), QProcess::NormalExit);
+        QTRY_COMPARE_WITH_TIMEOUT(helper.state(), SemanticStatusProcess::NotRunning, 2'000);
+        QCOMPARE(helper.exitStatus(), SemanticStatusProcess::NormalExit);
         QCOMPARE(helper.exitCode(), 0);
         const QByteArray output = helper.readAllStandardOutput();
         QVERIFY(output.endsWith('\n'));

@@ -1,8 +1,5 @@
 #include "app/StorePathChecks.h"
 
-#include <QDir>
-#include <QFile>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -20,9 +17,10 @@ namespace fs = std::filesystem;
 
 fs::path absolute(const QString &path)
 {
-    const fs::path native = QFile::encodeName(path).constData();
+    const fs::path native(path.toStdString());
     if (native.is_absolute()) return native;
-    return fs::path(QFile::encodeName(QDir::currentPath()).constData()) / native;
+    std::error_code ec;
+    return fs::current_path(ec) / native;
 }
 
 // Canonicalize every existing prefix. A missing suffix can be checked against
@@ -145,7 +143,7 @@ fs::path checkDatabaseFile(const QString &path, const fs::path &root, bool noAli
 std::optional<struct stat> privateFile(const fs::path &path)
 {
     struct stat info {};
-    const auto name = QFile::decodeName(path.c_str());
+    const auto name = QString::fromStdString(path.string());
     if (::lstat(path.c_str(), &info) != 0) {
         if (errno == ENOENT) return std::nullopt;
         throw Refusal(name, QStringLiteral("Cannot verify domain store file"));
@@ -216,7 +214,7 @@ bool copyStoreFileToScratch(const fs::path &source, const struct stat &expectedS
 void checkDatabase(const QString &db, const fs::path &root, bool noAliases)
 {
     const auto target = checkDatabaseFile(db, root, noAliases);
-    const QString canonical = QFile::decodeName(target.c_str());
+    const QString canonical = QString::fromStdString(target.string());
     const bool aliased = absolute(db) != target;
     for (const auto *suffix : {"-wal", "-shm", "-journal", ".lock"}) {
         const auto extension = QString::fromLatin1(suffix);

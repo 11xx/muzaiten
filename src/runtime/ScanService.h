@@ -7,7 +7,6 @@
 #include <QJsonArray>
 #include <QObject>
 #include <QStringList>
-#include <QUuid>
 #include <memory>
 #include <string>
 #include <vector>
@@ -35,7 +34,7 @@ struct ScanOutcome {
     QString error;
     bool drained = false;
     qint64 deferred = 0;
-    QUuid priorityRequest = {};
+    QString priorityRequest = {};
 };
 Q_DECLARE_METATYPE(ScanProgress)
 Q_DECLARE_METATYPE(ScanOutcome)
@@ -55,7 +54,7 @@ public:
     void scanEnabledSourceDirectories(bool force = false);
     void scanSourceRoots(QVector<ScanRoot> roots, bool force = false);
     void startMetadataFill(const QStringList &paths);
-    void requestPriorityMetadata(const QString &path, const QUuid &request);
+    void requestPriorityMetadata(const QString &path, const QString &request);
     void ensureDirectoryScanned(const QString &directory);
     void setLocalSource(bool local);
     void pumpMetadataFill();
@@ -88,12 +87,12 @@ private:
     void beginSession();
     void endSessionIfIdle();
     void startNext();
-    void startFill(const QStringList &paths, const QString &priorityDirectory, const QUuid &request = {});
+    void startFill(const QStringList &paths, const QString &priorityDirectory, const QString &request = {});
     void cancelQueuedPriority();
     void scanDirectory(const QString &root, int rootId);
     QString scanError() const;
     void finishScan(const ScanStore::Run &run, qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled);
-    void finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled, const QUuid &request);
+    void finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled, const QString &request);
     int profile() const;
     std::unique_ptr<ScanStore> m_store;
     SettingsStore &m_settings;
@@ -104,7 +103,7 @@ private:
     QVector<ScanRoot> m_pendingRoots;
     QString m_priorityDirectory;
     QString m_priorityFile;
-    QUuid m_priorityRequest;
+    QString m_priorityRequest;
     QString m_scanError;
     QString m_fillError;
     QString m_fingerprintError;

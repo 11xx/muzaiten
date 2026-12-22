@@ -3,10 +3,19 @@
 
 namespace {
 
+using muzaiten::runtime_ipc_detail::absoluteFilePathQ;
+using muzaiten::runtime_ipc_detail::completeBaseNameQ;
 using muzaiten::runtime_ipc_detail::computeCollectionSlice;
+using muzaiten::runtime_ipc_detail::fileNameQ;
+using muzaiten::runtime_ipc_detail::formatEpochLocalYmdHm;
 using muzaiten::runtime_ipc_detail::kMaxCollectionLimit;
 using muzaiten::runtime_ipc_detail::makeError;
 using muzaiten::runtime_ipc_detail::parseClampedInt;
+using muzaiten::runtime_ipc_detail::pathExistsQ;
+using muzaiten::runtime_ipc_detail::pathFileSizeQ;
+using muzaiten::runtime_ipc_detail::pathIsFileQ;
+using muzaiten::runtime_ipc_detail::pathIsReadableQ;
+using muzaiten::runtime_ipc_detail::sha256HexQ;
 using muzaiten::runtime_ipc_detail::trackSessionJson;
 
 constexpr int kDefaultSnapshotLimit = 200;
@@ -14,20 +23,42 @@ constexpr int kDefaultSnapshotLimit = 200;
 QVector<QPair<QString, QString>> enumerateAlsaCardsFallback()
 {
     QVector<QPair<QString, QString>> cards;
-    QFile f(QStringLiteral("/proc/asound/cards"));
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+    const auto textOpt = muzaiten::native::readFileText("/proc/asound/cards");
+    if (!textOpt) {
         return cards;
     }
-    static const QRegularExpression re(
-        QStringLiteral(R"(^\s*(\d+)\s+\[.*?\]\s*:\s*\S+\s+-\s+(.+)$)"));
-    const QString text = QString::fromLocal8Bit(f.readAll());
+    const QString text = QString::fromUtf8(textOpt->data(), static_cast<qsizetype>(textOpt->size()));
     for (const QString &line : text.split(QLatin1Char('\n'))) {
-        const QRegularExpressionMatch m = re.match(line);
-        if (!m.hasMatch()) continue;
-        const QString index = m.captured(1).trimmed();
-        const QString name = m.captured(2).trimmed();
-        const QString hw = QStringLiteral("hw:%1").arg(index);
-        cards.append({name, hw});
+        qsizetype pos = 0;
+        const qsizetype len = line.size();
+        while (pos < len && line.at(pos).isSpace()) ++pos;
+        const qsizetype digitStart = pos;
+        while (pos < len && line.at(pos).isDigit()) ++pos;
+        if (pos == digitStart) continue;
+        const QString index = line.mid(digitStart, pos - digitStart);
+        const qsizetype ws1 = pos;
+        while (pos < len && line.at(pos).isSpace()) ++pos;
+        if (pos == ws1 || pos >= len || line.at(pos) != u'[') continue;
+        const qsizetype rbracket = line.indexOf(u']', pos + 1);
+        if (rbracket < 0) continue;
+        pos = rbracket + 1;
+        while (pos < len && line.at(pos).isSpace()) ++pos;
+        if (pos >= len || line.at(pos) != u':') continue;
+        ++pos;
+        while (pos < len && line.at(pos).isSpace()) ++pos;
+        const qsizetype tokStart = pos;
+        while (pos < len && !line.at(pos).isSpace()) ++pos;
+        if (pos == tokStart) continue;
+        const qsizetype ws2 = pos;
+        while (pos < len && line.at(pos).isSpace()) ++pos;
+        if (pos == ws2 || pos >= len || line.at(pos) != u'-') continue;
+        ++pos;
+        const qsizetype ws3 = pos;
+        while (pos < len && line.at(pos).isSpace()) ++pos;
+        if (pos == ws3 || pos >= len) continue;
+        const QString name = line.mid(pos).trimmed();
+        if (name.isEmpty()) continue;
+        cards.append({name, QStringLiteral("hw:%1").arg(index)});
     }
     return cards;
 }
@@ -68,7 +99,7 @@ QString synthesizeSnapshotName(const QJsonObject &snap, const QString &kind, qin
     if (!explicitName.isEmpty()) return explicitName;
 
     const QString ts = savedAt > 0
-        ? QDateTime::fromSecsSinceEpoch(savedAt).toString(QStringLiteral("yyyy-MM-dd HH:mm"))
+        ? formatEpochLocalYmdHm(savedAt)
         : QString{};
     const QString source = snap.value(QStringLiteral("source")).toString().trimmed();
     if (kind == QLatin1String("radio") || kind == QLatin1String("radio_backlog") || source == QLatin1String("radio")) {
@@ -116,8 +147,7 @@ QString reviewToken(const muzaiten::domain::RatingReviewRow &row)
         QString::fromLatin1(row.observedBasis.toBase64()),
         row.difference ? QString::fromLatin1(row.difference->basis.toBase64()) : QString{},
     };
-    return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(identity).toJson(QJsonDocument::Compact),
-                                                       QCryptographicHash::Sha256).toHex());
+    return sha256HexQ(QJsonDocument(identity).toJson(QJsonDocument::Compact));
 }
 
 bool canResolveRatingRow(const muzaiten::domain::RatingReviewRow &row, bool apply)
@@ -141,7 +171,7 @@ QJsonObject ratingReviewRowJson(const muzaiten::domain::RatingReviewRow &row)
     return {
         {QStringLiteral("id"), static_cast<qint64>(row.target.id)},
         {QStringLiteral("token"), reviewToken(row)},
-        {QStringLiteral("path"), QFile::decodeName(QByteArray::fromStdString(row.path))},
+        {QStringLiteral("path"), QString::fromUtf8(row.path.data(), static_cast<qsizetype>(row.path.size()))},
         {QStringLiteral("file"), QString::fromStdString(row.target.file)},
         {QStringLiteral("recording"), QString::fromStdString(row.recording)},
         {QStringLiteral("title"), row.title},
@@ -175,7 +205,7 @@ bool RuntimeIpcV2::parseTracksOrPathsArg(const QJsonObject &args, QVector<Track>
                 return false;
             }
             t.title = tObj.value(QStringLiteral("title")).toString();
-            if (t.title.isEmpty()) t.title = QFileInfo(t.path).completeBaseName();
+            if (t.title.isEmpty()) t.title = completeBaseNameQ(t.path);
             t.artistName = tObj.value(QStringLiteral("artist")).toString();
             t.albumTitle = tObj.value(QStringLiteral("album")).toString();
             t.durationMs = static_cast<qint64>(tObj.value(QStringLiteral("duration_ms")).toDouble(0));
@@ -201,9 +231,9 @@ bool RuntimeIpcV2::parseTracksOrPathsArg(const QJsonObject &args, QVector<Track>
                 continue;
             }
             Track t = m_core.ipcPathTrack(sources, p);
-            if (t.path.isEmpty() && !m_core.m_selectedHistory && QFileInfo::exists(p)) {
-                t.path = QFileInfo(p).absoluteFilePath();
-                t.title = QFileInfo(t.path).completeBaseName();
+            if (t.path.isEmpty() && !m_core.m_selectedHistory && pathExistsQ(p)) {
+                t.path = absoluteFilePathQ(p);
+                t.title = completeBaseNameQ(t.path);
             }
             if (!t.path.isEmpty()) out.push_back(std::move(t));
         }
@@ -312,7 +342,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlayNext(const QJsonObject &args, const QSt
                 }
                 Track t;
                 t.path = path;
-                t.title = ov.title.isEmpty() ? QFileInfo(path).completeBaseName() : ov.title;
+                t.title = ov.title.isEmpty() ? completeBaseNameQ(path) : ov.title;
                 t.artistName = ov.artist;
                 t.albumTitle = ov.album;
                 t.durationMs = ov.durationMs.value_or(0);
@@ -322,7 +352,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlayNext(const QJsonObject &args, const QSt
                 continue;
             }
             if (path.contains(QChar::Null) || TrackJson::publicPath(path) != path
-                || !QFileInfo(path).isFile() || !QFileInfo(path).isReadable()) {
+                || !pathIsFileQ(path) || !pathIsReadableQ(path)) {
                 return makeError(QStringLiteral("A requested queue file is unavailable"));
             }
             Track known = m_core.ipcPathTrack(sources, path);
@@ -352,7 +382,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlayNext(const QJsonObject &args, const QSt
                 resolved.push_back(std::move(t));
                 continue;
             }
-            if (TrackJson::publicPath(p) != p || !QFileInfo(p).isFile() || !QFileInfo(p).isReadable()) {
+            if (TrackJson::publicPath(p) != p || !pathIsFileQ(p) || !pathIsReadableQ(p)) {
                 return makeError(QStringLiteral("A requested queue file is unavailable"));
             }
             Track known = m_core.ipcPathTrack(sources, p);
@@ -1317,8 +1347,8 @@ QJsonObject RuntimeIpcV2::handlePlaybackResumeStatus()
         }
         if (resolved.path.isEmpty()) {
             resolved.path = trackPath;
-            resolved.filename = QFileInfo(trackPath).fileName();
-            resolved.title = QFileInfo(trackPath).completeBaseName();
+            resolved.filename = fileNameQ(trackPath);
+            resolved.title = completeBaseNameQ(trackPath);
         }
     }
 
@@ -1454,10 +1484,10 @@ QJsonObject RuntimeIpcV2::handlePlaybackResumeApply(const QJsonObject &args)
     }
     if (targetIdx < 0) {
         Track track = m_core.m_database != nullptr ? m_core.m_database->trackForPath(trackPath) : Track{};
-        if (track.path.isEmpty() && QFileInfo::exists(trackPath)) {
+        if (track.path.isEmpty() && pathExistsQ(trackPath)) {
             track.path = trackPath;
-            track.filename = QFileInfo(trackPath).fileName();
-            track.title = QFileInfo(trackPath).completeBaseName();
+            track.filename = fileNameQ(trackPath);
+            track.title = completeBaseNameQ(trackPath);
         }
         if (track.path.isEmpty()) {
             return makeError(QStringLiteral("Saved track is no longer available"), QStringLiteral("not-found"));
@@ -2312,7 +2342,7 @@ QJsonObject RuntimeIpcV2::handlePersonalAnnotation(const QJsonObject &args, bool
             if (!install) return std::unexpected(install.error());
             std::string subject = recording.toStdString();
             if (subject.empty()) {
-                const auto selected = snapshot.core.ratingSelection(QFile::encodeName(path).toStdString());
+                const auto selected = snapshot.core.ratingSelection(path.toUtf8().toStdString());
                 if (!selected) return std::unexpected(selected.error());
                 if (!*selected) return std::unexpected(CoreError{CoreErrorCode::Rejected, "No accepted recording for this path"});
                 subject = (*selected)->recording;
@@ -2432,7 +2462,7 @@ QJsonObject RuntimeIpcV2::handleDuplicateCopies(const QJsonObject &args, bool ed
                     {QStringLiteral("artist"), copy.artist}, {QStringLiteral("album"), copy.album},
                     {QStringLiteral("codec"), copy.codec}, {QStringLiteral("bit_depth"), copy.bitDepth},
                     {QStringLiteral("sample_rate_hz"), copy.sampleRateHz}, {QStringLiteral("bitrate_kbps"), copy.bitrateKbps},
-                    {QStringLiteral("size_bytes"), QFileInfo(copy.path).size()}, {QStringLiteral("quality"), copy.qualitySummary},
+                    {QStringLiteral("size_bytes"), pathFileSizeQ(copy.path)}, {QStringLiteral("quality"), copy.qualitySummary},
                     {QStringLiteral("pinned"), copy.pinned}, {QStringLiteral("best"), copy.best}});
             }
             list.append(QJsonObject{{QStringLiteral("id"), duplicate.groupId}, {QStringLiteral("copies"), copies}});
@@ -2515,7 +2545,7 @@ QJsonObject RuntimeIpcV2::handleRadioProfileExchange(const QJsonObject &args)
 {
     const auto path = args.value(QStringLiteral("path")).toString().trimmed();
     const auto action = args.value(QStringLiteral("action")).toString();
-    if (path.isEmpty() || !QFileInfo(path).isAbsolute()) {
+    if (path.isEmpty() || !path.startsWith(u'/')) {
         return makeError(QStringLiteral("Choose an absolute path for the radio profile"), QStringLiteral("invalid-request"));
     }
     QString error;
@@ -2788,7 +2818,7 @@ QJsonObject RuntimeIpcV2::handleTasteProfileStatus()
                 if (t.path.isEmpty()) t = fallbackTrackByPath.value(key);
                 const QString title = !t.title.isEmpty()
                     ? t.title
-                    : (!t.filename.isEmpty() ? t.filename : QFileInfo(key).completeBaseName());
+                    : (!t.filename.isEmpty() ? t.filename : completeBaseNameQ(key));
                 const QString artist = !t.artistName.isEmpty() ? t.artistName : t.albumArtistName;
 
                 double score = static_cast<double>(plays)

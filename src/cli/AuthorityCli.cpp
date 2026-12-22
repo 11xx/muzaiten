@@ -8,21 +8,26 @@
 #include "domain/DomainCoordinator.h"
 #include "musicdata/TypeId.h"
 
-#include <QDateTime>
-#include <QDir>
 #include <QEventLoop>
-#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace {
+
+std::int64_t nowEpochMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 using namespace muzaiten::authority;
 using namespace muzaiten::domain;
@@ -115,7 +120,7 @@ int runResolve(QStringList arguments, bool json)
             if (i + 1 >= arguments.size()) {
                 return printError(QStringLiteral("--cache-dir requires a directory path"), json);
             }
-            config.cacheDir = QFile::encodeName(arguments[++i]).toStdString();
+            config.cacheDir = arguments[++i].toStdString();
         } else if (arg == QLatin1String("--min-interval-ms")) {
             if (i + 1 >= arguments.size()) {
                 return printError(QStringLiteral("--min-interval-ms requires a non-negative integer"), json);
@@ -152,8 +157,7 @@ int runResolve(QStringList arguments, bool json)
     }
 
     if (config.cacheDir.empty()) {
-        config.cacheDir = QFile::encodeName(
-            QDir(AppPaths::cacheDir(generation.profile(), true)).filePath(QStringLiteral("authority"))).toStdString();
+        config.cacheDir = (std::filesystem::path(AppPaths::cacheDir(generation.profile(), true).toStdString()) / "authority").string();
     }
 
     std::vector<std::string> targets = explicitKeys;
@@ -196,7 +200,7 @@ int runResolve(QStringList arguments, bool json)
         cmd.outcome = response.outcome;
         cmd.resolved = response.resolved;
         cmd.metadata = response.metadata;
-        cmd.at = std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+        cmd.at = std::max<std::int64_t>(0, nowEpochMs());
         resolvedItems.push_back(ResolvedItem{std::move(response), std::move(cmd)});
     }
 
@@ -489,7 +493,7 @@ int runLookupAcoustId(QStringList arguments, bool json)
         cmd.file = entry.fileId;
         cmd.acoustIdTracks = looked->acoustIdTracks;
         cmd.recordingMbids = looked->recordingMbids;
-        cmd.at = std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+        cmd.at = std::max<std::int64_t>(0, nowEpochMs());
         work.push_back(PendingCandidates{entry.fileId, looked->bestScore, std::move(cmd)});
     }
 

@@ -30,7 +30,7 @@ std::pair<int, int> computeCollectionSlice(int total, int offset, int limit) noe
 
 QString hashHexShort(const QString &input)
 {
-    return QString::fromLatin1(QCryptographicHash::hash(input.toUtf8(), QCryptographicHash::Sha256).toHex().left(32));
+    return sha256HexQ(input.toUtf8()).left(32);
 }
 
 QString subjectKindName(ExtensionCatalogue::SubjectKind kind)
@@ -62,13 +62,29 @@ QJsonObject trackSessionJson(const ExtensionCatalogue::Session &session)
 
 namespace {
 
+using muzaiten::runtime_ipc_detail::absoluteFilePathQ;
+using muzaiten::runtime_ipc_detail::absoluteParentDirQ;
+using muzaiten::runtime_ipc_detail::cleanAbsolutePathQ;
+using muzaiten::runtime_ipc_detail::cleanPathQ;
+using muzaiten::runtime_ipc_detail::completeBaseNameQ;
 using muzaiten::runtime_ipc_detail::computeCollectionSlice;
+using muzaiten::runtime_ipc_detail::fileNameQ;
+using muzaiten::runtime_ipc_detail::formatEpochUtcYmdHm;
+using muzaiten::runtime_ipc_detail::fromFsPath;
 using muzaiten::runtime_ipc_detail::hashHexShort;
+using muzaiten::runtime_ipc_detail::homeDirQ;
+using muzaiten::runtime_ipc_detail::joinPathQ;
 using muzaiten::runtime_ipc_detail::kDefaultListLimit;
 using muzaiten::runtime_ipc_detail::kMaxCollectionLimit;
 using muzaiten::runtime_ipc_detail::makeError;
 using muzaiten::runtime_ipc_detail::parseClampedInt;
+using muzaiten::runtime_ipc_detail::pathExistsQ;
+using muzaiten::runtime_ipc_detail::pathIsDirQ;
+using muzaiten::runtime_ipc_detail::pathIsExecutableQ;
+using muzaiten::runtime_ipc_detail::sha256HexQ;
 using muzaiten::runtime_ipc_detail::subjectKindName;
+using muzaiten::runtime_ipc_detail::suffixLowerQ;
+using muzaiten::runtime_ipc_detail::toFsPath;
 using muzaiten::runtime_ipc_detail::trackSessionJson;
 
 constexpr int kDefaultSearchLimit = 100;
@@ -136,11 +152,7 @@ QString cleanDirPath(const QString &raw)
 {
     const QString trimmed = raw.trimmed();
     if (trimmed.isEmpty()) return {};
-    QString cleaned = QDir::cleanPath(QFileInfo(trimmed).absoluteFilePath());
-    if (cleaned.size() > 1 && cleaned.endsWith(QLatin1Char('/'))) {
-        cleaned.chop(1);
-    }
-    return cleaned;
+    return cleanAbsolutePathQ(trimmed);
 }
 
 double cosineSimilarity(const QVector<float> &left, const QVector<float> &right)
@@ -187,10 +199,16 @@ QString checkpointKindName(muzaiten::domain::CheckpointPointKind kind)
 qint64 checkpointDirSizeBytes(const QString &dirPath)
 {
     qint64 total = 0;
-    QDirIterator it(dirPath, QDir::Files, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        it.next();
-        total += it.fileInfo().size();
+    std::error_code ec;
+    for (std::filesystem::recursive_directory_iterator it(
+             toFsPath(dirPath), std::filesystem::directory_options::skip_permission_denied, ec),
+         end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (it->is_regular_file(fec) && !fec) {
+            const auto sz = it->file_size(fec);
+            if (!fec) total += static_cast<qint64>(sz);
+        }
     }
     return total;
 }
@@ -487,7 +505,7 @@ QString RuntimeIpcV2::artworkKeyForTrack(const Track &track)
     const QString path = TrackJson::publicPath(track.path);
     if (path.isEmpty()) return {};
     const QString parentDir = TrackJson::publicPath(track.parentDir);
-    const QString dir = !parentDir.isEmpty() ? parentDir : QFileInfo(path).absolutePath();
+    const QString dir = !parentDir.isEmpty() ? parentDir : absoluteParentDirQ(path);
     if (!dir.isEmpty()) {
         return QStringLiteral("local:") + hashHexShort(dir);
     }
@@ -520,8 +538,8 @@ static void addLocalTrackSource(QJsonObject &json, const Track &track)
     if (catalogue.albumKey == track.localFile->id) return;
     json.insert(QStringLiteral("source_album"), catalogue.albumKey);
     const QJsonArray identity{catalogue.albumKey, catalogue.slot, catalogue.recording, track.localFile->id};
-    json.insert(QStringLiteral("source_track"), QString::fromLatin1(QCryptographicHash::hash(
-        QJsonDocument(identity).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex()));
+    json.insert(QStringLiteral("source_track"), sha256HexQ(
+        QJsonDocument(identity).toJson(QJsonDocument::Compact)));
 }
 
 QJsonObject RuntimeIpcV2::trackToJson(const Track &track, int index, const TrackJsonContext *ctx)
@@ -538,7 +556,7 @@ QJsonObject RuntimeIpcV2::trackToJson(const Track &track, int index, const Track
     QString parentDir;
     if (!path.isEmpty() && !isService) {
         parentDir = TrackJson::publicPath(track.parentDir);
-        if (parentDir.isEmpty()) parentDir = QFileInfo(path).absolutePath();
+        if (parentDir.isEmpty()) parentDir = absoluteParentDirQ(path);
     }
 
     QJsonValue preference = QJsonValue::Null;
@@ -1491,7 +1509,7 @@ muzaiten::artwork::ArtworkStore *RuntimeIpcV2::ensureArtworkStore()
     if (m_artworkStore) return m_artworkStore.get();
     const QString cacheDir = AppPaths::cacheDir(m_core.m_stores.profile(), true);
     muzaiten::artwork::StoreConfig cfg;
-    cfg.cacheDir = QFile::encodeName(cacheDir).toStdString();
+    cfg.cacheDir = cacheDir.toUtf8().toStdString();
     if (m_core.m_state != nullptr) {
         cfg.fixedBudgetBytes = std::max<qint64>(
             0, m_core.m_state->setting(QStringLiteral("artwork.cacheBudgetBytes")).toLongLong());
@@ -1708,7 +1726,7 @@ QString RuntimeIpcV2::currentArtworkPath() const
             return {};
         }
     }
-    if (!m_currentArtworkPath.isEmpty() && QFileInfo::exists(m_currentArtworkPath)) {
+    if (!m_currentArtworkPath.isEmpty() && pathExistsQ(m_currentArtworkPath)) {
         return m_currentArtworkPath;
     }
     return {};
@@ -2515,7 +2533,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
         const double durationSec = static_cast<double>(bundle.track.durationMs) / 1000.0;
         const QString publicPath = TrackJson::publicPath(bundle.track.path);
         const QString titleDisplay = bundle.track.title.isEmpty() && !publicPath.isEmpty()
-            ? (!bundle.track.filename.isEmpty() ? bundle.track.filename : QFileInfo(publicPath).completeBaseName())
+            ? (!bundle.track.filename.isEmpty() ? bundle.track.filename : completeBaseNameQ(publicPath))
             : bundle.track.title;
 
         QJsonObject trackObj = trackToJson(bundle.track, -1, &ctx);
@@ -2598,14 +2616,14 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
     const auto findQueueTrack = [this, &connArg](const QString &needle) -> std::optional<Track> {
         if (needle.isEmpty() || m_core.m_player == nullptr) return std::nullopt;
         const bool needleExt = isExtensionMedia(needle);
-        const QString cleanedNeedle = needleExt ? needle : QDir::cleanPath(needle);
-        const QString absNeedle = needleExt ? needle : QFileInfo(needle).absoluteFilePath();
+        const QString cleanedNeedle = needleExt ? needle : cleanPathQ(needle);
+        const QString absNeedle = needleExt ? needle : absoluteFilePathQ(needle);
         const auto matches = [&](const Track &t) {
             if (t.path.isEmpty()) return false;
             if (!connArg.isEmpty() && t.extensionConnectionId != connArg) return false;
             if (t.path == needle) return true;
             if (!needleExt && !isExtensionMedia(t.path)) {
-                const QString tc = QDir::cleanPath(t.path);
+                const QString tc = cleanPathQ(t.path);
                 return tc == cleanedNeedle || tc == absNeedle;
             }
             return false;
@@ -2710,8 +2728,8 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
         }
 
         const auto sources = m_core.radioSources();
-        const QString cleanedPath = QDir::cleanPath(pathArg);
-        const QString absPath = QFileInfo(pathArg).absoluteFilePath();
+        const QString cleanedPath = cleanPathQ(pathArg);
+        const QString absPath = absoluteFilePathQ(pathArg);
         resolved = sources.trackForPath(absPath);
         if (resolved.path.isEmpty() && cleanedPath != absPath) {
             resolved = sources.trackForPath(cleanedPath);
@@ -2727,11 +2745,11 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
         } else {
             // Ad-hoc local file probe outside library scan roots.
             const QString probePath = absPath.isEmpty() ? cleanedPath : absPath;
-            const QFileInfo probeInfo(probePath);
-            const QString displayName = probeInfo.fileName().isEmpty() ? probePath : probeInfo.fileName();
+            const QString probeName = fileNameQ(probePath);
+            const QString displayName = probeName.isEmpty() ? probePath : probeName;
             const QString publicProbe = TrackJson::publicPath(probePath);
 #ifdef Q_OS_UNIX
-            const QByteArray nativePath = QFile::encodeName(probePath);
+            const QByteArray nativePath = probePath.toUtf8();
             struct stat st {};
             if (::stat(nativePath.constData(), &st) != 0) {
                 const int err = errno;
@@ -2999,7 +3017,7 @@ void RuntimeIpcV2::replyWithLibraryRoots(IpcServer::Reply reply)
                     {QStringLiteral("id"), r.id},
                     {QStringLiteral("name"), r.name},
                     {QStringLiteral("path"), r.path},
-                    {QStringLiteral("exists"), QFileInfo(r.path).isDir()},
+                    {QStringLiteral("exists"), pathIsDirQ(r.path)},
                     {QStringLiteral("track_count"), trackCount},
                     {QStringLiteral("scan_enabled"), r.scanEnabled},
                     {QStringLiteral("library_enabled"), r.libraryEnabled},
@@ -3059,8 +3077,7 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
         if (targetId > 0 || cleaned.isEmpty()) {
             return makeError(QStringLiteral("Source directory not found"), QStringLiteral("not-found"));
         }
-        const QFileInfo info(cleaned);
-        if (!info.exists() || !info.isDir()) {
+        if (!pathIsDirQ(cleaned)) {
             return makeError(QStringLiteral("Directory does not exist: %1").arg(cleaned),
                              QStringLiteral("not-found"));
         }
@@ -3110,7 +3127,7 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
             }
             target.name = !explicitName.isEmpty()
                 ? explicitName
-                : (QFileInfo(cleaned).fileName().isEmpty() ? cleaned : QFileInfo(cleaned).fileName());
+                : (fileNameQ(cleaned).isEmpty() ? cleaned : fileNameQ(cleaned));
             target.path = cleaned;
             target.scanEnabled = scanEnabled;
             target.libraryEnabled = libraryEnabled;
@@ -3211,12 +3228,12 @@ QJsonObject RuntimeIpcV2::handleLibraryLinkRootsList()
                     {QStringLiteral("readable"), lr.readable},
                     {QStringLiteral("writable"), lr.writable},
                     {QStringLiteral("enabled"), lr.enabled},
-                    {QStringLiteral("target_exists"), QFileInfo(lr.targetPrefix).isDir()},
+                    {QStringLiteral("target_exists"), pathIsDirQ(lr.targetPrefix)},
                 });
             }
             QSet<QString> unlinkedSet;
             for (const ScanRoot &sr : stores.library.scanRoots()) {
-                if (!QFileInfo(sr.path).isDir()) {
+                if (!pathIsDirQ(sr.path)) {
                     bool covered = false;
                     for (const LinkRoot &lr : roots) {
                         if (lr.enabled && !lr.sourcePrefix.isEmpty()
@@ -3229,8 +3246,8 @@ QJsonObject RuntimeIpcV2::handleLibraryLinkRootsList()
                 }
             }
             for (const QString &missingPath : stores.library.missingTrackPaths()) {
-                const QString parent = QFileInfo(missingPath).absolutePath();
-                if (parent.isEmpty() || QFileInfo(parent).isDir()) continue;
+                const QString parent = absoluteParentDirQ(missingPath);
+                if (parent.isEmpty() || pathIsDirQ(parent)) continue;
                 bool covered = false;
                 for (const LinkRoot &lr : roots) {
                     if (lr.enabled && !lr.sourcePrefix.isEmpty()
@@ -3284,7 +3301,7 @@ QJsonObject RuntimeIpcV2::handleLibraryLinkRootsApply(const QJsonObject &args)
             return makeError(QStringLiteral("library-link-roots-apply requires a non-empty \"new_prefix\""),
                              QStringLiteral("invalid-request"));
         }
-        if (!QFileInfo(newPrefix).isDir()) {
+        if (!pathIsDirQ(newPrefix)) {
             return makeError(QStringLiteral("Target directory does not exist: %1").arg(newPrefix),
                              QStringLiteral("not-found"));
         }
@@ -3322,7 +3339,7 @@ QJsonObject RuntimeIpcV2::handleLibraryLinkRootsApply(const QJsonObject &args)
     if (target.name.isEmpty()) {
         target.name = found && !match.name.isEmpty()
             ? match.name
-            : (QFileInfo(newPrefix).fileName().isEmpty() ? newPrefix : QFileInfo(newPrefix).fileName());
+            : (fileNameQ(newPrefix).isEmpty() ? newPrefix : fileNameQ(newPrefix));
     }
     target.sourcePrefix = oldPrefix;
     target.targetPrefix = newPrefix;
@@ -3498,7 +3515,7 @@ QJsonObject RuntimeIpcV2::handleLibraryScanStart(const QJsonObject &args)
             {QStringLiteral("started"), false},
             {QStringLiteral("running"), m_core.m_scanService->running()},
             {QStringLiteral("scanning"), m_core.m_scanService->scanning()},
-            {QStringLiteral("root"), root.isEmpty() ? QString{} : QDir::cleanPath(root)},
+            {QStringLiteral("root"), root.isEmpty() ? QString{} : cleanPathQ(root)},
             {QStringLiteral("root_id"), rootId},
             {QStringLiteral("message"), QStringLiteral("A scan is already running.")},
         };
@@ -3506,7 +3523,7 @@ QJsonObject RuntimeIpcV2::handleLibraryScanStart(const QJsonObject &args)
     QString cleanRoot;
     bool hasEnabledRoots = true;
     if (!root.isEmpty()) {
-        cleanRoot = QDir::cleanPath(root);
+        cleanRoot = cleanPathQ(root);
         m_core.m_scanService->startScan(cleanRoot, rootId);
     } else {
         if (m_core.m_database != nullptr) {
@@ -3831,7 +3848,7 @@ QJsonObject RuntimeIpcV2::handleFilesRoots()
     return {
         {QStringLiteral("library_roots"), libraryRoots},
         {QStringLiteral("link_roots"), linkRoots},
-        {QStringLiteral("home_dir"), QDir::homePath()},
+        {QStringLiteral("home_dir"), homeDirQ()},
     };
 }
 
@@ -3843,7 +3860,7 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
         return makeError(QStringLiteral("files-list \"mode\" must be library or system"), QStringLiteral("invalid-request"));
     }
     QString directory = args.value(QStringLiteral("directory")).toString();
-    if (!directory.isEmpty()) directory = QDir::cleanPath(directory);
+    if (!directory.isEmpty()) directory = cleanPathQ(directory);
     const QString sortKey = args.value(QStringLiteral("sort")).toString().trimmed().toLower();
     const bool descending = args.value(QStringLiteral("dir")).toString().trimmed().toLower() == QLatin1String("desc");
     const bool showUnsupported = args.value(QStringLiteral("show_unsupported")).toBool(false);
@@ -3874,7 +3891,7 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
 
     const auto computeParent = [](const QString &dir) -> QString {
         if (dir.isEmpty() || dir == QLatin1String("/")) return {};
-        return QDir::cleanPath(QFileInfo(dir).absolutePath());
+        return absoluteParentDirQ(dir);
     };
 
     // An entry page counts directories, sidecars and tracks against one cursor.
@@ -3887,9 +3904,10 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
             return makeError(QStringLiteral("Invalid Files page range"), QStringLiteral("invalid-request"));
 
         // Bind all pages to the same ordered membership even when the count is unchanged.
-        QCryptographicHash hash(QCryptographicHash::Sha256);
+        muzaiten::native::Sha256Hasher hash;
         auto include = [&hash](char kind, const QString &name) {
-            hash.addData(QByteArray(1, kind) + name.toUtf8() + '\0');
+            const QByteArray bytes = QByteArray(1, kind) + name.toUtf8() + '\0';
+            hash.update(std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
         };
         for (const auto &dir : dirs) include('d', dir.toObject().value(QStringLiteral("path")).toString());
         for (const auto &file : other) include('f', file.toObject().value(QStringLiteral("path")).toString());
@@ -3923,7 +3941,7 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
             {QStringLiteral("directory"), path},
             {QStringLiteral("parent_directory"), computeParent(path)},
             {QStringLiteral("page_entries"), true},
-            {QStringLiteral("listing_key"), QString::fromLatin1(hash.result().toHex())},
+            {QStringLiteral("listing_key"), QString::fromStdString(hash.finalizeHex())},
             {QStringLiteral("directories"), directories},
             {QStringLiteral("unsupported_files"), unsupported},
             {QStringLiteral("tracks"), audio},
@@ -3935,34 +3953,59 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
     };
 
     if (mode == QLatin1String("system")) {
-        if (directory.isEmpty()) directory = QDir::homePath();
-        const QFileInfo dirInfo(directory);
-        if (!dirInfo.exists() || !dirInfo.isDir()) {
+        if (directory.isEmpty()) directory = homeDirQ();
+        if (!pathIsDirQ(directory)) {
             return makeError(QStringLiteral("Directory does not exist"), QStringLiteral("not-found"));
         }
-        const QFileInfoList entries = QDir(directory).entryInfoList(
-            QDir::Dirs | QDir::Files | QDir::Readable | QDir::NoDotAndDotDot,
-            QDir::DirsFirst | QDir::Name);
+        struct FsEntryInfo {
+            QString name;
+            QString absPath;
+            bool isDir = false;
+            qint64 size = 0;
+            qint64 mtimeSecs = 0;
+        };
+        QVector<FsEntryInfo> entries;
+        std::error_code dirEc;
+        for (std::filesystem::directory_iterator it(toFsPath(directory), dirEc), end;
+             !dirEc && it != end; it.increment(dirEc)) {
+            const std::string entryUtf8 = it->path().string();
+            struct stat lst{};
+            if (::lstat(entryUtf8.c_str(), &lst) != 0) continue;
+            if (S_ISLNK(lst.st_mode)) continue;
+            if (!S_ISDIR(lst.st_mode) && !S_ISREG(lst.st_mode)) continue;
+            if (::access(entryUtf8.c_str(), R_OK) != 0) continue;
+            const QString rawPath = QString::fromUtf8(entryUtf8.data(), static_cast<qsizetype>(entryUtf8.size()));
+            const QString absPath = cleanAbsolutePathQ(rawPath);
+            entries.push_back(FsEntryInfo{
+                fileNameQ(absPath),
+                absPath,
+                S_ISDIR(lst.st_mode),
+                static_cast<qint64>(lst.st_size),
+                static_cast<qint64>(lst.st_mtime),
+            });
+        }
+        std::sort(entries.begin(), entries.end(), [](const FsEntryInfo &a, const FsEntryInfo &b) {
+            if (a.isDir != b.isDir) return a.isDir;
+            return a.name < b.name;
+        });
         QJsonArray dirsArr;
         QJsonArray unsupportedArr;
         QStringList audioPaths;
-        QHash<QString, QFileInfo> audioInfos;
-        for (const QFileInfo &entry : entries) {
-            if (entry.isSymLink()) continue;
-            const QString absPath = QDir::cleanPath(entry.absoluteFilePath());
-            if (entry.isDir()) {
+        QHash<QString, FsEntryInfo> audioInfos;
+        for (const FsEntryInfo &entry : entries) {
+            if (entry.isDir) {
                 dirsArr.append(QJsonObject{
-                    {QStringLiteral("name"), entry.fileName()},
-                    {QStringLiteral("path"), absPath},
+                    {QStringLiteral("name"), entry.name},
+                    {QStringLiteral("path"), entry.absPath},
                 });
-            } else if (LibraryScanner::isSupportedAudioFile(absPath)) {
-                audioPaths.push_back(absPath);
-                audioInfos.insert(absPath, entry);
+            } else if (LibraryScanner::isSupportedAudioFile(entry.absPath)) {
+                audioPaths.push_back(entry.absPath);
+                audioInfos.insert(entry.absPath, entry);
             } else if (showUnsupported) {
                 unsupportedArr.append(QJsonObject{
-                    {QStringLiteral("name"), entry.fileName()},
-                    {QStringLiteral("path"), absPath},
-                    {QStringLiteral("size"), entry.size()},
+                    {QStringLiteral("name"), entry.name},
+                    {QStringLiteral("path"), entry.absPath},
+                    {QStringLiteral("size"), entry.size},
                 });
             }
         }
@@ -3974,14 +4017,14 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
         for (qsizetype i = 0; i < audioPaths.size(); ++i) {
             Track t = (i < known.size() && !known.at(i).path.isEmpty()) ? known.at(i) : Track{};
             if (t.path.isEmpty()) {
-                const QFileInfo info = audioInfos.value(audioPaths.at(i));
+                const FsEntryInfo info = audioInfos.value(audioPaths.at(i));
                 t.path = audioPaths.at(i);
                 t.parentDir = directory;
-                t.filename = info.fileName();
-                t.title = info.completeBaseName();
-                t.fileSize = info.size();
-                t.fileMtime = info.lastModified().toSecsSinceEpoch();
-                t.codec = info.suffix().toLower();
+                t.filename = info.name;
+                t.title = completeBaseNameQ(info.absPath);
+                t.fileSize = info.size;
+                t.fileMtime = info.mtimeSecs;
+                t.codec = suffixLowerQ(info.absPath);
             }
             tracks.push_back(std::move(t));
         }
@@ -4019,7 +4062,7 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
         QJsonArray dirsArr;
         for (const QString &d : rows.directories) {
             dirsArr.append(QJsonObject{
-                {QStringLiteral("name"), QFileInfo(d).fileName().isEmpty() ? d : QFileInfo(d).fileName()},
+                {QStringLiteral("name"), fileNameQ(d).isEmpty() ? d : fileNameQ(d)},
                 {QStringLiteral("path"), d},
             });
         }
@@ -4092,8 +4135,8 @@ QJsonObject RuntimeIpcV2::handleFilesImportDirectory(const QJsonObject &args)
     if (dir.isEmpty()) {
         return makeError(QStringLiteral("files-import-directory requires \"directory\""), QStringLiteral("invalid-request"));
     }
-    const QString cleaned = QDir::cleanPath(dir);
-    if (!QFileInfo(cleaned).isDir()) {
+    const QString cleaned = cleanPathQ(dir);
+    if (!pathIsDirQ(cleaned)) {
         return makeError(QStringLiteral("Directory does not exist"), QStringLiteral("not-found"));
     }
     if (m_core.m_scanService == nullptr) {
@@ -4211,7 +4254,7 @@ QJsonObject RuntimeIpcV2::handleAnalysisSemanticConfig(const QJsonObject &args)
         return makeError(QStringLiteral("enabled must be a boolean"), QStringLiteral("invalid-request"));
     }
     if (!providerPath.isUndefined() && (!providerPath.isString()
-        || (!providerPath.toString().isEmpty() && !QFileInfo(providerPath.toString()).isExecutable()))) {
+        || (!providerPath.toString().isEmpty() && !pathIsExecutableQ(providerPath.toString())))) {
         return makeError(QStringLiteral("Choose an executable semantic provider"), QStringLiteral("invalid-request"));
     }
     if (!enabled.isUndefined()) m_core.m_state->setSetting(enabledKey,
@@ -4702,7 +4745,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const QString &folderOverride, IpcSe
         folder = m_core.m_database->setting(QStringLiteral("recovery.folder")).trimmed();
     }
 
-    if (folder.isEmpty() || !QFileInfo(folder).isDir()) {
+    if (folder.isEmpty() || !pathIsDirQ(folder)) {
         QJsonObject out{
             {QStringLiteral("recovery_folder"), folder},
             {QStringLiteral("checkpoints"), QJsonArray{}},
@@ -4721,7 +4764,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const QString &folderOverride, IpcSe
         [targetGuard = std::move(targetGuard), folder, recoveryStatus, sharedReply]() mutable {
         QJsonArray checkpointsArr;
         QString discoveryError;
-        const std::filesystem::path fsFolder = std::filesystem::path(QFile::encodeName(folder).constData());
+        const std::filesystem::path fsFolder = toFsPath(folder);
         const qint64 dirSize = checkpointDirSizeBytes(folder);
         const auto scan = muzaiten::domain::discoverCheckpoints(
             fsFolder, {}, {}, muzaiten::domain::CheckpointDiscovery::IncludeEarlier);
@@ -4746,7 +4789,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const QString &folderOverride, IpcSe
                         (point.manifest.completedAtMs > 0 ? point.manifest.completedAtMs : point.manifest.capturedAtMs) / 1000);
                     const QString kind = checkpointKindName(point.kind);
                     const QString timeLabel = createdAt > 0
-                        ? QDateTime::fromSecsSinceEpoch(createdAt, QTimeZone::utc()).toString(QStringLiteral("yyyy-MM-dd HH:mm 'UTC'"))
+                        ? formatEpochUtcYmdHm(createdAt)
                         : QStringLiteral("unknown time");
                     const QString label = QStringLiteral("%1 checkpoint (%2)").arg(kind, timeLabel);
 
@@ -4815,15 +4858,15 @@ QJsonObject RuntimeIpcV2::handleCheckpointRestore(const QJsonObject &args)
     if (id.isEmpty()) {
         return makeError(QStringLiteral("checkpoint-restore requires \"id\""), QStringLiteral("invalid-request"));
     }
-    if (folder.isEmpty() || !QFileInfo(folder).isDir()) {
+    if (folder.isEmpty() || !pathIsDirQ(folder)) {
         return makeError(QStringLiteral("Recovery checkpoint folder is not configured or does not exist"),
                          QStringLiteral("not-found"));
     }
 
     const AppPaths::Profile activeProfile = m_core.m_stores.profile();
     if (!destination.isEmpty()) {
-        const std::filesystem::path destFs(QFile::encodeName(destination).constData());
-        if (pathOverlapsProfile(QFile::decodeName(destFs.c_str()), activeProfile)) {
+        const std::filesystem::path destFs = toFsPath(destination);
+        if (pathOverlapsProfile(fromFsPath(destFs), activeProfile)) {
             return makeError(QStringLiteral("Restore destination cannot overlap the active runtime profile directory"),
                              QStringLiteral("invalid-request"));
         }
@@ -4839,7 +4882,7 @@ QJsonObject RuntimeIpcV2::handleCheckpointRestore(const QJsonObject &args)
     auto targetGuard = muzaiten::native_qt::makeTargetGuard(this);
     muzaiten::native::ThreadPool::global().submitDetached(
         [targetGuard = std::move(targetGuard), id, folder, destination, acceptPrefix, sharedReply]() mutable {
-        const std::filesystem::path sourceFs(QFile::encodeName(folder).constData());
+        const std::filesystem::path sourceFs = toFsPath(folder);
         const auto scan = muzaiten::domain::discoverCheckpoints(
             sourceFs, {}, {}, muzaiten::domain::CheckpointDiscovery::IncludeEarlier);
         QJsonObject out;
@@ -4875,7 +4918,7 @@ QJsonObject RuntimeIpcV2::handleCheckpointRestore(const QJsonObject &args)
                 } else if (!destination.isEmpty()) {
                     muzaiten::domain::RestoreCheckpoint cmd;
                     cmd.source = sourceFs;
-                    cmd.destination = std::filesystem::path(QFile::encodeName(destination).constData());
+                    cmd.destination = toFsPath(destination);
                     cmd.lineage = inspected->manifest.lineage;
                     cmd.point = tip;
                     cmd.operation = muzaiten::musicdata::TypeId::mint("op").format();
@@ -4951,13 +4994,12 @@ QJsonObject RuntimeIpcV2::handleRecoveryFolderSet(const QJsonObject &args)
         m_core.m_database->removeSetting(QStringLiteral("recovery.folder"));
     } else {
         const QString cleaned = cleanDirPath(path);
-        const QFileInfo fi(cleaned);
-        if (!fi.exists() || !fi.isDir()) {
+        if (!pathIsDirQ(cleaned)) {
             return makeError(QStringLiteral("Recovery folder does not exist or is not a directory"),
                              QStringLiteral("invalid-request"));
         }
-        const std::filesystem::path fsPath(QFile::encodeName(cleaned).constData());
-        if (pathOverlapsProfile(QFile::decodeName(fsPath.c_str()), m_core.m_stores.profile())) {
+        const std::filesystem::path fsPath = toFsPath(cleaned);
+        if (pathOverlapsProfile(fromFsPath(fsPath), m_core.m_stores.profile())) {
             return makeError(QStringLiteral("Choose a recovery folder outside application data, cache, state, and configuration."),
                              QStringLiteral("invalid-request"));
         }
@@ -4987,8 +5029,8 @@ QJsonObject RuntimeIpcV2::handleLegacyAdoptionStatus()
     }
 
     const AppPaths::Profile profile = m_core.m_stores.profile();
-    const QString legacyLibPath = QDir(profile.data).filePath(QStringLiteral("library.sqlite"));
-    const bool legacyDetected = QFileInfo::exists(legacyLibPath);
+    const QString legacyLibPath = joinPathQ(profile.data, QStringLiteral("library.sqlite"));
+    const bool legacyDetected = pathExistsQ(legacyLibPath);
     const bool adopted = bool(m_core.m_selectedHistory);
     const bool legacyBridge = m_core.m_stores.legacyBridge();
     const bool interrupted = StoreGeneration::interruptedLegacyAdoption(profile);
@@ -5053,7 +5095,7 @@ QJsonObject RuntimeIpcV2::handleLegacyAdoptionRun(const QJsonObject &args)
     const bool adoptRatings = args.value(QStringLiteral("adopt_ratings")).toBool(true);
     const bool adoptPlaylists = args.value(QStringLiteral("adopt_playlists")).toBool(true);
 
-    if (!requestedPath.isEmpty() && !QFileInfo::exists(requestedPath)) {
+    if (!requestedPath.isEmpty() && !pathExistsQ(requestedPath)) {
         return makeError(QStringLiteral("Requested legacy library path does not exist"), QStringLiteral("not-found"));
     }
 
@@ -5080,11 +5122,11 @@ QJsonObject RuntimeIpcV2::handleLegacyAdoptionRun(const QJsonObject &args)
 
     const QString legacyLibPath = !requestedPath.isEmpty()
         ? requestedPath
-        : QDir(m_core.m_stores.profile().data).filePath(QStringLiteral("library.sqlite"));
+        : joinPathQ(m_core.m_stores.profile().data, QStringLiteral("library.sqlite"));
     return {
         {QStringLiteral("adopted"), false},
         {QStringLiteral("requires_offline_adoption"), true},
-        {QStringLiteral("legacy_path"), QFileInfo::exists(legacyLibPath) ? legacyLibPath : QString{}},
+        {QStringLiteral("legacy_path"), pathExistsQ(legacyLibPath) ? legacyLibPath : QString{}},
         {QStringLiteral("adopt_ratings"), adoptRatings},
         {QStringLiteral("adopt_playlists"), adoptPlaylists},
         {QStringLiteral("message"),

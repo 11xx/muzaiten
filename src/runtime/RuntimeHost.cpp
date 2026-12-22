@@ -20,9 +20,9 @@
 #include "runtime/SnapshotPublisher.h"
 #include "scanner/CoreScanStore.h"
 
+#include "native/Crypto.h"
+
 #include <QCoreApplication>
-#include <QCryptographicHash>
-#include <QDateTime>
 #include <QHash>
 #include <QMetaObject>
 #include <QScopeGuard>
@@ -30,6 +30,7 @@
 #include <QTimer>
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <deque>
 #include <exception>
 #include <mutex>
@@ -88,7 +89,9 @@ struct RuntimeHost::State {
             std::scoped_lock lock(policyMutex);
             fn = clock;
         }
-        return fn ? fn() : QDateTime::currentMSecsSinceEpoch();
+        return fn ? fn() : static_cast<qint64>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
     }
 };
 
@@ -128,17 +131,17 @@ void deliverMilestone(const QPointer<RuntimeHost> &receiver, CommandMilestone mi
 
 QByteArray computeCommandPayloadHash(const CoreCommand &command)
 {
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    muzaiten::native::Sha256Hasher hash;
     const auto addInt = [&hash](qint64 v) {
-        hash.addData(QByteArrayView(reinterpret_cast<const char *>(&v), sizeof(v)));
+        hash.update(std::string_view(reinterpret_cast<const char *>(&v), sizeof(v)));
     };
     const auto addDouble = [&hash](double v) {
-        hash.addData(QByteArrayView(reinterpret_cast<const char *>(&v), sizeof(v)));
+        hash.update(std::string_view(reinterpret_cast<const char *>(&v), sizeof(v)));
     };
     const auto addStr = [&hash, &addInt](const QString &s) {
         const QByteArray utf8 = s.toUtf8();
         addInt(utf8.size());
-        hash.addData(utf8);
+        hash.update(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
     };
     addInt(static_cast<qint64>(command.kind));
     addStr(command.row.occurrenceId);
@@ -179,7 +182,8 @@ QByteArray computeCommandPayloadHash(const CoreCommand &command)
     addInt(command.expectedQueueRevision ? static_cast<qint64>(*command.expectedQueueRevision) : -1);
     addInt(command.expectedPlaylistRevision ? static_cast<qint64>(*command.expectedPlaylistRevision) : -1);
     addInt(static_cast<qint64>(command.undoPolicy));
-    return hash.result();
+    const auto digest = hash.finalizeBytes();
+    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
 }
 
 }

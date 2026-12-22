@@ -5,16 +5,21 @@
 #include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
 #include "musicdata/TypeId.h"
-#include <QDateTime>
-#include <QFile>
 #include "player/PlayerCore.h"
 #include <QThread>
 #include <QTimer>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <utility>
 
 namespace {
+
+qint64 nowEpochMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 constexpr std::size_t kMaxFlushInFlight = 4;
 constexpr int kMaxFlushBusyRetries = 40;
@@ -184,8 +189,8 @@ void RatingSyncService::startCoreRatingWorker()
 void RatingSyncService::selectTrackForRating(QString path, std::function<void(Track, QString)> reply)
 {
     using namespace muzaiten::domain;
-    const auto nativePath = QFile::encodeName(path);
-    if (!m_coreOwner || m_stopping || !m_local || QFile::decodeName(nativePath) != path) {
+    const QByteArray nativePath = path.toUtf8();
+    if (!m_coreOwner || m_stopping || !m_local || QString::fromUtf8(nativePath) != path) {
         reply({}, QStringLiteral("The local file cannot be selected"));
         return;
     }
@@ -323,7 +328,7 @@ void RatingSyncService::submitPreparedRating(std::shared_ptr<LocalRatingAttempt>
     const auto selected = std::make_shared<RatingSelection>(std::move(*prepared->result->selected));
     const auto previous = prepared->result->previous;
     const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
-    const auto at = QDateTime::currentMSecsSinceEpoch();
+    const auto at = nowEpochMs();
     const RatingEdit value{attempt->rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(attempt->rating))};
     const auto subject = attempt->recording.empty() ? std::nullopt : std::optional<std::string>(attempt->recording);
     ++m_activeCoreCommits;
@@ -366,7 +371,7 @@ void RatingSyncService::submitPreparedRating(std::shared_ptr<LocalRatingAttempt>
                     attempt->rating, attempt->surface, QString::fromStdString(saved->revisions.front())});
             }
             const auto &displayPath = attempt->track.path;
-            if (scanPathWitness(QFile::encodeName(displayPath).toStdString()) == selected->selectedSource) {
+            if (scanPathWitness(displayPath.toUtf8().toStdString()) == selected->selectedSource) {
                 m_player.updateTrackRating(displayPath, attempt->rating, attempt->rating >= 0, /*useFileFallback=*/false,
                                            QString::fromStdString(selected->recording));
                 emit ratingChanged(displayPath, attempt->rating, attempt->rating >= 0);
@@ -408,8 +413,8 @@ void RatingSyncService::applyIsolatedRatingInternal(const Track &track, int rati
         reject(QStringLiteral("Core recording rating is unavailable"));
         return;
     }
-    const auto nativePath = QFile::encodeName(track.path);
-    if (!track.localFile || QFile::decodeName(nativePath) != track.path) {
+    const QByteArray nativePath = track.path.toUtf8();
+    if (!track.localFile || QString::fromUtf8(nativePath) != track.path) {
         reject(QStringLiteral("Select the current file before editing its rating"));
         return;
     }
@@ -498,7 +503,7 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
     const auto value = personalAnnotationValue(preference, rating);
     if (!value) return reject(QStringLiteral("Invalid personal annotation"));
     const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
-    EditAnnotation edit{installation->listener, subject.toStdString(), QDateTime::currentMSecsSinceEpoch(),
+    EditAnnotation edit{installation->listener, subject.toStdString(), nowEpochMs(),
         *value, std::move(expectedHeads)};
     ++m_activeCoreCommits;
     const auto result = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), {}, std::move(queueRevision)},
@@ -563,7 +568,7 @@ void RatingSyncService::admitAndEditPersonalAnnotation(muzaiten::domain::AdmitOb
         return reply({}, std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid personal annotation"}));
 
     const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
-    AdmitObservationAnnotation edit{std::move(admission), QDateTime::currentMSecsSinceEpoch(), *value};
+    AdmitObservationAnnotation edit{std::move(admission), nowEpochMs(), *value};
     ++m_activeCoreCommits;
     const auto sent = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), {}, std::move(queueRevision)},
         [this, reply, id, ownerKey = std::move(ownerKey), isRating = preference.isEmpty(), rating]
@@ -674,7 +679,7 @@ void RatingSyncService::pumpFlushQueue()
                         subject = (*capture)->recording;
                     }
                 } else {
-                    const auto native = QFile::encodeName(item.track.path).toStdString();
+                    const auto native = item.track.path.toUtf8().toStdString();
                     const auto sel = store->ratingSelection(native);
                     if (!sel) {
                         recordFlushFailure(itemSubject, item.isPreference, QString::fromStdString(sel.error().detail));
@@ -803,8 +808,8 @@ void RatingSyncService::reviewRecording(Track track, std::string recording, std:
     auto read = m_coreOwner->readPair(this, [page, track = std::move(track), split]
         (const PairedRead &snapshot, const auto &) -> CoreResult<void> {
         if (page->recording.empty()) {
-            const auto path = QFile::encodeName(track.path);
-            if (path.isEmpty() || QFile::decodeName(path) != track.path)
+            const QByteArray path = track.path.toUtf8();
+            if (path.isEmpty() || QString::fromUtf8(path) != track.path)
                 return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Choose a current local recording"});
             const auto selected = snapshot.core.ratingSelection(path.toStdString());
             if (!selected) return std::unexpected(selected.error());

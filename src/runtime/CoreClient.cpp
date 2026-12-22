@@ -8,6 +8,7 @@
 #include "app/AppCore.h"
 #include "db/Database.h"
 #include "db/SettingsMirror.h"
+#include "native/Crypto.h"
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/LibraryWriter.h"
 #include "runtime/OutputController.h"
@@ -745,7 +746,7 @@ void CoreClient::editContentGroupPin(QObject *context, qint64 groupId, const QSt
 void CoreClient::submitPlaylist(QObject *context, muzaiten::domain::PlaylistCommand command,
     std::function<void(QString, QStringList, QString)> done)
 {
-    if (m_host) m_host->enqueuePlaylist(context, QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+    if (m_host) m_host->enqueuePlaylist(context, muzaiten::native::randomUuidV4(),
         std::move(command), std::move(done));
     else if (done) done({}, {}, QStringLiteral("Runtime is unavailable"));
 }

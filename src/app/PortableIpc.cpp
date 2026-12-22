@@ -7,22 +7,23 @@
 #include "ipc/IpcServer.h"
 #include "ipc/PortableReply.h"
 #include "musicdata/PortableInput.h"
+#include "native/Fs.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
-#include <QTemporaryDir>
 #include <QTimer>
 
 #include <cerrno>
+#include <dirent.h>
+#include <filesystem>
+#include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
 using namespace muzaiten::domain;
-constexpr auto prefix = "portable-transfer-";
-std::filesystem::path path(const QString &value) { return QFile::encodeName(value).constData(); }
+constexpr std::string_view prefix = "portable-transfer-";
+std::filesystem::path path(const QString &value) { return std::filesystem::path(value.toStdString()); }
 }
 
 void AppCore::importPortable(QObject *requester, ImportPortable command, DomainCoordinator::PortableReply reply)
@@ -125,7 +126,7 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         const auto file = args.value(QStringLiteral("file")).toString();
         auto selection = args.value(QStringLiteral("selection")).toString();
         const auto histories = args.value(QStringLiteral("histories")).toArray();
-        if (!QDir::isAbsolutePath(file) || file.contains(QChar::Null) || file.size() > 4096
+        if (!file.startsWith(QLatin1Char('/')) || file.contains(QChar::Null) || file.size() > 4096
             || selection.size() > 128 || histories.size() > 128
             || (kind != QLatin1String("mzt") && kind != QLatin1String("mhm") && kind != QLatin1String("mlb")))
             return error(CoreErrorCode::Rejected, "Invalid portable export selection");
@@ -163,9 +164,8 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         if (count < 0 || std::size_t(count) > muzaiten::musicdata::PortableInputLimits{}.ancestors)
             return error(CoreErrorCode::ResourceRefused, "Too many bundle ancestors");
 
-        const QDir state(AppPaths::stateDir(m_stores.profile(), true));
-        const auto directory = state.filePath(QStringLiteral("portable-transfers"));
-        const auto name = path(directory);
+        const auto stateDir = std::filesystem::path(AppPaths::stateDir(m_stores.profile(), true).toStdString());
+        const auto name = stateDir / "portable-transfers";
         if (::mkdir(name.c_str(), 0700) != 0 && errno != EEXIST)
             return error(CoreErrorCode::Storage, "Cannot create the portable transfer directory");
         struct stat info{};
@@ -175,24 +175,52 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
 
         // The socket owner is the only allocator under this directory.
         // An interrupted transfer can leave its numbered payloads behind.
-        const QDir transfers(directory);
-        for (const auto &entry : transfers.entryList({QString::fromLatin1(prefix) + QStringLiteral("??????")},
-                QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
-            const QDir interrupted(transfers.filePath(entry));
-            for (const auto &file : interrupted.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden)) {
+        DIR *transfersDir = ::opendir(name.c_str());
+        if (!transfersDir)
+            return error(CoreErrorCode::Storage, "Cannot clear the interrupted portable transfer");
+        std::vector<std::string> staleDirs;
+        while (const dirent *ent = ::readdir(transfersDir)) {
+            const std::string_view entryName(ent->d_name);
+            if (entryName.size() != prefix.size() + 6 || !entryName.starts_with(prefix)) continue;
+            struct stat entrySt{};
+            const auto entryPath = name / entryName;
+            if (::lstat(entryPath.c_str(), &entrySt) == 0 && S_ISDIR(entrySt.st_mode)) {
+                staleDirs.emplace_back(entryName);
+            }
+        }
+        ::closedir(transfersDir);
+
+        for (const auto &entry : staleDirs) {
+            const auto interruptedPath = name / entry;
+            DIR *subDir = ::opendir(interruptedPath.c_str());
+            if (!subDir)
+                return error(CoreErrorCode::Storage, "Cannot clear the interrupted portable transfer");
+            std::vector<std::string> subFiles;
+            while (const dirent *ent = ::readdir(subDir)) {
+                const std::string_view subName(ent->d_name);
+                if (subName == "." || subName == "..") continue;
+                subFiles.emplace_back(subName);
+            }
+            ::closedir(subDir);
+            for (const auto &subName : subFiles) {
+                const QString qSub = QString::fromStdString(subName);
                 bool numeric = false;
-                const auto number = file.fileName().toInt(&numeric);
+                const auto number = qSub.toInt(&numeric);
+                const auto filePath = interruptedPath / subName;
+                struct stat fileSt{};
                 if (!numeric || number < 0 || std::size_t(number) > muzaiten::musicdata::PortableInputLimits{}.ancestors
-                    || file.fileName() != QString::number(number) || !file.isFile() || file.isSymLink()
-                    || !QFile::remove(file.absoluteFilePath()))
+                    || qSub != QString::number(number)
+                    || ::lstat(filePath.c_str(), &fileSt) != 0 || !S_ISREG(fileSt.st_mode)
+                    || ::unlink(filePath.c_str()) != 0)
                     return error(CoreErrorCode::Storage, "Cannot clear the interrupted portable transfer");
             }
-            if (!transfers.rmdir(entry))
+            if (::rmdir(interruptedPath.c_str()) != 0)
                 return error(CoreErrorCode::Storage, "Cannot clear the interrupted portable transfer");
         }
-        auto transfer = std::make_shared<QTemporaryDir>(transfers.filePath(QString::fromLatin1(prefix) + QStringLiteral("XXXXXX")));
-        if (!transfer->isValid())
+        auto created = muzaiten::native::ScopedTempDir::create(name, prefix);
+        if (!created || !created->isValid())
             return error(CoreErrorCode::Storage, "Cannot create a private portable transfer");
+        auto transfer = std::make_shared<muzaiten::native::ScopedTempDir>(std::move(*created));
         m_portableAncestors = count;
         m_portableRequester = requester;
         m_portableActive = m_portableTransfer = transfer;
@@ -204,12 +232,12 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         };
         connect(requester, &QObject::destroyed, this, release);
         QTimer::singleShot(std::chrono::minutes(5), this, release);
-        return {{QStringLiteral("stage"), transfer->path()},
-            {QStringLiteral("operation"), QFileInfo(transfer->path()).fileName()}};
+        return {{QStringLiteral("stage"), QString::fromStdString(transfer->path().string())},
+            {QStringLiteral("operation"), QString::fromStdString(transfer->path().filename().string())}};
     }
 
     if (!m_portableTransfer || requester != m_portableRequester
-        || args.value(QStringLiteral("operation")).toString() != QFileInfo(m_portableTransfer->path()).fileName())
+        || args.value(QStringLiteral("operation")).toString() != QString::fromStdString(m_portableTransfer->path().filename().string()))
         return error(CoreErrorCode::WrongOwner, "Portable transfer does not belong to this connection");
     if (args.value(QStringLiteral("cancel")).toBool()) {
         m_portableTransfer.reset();
@@ -219,10 +247,10 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
     ImportPortable input;
     try {
         const auto file = [&](int i) {
-            const auto name = path(m_portableTransfer->filePath(QString::number(i)));
+            const auto name = m_portableTransfer->path() / std::to_string(i);
             const auto info = StorePaths::privateFile(name);
             if (!info || (info->st_mode & 0077))
-                throw StorePaths::Refusal(QFile::decodeName(name.c_str()), QStringLiteral("Portable transfer file is missing or unsafe"));
+                throw StorePaths::Refusal(QString::fromStdString(name.string()), QStringLiteral("Portable transfer file is missing or unsafe"));
             return name;
         };
         for (int i = 0; i < m_portableAncestors; ++i) input.ancestors.push_back(file(i));

@@ -2,10 +2,10 @@
 #include "playback/SilentOutput.h"
 
 #include "core/ThreadGuard.h"
+#include "native/Fs.h"
 #include "playback/DirectDeviceResolver.h"
 
 #include <QThread>
-#include <QUrl>
 
 #include <algorithm>
 #include <chrono>
@@ -318,8 +318,25 @@ PlayerCore::PlaybackStartPlan OutputController::playbackStartPlan(const Track &t
             return plan;
         return skip(QStringLiteral("DSD PCM playback needs gst-plugins-bad and gst-libav"));
     }
-    const QUrl source(track.path);
-    if (!source.scheme().isEmpty() && !source.isLocalFile())
+    auto isNonLocalUri = [](const QString &path) {
+        const qsizetype colon = path.indexOf(u':');
+        if (colon <= 0) return false;
+        const ushort first = path.at(0).unicode();
+        if (!((first >= u'A' && first <= u'Z') || (first >= u'a' && first <= u'z'))) return false;
+        for (qsizetype i = 1; i < colon; ++i) {
+            const ushort u = path.at(i).unicode();
+            if (!((u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z')
+                  || (u >= u'0' && u <= u'9') || u == u'+' || u == u'-' || u == u'.')) {
+                return false;
+            }
+        }
+        if (path.left(colon).compare(QLatin1String("file"), Qt::CaseInsensitive) == 0) {
+            const auto local = muzaiten::native::localPathFromFileUrl(path.toUtf8().toStdString());
+            return !local || local->empty();
+        }
+        return true;
+    };
+    if (isNonLocalUri(track.path))
         return skip(QStringLiteral("Native DSD playback requires local media"));
     if (!support.nativePassthrough)
         return skip(QStringLiteral("Native DSD playback needs gst-plugins-bad and gst-libav"));

@@ -20,19 +20,19 @@
 #include "db/SettingsStore.h"
 #include "player/PlayerCore.h"
 
+#include "native/Crypto.h"
+
 #include <QCoreApplication>
-#include <QCryptographicHash>
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
 #include <QTimer>
-#include <QUuid>
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
 #include <tuple>
 #include <utility>
 
@@ -42,9 +42,48 @@ using namespace muzaiten::musicdata;
 using namespace muzaiten::runtime;
 
 constexpr int kAutomaticSavedQueueLimit = 15;
+
 QString newQueueIdentity()
 {
-    return QStringLiteral("queue:%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    return QStringLiteral("queue:%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4()));
+}
+
+qint64 nowEpochSecs()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+QString formatLocalHms()
+{
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&now, &tm);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    return QString::fromLatin1(buf);
+}
+
+QString fileNameFromPath(const QString &path)
+{
+    const qsizetype slash = path.lastIndexOf(u'/');
+    return slash >= 0 ? path.mid(slash + 1) : path;
+}
+
+QString fileSuffixFromPath(const QString &path)
+{
+    const QString name = fileNameFromPath(path);
+    if (name.isEmpty() || name == QLatin1String(".") || name == QLatin1String("..")) return {};
+    const qsizetype dot = name.lastIndexOf(u'.');
+    return dot >= 0 ? name.mid(dot + 1) : QString{};
+}
+
+QString cleanFsPath(const QString &path)
+{
+    if (path.isEmpty()) return {};
+    std::string norm = std::filesystem::path(path.toUtf8().toStdString()).lexically_normal().string();
+    while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+    return QString::fromUtf8(norm.data(), static_cast<qsizetype>(norm.size()));
 }
 
 QString normalizedQueueSourceKind(const QString &kind)
@@ -332,7 +371,7 @@ Track trackFromJson(const QJsonObject &root)
     Track track;
     track.path = root.value(QStringLiteral("path")).toString();
     track.parentDir = root.value(QStringLiteral("parentDir")).toString();
-    track.filename = root.value(QStringLiteral("filename")).toString(QFileInfo(track.path).fileName());
+    track.filename = root.value(QStringLiteral("filename")).toString(fileNameFromPath(track.path));
     track.title = root.value(QStringLiteral("title")).toString();
     track.artistName = root.value(QStringLiteral("artistName")).toString();
     track.albumArtistName = root.value(QStringLiteral("albumArtistName")).toString();
@@ -372,7 +411,7 @@ Track trackFromJson(const QJsonObject &root)
     // Snapshots without persisted codec fall back to the lower-cased file extension
     // for local paths so DSD detection recovers immediately.
     if (track.codec.isEmpty() && !track.hasServiceSource()) {
-        track.codec = QFileInfo(track.path).suffix().toLower();
+        track.codec = fileSuffixFromPath(track.path).toLower();
     }
     return track;
 }
@@ -602,7 +641,7 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
                 setMember(privateHints, "account_display_account",
                           stringValue(track.extensionAccountDisplayAccount.toStdString()));
         }
-    } else if (QFileInfo(track.path).isAbsolute() || track.path.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)) {
+    } else if (track.path.startsWith(u'/') || track.path.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)) {
         // Absolute paths are display hints. Source selection uses Core bindings.
         setMember(privateHints, "local_hint", stringValue(track.path.toStdString()));
     }
@@ -634,12 +673,11 @@ QString validLegacyLocalDisplayPath(std::string_view value)
     const auto raw = QByteArray(value.data(), static_cast<qsizetype>(value.size()));
     const QString decoded = QString::fromUtf8(raw);
     if (decoded.toUtf8() != raw || decoded.contains(QChar(u'\0'))) return {};
-    const QString cleaned = QDir::cleanPath(decoded);
+    const QString cleaned = cleanFsPath(decoded);
     if (cleaned.isEmpty() || !cleaned.startsWith(u'/') || cleaned.startsWith(QLatin1String("//"))
-        || !QDir::isAbsolutePath(cleaned) || isExtensionMedia(cleaned)
-        || QFileInfo(cleaned).fileName().isEmpty())
+        || isExtensionMedia(cleaned) || fileNameFromPath(cleaned).isEmpty())
         return {};
-    const auto native = QFile::encodeName(cleaned).toStdString();
+    const auto native = cleaned.toUtf8().toStdString();
     if (LocalCatalogue::representablePath(native) != cleaned) return {};
     return cleaned;
 }
@@ -715,9 +753,11 @@ Track queueOccurrenceTrack(const Value &body, const Value &privateHints = {})
     json.insert(QStringLiteral("path"), displayPath.isEmpty() ? QStringLiteral("queue-occurrence:") + id : displayPath);
     auto track = trackFromJson(json);
     if (recoveredLegacyPath) {
-        const QFileInfo info(displayPath);
-        if (track.filename.isEmpty()) track.filename = info.fileName();
-        if (track.parentDir.isEmpty()) track.parentDir = info.absolutePath();
+        if (track.filename.isEmpty()) track.filename = fileNameFromPath(displayPath);
+        if (track.parentDir.isEmpty()) {
+            const std::string parent = std::filesystem::path(displayPath.toUtf8().toStdString()).parent_path().string();
+            track.parentDir = QString::fromUtf8(parent.data(), static_cast<qsizetype>(parent.size()));
+        }
     }
     track.queueOccurrenceId = id;
     track.queueOccurrenceBody = occurrenceBytes(body);
@@ -806,9 +846,9 @@ void applyHydratedTrack(Track *hydrated, const QString &selected, const Track &s
 
 QByteArray snapshotOccurrencesFingerprint(const std::vector<CorePlaylistOccurrence> &occurrences)
 {
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    muzaiten::native::Sha256Hasher hash;
     const auto addInt = [&hash](std::int64_t value) {
-        hash.addData(QByteArrayView(reinterpret_cast<const char *>(&value), sizeof(value)));
+        hash.update(std::string_view(reinterpret_cast<const char *>(&value), sizeof(value)));
     };
     addInt(static_cast<std::int64_t>(occurrences.size()));
     for (const auto &row : occurrences) {
@@ -816,14 +856,13 @@ QByteArray snapshotOccurrencesFingerprint(const std::vector<CorePlaylistOccurren
         addInt(row.place);
         const auto bodyBytes = encodeRecord(row.body);
         addInt(static_cast<std::int64_t>(bodyBytes.size()));
-        hash.addData(QByteArrayView(reinterpret_cast<const char *>(bodyBytes.data()),
-            static_cast<qsizetype>(bodyBytes.size())));
+        hash.update(std::string_view(reinterpret_cast<const char *>(bodyBytes.data()), bodyBytes.size()));
         const auto hintBytes = encodeRecord(row.privateHints);
         addInt(static_cast<std::int64_t>(hintBytes.size()));
-        hash.addData(QByteArrayView(reinterpret_cast<const char *>(hintBytes.data()),
-            static_cast<qsizetype>(hintBytes.size())));
+        hash.update(std::string_view(reinterpret_cast<const char *>(hintBytes.data()), hintBytes.size()));
     }
-    return hash.result();
+    const auto digest = hash.finalizeBytes();
+    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
 }
 
 QString selectCoreFile(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
@@ -1274,7 +1313,7 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
 std::string resolveLocalTrackRecording(CoreStore &core, const Track &track)
 {
     if (!track.localFile) return {};
-    const auto nativePath = QFile::encodeName(track.path).toStdString();
+    const auto nativePath = track.path.toUtf8().toStdString();
     if (nativePath.empty()) return {};
     if (!track.localFile->adHoc) {
         if (const auto selected = core.ratingSelection(nativePath); selected && *selected) {
@@ -2099,7 +2138,7 @@ void QueueSession::saveCoreQueueState()
     } else {
         QueueMetadata metadata{m_queueId.toStdString(), {}, index, next,
             m_queueSourceKind.toStdString(), m_queueSourcePlaylistCoreId.toStdString(), m_queueSourceName.toStdString(),
-            QDateTime::currentSecsSinceEpoch(), {}};
+            nowEpochSecs(), {}};
         command.body = ReplaceCurrentQueue{std::move(metadata), queueInputs(m_player.queue(), m_core->ratingCorePath(), m_playlistLinks,
             [this](const Track &track) { return queueEntryProvenanceForTrack(track); })};
     }
@@ -2135,7 +2174,7 @@ void QueueSession::setCoreSourceDirectories(const QVector<ScanRoot> &roots)
     if (!roots.isEmpty()) {
         auto &enabled = scope.emplace();
         for (const auto &root : roots)
-            if (root.libraryEnabled) enabled.push_back(QFile::encodeName(QDir::cleanPath(root.path)).toStdString());
+            if (root.libraryEnabled) enabled.push_back(cleanFsPath(root.path).toUtf8().toStdString());
     }
     if (m_coreSourceRoots == scope) return;
     m_coreSourceRoots = std::move(scope);
@@ -2154,7 +2193,7 @@ QString QueueSession::corePlaybackPath(const Track &track) const
         // A fresh file-explorer row can have a capture before it has a
         // catalogue association. Its exact placement still has a live witness.
         if (!track.queueOccurrenceBody.isEmpty() || !track.localFile) return {};
-        const auto path = QFile::encodeName(track.path).toStdString();
+        const auto path = track.path.toUtf8().toStdString();
         if (!track.localFile->adHoc && m_coreSourceRoots && std::ranges::none_of(*m_coreSourceRoots, [&](const auto &root) {
                 return path.starts_with(root == "/" ? root : root + '/');
             })) return {};
@@ -2191,14 +2230,14 @@ QString QueueSession::corePlaybackPath(const Track &track) const
 // place (ratings, the missing flag).
 QByteArray QueueSession::currentQueueStructureFingerprint() const
 {
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    muzaiten::native::Sha256Hasher hash;
     const auto addString = [&hash](QStringView value) {
-        hash.addData(QByteArrayView(reinterpret_cast<const char *>(value.utf16()),
-                                    value.size() * static_cast<qsizetype>(sizeof(char16_t))));
-        hash.addData(QByteArrayView("\0", 1));
+        hash.update(std::string_view(reinterpret_cast<const char *>(value.utf16()),
+                                     static_cast<std::size_t>(value.size()) * sizeof(char16_t)));
+        hash.update(std::string_view("\0", 1));
     };
     const auto addInt = [&hash](qint64 value) {
-        hash.addData(QByteArrayView(reinterpret_cast<const char *>(&value), sizeof(value)));
+        hash.update(std::string_view(reinterpret_cast<const char *>(&value), sizeof(value)));
     };
     addString(m_queueId);
     addString(m_queueSourceKind);
@@ -2209,8 +2248,10 @@ QByteArray QueueSession::currentQueueStructureFingerprint() const
     addInt(queue.size());
     for (const Track &track : queue) {
         const auto display = track.persistedDisplayFields(Track::Destination::Private);
-        if (track.extensionEntities)
-            hash.addData(QJsonDocument(trackEntitiesJson(*track.extensionEntities)).toJson(QJsonDocument::Compact));
+        if (track.extensionEntities) {
+            const QByteArray entJson = QJsonDocument(trackEntitiesJson(*track.extensionEntities)).toJson(QJsonDocument::Compact);
+            hash.update(std::string_view(entJson.constData(), static_cast<std::size_t>(entJson.size())));
+        }
         addInt(track.extensionEntities.has_value());
         addString(track.queueOccurrenceId);
         const bool isGenerated = !track.queueOccurrenceId.isEmpty() && m_generatedIds.contains(track.queueOccurrenceId);
@@ -2253,7 +2294,8 @@ QByteArray QueueSession::currentQueueStructureFingerprint() const
         addInt(track.effectiveRating0To100);
         addInt((track.hasUserRating ? 2 : 0) | (track.missing ? 1 : 0));
     }
-    return hash.result();
+    const auto digest = hash.finalizeBytes();
+    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
 }
 
 void QueueSession::setExtensionTrackHydrator(std::function<void(QVector<Track> &)> hydrate,
@@ -2466,7 +2508,7 @@ QJsonObject QueueSession::queueSnapshotObject(const QString &name, const QString
     QJsonObject snapshot;
     snapshot.insert(QStringLiteral("id"), m_queueId);
     snapshot.insert(QStringLiteral("name"), name);
-    snapshot.insert(QStringLiteral("savedAt"), QDateTime::currentSecsSinceEpoch());
+    snapshot.insert(QStringLiteral("savedAt"), nowEpochSecs());
     snapshot.insert(QStringLiteral("index"), m_player.queueIndex());
     snapshot.insert(QStringLiteral("playNextInsertIndex"), m_player.playNextInsertIndex());
     snapshot.insert(QStringLiteral("sourceKind"), m_queueSourceKind);
@@ -2952,7 +2994,7 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
         return false;
     }
     const QString label = revisionLabel.isEmpty()
-        ? QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))
+        ? formatLocalHms()
         : revisionLabel;
     auto pushRevision = [this, label]() {
         constexpr int kMaxRevisions = 32;
@@ -3540,7 +3582,7 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
                 playlistMirrorInputs(tracks, m_core->ratingCorePath(),
                     m_serviceRouting ? m_serviceRouting().get() : nullptr)};
             if (!append.occurrences.empty()) {
-                m_playlistRevisions.push_back({QStringLiteral("Live mirror %1").arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))), m_basePlaylistTracks});
+                m_playlistRevisions.push_back({QStringLiteral("Live mirror %1").arg(formatLocalHms()), m_basePlaylistTracks});
                 if (m_playlistRevisions.size() > 32) m_playlistRevisions.removeFirst();
                 // The player assigns occurrence IDs between aboutToAddTracks and queueChanged.
                 QSet<QString> before;
@@ -3592,7 +3634,7 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
             existingPaths.insert(track.path);
         }
         if (changed) {
-            m_playlistRevisions.push_back({QStringLiteral("Live mirror %1").arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))), m_basePlaylistTracks});
+            m_playlistRevisions.push_back({QStringLiteral("Live mirror %1").arg(formatLocalHms()), m_basePlaylistTracks});
             if (m_playlistRevisions.size() > 32) m_playlistRevisions.removeFirst();
             m_basePlaylistTracks += mirrored;
             emit sourceChanged();

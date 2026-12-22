@@ -49,50 +49,201 @@
 #include "core/Version.h"
 #include "indexer/FeaturesMain.h"
 
+#include "native/Crypto.h"
+#include "native/Fs.h"
+#include "native/Process.h"
+#include "native/Sockets.h"
+
 #include <QCoreApplication>
-#include <QDate>
-#include <QDateTime>
 #include <QDeadlineTimer>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLockFile>
-#include "native/Sockets.h"
 #include <QMap>
-#include <QProcess>
 #include <QScopeGuard>
-#include <QStandardPaths>
 #include <QStringList>
 #include <QTextStream>
 #include <QThread>
-#include <QUuid>
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
+#include <fcntl.h>
 #include <poll.h>
+#include <pwd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
 
 using namespace muzaiten::domain;
+
+bool pathExists(const QString &p)
+{
+    if (p.isEmpty()) return false;
+    std::error_code ec;
+    return std::filesystem::exists(std::filesystem::path(p.toStdString()), ec);
+}
+
+QString absoluteCleanPath(const QString &p)
+{
+    if (p.isEmpty()) return {};
+    std::error_code ec;
+    std::string out = std::filesystem::absolute(std::filesystem::path(p.toStdString()), ec).lexically_normal().string();
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return QString::fromStdString(out);
+}
+
+QString homeDirPath()
+{
+    if (const char *home = std::getenv("HOME"); home != nullptr && home[0] == '/') {
+        return QString::fromUtf8(home);
+    }
+    if (const passwd *pw = ::getpwuid(::getuid()); pw != nullptr && pw->pw_dir != nullptr && pw->pw_dir[0] == '/') {
+        return QString::fromUtf8(pw->pw_dir);
+    }
+    return {};
+}
+
+QString findExecutableInPath(const QString &name)
+{
+    const std::string target = name.toStdString();
+    if (target.empty()) return {};
+    const auto isExecFile = [](const std::filesystem::path &candidate) {
+        struct stat st{};
+        return ::stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(candidate.c_str(), X_OK) == 0;
+    };
+    if (target.find('/') != std::string::npos) {
+        std::filesystem::path p(target);
+        return isExecFile(p) ? QString::fromStdString(p.string()) : QString{};
+    }
+    const char *pathEnv = std::getenv("PATH");
+    if (pathEnv == nullptr || pathEnv[0] == '\0') return {};
+    std::string_view remaining(pathEnv);
+    while (!remaining.empty()) {
+        const size_t sep = remaining.find(':');
+        const std::string_view dir = (sep == std::string_view::npos) ? remaining : remaining.substr(0, sep);
+        const std::filesystem::path candidate = (dir.empty() ? std::filesystem::path(".") : std::filesystem::path(dir)) / target;
+        if (isExecFile(candidate)) {
+            return QString::fromStdString(candidate.string());
+        }
+        if (sep == std::string_view::npos) break;
+        remaining.remove_prefix(sep + 1);
+    }
+    return {};
+}
+
+qint64 nowEpochMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+QString currentLocalDateCompact()
+{
+    const std::time_t now = std::time(nullptr);
+    struct tm local{};
+    ::localtime_r(&now, &local);
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), "%04d%02d%02d", local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
+    return QString::fromLatin1(buf);
+}
+
+QString formatLocalIsoDateTime(qint64 epochSecs)
+{
+    const std::time_t t = static_cast<std::time_t>(epochSecs);
+    struct tm local{};
+    ::localtime_r(&t, &local);
+    char buf[80]{};
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d",
+                  local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+                  local.tm_hour, local.tm_min, local.tm_sec);
+    return QString::fromLatin1(buf);
+}
+
+bool startDetachedNullIo(const std::string &executable, qint64 &outPid)
+{
+    outPid = 0;
+    int pidPipe[2] = {-1, -1};
+    int errPipe[2] = {-1, -1};
+    if (::pipe2(pidPipe, O_CLOEXEC) != 0) return false;
+    if (::pipe2(errPipe, O_CLOEXEC) != 0) {
+        ::close(pidPipe[0]);
+        ::close(pidPipe[1]);
+        return false;
+    }
+    const pid_t mid = ::fork();
+    if (mid < 0) {
+        ::close(pidPipe[0]);
+        ::close(pidPipe[1]);
+        ::close(errPipe[0]);
+        ::close(errPipe[1]);
+        return false;
+    }
+    if (mid == 0) {
+        ::close(pidPipe[0]);
+        ::close(errPipe[0]);
+        (void)::setsid();
+        const int devNull = ::open("/dev/null", O_RDWR);
+        if (devNull >= 0) {
+            (void)::dup2(devNull, STDIN_FILENO);
+            (void)::dup2(devNull, STDOUT_FILENO);
+            (void)::dup2(devNull, STDERR_FILENO);
+            if (devNull > STDERR_FILENO) ::close(devNull);
+        }
+        const pid_t grand = ::fork();
+        if (grand < 0) {
+            const int err = errno;
+            (void)::write(errPipe[1], &err, sizeof(err));
+            ::_exit(127);
+        }
+        if (grand == 0) {
+            ::close(pidPipe[1]);
+            char *const argv[] = {const_cast<char *>(executable.c_str()), nullptr};
+            ::execv(executable.c_str(), argv);
+            const int err = errno;
+            (void)::write(errPipe[1], &err, sizeof(err));
+            ::_exit(127);
+        }
+        (void)::write(pidPipe[1], &grand, sizeof(grand));
+        ::_exit(0);
+    }
+    ::close(pidPipe[1]);
+    ::close(errPipe[1]);
+    pid_t grand = 0;
+    const ssize_t pidRead = ::read(pidPipe[0], &grand, sizeof(grand));
+    ::close(pidPipe[0]);
+    int execErr = 0;
+    const ssize_t errRead = ::read(errPipe[0], &execErr, sizeof(execErr));
+    ::close(errPipe[0]);
+    int status = 0;
+    while (::waitpid(mid, &status, 0) < 0 && errno == EINTR) {}
+    if (errRead > 0 || pidRead != static_cast<ssize_t>(sizeof(grand)) || grand <= 0) {
+        return false;
+    }
+    outPid = static_cast<qint64>(grand);
+    return true;
+}
 
 constexpr int connectTimeoutMs = 2000;
 constexpr int replyTimeoutMs = 5000;
@@ -878,9 +1029,9 @@ bool loadRadioProfiles(const StoreGeneration &generation, RadioProfileStore *pro
 
     QByteArray legacyWeights;
     const QString libraryPath = generation.library().path();
-    if (QFile::exists(libraryPath)) {
+    if (pathExists(libraryPath)) {
         Database db(QStringLiteral("muzaiten-radio-profiles-%1")
-                        .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+                        .arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
         if (!(generation.selectedCore() ? db.openReadOnly(libraryPath) : db.open(libraryPath))) {
             return false;
         }
@@ -891,12 +1042,12 @@ bool loadRadioProfiles(const StoreGeneration &generation, RadioProfileStore *pro
 
 bool loadRadioProfilesForExchange(const StoreGeneration &generation, RadioProfileStore *profiles)
 {
-    if (QFileInfo::exists(RadioProfileStore::storagePath())) {
+    if (pathExists(RadioProfileStore::storagePath())) {
         return profiles->load();
     }
     QByteArray legacyWeights;
     const QString libraryPath = generation.library().path();
-    if (QFile::exists(libraryPath)) {
+    if (pathExists(libraryPath)) {
         muzaiten::native::SqliteOpenOptions opts;
         opts.readOnly = true;
         opts.createIfMissing = false;
@@ -1059,7 +1210,7 @@ int runRadioLearn(QStringList arguments, bool json)
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     const auto history = generation.history(!selected);
-    if (!selected && !QFileInfo::exists(history.path())) {
+    if (!selected && !pathExists(history.path())) {
         return fail(QStringLiteral("history database not found at %1").arg(history.path()));
     }
 
@@ -1096,7 +1247,7 @@ int runRadioLearn(QStringList arguments, bool json)
 
     QString profileName;
     if (!dryRun) {
-        profileName = QStringLiteral("learned-%1").arg(QDate::currentDate().toString(QStringLiteral("yyyyMMdd")));
+        profileName = QStringLiteral("learned-%1").arg(currentLocalDateCompact());
         RadioProfile learnedProfile = profiles.activeProfile();
         learnedProfile.weights = learned.suggestedWeights;
         learnedProfile.origin = RadioProfile::Origin::Learned;
@@ -1273,12 +1424,12 @@ int runRadioProfileExchange(const QString &verb, QStringList arguments, bool jso
     }
     const auto generation = StoreGeneration::process();
     const QString stateDir = AppPaths::stateDir(generation.profile(), true);
-    QLockFile instanceLock(IpcSocket::lockPath(stateDir));
+    muzaiten::native::LockFile instanceLock(std::filesystem::path(IpcSocket::lockPath(stateDir).toStdString()));
     if (!exporting && !dryRun) {
-        if (!QDir().mkpath(stateDir)) {
+        if (!muzaiten::native::ensureDir(std::filesystem::path(stateDir.toStdString()))) {
             return fail(QStringLiteral("Could not prepare the muzaiten state directory"));
         }
-        if (!instanceLock.tryLock(0)) {
+        if (!instanceLock.tryLock()) {
             return fail(QStringLiteral("Close the running muzaiten app before importing a radio profile"));
         }
     }
@@ -1561,7 +1712,7 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
 {
     const auto generation = StoreGeneration::process();
     const auto library = generation.library();
-    if (!QFile::exists(library.path())) {
+    if (!pathExists(library.path())) {
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
     const auto shellQuote = [](const QString &value) {
@@ -1599,34 +1750,121 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
         args.prepend(QStringLiteral("--exact"));
     }
 
-    QProcess fzf;
-    fzf.setProgram(fzfPath);
-    fzf.setArguments(args);
-    fzf.setProcessChannelMode(QProcess::ForwardedChannels); // fzf draws on the controlling tty
-    fzf.start();
-    if (!fzf.waitForStarted(3000)) {
+    const std::string fzfExe = fzfPath.toStdString();
+    std::vector<std::string> argStrings;
+    argStrings.reserve(static_cast<size_t>(args.size()) + 1);
+    argStrings.push_back(fzfExe);
+    for (const QString &a : args) {
+        argStrings.push_back(a.toStdString());
+    }
+    std::vector<char *> argv;
+    argv.reserve(argStrings.size() + 1);
+    for (std::string &s : argStrings) {
+        argv.push_back(s.data());
+    }
+    argv.push_back(nullptr);
+
+    int stdinPipe[2] = {-1, -1};
+    int execErrPipe[2] = {-1, -1};
+    if (::pipe2(stdinPipe, O_CLOEXEC) != 0) {
         return fail(QStringLiteral("could not start fzf"));
     }
+    if (::pipe2(execErrPipe, O_CLOEXEC) != 0) {
+        ::close(stdinPipe[0]);
+        ::close(stdinPipe[1]);
+        return fail(QStringLiteral("could not start fzf"));
+    }
+
+    const pid_t fzfPid = ::fork();
+    if (fzfPid < 0) {
+        ::close(stdinPipe[0]);
+        ::close(stdinPipe[1]);
+        ::close(execErrPipe[0]);
+        ::close(execErrPipe[1]);
+        return fail(QStringLiteral("could not start fzf"));
+    }
+    if (fzfPid == 0) {
+        ::close(stdinPipe[1]);
+        ::close(execErrPipe[0]);
+        if (::dup2(stdinPipe[0], STDIN_FILENO) < 0) {
+            const int err = errno;
+            (void)::write(execErrPipe[1], &err, sizeof(err));
+            ::_exit(127);
+        }
+        if (stdinPipe[0] != STDIN_FILENO) {
+            ::close(stdinPipe[0]);
+        }
+        ::execv(fzfExe.c_str(), argv.data());
+        const int err = errno;
+        (void)::write(execErrPipe[1], &err, sizeof(err));
+        ::_exit(127);
+    }
+
+    ::close(stdinPipe[0]);
+    ::close(execErrPipe[1]);
+    int execErr = 0;
+    const ssize_t errRead = ::read(execErrPipe[0], &execErr, sizeof(execErr));
+    ::close(execErrPipe[0]);
+    if (errRead > 0) {
+        ::close(stdinPipe[1]);
+        int st = 0;
+        while (::waitpid(fzfPid, &st, 0) < 0 && errno == EINTR) {}
+        return fail(QStringLiteral("could not start fzf"));
+    }
+
+    int stdinFd = stdinPipe[1];
+    bool pipeClosed = false;
+    auto oldSigPipe = std::signal(SIGPIPE, SIG_IGN);
+    const auto restoreSigPipe = qScopeGuard([oldSigPipe] {
+        std::signal(SIGPIPE, oldSigPipe);
+    });
+    const auto closeStdin = [&stdinFd] {
+        if (stdinFd >= 0) {
+            ::close(stdinFd);
+            stdinFd = -1;
+        }
+    };
+
     // fzf is now visible (empty). Stream records into it as they load so rows
     // appear progressively instead of after a blocking full read.
-    const auto sink = [&fzf](const Search::SearchRecord &r) {
-        if (fzf.state() == QProcess::NotRunning) {
+    const auto sink = [&stdinFd, &pipeClosed](const Search::SearchRecord &r) {
+        if (pipeClosed || stdinFd < 0) {
             return; // user already quit; stop feeding
         }
-        fzf.write(pickerRecord(r));
-        if (fzf.bytesToWrite() > (1 << 20)) {
-            fzf.waitForBytesWritten(200); // bounded: don't stall if fzf exited
+        const QByteArray payload = pickerRecord(r);
+        size_t offset = 0;
+        const size_t total = static_cast<size_t>(payload.size());
+        while (offset < total) {
+            const ssize_t n = ::write(stdinFd, payload.constData() + offset, total - offset);
+            if (n > 0) {
+                offset += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            pipeClosed = true;
+            return;
         }
     };
     const SearchCli::LoadResult load = SearchCli::streamRecords(library, sink, refresh, generation.selectedCore());
+    closeStdin();
     if (!load.ok) {
-        fzf.closeWriteChannel();
-        fzf.terminate();
-        fzf.waitForFinished(2000);
+        (void)::kill(fzfPid, SIGTERM);
+        const QDeadlineTimer grace(2000);
+        int st = 0;
+        while (::waitpid(fzfPid, &st, WNOHANG) == 0) {
+            if (grace.hasExpired()) {
+                (void)::kill(fzfPid, SIGKILL);
+                while (::waitpid(fzfPid, &st, 0) < 0 && errno == EINTR) {}
+                break;
+            }
+            QThread::msleep(20);
+        }
         return fail(load.error);
     }
-    fzf.closeWriteChannel();
-    fzf.waitForFinished(-1);
+    int st = 0;
+    while (::waitpid(fzfPid, &st, 0) < 0 && errno == EINTR) {}
     return 0;
 }
 
@@ -1677,7 +1915,7 @@ int runSearch(QStringList arguments, bool json)
     if (cacheInfo && !queryWords.isEmpty()) return fail(QStringLiteral("search --cache-info takes no query"));
     if (queryWords.isEmpty() && !cacheInfo) {
         const bool isTty = ::isatty(fileno(stdout)) != 0;
-        const QString fzf = QStandardPaths::findExecutable(QStringLiteral("fzf"));
+        const QString fzf = findExecutableInPath(QStringLiteral("fzf"));
         if (isTty && !fzf.isEmpty() && !plain && !json) {
             return runPicker(fzf, fuzzy, refresh);
         }
@@ -1801,7 +2039,7 @@ int runSemanticSearch(QStringList arguments, bool json)
     const auto stores = StoreGeneration::process();
     const auto selected = stores.selectedCore();
     const QString featurePath = stores.features(false);
-    if (!QFileInfo::exists(featurePath)) {
+    if (!pathExists(featurePath)) {
         return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
     }
     FeatureStore rawFeatures(featurePath);
@@ -1809,10 +2047,10 @@ int runSemanticSearch(QStringList arguments, bool json)
         return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
     }
     const auto library = stores.library(false);
-    if (!QFileInfo::exists(library.path())) {
+    if (!pathExists(library.path())) {
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
-    Database db(QStringLiteral("muzaiten-semantic-search-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    Database db(QStringLiteral("muzaiten-semantic-search-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
     if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) return fail(db.lastError());
     std::optional<CoreStore> core;
     SelectedRadioLibrary::SnapshotHandle snapHandle;
@@ -1937,11 +2175,11 @@ int runGenreReport(QStringList arguments, bool json)
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedCore();
     const auto library = generation.library();
-    if (!QFile::exists(library.path())) {
+    if (!pathExists(library.path())) {
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
 
-    Database db(QStringLiteral("muzaiten-genre-report-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    Database db(QStringLiteral("muzaiten-genre-report-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
     if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
         return fail(db.lastError());
     }
@@ -1980,7 +2218,7 @@ int runFeaturesStatus(QStringList arguments, bool json)
     QTextStream out(stdout);
     out.setEncoding(QStringConverter::Utf8);
     const QString path = featuresDbPath();
-    if (!QFileInfo::exists(path)) {
+    if (!pathExists(path)) {
         const QString message = QStringLiteral("features.sqlite not found");
         if (json) {
             out << QString::fromUtf8(QJsonDocument(
@@ -2054,7 +2292,7 @@ int runDuplicateGroups(QStringList arguments, bool json)
     }
 
     const QString featurePath = featuresDbPath();
-    if (!QFileInfo::exists(featurePath)) {
+    if (!pathExists(featurePath)) {
         return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
     }
     FeatureStore features(featurePath);
@@ -2064,10 +2302,10 @@ int runDuplicateGroups(QStringList arguments, bool json)
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedCore();
     const auto library = generation.library();
-    if (!QFileInfo::exists(library.path())) {
+    if (!pathExists(library.path())) {
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
-    Database db(QStringLiteral("muzaiten-duplicate-groups-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    Database db(QStringLiteral("muzaiten-duplicate-groups-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
     if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
         return fail(db.lastError());
     }
@@ -2150,7 +2388,7 @@ int runDuplicateGroups(QStringList arguments, bool json)
 QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore &features,
     qint64 groupId, const QString &path)
 {
-    Database config(QStringLiteral("muzaiten-core-pin-") + QUuid::createUuid().toString());
+    Database config(QStringLiteral("muzaiten-core-pin-") + QString::fromStdString(muzaiten::native::randomUuidV4()));
     if (!config.openReadOnly(generation.library(false).path())) return config.lastError();
     QEventLoop loop;
     QString error;
@@ -2166,7 +2404,7 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
         if (!files) return finish(QString::fromStdString(files.error().detail));
         const auto installation = core->installation();
         if (!installation) return finish(QString::fromStdString(installation.error().detail));
-        EditRadioAnnotations edit{RadioAnnotation::ContentPin, QDateTime::currentMSecsSinceEpoch(), {}};
+        EditRadioAnnotations edit{RadioAnnotation::ContentPin, nowEpochMs(), {}};
         bool matched = path.isEmpty();
         const auto analysis = SelectedRadioLibrary::analysis(features, *files);
         for (const auto &member : analysis->pathsInGroup(groupId)) {
@@ -2178,7 +2416,7 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
         }
         if (!matched) return finish(QStringLiteral("The path is not a Core file in the content group"));
         if (edit.values.empty()) return finish({});
-        const auto commandId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        const auto commandId = muzaiten::native::randomUuidV4();
         const auto sent = owner.submit(&loop, CoreCommand{commandId, std::move(edit), installation->frontier},
             [finish](CoreResult<CoreCommandOutcome> saved) {
                 finish(saved ? QString() : QString::fromStdString(saved.error().detail));
@@ -2353,7 +2591,7 @@ int runCheckpointRestore(QStringList args, const std::filesystem::path &source)
     const auto point = checkpointChoice(args);
     if (!point) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
     if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
-    const RestoreCheckpoint command{source, QFile::encodeName(args[7]).toStdString(),
+    const RestoreCheckpoint command{source, args[7].toStdString(),
         {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
         args[8].toStdString(), std::move(listener), prefix == 1};
     const auto result = restoreCheckpoint(command, {}, [] { return recoveryInterrupted != 0; });
@@ -2432,7 +2670,7 @@ bool parseUsedCheckpointDestination(const QString &argument, std::filesystem::pa
     std::optional<AppPaths::Profile> &targetProfile, QString &error)
 {
     if (argument != QLatin1String("--ordinary")) {
-        destination = QFile::encodeName(argument).toStdString();
+        destination = argument.toStdString();
         targetProfile.reset();
         return true;
     }
@@ -2649,7 +2887,7 @@ int runCheckpointActivate(const QStringList &args, const std::filesystem::path &
 int runCheckpoint(const QStringList &args)
 {
     const auto verb = args.value(0);
-    const auto directory = std::filesystem::path(QFile::encodeName(args.value(1)).constData());
+    const auto directory = std::filesystem::path(args.value(1).toStdString());
     if (verb == QLatin1String("restore")) return runCheckpointRestore(args, directory);
     if (verb == QLatin1String("survivor")) return runCheckpointSurvivor(args, directory);
     if (verb == QLatin1String("preview")) return runCheckpointPreview(args, directory);
@@ -2712,7 +2950,7 @@ int runPinCopy(QStringList arguments, bool json)
     const QString path = arguments.at(1);
     const auto generation = StoreGeneration::process();
     const QString featurePath = generation.features();
-    if (!QFileInfo::exists(featurePath)) {
+    if (!pathExists(featurePath)) {
         return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
     }
     FeatureStore features(featurePath);
@@ -2726,10 +2964,10 @@ int runPinCopy(QStringList arguments, bool json)
         if (!features.pathsInGroup(groupId).contains(path))
             return fail(QStringLiteral("path is not a member of content group %1").arg(groupId));
         const auto library = generation.library();
-        if (!QFileInfo::exists(library.path())) {
+        if (!pathExists(library.path())) {
             return fail(QStringLiteral("library database not found at %1").arg(library.path()));
         }
-        Database db(QStringLiteral("muzaiten-pin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        Database db(QStringLiteral("muzaiten-pin-copy-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
         if (!db.open(library.path())) {
             return fail(db.lastError());
         }
@@ -2770,10 +3008,10 @@ int runUnpinCopy(QStringList arguments, bool json)
         if (!error.isEmpty()) return fail(error);
     } else {
         const auto library = generation.library();
-        if (!QFileInfo::exists(library.path())) {
+        if (!pathExists(library.path())) {
             return fail(QStringLiteral("library database not found at %1").arg(library.path()));
         }
-        Database db(QStringLiteral("muzaiten-unpin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        Database db(QStringLiteral("muzaiten-unpin-copy-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
         if (!db.open(library.path())) {
             return fail(db.lastError());
         }
@@ -2800,13 +3038,13 @@ auto legacyGenreSettings(const StoreGeneration &generation, Read read)
 {
     using Result = decltype(read(std::declval<Database &>()));
     const auto library = generation.library();
-    if (!QFile::exists(library.path())) {
+    if (!pathExists(library.path())) {
         return Result(std::unexpected(QStringLiteral("library database not found at %1").arg(library.path())));
     }
-    if (!QFileInfo::exists(IpcSocket::lockPath(generation.profile().state))) {
+    if (!pathExists(IpcSocket::lockPath(generation.profile().state))) {
         LegacySource::inspectForStartup(LegacySource::Store::Library, library.path(), generation.profile().cache);
     }
-    Database db(QStringLiteral("muzaiten-genre-settings-") + QUuid::createUuid().toString());
+    Database db(QStringLiteral("muzaiten-genre-settings-") + QString::fromStdString(muzaiten::native::randomUuidV4()));
     if (!db.open(library.path())) return Result(std::unexpected(db.lastError()));
     return read(db);
 }
@@ -2838,9 +3076,9 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
         });
     }
 
-    const QByteArray encodedSock = QFile::encodeName(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), false)));
+    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), false)).toStdString();
     muzaiten::native::UnixClientSocket socket;
-    if (socket.connect(std::string_view(encodedSock.constData(), static_cast<size_t>(encodedSock.size())), connectTimeoutMs)) {
+    if (socket.connect(encodedSock, connectTimeoutMs)) {
         const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
             {QStringLiteral("action"), action}, {QStringLiteral("term"), term}, {QStringLiteral("canonical"), canonical}};
         const QJsonObject request{{QStringLiteral("command"), QStringLiteral("genre-settings-edit")}, {QStringLiteral("args"), args}};
@@ -3084,10 +3322,10 @@ bool takeTarget(QStringList &arguments, QJsonObject &args, const QStringList &al
 QString expandHomePath(const QString &path)
 {
     if (path == QLatin1String("~")) {
-        return QDir::homePath();
+        return homeDirPath();
     }
     if (path.startsWith(QLatin1String("~/"))) {
-        return QDir::homePath() + path.mid(1);
+        return homeDirPath() + path.mid(1);
     }
     return path;
 }
@@ -3120,33 +3358,33 @@ QString resolveLauncherConfigDir(int argc, char **argv, int guiCommand, const st
     }
 
     if (!cliConfigDir.isEmpty()) {
-        return QDir(expandHomePath(cliConfigDir)).absolutePath();
+        return absoluteCleanPath(expandHomePath(cliConfigDir));
     }
     const QString envConfigDir = qEnvironmentVariable("MUZAITEN_CONFIG_DIR").trimmed();
     if (!envConfigDir.isEmpty()) {
-        return QDir(expandHomePath(envConfigDir)).absolutePath();
+        return absoluteCleanPath(expandHomePath(envConfigDir));
     }
 
     QString root;
     if (!cliStateRoot.isEmpty()) {
-        root = QDir(expandHomePath(cliStateRoot)).absolutePath();
+        root = absoluteCleanPath(expandHomePath(cliStateRoot));
     } else {
         const QString envRoot = qEnvironmentVariable("MUZAITEN_STATE_ROOT").trimmed();
         if (!envRoot.isEmpty()) {
-            root = QDir(expandHomePath(envRoot)).absolutePath();
+            root = absoluteCleanPath(expandHomePath(envRoot));
         } else if (cliDevState || qEnvironmentVariableIsSet("MUZAITEN_DEV_STATE")) {
-            root = QDir(QStringLiteral("dev-state")).absolutePath();
+            root = absoluteCleanPath(QStringLiteral("dev-state"));
         }
     }
     if (!root.isEmpty()) {
-        return QDir(root).filePath(QStringLiteral("config"));
+        return QString::fromStdString((std::filesystem::path(root.toStdString()) / "config").string());
     }
 
     const QString xdgConfig = qEnvironmentVariable("XDG_CONFIG_HOME").trimmed();
     const QString base = !xdgConfig.isEmpty()
-        ? QDir(expandHomePath(xdgConfig)).absolutePath()
-        : QDir::homePath() + QStringLiteral("/.config");
-    return QDir(base).filePath(QStringLiteral("muzaiten"));
+        ? absoluteCleanPath(expandHomePath(xdgConfig))
+        : homeDirPath() + QStringLiteral("/.config");
+    return QString::fromStdString((std::filesystem::path(base.toStdString()) / "muzaiten").string());
 }
 
 struct ConfigUiEntry {
@@ -3156,15 +3394,15 @@ struct ConfigUiEntry {
 
 ConfigUiEntry readUiFromConfigFile(const QString &configPath)
 {
-    QFile file(configPath);
-    if (!file.exists() || !file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+    std::ifstream file(configPath.toStdString());
+    if (!file.is_open()) {
         return {};
     }
     ConfigUiEntry entry;
     QString section;
     bool firstLine = true;
-    while (!file.atEnd()) {
-        QString line = QString::fromUtf8(file.readLine());
+    for (std::string rawLine; std::getline(file, rawLine);) {
+        QString line = QString::fromUtf8(rawLine.data(), static_cast<qsizetype>(rawLine.size()));
         if (firstLine) {
             firstLine = false;
             if (line.startsWith(QChar(0xFEFF))) {
@@ -3260,7 +3498,7 @@ bool validateGuiSelectors(int argc, char **argv, int guiCommand, std::vector<boo
     if (!envUi.isEmpty()) return validateExplicitUi(envUi, "MUZAITEN_UI");
 
     const QString configDir = resolveLauncherConfigDir(argc, argv, guiCommand, skipArgs);
-    const QString configPath = QDir(configDir).filePath(QStringLiteral("muzaiten.conf"));
+    const QString configPath = QString::fromStdString((std::filesystem::path(configDir.toStdString()) / "muzaiten.conf").string());
     const ConfigUiEntry configured = readUiFromConfigFile(configPath);
     if (!configured.present || configured.rawValue.compare(QLatin1String("umber"), Qt::CaseInsensitive) == 0)
         return true;
@@ -3341,19 +3579,20 @@ int runStartupProbe(const QString &desktop, int argc, char **argv, int guiComman
     QJsonArray measurements;
     QVector<double> times;
     for (int sample = 0; sample < samples; ++sample) {
-        QProcess child;
-        auto environment = QProcessEnvironment::systemEnvironment();
-        environment.insert(QStringLiteral("MUZAITEN_REFUSE_SECOND_INSTANCE"), QStringLiteral("1"));
-        child.setProcessEnvironment(environment);
-        child.start(desktop, forwarded);
-        if (!child.waitForStarted(5000) || !child.waitForFinished(45000)) {
-            child.kill();
-            child.waitForFinished();
+        muzaiten::native::ProcessSpec spec;
+        spec.executable = desktop.toStdString();
+        spec.args.reserve(static_cast<size_t>(forwarded.size()));
+        for (const QString &arg : forwarded) {
+            spec.args.push_back(arg.toStdString());
+        }
+        spec.env.emplace_back("MUZAITEN_REFUSE_SECOND_INSTANCE", "1");
+        const auto child = muzaiten::native::runSync(spec, std::chrono::milliseconds{45000});
+        if (!child.error.empty() || child.timedOut) {
             std::fputs("muzaiten: startup probe could not finish\n", stderr);
             return 1;
         }
-        const auto result = QJsonDocument::fromJson(child.readAllStandardOutput()).object();
-        if (child.exitCode() != 0 || !result.value(QStringLiteral("ok")).toBool()) {
+        const auto result = QJsonDocument::fromJson(QByteArray(child.stdoutData.data(), static_cast<qsizetype>(child.stdoutData.size()))).object();
+        if (child.termSignal != 0 || child.exitCode != 0 || !result.value(QStringLiteral("ok")).toBool()) {
             const QJsonObject refusal{{QStringLiteral("ok"), false},
                 {QStringLiteral("error"), QStringLiteral("Startup probe failed or profile is already owned")},
                 {QStringLiteral("sample"), sample + 1}};
@@ -3520,7 +3759,7 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
             return 1;
         }
         if (probe) return runStartupProbe(desktop, argc, argv, command, skipArgs);
-        const QByteArray executable = QFile::encodeName(desktop);
+        const QByteArray executable = desktop.toUtf8();
         std::vector<char *> forwarded{const_cast<char *>(executable.constData())};
         for (int i = 1; i < argc; ++i) {
             if (i != command && !skipArgs[static_cast<size_t>(i)]) forwarded.push_back(argv[i]);
@@ -3706,7 +3945,7 @@ int main(int argc, char **argv) try
         } else if (verb == QLatin1String("install") || verb == QLatin1String("install-update")) {
             const bool local = verb == QLatin1String("install");
             if (arguments.isEmpty()) return fail(QStringLiteral("Supply the release archive or extension ID"));
-            if (local) args.insert("archive", QFileInfo(arguments.takeFirst()).absoluteFilePath());
+            if (local) args.insert("archive", absoluteCleanPath(arguments.takeFirst()));
             else args.insert("id", arguments.takeFirst());
             while (!arguments.isEmpty()) {
                 const auto option = arguments.takeFirst();
@@ -3714,7 +3953,7 @@ int main(int argc, char **argv) try
                 else if (local && option == QLatin1String("--adopt-local")) args.insert("adopt_local", true);
                 else if (option == QLatin1String("--allow-offline-activation")) args.insert("allow_offline_activation", true);
                 else if (local && option == QLatin1String("--signature") && !arguments.isEmpty())
-                    args.insert("signature", QFileInfo(arguments.takeFirst()).absoluteFilePath());
+                    args.insert("signature", absoluteCleanPath(arguments.takeFirst()));
                 else if (option == QLatin1String("--confirm-key") && !arguments.isEmpty())
                     args.insert("confirm_key", arguments.takeFirst().toUpper());
                 else return fail(QStringLiteral("Invalid extension install option"));
@@ -3819,9 +4058,9 @@ int main(int argc, char **argv) try
             const QString serverPath = IpcSocket::serverPath(stateDir);
 
             const auto probeRuntimeInfo = [&](QJsonObject &outInfo, int connectMs, int readMs) -> bool {
-                const QByteArray encodedServer = QFile::encodeName(serverPath);
+                const std::string encodedServer = serverPath.toStdString();
                 muzaiten::native::UnixClientSocket probe;
-                if (!probe.connect(std::string_view(encodedServer.constData(), static_cast<size_t>(encodedServer.size())), connectMs)) {
+                if (!probe.connect(encodedServer, connectMs)) {
                     return false;
                 }
                 const QJsonObject req{{QStringLiteral("command"), QStringLiteral("runtime-info")}};
@@ -3869,13 +4108,8 @@ int main(int argc, char **argv) try
                 return reportStartError(QStringLiteral("Runtime executable is not installed (muzaiten-runtime)"));
             }
 
-            QProcess launcher;
-            launcher.setProgram(runtimeBin);
-            launcher.setStandardInputFile(QProcess::nullDevice());
-            launcher.setStandardOutputFile(QProcess::nullDevice());
-            launcher.setStandardErrorFile(QProcess::nullDevice());
             qint64 spawnedPid = 0;
-            if (!launcher.startDetached(&spawnedPid) || spawnedPid <= 0) {
+            if (!startDetachedNullIo(resolvedRuntime, spawnedPid) || spawnedPid <= 0) {
                 return reportStartError(QStringLiteral("Could not launch muzaiten-runtime"));
             }
 
@@ -4055,19 +4289,27 @@ int main(int argc, char **argv) try
                 return fail(QStringLiteral("unknown enqueue option \"%1\"").arg(word));
             } else {
                 // Resolve against the client's cwd; the server has its own.
-                paths.append(QFileInfo(word).absoluteFilePath());
+                paths.append(absoluteCleanPath(word));
             }
         }
         if (portable && (stdin0 || !paths.isEmpty()))
             return fail(QStringLiteral("Use a portable enqueue target or paths"));
         if (stdin0) {
-            QFile in;
-            if (in.open(stdin, QIODevice::ReadOnly)) {
-                const QList<QByteArray> chunks = in.readAll().split('\0');
-                for (const QByteArray &chunk : chunks) {
-                    if (!chunk.isEmpty()) {
-                        paths.append(QString::fromUtf8(chunk));
-                    }
+            QByteArray raw;
+            char buf[8192];
+            for (;;) {
+                const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
+                if (n > 0) {
+                    raw.append(buf, static_cast<qsizetype>(n));
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            const QList<QByteArray> chunks = raw.split('\0');
+            for (const QByteArray &chunk : chunks) {
+                if (!chunk.isEmpty()) {
+                    paths.append(QString::fromUtf8(chunk));
                 }
             }
         }
@@ -4113,7 +4355,7 @@ int main(int argc, char **argv) try
         const bool portable = !args.isEmpty();
         if (!takeRevision(arguments, args) || (portable ? !arguments.isEmpty() : arguments.size() != 1))
             return fail(QStringLiteral("Use one library path or portable playback target"));
-        if (!portable) args.insert(QStringLiteral("path"), QFileInfo(arguments.first()).absoluteFilePath());
+        if (!portable) args.insert(QStringLiteral("path"), absoluteCleanPath(arguments.first()));
     } else if (command == QLatin1String("start-artist-radio")) {
         if (arguments.isEmpty()) {
             return fail(QStringLiteral("start-artist-radio needs an artist name"));
@@ -4231,7 +4473,7 @@ int main(int argc, char **argv) try
                     if (value.trimmed().isEmpty()) {
                         return fail(QStringLiteral("telemetry-query enable --path needs a non-empty file path"));
                     }
-                    args.insert(QStringLiteral("path"), QFileInfo(value).absoluteFilePath());
+                    args.insert(QStringLiteral("path"), absoluteCleanPath(value));
                 } else {
                     return fail(QStringLiteral("unknown telemetry-query option \"%1\"").arg(opt));
                 }
@@ -4300,8 +4542,8 @@ int main(int argc, char **argv) try
         args.insert(QStringLiteral("store_generation"), QString::fromStdString(core->generationId().text()));
     const QString stateDir = AppPaths::stateDir(generation.profile(), true);
     const QString serverPath = IpcSocket::serverPath(stateDir);
-    const QByteArray encodedServerPath = QFile::encodeName(serverPath);
-    const std::string_view serverPathView(encodedServerPath.constData(), static_cast<size_t>(encodedServerPath.size()));
+    const std::string encodedServerPath = serverPath.toStdString();
+    const std::string_view serverPathView(encodedServerPath);
     const QDeadlineTimer connectDeadline(connectTimeoutMs, Qt::PreciseTimer);
     muzaiten::native::UnixClientSocket socket;
     if (!socket.connect(serverPathView, connectTimeoutMs)) {
@@ -4378,7 +4620,7 @@ int main(int argc, char **argv) try
             for (const auto &value : values) {
                 const auto extension = value.toObject();
                 const qint64 oldest = extension.value(QStringLiteral("oldest_unacked_ms")).toInteger();
-                const qint64 age = oldest > 0 ? std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() - oldest) / 1000 : 0;
+                const qint64 age = oldest > 0 ? std::max<qint64>(0, nowEpochMs() - oldest) / 1000 : 0;
                 QStringList granted;
                 for (const auto &item : extension.value(QStringLiteral("granted")).toArray()) granted.append(item.toString());
                 std::printf("%s\t%s\tbacklog=%lld\toldest=%llds\tdiagnostics=%d\t%s\tgranted=%s\n",
@@ -4569,7 +4811,7 @@ int main(int argc, char **argv) try
             std::printf("stored: %s\n", qPrintable(QString::number(response.value(QStringLiteral("inserted")).toDouble(), 'f', 0)));
             const qint64 reachedTs = static_cast<qint64>(response.value(QStringLiteral("reachedTs")).toDouble());
             if (reachedTs > 0) {
-                std::printf("reached: %s\n", qPrintable(QDateTime::fromSecsSinceEpoch(reachedTs).toString(Qt::ISODate)));
+                std::printf("reached: %s\n", qPrintable(formatLocalIsoDateTime(reachedTs)));
             }
             const qint64 total = static_cast<qint64>(response.value(QStringLiteral("totalListens")).toDouble());
             if (total > 0) {

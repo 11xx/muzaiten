@@ -1,14 +1,12 @@
 #include "runtime/AnalysisService.h"
 #include "features/FeatureStoreLock.h"
+#include "native/Fs.h"
 #include "native/SqliteDb.h"
-#include "runtime/SemanticStatusProcess.h"
-#include <QFileInfo>
 #include <QJsonDocument>
-#include <QLockFile>
-#include <QRegularExpression>
 #include <QTimer>
 #include <QVariant>
 #include <algorithm>
+#include <filesystem>
 #include <memory>
 #include <utility>
 
@@ -16,17 +14,58 @@ namespace {
 constexpr qsizetype maximumLineBytes = 1024 * 1024;
 constexpr qsizetype maximumDiagnosticBytes = 64 * 1024;
 
+bool parseLegacyProgressLine(const QString &text, int &completedOut, int &totalOut,
+                             bool &hasRate, double &rateOut, bool &hasEta, double &etaOut)
+{
+    const QStringList tokens = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    if (tokens.size() != 2 && tokens.size() != 5) return false;
+    if (tokens.at(0) != QLatin1String("progress")) return false;
+    const qsizetype slash = tokens.at(1).indexOf(QLatin1Char('/'));
+    if (slash <= 0 || slash + 1 >= tokens.at(1).size()) return false;
+    bool ok1 = false, ok2 = false;
+    completedOut = tokens.at(1).left(slash).toInt(&ok1);
+    totalOut = tokens.at(1).mid(slash + 1).toInt(&ok2);
+    if (!ok1 || !ok2 || completedOut < 0 || totalOut < 0) return false;
+    hasRate = false;
+    hasEta = false;
+    if (tokens.size() == 2) return true;
+    if (!tokens.at(2).startsWith(QLatin1String("elapsed="))
+        || !tokens.at(3).startsWith(QLatin1String("rate="))
+        || !tokens.at(4).startsWith(QLatin1String("eta="))) {
+        return false;
+    }
+    bool elapsedOk = false;
+    (void)tokens.at(2).mid(8).toDouble(&elapsedOk);
+    if (!elapsedOk) return false;
+    const QString rateStr = tokens.at(3).mid(5);
+    if (rateStr != QLatin1String("-")) {
+        bool rateOk = false;
+        rateOut = rateStr.toDouble(&rateOk);
+        if (!rateOk) return false;
+        hasRate = true;
+    }
+    const QString etaStr = tokens.at(4).mid(4);
+    if (etaStr != QLatin1String("-")) {
+        bool etaOk = false;
+        etaOut = static_cast<double>(etaStr.toLongLong(&etaOk));
+        if (!etaOk) return false;
+        hasEta = true;
+    }
+    return true;
+}
+
 void checkpointFeaturesWalIfPresent(const QString &featuresPath)
 {
     if (featuresPath.isEmpty()) return;
-    const QFileInfo walInfo(featuresPath + QStringLiteral("-wal"));
-    if (!walInfo.exists() || walInfo.size() <= 0) return;
-    const QFileInfo info(featuresPath);
-    if (!info.exists() || !info.isFile()) return;
+    std::error_code ec;
+    const std::filesystem::path walFs((featuresPath + QStringLiteral("-wal")).toStdString());
+    if (!std::filesystem::exists(walFs, ec) || std::filesystem::file_size(walFs, ec) == 0 || ec) return;
+    const std::filesystem::path dbFs = std::filesystem::absolute(std::filesystem::path(featuresPath.toStdString()), ec).lexically_normal();
+    if (!std::filesystem::is_regular_file(dbFs, ec)) return;
     const QString lockFile = FeatureStoreLock::lockPath(featuresPath);
     if (lockFile.isEmpty()) return;
-    QLockFile lock(lockFile);
-    if (!lock.tryLock(0)) return;
+    muzaiten::native::LockFile lock(std::filesystem::path(lockFile.toStdString()));
+    if (!lock.tryLock()) return;
     muzaiten::native::SqliteOpenOptions opts;
     opts.readOnly = false;
     opts.createIfMissing = false;
@@ -34,10 +73,7 @@ void checkpointFeaturesWalIfPresent(const QString &featuresPath)
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 1000;
-    const QByteArray encoded = info.absoluteFilePath().toUtf8();
-    auto opened = muzaiten::native::SqliteDb::open(
-        std::filesystem::path(std::string(encoded.constData(), static_cast<std::size_t>(encoded.size()))),
-        opts);
+    auto opened = muzaiten::native::SqliteDb::open(dbFs, opts);
     if (opened) {
         auto &db = *opened;
         bool truncated = false;
@@ -79,18 +115,17 @@ AnalysisStatus AnalysisService::status() const
     }
     return {};
 }
-void AnalysisService::trackProcess(QProcess *process)
+void AnalysisService::trackProcess(SemanticStatusProcess *process)
 {
     m_processes.insert(process);
-    auto retire = [this,process] {
-        QTimer::singleShot(0,this,[this,process] {
-            if (!m_processes.remove(process)) return;
-            process->deleteLater();
-            maybeStopped();
-        });
-    };
-    connect(process,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,retire);
-    connect(process,&QProcess::errorOccurred,this,[retire](QProcess::ProcessError error) { if (error == QProcess::FailedToStart) retire(); });
+}
+void AnalysisService::retireProcess(SemanticStatusProcess *process)
+{
+    QTimer::singleShot(0, this, [this, process] {
+        if (!m_processes.remove(process)) return;
+        process->deleteLater();
+        maybeStopped();
+    });
 }
 void AnalysisService::start(const QString &binary, int power)
 {
@@ -108,23 +143,31 @@ void AnalysisService::start(const QString &binary, int power)
     static const char *const powers[] = {"background","balanced","turbo"};
     m_status.running = true; m_status.phase = QStringLiteral("files"); m_status.power = QString::fromLatin1(powers[m_power]);
     m_clock.start();
-    auto *process = new QProcess(this); m_process = process; trackProcess(process);
-    connect(process,&QProcess::readyReadStandardOutput,this,[this,process] { if (process == m_process) readOutput(process,m_stdout,true); });
-    connect(process,&QProcess::readyReadStandardError,this,[this,process] {
+    auto *process = new SemanticStatusProcess(this);
+    process->setCreateNewSession(false);
+    m_process = process;
+    trackProcess(process);
+    process->onReadyReadStdout = [this, process] { if (process == m_process) readOutput(process, m_stdout, true); };
+    process->onReadyReadStderr = [this, process] {
         if (process != m_process) return;
         m_stderr += process->readAllStandardError();
         for (qsizetype newline = m_stderr.indexOf('\n'); newline >= 0; newline = m_stderr.indexOf('\n')) {
-            const auto line = m_stderr.left(newline); m_stderr.remove(0,newline + 1); handleLine(line,true);
+            const auto line = m_stderr.left(newline); m_stderr.remove(0, newline + 1); handleLine(line, true);
         }
         if (m_stderr.size() > maximumLineBytes) m_stderr = m_stderr.right(maximumDiagnosticBytes);
-    });
-    connect(process,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,&AnalysisService::finishAnalysis);
-    connect(process,&QProcess::errorOccurred,this,[this,process](QProcess::ProcessError error) {
-        if (error != QProcess::FailedToStart || process != m_process) return;
-        const QString failure = QStringLiteral("Audio analysis failed to start: %1").arg(process->errorString());
-        m_process = nullptr; m_status = {}; m_restart = false;
-        emit statusChanged(status()); emit finished({},failure,false); emit notice(failure,10000);
-    });
+    };
+    process->onFinished = [this, process](int exitCode, SemanticStatusProcess::ExitStatus exitStatus) {
+        if (process == m_process) finishAnalysis(exitCode, exitStatus);
+        retireProcess(process);
+    };
+    process->onFailedToStart = [this, process](const QString &err) {
+        if (process == m_process) {
+            const QString failure = QStringLiteral("Audio analysis failed to start: %1").arg(err);
+            m_process = nullptr; m_status = {}; m_restart = false;
+            emit statusChanged(status()); emit finished({}, failure, false); emit notice(failure, 10000);
+        }
+        retireProcess(process);
+    };
     process->setProgram(binary);
     process->setArguments({QStringLiteral("features"),QStringLiteral("refresh"),QStringLiteral("--library"),m_database.path(),QStringLiteral("--state"),m_settings.path(),QStringLiteral("--features"),m_featuresPath,
                            QStringLiteral("--power"),m_status.power,QStringLiteral("--progress=jsonl")});
@@ -138,18 +181,18 @@ void AnalysisService::cancel()
     bool canceledProcess = false;
     if (m_process) {
         m_status.cancelRequested = true;
-        auto process = QPointer<QProcess>(m_process);
+        auto process = QPointer<SemanticStatusProcess>(m_process);
         process->terminate();
         const bool featurePhase = m_status.phase == QStringLiteral("scalar-features") || m_status.phase == QStringLiteral("features");
         const int grace = featurePhase ? 120000 : 3000;
-        QTimer::singleShot(grace, this, [process] { if (process && process->state() != QProcess::NotRunning) process->kill(); });
+        QTimer::singleShot(grace, this, [process] { if (process && process->state() != SemanticStatusProcess::NotRunning) process->kill(); });
         canceledProcess = true;
     }
     if (m_model) {
         m_modelStatus.cancelRequested = true;
-        auto process = QPointer<QProcess>(m_model);
+        auto process = QPointer<SemanticStatusProcess>(m_model);
         process->terminate();
-        QTimer::singleShot(3000, this, [process] { if (process && process->state() != QProcess::NotRunning) process->kill(); });
+        QTimer::singleShot(3000, this, [process] { if (process && process->state() != SemanticStatusProcess::NotRunning) process->kill(); });
         canceledProcess = true;
     }
     if (wasWaiting || canceledProcess) {
@@ -168,7 +211,7 @@ void AnalysisService::setIndexMaintenanceRunning(bool value)
     m_indexes = value;
     if (!value && std::exchange(m_waiting,false) && !m_stopping) start(m_binary,m_power);
 }
-void AnalysisService::readOutput(QProcess *process, QByteArray &buffer, bool analysis)
+void AnalysisService::readOutput(SemanticStatusProcess *process, QByteArray &buffer, bool analysis)
 {
     buffer += process->readAllStandardOutput();
     for (qsizetype newline = buffer.indexOf('\n'); newline >= 0; newline = buffer.indexOf('\n')) {
@@ -209,12 +252,13 @@ void AnalysisService::handleLine(const QByteArray &line, bool analysis)
     }
     if (!analysis) return;
     const QString text = QString::fromUtf8(line).trimmed();
-    static const QRegularExpression legacy(QStringLiteral("^progress\\s+(\\d+)/(\\d+)(?:\\s+elapsed=([0-9.]+)\\s+rate=([0-9.]+|-)\\s+eta=(\\d+|-))?$"));
-    const auto match = legacy.match(text);
-    if (match.hasMatch()) {
-        m_status.progress = {{QStringLiteral("completed"),match.captured(1).toInt()},{QStringLiteral("total"),match.captured(2).toInt()}};
-        if (!match.captured(4).isEmpty() && match.captured(4) != QStringLiteral("-")) m_status.progress.insert(QStringLiteral("rate"),match.captured(4).toDouble());
-        if (!match.captured(5).isEmpty() && match.captured(5) != QStringLiteral("-")) m_status.progress.insert(QStringLiteral("eta_seconds"),match.captured(5).toDouble());
+    int completed = 0, total = 0;
+    bool hasRate = false, hasEta = false;
+    double rate = 0.0, eta = 0.0;
+    if (parseLegacyProgressLine(text, completed, total, hasRate, rate, hasEta, eta)) {
+        m_status.progress = {{QStringLiteral("completed"), completed}, {QStringLiteral("total"), total}};
+        if (hasRate) m_status.progress.insert(QStringLiteral("rate"), rate);
+        if (hasEta) m_status.progress.insert(QStringLiteral("eta_seconds"), eta);
         emit statusChanged(status()); return;
     }
     if (text == QStringLiteral("phase grouping") || text == QStringLiteral("phase features")) {
@@ -223,7 +267,7 @@ void AnalysisService::handleLine(const QByteArray &line, bool analysis)
     m_diagnostics += line + '\n';
     if (m_diagnostics.size() > maximumDiagnosticBytes) m_diagnostics = m_diagnostics.right(maximumDiagnosticBytes);
 }
-void AnalysisService::finishAnalysis(int exitCode, QProcess::ExitStatus exitStatus)
+void AnalysisService::finishAnalysis(int exitCode, SemanticStatusProcess::ExitStatus exitStatus)
 {
     auto *process = m_process;
     if (!process) return;
@@ -233,7 +277,7 @@ void AnalysisService::finishAnalysis(int exitCode, QProcess::ExitStatus exitStat
     if (!m_stdout.isEmpty()) handleLine(m_stdout,true);
     const bool canceled = m_status.cancelRequested || m_result.value(QStringLiteral("canceled")).toBool();
     QString error;
-    if (!canceled && (exitStatus != QProcess::NormalExit || exitCode != 0)) {
+    if (!canceled && (exitStatus != SemanticStatusProcess::NormalExit || exitCode != 0)) {
         error = QString::fromUtf8(m_diagnostics).trimmed().right(240);
         if (error.isEmpty()) error = QStringLiteral("exit code %1").arg(exitCode);
     } else if (!canceled && m_result.isEmpty()) error = QStringLiteral("Audio analysis finished but returned invalid JSON");
@@ -265,7 +309,7 @@ bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
     timeout->setSingleShot(true);
     timeout->setInterval(45'000);
     m_semanticTimeout = timeout;
-    connect(process, &QProcess::readyReadStandardOutput, this, [this, process, generation, bytes, failure] {
+    process->onReadyReadStdout = [this, process, generation, bytes, failure] {
         if (m_semantic != process || m_semanticGeneration != generation) {
             process->readAllStandardOutput();
             return;
@@ -276,31 +320,34 @@ bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
             *failure = QStringLiteral("Semantic provider status response is too large");
             process->cancel();
         }
-    });
-    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this, process, generation, bytes, failure](int code, QProcess::ExitStatus state) {
-        if (m_semantic != process || m_semanticGeneration != generation) return;
-        if (m_semanticTimeout) m_semanticTimeout->stop();
-        m_semanticTimeout = nullptr;
-        m_semantic = nullptr;
-        *bytes += process->readAllStandardOutput();
-        QJsonParseError parse;
-        const auto doc = QJsonDocument::fromJson(*bytes, &parse);
-        const auto semantic = doc.object().value(QStringLiteral("semantic")).toObject();
-        QString error = *failure;
-        if (error.isEmpty() && (bytes->size() > maximumLineBytes || state != QProcess::NormalExit || code != 0
-                               || parse.error != QJsonParseError::NoError || semantic.isEmpty()))
-            error = QStringLiteral("Semantic provider status check failed");
-        emit semanticStatusFinished(generation, error.isEmpty() ? semantic : QJsonObject{}, error);
-    });
-    connect(process, &QProcess::errorOccurred, this, [this, process, generation](QProcess::ProcessError error) {
-        if (error != QProcess::FailedToStart || m_semantic != process || m_semanticGeneration != generation) return;
-        if (m_semanticTimeout) m_semanticTimeout->stop();
-        m_semanticTimeout = nullptr;
-        m_semantic = nullptr;
-        emit semanticStatusFinished(generation, {},
-            QStringLiteral("Could not start semantic provider status: %1").arg(process->errorString()));
-    });
+    };
+    process->onFinished = [this, process, generation, bytes, failure](int code, SemanticStatusProcess::ExitStatus state) {
+        if (m_semantic == process && m_semanticGeneration == generation) {
+            if (m_semanticTimeout) m_semanticTimeout->stop();
+            m_semanticTimeout = nullptr;
+            m_semantic = nullptr;
+            *bytes += process->readAllStandardOutput();
+            QJsonParseError parse;
+            const auto doc = QJsonDocument::fromJson(*bytes, &parse);
+            const auto semantic = doc.object().value(QStringLiteral("semantic")).toObject();
+            QString error = *failure;
+            if (error.isEmpty() && (bytes->size() > maximumLineBytes || state != SemanticStatusProcess::NormalExit || code != 0
+                                   || parse.error != QJsonParseError::NoError || semantic.isEmpty()))
+                error = QStringLiteral("Semantic provider status check failed");
+            emit semanticStatusFinished(generation, error.isEmpty() ? semantic : QJsonObject{}, error);
+        }
+        retireProcess(process);
+    };
+    process->onFailedToStart = [this, process, generation](const QString &err) {
+        if (m_semantic == process && m_semanticGeneration == generation) {
+            if (m_semanticTimeout) m_semanticTimeout->stop();
+            m_semanticTimeout = nullptr;
+            m_semantic = nullptr;
+            emit semanticStatusFinished(generation, {},
+                QStringLiteral("Could not start semantic provider status: %1").arg(err));
+        }
+        retireProcess(process);
+    };
     connect(timeout, &QTimer::timeout, this, [this, process, generation] {
         if (m_semantic != process || m_semanticGeneration != generation) return;
         cancelSemanticStatus(generation);
@@ -326,47 +373,56 @@ void AnalysisService::cancelSemanticStatus(quint64 generation)
     m_semanticTimeout = nullptr;
     auto process = m_semantic;
     m_semantic = nullptr;
-    if (process) static_cast<SemanticStatusProcess *>(process.data())->cancel();
+    if (process) process->cancel();
 }
 
 void AnalysisService::downloadSemanticModel(const QString &binary, const QString &components)
 {
     if (m_stopping || m_model) { emit notice(QStringLiteral("Semantic model download is already running"),5000); return; }
     if (binary.isEmpty()) { emit semanticModelFinished(QStringLiteral("muzaiten was not found")); return; }
-    auto *process = new QProcess(this); m_model = process; trackProcess(process);
+    auto *process = new SemanticStatusProcess(this);
+    process->setCreateNewSession(false);
+    m_model = process;
+    trackProcess(process);
     m_modelOutput.clear(); m_modelError.clear();
     m_modelStatus = {};
     m_modelStatus.running = true;
     m_modelStatus.phase = QStringLiteral("model-download");
     m_modelClock.start();
-    connect(process,&QProcess::readyReadStandardOutput,this,[this,process] { if (m_model == process) readOutput(process,m_modelOutput,false); });
-    connect(process,&QProcess::readyReadStandardError,this,[this,process] { m_modelError += process->readAllStandardError(); if (m_modelError.size() > maximumDiagnosticBytes) m_modelError = m_modelError.right(maximumDiagnosticBytes); });
-    connect(process,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this,process](int code,QProcess::ExitStatus state) {
-        if (m_model != process) return;
-        readOutput(process,m_modelOutput,false);
-        if (!m_modelOutput.isEmpty()) handleLine(m_modelOutput,false);
+    process->onReadyReadStdout = [this, process] { if (m_model == process) readOutput(process, m_modelOutput, false); };
+    process->onReadyReadStderr = [this, process] {
         m_modelError += process->readAllStandardError();
-        const bool canceled = m_modelStatus.cancelRequested;
-        m_model = nullptr;
-        m_modelStatus = {};
-        QString failure;
-        if (canceled) {
-            failure = QStringLiteral("Semantic model download canceled");
-        } else if (state != QProcess::NormalExit || code != 0) {
-            failure = QString::fromUtf8(m_modelError).trimmed().left(240);
-            if (failure.isEmpty()) failure = QStringLiteral("exit code %1").arg(code);
+        if (m_modelError.size() > maximumDiagnosticBytes) m_modelError = m_modelError.right(maximumDiagnosticBytes);
+    };
+    process->onFinished = [this, process](int code, SemanticStatusProcess::ExitStatus state) {
+        if (m_model == process) {
+            readOutput(process, m_modelOutput, false);
+            if (!m_modelOutput.isEmpty()) handleLine(m_modelOutput, false);
+            m_modelError += process->readAllStandardError();
+            const bool canceled = m_modelStatus.cancelRequested;
+            m_model = nullptr;
+            m_modelStatus = {};
+            QString failure;
+            if (canceled) {
+                failure = QStringLiteral("Semantic model download canceled");
+            } else if (state != SemanticStatusProcess::NormalExit || code != 0) {
+                failure = QString::fromUtf8(m_modelError).trimmed().left(240);
+                if (failure.isEmpty()) failure = QStringLiteral("exit code %1").arg(code);
+            }
+            emit statusChanged(status());
+            emit semanticModelFinished(failure);
         }
-        emit statusChanged(status());
-        emit semanticModelFinished(failure);
-    });
-    connect(process,&QProcess::errorOccurred,this,[this,process](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart && m_model == process) {
+        retireProcess(process);
+    };
+    process->onFailedToStart = [this, process](const QString &err) {
+        if (m_model == process) {
             m_model = nullptr;
             m_modelStatus = {};
             emit statusChanged(status());
-            emit semanticModelFinished(process->errorString());
+            emit semanticModelFinished(err);
         }
-    });
+        retireProcess(process);
+    };
     process->setProgram(binary);
     process->setArguments({QStringLiteral("features"),QStringLiteral("model"),QStringLiteral("download"),QStringLiteral("--state"),m_settings.path(),
                            QStringLiteral("--features"),m_featuresPath,QStringLiteral("--components"),components,QStringLiteral("--progress=jsonl")});
@@ -381,7 +437,8 @@ void AnalysisService::shutdown()
     m_stopping = true; m_restart = false; m_waiting = false; cancel(); cancelSemanticStatus();
     for (auto *process : std::as_const(m_processes)) {
         process->terminate();
-        QTimer::singleShot(3000,process,[process] { if (process->state() != QProcess::NotRunning) process->kill(); });
+        auto guard = QPointer<SemanticStatusProcess>(process);
+        QTimer::singleShot(3000, process, [guard] { if (guard && guard->state() != SemanticStatusProcess::NotRunning) guard->kill(); });
     }
     maybeStopped();
 }

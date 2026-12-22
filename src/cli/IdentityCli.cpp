@@ -13,18 +13,16 @@
 #include "ipc/IpcSocket.h"
 #include "musicdata/TypeId.h"
 
-#include <QDateTime>
-#include <QDir>
 #include <QEventLoop>
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include "native/Sockets.h"
 
+#include <chrono>
 #include <cstdio>
 #include <fcntl.h>
+#include <filesystem>
 #include <linux/openat2.h>
 #include <map>
 #include <optional>
@@ -35,6 +33,22 @@
 #include <utility>
 
 namespace {
+
+std::int64_t nowEpochMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::string absoluteNormalizedPath(const QString &input)
+{
+    if (input.isEmpty()) return {};
+    std::error_code ec;
+    auto abs = std::filesystem::absolute(std::filesystem::path(input.toStdString()), ec).lexically_normal();
+    std::string out = abs.string();
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return out;
+}
 
 using namespace muzaiten::domain;
 using namespace muzaiten::features;
@@ -90,13 +104,12 @@ int runFingerprint(QStringList arguments, bool json)
             if (i + 1 >= arguments.size()) {
                 return printError(QStringLiteral("--path requires a filesystem path"), json);
             }
-            const QString abs = QFileInfo(arguments[++i]).absoluteFilePath();
-            pathFilter = QFile::encodeName(abs).toStdString();
+            pathFilter = absoluteNormalizedPath(arguments[++i]);
         } else if (arg == QLatin1String("--features-db")) {
             if (i + 1 >= arguments.size()) {
                 return printError(QStringLiteral("--features-db requires a database path"), json);
             }
-            featuresPath = QFileInfo(arguments[++i]).absoluteFilePath();
+            featuresPath = QString::fromStdString(absoluteNormalizedPath(arguments[++i]));
         } else {
             return printError(QStringLiteral("Unknown identity fingerprint option: %1").arg(arg), json);
         }
@@ -156,7 +169,7 @@ int runFingerprint(QStringList arguments, bool json)
             ++skipped;
             itemResults.append(QJsonObject{
                 {QStringLiteral("file"), QString::fromStdString(candidate.fileId)},
-                {QStringLiteral("path"), QFile::decodeName(candidate.nativePath.c_str())},
+                {QStringLiteral("path"), QString::fromStdString(candidate.nativePath)},
                 {QStringLiteral("status"), QStringLiteral("skipped")},
             });
             continue;
@@ -167,16 +180,16 @@ int runFingerprint(QStringList arguments, bool json)
             ++failed;
             itemResults.append(QJsonObject{
                 {QStringLiteral("file"), QString::fromStdString(candidate.fileId)},
-                {QStringLiteral("path"), QFile::decodeName(candidate.nativePath.c_str())},
+                {QStringLiteral("path"), QString::fromStdString(candidate.nativePath)},
                 {QStringLiteral("status"), QStringLiteral("failed")},
                 {QStringLiteral("error"), QStringLiteral("File is unavailable or uses a symbolic link")},
             });
             continue;
         }
 
-        const QString qtPath = QFile::decodeName(candidate.nativePath.c_str());
+        const QString qtPath = QString::fromStdString(candidate.nativePath);
         std::optional<ChromaprintResult> fp = readFromFeaturesStore(
-            QFile::encodeName(featuresPath).toStdString(),
+            featuresPath.toStdString(),
             candidate.nativePath,
             witness->signature.mtimeSeconds,
             witness->signature.size);
@@ -204,7 +217,7 @@ int runFingerprint(QStringList arguments, bool json)
         cmd.algorithm = fp->algorithm;
         cmd.durationMs = fp->durationMs;
         cmd.fingerprint = std::move(fp->rawFingerprint);
-        cmd.at = std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+        cmd.at = std::max<std::int64_t>(0, nowEpochMs());
         work.push_back(PendingSubmission{candidate, std::move(cmd), fp->fromFeaturesStore});
     }
 
@@ -224,7 +237,7 @@ int runFingerprint(QStringList arguments, bool json)
                     const std::size_t current = nextIndex++;
                     auto &entry = work[current];
                     const auto fileId = QString::fromStdString(entry.candidate.fileId);
-                    const auto qtPath = QFile::decodeName(entry.candidate.nativePath.c_str());
+                    const auto qtPath = QString::fromStdString(entry.candidate.nativePath);
                     const bool fromFeatures = entry.fromFeatures;
                     CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(entry.command), std::nullopt};
                     const auto req = owner.submit(&loop, std::move(coreCmd),
@@ -362,7 +375,7 @@ int runMatch(QStringList arguments, bool json)
         };
 
         std::set<std::pair<std::string, std::string>> seenPairs;
-        const auto nowMs = std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+        const auto nowMs = std::max<std::int64_t>(0, nowEpochMs());
         for (const auto &source : *indexed) {
             auto peers = store->chromaprintLshCandidates(source.fileId, 64);
             if (!peers) {
@@ -577,7 +590,7 @@ int runResolve(ResolveAudioMatch::Decision decision, QStringList arguments, bool
     cmd.recordingA = arguments[0].toStdString();
     cmd.recordingB = arguments[1].toStdString();
     cmd.decision = decision;
-    cmd.at = std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+    cmd.at = std::max<std::int64_t>(0, nowEpochMs());
 
     QEventLoop loop;
     QString error;
@@ -679,22 +692,22 @@ std::vector<ExtensionConversionManifest> discoverConversionManifests(
     QStringList dirs;
     if (!explicitPaths.isEmpty()) {
         for (const QString &entry : explicitPaths) {
-            for (const QString &part : entry.split(QDir::listSeparator(), Qt::SkipEmptyParts)) {
+            for (const QString &part : entry.split(QLatin1Char(':'), Qt::SkipEmptyParts)) {
                 dirs.append(part);
             }
         }
     } else {
         const QString &root = profile.root;
         dirs.append(root.isEmpty()
-            ? QDir(AppPaths::dataDir(profile, false)).filePath(QStringLiteral("extensions"))
-            : QDir(root).filePath(QStringLiteral("data/extensions")));
+            ? QString::fromStdString((std::filesystem::path(AppPaths::dataDir(profile, false).toStdString()) / "extensions").string())
+            : QString::fromStdString((std::filesystem::path(root.toStdString()) / "data/extensions").string()));
         if (root.isEmpty()) {
             const QString system = qEnvironmentVariable("XDG_DATA_DIRS", QStringLiteral("/usr/local/share:/usr/share"));
-            for (const auto &dir : system.split(QDir::listSeparator(), Qt::SkipEmptyParts)) {
-                dirs.append(QDir(dir).filePath(QStringLiteral("muzaiten/extensions")));
+            for (const auto &dir : system.split(QLatin1Char(':'), Qt::SkipEmptyParts)) {
+                dirs.append(QString::fromStdString((std::filesystem::path(dir.toStdString()) / "muzaiten/extensions").string()));
             }
         }
-        dirs.append(qEnvironmentVariable("MUZAITEN_EXTENSIONS_PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts));
+        dirs.append(qEnvironmentVariable("MUZAITEN_EXTENSIONS_PATH").split(QLatin1Char(':'), Qt::SkipEmptyParts));
     }
 
     std::vector<ExtensionConversionManifest> result;
@@ -726,10 +739,11 @@ bool detectLiveInstanceReadOnly(const AppPaths::Profile &profile, const CorePath
     const QString stateDir = AppPaths::stateDir(profile, false);
     if (stateDir.isEmpty()) return false;
     const QString sockPath = IpcSocket::serverPath(stateDir);
-    if (sockPath.isEmpty() || !QFileInfo::exists(sockPath)) return false;
-    const QByteArray encoded = QFile::encodeName(sockPath);
+    std::error_code ec;
+    const std::string encoded = sockPath.toStdString();
+    if (encoded.empty() || !std::filesystem::exists(std::filesystem::path(encoded), ec)) return false;
     muzaiten::native::UnixClientSocket probe;
-    if (probe.connect(std::string_view(encoded.constData(), static_cast<size_t>(encoded.size())), 50)) {
+    if (probe.connect(encoded, 50)) {
         probe.close();
         return true;
     }
@@ -837,7 +851,7 @@ int runConvertExtensionObservations(QStringList arguments, bool json)
     ConvertExtensionObservations cmd;
     cmd.confirmDigest = *confirmDigest;
     cmd.manifests = manifests;
-    cmd.at = std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+    cmd.at = std::max<std::int64_t>(0, nowEpochMs());
     const std::string commandId = std::string(identityConversionSentinelPrefix) + *confirmDigest;
 
     QEventLoop loop;

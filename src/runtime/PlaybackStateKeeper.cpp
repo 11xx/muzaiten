@@ -4,10 +4,10 @@
 #include "db/SettingsStore.h"
 #include "player/PlayerCore.h"
 #include "playback/PlaybackBackend.h"
-#include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <utility>
@@ -174,7 +174,9 @@ void PlaybackStateKeeper::save(bool force)
     auto saved = QJsonDocument::fromJson(m_state.setting(QStringLiteral("playback.state")).toUtf8()).object();
     saved.remove(QStringLiteral("savedAt"));
     if (saved == root) return;
-    root.insert(QStringLiteral("savedAt"), QDateTime::currentSecsSinceEpoch());
+    root.insert(QStringLiteral("savedAt"), static_cast<qint64>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()));
     if (!m_state.setSetting(QStringLiteral("playback.state"), QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)))) {
         emit failed(m_state.lastError());
         return;

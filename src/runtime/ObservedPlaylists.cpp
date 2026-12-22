@@ -8,13 +8,10 @@
 #include "runtime/ObservedArtwork.h"
 #include "runtime/ObservedExport.h"
 
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
 #include <QJsonDocument>
-#include <QRegularExpression>
 #include <QSet>
 
+#include <chrono>
 #include <map>
 #include <sstream>
 
@@ -74,10 +71,10 @@ auto accessStore(const QString &data, bool write, QString *error, F call) -> dec
     using Result = decltype(call(std::declval<const Db &>()));
     if (error) error->clear();
     const auto result = sql::storeResult([&]() -> Result {
-        require(QDir::isAbsolutePath(data), "Missing playlist data directory");
+        require(data.startsWith(u'/'), "Missing playlist data directory");
         const auto root = StorePaths::resolvedPath(data);
         const auto path = root / "observed-playlists.sqlite";
-        StorePaths::checkDatabase(QFile::decodeName(path.c_str()), root, true);
+        StorePaths::checkDatabase(QString::fromUtf8(path.c_str()), root, true);
         if (!sql::privateFileExists(path)) {
             if (!write) return {};
             sql::createPrivateDirectories(root);
@@ -219,7 +216,9 @@ Object save(const Db &db, Object record, const Array &items, bool advance, bool 
     record.remove("items"_L1);
     record.insert("revision"_L1, revision);
     record.insert("count"_L1, items.size());
-    record.insert("observed_at_ms"_L1, QDateTime::currentMSecsSinceEpoch());
+    record.insert("observed_at_ms"_L1, static_cast<qint64>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()));
     if (upstream) record.insert("latest_observation"_L1, revision);
     const Object payload{{"items"_L1, items}, {"history"_L1, history}};
     const auto compressed = qCompress(QJsonDocument(payload).toJson(QJsonDocument::Compact), 1);
@@ -511,7 +510,14 @@ QVector<ObservedPlaylists::ArtworkReceipt> ObservedPlaylists::readArtworkReceipt
         if (sql::pragma(db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='observed_artwork'") == 0) {
             return out;
         }
-        static const QRegularExpression validSha(u"\\A[0-9a-f]{64}\\z"_s);
+        const auto isValidSha256 = [](const QString &value) {
+            if (value.size() != 64) return false;
+            for (const QChar c : value) {
+                const ushort u = c.unicode();
+                if (!((u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f'))) return false;
+            }
+            return true;
+        };
         QHash<QString, Object> parsed;
         for (qsizetype i = 0; i < items.size(); ++i) {
             const auto row = items.at(i).toObject();
@@ -543,7 +549,7 @@ QVector<ObservedPlaylists::ArtworkReceipt> ObservedPlaylists::readArtworkReceipt
                 }
             }
             const auto digest = saved.value("digest"_L1).toString().toLower();
-            if (validSha.match(digest).hasMatch()) receipt.sha256 = digest;
+            if (isValidSha256(digest)) receipt.sha256 = digest;
             out[i] = std::move(receipt);
         }
         return out;
@@ -758,9 +764,39 @@ md::Value portableOccurrence(const Object &row, qsizetype source, const Observed
 
 bool portableOrder(const QString &order)
 {
-    static const QRegularExpression pattern(QRegularExpression::anchoredPattern(
-        u"manual|newest-first|oldest-first|top-voted|[a-z][a-z0-9-]*([.][a-z][a-z0-9-]*)+"_s));
-    return pattern.match(order).hasMatch();
+    if (order == "manual"_L1 || order == "newest-first"_L1 || order == "oldest-first"_L1 || order == "top-voted"_L1) {
+        return true;
+    }
+    const auto segments = order.split(u'.');
+    if (segments.size() < 2) return false;
+    for (const QString &seg : segments) {
+        if (seg.isEmpty()) return false;
+        const ushort first = seg.at(0).unicode();
+        if (first < u'a' || first > u'z') return false;
+        for (qsizetype i = 1; i < seg.size(); ++i) {
+            const ushort u = seg.at(i).unicode();
+            if (!((u >= u'a' && u <= u'z') || (u >= u'0' && u <= u'9') || u == u'-')) return false;
+        }
+    }
+    return true;
+}
+
+bool isValidServiceName(const QString &value)
+{
+    if (value.isEmpty()) return false;
+    bool needAlnum = true;
+    for (const QChar c : value) {
+        const ushort u = c.unicode();
+        const bool isAlnum = (u >= u'a' && u <= u'z') || (u >= u'0' && u <= u'9');
+        if (isAlnum) {
+            needAlnum = false;
+        } else if ((u == u'.' || u == u'-') && !needAlnum) {
+            needAlnum = true;
+        } else {
+            return false;
+        }
+    }
+    return !needAlnum;
 }
 
 using Ranks = QHash<QString, qsizetype>;
@@ -823,8 +859,7 @@ struct History {
 bool History::load(const Db &db, const Object &record, bool historical)
 {
     full = !record["independent"_L1].toBool();
-    static const QRegularExpression service(QRegularExpression::anchoredPattern(u"[a-z0-9]+([.-][a-z0-9]+)*"_s));
-    binding = full && service.match(record["service"_L1].toString()).hasMatch();
+    binding = full && isValidServiceName(record["service"_L1].toString());
     // Historical exports stop at their own insertion. The live head can also
     // carry later observations that never displaced a pinned or complete order.
     sql::Query q(db, "SELECT summary,items FROM versions WHERE id=?1 AND"

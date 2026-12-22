@@ -157,7 +157,16 @@ private slots:
             QCOMPARE(stores.libraryRevision(), core.liveLibraryRevision());
         }
         QRandomGenerator workerRng(20261019);
-        core.m_radioRng = &workerRng;
+        core.m_radioSessionFactory.makeSeeded = [&workerRng](
+            QVector<TrackScorer::Candidate> sessionPool, QHash<QString, TrackScorer::Affinity> sessionAffinities,
+            QHash<QString, double> sessionGenreIdf, TrackScorer::Candidate sessionSeed, int exploration,
+            qint64 nowSecs, TrackScorer::Weights weights, QHash<qint64, QVector<float>> sessionEmbeddings,
+            TrackScorer::RadioSessionDecay decay) {
+            return std::make_unique<RadioSession>(
+                std::move(sessionPool), std::move(sessionAffinities), std::move(sessionGenreIdf),
+                std::move(sessionSeed), exploration, nowSecs, &workerRng, weights,
+                std::move(sessionEmbeddings), decay);
+        };
         QVERIFY(core.startRadio(seed.path));
         QTRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading()
                                      && core.player()->queue().size() == 6, 10000);
@@ -170,7 +179,7 @@ private slots:
                      componentList(synchronous.reasonComponentsFor(path)));
         }
         core.stopRadio();
-        core.m_radioRng = nullptr;
+        core.m_radioSessionFactory = {};
     }
 
     // Claim: when a second start supersedes one still preparing, only the
@@ -464,7 +473,15 @@ private slots:
         QString error;
         QVERIFY2(TasteProfiles::importProfile(name, taste, false, false, &error), qPrintable(error));
         QRandomGenerator rng(20261019);
-        core.m_radioRng = &rng;
+        core.m_radioSessionFactory.makeAnchorless = [&rng](
+            QVector<TrackScorer::Candidate> sessionPool, QHash<QString, TrackScorer::Affinity> sessionAffinities,
+            QHash<QString, double> sessionGenreIdf, int exploration, qint64 nowSecs,
+            TrackScorer::Weights weights, QHash<qint64, QVector<float>> sessionEmbeddings,
+            TrackScorer::RadioSessionDecay decay) {
+            return std::make_shared<RadioSession>(
+                std::move(sessionPool), std::move(sessionAffinities), std::move(sessionGenreIdf),
+                exploration, nowSecs, &rng, weights, std::move(sessionEmbeddings), decay);
+        };
         // The last preparation's 15 picks come from 48 tracks of 6 artists;
         // removing all but one artist's 8 leaves at least 7 of them gone.
         core.m_radioPreparationFinishedHook = [this, &core, &completions, &tracks]() {
@@ -497,7 +514,7 @@ private slots:
         }
         core.m_radioPreparationFinishedHook = {};
         core.stopRadio();
-        core.m_radioRng = nullptr;
+        core.m_radioSessionFactory = {};
     }
 
     // Claim: the saved session comes back after kRadioPreparationRetries

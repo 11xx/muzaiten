@@ -5,8 +5,6 @@
 #include "musicdata/TypeId.h"
 #include "scanner/TagReader.h"
 
-#include <QDir>
-#include <QFile>
 #include <QTimer>
 #include <cerrno>
 #include <sys/stat.h>
@@ -28,7 +26,7 @@ Prepared prepareFile(const CorePath &path, const std::filesystem::path &director
 {
     if (mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST)
         return error(RatingIntentState::Failed, QStringLiteral("Cannot create private rating staging"));
-    auto stage = prepareCoreRatingMirror(path, intent, attempt, QFile::decodeName(directory.c_str()));
+    auto stage = prepareCoreRatingMirror(path, intent, attempt, QString::fromStdString(directory.string()));
     if (!stage) {
         if (const auto *core = std::get_if<CoreError>(&stage.error())) {
             auto state = RatingIntentState::Failed;
@@ -400,7 +398,7 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
                 }
                 if (!preserved.empty()) {
                     emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
-                        .arg(QFile::decodeName(QByteArray::fromStdString(preserved))), 10000);
+                        .arg(QString::fromStdString(preserved)), 10000);
                 }
                 if (saved.error().code == CoreErrorCode::StaleRevision)
                     return deferJournal(intent, saved.error());
@@ -410,7 +408,7 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
             emit changed();
             if (!saved->preservedOriginal.empty()) {
                 emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
-                    .arg(QFile::decodeName(QByteArray::fromStdString(saved->preservedOriginal))), 10000);
+                    .arg(QString::fromStdString(saved->preservedOriginal)), 10000);
             }
             if (proof && saved->disposition == State::Published)
                 return retire(intent, attempt, proof);
@@ -474,7 +472,7 @@ void CoreRatingWorker::recoverConflict(std::int64_t intent, std::string attempt,
         if (!result.first.empty()) {
             recoveryNeeded = true;
             emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
-                .arg(QFile::decodeName(QByteArray::fromStdString(result.first))), 10000);
+                .arg(QString::fromStdString(result.first)), 10000);
             return next();
         }
         if (!result.second) {

@@ -14,8 +14,9 @@
 #include "app/LegacyConversion.h"
 #include "app/LegacySource.h"
 #include "core/NativePoolQt.h"
-#include <QCryptographicHash>
-#include <QFile>
+#include "native/Crypto.h"
+#include "native/Fs.h"
+#include "native/Process.h"
 #include <QPointer>
 #include <QScopedValueRollback>
 #include <QTextStream>
@@ -96,28 +97,26 @@
 #include "db/SettingsMirror.h"
 
 #include <QCoreApplication>
-#include <QDateTime>
 #include <QDeadlineTimer>
 #include <QEventLoop>
-#include <QDir>
-#include <QLockFile>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
-#include <QProcess>
-#include <QStandardPaths>
 #include <QThread>
 #include <QTimer>
-#include <QUuid>
 
 #include <algorithm>
 #include <ranges>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fcntl.h>
+#include <filesystem>
 #include <linux/openat2.h>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -134,6 +133,88 @@ constexpr int kDefaultRadioExploration = 30;
 constexpr int kDefaultRadioBatchSize = 15;
 constexpr int kAdventurousExploration = 85;
 constexpr int kDefaultRadioRefillThreshold = 5;
+
+inline qint64 nowEpochMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+inline qint64 nowEpochSecs()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+inline QString joinPath(const QString &dir, const QString &leaf)
+{
+    if (dir.isEmpty()) return leaf;
+    if (leaf.isEmpty()) return dir;
+    if (leaf.startsWith(QLatin1Char('/'))) return leaf;
+    return dir.endsWith(QLatin1Char('/')) ? (dir + leaf) : (dir + QLatin1Char('/') + leaf);
+}
+
+inline QString cleanPath(const QString &p)
+{
+    if (p.isEmpty()) return {};
+    std::string out = std::filesystem::path(p.toStdString()).lexically_normal().string();
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return QString::fromStdString(out);
+}
+
+inline QString absoluteFilePath(const QString &p)
+{
+    if (p.isEmpty()) return {};
+    std::error_code ec;
+    std::string out = std::filesystem::absolute(std::filesystem::path(p.toStdString()), ec).lexically_normal().string();
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return QString::fromStdString(out);
+}
+
+inline QString parentDirPath(const QString &p)
+{
+    if (p.isEmpty()) return {};
+    std::error_code ec;
+    const auto abs = std::filesystem::absolute(std::filesystem::path(p.toStdString()), ec).lexically_normal();
+    std::string out = abs.parent_path().string();
+    if (out.empty()) out = "/";
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return QString::fromStdString(out);
+}
+
+inline QString fileNameOf(const QString &p)
+{
+    if (p.isEmpty()) return {};
+    return QString::fromStdString(std::filesystem::path(p.toStdString()).filename().string());
+}
+
+inline QString completeBaseNameOf(const QString &p)
+{
+    const QString name = fileNameOf(p);
+    const qsizetype dot = name.lastIndexOf(QLatin1Char('.'));
+    return dot >= 0 ? name.left(dot) : name;
+}
+
+inline bool pathExists(const QString &p)
+{
+    if (p.isEmpty()) return false;
+    std::error_code ec;
+    return std::filesystem::exists(std::filesystem::path(p.toStdString()), ec);
+}
+
+inline bool isRegularFile(const QString &p)
+{
+    if (p.isEmpty()) return false;
+    std::error_code ec;
+    return std::filesystem::is_regular_file(std::filesystem::path(p.toStdString()), ec);
+}
+
+inline bool isReadablePath(const QString &p)
+{
+    if (p.isEmpty()) return false;
+    const std::string native = p.toStdString();
+    return ::access(native.c_str(), R_OK) == 0;
+}
 
 inline QJsonObject trackJson(const Track &track, int index = -1,
                              const RuntimeIpcV2::TrackJsonContext *ctx = nullptr)

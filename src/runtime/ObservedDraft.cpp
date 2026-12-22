@@ -8,8 +8,8 @@
 #include "runtime/ObservedPlaylists.h"
 #include "runtime/ObservedPlayback.h"
 
-#include <QCryptographicHash>
-#include <QFileInfo>
+#include "native/Crypto.h"
+
 #include <QJsonDocument>
 #include <algorithm>
 #include <span>
@@ -76,7 +76,14 @@ Object fromTrack(const Track &track, const QString &id, const ServiceRoutingTabl
     const auto service = track.extensionListing ? track.extensionListing->service : subject.service;
     QString title = display.title.isEmpty() ? track.filename : display.title;
     if (title.isEmpty()) {
-        title = ref ? ref->item : QFileInfo(track.path).completeBaseName();
+        if (ref) {
+            title = ref->item;
+        } else {
+            const qsizetype slash = track.path.lastIndexOf(u'/');
+            const QString fileName = slash >= 0 ? track.path.mid(slash + 1) : track.path;
+            const qsizetype dot = fileName.lastIndexOf(u'.');
+            title = dot >= 0 ? fileName.left(dot) : fileName;
+        }
     }
     Object row{{"occurrence_id"_L1, id}, {"kind"_L1, "track"_L1},
             {"source"_L1, Object{{"service"_L1, service}, {"item"_L1, subject.item}, {"key"_L1, trackKey(track)}}},
@@ -675,8 +682,9 @@ QJsonObject QueueSession::observedDiff(const ObservedPlaylists &store, const Obj
         ? Array{target, base["revision"_L1], current["revision"_L1], title, linked, m_queueId,
                 QString::number(m_player.queueRevision()), idsOf(m_player.queue()), rows, before, hunks}
         : Array{target, base["revision"_L1], current["revision"_L1], title, linked, rows, before, hunks};
-    const auto token = QString::fromLatin1(QCryptographicHash::hash(
-        QJsonDocument(basis).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+    const QByteArray basisJson = QJsonDocument(basis).toJson(QJsonDocument::Compact);
+    const auto token = QString::fromStdString(muzaiten::native::sha256Hex(
+        std::string_view(basisJson.constData(), static_cast<std::size_t>(basisJson.size()))));
     auto out = base;
     out.insert("linked"_L1, linked);
     out.insert("stale"_L1, outdated);

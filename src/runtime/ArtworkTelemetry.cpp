@@ -1,60 +1,43 @@
 #include "runtime/ArtworkTelemetry.h"
 
+#include "native/Crypto.h"
+#include "native/Fs.h"
+
 #include <QCoreApplication>
-#include <QCryptographicHash>
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QRandomGenerator>
-#include <QStandardPaths>
 
+#include <chrono>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace muzaiten::runtime {
 
 namespace {
 
-QByteArray randomBytes(int count)
+QByteArray randomBytesQ(size_t count)
 {
-    QByteArray out(count, Qt::Uninitialized);
-    auto *rng = QRandomGenerator::system();
-    int i = 0;
-    while (i + 4 <= count) {
-        const quint32 v = rng->generate();
-        out[i] = static_cast<char>(v & 0xFFu);
-        out[i + 1] = static_cast<char>((v >> 8) & 0xFFu);
-        out[i + 2] = static_cast<char>((v >> 16) & 0xFFu);
-        out[i + 3] = static_cast<char>((v >> 24) & 0xFFu);
-        i += 4;
-    }
-    while (i < count) {
-        out[i++] = static_cast<char>(rng->generate() & 0xFFu);
-    }
-    return out;
+    const auto bytes = muzaiten::native::randomBytes(count);
+    return QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size()));
 }
 
 QString fallbackStateDir()
 {
-    const QString xdgState = qEnvironmentVariable("XDG_STATE_HOME").trimmed();
-    if (!xdgState.isEmpty()) {
-        return QDir(xdgState).filePath(QStringLiteral("muzaiten"));
+    const auto xdgState = muzaiten::native::xdgStateHome();
+    if (!xdgState.empty()) {
+        return QString::fromStdString((xdgState / "muzaiten").string());
     }
-    const QString home = QDir::homePath();
-    if (!home.isEmpty()) {
-        return QDir(home).filePath(QStringLiteral(".local/state/muzaiten"));
-    }
-    return QDir::temp().filePath(QStringLiteral("muzaiten-state"));
+    std::error_code ec;
+    return QString::fromStdString((std::filesystem::temp_directory_path(ec) / "muzaiten-state").string());
 }
 
 } // namespace
 
 ArtworkTelemetry::ArtworkTelemetry()
-    : m_sessionId(QString::fromLatin1(randomBytes(8).toHex()))
-    , m_sessionSalt(randomBytes(32))
+    : m_sessionId(QString::fromStdString(muzaiten::native::randomHex(8)))
+    , m_sessionSalt(randomBytesQ(32))
 {
 }
 
@@ -117,18 +100,20 @@ QString ArtworkTelemetry::hashAccountId(const QString &rawAccountId) const
     if (rawAccountId.isEmpty()) {
         return {};
     }
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    hash.addData(m_sessionSalt);
-    hash.addData(QByteArrayView(":", 1));
-    hash.addData(rawAccountId.toUtf8());
-    const QByteArray hex = hash.result().toHex();
-    return QStringLiteral("conn_") + QString::fromLatin1(hex.constData(), 12);
+    muzaiten::native::Sha256Hasher hash;
+    hash.update(std::string_view(m_sessionSalt.constData(), static_cast<size_t>(m_sessionSalt.size())));
+    hash.update(std::string_view(":", 1));
+    const QByteArray rawUtf8 = rawAccountId.toUtf8();
+    hash.update(std::string_view(rawUtf8.constData(), static_cast<size_t>(rawUtf8.size())));
+    const std::string hex = hash.finalizeHex();
+    return QStringLiteral("conn_") + QString::fromLatin1(hex.data(), 12);
 }
 
 QString ArtworkTelemetry::defaultTracePathLocked() const
 {
     const QString base = m_stateDir.isEmpty() ? fallbackStateDir() : m_stateDir;
-    return QDir(base).filePath(QStringLiteral("telemetry/%1-runtime.jsonl").arg(m_sessionId));
+    const auto p = std::filesystem::path(base.toStdString()) / "telemetry" / (m_sessionId.toStdString() + "-runtime.jsonl");
+    return QString::fromStdString(p.string());
 }
 
 void ArtworkTelemetry::ensureWriterStartedLocked()
@@ -180,7 +165,8 @@ void ArtworkTelemetry::emitEvent(ArtworkTelemetryEvent ev)
     }
     QueuedRecord rec;
     rec.tsMonoUs = monotonicUs();
-    rec.tsWallMs = QDateTime::currentMSecsSinceEpoch();
+    rec.tsWallMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
     rec.ev = std::move(ev);
 
     std::scoped_lock lock(m_mutex);
@@ -269,7 +255,7 @@ QByteArray ArtworkTelemetry::serializeRecord(const QueuedRecord &rec) const
 
 void ArtworkTelemetry::writerLoop()
 {
-    QFile file;
+    std::ofstream file;
     QString openPath;
     std::vector<QueuedRecord> batch;
     batch.reserve(256);
@@ -296,26 +282,29 @@ void ArtworkTelemetry::writerLoop()
             }
         }
 
-        if ((pathDirty || openPath != targetPath) && file.isOpen()) {
+        if ((pathDirty || openPath != targetPath) && file.is_open()) {
             file.flush();
             file.close();
             openPath.clear();
         }
 
         if (!batch.empty()) {
-            if (!file.isOpen() && !targetPath.isEmpty()) {
-                const QFileInfo fi(targetPath);
-                QDir().mkpath(fi.absolutePath());
-                file.setFileName(targetPath);
-                if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+            if (!file.is_open() && !targetPath.isEmpty()) {
+                const std::filesystem::path targetFs(targetPath.toStdString());
+                if (targetFs.has_parent_path()) {
+                    (void)muzaiten::native::ensureDir(targetFs.parent_path());
+                }
+                file.open(targetFs, std::ios::out | std::ios::app | std::ios::binary);
+                if (file.is_open()) {
                     openPath = targetPath;
                 }
             }
-            if (file.isOpen()) {
+            if (file.is_open()) {
                 std::uint64_t written = 0;
                 for (const auto &rec : batch) {
                     const QByteArray line = serializeRecord(rec);
-                    if (file.write(line) == line.size()) {
+                    file.write(line.constData(), line.size());
+                    if (file.good()) {
                         ++written;
                     }
                 }
@@ -328,7 +317,7 @@ void ArtworkTelemetry::writerLoop()
         }
 
         if (closeAfterBatch) {
-            if (file.isOpen()) {
+            if (file.is_open()) {
                 file.flush();
                 file.close();
                 openPath.clear();
@@ -348,7 +337,7 @@ void ArtworkTelemetry::writerLoop()
         }
     }
 
-    if (file.isOpen()) {
+    if (file.is_open()) {
         file.flush();
         file.close();
     }

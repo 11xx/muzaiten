@@ -6,21 +6,47 @@
 #include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "domain/HistoryStore.h"
+#include "native/Crypto.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QRegularExpression>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QTextStream>
-#include <QUuid>
 
 #include <csignal>
+#include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
+
+bool isLowerHex64(const QString &s)
+{
+    if (s.size() != 64) return false;
+    for (const QChar c : s) {
+        const ushort u = c.unicode();
+        if (!((u >= '0' && u <= '9') || (u >= 'a' && u <= 'f'))) return false;
+    }
+    return true;
+}
+
+bool isValidOperationId(const QString &s)
+{
+    if (s.isEmpty() || s.size() > 128) return false;
+    for (const QChar c : s) {
+        const ushort u = c.unicode();
+        if (!((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_' || u == '-'))
+            return false;
+    }
+    return true;
+}
+
+std::string normalizeCleanPath(const std::string &p)
+{
+    if (p.empty()) return {};
+    std::string out = std::filesystem::path(p).lexically_normal().string();
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return out;
+}
 
 volatile std::sig_atomic_t cancelled = 0;
 
@@ -172,7 +198,11 @@ int runLegacyBridge(QStringList arguments, bool json)
     const auto verb = arguments.isEmpty() ? QString() : arguments.takeFirst();
     if (verb == QLatin1String("inspect") && arguments.size() == 2 &&
         arguments.first() == QLatin1String("--scratch") && !arguments.last().isEmpty()) {
-        options.scratchParent = QDir(arguments.takeLast()).absolutePath();
+        std::error_code ec;
+        auto abs = std::filesystem::absolute(std::filesystem::path(arguments.takeLast().toStdString()), ec).lexically_normal();
+        std::string out = abs.string();
+        while (out.size() > 1 && out.back() == '/') out.pop_back();
+        options.scratchParent = QString::fromStdString(out);
         arguments.removeLast();
     }
     const bool relinking = verb == QLatin1String("relink-preview") || verb == QLatin1String("relink-confirm");
@@ -243,15 +273,21 @@ int runLegacyBridge(QStringList arguments, bool json)
                 return refuse({{{verb, workspace, error, true}}, QStringLiteral("legacy-source")}, json);
             };
             const auto directDirectory = [](const QString &directory) {
-                return QFileInfo(directory).isDir() && QFileInfo(directory).canonicalFilePath() == directory;
+                if (directory.isEmpty()) return false;
+                std::error_code ec;
+                const std::filesystem::path p(directory.toStdString());
+                if (!std::filesystem::is_directory(p, ec)) return false;
+                const auto canon = std::filesystem::canonical(p, ec);
+                return !ec && canon.string() == directory.toStdString();
             };
-            const QRegularExpression sha(QStringLiteral("\\A[a-f0-9]{64}\\z"));
+            const std::string mediaStr = media.toStdString();
             const bool mediaPath = action == LegacyCutover::Rollback || action == LegacyCutover::RecoverMatches
-                ? QDir::isAbsolutePath(media) && QDir::cleanPath(media) == media : directDirectory(media);
+                ? (!mediaStr.empty() && mediaStr.front() == '/' && normalizeCleanPath(mediaStr) == mediaStr)
+                : directDirectory(media);
             if (!directDirectory(workspace) || (!media.isEmpty() && !mediaPath) ||
-                !sha.match(digest).hasMatch() || (action && !sha.match(reviewed).hasMatch()) ||
-                (!resumedDigest.isEmpty() && !sha.match(resumedDigest).hasMatch()) ||
-                !QRegularExpression(QStringLiteral("\\A[A-Za-z0-9_-]{1,128}\\z")).match(operation).hasMatch())
+                !isLowerHex64(digest) || (action && !isLowerHex64(reviewed)) ||
+                (!resumedDigest.isEmpty() && !isLowerHex64(resumedDigest)) ||
+                !isValidOperationId(operation))
                 return abort(QStringLiteral("Prepare needs direct absolute directories, an operation ID and a source digest"));
             const auto directory = StorePaths::absolute(workspace);
             struct stat workspaceInfo{};
@@ -273,41 +309,43 @@ int runLegacyBridge(QStringList arguments, bool json)
                 source->preview().value("source_digest").toString() != (resumedDigest.isEmpty() ? digest : resumedDigest))
                 return abort(QStringLiteral("Legacy source cut changed. Inspect it again and review the current source."));
             const LegacyPreparation command{directory, operation.toStdString(),
-                source->originIdentity().toStdString(), digest.toStdString(), QFile::encodeName(media).toStdString(), profile};
+                source->originIdentity().toStdString(), digest.toStdString(), media.toStdString(), profile};
             const LegacyPairFence fence = [&](const HistoryPath &path, const auto &use) {
                 const auto &core = path.corePath();
-                const QDir pair(QDir(core.profilePaths().data).filePath(
-                    QStringLiteral("generations/") + QString::fromStdString(core.generationId().text())));
-                LegacySource::withPairSeal(pair.filePath(QStringLiteral("core.sqlite")),
-                    pair.filePath(QStringLiteral("history.sqlite")), options, use);
+                const auto pairDir = std::filesystem::path(core.profilePaths().data.toStdString())
+                    / "generations" / core.generationId().text();
+                LegacySource::withPairSeal(QString::fromStdString((pairDir / "core.sqlite").string()),
+                    QString::fromStdString((pairDir / "history.sqlite").string()), options, use);
             };
             const auto recheck = [&](const QString &mediaDigest) {
                 source->recheck();
                 if (!mediaDigest.isEmpty()) LegacySource::verifyMedia(command, mediaDigest, options);
             };
             const auto initialize = [&](const AppPaths::Profile &runtime) {
-                const auto libraryPath = QDir(runtime.data).filePath(QStringLiteral("library.sqlite"));
-                const auto statePath = QDir(runtime.state).filePath(QStringLiteral("state.sqlite"));
+                const auto libraryPath = QString::fromStdString((std::filesystem::path(runtime.data.toStdString()) / "library.sqlite").string());
+                const auto statePath = QString::fromStdString((std::filesystem::path(runtime.state.toStdString()) / "state.sqlite").string());
                 const auto root = StorePaths::absolute(runtime.root);
                 StorePaths::checkDatabase(libraryPath, root, true);
                 StorePaths::checkDatabase(statePath, root, true);
                 {
-                    Database library(QStringLiteral("legacy-cutover-") + QUuid::createUuid().toString());
+                    Database library(QStringLiteral("legacy-cutover-") + QString::fromStdString(muzaiten::native::randomUuidV4()));
                     if (!library.open(libraryPath))
                         StartupStorage::fail(QStringLiteral("bridge runtime"), libraryPath, library.lastError());
                 }
                 LegacySource::copyLibraryScope(*source, libraryPath, profile.root.isEmpty(), options);
-                const auto delivery = QDir(runtime.state).filePath(QStringLiteral("scrobble-delivery.sqlite"));
+                const auto delivery = QString::fromStdString((std::filesystem::path(runtime.state.toStdString()) / "scrobble-delivery.sqlite").string());
                 StorePaths::checkDatabase(delivery, root, true);
                 LegacySource::stageDeliveryContinuity(*source, command, libraryPath, generation.inputFile(delivery), options);
                 SettingsStore settings(statePath);
                 if (!settings.isOpen()) StartupStorage::fail(QStringLiteral("bridge runtime"), statePath, settings.lastError());
                 if (profile.root.isEmpty()) LegacySource::copyInstallationSettings(*source, statePath, options);
             };
+            const auto libParent = std::filesystem::absolute(
+                std::filesystem::path(source->path(LegacySource::Store::Library).toStdString())).parent_path();
             const auto prepared = preparing ? prepareLegacyPair(command,
                 [&] { return LegacySource::convert(*source, command, options); }, fence, options.stopped)
                 : selectLegacyPair(command, *action, reviewed,
-                    StorePaths::absolute(QFileInfo(source->path(LegacySource::Store::Library)).absolutePath()),
+                    StorePaths::absolute(QString::fromStdString(libParent.string())),
                     fence, recheck, initialize,
                     [&](const AppPaths::Profile &runtime) {
                         LegacySource::retainPlaybackWitnesses(*source, command, runtime, options);

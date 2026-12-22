@@ -2,8 +2,7 @@
 
 namespace {
 
-using muzaiten::app_core_detail::admittedCoreTrack;
-using muzaiten::app_core_detail::trackJson;
+using namespace muzaiten::app_core_detail;
 
 constexpr int kDefaultDeferredRadioTimeoutMs = 30000;
 constexpr int kMaxDeferredRadioTimeoutMs = 300000;
@@ -408,7 +407,7 @@ void AppCore::enforceIpcDedupBounds(qsizetype incomingBytes)
 
 qint64 AppCore::ipcNowMs() const
 {
-    return m_ipcClock ? m_ipcClock() : QDateTime::currentMSecsSinceEpoch();
+    return m_ipcClock ? m_ipcClock() : nowEpochMs();
 }
 
 QJsonObject AppCore::ipcPromptJson() const
@@ -883,7 +882,7 @@ QJsonObject AppCore::ipcStatus() const
         const bool isService = cur.hasServiceSource() || isExtensionMedia(curPath);
         QString curTitle = cur.title.trimmed();
         if (curTitle.isEmpty() && !curPath.isEmpty() && !isService) {
-            curTitle = cur.filename.trimmed().isEmpty() ? QFileInfo(curPath).fileName() : cur.filename.trimmed();
+            curTitle = cur.filename.trimmed().isEmpty() ? fileNameOf(curPath) : cur.filename.trimmed();
         }
         const QString curArtist = cur.artistName.trimmed().isEmpty()
             ? cur.albumArtistName.trimmed()
@@ -1027,14 +1026,15 @@ QJsonObject AppCore::ipcStatus() const
                 QJsonObject fileObj;
                 if (!curPath.isEmpty()) {
                     fileObj.insert(QStringLiteral("path"), curPath);
-                    fileObj.insert(QStringLiteral("url"), isService ? curPath : QUrl::fromLocalFile(curPath).toString());
+                    fileObj.insert(QStringLiteral("url"), isService ? curPath
+                        : QString::fromStdString(muzaiten::native::fileUrlFromLocalPath(curPath.toStdString())));
                     if (!isService) {
                         const QString parentDir = !cur.parentDir.isEmpty()
                             ? cur.parentDir
-                            : QFileInfo(curPath).absolutePath();
+                            : parentDirPath(curPath);
                         setNonEmpty(fileObj, QStringLiteral("parent_dir"), parentDir);
                         setNonEmpty(fileObj, QStringLiteral("name"),
-                                    cur.filename.isEmpty() ? QFileInfo(curPath).fileName() : cur.filename);
+                                    cur.filename.isEmpty() ? fileNameOf(curPath) : cur.filename);
                     }
                 }
                 if (cur.fileSize > 0) fileObj.insert(QStringLiteral("size"), cur.fileSize);
@@ -1991,7 +1991,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
                 t.path = tObj.value(QStringLiteral("path")).toString();
                 if (t.path.isEmpty()) return QStringLiteral("Track entry requires a non-empty \"path\"");
                 t.title = tObj.value(QStringLiteral("title")).toString();
-                if (t.title.isEmpty()) t.title = QFileInfo(t.path).completeBaseName();
+                if (t.title.isEmpty()) t.title = completeBaseNameOf(t.path);
                 t.artistName = tObj.value(QStringLiteral("artist")).toString();
                 t.albumTitle = tObj.value(QStringLiteral("album")).toString();
                 t.durationMs = static_cast<qint64>(tObj.value(QStringLiteral("duration_ms")).toDouble(180000));
@@ -2006,13 +2006,13 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             for (const auto &item : obj.value(QStringLiteral("paths")).toArray()) {
                 const QString p = item.toString();
                 if (!completePaths && p.isEmpty()) continue;
-                if (completePaths && (p.contains(QChar::Null) || !QFileInfo(p).isReadable()))
+                if (completePaths && (p.contains(QChar::Null) || !isReadablePath(p)))
                     return QStringLiteral("A requested queue file is unavailable");
                 Track t = ipcPathTrack(sources, p);
                 if (completePaths && t.path.isEmpty()) return QStringLiteral("A requested queue file is unavailable");
-                if (t.path.isEmpty() && QFileInfo::exists(p)) {
-                    t.path = QFileInfo(p).absoluteFilePath();
-                    t.title = QFileInfo(t.path).completeBaseName();
+                if (t.path.isEmpty() && pathExists(p)) {
+                    t.path = absoluteFilePath(p);
+                    t.title = completeBaseNameOf(t.path);
                 }
                 if (!t.path.isEmpty()) out.push_back(std::move(t));
             }
@@ -2113,7 +2113,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
 
                 if (m_selectedHistory && !isExtensionMedia(path)) {
                     if (path.contains(QChar::Null) || TrackJson::publicPath(path) != path
-                        || !QFileInfo(path).isFile() || !QFileInfo(path).isReadable()) {
+                        || !isRegularFile(path) || !isReadablePath(path)) {
                         return error(QStringLiteral("A requested queue file is unavailable"));
                     }
                     Track known = ipcPathTrack(*sources, path);
@@ -2133,7 +2133,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
                     }
                     Track t;
                     t.path = path;
-                    t.title = ov.title.isEmpty() ? QFileInfo(path).completeBaseName() : ov.title;
+                    t.title = ov.title.isEmpty() ? completeBaseNameOf(path) : ov.title;
                     t.artistName = ov.artist;
                     t.albumTitle = ov.album;
                     t.durationMs = ov.durationMs.value_or(180000);
@@ -2158,7 +2158,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
                     resolved.push_back(std::move(t));
                     continue;
                 }
-                if (TrackJson::publicPath(p) != p || !QFileInfo(p).isFile() || !QFileInfo(p).isReadable()) {
+                if (TrackJson::publicPath(p) != p || !isRegularFile(p) || !isReadablePath(p)) {
                     return error(QStringLiteral("A requested queue file is unavailable"));
                 }
                 Track t = ipcPathTrack(sources, p);
@@ -3020,7 +3020,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
                         }
                     }
                     if (rated.path.isEmpty() && !m_selectedHistory && m_database != nullptr) {
-                        rated = m_database->trackForPath(QDir::cleanPath(pathArg));
+                        rated = m_database->trackForPath(cleanPath(pathArg));
                     }
                     if (rated.path.isEmpty()) {
                         return error(QStringLiteral("Unknown track path to annotate"), QStringLiteral("not-found"));
@@ -3165,7 +3165,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         if (kind.isEmpty()) {
             const auto input = args.value(QStringLiteral("path")).toString();
             if (!input.isEmpty() && TrackJson::publicPath(input) == input && !isExtensionMedia(input))
-                path = QFileInfo(input).absoluteFilePath();
+                path = absoluteFilePath(input);
         } else if (!args.contains(QStringLiteral("path")) && (kind == QLatin1String("file") || kind == QLatin1String("recording"))) {
             const auto tracks = portableTracks(kind, id);
             if (!tracks.isEmpty()) path = tracks.front().path;

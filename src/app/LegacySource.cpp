@@ -5,19 +5,13 @@
 #include "domain/LegacyPreparation.h"
 #include "domain/SqliteWalHeader.h"
 #include "ipc/IpcSocket.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
 
-#include <QCryptographicHash>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
-#include <QLockFile>
 #include <QSet>
-#include <QStorageInfo>
-#include <QUrl>
-#include <QUuid>
 #include <QtEndian>
 
 #include <sqlite3.h>
@@ -25,12 +19,16 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <optional>
+#include <string>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -66,7 +64,10 @@ QString name(Store store)
 
 QString pathIn(const QString &dir, const QString &file)
 {
-    return QDir(dir).filePath(file);
+    if (dir.isEmpty()) return file;
+    if (file.isEmpty()) return dir;
+    if (file.startsWith(QLatin1Char('/'))) return file;
+    return dir.endsWith(QLatin1Char('/')) ? (dir + file) : (dir + QLatin1Char('/') + file);
 }
 
 QString sourcePath(const StoreGeneration &profile, Store store)
@@ -108,7 +109,8 @@ private:
 
 Fd exclusiveDirectoryLock(const QString &path)
 {
-    Fd fd(::open(QFile::encodeName(path).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    const std::string encoded = path.toStdString();
+    Fd fd(::open(encoded.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (fd.get() < 0 || ::flock(fd.get(), LOCK_EX | LOCK_NB) != 0)
         refuse(QStringLiteral("profile"), path, QStringLiteral("Cannot acquire the profile lease. Close Muzaiten and offline tools."));
     return fd;
@@ -117,7 +119,8 @@ Fd exclusiveDirectoryLock(const QString &path)
 bool exists(const QString &path)
 {
     struct stat info{};
-    if (::lstat(QFile::encodeName(path).constData(), &info) == 0) return true;
+    const std::string encoded = path.toStdString();
+    if (::lstat(encoded.c_str(), &info) == 0) return true;
     if (errno == ENOENT) return false;
     refuse(QStringLiteral("profile"), path, QStringLiteral("Cannot inspect the source path"));
 }
@@ -132,7 +135,7 @@ class SourceFile {
 public:
     SourceFile(Store store, QString path, bool lockable)
         : m_store(store), m_path(std::move(path)),
-          m_fd(::open(QFile::encodeName(m_path).constData(),
+          m_fd(::open(m_path.toUtf8().constData(),
               (lockable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK))
     {
         if (m_fd.get() < 0 || ::fstat(m_fd.get(), &m_original) != 0 ||
@@ -199,7 +202,8 @@ public:
                 info.st_ctim.tv_sec == m_original.st_ctim.tv_sec && info.st_ctim.tv_nsec == m_original.st_ctim.tv_nsec;
         };
         struct stat current{}, entry{};
-        if (::fstat(m_fd.get(), &current) != 0 || ::lstat(QFile::encodeName(m_path).constData(), &entry) != 0 ||
+        const QByteArray encodedPath = m_path.toUtf8();
+        if (::fstat(m_fd.get(), &current) != 0 || ::lstat(encodedPath.constData(), &entry) != 0 ||
             !same(current) || !same(entry))
             fail(QStringLiteral("Source changed during inspection"));
     }
@@ -207,7 +211,7 @@ public:
     QByteArray copy(const QString &to, const CaptureOptions &options, bool computeHash = true) const
     {
         if (!computeHash && !to.isEmpty()) {
-            const Fd dst(::open(QFile::encodeName(to).constData(),
+            const Fd dst(::open(to.toUtf8().constData(),
                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
             if (dst.get() < 0) fail(QStringLiteral("Cannot create the private copy"));
 #ifdef FICLONE
@@ -232,23 +236,30 @@ public:
             }
             return {};
         }
-        QFile output(to);
-        if (!to.isEmpty() && !output.open(QIODevice::WriteOnly | QIODevice::NewOnly,
-                         QFileDevice::ReadOwner | QFileDevice::WriteOwner))
-            fail(QStringLiteral("Cannot create the private copy"));
+        Fd output;
+        if (!to.isEmpty()) {
+            output = Fd(::open(to.toUtf8().constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+            if (output.get() < 0 || ::fchmod(output.get(), 0600) != 0)
+                fail(QStringLiteral("Cannot create the private copy"));
+        }
         QByteArray buffer(chunkBytes, Qt::Uninitialized);
-        QCryptographicHash hash(QCryptographicHash::Sha256);
+        muzaiten::native::Sha256Hasher hash;
         for (qint64 offset = 0; offset < size();) {
             checkCancel(options);
             const auto count = std::min<qint64>(buffer.size(), size() - offset);
             readAt(buffer.data(), count, offset);
-            if (output.isOpen() && output.write(buffer.constData(), count) != count)
-                fail(QStringLiteral("Cannot write the private copy"));
-            hash.addData(QByteArrayView(buffer.constData(), count));
+            if (output.get() >= 0) {
+                for (qint64 written = 0; written < count;) {
+                    const auto out = ::write(output.get(), buffer.constData() + written, static_cast<size_t>(count - written));
+                    if (out < 0 && errno == EINTR) continue;
+                    if (out <= 0) fail(QStringLiteral("Cannot write the private copy"));
+                    written += out;
+                }
+            }
+            hash.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(buffer.constData()), static_cast<size_t>(count)));
             offset += count;
         }
-        if (output.isOpen() && !output.flush()) fail(QStringLiteral("Cannot finish the private copy"));
-        return hash.result().toHex();
+        return QByteArray::fromStdString(hash.finalizeHex());
     }
 
     [[noreturn]] void fail(const QString &reason) const { refuse(m_store, m_path, reason); }
@@ -367,17 +378,23 @@ public:
     {
         if (bytes > maxCopyBytes)
             fail(QStringLiteral("The source exceeds the private copy size limit"));
-        if (parent.isEmpty() || !QDir().mkpath(parent))
+        if (parent.isEmpty() || !muzaiten::native::ensureDir(std::filesystem::path(parent.toStdString())))
             fail(QStringLiteral("Cannot prepare the scratch parent directory"));
         mkdirPrivate(m_root);
         m_lock = exclusiveDirectoryLock(m_root);
         removeCut();
-        const QStorageInfo space(m_root);
-        if (!space.isValid() || space.bytesAvailable() < 2 * bytes + freeReserve)
+        struct statvfs vfs{};
+        const std::string rootNative = m_root.toStdString();
+        const bool spaceValid = ::statvfs(rootNative.c_str(), &vfs) == 0;
+        const std::uint64_t availBytes = spaceValid
+            ? static_cast<std::uint64_t>(vfs.f_bavail) * static_cast<std::uint64_t>(vfs.f_frsize)
+            : 0;
+        if (!spaceValid || availBytes < static_cast<std::uint64_t>(2 * bytes + freeReserve))
             fail(QStringLiteral("Insufficient free space for the private SQLite copies"));
         mkdirPrivate(m_path);
-        QFile marker(pathIn(m_path, ownerMarker()));
-        if (!marker.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner))
+        const std::string markerPath = pathIn(m_path, ownerMarker()).toStdString();
+        const Fd marker(::open(markerPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (marker.get() < 0 || ::fchmod(marker.get(), 0600) != 0)
             fail(QStringLiteral("Cannot mark the private scratch cut as owned"));
     }
 
@@ -395,7 +412,7 @@ public:
 private:
     void mkdirPrivate(const QString &path) const
     {
-        const auto encoded = QFile::encodeName(path);
+        const auto encoded = path.toUtf8();
         if (::mkdir(encoded.constData(), 0700) != 0 && errno != EEXIST)
             fail(QStringLiteral("Cannot create private scratch space"));
         struct stat info{};
@@ -406,7 +423,7 @@ private:
 
     QString ownerMarker() const
     {
-        const auto encoded = QFile::encodeName(m_path);
+        const auto encoded = m_path.toUtf8();
         struct stat info{};
         if (::lstat(encoded.constData(), &info) != 0 ||
             !S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 077))
@@ -423,7 +440,8 @@ private:
     void removeCut() const
     {
         if (!exists(m_path)) return;
-        const Fd cutFd(::open(QFile::encodeName(m_path).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        const std::string encodedPath = m_path.toStdString();
+        const Fd cutFd(::open(encodedPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         struct stat dirInfo{};
         if (cutFd.get() < 0 || ::fstat(cutFd.get(), &dirInfo) != 0 ||
             !S_ISDIR(dirInfo.st_mode) || dirInfo.st_uid != ::geteuid() || (dirInfo.st_mode & 077))
@@ -436,7 +454,20 @@ private:
             : QString();
         const auto v1Marker = QStringLiteral(".muzaiten-legacy-cut-v1-%1-%2")
             .arg(qulonglong(dirInfo.st_dev)).arg(qulonglong(dirInfo.st_ino));
-        auto entries = QDir(m_path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+        QStringList entries;
+        const int dupFd = ::fcntl(cutFd.get(), F_DUPFD_CLOEXEC, 3);
+        if (dupFd < 0) fail(QStringLiteral("Cannot inspect the scratch cut directory"));
+        DIR *dirStream = ::fdopendir(dupFd);
+        if (!dirStream) {
+            ::close(dupFd);
+            fail(QStringLiteral("Cannot inspect the scratch cut directory"));
+        }
+        while (const dirent *ent = ::readdir(dirStream)) {
+            const std::string_view name(ent->d_name);
+            if (name == "." || name == "..") continue;
+            entries.append(QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size())));
+        }
+        ::closedir(dirStream);
         if (entries.isEmpty()) return; // Process exit between mkdir and marker creation, or after final unlink.
         QString marker;
         if (!v2Marker.isEmpty() && entries.contains(v2Marker)) {
@@ -459,7 +490,7 @@ private:
             }
             if (matched.size() == 1) marker = matched.front();
         }
-        const auto markerEncoded = QFile::encodeName(marker);
+        const auto markerEncoded = marker.toUtf8();
         struct stat info{};
         if (marker.isEmpty() || !entries.removeOne(marker)
             || ::fstatat(cutFd.get(), markerEncoded.constData(), &info, AT_SYMLINK_NOFOLLOW) != 0 ||
@@ -487,17 +518,20 @@ private:
         };
         const auto isOwnedCutFile = [&](const QString &entry) {
             struct stat entryInfo{};
-            return ::fstatat(cutFd.get(), QFile::encodeName(entry).constData(), &entryInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
+            const QByteArray name = entry.toUtf8();
+            return ::fstatat(cutFd.get(), name.constData(), &entryInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
                 S_ISREG(entryInfo.st_mode) && entryInfo.st_uid == ::geteuid() && entryInfo.st_nlink == 1 &&
                 (entryInfo.st_mode & 07777) == 0600;
         };
         for (const auto &entry : entries)
             if ((!known.contains(entry) && !isLegacyPlaybackStageName(entry)) || !isOwnedCutFile(entry))
                 fail(QStringLiteral("Unexpected files in the scratch cut directory"));
-        for (const auto &entry : entries)
-            if (::unlinkat(cutFd.get(), QFile::encodeName(entry).constData(), 0) != 0)
+        for (const auto &entry : entries) {
+            const QByteArray name = entry.toUtf8();
+            if (::unlinkat(cutFd.get(), name.constData(), 0) != 0)
                 fail(QStringLiteral("Cannot remove the private SQLite copy"));
-        if (::unlinkat(cutFd.get(), markerEncoded.constData(), 0) != 0 || !QDir().rmdir(m_path))
+        }
+        if (::unlinkat(cutFd.get(), markerEncoded.constData(), 0) != 0 || ::rmdir(encodedPath.c_str()) != 0)
             fail(QStringLiteral("Cannot remove the scratch cut directory"));
     }
 
@@ -514,8 +548,8 @@ public:
         : m_store(store), m_source(source), m_options(options)
     {
         sqlite3 *raw = nullptr;
-        const auto uri = QUrl::fromLocalFile(file).toEncoded() + (immutable ? "?immutable=1" : "");
-        const int result = sqlite3_open_v2(uri.constData(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, "unix");
+        const std::string uri = muzaiten::native::fileUrlFromLocalPath(file.toStdString()) + (immutable ? "?immutable=1" : "");
+        const int result = sqlite3_open_v2(uri.c_str(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, "unix");
         m_db.reset(raw);
         if (result != SQLITE_OK) fail(QStringLiteral("Cannot open SQLite for source inspection"));
         sqlite3_db_config(raw, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
@@ -840,7 +874,7 @@ void inspectForStartup(Store store, const QString &path, const QString &scratchP
 
 struct Capture::Data {
     Fd lease;
-    std::unique_ptr<QLockFile> instance;
+    std::unique_ptr<muzaiten::native::LockFile> instance;
     std::vector<LockedStore> locked;
     std::unique_ptr<Scratch> scratch;
     QJsonObject preview;
@@ -868,13 +902,14 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
     auto lease = exclusiveDirectoryLock(stateDir);
     if (exists(instancePath)) {
         struct stat info{};
-        if (::lstat(QFile::encodeName(instancePath).constData(), &info) != 0 ||
+        const std::string encoded = instancePath.toStdString();
+        if (::lstat(encoded.c_str(), &info) != 0 ||
             !S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_uid != ::geteuid())
             refuse(QStringLiteral("profile"), instancePath, QStringLiteral("The runtime ownership file is unsafe"));
     }
-    auto instance = std::make_unique<QLockFile>(instancePath);
-    instance->setStaleLockTime(0);
-    if (!instance->tryLock(0))
+    auto instance = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(instancePath.toStdString()));
+    instance->setStaleLockTimeMs(0);
+    if (!instance->tryLock())
         refuse(QStringLiteral("profile"), instancePath, QStringLiteral("Muzaiten or an offline owner holds the profile lock"));
 
     std::vector<LockedStore> locked;
@@ -898,16 +933,20 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
     auto cut = std::unique_ptr<Capture>(new Capture);
     cut->m_data->scratch = std::make_unique<Scratch>(parent, QStringLiteral("legacy-bridge"), bytes);
     QJsonObject copies;
-    QCryptographicHash digest(QCryptographicHash::Sha256);
-    QCryptographicHash identity(QCryptographicHash::Sha256);
+    muzaiten::native::Sha256Hasher digest;
+    muzaiten::native::Sha256Hasher identity;
     for (const auto &store : locked) {
         const auto hashes = store.copy(cut->path(store.store), options);
-        identity.addData(QFile::encodeName(store.path));
-        identity.addData(QByteArrayView("\0", 1));
-        identity.addData(store.main.identity());
-        identity.addData(QByteArrayView("\0", 1));
-        for (const auto &key : {QStringLiteral("main_sha256"), QStringLiteral("wal_sha256")})
-            digest.addData(hashes.value(key).toString(QString(64, QLatin1Char('-'))).toLatin1());
+        const QByteArray storePathUtf8 = store.path.toUtf8();
+        identity.update(std::string_view(storePathUtf8.constData(), static_cast<size_t>(storePathUtf8.size())));
+        identity.update(std::string_view("\0", 1));
+        const QByteArray mainId = store.main.identity();
+        identity.update(std::string_view(mainId.constData(), static_cast<size_t>(mainId.size())));
+        identity.update(std::string_view("\0", 1));
+        for (const auto &key : {QStringLiteral("main_sha256"), QStringLiteral("wal_sha256")}) {
+            const QByteArray h = hashes.value(key).toString(QString(64, QLatin1Char('-'))).toLatin1();
+            digest.update(std::string_view(h.constData(), static_cast<size_t>(h.size())));
+        }
         copies.insert(name(store.store), hashes);
     }
     for (const auto &store : locked) store.checkUnchanged();
@@ -927,10 +966,10 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
         counts.insert(name(store), db.counts(version));
     }
     checkCancel(options);
-    cut->m_data->originIdentity = QString::fromLatin1(identity.result().toHex());
+    cut->m_data->originIdentity = QString::fromStdString(identity.finalizeHex());
     cut->m_data->preview = {{QStringLiteral("schema"), QStringLiteral("muzaiten-legacy-source/1")},
         {QStringLiteral("ok"), true}, {QStringLiteral("copy_bytes"), bytes},
-        {QStringLiteral("source_digest"), QString::fromLatin1(digest.result().toHex())},
+        {QStringLiteral("source_digest"), QString::fromStdString(digest.finalizeHex())},
         {QStringLiteral("stores"), versions}, {QStringLiteral("rows"), counts}, {QStringLiteral("copies"), copies},
         {QStringLiteral("mpd"), QStringLiteral("Rebuildable catalogue. Unpublished rows are counted separately from published rows.")}};
     return cut;
@@ -943,17 +982,20 @@ void withPairSeal(const QString &core, const QString &history, const CaptureOpti
     const LockedStore historyStore(Store::History, history);
     if (coreStore.bytes() + historyStore.bytes() > maxCopyBytes)
         refuse(QStringLiteral("prepared"), core, QStringLiteral("The prepared pair exceeds the sealing size limit"));
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    muzaiten::native::Sha256Hasher hash;
     for (const auto *held : {&coreStore, &historyStore}) {
-        hash.addData(held->main.copy({}, options));
-        hash.addData(held->wal && held->wal->size() ? held->wal->copy({}, options) : QByteArray(64, '-'));
+        const QByteArray mainHash = held->main.copy({}, options);
+        hash.update(std::string_view(mainHash.constData(), static_cast<size_t>(mainHash.size())));
+        const QByteArray walHash = held->wal && held->wal->size() ? held->wal->copy({}, options) : QByteArray(64, '-');
+        hash.update(std::string_view(walHash.constData(), static_cast<size_t>(walHash.size())));
         const auto witness = SourceFile(held->store, held->path + QStringLiteral(".accepted"), false);
         if (witness.size() > 4096) witness.fail(QStringLiteral("Invalid prepared write witness"));
-        hash.addData(witness.copy({}, options));
+        const QByteArray witnessHash = witness.copy({}, options);
+        hash.update(std::string_view(witnessHash.constData(), static_cast<size_t>(witnessHash.size())));
         held->checkUnchanged();
         witness.checkUnchanged();
     }
-    use(QString::fromLatin1(hash.result().toHex()));
+    use(QString::fromStdString(hash.finalizeHex()));
 }
 
 namespace {
@@ -1017,8 +1059,11 @@ bool scrobbleWitnessMatches(const QJsonObject &stored, const QJsonObject &expect
 
 QJsonObject scrobbleSourceWitness(const QString &library, const LockedStore &source)
 {
+    std::error_code ec;
+    std::string absLib = std::filesystem::absolute(std::filesystem::path(library.toStdString()), ec).lexically_normal().string();
+    while (absLib.size() > 1 && absLib.back() == '/') absLib.pop_back();
     QJsonObject witness{
-        {QStringLiteral("library"), QFileInfo(library).absoluteFilePath()},
+        {QStringLiteral("library"), QString::fromStdString(absLib)},
         {QStringLiteral("main"), statWitnessJson(source.main)},
         {QStringLiteral("wal_present"), source.walPresent},
     };
@@ -1029,7 +1074,7 @@ QJsonObject scrobbleSourceWitness(const QString &library, const LockedStore &sou
 std::optional<QHash<QString, QString>> readScrobbleSettingsCache(const QString &cachePath, const QJsonObject &expectedWitness)
 {
     if (cachePath.isEmpty()) return std::nullopt;
-    const auto encoded = QFile::encodeName(cachePath);
+    const auto encoded = cachePath.toUtf8();
     const Fd fd(::open(encoded.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     if (fd.get() < 0) return std::nullopt;
     struct stat info{};
@@ -1071,9 +1116,10 @@ std::optional<QHash<QString, QString>> readScrobbleSettingsCache(const QString &
 void writeScrobbleSettingsCache(const QString &cachePath, const QJsonObject &witness, const QHash<QString, QString> &settings)
 {
     if (cachePath.isEmpty()) return;
-    const QFileInfo target(cachePath);
-    const auto dirPath = QFile::encodeName(target.absolutePath());
-    const Fd dirFd(::open(dirPath.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    std::error_code ec;
+    const std::filesystem::path targetFs = std::filesystem::absolute(std::filesystem::path(cachePath.toStdString()), ec).lexically_normal();
+    const std::string dirPath = targetFs.parent_path().string();
+    const Fd dirFd(::open(dirPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     struct stat dirInfo{};
     if (dirFd.get() < 0 || ::fstat(dirFd.get(), &dirInfo) != 0 || !S_ISDIR(dirInfo.st_mode)
         || dirInfo.st_uid != ::geteuid() || (dirInfo.st_mode & 077) != 0)
@@ -1090,8 +1136,8 @@ void writeScrobbleSettingsCache(const QString &cachePath, const QJsonObject &wit
     const QByteArray bytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
     if (bytes.size() > scrobbleCacheMaxBytes) return;
 
-    const QByteArray baseName = QFile::encodeName(target.fileName());
-    const QByteArray tempName = baseName + ".tmp." + QUuid::createUuid().toString(QUuid::Id128).toLatin1();
+    const QByteArray baseName = QByteArray::fromStdString(targetFs.filename().string());
+    const QByteArray tempName = baseName + ".tmp." + QByteArray::fromStdString(muzaiten::native::randomHex(16));
     Fd tempFd(::openat(dirFd.get(), tempName.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (tempFd.get() < 0) return;
     bool ok = ::fchmod(tempFd.get(), 0600) == 0;

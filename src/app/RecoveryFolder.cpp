@@ -5,28 +5,27 @@
 #include "core/SdBusQtDriver.h"
 #include "domain/CoreStore.h"
 #include "fs/FilePublish.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
 
-#include <QCryptographicHash>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
-#include <QSaveFile>
 #include <QSocketNotifier>
-#include <QStorageInfo>
-#include <QUuid>
 #include <QtLogging>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <set>
+#include <string>
 #include <string_view>
+#include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <vector>
 
@@ -56,7 +55,47 @@ bool sameCut(const PairedCut &a, const PairedCut &b)
         && a.historyFrontier == b.historyFrontier && a.applied == b.applied;
 }
 
-QString nativeName(const fs::path &path) { return QFile::decodeName(path.c_str()); }
+QString nativeName(const fs::path &path) { return QString::fromStdString(path.string()); }
+
+bool isValidNonNullUuid36(const QString &value)
+{
+    if (value.size() != 36) return false;
+    bool nonZero = false;
+    for (qsizetype i = 0; i < 36; ++i) {
+        const char16_t c = value.at(i).unicode();
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != u'-') return false;
+        } else {
+            const bool hex = (c >= u'0' && c <= u'9') || (c >= u'a' && c <= u'f') || (c >= u'A' && c <= u'F');
+            if (!hex) return false;
+            if (c != u'0') nonZero = true;
+        }
+    }
+    return nonZero;
+}
+
+bool isReadOnlyMount(const fs::path &folder)
+{
+    struct statvfs vfs{};
+    return ::statvfs(folder.c_str(), &vfs) == 0 && (vfs.f_flag & ST_RDONLY) != 0;
+}
+
+bool pathIsDir(const QString &p)
+{
+    if (p.isEmpty()) return false;
+    std::error_code ec;
+    return fs::is_directory(fs::path(p.toStdString()), ec);
+}
+
+QString parentDirPath(const QString &p)
+{
+    std::error_code ec;
+    fs::path abs = fs::absolute(fs::path(p.toStdString()), ec).lexically_normal();
+    std::string out = abs.parent_path().string();
+    if (out.empty()) out = "/";
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return QString::fromStdString(out);
+}
 
 bool overlapsProfile(const fs::path &folder, const AppPaths::Profile &profile)
 {
@@ -81,7 +120,7 @@ CheckpointDirectoryIdentity directoryIdentity(const fs::path &folder, bool writa
     if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
         throw StorePaths::Refusal(name, u"%1 must be a private directory owned by you. "
             "Check its type, ownership and permissions or choose another location."_s.arg(name));
-    if (writable && (::access(folder.c_str(), W_OK | X_OK) != 0 || QStorageInfo(name).isReadOnly()))
+    if (writable && (::access(folder.c_str(), W_OK | X_OK) != 0 || isReadOnlyMount(folder)))
         throw StorePaths::Refusal(name, u"The recovery directory at %1 is read-only. "
             "Check its permissions or choose a writable location."_s.arg(name));
     return {info.st_dev, info.st_ino};
@@ -104,10 +143,10 @@ QString folderMarker(const fs::path &folder, bool create)
     const auto name = nativeName(path);
     auto info = recoveryMarkerFile(path);
     if (!info && create) {
-        const auto identity = QUuid::createUuid().toString(QUuid::WithoutBraces).toLatin1();
+        const std::string identity = muzaiten::native::randomUuidV4();
         const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) {
-            const bool saved = ::write(fd, identity.constData(), static_cast<std::size_t>(identity.size())) == identity.size()
+            const bool saved = ::write(fd, identity.data(), identity.size()) == static_cast<ssize_t>(identity.size())
                 && ::fsync(fd) == 0;
             ::close(fd);
             if (!saved) {
@@ -125,10 +164,9 @@ QString folderMarker(const fs::path &folder, bool create)
         info = recoveryMarkerFile(path);
     }
     if (info && info->st_size == 36) {
-        QFile file(name);
-        if (file.open(QIODevice::ReadOnly)) {
-            const auto identity = QString::fromLatin1(file.read(37));
-            if (!QUuid::fromString(identity).isNull()) return identity;
+        if (const auto bytes = muzaiten::native::readFileText(path, 37)) {
+            const auto identity = QString::fromLatin1(bytes->data(), static_cast<qsizetype>(bytes->size()));
+            if (isValidNonNullUuid36(identity)) return identity;
         }
     }
     throw StorePaths::Refusal(name, u"The recovery directory identity is missing or invalid at %1. "
@@ -308,7 +346,8 @@ bool isValidSha256Hex(const QString &hex)
 
 QString sha256Hex(const QByteArray &bytes)
 {
-    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    return QString::fromStdString(muzaiten::native::sha256Hex(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(bytes.constData()), static_cast<size_t>(bytes.size()))));
 }
 
 RelParts splitValidatedRel(const QString &rel)
@@ -316,8 +355,8 @@ RelParts splitValidatedRel(const QString &rel)
     const auto parts = rel.split(QChar(u'/'));
     RelParts result;
     for (qsizetype i = 0; i + 1 < parts.size(); ++i)
-        result.subdirs.push_back(QFile::encodeName(parts.at(i)).toStdString());
-    result.leafName = QFile::encodeName(parts.constLast()).toStdString();
+        result.subdirs.push_back(parts.at(i).toStdString());
+    result.leafName = parts.constLast().toStdString();
     return result;
 }
 
@@ -551,7 +590,7 @@ bool collectFilteredDir(int parentFd, const char *subdirName, const fs::path &pa
     if (!listDirectoryNames(subFd.get(), nativeName(dirPath), names, error)) return false;
 
     for (const auto &rawName : names) {
-        const QString name = QFile::decodeName(rawName.c_str());
+        const QString name = QString::fromStdString(rawName);
         const bool match = allowJson
             ? (name.endsWith(u".layout"_s) || name.endsWith(u".json"_s))
             : name.endsWith(u".skin"_s);
@@ -659,7 +698,7 @@ bool pruneStaleUiConfig(int dirFd, const fs::path &dirPath, const QString &relPr
 
     for (const auto &rawName : names) {
         const fs::path childPath = dirPath / rawName;
-        const QString decoded = QFile::decodeName(rawName.c_str());
+        const QString decoded = QString::fromStdString(rawName);
         const QString childRel = relPrefix.isEmpty() ? decoded : relPrefix + u"/"_s + decoded;
         struct stat st {};
         if (::fstatat(dirFd, rawName.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -810,15 +849,13 @@ struct RecoveryFolder::SleepMonitor {
 
 RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profile, QObject *parent)
     : QObject(parent), m_owner(owner), m_profile(std::move(profile)),
-      m_choiceFile(QDir(m_profile.state).filePath(u"recovery-%1.json"_s.arg(
-          QString::fromStdString(owner.identity()->installation)))), m_live(owner.currentCut())
+      m_choiceFile(nativeName(fs::path(m_profile.state.toStdString()) / ("recovery-" + owner.identity()->installation + ".json"))),
+      m_live(owner.currentCut())
 {
     m_clock.start();
     m_timer.setSingleShot(true);
     m_timer.setTimerType(Qt::PreciseTimer);
     connect(&m_timer, &QTimer::timeout, this, &RecoveryFolder::start);
-    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &RecoveryFolder::destinationChanged);
-    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &RecoveryFolder::destinationChanged);
     {
         auto monitor = std::make_unique<SleepMonitor>();
         if (sd_bus_open_system(&monitor->bus) >= 0 && monitor->bus) {
@@ -839,10 +876,11 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
     }
     try {
         if (StorePaths::privateFile(StorePaths::absolute(m_choiceFile))) {
-            QFile file(m_choiceFile);
-            if (!file.open(QIODevice::ReadOnly) || file.size() > 16384)
+            const auto content = muzaiten::native::readFile(fs::path(m_choiceFile.toStdString()), 16384);
+            if (!content)
                 throw StorePaths::Refusal(m_choiceFile, u"Cannot read the saved recovery choice."_s);
-            m_choice = QJsonDocument::fromJson(file.readAll()).object();
+            m_choice = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(content->data()),
+                static_cast<qsizetype>(content->size()))).object();
             if (m_choice.value(u"decision"_s) != u"declined"_s
                 && (m_choice.value(u"decision"_s) != u"enabled"_s || pathOf(m_choice).isEmpty()))
                 throw StorePaths::Refusal(m_choiceFile, u"The saved recovery choice is invalid."_s);
@@ -886,10 +924,11 @@ bool RecoveryFolder::save(const QJsonObject &choice)
     } catch (const StorePaths::Refusal &) {
         return false;
     }
-    QSaveFile file(m_choiceFile);
     const auto bytes = QJsonDocument(choice).toJson(QJsonDocument::Compact);
-    return file.open(QIODevice::WriteOnly) && file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
-        && file.write(bytes) == bytes.size() && file.commit();
+    return muzaiten::native::atomicWriteFile(
+        fs::path(m_choiceFile.toStdString()),
+        std::string_view(bytes.constData(), static_cast<size_t>(bytes.size())),
+        0600).has_value();
 }
 
 QString RecoveryFolder::choose(const QString &parent)
@@ -951,49 +990,116 @@ QString RecoveryFolder::decline()
     return {};
 }
 
-void RecoveryFolder::watchDestination()
+void RecoveryFolder::ensureInotify()
 {
-    QStringList files;
-    for (const auto &[file, version] : m_fileVersions)
-        if (version) files.append(nativeName(file));
-    const auto watchedFiles = m_watcher.files();
-    for (const auto &entry : watchedFiles)
-        if (!files.contains(entry)) m_watcher.removePath(entry);
-    for (const auto &file : files)
-        if (!watchedFiles.contains(file)) m_watcher.addPath(file);
+    if (m_inotifyFd >= 0) return;
+    m_inotifyFd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (m_inotifyFd < 0) return;
+    m_inotifyNotifier = new QSocketNotifier(m_inotifyFd, QSocketNotifier::Read, this);
+    connect(m_inotifyNotifier, &QSocketNotifier::activated, this, &RecoveryFolder::handleInotifyReadable);
+}
 
-    const auto path = pathOf(m_choice);
-    if (path.isEmpty()) {
-        if (!m_watcher.directories().isEmpty()) m_watcher.removePaths(m_watcher.directories());
-        if (m_mountWatch) m_mountWatch->setEnabled(false);
-        return;
+void RecoveryFolder::closeInotify()
+{
+    delete m_inotifyNotifier;
+    m_inotifyNotifier = nullptr;
+    if (m_inotifyFd >= 0) {
+        ::close(m_inotifyFd);
+        m_inotifyFd = -1;
     }
-    if (m_mounts < 0) {
-        m_mounts = ::open("/proc/self/mounts", O_RDONLY | O_CLOEXEC);
-        if (m_mounts >= 0) {
-            m_mountWatch = new QSocketNotifier(m_mounts, QSocketNotifier::Exception, this);
-            connect(m_mountWatch, &QSocketNotifier::activated, this, [this] {
-                drainMountTable(m_mounts);
-                destinationChanged();
-            });
-            drainMountTable(m_mounts);
+    m_watchedFiles.clear();
+    m_watchedDirs.clear();
+}
+
+void RecoveryFolder::handleInotifyReadable()
+{
+    if (m_inotifyFd < 0) return;
+    bool triggered = false;
+    alignas(struct inotify_event) char buffer[4096];
+    for (;;) {
+        const ssize_t n = ::read(m_inotifyFd, buffer, sizeof(buffer));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        std::size_t offset = 0;
+        while (offset + sizeof(struct inotify_event) <= static_cast<std::size_t>(n)) {
+            struct inotify_event ev{};
+            std::memcpy(&ev, buffer + offset, sizeof(ev));
+            if (ev.mask & IN_IGNORED) {
+                std::erase_if(m_watchedFiles, [&](const auto &item) { return item.second == ev.wd; });
+                std::erase_if(m_watchedDirs, [&](const auto &item) { return item.second == ev.wd; });
+            } else if (ev.mask != 0) {
+                triggered = true;
+            }
+            offset += sizeof(struct inotify_event) + ev.len;
         }
     }
-    if (m_mountWatch) m_mountWatch->setEnabled(true);
-    auto directory = QFileInfo(path).absolutePath();
-    while (!QFileInfo(directory).isDir() && directory != u"/"_s)
-        directory = QFileInfo(directory).absolutePath();
-    QStringList wanted{directory};
-    if (QFileInfo(path).isDir()) wanted.append(path);
-    if (!m_fileVersions.empty()) {
-        const auto lineage = nativeName(m_fileVersions.begin()->first.parent_path());
-        if (QFileInfo(lineage).isDir()) wanted.append(lineage);
+    if (triggered) destinationChanged();
+}
+
+void RecoveryFolder::watchDestination()
+{
+    constexpr uint32_t kFileMask = IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF | IN_CLOSE_WRITE;
+    constexpr uint32_t kDirMask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+
+    std::set<std::string> wantedFiles;
+    for (const auto &[file, version] : m_fileVersions)
+        if (version) wantedFiles.insert(file.string());
+
+    const auto path = pathOf(m_choice);
+    std::set<std::string> wantedDirs;
+    if (path.isEmpty()) {
+        if (m_mountWatch) m_mountWatch->setEnabled(false);
+    } else {
+        if (m_mounts < 0) {
+            m_mounts = ::open("/proc/self/mounts", O_RDONLY | O_CLOEXEC);
+            if (m_mounts >= 0) {
+                m_mountWatch = new QSocketNotifier(m_mounts, QSocketNotifier::Exception, this);
+                connect(m_mountWatch, &QSocketNotifier::activated, this, [this] {
+                    drainMountTable(m_mounts);
+                    destinationChanged();
+                });
+                drainMountTable(m_mounts);
+            }
+        }
+        if (m_mountWatch) m_mountWatch->setEnabled(true);
+        auto directory = parentDirPath(path);
+        while (!pathIsDir(directory) && directory != u"/"_s)
+            directory = parentDirPath(directory);
+        wantedDirs.insert(directory.toStdString());
+        if (pathIsDir(path)) wantedDirs.insert(path.toStdString());
+        if (!m_fileVersions.empty()) {
+            const auto lineage = nativeName(m_fileVersions.begin()->first.parent_path());
+            if (pathIsDir(lineage)) wantedDirs.insert(lineage.toStdString());
+        }
     }
-    const auto watched = m_watcher.directories();
-    for (const auto &entry : watched)
-        if (!wanted.contains(entry)) m_watcher.removePath(entry);
-    for (const auto &entry : wanted)
-        if (!watched.contains(entry)) m_watcher.addPath(entry);
+
+    if (wantedFiles.empty() && wantedDirs.empty()) {
+        closeInotify();
+        return;
+    }
+    ensureInotify();
+    if (m_inotifyFd < 0) return;
+
+    const auto syncMap = [this](std::map<std::string, int> &watched, const std::set<std::string> &wanted, uint32_t mask) {
+        for (auto it = watched.begin(); it != watched.end();) {
+            if (!wanted.contains(it->first)) {
+                (void)::inotify_rm_watch(m_inotifyFd, it->second);
+                it = watched.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto &entry : wanted) {
+            if (!watched.contains(entry)) {
+                const int wd = ::inotify_add_watch(m_inotifyFd, entry.c_str(), mask);
+                if (wd >= 0) watched.emplace(entry, wd);
+            }
+        }
+    };
+    syncMap(m_watchedFiles, wantedFiles, kFileMask);
+    syncMap(m_watchedDirs, wantedDirs, kDirMask);
 }
 
 CoreResult<CheckpointDirectoryIdentity> RecoveryFolder::destination() const
@@ -1260,6 +1366,7 @@ void RecoveryFolder::stop()
     m_stopped = true;
     m_timer.stop();
     cancel();
+    closeInotify();
     delete m_mountWatch;
     m_mountWatch = nullptr;
     if (m_mounts >= 0) ::close(m_mounts);

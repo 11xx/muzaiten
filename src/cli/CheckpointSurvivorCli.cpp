@@ -4,7 +4,6 @@
 #include "domain/CheckpointSurvivorJson.h"
 
 #include <QByteArray>
-#include <QFile>
 #include <QJsonDocument>
 #include <QString>
 
@@ -94,7 +93,7 @@ int runCheckpointSurvivor(const QStringList &args, const fs::path &checkpointDir
     request.checkpointDirectory = checkpointDir;
     request.lineage = {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()};
     request.point = *point;
-    request.survivorFile = fs::path(QFile::encodeName(args[7]).constData());
+    request.survivorFile = fs::path(args[7].toStdString());
 
     bool sawExpect = false;
     bool sawPrefix = false;
@@ -135,12 +134,12 @@ int runCheckpointSurvivor(const QStringList &args, const fs::path &checkpointDir
             if (sawScratch || i + 1 >= args.size())
                 return cliFail(QStringLiteral("Use --scratch with one private directory path"));
             sawScratch = true;
-            request.scratchDirectory = fs::path(QFile::encodeName(args[++i]).constData());
+            request.scratchDirectory = fs::path(args[++i].toStdString());
         } else if (option == QLatin1String("--lease")) {
             if (sawLease || i + 1 >= args.size())
                 return cliFail(QStringLiteral("Use --lease with one lock file path"));
             sawLease = true;
-            request.leaseFile = fs::path(QFile::encodeName(args[++i]).constData());
+            request.leaseFile = fs::path(args[++i].toStdString());
         } else {
             return cliFail(QStringLiteral("Invalid checkpoint survivor option"));
         }

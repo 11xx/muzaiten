@@ -26,7 +26,6 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
-#include <QUuid>
 #include <QVector>
 
 #include <condition_variable>

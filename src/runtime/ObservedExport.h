@@ -3,9 +3,9 @@
 #include "musicdata/DocumentReader.h"
 #include "musicdata/TransformIO.h"
 
-#include <QDir>
-#include <QFileInfo>
 #include <QJsonObject>
+#include <filesystem>
+#include <string>
 
 namespace ObservedExport {
 inline bool publish(const QJsonObject &result, const QString &file)
@@ -13,14 +13,22 @@ inline bool publish(const QJsonObject &result, const QString &file)
     using namespace Qt::StringLiterals;
     namespace md = muzaiten::musicdata;
     if (!file.startsWith(u'/') || file.contains(QChar::Null) || file.size() > 4096
-        || !file.endsWith(".mzt"_L1, Qt::CaseInsensitive) || QDir::cleanPath(file) != file
-        || QFileInfo(file).dir().canonicalPath() != QFileInfo(file).path()) return false;
+        || !file.endsWith(".mzt"_L1, Qt::CaseInsensitive)) return false;
+    const std::string encoded = file.toUtf8().toStdString();
+    const std::filesystem::path filePath(encoded);
+    std::string normalized = filePath.lexically_normal().string();
+    while (normalized.size() > 1 && normalized.back() == '/') normalized.pop_back();
+    if (normalized != encoded) return false;
+    const std::filesystem::path parent = filePath.parent_path();
+    std::error_code ec;
+    const std::filesystem::path canonicalParent = std::filesystem::canonical(parent, ec);
+    if (ec || canonicalParent != parent) return false;
     try {
         const auto bytes = QByteArray::fromBase64(result["mzt_base64"_L1].toString().toLatin1(),
                                                  QByteArray::AbortOnBase64DecodingErrors);
         if (bytes.isEmpty()) return false;
         md::TransformContext context({});
-        md::OutputStage stage(QFile::encodeName(file).constData(), context);
+        md::OutputStage stage(encoded.c_str(), context);
         stage.output().write(bytes.constData(), bytes.size());
         if (md::readDocument(stage.rewind()).carrier != md::Carrier::Mzt) return false;
         stage.publish();

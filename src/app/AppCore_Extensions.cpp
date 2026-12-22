@@ -1,5 +1,4 @@
 #include "app/AppCoreInternal.h"
-#include <QSaveFile>
 
 namespace muzaiten::app_core_detail {
 
@@ -24,7 +23,7 @@ void assignExtensionIdentity(Track &track, const muzaiten::domain::CoreStore *co
 
 namespace {
 
-using muzaiten::app_core_detail::assignExtensionIdentity;
+using namespace muzaiten::app_core_detail;
 
 void applyReleaseArtwork(Track &track, const QString &albumKey, bool isPublic,
                          const ExtensionCatalogue::Artwork &art)
@@ -752,7 +751,7 @@ void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, Lo
                 continue;
             }
             auto liveStep = weakStep.lock();
-            CoreCommand command{QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+            CoreCommand command{muzaiten::native::randomUuidV4(),
                 std::move(*prepared->command), {}};
             prepared->command.reset();
             const auto sent = m_catalogueOwner->submit(this, std::move(command),
@@ -916,13 +915,13 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
                 item.error = QStringLiteral("invalid local file path.");
                 continue;
             }
-            const QString cleaned = QDir::cleanPath(QFileInfo(item.requestedPath).absoluteFilePath());
+            const QString cleaned = absoluteFilePath(item.requestedPath);
             if (cleaned.isEmpty() || !cleaned.startsWith(u'/') || cleaned.startsWith(QLatin1String("//"))
                 || cleaned.contains(QChar::Null)) {
                 item.error = QStringLiteral("invalid local file path.");
                 continue;
             }
-            const std::string native = QFile::encodeName(cleaned).toStdString();
+            const std::string native = cleaned.toStdString();
             if (native.empty() || native.size() > 4096 || LocalCatalogue::representablePath(native) != cleaned) {
                 item.error = QStringLiteral("file path isn't supported.");
                 continue;
@@ -982,8 +981,8 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
                 continue;
             }
             readTrack.path = cleaned;
-            readTrack.parentDir = QFileInfo(cleaned).absolutePath();
-            readTrack.filename = QFileInfo(cleaned).fileName();
+            readTrack.parentDir = parentDirPath(cleaned);
+            readTrack.filename = fileNameOf(cleaned);
             readTrack.fileSize = observed->signature.size;
             readTrack.fileMtime = observed->signature.mtimeSeconds;
             readTrack.fullMetadataBlob = encoded.data;
@@ -1048,7 +1047,7 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
                 }
 
                 auto &item = (*prepared)[index];
-                CoreCommand cmd{QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(), *item.command, {}};
+                CoreCommand cmd{muzaiten::native::randomUuidV4(), *item.command, {}};
                 const auto sent = m_catalogueOwner->submit(this, std::move(cmd),
                     [life, prepared, index, pump](CoreResult<CoreCommandOutcome> outcome) {
                         if (!life) {
@@ -1297,7 +1296,7 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
     }
     m_enrichedExtensionObservationKeys.insert(key);
     (void)m_catalogueOwner->submit(this, CoreCommand{
-        QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+        muzaiten::native::randomUuidV4(),
         std::move(*prepared), {}}, {});
 }
 
@@ -1305,11 +1304,13 @@ void AppCore::loadExtensionMetadataCache()
 {
     const QString cacheDir = !m_stores.profile().cache.isEmpty()
         ? m_stores.profile().cache
-        : QFileInfo(m_stores.artwork()).absolutePath();
+        : parentDirPath(m_stores.artwork());
     if (cacheDir.isEmpty()) return;
-    QFile file(QDir(cacheDir).filePath(QStringLiteral("extension-metadata-v1.json")));
-    if (!file.open(QIODevice::ReadOnly)) return;
-    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    const auto raw = muzaiten::native::readFile(
+        std::filesystem::path(joinPath(cacheDir, QStringLiteral("extension-metadata-v1.json")).toStdString()));
+    if (!raw) return;
+    const QJsonDocument doc = QJsonDocument::fromJson(
+        QByteArray(reinterpret_cast<const char *>(raw->data()), static_cast<qsizetype>(raw->size())));
     if (!doc.isObject()) return;
     const QJsonObject root = doc.object();
     const int version = root.value(QStringLiteral("version")).toInt();
@@ -1361,19 +1362,19 @@ void AppCore::loadExtensionMetadataCache()
         m.updatedMs = o.value(QStringLiteral("updatedMs")).toInteger();
         m_extensionAlbumMetaCache.insert(it.key(), std::move(m));
     }
-    m_extensionMetaLastSavedMs = QDateTime::currentMSecsSinceEpoch();
+    m_extensionMetaLastSavedMs = nowEpochMs();
 }
 
 void AppCore::saveExtensionMetadataCache(bool force)
 {
     if (!m_extensionMetaCacheDirty) return;
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 now = nowEpochMs();
     if (!force && (now - m_extensionMetaLastSavedMs) < 3000) return;
     const QString cacheDir = !m_stores.profile().cache.isEmpty()
         ? m_stores.profile().cache
-        : QFileInfo(m_stores.artwork()).absolutePath();
+        : parentDirPath(m_stores.artwork());
     if (cacheDir.isEmpty()) return;
-    QDir().mkpath(cacheDir);
+    (void)muzaiten::native::ensureDir(std::filesystem::path(cacheDir.toStdString()));
     m_extensionMetaCacheDirty = false;
     m_extensionMetaLastSavedMs = now;
 
@@ -1427,20 +1428,12 @@ void AppCore::saveExtensionMetadataCache(bool force)
     root.insert(QStringLiteral("tracks"), tracksObj);
     root.insert(QStringLiteral("albums"), albumsObj);
 
-    const QString target = QDir(cacheDir).filePath(QStringLiteral("extension-metadata-v1.json"));
+    const QString target = joinPath(cacheDir, QStringLiteral("extension-metadata-v1.json"));
     const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Compact);
-    QSaveFile file(target);
-    file.setDirectWriteFallback(false);
-    if (file.open(QIODevice::WriteOnly)) {
-        file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-        if (file.write(payload) == payload.size()) {
-            if (!file.commit()) {
-                file.cancelWriting();
-            }
-        } else {
-            file.cancelWriting();
-        }
-    }
+    (void)muzaiten::native::atomicWriteFile(
+        std::filesystem::path(target.toStdString()),
+        std::string_view(payload.constData(), static_cast<size_t>(payload.size())),
+        0600);
 }
 
 
@@ -1564,7 +1557,7 @@ void AppCore::rememberExtensionTrackMetadata(const QVector<Track> &tracks,
     if (tracks.isEmpty()) return;
     const auto routing = serviceRouting();
     const auto publicLookup = m_extensions ? m_extensions->publicMetadataCacheLookup() : PublicMetadataCacheLookup{};
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 now = nowEpochMs();
 
     std::optional<muzaiten::domain::CoreStore> localCore;
     muzaiten::domain::CoreStore *corePtr = openedCore;
@@ -1756,7 +1749,7 @@ void AppCore::updateExtensionArtwork(const QString &subjectUri, const QString &e
         update.albumKey = current->albumKey;
     }
     bool changed = false;
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 now = nowEpochMs();
     for (const auto &key : keys) {
         auto it = m_extensionTrackMetaCache.find(key.cacheKey());
         if (it == m_extensionTrackMetaCache.end()) {
@@ -2171,7 +2164,7 @@ void AppCore::pumpExtensionQueueBackfill()
                                     releaseArt->sha256 ? QString::fromLatin1(releaseArt->sha256->toHex()) : QString{},
                                     releaseArt->width.value_or(0), releaseArt->height.value_or(0),
                                     releaseArt->provisional, false, true)) {
-                                album.updatedMs = QDateTime::currentMSecsSinceEpoch();
+                                album.updatedMs = nowEpochMs();
                                 guard->m_extensionMetaCacheDirty = true;
                             }
                         }

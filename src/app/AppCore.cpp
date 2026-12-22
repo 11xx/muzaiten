@@ -16,11 +16,15 @@ bool AppCore::isAdmittedCoreTrack(const Track &track)
     return muzaiten::app_core_detail::admittedCoreTrack(track);
 }
 
+struct AppCore::FeatureIndexJob {
+    std::shared_ptr<std::atomic_bool> cancel = std::make_shared<std::atomic_bool>(false);
+    bool running = true;
+    std::vector<std::function<void()>> onFinished;
+};
+
 namespace {
 
-using muzaiten::app_core_detail::admittedCoreTrack;
-using muzaiten::app_core_detail::kDefaultRadioBatchSize;
-using muzaiten::app_core_detail::kDefaultRadioRefillThreshold;
+using namespace muzaiten::app_core_detail;
 
 RepeatMode repeatModeFromString(const QString &value)
 {
@@ -101,7 +105,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     for (const auto &issue : health.issues) {
         m_storageWarnings.append(QStringLiteral("%1: %2 (%3)").arg(issue.store, issue.error, issue.path));
     }
-    m_database = std::make_unique<Database>(QStringLiteral("main-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    m_database = std::make_unique<Database>(QStringLiteral("main-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
     if (!m_database->open(databasePath())) {
         StartupStorage::fail(QStringLiteral("library"), databasePath(), m_database->lastError());
     }
@@ -121,7 +125,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
                             QString::number(kDefaultRadioRefillThreshold)).toInt(),
         0, 100);
 
-    m_playlistDb = std::make_unique<PlaylistDatabase>(QStringLiteral("playlists-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    m_playlistDb = std::make_unique<PlaylistDatabase>(QStringLiteral("playlists-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
     if (!scanner && !m_playlistDb->open(playlistDatabasePath())) {
         StartupStorage::fail(QStringLiteral("playlists"), playlistDatabasePath(), m_playlistDb->lastError());
     }
@@ -165,7 +169,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     m_radioProfileStore.load(m_database->setting(QStringLiteral("radio.scoringWeights")).toUtf8());
 
     m_features = inspectedFeatures ? std::move(inspectedFeatures) : std::make_unique<FeatureStore>(featuresPath());
-    if (QFileInfo::exists(featuresPath()) && !m_features->isOpen()) {
+    if (pathExists(featuresPath()) && !m_features->isOpen()) {
         m_storageWarnings.append(QStringLiteral("Analysis features unavailable: %1").arg(featuresPath()));
     }
     // Legacy startup can add the writer's indexes. A selected generation
@@ -349,7 +353,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     });
     auto extensionPaths = ExtensionHost::defaultPaths(m_stores.profile().root.isEmpty() ? m_stores.profile() : m_stores.runtimeProfile());
     const auto releaseData = AppPaths::dataDir(m_stores.profile(), false);
-    if (!releaseData.isEmpty()) extensionPaths.managedRoot = QDir(releaseData).filePath(QStringLiteral("managed-extensions"));
+    if (!releaseData.isEmpty()) extensionPaths.managedRoot = joinPath(releaseData, QStringLiteral("managed-extensions"));
     m_extensions = new ExtensionHost(std::move(extensionPaths), *m_state, ExtensionHost::Timing{},
                                      this, ExtensionHost::ApprovalStart::AfterRecovery);
     StartupTiming::mark("extension_host_constructed");
@@ -810,8 +814,11 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     m_shutdownStarted = true;
     const QByteArray markerPath = qgetenv("MUZAITEN_TEST_QUEUE_REFRESH_MARKER");
     if (!markerPath.isEmpty() && m_queueSession->scheduleCoreSnapshotRefresh()) {
-        QFile marker(QString::fromLocal8Bit(markerPath));
-        if (marker.open(QIODevice::WriteOnly)) marker.write("posted\n");
+        const int fd = ::open(markerPath.constData(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            (void)::write(fd, "posted\n", 7);
+            ::close(fd);
+        }
     }
     m_queueSession->stopRefreshing();
     m_backfillResumePending = false;
@@ -965,23 +972,15 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
         }, Qt::SingleShotConnection);
         thread->quit();
     }
-    if (m_featureIndexProcess != nullptr) {
-        if (m_featureIndexProcess->state() != QProcess::NotRunning) {
-            ++drain->pending;
-            auto finishedOnce = std::make_shared<bool>(false);
-            auto completeIndexDrain = [finishedOnce, arrived] {
-                if (std::exchange(*finishedOnce, true)) return;
-                arrived();
-            };
-            connect(m_featureIndexProcess, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-                    this, [completeIndexDrain](int, QProcess::ExitStatus) { completeIndexDrain(); },
-                    Qt::SingleShotConnection);
-            connect(m_featureIndexProcess, &QProcess::errorOccurred,
-                    this, [completeIndexDrain](QProcess::ProcessError error) {
-                        if (error == QProcess::FailedToStart) completeIndexDrain();
-                    }, Qt::SingleShotConnection);
-            m_featureIndexProcess->kill();
-        }
+    if (m_featureIndexJob != nullptr && m_featureIndexJob->running) {
+        ++drain->pending;
+        auto finishedOnce = std::make_shared<bool>(false);
+        auto completeIndexDrain = [finishedOnce, arrived] {
+            if (std::exchange(*finishedOnce, true)) return;
+            arrived();
+        };
+        m_featureIndexJob->onFinished.push_back(std::move(completeIndexDrain));
+        m_featureIndexJob->cancel->store(true, std::memory_order_release);
     }
     arrived();
 }
@@ -1054,8 +1053,7 @@ void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
     QStringList rootKeys;
     rootKeys.reserve(enabled.size());
     for (const auto &root : enabled) {
-        const QByteArray encoded = QFile::encodeName(root.path);
-        roots.push_back(encoded.toStdString());
+        roots.push_back(root.path.toStdString());
         rootKeys.push_back(root.path);
     }
     std::ranges::sort(roots);
@@ -1133,7 +1131,7 @@ void AppCore::submitLegacyIdentityReconciliationChunk(std::shared_ptr<LegacyIden
     const auto enabled = m_database->enabledLibraryRoots();
     currentRoots.reserve(static_cast<std::size_t>(enabled.size()));
     for (const auto &root : enabled)
-        currentRoots.push_back(QFile::encodeName(root.path).toStdString());
+        currentRoots.push_back(root.path.toStdString());
     std::ranges::sort(currentRoots);
     const auto dup = std::ranges::unique(currentRoots);
     currentRoots.erase(dup.begin(), dup.end());
@@ -1153,7 +1151,7 @@ void AppCore::submitLegacyIdentityReconciliationChunk(std::shared_ptr<LegacyIden
         chunk.push_back(std::move(run->links[run->offset + i]));
     run->offset += count;
     CoreCommand command{
-        QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+        muzaiten::native::randomUuidV4(),
         ReconcileLegacyIdentities{
             run->enabledRoots,
             std::move(chunk),
@@ -1254,14 +1252,14 @@ void AppCore::initializeScrobbleDelivery()
         ? QString::fromStdString(m_selectedHistory->corePath().generationId().text()) : QString();
     try {
         if (const auto bridge = m_stores.legacyContinuityProfile()) {
-            const auto lockPath = QDir(bridge->state).filePath(QStringLiteral(".legacy-delivery.lock"));
+            const auto lockPath = joinPath(bridge->state, QStringLiteral(".legacy-delivery.lock"));
             StorePaths::privateFile(StorePaths::absolute(lockPath));
-            m_bridgeDeliveryLease = std::make_unique<QLockFile>(lockPath);
-            m_bridgeDeliveryLease->setStaleLockTime(0);
-            if (!m_bridgeDeliveryLease->tryLock(0))
+            m_bridgeDeliveryLease = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(lockPath.toStdString()));
+            m_bridgeDeliveryLease->setStaleLockTimeMs(0);
+            if (!m_bridgeDeliveryLease->tryLock())
                 StartupStorage::fail(QStringLiteral("scrobble delivery"), lockPath,
                     QStringLiteral("Another runtime owns the installation's legacy delivery ledger"));
-            const auto file = m_stores.inputFile(QDir(bridge->state).filePath(QStringLiteral("scrobble-delivery.sqlite")));
+            const auto file = m_stores.inputFile(joinPath(bridge->state, QStringLiteral("scrobble-delivery.sqlite")));
             const ScrobbleDeliveryStore ledger({file, ScrobbleDeliveryStore::legacyGeneration});
             if (!ledger.isOpen())
                 StartupStorage::fail(QStringLiteral("scrobble delivery"), file.path(), ledger.lastError());
@@ -1275,21 +1273,21 @@ void AppCore::initializeScrobbleDelivery()
             m_deliveryPath = {file, generation, true};
             const auto &home = m_stores.profile();
             if (m_selectedHistory) {
-                const auto source = QDir(home.data).filePath(QStringLiteral("library.sqlite"));
-                const auto settingsCache = QDir(bridge->state).filePath(QStringLiteral(".legacy-scrobble-settings.cache"));
+                const auto source = joinPath(home.data, QStringLiteral("library.sqlite"));
+                const auto settingsCache = joinPath(bridge->state, QStringLiteral(".legacy-scrobble-settings.cache"));
                 m_retainedScrobbles = LegacySource::readOriginalScrobbleSettings(source, bridge->cache, settingsCache);
                 // On ordinary adopted profiles, ExtensionHost runs on home and owns the
                 // shared ExtensionSecrets instance; only isolated roots need a separate one.
                 if (!home.root.isEmpty()) {
                     const auto state = AppPaths::stateDir(home, false);
-                    const auto data = QDir(AppPaths::dataDir(home, false)).filePath(QStringLiteral("extensions-data"));
+                    const auto data = joinPath(AppPaths::dataDir(home, false), QStringLiteral("extensions-data"));
                     m_bridgeSecrets = std::make_unique<ExtensionSecrets>(
                         QStringList{home.root, home.config, state, data}, state, ExtensionSecretBackend::Keyring);
                 }
             } else {
-                m_scrobbleSettingsPath = QDir(bridge->data).filePath(QStringLiteral("library.sqlite"));
+                m_scrobbleSettingsPath = joinPath(bridge->data, QStringLiteral("library.sqlite"));
                 m_operationalScrobbles = std::make_unique<Database>(
-                    QStringLiteral("shared-scrobble-routes-%1").arg(QUuid::createUuid().toString(QUuid::Id128)));
+                    QStringLiteral("shared-scrobble-routes-%1").arg(QString::fromStdString(muzaiten::native::randomHex(16))));
                 if (!m_operationalScrobbles->open(m_scrobbleSettingsPath))
                     StartupStorage::fail(QStringLiteral("scrobble routes"),
                         m_scrobbleSettingsPath, m_operationalScrobbles->lastError());
@@ -1785,16 +1783,33 @@ QString AppCore::featuresPath() const
 
 QString AppCore::featuresBinary()
 {
-    const QFileInfo sibling(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("muzaiten")));
-    if (sibling.exists() && sibling.isExecutable()) {
-        return sibling.absoluteFilePath();
+    const auto isExecFile = [](const std::filesystem::path &candidate) {
+        struct stat st{};
+        return ::stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(candidate.c_str(), X_OK) == 0;
+    };
+    const auto sibling = std::filesystem::path(QCoreApplication::applicationDirPath().toStdString()) / "muzaiten";
+    if (isExecFile(sibling)) {
+        return absoluteFilePath(QString::fromStdString(sibling.string()));
     }
-    return QStandardPaths::findExecutable(QStringLiteral("muzaiten"));
+    const char *pathEnv = std::getenv("PATH");
+    if (pathEnv == nullptr || pathEnv[0] == '\0') return {};
+    std::string_view remaining(pathEnv);
+    while (!remaining.empty()) {
+        const size_t sep = remaining.find(':');
+        const std::string_view dir = (sep == std::string_view::npos) ? remaining : remaining.substr(0, sep);
+        const auto candidate = (dir.empty() ? std::filesystem::path(".") : std::filesystem::path(dir)) / "muzaiten";
+        if (isExecFile(candidate)) {
+            return QString::fromStdString(candidate.string());
+        }
+        if (sep == std::string_view::npos) break;
+        remaining.remove_prefix(sep + 1);
+    }
+    return {};
 }
 
 bool AppCore::featureIndexMaintenanceRunning() const
 {
-    return m_featureIndexProcess != nullptr;
+    return m_featureIndexJob != nullptr && m_featureIndexJob->running;
 }
 
 void AppCore::maintainFeatureIndexes()
@@ -1812,34 +1827,48 @@ void AppCore::maintainFeatureIndexes()
         QTextStream(stderr) << "feature index maintenance skipped: muzaiten was not found next to the app or on PATH\n";
         return;
     }
-    auto *process = new QProcess(this);
-    m_featureIndexProcess = process;
-    process->setProgram(binary);
-    process->setArguments({QStringLiteral("features"), QStringLiteral("indexes"), QStringLiteral("--features"), featuresPath()});
-    process->setStandardOutputFile(QProcess::nullDevice());
-    connect(process, &QProcess::finished, this, [this, process](int exitCode, QProcess::ExitStatus exitStatus) {
-        if (process != m_featureIndexProcess) {
-            return;
-        }
-        if (exitStatus == QProcess::NormalExit && exitCode == 0) {
-            finishFeatureIndexMaintenance({});
-            return;
-        }
-        QString detail = QString::fromUtf8(process->readAllStandardError()).simplified();
-        if (detail.isEmpty()) {
-            detail = exitStatus == QProcess::CrashExit ? QStringLiteral("muzaiten features crashed")
-                                                       : QStringLiteral("exit code %1").arg(exitCode);
-        }
-        finishFeatureIndexMaintenance(detail);
-    });
-    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
-        if (process == m_featureIndexProcess && error == QProcess::FailedToStart) {
-            finishFeatureIndexMaintenance(process->errorString());
-        }
-    });
+    auto job = std::make_shared<FeatureIndexJob>();
+    m_featureIndexJob = job;
+    muzaiten::native::ProcessSpec spec;
+    spec.executable = binary.toStdString();
+    spec.args = {"features", "indexes", "--features", featuresPath().toStdString()};
     m_analysisService->setIndexMaintenanceRunning(true);
-    process->start();
     emit featureIndexMaintenanceStarted();
+
+    const auto cancel = job->cancel;
+    muzaiten::native_qt::runOnGlobalPool(
+        this,
+        [spec = std::move(spec), cancel]() {
+            return muzaiten::native::runSync(
+                spec,
+                std::chrono::milliseconds{0},
+                {},
+                1024 * 1024,
+                [cancel] { return cancel->load(std::memory_order_acquire); });
+        },
+        [this, job](muzaiten::native::ProcessResult res) {
+            job->running = false;
+            auto callbacks = std::move(job->onFinished);
+            if (job == m_featureIndexJob) {
+                QString detail;
+                if (!res.error.empty()) {
+                    detail = QString::fromStdString(res.error);
+                } else if (res.cancelled) {
+                    detail = QStringLiteral("muzaiten features cancelled");
+                } else if (res.termSignal != 0) {
+                    detail = QStringLiteral("muzaiten features crashed");
+                } else if (res.exitCode != 0) {
+                    detail = QString::fromUtf8(res.stderrData.data(), static_cast<qsizetype>(res.stderrData.size())).simplified();
+                    if (detail.isEmpty()) {
+                        detail = QStringLiteral("exit code %1").arg(res.exitCode);
+                    }
+                }
+                finishFeatureIndexMaintenance(detail);
+            }
+            for (auto &cb : callbacks) {
+                if (cb) cb();
+            }
+        });
 }
 
 void AppCore::finishFeatureIndexMaintenance(const QString &failure)
@@ -1847,8 +1876,7 @@ void AppCore::finishFeatureIndexMaintenance(const QString &failure)
     if (!failure.isEmpty()) {
         QTextStream(stderr) << "feature index maintenance failed: " << failure << '\n';
     }
-    m_featureIndexProcess->deleteLater();
-    m_featureIndexProcess = nullptr;
+    m_featureIndexJob.reset();
     m_analysisService->setIndexMaintenanceRunning(false);
     emit featureIndexMaintenanceFinished();
 }
@@ -1955,7 +1983,7 @@ void AppCore::scheduleFeaturesProjectionMaintenance()
 {
     if (m_shutdownStarted || m_featuresMaintenanceWorker != nullptr || !m_selectedHistory) return;
     const QString featuresPath = m_stores.features(false);
-    if (featuresPath.isEmpty() || !QFileInfo::exists(featuresPath)) return;
+    if (featuresPath.isEmpty() || !pathExists(featuresPath)) return;
     const QString cacheDir = m_stores.profile().cache;
     const QString idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(featuresPath, cacheDir);
     const auto corePath = m_selectedHistory->corePath();
@@ -2169,7 +2197,7 @@ void AppCore::setupMprisWiring()
                         subject = extMatch.recordingId;
                     }
                 } else if (!track.hasServiceSource()) {
-                    const auto native = QFile::encodeName(track.path).toStdString();
+                    const auto native = track.path.toStdString();
                     if (const auto sel = core->ratingSelection(native); sel && *sel && !(*sel)->recording.empty()) {
                         if (const auto grp = core->canonical(muzaiten::domain::AliasRelation::SameAs, (*sel)->recording);
                             grp && !grp->canonical.empty()) {
@@ -2479,10 +2507,10 @@ void AppCore::admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 
             cmd.algorithm = algorithm;
             cmd.durationMs = durationMs;
             cmd.fingerprint = fpBytes;
-            cmd.at = QDateTime::currentMSecsSinceEpoch();
+            cmd.at = nowEpochMs();
 
             (void)guard->m_catalogueOwner->submit(guard, muzaiten::domain::CoreCommand{
-                QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                muzaiten::native::randomUuidV4(),
                 std::move(cmd), {}},
                 [guard, listingId, fpBytes](muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome> res) {
                     if (!guard || guard->m_shutdownStarted || !guard->m_catalogueOwner || !guard->m_selectedHistory) return;
@@ -2510,9 +2538,9 @@ void AppCore::admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 
                         matchCmd.overlapMs = align.overlapMs;
                         matchCmd.offsetMs = align.offsetMs;
                         matchCmd.allowAutoLink = true;
-                        matchCmd.at = QDateTime::currentMSecsSinceEpoch();
+                        matchCmd.at = nowEpochMs();
                         (void)guard->m_catalogueOwner->submit(guard, muzaiten::domain::CoreCommand{
-                            QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                            muzaiten::native::randomUuidV4(),
                             std::move(matchCmd), {}}, {});
                     }
                 });
@@ -2595,7 +2623,7 @@ bool AppCore::recordRatingEvent(const Track &track,
     }
 
     ListenHistoryStore::RatingEvent event;
-    event.occurredAtSecs = QDateTime::currentSecsSinceEpoch();
+    event.occurredAtSecs = nowEpochSecs();
     event.track = track;
     event.hasOldUserRating = hadOldUserRating;
     event.oldUserRating0To100 = oldUserRating0To100;
@@ -2739,7 +2767,7 @@ void AppCore::recordUserQueueRemovals(const QVector<int> &rows)
     std::sort(sortedRows.begin(), sortedRows.end());
     sortedRows.erase(std::unique(sortedRows.begin(), sortedRows.end()), sortedRows.end());
 
-    const qint64 nowSecs = QDateTime::currentSecsSinceEpoch();
+    const qint64 nowSecs = nowEpochSecs();
     const bool radioActive = m_player->radioActive() || m_radioShuffleSessionActive;
     for (int row : sortedRows) {
         if (row < 0 || row >= queue.size()) {

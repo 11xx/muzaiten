@@ -8,15 +8,15 @@
 #include "features/FeatureStore.h"
 #include "native/SqliteDb.h"
 
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QMap>
 #include <QSet>
 
 #include <algorithm>
+#include <filesystem>
 #include <optional>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace StartupStorage {
 namespace {
@@ -44,7 +44,8 @@ std::optional<DirectoryStat> statDirectory(const QString &path)
         return std::nullopt;
     }
     struct stat info{};
-    if (::stat(QFile::encodeName(path).constData(), &info) != 0 || !S_ISDIR(info.st_mode)) {
+    const std::string encoded = path.toStdString();
+    if (::stat(encoded.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) {
         return std::nullopt;
     }
     return DirectoryStat{info.st_dev, info.st_ino, info.st_mode};
@@ -68,27 +69,37 @@ QString inspectStore(const StorageProbe &store, const QString &scratchParent, bo
         if (openedFeatures != nullptr) *openedFeatures = FeatureStore::closed();
         return store.directoryError;
     }
-    const QFileInfo file(store.path);
-    QFileInfo parent(file.absolutePath());
-    while (!parent.exists() && parent.absoluteFilePath() != parent.absolutePath()) {
-        parent.setFile(parent.absolutePath());
+    std::error_code ec;
+    const std::filesystem::path filePath = std::filesystem::absolute(std::filesystem::path(store.path.toStdString()), ec).lexically_normal();
+    std::filesystem::path parentPath = filePath.parent_path();
+    while (!parentPath.empty() && !std::filesystem::exists(parentPath, ec) && parentPath != parentPath.parent_path()) {
+        parentPath = parentPath.parent_path();
     }
-    if (!parent.isDir() || !parent.isExecutable() || (store.writable && !parent.isWritable())) {
+    struct stat parentSt{};
+    const bool parentOk = ::stat(parentPath.c_str(), &parentSt) == 0 && S_ISDIR(parentSt.st_mode)
+        && ::access(parentPath.c_str(), X_OK) == 0 && (!store.writable || ::access(parentPath.c_str(), W_OK) == 0);
+    if (!parentOk) {
         if (openedFeatures != nullptr) *openedFeatures = FeatureStore::closed();
         return QStringLiteral("The storage directory is unavailable or not writable");
     }
-    if (!file.exists() && !file.isSymLink()) {
+    struct stat linkSt{};
+    const bool hasLstat = (::lstat(filePath.c_str(), &linkSt) == 0);
+    struct stat targetSt{};
+    const bool exists = (::stat(filePath.c_str(), &targetSt) == 0);
+    if (!exists && !(hasLstat && S_ISLNK(linkSt.st_mode))) {
         if (openedFeatures != nullptr) *openedFeatures = FeatureStore::closed();
         if (store.owner) {
-            for (const auto &suffix : {QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")}) {
-                const QFileInfo companion(store.path + suffix);
-                if (companion.exists() || companion.isSymLink())
+            for (const auto *suffix : {"-wal", "-shm", "-journal"}) {
+                const std::string comp = store.path.toStdString() + suffix;
+                struct stat compSt{};
+                if (::stat(comp.c_str(), &compSt) == 0 || (::lstat(comp.c_str(), &compSt) == 0 && S_ISLNK(compSt.st_mode)))
                     return QStringLiteral("A SQLite companion exists without its main database");
             }
         }
         return {};
     }
-    if (!file.isFile() || !file.isReadable() || (store.writable && !file.isWritable())) {
+    if (!exists || !S_ISREG(targetSt.st_mode) || ::access(filePath.c_str(), R_OK) != 0
+        || (store.writable && ::access(filePath.c_str(), W_OK) != 0)) {
         if (openedFeatures != nullptr) *openedFeatures = FeatureStore::closed();
         return QStringLiteral("The database is not a readable, writable regular file");
     }
@@ -195,7 +206,11 @@ Failure::Failure(Report value)
 
 [[noreturn]] void fail(const QString &store, const QString &path, const QString &error)
 {
-    throw Failure(Report{{Issue{store, QFileInfo(path).absoluteFilePath(), error, true}}, QStringLiteral("initialize")});
+    std::error_code ec;
+    std::string abs = path.isEmpty() ? std::string{}
+        : std::filesystem::absolute(std::filesystem::path(path.toStdString()), ec).lexically_normal().string();
+    while (abs.size() > 1 && abs.back() == '/') abs.pop_back();
+    throw Failure(Report{{Issue{store, QString::fromStdString(abs), error, true}}, QStringLiteral("initialize")});
 }
 
 Report inspect(const StoreGeneration &generation, bool legacyStores,

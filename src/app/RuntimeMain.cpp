@@ -15,15 +15,14 @@
 #include "runtime/RuntimeHost.h"
 #include "scanner/TagReader.h"
 
-#include <QCommandLineParser>
 #include <QCoreApplication>
 #include <QDebug>
-#include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLoggingCategory>
 #include <QTextStream>
 #include <QThread>
+#include "native/Fs.h"
 #include "native/ThreadPool.h"
 #include <QThreadPool>
 #include <QTimer>
@@ -36,6 +35,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <fcntl.h>
+#include <string_view>
 #include <unistd.h>
 
 namespace {
@@ -79,9 +79,9 @@ void configureLogging(bool verbose)
 
 StartupTiming::Clock::time_point processStart(StartupTiming::Clock::time_point mainEntry)
 {
-    QFile stat(QStringLiteral("/proc/self/stat"));
-    if (!stat.open(QIODevice::ReadOnly)) return {};
-    const auto record = stat.readAll();
+    const auto text = muzaiten::native::readFileText("/proc/self/stat");
+    if (!text) return {};
+    const QByteArray record(text->data(), static_cast<qsizetype>(text->size()));
     const auto fields = record.mid(record.lastIndexOf(')') + 2).split(' ');
     bool ok = false;
     const auto ticks = fields.value(19).toLongLong(&ok);
@@ -92,6 +92,28 @@ StartupTiming::Clock::time_point processStart(StartupTiming::Clock::time_point m
     const auto age = seconds(boot.tv_sec) + nanoseconds(boot.tv_nsec)
         - seconds(ticks / hz) - nanoseconds((ticks % hz) * 1'000'000'000 / hz);
     return std::min(mainEntry, now - age);
+}
+
+void printRuntimeHelp(const char *programName)
+{
+    std::printf("Usage: %s [options]\n"
+                "Standalone headless Muzaiten audio and library runtime\n\n"
+                "Options:\n"
+                "  -h, --help         Displays help on commandline options.\n"
+                "  -v, --version      Displays version information.\n"
+                "  --verbose          Enable verbose debug logging.\n"
+                "  --debug-telemetry  Enable opt-in Tier A artwork provenance JSONL telemetry.\n"
+                "  --check-storage    Inspect storage paths and formats as JSON, without starting services.\n"
+                "  --startup-probe    Measure runtime startup, print JSON phases, and exit after readiness.\n"
+                "  --json             Print probe output as JSON.\n",
+                programName != nullptr ? programName : "muzaiten-runtime");
+    for (const auto &spec : ProfileArguments::sharedOptions) {
+        if (spec.takesValue) {
+            std::printf("  %.*s <path>  %s\n", static_cast<int>(spec.name.size()), spec.name.data(), spec.description);
+        } else {
+            std::printf("  %.*s         %s\n", static_cast<int>(spec.name.size()), spec.name.data(), spec.description);
+        }
+    }
 }
 
 bool enableTrace()
@@ -156,44 +178,45 @@ int runMuzaitenRuntime(int argc, char *argv[])
     qRegisterMetaType<Track>("Track");
     qRegisterMetaType<QVector<Track>>("QVector<Track>");
 
-    QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("Standalone headless Muzaiten audio and library runtime"));
-    parser.addHelpOption();
-    parser.addVersionOption();
-    const QCommandLineOption verboseOption(QStringLiteral("verbose"), QStringLiteral("Enable verbose debug logging."));
-    const QCommandLineOption debugTelemetryOption(
-        QStringLiteral("debug-telemetry"),
-        QStringLiteral("Enable opt-in Tier A artwork provenance JSONL telemetry."));
-    const QCommandLineOption checkStorageOption(
-        QStringLiteral("check-storage"),
-        QStringLiteral("Inspect storage paths and formats as JSON, without starting services."));
-    const QCommandLineOption startupProbeOption(
-        QStringLiteral("startup-probe"),
-        QStringLiteral("Measure runtime startup, print JSON phases, and exit after readiness."));
-    const QCommandLineOption jsonOption(QStringLiteral("json"), QStringLiteral("Print probe output as JSON."));
-    parser.addOption(verboseOption);
-    parser.addOption(debugTelemetryOption);
-    parser.addOption(checkStorageOption);
-    parser.addOption(startupProbeOption);
-    parser.addOption(jsonOption);
-    for (const auto &spec : ProfileArguments::sharedOptions) {
-        QCommandLineOption option(
-            QString::fromLatin1(spec.name.data() + 2),
-            QString::fromLatin1(spec.description),
-            spec.takesValue ? QStringLiteral("path") : QString());
-        parser.addOption(option);
+    bool optVerbose = false;
+    bool optDebugTelemetry = false;
+    bool optCheckStorage = false;
+    bool optStartupProbe = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "-h" || arg == "--help" || arg == "--help-all") {
+            printRuntimeHelp(argv[0]);
+            return 0;
+        }
+        if (arg == "-v" || arg == "--version") {
+            std::printf("muzaiten-runtime %s\n", muzaiten::buildVersion);
+            return 0;
+        }
+        if (arg == "--verbose") {
+            optVerbose = true;
+        } else if (arg == "--debug-telemetry") {
+            optDebugTelemetry = true;
+        } else if (arg == "--check-storage") {
+            optCheckStorage = true;
+        } else if (arg == "--startup-probe") {
+            optStartupProbe = true;
+        } else if (arg == "--json") {
+            // Accepted for compatibility with startup-probe callers.
+        } else if (arg.starts_with('-')) {
+            std::fprintf(stderr, "Unknown option '%.*s'.\n", static_cast<int>(arg.size()), arg.data());
+            return 1;
+        }
     }
-    parser.process(app);
 
-    const bool verbose = parser.isSet(verboseOption) || qEnvironmentVariableIsSet("MUZAITEN_VERBOSE");
+    const bool verbose = optVerbose || qEnvironmentVariableIsSet("MUZAITEN_VERBOSE");
     configureLogging(verbose);
     app.setProperty("muzaiten.verbose", verbose);
-    if (parser.isSet(debugTelemetryOption)) {
+    if (optDebugTelemetry) {
         app.setProperty("muzaiten.debugTelemetry", true);
     }
 
-    const bool checkStorage = parser.isSet(checkStorageOption);
-    const bool startupProbe = parser.isSet(startupProbeOption);
+    const bool checkStorage = optCheckStorage;
+    const bool startupProbe = optStartupProbe;
     StartupTiming::mark("application_constructed");
 
     int exitCode = 0;

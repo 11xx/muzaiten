@@ -15,31 +15,28 @@
 #include "ipc/IpcSocket.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TypeId.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
 #include "runtime/LocalCatalogue.h"
 #include "scanner/TagReader.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 
-#include <QDateTime>
-#include <QDir>
 #include <QEventLoop>
-#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLockFile>
-#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSet>
-#include <QTemporaryFile>
-#include <QUrl>
-#include <QTimeZone>
-#include <QUuid>
 #include <QVariant>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <ctime>
 #include <fcntl.h>
+#include <filesystem>
 #include <linux/openat2.h>
 #include <limits>
 #include <map>
@@ -164,28 +161,80 @@ std::string unavailable(std::string_view original)
     return "unavailable:" + hex(valueDigest(text(original)));
 }
 
+std::optional<std::string> parseCanonicalUuid(std::string_view input)
+{
+    if (input.size() >= 2 && input.front() == '{' && input.back() == '}') {
+        input = input.substr(1, input.size() - 2);
+    }
+    std::string hex;
+    hex.reserve(32);
+    if (input.size() == 36) {
+        for (size_t i = 0; i < 36; ++i) {
+            const char c = input[i];
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (c != '-') return std::nullopt;
+                continue;
+            }
+            if (c >= '0' && c <= '9') hex.push_back(c);
+            else if (c >= 'a' && c <= 'f') hex.push_back(c);
+            else if (c >= 'A' && c <= 'F') hex.push_back(static_cast<char>(c - 'A' + 'a'));
+            else return std::nullopt;
+        }
+    } else if (input.size() == 32) {
+        for (char c : input) {
+            if (c >= '0' && c <= '9') hex.push_back(c);
+            else if (c >= 'a' && c <= 'f') hex.push_back(c);
+            else if (c >= 'A' && c <= 'F') hex.push_back(static_cast<char>(c - 'A' + 'a'));
+            else return std::nullopt;
+        }
+    } else {
+        return std::nullopt;
+    }
+    if (hex.find_first_not_of('0') == std::string::npos) return std::nullopt;
+    return hex.substr(0, 8) + "-" + hex.substr(8, 4) + "-" + hex.substr(12, 4)
+        + "-" + hex.substr(16, 4) + "-" + hex.substr(20, 12);
+}
+
+bool isHex64CaseInsensitive(const QString &value)
+{
+    if (value.size() != 64) return false;
+    for (const QChar c : value) {
+        const ushort u = c.unicode();
+        if (!((u >= '0' && u <= '9') || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F'))) return false;
+    }
+    return true;
+}
+
 std::string localPath(std::string_view value)
 {
     const auto raw = QByteArray(value.data(), static_cast<qsizetype>(value.size()));
     auto path = QString::fromUtf8(raw);
     if (path.toUtf8() != raw || path.contains(QChar(u'\0'))) return {};
     if (path.startsWith(QLatin1String("file:"), Qt::CaseInsensitive)) {
-        const auto url = QUrl::fromEncoded(raw, QUrl::StrictMode);
-        if (!url.isValid() || !url.isLocalFile() || url.hasFragment() || url.hasQuery() ||
-            (!url.host().isEmpty() && url.host() != QLatin1String("localhost")))
-            return {};
-        auto local = url;
-        local.setHost(QString());
-        path = local.toLocalFile();
+        std::string urlStr(value);
+        // Accept file://localhost/... as equivalent to file:///...
+        if (urlStr.size() >= 17) {
+            auto lowerPrefix = urlStr.substr(0, 17);
+            for (char &c : lowerPrefix) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            if (lowerPrefix == "file://localhost/") {
+                urlStr = "file://" + urlStr.substr(16);
+            }
+        }
+        const auto decoded = muzaiten::native::localPathFromFileUrl(urlStr);
+        if (!decoded) return {};
+        path = QString::fromUtf8(decoded->data(), static_cast<qsizetype>(decoded->size()));
     }
     if (!path.startsWith(u'/') || path.startsWith(QLatin1String("//")) || path.contains(QChar(u'\0'))) return {};
-    return QDir::cleanPath(path).toStdString();
+    std::string cleaned = std::filesystem::path(path.toStdString()).lexically_normal().string();
+    while (cleaned.size() > 1 && cleaned.back() == '/') cleaned.pop_back();
+    return cleaned;
 }
 
 std::string locator(std::string_view path)
 {
-    return QUrl::fromLocalFile(QString::fromUtf8(path.data(), static_cast<qsizetype>(path.size())))
-        .toEncoded().toStdString();
+    return muzaiten::native::fileUrlFromLocalPath(path);
 }
 
 QJsonObject jsonObject(std::string_view bytes)
@@ -236,10 +285,43 @@ RowId milliseconds(RowId seconds)
 
 RowId sqliteTime(std::string_view timestamp)
 {
-    auto time = QDateTime::fromString(QString::fromUtf8(timestamp.data(), timestamp.size()),
-        QStringLiteral("yyyy-MM-dd HH:mm:ss"));
-    if (!time.isValid()) fail(CoreErrorCode::Rejected, "Invalid legacy SQLite timestamp");
-    return time.date().startOfDay(QTimeZone::utc()).toMSecsSinceEpoch() + QTime(0, 0).msecsTo(time.time());
+    if (timestamp.size() != 19 || timestamp[4] != '-' || timestamp[7] != '-'
+        || timestamp[10] != ' ' || timestamp[13] != ':' || timestamp[16] != ':') {
+        fail(CoreErrorCode::Rejected, "Invalid legacy SQLite timestamp");
+    }
+    const auto parseDigits = [&](size_t pos, size_t len) -> int {
+        int val = 0;
+        for (size_t i = 0; i < len; ++i) {
+            const char c = timestamp[pos + i];
+            if (c < '0' || c > '9') fail(CoreErrorCode::Rejected, "Invalid legacy SQLite timestamp");
+            val = val * 10 + (c - '0');
+        }
+        return val;
+    };
+    const int year = parseDigits(0, 4);
+    const int month = parseDigits(5, 2);
+    const int day = parseDigits(8, 2);
+    const int hour = parseDigits(11, 2);
+    const int minute = parseDigits(14, 2);
+    const int second = parseDigits(17, 2);
+    if (month < 1 || month > 12 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+        fail(CoreErrorCode::Rejected, "Invalid legacy SQLite timestamp");
+    }
+    static constexpr int kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    const int maxDay = kDaysInMonth[month - 1] + (month == 2 && leap ? 1 : 0);
+    if (day < 1 || day > maxDay) {
+        fail(CoreErrorCode::Rejected, "Invalid legacy SQLite timestamp");
+    }
+    struct tm t{};
+    t.tm_year = year - 1900;
+    t.tm_mon = month - 1;
+    t.tm_mday = day;
+    t.tm_hour = hour;
+    t.tm_min = minute;
+    t.tm_sec = second;
+    const std::time_t secs = ::timegm(&t);
+    return static_cast<RowId>(secs) * 1000;
 }
 
 void verifyClosure(const Database &db, const PortableStop &stop)
@@ -350,20 +432,22 @@ private:
     static Database open(const std::filesystem::path &root, const std::filesystem::path &scratch)
     {
         const auto file = root / ".legacy-lineage.sqlite";
-        const QString name = QFile::decodeName(file.c_str());
-        const auto scope = StorePaths::resolvedPath(QFile::decodeName(root.c_str()));
+        const QString name = QString::fromStdString(file.string());
+        const auto scope = StorePaths::resolvedPath(QString::fromStdString(root.string()));
         StorePaths::checkDatabase(name, scope, true);
         for (const auto *suffix : {"", "-journal", "-wal", "-shm"}) {
             const auto info = StorePaths::privateFile(file.native() + suffix);
             if (info && (info->st_mode & 077)) fail(CoreErrorCode::UnsafePath, "Legacy lineage files must be private");
         }
-        if (!QFile::exists(name)) {
+        std::error_code existsEc;
+        if (!std::filesystem::exists(file, existsEc)) {
             const auto pending = scratch / "lineage.sqlite";
-            QFile fresh(QFile::decodeName(pending.c_str()));
-            if (!fresh.open(QIODevice::WriteOnly | QIODevice::NewOnly,
-                    QFileDevice::ReadOwner | QFileDevice::WriteOwner))
+            const int freshFd = ::open(pending.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (freshFd < 0 || ::fchmod(freshFd, 0600) != 0) {
+                if (freshFd >= 0) ::close(freshFd);
                 fail(CoreErrorCode::UnsafePath, "Cannot create private legacy lineage registry");
-            fresh.close();
+            }
+            ::close(freshFd);
             {
                 Database initial(pending, true);
                 initial.exec(R"(PRAGMA page_size=4096; PRAGMA journal_mode=DELETE;
@@ -383,7 +467,7 @@ private:
 Database readLineage(const LegacyPreparation &request)
 {
     const auto file = request.workspace / ".legacy-lineage.sqlite";
-    StorePaths::checkDatabase(QFile::decodeName(file.c_str()), request.workspace, true);
+    StorePaths::checkDatabase(QString::fromStdString(file.string()), request.workspace, true);
     const auto info = StorePaths::privateFile(file);
     if (!info || (info->st_mode & 077))
         fail(CoreErrorCode::WrongOwner, "The private lineage registry is unavailable");
@@ -555,10 +639,12 @@ LegacyPreparedRecords Converter::run()
     listener = id("listener", "legacy-owner");
     const auto generation = id("generation", request.sourceDigest);
     const auto scratch = StorePaths::absolute(source.path(Store::Library)).parent_path() / "conversion.sqlite";
-    QFile stageFile(QFile::decodeName(scratch.c_str()));
-    if (!stageFile.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner))
+    const int stageFd = ::open(scratch.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (stageFd < 0 || ::fchmod(stageFd, 0600) != 0) {
+        if (stageFd >= 0) ::close(stageFd);
         fail(CoreErrorCode::UnsafePath, "Cannot create the private conversion stage");
-    stageFile.close();
+    }
+    ::close(stageFd);
     auto stage = std::make_unique<PortableStage>([&](RecordVisitor &sink) {
         visitor = &sink;
         sink.begin(Carrier::Mlb);
@@ -620,9 +706,8 @@ void Converter::trackRows()
         if (!rows.text(7).empty()) {
             const auto claimed = std::string(rows.text(7));
             evidence(recording, "org.muzaiten.stated-recording-key/1", text(claimed));
-            const auto uuid = QUuid(QString::fromStdString(claimed));
-            if (!uuid.isNull()) link(recording, "musicbrainz-recording:" +
-                uuid.toString(QUuid::WithoutBraces).toStdString(), "identified-by", "candidate");
+            if (const auto uuid = parseCanonicalUuid(claimed))
+                link(recording, "musicbrainz-recording:" + *uuid, "identified-by", "candidate");
         }
         auto columns = fields({{"path", text(path)}, {"missing", number(rows.integer(10))},
             {"rating_0_100", nullableNumber(rows, 8)}});
@@ -1261,7 +1346,7 @@ void Converter::deliveryRows()
 
 std::unique_ptr<Database> readPlaybackWitnesses(const std::filesystem::path &path)
 {
-    StorePaths::checkDatabase(QFile::decodeName(path.c_str()), path.parent_path(), true);
+    StorePaths::checkDatabase(QString::fromStdString(path.string()), path.parent_path(), true);
     const auto info = StorePaths::privateFile(path);
     if (!info) return {};
     if (info->st_mode & 077) fail(CoreErrorCode::UnsafePath, "Playback witness database must be private");
@@ -1579,7 +1664,7 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
 {
     const auto state = StorePaths::absolute(runtime.state);
     const auto target = state / playbackWitnessName;
-    StorePaths::checkDatabase(QFile::decodeName(target.c_str()), state, true);
+    StorePaths::checkDatabase(QString::fromStdString(target.string()), state, true);
 
     const int parent = ::open(state.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (parent < 0) fail(CoreErrorCode::Storage, "Cannot open legacy playback witness directory");
@@ -1605,7 +1690,7 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
         fail(CoreErrorCode::StaleRevision, "Playback witnesses require the exact adopted legacy cut");
 
     const auto registryPath = request.workspace / ".legacy-lineage.sqlite";
-    StorePaths::checkDatabase(QFile::decodeName(registryPath.c_str()), request.workspace, true);
+    StorePaths::checkDatabase(QString::fromStdString(registryPath.string()), request.workspace, true);
     const Database registry(registryPath, false);
     if (pragma(registry, "PRAGMA application_id") != 1297763394 ||
         !Query(registry, "SELECT 1 FROM legacy_source WHERE identity=?1", request.sourceIdentity).next() ||
@@ -1614,7 +1699,7 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
         fail(CoreErrorCode::WrongOwner, "Playback assignments do not belong to the adopted legacy cut");
 
     const auto staged = state / playbackWitnessStageName;
-    StorePaths::checkDatabase(QFile::decodeName(staged.c_str()), state, true);
+    StorePaths::checkDatabase(QString::fromStdString(staged.string()), state, true);
 
     const std::string stageBase(playbackWitnessStageName);
     const std::array<std::string, 4> stageFiles{
@@ -1791,8 +1876,8 @@ void PlaybackWitnesses::ensureOpened()
     const auto anchor = StoreGeneration::legacyAdoptionAnchor(profile,
         QString::fromStdString(m_path.generationId().text()));
     if (anchor.isEmpty()) return;
-    const auto state = StorePaths::absolute(QDir(profile.data).filePath(
-        QStringLiteral("generations/") + anchor + QStringLiteral("/bridge-runtime/state")));
+    const auto state = StorePaths::absolute(QString::fromStdString(
+        (std::filesystem::path(profile.data.toStdString()) / "generations" / anchor.toStdString() / "bridge-runtime" / "state").string()));
     m_witnesses = readPlaybackWitnesses(state / playbackWitnessName);
     if (m_witnesses) {
         validatePlaybackWitnessSchema(*m_witnesses);
@@ -1922,9 +2007,9 @@ std::optional<std::vector<std::string>> relinkRoots(const StoreGeneration &gener
 
     // A checkpointed WAL database may have no sidecars. Immutable mode reads
     // its main file without opening a WAL, and the stamps fence this read.
-    const auto uri = QUrl::fromLocalFile(library).toEncoded() + "?immutable=1";
+    const std::string uri = muzaiten::native::fileUrlFromLocalPath(library.toStdString()) + "?immutable=1";
     sqlite3 *raw = nullptr;
-    const int opened = sqlite3_open_v2(uri.constData(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW, nullptr);
+    const int opened = sqlite3_open_v2(uri.c_str(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW, nullptr);
     const std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> config(raw, sqlite3_close_v2);
     if (opened != SQLITE_OK ||
         sqlite3_db_config(config.get(), SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK ||
@@ -2093,10 +2178,21 @@ void publishRelinks(const std::filesystem::path &state, const RelinkPreview &pre
     const auto target = state / playbackWitnessName;
     const auto existing = readPlaybackWitnesses(target);
     if (existing) validatePlaybackWitnesses(*existing);
-    QTemporaryFile stage(QFile::decodeName((state / "relink-stage.XXXXXX").c_str()));
-    if (!stage.open() || !stage.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))
+    std::string stageTemplate = (state / "relink-stage.XXXXXX").string();
+    const int stageFd = ::mkostemp(stageTemplate.data(), O_CLOEXEC);
+    if (stageFd < 0 || ::fchmod(stageFd, 0600) != 0) {
+        if (stageFd >= 0) {
+            ::close(stageFd);
+            ::unlink(stageTemplate.c_str());
+        }
         fail(CoreErrorCode::Storage, "Cannot stage reviewed playback witnesses");
-    const auto staged = StorePaths::absolute(stage.fileName());
+    }
+    bool keepStaged = false;
+    const auto cleanupStage = qScopeGuard([&] {
+        ::close(stageFd);
+        if (!keepStaged) ::unlink(stageTemplate.c_str());
+    });
+    const std::filesystem::path staged(stageTemplate);
     {
         const Database output(staged, true);
         if (existing) {
@@ -2110,7 +2206,8 @@ void publishRelinks(const std::filesystem::path &state, const RelinkPreview &pre
         output.exec(("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408; "
                      "CREATE TABLE IF NOT EXISTS " + std::string(reviewedWitnessTableBody)).c_str());
         Transaction transaction(output);
-        const auto reviewedAt = QDateTime::currentSecsSinceEpoch();
+        const auto reviewedAt = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
         const auto digest = preview.digest.toStdString();
         for (const auto &candidate : preview.candidates) {
             checkCancelled(stopped);
@@ -2126,7 +2223,7 @@ void publishRelinks(const std::filesystem::path &state, const RelinkPreview &pre
         }
         transaction.commit();
     }
-    if (::fsync(stage.handle()) != 0) fail(CoreErrorCode::Storage, "Cannot sync staged playback witnesses");
+    if (::fsync(stageFd) != 0) fail(CoreErrorCode::Storage, "Cannot sync staged playback witnesses");
     for (const auto &candidate : preview.candidates)
         if (directMediaWitness(candidate.path) != candidate.witness) staleRelink();
     checkCancelled(stopped);
@@ -2137,7 +2234,7 @@ void publishRelinks(const std::filesystem::path &state, const RelinkPreview &pre
     const bool synced = published && ::fsync(parent) == 0;
     ::close(parent);
     if (!published) fail(CoreErrorCode::Storage, "Cannot publish reviewed playback witnesses");
-    stage.setAutoRemove(false);
+    keepStaged = true;
     if (!synced) fail(CoreErrorCode::Storage, "Reviewed playback witnesses were published but the directory could not be synced");
 }
 
@@ -2153,14 +2250,13 @@ CoreResult<QJsonObject> confirmLegacyRelink(const StoreGeneration &generation, c
     bool includeDiffering, const std::function<bool()> &stopped)
 {
     return storeResult([&] {
-        const QRegularExpression sha(QStringLiteral("\\A[0-9a-fA-F]{64}\\z"));
-        if (!sha.match(digest).hasMatch()) fail(CoreErrorCode::Rejected, "Enter the 64-digit review digest from relink-preview");
+        if (!isHex64CaseInsensitive(digest)) fail(CoreErrorCode::Rejected, "Enter the 64-digit review digest from relink-preview");
         relinkCore(generation);
         const auto lockPath = IpcSocket::lockPath(generation.profile().state);
         StorePaths::privateFile(StorePaths::absolute(lockPath));
-        QLockFile lock(lockPath);
-        lock.setStaleLockTime(0);
-        if (!lock.tryLock(0)) fail(CoreErrorCode::Busy, "Muzaiten or an offline owner holds the profile lock");
+        muzaiten::native::LockFile lock(std::filesystem::path(lockPath.toStdString()));
+        lock.setStaleLockTimeMs(0);
+        if (!lock.tryLock()) fail(CoreErrorCode::Busy, "Muzaiten or an offline owner holds the profile lock");
 
         const auto state = StorePaths::absolute(generation.runtimeProfile().state);
         if (const auto existing = readPlaybackWitnesses(state / playbackWitnessName))
@@ -2192,8 +2288,8 @@ CoreResult<LegacyIdentityReconciliationPlan> planLegacyIdentityReconciliation(
         const auto anchor = StoreGeneration::legacyAdoptionAnchor(profile,
             QString::fromStdString(corePath.generationId().text()));
         if (anchor.isEmpty()) return plan;
-        const auto state = StorePaths::absolute(QDir(profile.data).filePath(
-            QStringLiteral("generations/") + anchor + QStringLiteral("/bridge-runtime/state")));
+        const auto state = StorePaths::absolute(QString::fromStdString(
+            (std::filesystem::path(profile.data.toStdString()) / "generations" / anchor.toStdString() / "bridge-runtime" / "state").string()));
         const auto witnesses = readPlaybackWitnesses(state / playbackWitnessName);
         if (!witnesses) return plan;
         validatePlaybackWitnessSchema(*witnesses);
@@ -2204,7 +2300,8 @@ CoreResult<LegacyIdentityReconciliationPlan> planLegacyIdentityReconciliation(
         auto core = checkedResult(CoreStore::open(corePath));
         const auto installation = checkedResult(core.installation());
         plan.frontier = installation.frontier;
-        plan.at = std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch());
+        plan.at = std::max<qint64>(0, std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
 
         std::set<std::pair<std::string, std::string>> seenWitnesses;
         std::set<std::pair<std::string, std::string>> plannedPairs;
@@ -2420,7 +2517,7 @@ CoreResult<LegacyIdentityReconciliationCounts> reconcileLegacyIdentities(
                     chunk.push_back(links[offset + i]);
                 offset += count;
                 CoreCommand command{
-                    QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                    muzaiten::native::randomUuidV4(),
                     ReconcileLegacyIdentities{enabledRoots, std::move(chunk), at},
                     expectedFrontier};
                 auto self = shared_from_this();
@@ -2466,7 +2563,7 @@ void stageDeliveryContinuity(const Capture &source, const LegacyPreparation &req
     const Database history(StorePaths::absolute(source.path(Store::History)), false);
     const Database runtime(StorePaths::absolute(runtimeLibrary), true);
     const auto registryPath = request.workspace / ".legacy-lineage.sqlite";
-    StorePaths::checkDatabase(QFile::decodeName(registryPath.c_str()), request.workspace, true);
+    StorePaths::checkDatabase(QString::fromStdString(registryPath.string()), request.workspace, true);
     const Database registry(registryPath, false);
     if (pragma(registry, "PRAGMA application_id") != 1297763394 ||
         !Query(registry, "SELECT 1 FROM legacy_source WHERE identity=?1", request.sourceIdentity).next())

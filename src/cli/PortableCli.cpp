@@ -8,21 +8,28 @@
 #include "musicdata/PortableInput.h"
 #include "native/Sockets.h"
 
-#include <QDir>
 #include <QEventLoop>
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 
 #include <cstdio>
+#include <filesystem>
 
 namespace {
 
 using namespace muzaiten::domain;
 using namespace muzaiten::musicdata;
 
-std::filesystem::path path(const QString &value) { return QFile::encodeName(value).constData(); }
+std::filesystem::path path(const QString &value) { return std::filesystem::path(value.toStdString()); }
+
+QString absoluteNormalized(const QString &value)
+{
+    if (value.isEmpty()) return {};
+    std::error_code ec;
+    std::string out = std::filesystem::absolute(std::filesystem::path(value.toStdString()), ec).lexically_normal().string();
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return QString::fromStdString(out);
+}
 
 int printResult(QJsonObject result, bool json)
 {
@@ -91,11 +98,12 @@ QJsonObject live(muzaiten::native::UnixClientSocket &socket, const HistoryPath &
         {QStringLiteral("ancestors"), qint64(input.ancestors.size())}};
     const auto reply = request(socket, "portable-prepare", args);
     if (reply.contains(QStringLiteral("error"))) return reply;
-    if (!reply.value(QStringLiteral("ok")).toBool() || !QDir::isAbsolutePath(reply.value(QStringLiteral("stage")).toString())
+    const QString stage = reply.value(QStringLiteral("stage")).toString();
+    if (!reply.value(QStringLiteral("ok")).toBool() || !stage.startsWith(QLatin1Char('/'))
         || reply.value(QStringLiteral("operation")).toString().isEmpty())
         return IpcSocket::portableError({CoreErrorCode::Storage, "Invalid portable transfer reservation"});
-    const QDir directory(reply.value(QStringLiteral("stage")).toString());
-    const auto target = [&](std::size_t index) { return path(directory.filePath(QString::number(index))); };
+    const std::filesystem::path directory(stage.toStdString());
+    const auto target = [&](std::size_t index) { return directory / std::to_string(index); };
     std::uint64_t remaining = PortableInputLimits{}.chainBytes;
     try {
         for (std::size_t i = 0; i < input.ancestors.size(); ++i)
@@ -134,9 +142,9 @@ int runPortableImport(QStringList arguments, bool json)
         return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
             "Select an isolated library to import portable data"}), json);
 
-    const QByteArray encodedSock = QFile::encodeName(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
+    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)).toStdString();
     muzaiten::native::UnixClientSocket socket;
-    if (socket.connect(std::string_view(encodedSock.constData(), static_cast<size_t>(encodedSock.size())), 2000))
+    if (socket.connect(encodedSock, 2000))
         return printResult(live(socket, *selected, input), json);
     if (socket.lastError() != muzaiten::native::SocketError::NotFound
         && socket.lastError() != muzaiten::native::SocketError::Refused)
@@ -172,7 +180,7 @@ int runPortableExport(QStringList arguments, bool json)
     if ((!playlist && !history && kind != QLatin1String("library")) || arguments.size() < (playlist || history ? 2 : 1))
         return usage();
     const auto selection = playlist || history ? arguments.takeFirst() : QString{};
-    const auto file = QFileInfo(arguments.takeFirst()).absoluteFilePath();
+    const auto file = absoluteNormalized(arguments.takeFirst());
     ExportPortable output{playlist ? Carrier::Mzt : history ? Carrier::Mhm : Carrier::Mlb,
         path(file), selection.toStdString(), {}, sharing, {}, includePersonal, includeUnclassified};
     QJsonArray histories;
@@ -188,9 +196,9 @@ int runPortableExport(QStringList arguments, bool json)
     const auto selected = generation.selectedHistory();
     if (!selected) return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
         "Select an isolated library to export portable data"}), json);
-    const QByteArray encodedSock = QFile::encodeName(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
+    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)).toStdString();
     muzaiten::native::UnixClientSocket socket;
-    if (socket.connect(std::string_view(encodedSock.constData(), static_cast<size_t>(encodedSock.size())), 2000)) {
+    if (socket.connect(encodedSock, 2000)) {
         const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
             {QStringLiteral("format"), playlist ? QStringLiteral("mzt") : history ? QStringLiteral("mhm") : QStringLiteral("mlb")},
             {QStringLiteral("file"), file}, {QStringLiteral("selection"), selection}, {QStringLiteral("histories"), histories},
@@ -243,9 +251,9 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
             "Usage: muzaiten matches RECORDING or muzaiten match accept|withdraw RECORDING OTHER BASIS"}), json);
 
     const bool withdraw = arguments.front() == QLatin1String("withdraw");
-    const QByteArray encodedSock = QFile::encodeName(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
+    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)).toStdString();
     muzaiten::native::UnixClientSocket socket;
-    if (socket.connect(std::string_view(encodedSock.constData(), static_cast<size_t>(encodedSock.size())), 2000)) {
+    if (socket.connect(encodedSock, 2000)) {
         const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
             {QStringLiteral("recording"), arguments[1]}, {QStringLiteral("other"), arguments[2]},
             {QStringLiteral("basis"), arguments[3]}, {QStringLiteral("withdraw"), withdraw}};

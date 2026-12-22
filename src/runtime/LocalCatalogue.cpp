@@ -5,10 +5,9 @@
 #include "domain/DomainCommands.h"
 #include "musicdata/TransformRecords.h"
 
-#include <QDateTime>
-
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
+#include "native/Crypto.h"
 #include "native/SqliteDb.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/ReaderRules.h"
@@ -18,14 +17,13 @@
 #include "scanner/TagReader.h"
 
 #include <QCache>
-#include <QCryptographicHash>
 #include <QDataStream>
-#include <QFileInfo>
 #include <QIODevice>
 #include <QSet>
 #include <QVarLengthArray>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <tuple>
 
 namespace LocalCatalogue {
@@ -170,7 +168,8 @@ PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatc
         if (!item.externalId.isEmpty()) meta.externalId = item.externalId.toStdString();
         meta.addedAt = std::max<qint64>(0, item.addedAt);
     }
-    meta.modifiedAt = QDateTime::currentSecsSinceEpoch();
+    meta.modifiedAt = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
     meta.clearCandidates = replaceMatch;
     if (replaceMatch) meta.clearExtensionOrigin = true;
     if (!item.localFile && !item.boundSourceId.startsWith(QLatin1String("file_"))) {
@@ -219,8 +218,8 @@ QString representablePath(std::string_view native)
     }
     if (pureAscii) return QString::fromLatin1(native.data(), static_cast<qsizetype>(native.size()));
     const QByteArray bytes = QByteArray::fromRawData(native.data(), static_cast<qsizetype>(native.size()));
-    const auto path = QFile::decodeName(bytes);
-    return QFile::encodeName(path) == bytes ? path : QString{};
+    const auto path = QString::fromUtf8(bytes);
+    return path.toUtf8() == bytes ? path : QString{};
 }
 
 std::optional<std::vector<std::string>> configuredLocalRoots(const Database &library, const QString &directory)
@@ -233,7 +232,7 @@ std::optional<std::vector<std::string>> configuredLocalRoots(const Database &lib
 
     std::vector<std::string> enabled;
     enabled.reserve(configured->size());
-    for (const auto &root : *configured) enabled.push_back(QFile::encodeName(root).toStdString());
+    for (const auto &root : *configured) enabled.push_back(root.toStdString());
     // A containing enabled root covers any nested enabled source.
     std::ranges::sort(enabled, {}, &std::string::size);
     std::vector<std::string> visible;
@@ -925,7 +924,9 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                         }
                     }
                     identity.albumKey = QStringLiteral("core-obs-album/")
-                        + QString::fromLatin1(QCryptographicHash::hash(obsCoordsBuf, QCryptographicHash::Sha256).toHex());
+                        + QString::fromStdString(muzaiten::native::sha256Hex(std::span<const uint8_t>(
+                            reinterpret_cast<const uint8_t *>(obsCoordsBuf.constData()),
+                            static_cast<size_t>(obsCoordsBuf.size()))));
                     nextObsTitle = observedTitle;
                     nextObsArtist = artistLabel;
                     nextObsAlbumKey = identity.albumKey;

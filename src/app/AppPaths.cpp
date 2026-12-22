@@ -1,19 +1,23 @@
 #include "app/AppPaths.h"
 
+#include "native/Fs.h"
+
 #include <QByteArray>
 #include <QCoreApplication>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
+#include <QHash>
 #include <QList>
-#include <QSettings>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <optional>
+#include <pwd.h>
+#include <string>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -26,6 +30,84 @@ namespace {
 constexpr auto kAppSubdir = "muzaiten";
 constexpr auto kConfigFileName = "muzaiten.conf";
 std::optional<Profile> processProfile;
+
+QString homeDirPath()
+{
+    if (const char *home = std::getenv("HOME"); home != nullptr && home[0] == '/') {
+        return QString::fromUtf8(home);
+    }
+    if (const passwd *pw = ::getpwuid(::getuid()); pw != nullptr && pw->pw_dir != nullptr && pw->pw_dir[0] == '/') {
+        return QString::fromUtf8(pw->pw_dir);
+    }
+    return {};
+}
+
+QString cleanAbsolutePath(const QString &dir)
+{
+    if (dir.isEmpty()) return {};
+    std::error_code ec;
+    std::string out = std::filesystem::absolute(std::filesystem::path(dir.toStdString()), ec).lexically_normal().string();
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return QString::fromStdString(out);
+}
+
+QString joinPath(const QString &dir, const QString &child)
+{
+    if (dir.isEmpty()) return child;
+    if (child.isEmpty()) return dir;
+    if (child.startsWith(QLatin1Char('/'))) return child;
+    return dir.endsWith(QLatin1Char('/')) ? (dir + child) : (dir + QLatin1Char('/') + child);
+}
+
+QHash<QString, QString> readIniFile(const QString &path)
+{
+    QHash<QString, QString> out;
+    std::ifstream in(path.toStdString());
+    if (!in.is_open()) return out;
+    QString section;
+    bool first = true;
+    for (std::string raw; std::getline(in, raw);) {
+        QString line = QString::fromUtf8(raw.data(), static_cast<qsizetype>(raw.size()));
+        if (first) {
+            first = false;
+            if (line.startsWith(QChar(0xFEFF))) line.remove(0, 1);
+        }
+        line = line.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#')) || line.startsWith(QLatin1Char(';'))) continue;
+        if (line.startsWith(QLatin1Char('['))) {
+            const qsizetype close = line.indexOf(QLatin1Char(']'));
+            if (close > 0) {
+                section = line.mid(1, close - 1).trimmed();
+                if (section.compare(QLatin1String("General"), Qt::CaseInsensitive) == 0) section.clear();
+            }
+            continue;
+        }
+        const qsizetype eq = line.indexOf(QLatin1Char('='));
+        if (eq <= 0) continue;
+        const QString key = line.left(eq).trimmed();
+        QString val = line.mid(eq + 1).trimmed();
+        if (val.size() >= 2 && val.front() == QLatin1Char('"') && val.back() == QLatin1Char('"')) {
+            QString unescaped;
+            unescaped.reserve(val.size() - 2);
+            for (qsizetype i = 1; i + 1 < val.size(); ++i) {
+                if (val.at(i) == QLatin1Char('\\') && i + 2 < val.size()) {
+                    ++i;
+                    const QChar esc = val.at(i);
+                    if (esc == QLatin1Char('n')) unescaped.append(QLatin1Char('\n'));
+                    else if (esc == QLatin1Char('t')) unescaped.append(QLatin1Char('\t'));
+                    else if (esc == QLatin1Char('r')) unescaped.append(QLatin1Char('\r'));
+                    else unescaped.append(esc);
+                } else {
+                    unescaped.append(val.at(i));
+                }
+            }
+            val = unescaped;
+        }
+        const QString fullKey = section.isEmpty() ? key : (section + QLatin1Char('/') + key);
+        out.insert(fullKey, val);
+    }
+    return out;
+}
 
 class Fd {
 public:
@@ -115,12 +197,12 @@ TargetPath resolveTargetPath(const QString &dir)
     if (dir.isEmpty()) {
         return result;
     }
-    const QString path = QDir::cleanPath(QDir(dir).absolutePath());
+    const QString path = cleanAbsolutePath(dir);
     if (path.isEmpty() || !path.startsWith(QLatin1Char('/'))) {
         return result;
     }
     result.cleanPath = path;
-    const QByteArray rawPath = QFile::encodeName(path);
+    const QByteArray rawPath = path.toUtf8();
     if (rawPath.isEmpty() || !rawPath.startsWith('/')) {
         return {};
     }
@@ -343,13 +425,14 @@ bool isManagedDirectory(const Profile &profile, const QString &cleanPath, const 
         return false;
     }
     if (!profile.root.isEmpty()) {
-        const QString cleanRoot = QDir::cleanPath(QDir(profile.root).absolutePath());
-        const QString expected = QDir::cleanPath(QDir(cleanRoot).filePath(QString::fromLatin1(category)));
+        const QString cleanRoot = cleanAbsolutePath(profile.root);
+        const QString expected = cleanAbsolutePath(joinPath(cleanRoot, QString::fromLatin1(category)));
         if (cleanPath == expected) {
             return true;
         }
     }
-    return QFileInfo(cleanPath).fileName() == QLatin1String(kAppSubdir);
+    const auto leaf = std::filesystem::path(cleanPath.toStdString()).filename().string();
+    return QString::fromStdString(leaf) == QLatin1String(kAppSubdir);
 }
 
 bool chmodPinnedPathFd(int fd, mode_t mode)
@@ -428,11 +511,11 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
     if (!create || dir.isEmpty()) {
         return dir;
     }
-    const QString path = QDir::cleanPath(QDir(dir).absolutePath());
+    const QString path = cleanAbsolutePath(dir);
     if (path.isEmpty() || !path.startsWith(QLatin1Char('/')) || path == QLatin1String("/")) {
         return dir;
     }
-    const QByteArray rawPath = QFile::encodeName(path);
+    const QByteArray rawPath = path.toUtf8();
     if (rawPath.isEmpty() || !rawPath.startsWith('/')) {
         return dir;
     }
@@ -666,10 +749,10 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
 QString expandUser(const QString &path)
 {
     if (path == QStringLiteral("~")) {
-        return QDir::homePath();
+        return homeDirPath();
     }
     if (path.startsWith(QStringLiteral("~/"))) {
-        return QDir::homePath() + path.mid(1);
+        return homeDirPath() + path.mid(1);
     }
     return path;
 }
@@ -681,19 +764,19 @@ QString combinedRoot()
     if (qApp != nullptr) {
         const QString cliRoot = qApp->property("muzaiten.stateRoot").toString().trimmed();
         if (!cliRoot.isEmpty()) {
-            return QDir(expandUser(cliRoot)).absolutePath();
+            return cleanAbsolutePath(expandUser(cliRoot));
         }
     }
     const QString envRoot = qEnvironmentVariable("MUZAITEN_STATE_ROOT").trimmed();
     if (!envRoot.isEmpty()) {
-        return QDir(expandUser(envRoot)).absolutePath();
+        return cleanAbsolutePath(expandUser(envRoot));
     }
     const bool dev = (qApp != nullptr && qApp->property("muzaiten.devState").toBool())
         || qEnvironmentVariableIsSet("MUZAITEN_DEV_STATE");
     if (dev) {
         // CWD-relative on purpose: the dev store is the same ./dev-state regardless
         // of which build directory the binary lives in.
-        return QDir(QStringLiteral("dev-state")).absolutePath();
+        return cleanAbsolutePath(QStringLiteral("dev-state"));
     }
     return {};
 }
@@ -708,21 +791,21 @@ ResolvedOverride overrideDir(const char *flagProperty, const char *envVar, const
     if (qApp != nullptr) {
         const QString flag = qApp->property(flagProperty).toString().trimmed();
         if (!flag.isEmpty()) {
-            return {QDir(expandUser(flag)).absolutePath(), true};
+            return {cleanAbsolutePath(expandUser(flag)), true};
         }
     }
     const QString fromEnv = qEnvironmentVariable(envVar).trimmed();
     if (!fromEnv.isEmpty()) {
-        return {QDir(expandUser(fromEnv)).absolutePath(), true};
+        return {cleanAbsolutePath(expandUser(fromEnv)), true};
     }
-    return {root.isEmpty() ? QString() : QDir(root).filePath(QString::fromLatin1(subdir)), false};
+    return {root.isEmpty() ? QString() : joinPath(root, QString::fromLatin1(subdir)), false};
 }
 
 QString xdgDir(const char *xdgVar, const char *xdgFallback)
 {
     const QString xdg = qEnvironmentVariable(xdgVar).trimmed();
-    const QString base = !xdg.isEmpty() ? xdg : QDir::homePath() + QString::fromLatin1(xdgFallback);
-    return QDir(base).filePath(QString::fromLatin1(kAppSubdir));
+    const QString base = !xdg.isEmpty() ? xdg : homeDirPath() + QString::fromLatin1(xdgFallback);
+    return joinPath(base, QString::fromLatin1(kAppSubdir));
 }
 
 ResolvedOverride configuredDataOverride(const QString &root)
@@ -739,26 +822,28 @@ ResolvedOverride configDirectory(const QString &root, const QString &fallback)
     return resolved;
 }
 
-QString settingPath(const QSettings *settings, const QString &key, const QString &fallback)
+QString settingPath(const QHash<QString, QString> *settings, const QString &key, const QString &fallback)
 {
-    const QString value = settings ? settings->value(key).toString().trimmed() : QString();
-    return value.isEmpty() ? fallback : QDir(expandUser(value)).absolutePath();
+    const QString value = settings ? settings->value(key).trimmed() : QString();
+    return value.isEmpty() ? fallback : cleanAbsolutePath(expandUser(value));
 }
 
 Profile withConfigDefaults(Profile profile, const Profile &defaults)
 {
-    const QString file = QDir(profile.config).filePath(QString::fromLatin1(kConfigFileName));
-    std::optional<QSettings> settings;
-    if ((profile.data.isEmpty() || profile.state.isEmpty() || profile.cache.isEmpty()) && QFileInfo::exists(file)) {
-        settings.emplace(file, QSettings::IniFormat);
+    const QString file = joinPath(profile.config, QString::fromLatin1(kConfigFileName));
+    std::optional<QHash<QString, QString>> settings;
+    std::error_code ec;
+    if ((profile.data.isEmpty() || profile.state.isEmpty() || profile.cache.isEmpty())
+        && std::filesystem::exists(std::filesystem::path(file.toStdString()), ec)) {
+        settings = readIniFile(file);
     }
     const auto fill = [&settings](QString &dir, bool &usesConfig, bool &isExplicit, const QString &fallback, const QString &key) {
         if (!dir.isEmpty()) return;
         usesConfig = true;
-        const QString configured = settings ? settings->value(key).toString().trimmed() : QString();
+        const QString configured = settings ? settings->value(key).trimmed() : QString();
         if (!configured.isEmpty()) {
             isExplicit = true;
-            dir = QDir(expandUser(configured)).absolutePath();
+            dir = cleanAbsolutePath(expandUser(configured));
         } else {
             isExplicit = false;
             dir = fallback;
@@ -824,8 +909,8 @@ QString requestedDataDir()
     const auto override = configuredDataOverride(root);
     if (!override.path.isEmpty()) return override.path;
     const auto defaults = xdgProfile();
-    const QString file = QDir(configDirectory(root, defaults.config).path).filePath(QString::fromLatin1(kConfigFileName));
-    const QSettings settings(file, QSettings::IniFormat);
+    const QString file = joinPath(configDirectory(root, defaults.config).path, QString::fromLatin1(kConfigFileName));
+    const auto settings = readIniFile(file);
     return settingPath(&settings, QStringLiteral("paths/data"), defaults.data);
 }
 
@@ -866,17 +951,19 @@ QString configDir()
 
 void writeDefaultConfigIfMissing(const Profile &profile)
 {
-    const QString path = QDir(configDir(profile, true)).filePath(QString::fromLatin1(kConfigFileName));
-    if (QFileInfo::exists(path)) {
+    const QString path = joinPath(configDir(profile, true), QString::fromLatin1(kConfigFileName));
+    std::error_code ec;
+    const std::filesystem::path fsPath(path.toStdString());
+    if (std::filesystem::exists(fsPath, ec)) {
         return;
     }
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+    std::ofstream file(fsPath);
+    if (!file.is_open()) {
         return;
     }
     // A fully-commented template: it has no effect until a user uncomments a key.
     // CLI flags and environment variables always override these values.
-    file.write(
+    file <<
         "# muzaiten configuration (INI). Values here are used only when the matching\n"
         "# CLI flag or environment variable is not set; flags and env vars win.\n"
         "\n"
@@ -886,8 +973,7 @@ void writeDefaultConfigIfMissing(const Profile &profile)
         "# UI preferences + session state (default: $XDG_STATE_HOME/muzaiten or ~/.local/state/muzaiten).\n"
         "#state = ~/.local/state/muzaiten\n"
         "# Artwork cache (default: $XDG_CACHE_HOME/muzaiten or ~/.cache/muzaiten).\n"
-        "#cache = ~/.cache/muzaiten\n");
-    file.close();
+        "#cache = ~/.cache/muzaiten\n";
 }
 
 } // namespace AppPaths

@@ -2,11 +2,7 @@
 
 namespace {
 
-using muzaiten::app_core_detail::assignExtensionIdentity;
-using muzaiten::app_core_detail::kAdventurousExploration;
-using muzaiten::app_core_detail::kDefaultRadioBatchSize;
-using muzaiten::app_core_detail::kDefaultRadioExploration;
-using muzaiten::app_core_detail::kDefaultRadioRefillThreshold;
+using namespace muzaiten::app_core_detail;
 
 std::optional<Database::TrackFlag> trackFlagFromName(const QString &flag)
 {
@@ -282,7 +278,7 @@ void AppCore::recordRadioPicks(const QVector<Track> &picks)
         return;
     }
 
-    const qint64 nowSecs = QDateTime::currentSecsSinceEpoch();
+    const qint64 nowSecs = nowEpochSecs();
     const QString sessionKind = m_radioSessionKind.isEmpty() ? QStringLiteral("anchorless") : m_radioSessionKind;
     const QByteArray weightsJson = TrackScorer::weightsToJson(m_radioSessionWeights);
     QVector<ListenHistoryStore::RadioPickEvent> events;
@@ -436,7 +432,7 @@ void AppCore::maybeRestoreRadioSession()
         : QStringLiteral("pinned");
     request.exploration = std::clamp(root.value(QStringLiteral("exploration")).toInt(kDefaultRadioExploration),
                                      0, 100);
-    request.nowSecs = QDateTime::currentSecsSinceEpoch();
+    request.nowSecs = nowEpochSecs();
     request.weights = radioScoringWeights();
     request.sessionDecay = radioSessionDecay();
     request.currentPath = m_player->currentTrack().path;
@@ -706,7 +702,7 @@ void AppCore::finishRadioShuffleSession(ShuffleRadioInputs inputs)
     m_radioSessionDecay = radioSessionDecay();
     replaceRadioSession(std::make_unique<RadioSession>(
         std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf), radioExploration(),
-        QDateTime::currentSecsSinceEpoch(), nullptr, m_radioSessionWeights, std::move(inputs.embeddings),
+        nowEpochSecs(), nullptr, m_radioSessionWeights, std::move(inputs.embeddings),
         m_radioSessionDecay));
     if (!inputs.groupPeers.isEmpty()) {
         m_radioGroupPeers = std::make_shared<const QHash<qint64, QStringList>>(std::move(inputs.groupPeers));
@@ -979,17 +975,22 @@ void AppCore::finishSeededRadioStart(SeededRadioInputs inputs)
         ? QStringLiteral("drift")
         : QStringLiteral("pinned");
     if (anchorMode == QLatin1String("pinned") && inputs.anchors.size() == 1) {
-        replaceRadioSession(std::make_unique<RadioSession>(
-            std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf),
-            inputs.anchors.first(), exploration, QDateTime::currentSecsSinceEpoch(), m_radioRng,
-            m_radioSessionWeights, std::move(inputs.embeddings), m_radioSessionDecay));
+        replaceRadioSession(m_radioSessionFactory.makeSeeded
+            ? m_radioSessionFactory.makeSeeded(
+                  std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf),
+                  inputs.anchors.first(), exploration, nowEpochSecs(),
+                  m_radioSessionWeights, std::move(inputs.embeddings), m_radioSessionDecay)
+            : std::make_unique<RadioSession>(
+                  std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf),
+                  inputs.anchors.first(), exploration, nowEpochSecs(), nullptr,
+                  m_radioSessionWeights, std::move(inputs.embeddings), m_radioSessionDecay));
     } else {
         const RadioSession::ContextMode contextMode = anchorMode == QLatin1String("drift")
             ? RadioSession::ContextMode::MovingContext
             : RadioSession::ContextMode::PermanentAnchor;
         replaceRadioSession(std::make_unique<RadioSession>(
             std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf),
-            std::move(inputs.anchors), contextMode, exploration, QDateTime::currentSecsSinceEpoch(), m_radioRng,
+            std::move(inputs.anchors), contextMode, exploration, nowEpochSecs(), nullptr,
             m_radioSessionWeights, std::move(inputs.embeddings), m_radioSessionDecay));
     }
     if (!inputs.groupPeers.isEmpty()) {
@@ -1073,12 +1074,12 @@ void AppCore::finishArtistRadioStart(const QString &artistName, ArtistRadioInput
         replaceRadioSession(std::make_unique<RadioSession>(
             std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf),
             QVector<TrackScorer::Candidate>{inputs.seedCandidate}, RadioSession::ContextMode::MovingContext,
-            exploration, QDateTime::currentSecsSinceEpoch(), m_radioRng, m_radioSessionWeights,
+            exploration, nowEpochSecs(), nullptr, m_radioSessionWeights,
             std::move(inputs.embeddings), m_radioSessionDecay));
     } else {
         replaceRadioSession(std::make_unique<RadioSession>(
             std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf), inputs.seedCandidate,
-            exploration, QDateTime::currentSecsSinceEpoch(), m_radioRng, m_radioSessionWeights,
+            exploration, nowEpochSecs(), nullptr, m_radioSessionWeights,
             std::move(inputs.embeddings), m_radioSessionDecay));
     }
     if (!inputs.groupPeers.isEmpty()) {
@@ -1150,8 +1151,8 @@ bool AppCore::startPoolRadio(const QString &mode, const TasteProfile *taste, con
     request.exploration = m_radioAdventurous ? kAdventurousExploration : persistedExploration;
     request.weights = radioScoringWeights();
     request.sessionDecay = radioSessionDecay();
-    request.nowSecs = QDateTime::currentSecsSinceEpoch();
-    request.rng = m_radioRng;
+    request.nowSecs = nowEpochSecs();
+    request.sessionFactory = m_radioSessionFactory;
 
     prepareRadioStart<PoolRadioStart>(
         [request](const RadioSources &sources) { return preparePoolRadio(sources, request); },
@@ -1372,7 +1373,7 @@ void AppCore::editContentGroupPin(qint64 groupId, const QString &path, QObject *
         reply(std::unexpected(CoreError{CoreErrorCode::Storage, "Selected analysis view is unavailable"}));
         return;
     }
-    EditRadioAnnotations edit{RadioAnnotation::ContentPin, QDateTime::currentMSecsSinceEpoch(), {}};
+    EditRadioAnnotations edit{RadioAnnotation::ContentPin, nowEpochMs(), {}};
     QSet<QString> seenFiles;
     bool matched = path.isEmpty();
     for (const auto &member : analysis->pathsInGroup(groupId)) {
@@ -1393,7 +1394,7 @@ void AppCore::editContentGroupPin(qint64 groupId, const QString &path, QObject *
         reply({});
         return;
     }
-    const auto commandId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const auto commandId = muzaiten::native::randomUuidV4();
     const auto submitted = m_catalogueOwner->submit(requester,
         muzaiten::domain::CoreCommand{commandId, std::move(edit), {}},
         [reply](CoreResult<CoreCommandOutcome> saved) {
@@ -1571,14 +1572,14 @@ bool AppCore::setTrackFlagForSong(const Track &track, const QString &flag, bool 
     if (recordingId.empty()) return false;
 
     const auto key = *parsed == Database::TrackFlag::NeverRadio ? RadioAnnotation::NeverRadio : RadioAnnotation::NoLearn;
-    EditRadioAnnotations edit{key, QDateTime::currentMSecsSinceEpoch(), {}};
+    EditRadioAnnotations edit{key, nowEpochMs(), {}};
     edit.values.emplace_back(std::move(recordingId), on);
 
     QEventLoop loop;
     bool committed = false;
     bool finished = false;
     QObject::connect(m_catalogueOwner, &QObject::destroyed, &loop, &QEventLoop::quit);
-    const auto command = CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(edit), {}};
+    const auto command = CoreCommand{muzaiten::native::randomUuidV4(), std::move(edit), {}};
     const auto sent = m_catalogueOwner->submit(&loop, command, [&](CoreResult<CoreCommandOutcome> outcome) {
         committed = outcome.has_value();
         finished = true;
@@ -1607,7 +1608,7 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
         using namespace muzaiten::domain;
         if (!m_catalogueOwner || m_shutdownStarted) return false;
         const auto key = *parsed == Database::TrackFlag::NeverRadio ? RadioAnnotation::NeverRadio : RadioAnnotation::NoLearn;
-        EditRadioAnnotations edit{key, QDateTime::currentMSecsSinceEpoch(), {}};
+        EditRadioAnnotations edit{key, nowEpochMs(), {}};
         if (paths.isEmpty()) {
             const auto core = CoreStore::open(m_selectedHistory->corePath());
             if (!core) return false;
@@ -1635,7 +1636,7 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
         bool committed = false;
         bool finished = false;
         QObject::connect(m_catalogueOwner, &QObject::destroyed, &loop, &QEventLoop::quit);
-        const auto command = CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(edit), {}};
+        const auto command = CoreCommand{muzaiten::native::randomUuidV4(), std::move(edit), {}};
         const auto sent = m_catalogueOwner->submit(&loop, command, [&](CoreResult<CoreCommandOutcome> outcome) {
             committed = outcome.has_value();
             finished = true;
@@ -1860,10 +1861,10 @@ void AppCore::submitFlagBatchChunk(std::shared_ptr<FlagBatchRun> run)
         return;
     }
     const std::size_t chunkEnd = std::min(run->values.size(), run->offset + CatalogueBatch::maxRecords);
-    EditRadioAnnotations edit{run->key, QDateTime::currentMSecsSinceEpoch(), {}};
+    EditRadioAnnotations edit{run->key, nowEpochMs(), {}};
     edit.values.assign(run->values.begin() + static_cast<std::ptrdiff_t>(run->offset),
                        run->values.begin() + static_cast<std::ptrdiff_t>(chunkEnd));
-    const auto command = CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(edit), {}};
+    const auto command = CoreCommand{muzaiten::native::randomUuidV4(), std::move(edit), {}};
     const auto sent = m_catalogueOwner->submit(this, command,
         [this, run, chunkEnd](CoreResult<CoreCommandOutcome> outcome) {
             if (!outcome.has_value()) {
@@ -1895,7 +1896,7 @@ int AppCore::forgetTrackBehaviorForSong(const QString &trackPath, bool includeIm
     if (paths.isEmpty()) return 0;
     if (m_selectedHistory) {
         const auto track = radioSources().trackForPath(trackPath);
-        const qint64 occurredAt = QDateTime::currentSecsSinceEpoch();
+        const qint64 occurredAt = nowEpochSecs();
         QJsonObject body{
             {QStringLiteral("occurred_at"), occurredAt},
             {QStringLiteral("paths"), QJsonArray::fromStringList(paths)},
@@ -2163,16 +2164,15 @@ bool AppCore::refreshRadioPicksBelow(int queueRow)
 Track AppCore::ipcPathTrack(const RadioSources &sources, const QString &input) const
 {
     if (input.isEmpty() || TrackJson::publicPath(input) != input || isExtensionMedia(input)) return {};
-    const QFileInfo info(input);
-    if (!info.isFile()) return {};
-    const auto path = info.absoluteFilePath();
+    if (!isRegularFile(input)) return {};
+    const auto path = absoluteFilePath(input);
     auto track = sources.trackForPath(path);
     if (m_selectedHistory) return track;
     if (track.path.isEmpty()) {
         track.path = path;
-        track.parentDir = info.absolutePath();
-        track.filename = info.fileName();
-        track.title = info.completeBaseName();
+        track.parentDir = parentDirPath(path);
+        track.filename = fileNameOf(path);
+        track.title = completeBaseNameOf(path);
     }
     return track;
 }
@@ -2210,7 +2210,7 @@ QVector<Track> AppCore::portableTracks(const QString &kind, const QString &id) c
     if (kind == QLatin1String("file") || kind == QLatin1String("recording")) {
         for (const auto &file : *files) {
             const auto &track = file.track;
-            if (!QFileInfo(track.path).isFile()) continue;
+            if (!isRegularFile(track.path)) continue;
             if (kind == QLatin1String("file") ? (track.localFile && track.localFile->id == id) : recordingMatch(track, id))
                 return {track};
         }
@@ -2230,7 +2230,7 @@ QVector<Track> AppCore::portableTracks(const QString &kind, const QString &id) c
             roots, [&](const LocalDirectoryFile &capture) {
                 const auto path = LocalCatalogue::representablePath(capture.path);
                 const auto file = files->constFind(path);
-                if (file != files->cend() && QFileInfo(path).isFile()) track = file->track;
+                if (file != files->cend() && isRegularFile(path)) track = file->track;
             }, {});
         if (!canonical || track.path.isEmpty()) return {};
         tracks.push_back(std::move(track));
@@ -3301,7 +3301,7 @@ void AppCore::requestLocalRecommendations(const Track &seed, quint64 request)
             auto inputs = prepareSeededRadio(sources, {seed.path});
             if (inputs.seedsMissing || inputs.anchors.isEmpty()) return QVector<Track>{};
             RadioSession session(std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf),
-                                 inputs.anchors.first(), exploration, QDateTime::currentSecsSinceEpoch(),
+                                 inputs.anchors.first(), exploration, nowEpochSecs(),
                                  nullptr, weights, std::move(inputs.embeddings), decay);
             session.notePlayed(sources.trackForPath(seed.path));
             auto blocked = excluded;

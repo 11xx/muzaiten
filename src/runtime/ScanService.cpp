@@ -6,12 +6,35 @@
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
 #include <algorithm>
-#include <QDir>
-#include <QFileInfo>
+#include <filesystem>
 #include <QJsonDocument>
 #include <QPointer>
 #include <QThread>
 #include <utility>
+
+namespace {
+QString cleanAbsolutePath(const QString &path)
+{
+    if (path.isEmpty()) return {};
+    std::error_code ec;
+    std::filesystem::path p(path.toUtf8().toStdString());
+    if (p.is_relative()) p = std::filesystem::absolute(p, ec);
+    std::string norm = p.lexically_normal().string();
+    while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+    return QString::fromUtf8(norm.data(), static_cast<qsizetype>(norm.size()));
+}
+
+QString absoluteParentPath(const QString &path)
+{
+    if (path.isEmpty()) return {};
+    std::error_code ec;
+    std::filesystem::path p(path.toUtf8().toStdString());
+    if (p.is_relative()) p = std::filesystem::absolute(p, ec);
+    std::string parent = p.lexically_normal().parent_path().string();
+    while (parent.size() > 1 && parent.back() == '/') parent.pop_back();
+    return QString::fromUtf8(parent.data(), static_cast<qsizetype>(parent.size()));
+}
+} // namespace
 
 ScanService::ScanService(std::unique_ptr<ScanStore> store, SettingsStore &settings, QObject *parent)
     : QObject(parent), m_store(std::move(store)), m_settings(settings)
@@ -100,11 +123,11 @@ void ScanService::scanSourceRoots(QVector<ScanRoot> roots, bool force)
     m_pendingRoots.clear();
     const auto covers = [](const QString &parent, const QString &path) {
         return path.startsWith(parent) && (path.size() == parent.size()
-            || parent.endsWith(QDir::separator()) || path.at(parent.size()) == QDir::separator());
+            || parent.endsWith(u'/') || path.at(parent.size()) == u'/');
     };
     for (auto &root : roots) {
         if (root.path.trimmed().isEmpty() || isExtensionMedia(root.path)) continue;
-        root.path = QDir::cleanPath(QFileInfo(root.path).absoluteFilePath());
+        root.path = cleanAbsolutePath(root.path);
         if (std::ranges::any_of(m_pendingRoots, [&](const ScanRoot &existing) { return covers(existing.path, root.path); }))
             continue;
         m_pendingRoots.removeIf([&](const ScanRoot &existing) { return covers(root.path, existing.path); });
@@ -136,7 +159,7 @@ void ScanService::scanDirectory(const QString &root, int rootId)
     if (m_stopping || m_scanThread) { emit notice(QStringLiteral("A scan is already running"), 5000); return; }
     if (root.trimmed().isEmpty()) { emit notice(QStringLiteral("Choose a source directory to scan"),5000); return; }
     if (isExtensionMedia(root)) { emit notice(QStringLiteral("Extension media cannot be scanned as a directory"),5000); return; }
-    const QString rootPath = QDir::cleanPath(QFileInfo(root).absoluteFilePath());
+    const QString rootPath = cleanAbsolutePath(root);
     m_incomplete.clear();
     m_rootUnavailable = false;
     m_scanError.clear(); m_fingerprintError.clear();
@@ -263,12 +286,12 @@ void ScanService::ensureDirectoryScanned(const QString &directory)
 {
     if (directory.isEmpty() || !m_local) return;
     m_priorityDirectory = m_store->ownsFilePlacements()
-        ? QDir::cleanPath(QFileInfo(directory).absoluteFilePath()) : directory;
+        ? cleanAbsolutePath(directory) : directory;
     pumpMetadataFill();
 }
 void ScanService::cancelQueuedPriority()
 {
-    if (m_priorityRequest.isNull()) return;
+    if (m_priorityRequest.isEmpty()) return;
     ScanOutcome outcome;
     outcome.background = true;
     outcome.canceled = true;
@@ -277,7 +300,7 @@ void ScanService::cancelQueuedPriority()
     emit finished(outcome);
 }
 
-void ScanService::requestPriorityMetadata(const QString &path, const QUuid &request)
+void ScanService::requestPriorityMetadata(const QString &path, const QString &request)
 {
     cancelQueuedPriority();
     m_priorityFile = path;
@@ -292,9 +315,9 @@ void ScanService::requestPriorityMetadata(const QString &path, const QUuid &requ
 
 void ScanService::pumpMetadataFill()
 {
-    if (!m_stopping && !m_fillThread && !m_priorityRequest.isNull()) {
+    if (!m_stopping && !m_fillThread && !m_priorityRequest.isEmpty()) {
         const QString path = std::exchange(m_priorityFile, {});
-        const QUuid request = std::exchange(m_priorityRequest, {});
+        const QString request = std::exchange(m_priorityRequest, {});
         startFill({path}, {}, request);
         return;
     }
@@ -360,9 +383,9 @@ void ScanService::discardPendingFill(std::function<void(bool ok, QString error)>
     }
 }
 
-void ScanService::startFill(const QStringList &paths, const QString &priorityDirectory, const QUuid &request)
+void ScanService::startFill(const QStringList &paths, const QString &priorityDirectory, const QString &request)
 {
-    if (m_stopping || m_fillThread || (m_scanThread && request.isNull())) return;
+    if (m_stopping || m_fillThread || (m_scanThread && request.isEmpty())) return;
     m_fillError.clear();
     beginSession();
     ScanPipeline::Options options;
@@ -371,7 +394,7 @@ void ScanService::startFill(const QStringList &paths, const QString &priorityDir
     options.profile = static_cast<ScanPipeline::Profile>(profile());
     options.delivery = std::make_shared<ScanDelivery>();
     auto *thread = new QThread(this);
-    const auto hint = paths.isEmpty() ? priorityDirectory : QFileInfo(paths.first()).absolutePath();
+    const auto hint = paths.isEmpty() ? priorityDirectory : absoluteParentPath(paths.first());
     auto *pipeline = new ScanPipeline(hint, paths, options);
     m_fillThread = thread; m_fill = pipeline;
     pipeline->moveToThread(thread);
@@ -395,7 +418,7 @@ void ScanService::startFill(const QStringList &paths, const QString &priorityDir
             const bool isolated = m_store->ownsFilePlacements();
             const bool priorityChanged = m_priorityDirectory != priorityDirectory;
             m_continueFill = m_fillError.isEmpty() && !m_pauseFill && !m_stopping
-                && (!isolated ? !canceled : (!request.isNull() || a > 0 || priorityChanged || canceled));
+                && (!isolated ? !canceled : (!request.isEmpty() || a > 0 || priorityChanged || canceled));
             if (isolated && !m_continueFill && !priorityChanged) m_priorityDirectory.clear();
             m_store->settleBindings(m_fillRun, !m_scanThread && a > 0 && !canceled && m_fillError.isEmpty() && !m_pauseFill,
                 [this, thread, a, b, c, canceled, isolated, request] {
@@ -411,15 +434,15 @@ void ScanService::startFill(const QStringList &paths, const QString &priorityDir
     });
     connect(thread, &QThread::finished, this, [this] {
         m_fillThread = nullptr; m_fill = nullptr;
-        if (m_stopping || (!m_continueFill && m_priorityRequest.isNull())) endSessionIfIdle(); else pumpMetadataFill();
+        if (m_stopping || (!m_continueFill && m_priorityRequest.isEmpty())) endSessionIfIdle(); else pumpMetadataFill();
     });
     thread->start();
 }
-void ScanService::finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled, const QUuid &request)
+void ScanService::finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled, const QString &request)
 {
     setSettling(false);
     const QString error = m_fillError.isEmpty() ? QString() : QStringLiteral("Metadata fill stopped: %1").arg(m_fillError);
-    const bool drained = request.isNull() && error.isEmpty() && (m_store->ownsFilePlacements()
+    const bool drained = request.isEmpty() && error.isEmpty() && (m_store->ownsFilePlacements()
         ? !canceled && enumerated == 0 : m_store->pendingPaths({}, 1).isEmpty());
     const auto deferred = m_store->deferredCaptures(m_fillRun);
     m_deferredInSession += deferred;
