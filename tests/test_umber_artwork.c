@@ -2,6 +2,7 @@
 #include "ui_access.h"
 #include "json.h"
 
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -236,6 +237,142 @@ static void viewport(void) {
     mzt_renderer_destroy(r);
 }
 
+static void pin7_menu_and_prefetch(void) {
+    mzt_paths paths;
+    CHECK(getenv("MUZAITEN_STATE_ROOT") && mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
+    char error[512] = "";
+    mzt_renderer *r = mzt_renderer_create(MZT_BACKEND_CPU, 1280, 640, true, false, NULL, &paths, 0, error, sizeof(error));
+    CHECK(r);
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(r));
+    CHECK(ui);
+    mzt_ui_set_paths(ui, &paths);
+    mzt_ui_attach_renderer(ui, r);
+
+    /* 1. Active background smooth scroll must NOT spin continuous frames while an overlay/menu is open. */
+    mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+    ui->last_ext_max_scroll = 1200.0;
+    ui->ext_scroll_y = 0.0;
+    mzt_smooth_apply_wheel(&ui->ext_smooth, &ui->ext_scroll_y, 240.0, false, 1200.0, 1000.0);
+    CHECK(mzt_ui_needs_continuous_frames(ui));
+    ui->ext_dropdown_open = true;
+    CHECK(!mzt_ui_needs_continuous_frames(ui));
+    ui->ext_dropdown_open = false;
+    ui->ctx_menu.open = true;
+    CHECK(!mzt_ui_needs_continuous_frames(ui));
+    ui->ctx_menu.open = false;
+    mzt_smooth_cancel(&ui->ext_smooth);
+
+    /* 2. Opening extensions dropdown when already loaded and rev unchanged does NOT refetch extensions-status
+     *    or spin artwork-sync, and a cosmetic extensions push with unchanged readiness does NOT bump ext_ready_gen. */
+    mzt_ipc_state *mut = (mzt_ipc_state *)st;
+    mut->extensions_loaded = true;
+    ui->live_ext_list_requested = false;
+    ui->live_seen_ext_rev = st->extensions_push_rev;
+    ui->live_seen_ext_ready_gen = st->ext_ready_gen;
+    ui->live_art_current_requested = true;
+    ui->live_art_current_gen_sent = st->current_track_gen;
+    /* Settle initial one-shot library sync, then verify opening dropdown emits zero IPC traffic. */
+    mzt_ui_sync_live_ipc(ui, ipc, 199000.0);
+    {
+        char drain_buf[4096];
+        struct pollfd dpfd = {.fd = peer, .events = POLLIN};
+        while (poll(&dpfd, 1, 10) > 0) {
+            if (recv(peer, drain_buf, sizeof(drain_buf), MSG_DONTWAIT) <= 0) break;
+        }
+    }
+    ui->live_ext_list_requested = false;
+    ui->ext_dropdown_open = true;
+    mzt_ui_sync_live_ipc(ui, ipc, 200000.0);
+    mzt_json *cmd = NULL;
+    struct pollfd pfd = {.fd = peer, .events = POLLIN};
+    CHECK(poll(&pfd, 1, 20) == 0);
+    ui->ext_dropdown_open = false;
+
+    uint64_t ready_before = st->ext_ready_gen;
+    push("{\"type\":\"delta\",\"domain\":\"extensions\",\"fields\":[\"extensions\"]}");
+    CHECK(st->ext_ready_gen == ready_before);
+
+    /* 3. Detail hero 512px (item_index == -1) must NOT bleed into P2 row prefetch tier. */
+    mzt_ext_item items[2];
+    memset(items, 0, sizeof(items));
+    snprintf(items[0].key, sizeof(items[0].key), "track-0");
+    snprintf(items[0].artwork_ref, sizeof(items[0].artwork_ref), "ref-0");
+    snprintf(items[1].key, sizeof(items[1].key), "track-1");
+    snprintf(items[1].artwork_ref, sizeof(items[1].artwork_ref), "ref-1");
+
+    mzt_ext_item *saved_items = mut->ext_items;
+    size_t saved_item_count = mut->ext_item_count;
+    bool saved_open = mut->ext_route_open;
+    bool saved_detail = mut->ext_in_detail;
+    char saved_active[sizeof(mut->ext_active_id)];
+    memcpy(saved_active, mut->ext_active_id, sizeof(saved_active));
+
+    mzt_ext_vis_art vis_arr[2] = {
+        {.item_index = -1, .size_px = 512, .is_detail = true},
+        {.item_index = 0, .size_px = 64, .is_detail = true},
+    };
+    mzt_ext_vis_art *saved_vis_art = ui->ext_vis_art;
+    int saved_vis_art_cap = ui->ext_vis_art_cap;
+    int saved_vis_art_count = ui->ext_vis_art_count;
+
+    mut->ext_route_open = true;
+    mut->ext_in_detail = true;
+    mut->ext_has_detail_root = false;
+    snprintf(mut->ext_active_id, sizeof(mut->ext_active_id), "ext.test");
+    mut->ext_items = items;
+    mut->ext_item_count = 2U;
+    ui->ext_vis_art = vis_arr;
+    ui->ext_vis_art_cap = 2;
+    ui->ext_vis_art_count = 2;
+    ui->vis_row_count = 0;
+    ui->vis_rs_row_count = 0;
+    ui->art_scroll_velocity_vps = 0.0;
+    ui->art_scroll_dir = 1.0;
+    ui->live_seen_ext_rev = st->extensions_push_rev;
+    ui->live_ext_list_requested = true;
+    ui->live_seen_ext_ready_gen = st->ext_ready_gen;
+    ui->art_sync_last_sent_ms = 0.0;
+
+    mzt_ui_sync_live_ipc(ui, ipc, 210000.0);
+    cmd = sync_command();
+    CHECK(cmd != NULL);
+    const mzt_json *arr = mzt_json_get(mzt_json_get(cmd, "args"), "items");
+    CHECK(arr && mzt_json_len(arr) >= 2U);
+    bool saw_prefetch_row1 = false;
+    int row1_tier = 0;
+    char row1_wire[288] = "";
+    for (size_t i = 0U; i < mzt_json_len(arr); ++i) {
+        const mzt_json *it = mzt_json_at(arr, i);
+        const char *ref = mzt_json_str(mzt_json_get(it, "artwork_ref"), "");
+        if (strcmp(ref, "ref-1") == 0) {
+            saw_prefetch_row1 = true;
+            row1_tier = (int)mzt_json_i64(mzt_json_get(it, "tier"), 0);
+            snprintf(row1_wire, sizeof(row1_wire), "%s", mzt_json_str(mzt_json_get(it, "key"), ""));
+        }
+    }
+    mzt_json_free(cmd);
+    CHECK(saw_prefetch_row1);
+    CHECK(row1_tier == 64);
+
+    /* 4. Superseded artwork status applies a cooldown so it does not re-send 100ms later. */
+    CHECK(row1_wire[0] != '\0');
+    CHECK(mzt_ipc_artwork_apply_result_ex(ipc, row1_wire, "", "superseded", false, "", 0, 0, "", 0, false, -1, 210050.0));
+    const mzt_art_entry *sup = mzt_ipc_artwork_entry(st, row1_wire);
+    CHECK(sup != NULL && sup->status == MZT_ART_NONE && sup->next_retry_ms >= 210500.0);
+
+    ui->ext_vis_art = saved_vis_art;
+    ui->ext_vis_art_cap = saved_vis_art_cap;
+    ui->ext_vis_art_count = saved_vis_art_count;
+    mut->ext_items = saved_items;
+    mut->ext_item_count = saved_item_count;
+    mut->ext_route_open = saved_open;
+    mut->ext_in_detail = saved_detail;
+    memcpy(mut->ext_active_id, saved_active, sizeof(saved_active));
+
+    mzt_ui_destroy(ui);
+    mzt_renderer_destroy(r);
+}
+
 int main(void) {
     int pair[2];
     ipc = mzt_ipc_create();
@@ -251,6 +388,7 @@ int main(void) {
     ownership();
     viewport();
     generations();
+    pin7_menu_and_prefetch();
     close(peer);
     mzt_ipc_destroy(ipc);
     puts("Umber artwork passed");

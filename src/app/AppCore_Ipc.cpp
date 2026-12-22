@@ -1114,6 +1114,14 @@ QJsonObject AppCore::ipcStatus() const
     status.insert(QStringLiteral("radio"),
                   (m_player != nullptr && m_player->radioActive()) ? QStringLiteral("active")
                                                                    : QStringLiteral("inactive"));
+    {
+        const PlaybackProfile audioProf = m_output != nullptr ? m_output->profile() : activePlaybackProfile();
+        const bool exclusiveMode = audioProf.mode == QLatin1String("bit-perfect");
+        QJsonObject audioObj = status.value(QStringLiteral("audio")).toObject();
+        audioObj.insert(QStringLiteral("shared_software_volume"), audioProf.sharedSoftwareVolume);
+        audioObj.insert(QStringLiteral("exclusive_mode"), exclusiveMode);
+        status.insert(QStringLiteral("audio"), audioObj);
+    }
     if (m_playback != nullptr) {
         status.insert(QStringLiteral("opening_cache"), QJsonObject{
             {QStringLiteral("used_bytes"), m_playback->serviceOpeningCacheBytes()},

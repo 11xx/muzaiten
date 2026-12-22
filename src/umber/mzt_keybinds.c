@@ -167,6 +167,8 @@ static const mzt_kb_action_def EXPLORER_ACTIONS[] = {
     {"add_to_playlist",  "Add to playlist", "Playback and queue"},
     {"import_directory", "Import directory", "Library"},
     {"find_file",        "Search this panel", "Search"},
+    {"search_next",      "Next match", "Search"},
+    {"search_previous",  "Previous match", "Search"},
     {"show_in_file_manager", "Show in File Manager", "Files"},
 };
 
@@ -577,7 +579,13 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
             else if (strcmp(action_id, "import_directory") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_I, SDL_KMOD_NONE));
             else if (strcmp(action_id, "go_to_start") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_B, SDL_KMOD_NONE));
             else if (strcmp(action_id, "go_home") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_TILDE, SDL_KMOD_NONE));
-            else if (strcmp(action_id, "escape") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_ESCAPE, SDL_KMOD_NONE));
+            else if (strcmp(action_id, "search_next") == 0) {
+                n = add_key(out, n, max_out, make_seq1(SDLK_N, SDL_KMOD_NONE));
+                n = add_key(out, n, max_out, make_seq1(SDLK_N, SDL_KMOD_CTRL));
+            } else if (strcmp(action_id, "search_previous") == 0) {
+                n = add_key(out, n, max_out, make_seq1(SDLK_N, SDL_KMOD_SHIFT));
+                n = add_key(out, n, max_out, make_seq1(SDLK_P, SDL_KMOD_CTRL));
+            } else if (strcmp(action_id, "escape") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_ESCAPE, SDL_KMOD_NONE));
         } else if (is_dired) {
             if (strcmp(action_id, "move_down") == 0) {
                 n = add_key(out, n, max_out, make_seq1(SDLK_N, SDL_KMOD_NONE));
@@ -655,6 +663,12 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
             n = add_key(out, n, max_out, make_seq1(SDLK_SLASH, SDL_KMOD_NONE));
             n = add_key(out, n, max_out, make_seq1(SDLK_S, SDL_KMOD_CTRL));
             n = add_key(out, n, max_out, make_seq1(SDLK_F, SDL_KMOD_CTRL));
+        } else if (strcmp(action_id, "search_next") == 0) {
+            n = add_key(out, n, max_out, make_seq1(SDLK_N, SDL_KMOD_ALT));
+            n = add_key(out, n, max_out, make_seq1(SDLK_F3, SDL_KMOD_NONE));
+        } else if (strcmp(action_id, "search_previous") == 0) {
+            n = add_key(out, n, max_out, make_seq1(SDLK_P, SDL_KMOD_ALT));
+            n = add_key(out, n, max_out, make_seq1(SDLK_F3, SDL_KMOD_SHIFT));
         }
         return n;
     }

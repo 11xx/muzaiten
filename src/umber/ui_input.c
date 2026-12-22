@@ -9302,7 +9302,8 @@ static bool handle_psb_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
     bool queue = ui->psb_target == MZT_PSB_QUEUE;
     bool library = ui->psb_target == MZT_PSB_LIB_ARTISTS || ui->psb_target == MZT_PSB_LIB_ALBUMS ||
                    ui->psb_target == MZT_PSB_LIB_TRACKS || ui->psb_target == MZT_PSB_LIB_QUEUE;
-    if (queue || library) {
+    bool files = ui->psb_target == MZT_PSB_FILES;
+    if (queue || library || files) {
         /* SDL delivers the actual text separately, including AltGr input. */
         bool typing = (key >= SDLK_SPACE && key != SDLK_DELETE && key <= 0x10ffffU) &&
                       ((!ctrl && !alt) || (ctrl && alt) || (mod & SDL_KMOD_MODE));
@@ -9310,13 +9311,24 @@ static bool handle_psb_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
             mzt_kb_cancel_chord(&ui->kb);
             return true;
         }
-        mzt_kb_scope scope = queue ? MZT_KB_SCOPE_QUEUE : MZT_KB_SCOPE_LIBRARY;
+        mzt_kb_scope scope = queue ? MZT_KB_SCOPE_QUEUE
+                                   : (files ? MZT_KB_SCOPE_EXPLORER : MZT_KB_SCOPE_LIBRARY);
         mzt_kb_match_result match = mzt_kb_match_search(&ui->kb, scope, key, mod, mzt_now_ms());
         if (match.consumed) {
             if (match.action_id == NULL) return true;
             if (strcmp(match.action_id, "escape") == 0) mzt_psb_close(ui, win);
             else mzt_psb_step_match(ui, st, strcmp(match.action_id, "search_next") == 0 ? 1 : -1);
             return true;
+        }
+        if (files) {
+            if (ctrl && !alt && key == SDLK_G) {
+                mzt_psb_close(ui, win);
+                return true;
+            }
+            if (ctrl && !alt && (key == SDLK_N || key == SDLK_P)) {
+                mzt_psb_step_match(ui, st, key == SDLK_N ? 1 : -1);
+                return true;
+            }
         }
         if ((key == SDLK_RETURN || key == SDLK_KP_ENTER) &&
             mzt_kb_action_is_customized(&ui->kb, scope, shift ? "search_previous" : "search_next"))
@@ -9927,6 +9939,14 @@ static bool dispatch_scope_explorer(mzt_ui *ui, const char *act, mzt_ipc *ipc,
         mzt_psb_open(ui, MZT_PSB_FILES, win);
         return true;
     }
+    if (strcmp(act, "search_next") == 0) {
+        if (ui->psb_open) mzt_psb_step_match(ui, st, +1);
+        return true;
+    }
+    if (strcmp(act, "search_previous") == 0) {
+        if (ui->psb_open) mzt_psb_step_match(ui, st, -1);
+        return true;
+    }
     return false;
 }
 
@@ -10470,11 +10490,6 @@ static bool activate_player(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, S
     const bool has_transport = has_track || (st != NULL && st->queue_total > 0);
     if (hit_id == ID_PB_STOP_AFTER)
         return mzt_ui_execute_menu_action(ui, MZT_ACT_PB_STOP_AFTER_CANCEL, ipc, win);
-    if (hit_id == ID_PB_DETAILS_BTN) {
-        if (!has_track) return true;
-        mzt_dialogs_open(ui, MZT_DLG_ANNOTATION_DETAILS, ipc, win);
-        return true;
-    }
     if (hit_id == ID_PB_FAV_BTN) {
         if (!has_track) return true;
         if (open_preferences) {
@@ -10506,14 +10521,17 @@ static bool activate_player(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, S
     }
     if (hit_id == ID_BTN_AUTOPLAY)
         return mzt_ui_execute_menu_action(ui, MZT_ACT_PB_AUTOPLAY, ipc, win);
-    if (hit_id == ID_BTN_VOL_ICON) { toggle_mute(ui, ipc); return true; }
+    if (hit_id == ID_BTN_VOL_ICON) {
+        if (mzt_ui_shows_player_volume(st)) toggle_mute(ui, ipc);
+        return true;
+    }
     return false;
 }
 
 static bool step_player(mzt_ui *ui, const mzt_ipc_state *st, bool backwards) {
     /* Zero is the original workspace pane. Include it once in both directions. */
     uint64_t order[] = {0, ID_BTN_PREV, ID_BTN_PLAY, ID_BTN_NEXT,
-                        ID_PB_FAV_BTN, ID_PB_DISLIKE_BTN, ID_PB_DETAILS_BTN, ID_SEEK_TRACK,
+                        ID_PB_FAV_BTN, ID_PB_DISLIKE_BTN, ID_SEEK_TRACK,
                         ID_PB_STOP_AFTER, ID_BTN_VOL_ICON, ID_BTN_REPEAT, ID_BTN_SHUFFLE,
                         ID_BTN_RADIO_IND, ID_BTN_AUTOPLAY};
     size_t count = 1;
@@ -11050,7 +11068,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         {
             if ((!contained || overlay == MZT_OVERLAY_VOLUME) && !lmb_held && ui->has_gframe) {
                 gishur_box vb = {0};
-                if (mzt_find_box(&ui->last_gframe, ID_BTN_VOL_ICON, &vb)) {
+                if (!mzt_ui_shows_player_volume(st)) {
+                    ui->volume_popover_open = false;
+                } else if (mzt_find_box(&ui->last_gframe, ID_BTN_VOL_ICON, &vb)) {
                     bool on_btn = mzt_point_in_box(mx, my, &vb);
                     bool on_pop = ui->volume_popover_open && mzt_point_in_popup(mx, my, &ui->popup_vol_rect);
                     if (on_btn) ui->volume_popover_open = true;
@@ -11237,7 +11257,10 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             if (mzt_ui_hit_test_node(ui, mx, my, &rhit, NULL)) {
                 if (rhit == ID_BTN_REPEAT) { mzt_close_all_popups(ui); cycle_repeat(ui, ipc, true); return true; }
                 if (rhit == ID_BTN_SHUFFLE) { mzt_close_all_popups(ui); cycle_shuffle(ui, ipc, true); return true; }
-                if (rhit == ID_BTN_VOL_ICON) { ui->volume_popover_open = !ui->volume_popover_open; return true; }
+                if (rhit == ID_BTN_VOL_ICON && mzt_ui_shows_player_volume(st)) {
+                    ui->volume_popover_open = !ui->volume_popover_open;
+                    return true;
+                }
             }
             return open_context(ui, mx, my, ipc, win);
         }

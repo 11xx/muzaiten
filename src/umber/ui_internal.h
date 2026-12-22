@@ -2369,6 +2369,12 @@ static inline double *mzt_table_scroll_ref(mzt_ui *ui) {
     }
 }
 
+/* Volume control visibility: hidden when software volume is disabled or in exclusive mode. */
+static inline bool mzt_ui_shows_player_volume(const mzt_ipc_state *st) {
+    if (st == NULL) return true;
+    return st->audio_profile.shared_software_volume && !st->audio_profile.exclusive_mode;
+}
+
 /* Unified overlay hover guard: returns true while any menu, popover, dropdown, sheet, or modal is open. */
 static inline bool mzt_has_any_overlay(const mzt_ui *ui) {
     if (ui == NULL) return false;

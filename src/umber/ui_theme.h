@@ -16,13 +16,13 @@ typedef struct mzt_theme {
     mzt_theme_id id;
     bool is_dark;
 
-    /* Live-sampled Qt Adwaita surfaces */
-    uint32_t window_base;       /* chrome_bg: #f6f5f4 light / #2e2e32 dark */
-    uint32_t popup_bg;          /* popup_bg:  #f9f8f7 light / #343438 dark */
+    /* Neutral Adwaita / charcoal surfaces */
+    uint32_t window_base;       /* chrome_bg: #f6f5f4 light / #242424 dark */
+    uint32_t popup_bg;          /* popup_bg:  #f9f8f7 light / #2e2e2e dark */
     uint32_t surface_content;   /* surface_base: #ffffff / #242424 */
     uint32_t row_alt;           /* surface_alt:  #f5f5f5 / #2b2b2b */
-    uint32_t table_header_bg;   /* table_header_bg: #f1efee / #2c2c30 */
-    uint32_t recessed_dark;     /* alias for table_header_bg */
+    uint32_t table_header_bg;   /* table_header_bg: #f1efee / #292929 */
+    uint32_t recessed_dark;     /* recessed surface: #f1efee / #1f1f1f */
     uint32_t status_bg;
     uint32_t chrome_elev;
     uint32_t surface_mid;

@@ -4,9 +4,11 @@
 #include "mzt_paths.h"
 #include "sha1.h"
 #include "sha256.h"
+#include "ui_theme.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -15,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(cond)                                                                           \
@@ -471,8 +474,96 @@ static void test_socket_paths(void) {
     }
 }
 
+static void check_neutral_gray(uint32_t rgba) {
+    uint8_t r = (uint8_t)(rgba & 0xFFU);
+    uint8_t g = (uint8_t)((rgba >> 8) & 0xFFU);
+    uint8_t b = (uint8_t)((rgba >> 16) & 0xFFU);
+    CHECK(r == g && g == b);
+}
+
+static void test_dark_theme_and_timebase(void) {
+    /* Pins #1 & #2: dark theme chrome surfaces are neutral charcoal anchored on #242424. */
+    const mzt_theme *dark = mzt_theme_get(MZT_THEME_DARK);
+    CHECK(dark != NULL && dark->is_dark);
+    CHECK(dark->window_base == MZT_RGBA(36, 36, 36, 255));
+    CHECK(dark->window_base == dark->surface_content);
+    check_neutral_gray(dark->window_base);
+    check_neutral_gray(dark->chrome_elev);
+    check_neutral_gray(dark->status_bg);
+    check_neutral_gray(dark->table_header_bg);
+    check_neutral_gray(dark->recessed_dark);
+    check_neutral_gray(dark->surface_mid);
+    check_neutral_gray(dark->popup_bg);
+    check_neutral_gray(dark->btn_normal);
+    check_neutral_gray(dark->btn_hover);
+    check_neutral_gray(dark->btn_border);
+    check_neutral_gray(dark->input_bg);
+    check_neutral_gray(dark->border_subtle);
+
+    /* Pin #19: mzt_ipc_interpolated_elapsed_sec uses tb_monotonic_at_ms without receive jitter,
+     * and clamps sub-30ms backward snaps during steady forward playback. */
+    mzt_ipc *ipc = mzt_ipc_create();
+    CHECK(ipc != NULL);
+    mzt_ipc_state *st = (mzt_ipc_state *)mzt_ipc_get_state(ipc);
+    st->is_playing = true;
+    st->has_timebase = true;
+    st->tb_position_ms = 10000;
+    st->tb_duration_ms = 180000;
+    st->tb_rate = 1.0;
+    st->tb_monotonic_at_ms = 50000;
+    st->tb_received_local_ms = 50045.0; /* 45ms IPC receive jitter */
+    snprintf(st->tb_state, sizeof(st->tb_state), "playing");
+    double el = mzt_ipc_interpolated_elapsed_sec(st, 50100.0);
+    CHECK(fabs(el - 10.100) < 0.001);
+
+    /* Fallback to tb_received_local_ms when tb_monotonic_at_ms is absent (0). */
+    st->tb_monotonic_at_ms = 0;
+    double el_fb = mzt_ipc_interpolated_elapsed_sec(st, 50100.0);
+    CHECK(fabs(el_fb - 10.055) < 0.001);
+
+    /* Sub-30ms backward snap on live playback delta is clamped to non-decreasing. */
+    struct timespec ts;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    int64_t now_mono = (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+    char msg1[512], msg2[512], msg3[512];
+    snprintf(msg1, sizeof(msg1),
+             "{\"type\":\"delta\",\"domain\":\"playback\",\"status\":{"
+             "\"play_instance_id\":\"pi-1\",\"playback\":{\"state\":\"Playing\"},"
+             "\"track\":{\"path\":\"/music/a.flac\"},"
+             "\"timebase\":{\"position_ms\":20000,\"duration_ms\":180000,\"rate\":1.0,"
+             "\"monotonic_at_ms\":%lld,\"state\":\"playing\"}}}",
+             (long long)(now_mono - 200));
+    CHECK(mzt_ipc_ingest_json_line(ipc, msg1));
+    CHECK(st->tb_position_ms == 20000);
+
+    /* 100ms later: old timebase predicts 20100ms, new report says 20085ms (-15ms jitter) -> clamped to 20100. */
+    snprintf(msg2, sizeof(msg2),
+             "{\"type\":\"delta\",\"domain\":\"playback\",\"status\":{"
+             "\"play_instance_id\":\"pi-1\",\"playback\":{\"state\":\"Playing\"},"
+             "\"track\":{\"path\":\"/music/a.flac\"},"
+             "\"timebase\":{\"position_ms\":20085,\"duration_ms\":180000,\"rate\":1.0,"
+             "\"monotonic_at_ms\":%lld,\"state\":\"playing\"}}}",
+             (long long)(now_mono - 100));
+    CHECK(mzt_ipc_ingest_json_line(ipc, msg2));
+    CHECK(st->tb_position_ms == 20100);
+
+    /* Explicit user seek backward (even by 15ms) is NOT clamped. */
+    snprintf(msg3, sizeof(msg3),
+             "{\"type\":\"delta\",\"domain\":\"playback\",\"changed_keys\":[\"seek\"],\"status\":{"
+             "\"play_instance_id\":\"pi-1\",\"playback\":{\"state\":\"Playing\"},"
+             "\"track\":{\"path\":\"/music/a.flac\"},"
+             "\"timebase\":{\"position_ms\":20085,\"duration_ms\":180000,\"rate\":1.0,"
+             "\"monotonic_at_ms\":%lld,\"state\":\"playing\"}}}",
+             (long long)(now_mono - 100));
+    CHECK(mzt_ipc_ingest_json_line(ipc, msg3));
+    CHECK(st->tb_position_ms == 20085);
+
+    mzt_ipc_destroy(ipc);
+}
+
 int main(void) {
     test_shutdown_ack_suppression();
     test_socket_paths();
+    test_dark_theme_and_timebase();
     return 0;
 }

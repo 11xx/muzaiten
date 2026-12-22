@@ -310,6 +310,169 @@ static void scrobbler_threshold(void) {
     state->scrobble_min_secs = saved_secs;
 }
 
+static void playerbar_and_files_search(mzt_ipc *ipc) {
+    gishur_box b = {0};
+
+    /* Pin #17 & #18: volume visibility tracks shared_software_volume/exclusive_mode,
+     * and player.details is removed while the PlayerBar info context menu retains
+     * Rating and preference plus Properties. */
+    bool orig_personal = state->current_is_personal;
+    bool orig_swv = state->audio_profile.shared_software_volume;
+    bool orig_excl = state->audio_profile.exclusive_mode;
+
+    state->current_is_personal = true;
+    state->audio_profile.shared_software_volume = true;
+    state->audio_profile.exclusive_mode = false;
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    build(800);
+    assert(find("frame/volume") != NULL);
+    assert(mzt_find_box(&ui->last_gframe, ID_BTN_VOL_ICON, &b));
+    assert(find("frame/details") == NULL);
+    assert(!mzt_find_box(&ui->last_gframe, ID_PB_DETAILS_BTN, &b));
+    assert(mzt_find_box(&ui->last_gframe, ID_PB_FAV_BTN, &b));
+
+    /* Right-clicking PlayerBar title retains Rating and preference and Properties. */
+    assert(mzt_find_box(&ui->last_gframe, ID_PB_TITLE_GRP, &b));
+    SDL_Event rclick = {0};
+    rclick.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    rclick.button.button = SDL_BUTTON_RIGHT;
+    rclick.button.x = b.x + 8.0f;
+    rclick.button.y = b.y + 8.0f;
+    assert(mzt_ui_handle_event(ui, &rclick, ipc, NULL));
+    assert(ui->ctx_menu.open);
+    bool has_rating_pref = false;
+    bool has_props = false;
+    for (int i = 0; i < ui->ctx_menu.count; ++i) {
+        if (strcmp(ui->ctx_menu.items[i].label, "Rating and preference") == 0) has_rating_pref = true;
+        if (strcmp(ui->ctx_menu.items[i].label, "Properties") == 0) has_props = true;
+    }
+    assert(has_rating_pref && has_props);
+    mzt_close_all_popups(ui);
+
+    /* Disabling software volume hides player.volume and closes any open volume popover. */
+    ui->volume_popover_open = true;
+    state->audio_profile.shared_software_volume = false;
+    build(800);
+    assert(find("frame/volume") == NULL);
+    assert(!mzt_find_box(&ui->last_gframe, ID_BTN_VOL_ICON, &b));
+    assert(!ui->volume_popover_open);
+
+    /* Exclusive mode also hides player.volume. */
+    state->audio_profile.shared_software_volume = true;
+    state->audio_profile.exclusive_mode = true;
+    build(800);
+    assert(find("frame/volume") == NULL);
+    assert(!mzt_find_box(&ui->last_gframe, ID_BTN_VOL_ICON, &b));
+
+    state->current_is_personal = orig_personal;
+    state->audio_profile.shared_software_volume = orig_swv;
+    state->audio_profile.exclusive_mode = orig_excl;
+
+    /* Pin #20: Files panel search jumps ui->files_scroll_y and steps matches cleanly. */
+    mzt_conn_state saved_conn = state->conn;
+    int saved_proto = state->protocol_version;
+    bool saved_files_loaded = state->files_loaded;
+    uint64_t saved_files_rev = state->files_revision;
+    mzt_file_entry *saved_files = state->files_entries;
+    size_t saved_files_count = state->files_entry_count;
+    char saved_files_mode[sizeof(state->files_mode)];
+    char saved_files_dir[sizeof(state->files_directory)];
+    memcpy(saved_files_mode, state->files_mode, sizeof(saved_files_mode));
+    memcpy(saved_files_dir, state->files_directory, sizeof(saved_files_dir));
+
+    mzt_ui_set_view(ui, MZT_VIEW_FILES);
+    mzt_keybinds_init_defaults(&ui->kb);
+    mzt_kb_set_profile(&ui->kb, MZT_KB_SCOPE_EXPLORER, "vim");
+    const int n_files = 60;
+    mzt_file_entry *mock_files = (mzt_file_entry *)calloc((size_t)n_files, sizeof(*mock_files));
+    assert(mock_files != NULL);
+    for (int i = 0; i < n_files; ++i) {
+        if (i == 35 || i == 50) {
+            snprintf(mock_files[i].name, sizeof(mock_files[i].name), "track_%02d_needle.flac", i);
+        } else {
+            snprintf(mock_files[i].name, sizeof(mock_files[i].name), "track_%02d.flac", i);
+        }
+        snprintf(mock_files[i].full_path, sizeof(mock_files[i].full_path), "/music/%s",
+                 mock_files[i].name);
+        mock_files[i].is_audio = true;
+    }
+    state->conn = MZT_CONN_CONNECTED;
+    state->protocol_version = 2;
+    state->files_loaded = true;
+    state->files_revision = saved_files_rev + 1ULL;
+    state->files_entries = mock_files;
+    state->files_entry_count = (size_t)n_files;
+    snprintf(state->files_mode, sizeof(state->files_mode), "library");
+    state->files_directory[0] = '\0';
+    ui->files_freeroam = false;
+    ui->files_current_path[0] = '\0';
+    ui->files_restore_pending = false;
+    ui->library_scroll_y = 0.0;
+    ui->files_scroll_y = 0.0;
+    build(800);
+    assert(ui->files_entry_count == n_files);
+    assert(ui->last_list_max_scroll > 100.0);
+
+    mzt_psb_open(ui, MZT_PSB_FILES, NULL);
+    p6_text_input_set_text(&ui->psb_input, "needle");
+    mzt_psb_recompute_matches(ui, state);
+    assert(ui->psb_match_count == 2);
+    mzt_psb_step_match(ui, state, 0);
+    assert(ui->selected_row == 35);
+    assert(ui->files_scroll_y > 0.0);
+    assert(ui->library_scroll_y == 0.0);
+    double first_scroll = ui->files_scroll_y;
+
+    /* Ctrl+N while search input focused steps to next match (row 50). */
+    SDL_Event kev = {0};
+    kev.type = SDL_EVENT_KEY_DOWN;
+    kev.key.key = SDLK_N;
+    kev.key.mod = SDL_KMOD_CTRL;
+    assert(mzt_ui_handle_event(ui, &kev, ipc, NULL));
+    assert(ui->selected_row == 50);
+    assert(ui->files_scroll_y >= first_scroll);
+
+    /* Shift+F3 steps back to previous match (row 35). */
+    kev.key.key = SDLK_F3;
+    kev.key.mod = SDL_KMOD_SHIFT;
+    assert(mzt_ui_handle_event(ui, &kev, ipc, NULL));
+    assert(ui->selected_row == 35);
+
+    /* Unfocus search box and test vim 'n' / 'N' stepping while psb_open. */
+    ui->psb_input.focused = false;
+    kev.key.key = SDLK_N;
+    kev.key.mod = SDL_KMOD_NONE;
+    assert(mzt_ui_handle_event(ui, &kev, ipc, NULL));
+    assert(ui->selected_row == 50);
+    kev.key.key = SDLK_N;
+    kev.key.mod = SDL_KMOD_SHIFT;
+    assert(mzt_ui_handle_event(ui, &kev, ipc, NULL));
+    assert(ui->selected_row == 35);
+
+    /* In Dired profile, bare 'n' still moves down instead of hijacking navigation,
+     * while Alt+N steps to the next match. */
+    mzt_kb_set_profile(&ui->kb, MZT_KB_SCOPE_EXPLORER, "dired");
+    kev.key.key = SDLK_N;
+    kev.key.mod = SDL_KMOD_NONE;
+    assert(mzt_ui_handle_event(ui, &kev, ipc, NULL));
+    assert(ui->selected_row == 36);
+    kev.key.key = SDLK_N;
+    kev.key.mod = SDL_KMOD_ALT;
+    assert(mzt_ui_handle_event(ui, &kev, ipc, NULL));
+    assert(ui->selected_row == 50);
+
+    mzt_psb_close(ui, NULL);
+    state->conn = saved_conn;
+    state->protocol_version = saved_proto;
+    state->files_loaded = saved_files_loaded;
+    state->files_revision = saved_files_rev;
+    state->files_entries = saved_files;
+    state->files_entry_count = saved_files_count;
+    memcpy(state->files_mode, saved_files_mode, sizeof(saved_files_mode));
+    memcpy(state->files_directory, saved_files_dir, sizeof(saved_files_dir));
+    free(mock_files);
+}
+
 int main(void) {
     assert(getenv("MUZAITEN_STATE_ROOT"));
     mzt_paths paths;
@@ -333,6 +496,7 @@ int main(void) {
     overlays(ipc);
     scrobblers_access(ipc);
     scrobbler_threshold();
+    playerbar_and_files_search(ipc);
     for (int i = MZT_VIEW_QUEUE; i <= MZT_VIEW_DIAGNOSTICS; ++i) {
         mzt_ui_set_view(ui, (mzt_view)i);
         build(800);

@@ -2868,6 +2868,8 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         return;
     }
 
+    bool prev_is_playing = s->is_playing;
+    bool audio_ctrl_changed = false;
     const mzt_json *pb = mzt_json_get(status_obj, "playback");
     bool has_pb_elapsed = false;
     if (pb != NULL && pb->type == MZT_JSON_OBJECT) {
@@ -2888,17 +2890,62 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
                  s->repeat_ipc_unsupported ? s->repeat_mode : mzt_json_str(mzt_json_get(pb, "repeat"), "off"));
         copy_str(s->shuffle_mode, sizeof(s->shuffle_mode),
                  s->shuffle_ipc_unsupported ? s->shuffle_mode : mzt_json_str(mzt_json_get(pb, "shuffle"), "off"));
+        const mzt_json *j_swv = mzt_json_get(pb, "shared_software_volume");
+        if (j_swv != NULL && j_swv->type == MZT_JSON_BOOL) {
+            if (s->audio_profile.shared_software_volume != j_swv->u.b) audio_ctrl_changed = true;
+            s->audio_profile.shared_software_volume = j_swv->u.b;
+        }
+        const mzt_json *j_ex = mzt_json_get(pb, "exclusive_mode");
+        if (j_ex != NULL && j_ex->type == MZT_JSON_BOOL) {
+            if (s->audio_profile.exclusive_mode != j_ex->u.b) audio_ctrl_changed = true;
+            s->audio_profile.exclusive_mode = j_ex->u.b;
+        }
+    }
+    const mzt_json *aud = mzt_json_get(status_obj, "audio");
+    if (aud != NULL && aud->type == MZT_JSON_OBJECT) {
+        const mzt_json *j_swv = mzt_json_get(aud, "shared_software_volume");
+        if (j_swv != NULL && j_swv->type == MZT_JSON_BOOL) {
+            if (s->audio_profile.shared_software_volume != j_swv->u.b) audio_ctrl_changed = true;
+            s->audio_profile.shared_software_volume = j_swv->u.b;
+        }
+        const mzt_json *j_ex = mzt_json_get(aud, "exclusive_mode");
+        if (j_ex != NULL && j_ex->type == MZT_JSON_BOOL) {
+            if (s->audio_profile.exclusive_mode != j_ex->u.b) audio_ctrl_changed = true;
+            s->audio_profile.exclusive_mode = j_ex->u.b;
+        }
     }
 
     const mzt_json *tb = mzt_json_get(status_obj, "timebase");
     if (tb != NULL && tb->type == MZT_JSON_OBJECT) {
-        s->has_timebase = true;
-        s->tb_position_ms = mzt_json_i64(mzt_json_get(tb, "position_ms"), (int64_t)(s->elapsed_sec * 1000.0));
-        s->tb_duration_ms = mzt_json_i64(mzt_json_get(tb, "duration_ms"), (int64_t)(s->duration_sec * 1000.0));
-        s->tb_rate = mzt_json_num(mzt_json_get(tb, "rate"), 1.0);
-        s->tb_monotonic_at_ms = mzt_json_i64(mzt_json_get(tb, "monotonic_at_ms"), 0);
-        s->tb_received_local_ms = ipc_now_ms();
+        int64_t new_pos_ms = mzt_json_i64(mzt_json_get(tb, "position_ms"), (int64_t)(s->elapsed_sec * 1000.0));
+        int64_t new_dur_ms = mzt_json_i64(mzt_json_get(tb, "duration_ms"), (int64_t)(s->duration_sec * 1000.0));
+        double new_rate = mzt_json_num(mzt_json_get(tb, "rate"), 1.0);
+        int64_t new_mono_ms = mzt_json_i64(mzt_json_get(tb, "monotonic_at_ms"), 0);
+        double now_local_ms = ipc_now_ms();
         const char *tb_st = mzt_json_str(mzt_json_get(tb, "state"), "stopped");
+
+        /* Clamp tiny sub-30ms backward snaps during steady forward playback
+         * so minor backend position query jitter does not pull the seek knob backward. */
+        bool is_seek = (envelope_msg != NULL &&
+                        json_array_has_str(mzt_json_get(envelope_msg, "changed_keys"), "seek"));
+        bool same_instance = !track_changed && strcmp(prev_pi_id, s->play_instance_id) == 0;
+        if (!is_seek && same_instance && s->has_timebase && prev_is_playing && s->is_playing &&
+            strcasecmp(s->tb_state, "playing") == 0 && strcasecmp(tb_st, "playing") == 0 &&
+            new_rate > 0.0 && fabs(new_rate - s->tb_rate) < 1e-6) {
+            double new_anchor_ms = (new_mono_ms > 0 && fabs(now_local_ms - (double)new_mono_ms) <= 60000.0)
+                ? (double)new_mono_ms : now_local_ms;
+            double prev_pred_ms = mzt_ipc_interpolated_elapsed_sec(s, new_anchor_ms) * 1000.0;
+            if ((double)new_pos_ms < prev_pred_ms && (prev_pred_ms - (double)new_pos_ms) <= 30.0) {
+                new_pos_ms = (int64_t)llround(prev_pred_ms);
+            }
+        }
+
+        s->has_timebase = true;
+        s->tb_position_ms = new_pos_ms;
+        s->tb_duration_ms = new_dur_ms;
+        s->tb_rate = new_rate;
+        s->tb_monotonic_at_ms = new_mono_ms;
+        s->tb_received_local_ms = now_local_ms;
         copy_str(s->tb_state, sizeof(s->tb_state), tb_st);
         if (s->tb_duration_ms > 0) {
             s->duration_sec = (double)s->tb_duration_ms / 1000.0;
@@ -3154,7 +3201,7 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         ++s->current_artwork_generation;
     }
 
-    if (track_changed || art_version_changed || cf_artwork || cf_duration) {
+    if (track_changed || art_version_changed || cf_artwork || cf_duration || audio_ctrl_changed) {
         if (cf_artwork) s->artwork_push_rev++;
         s->state_version++;
     }
@@ -3170,7 +3217,15 @@ double mzt_ipc_interpolated_elapsed_sec(const mzt_ipc_state *st, double now_ms) 
 
     double pos_ms = (double)st->tb_position_ms;
     if (st->is_playing && strcasecmp(st->tb_state, "playing") == 0) {
-        double dt_ms = now_ms - st->tb_received_local_ms;
+        double anchor_ms = st->tb_received_local_ms;
+        if (st->tb_monotonic_at_ms > 0) {
+            double mono_ms = (double)st->tb_monotonic_at_ms;
+            double ref_ms = st->tb_received_local_ms > 0.0 ? st->tb_received_local_ms : now_ms;
+            if (fabs(ref_ms - mono_ms) <= 60000.0) {
+                anchor_ms = mono_ms;
+            }
+        }
+        double dt_ms = now_ms - anchor_ms;
         if (dt_ms < 0.0) dt_ms = 0.0;
         if (dt_ms > 600000.0) dt_ms = 600000.0;
         double rate = st->tb_rate > 0.0 ? st->tb_rate : 1.0;
@@ -4063,15 +4118,18 @@ static double art_transient_backoff_ms(uint8_t retries) {
     return 30000.0;
 }
 
-static void art_cache_reset_all_transient(mzt_ipc_state *s) {
-    if (s == NULL || s->art_cache == NULL) return;
+static bool art_cache_reset_all_transient(mzt_ipc_state *s) {
+    if (s == NULL || s->art_cache == NULL) return false;
+    bool any = false;
     for (size_t i = 0U; i < s->art_cache_count; ++i) {
         mzt_art_entry *e = &s->art_cache[i];
         if (e->occupied && e->status == MZT_ART_TRANSIENT_MISS) {
             e->transient_retries = 0U;
             e->next_retry_ms = 0.0;
+            any = true;
         }
     }
+    return any;
 }
 
 bool mzt_ipc_artwork_apply_result_ex(mzt_ipc *c, const char *req_key, const char *resolved_key,
@@ -4110,12 +4168,13 @@ bool mzt_ipc_artwork_apply_result_ex(mzt_ipc *c, const char *req_key, const char
     e->status = st;
     e->needs_recheck = false;
     if (st == MZT_ART_NONE) {
-        /* Superseded: immediately re-requestable with zero backoff! */
+        /* Superseded: brief cooldown prevents 50 ms artwork-sync retry loops. */
+        double ts = now_ms > 0.0 ? now_ms : ipc_now_ms();
         e->requested_tier = 0;
         e->damage_checked = false;
         e->transient_retries = 0U;
-        e->last_check_ms = 0.0;
-        e->next_retry_ms = 0.0;
+        e->last_check_ms = ts;
+        e->next_retry_ms = ts + 500.0;
         e->pending_since_ms = 0.0;
         e->stamp = ++s->art_clock;
         return true;
@@ -7347,12 +7406,48 @@ static void apply_ext_settings_reply(mzt_ipc *c, const pending_req *pr, const mz
     es->serial++;
 }
 
+static uint64_t ext_readiness_signature(const mzt_ipc_state *s) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    if (s == NULL) return h;
+    for (size_t i = 0U; i < s->extension_count; ++i) {
+        const mzt_ext_info *e = &s->extensions[i];
+        for (const unsigned char *p = (const unsigned char *)e->id; *p != 0U; ++p) {
+            h ^= (uint64_t)(*p);
+            h *= UINT64_C(1099511628211);
+        }
+        h ^= 0xFFU;
+        h *= UINT64_C(1099511628211);
+        for (const unsigned char *p = (const unsigned char *)e->state; *p != 0U; ++p) {
+            h ^= (uint64_t)(*p);
+            h *= UINT64_C(1099511628211);
+        }
+        uint64_t flags = (e->enabled ? 1ULL : 0ULL) |
+                         (e->connected ? 2ULL : 0ULL) |
+                         (mzt_ext_can_browse(e) ? 4ULL : 0ULL) |
+                         ((uint64_t)(unsigned int)e->connection_count << 8);
+        h ^= flags;
+        h *= UINT64_C(1099511628211);
+        for (int j = 0; j < e->connection_count; ++j) {
+            const mzt_ext_conn *ec = &e->connections[j];
+            for (const unsigned char *p = (const unsigned char *)ec->connection; *p != 0U; ++p) {
+                h ^= (uint64_t)(*p);
+                h *= UINT64_C(1099511628211);
+            }
+            h ^= (ec->connected ? 1ULL : 0ULL) | (ec->retired ? 2ULL : 0ULL);
+            h *= UINT64_C(1099511628211);
+        }
+    }
+    return h;
+}
+
 static void apply_extensions_list_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
+    bool was_loaded = s->extensions_loaded;
     size_t prev_browsable = 0U;
     for (size_t i = 0U; i < s->extension_count; ++i) {
         if (mzt_ext_can_browse(&s->extensions[i])) prev_browsable++;
     }
+    uint64_t prev_ready_sig = ext_readiness_signature(s);
 
     if (mzt_json_get(msg, "online_checks") != NULL) {
         s->ext_online_checks = mzt_json_bool(mzt_json_get(msg, "online_checks"), s->ext_online_checks);
@@ -7650,8 +7745,25 @@ static void apply_extensions_list_reply(mzt_ipc *c, const mzt_json *msg) {
             if (mzt_ext_can_browse(dst)) new_browsable++;
         }
     }
-    if (new_browsable != prev_browsable || (new_browsable > 0U && !s->extensions_loaded)) {
+    uint64_t new_ready_sig = ext_readiness_signature(s);
+    bool readiness_changed = (new_browsable != prev_browsable) ||
+                             (was_loaded && new_ready_sig != prev_ready_sig) ||
+                             (new_browsable > 0U && !was_loaded);
+    if (readiness_changed) {
         s->ext_ready_gen++;
+        art_cache_reset_all_transient(s);
+        if (was_loaded) {
+            if (s->current_ext_id[0] != '\0' || s->current_navigation.artist.key[0] != '\0' ||
+                s->current_navigation.album.key[0] != '\0') {
+                s->current_navigation = (mzt_track_navigation){0};
+                (void)mzt_ipc_fetch_status(c);
+            }
+            for (size_t i = 0; i < s->queue_count; ++i) {
+                mzt_track_navigation *nav = &s->queue_items[i].navigation;
+                if (!nav->local_library && !nav->source.file[0]) *nav = (mzt_track_navigation){0};
+            }
+            c->queue_refresh_needed = true;
+        }
     }
     s->extensions_loaded = true;
 }
@@ -8491,9 +8603,9 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
                 if (!only_route_closed) {
                     s->extensions_push_rev++;
                 }
-                if (!has_fields || f_extensions || f_signin || f_service_routing) {
+                if (!has_fields || f_signin || f_service_routing) {
                     s->ext_ready_gen++;
-                    art_cache_reset_all_transient(s);
+                    (void)art_cache_reset_all_transient(s);
                     if (s->current_ext_id[0] != '\0' || s->current_navigation.artist.key[0] != '\0' ||
                         s->current_navigation.album.key[0] != '\0') {
                         s->current_navigation = (mzt_track_navigation){0};
@@ -8504,6 +8616,10 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
                         if (!nav->local_library && !nav->source.file[0]) *nav = (mzt_track_navigation){0};
                     }
                     c->queue_refresh_needed = true;
+                } else if (f_extensions) {
+                    if (art_cache_reset_all_transient(s)) {
+                        s->ext_ready_gen++;
+                    }
                 }
                 if ((!has_fields || f_signin || f_extensions) &&
                     s->ext_signin.active && s->ext_signin.extension_id[0] != '\0') {
@@ -10207,6 +10323,7 @@ mzt_ipc *mzt_ipc_create(void) {
     copy_str(c->st.ext_destination, sizeof(c->st.ext_destination), "home");
     c->st.playback_resume.save_position = true;
     c->st.playback_resume.restore_state = true;
+    c->st.audio_profile.shared_software_volume = true;
     set_default_scan_excluded_dirs(&c->st, false);
     set_default_queue_play_config(&c->st);
     return c;

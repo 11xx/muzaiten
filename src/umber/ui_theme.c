@@ -77,30 +77,30 @@ static const mzt_theme THEME_DARK = {
     .id = MZT_THEME_DARK,
     .is_dark = true,
 
-    /* KvLibadwaitaDark palette (QT_CLASSIC_REFSPEC.md Section 1) */
-    .window_base         = MZT_RGBA(46, 46, 50, 255),    /* #2e2e32 chrome_bg */
-    .popup_bg            = MZT_RGBA(52, 52, 56, 255),    /* #343438 popup_bg */
+    /* Neutral charcoal dark palette anchored on #242424 */
+    .window_base         = MZT_RGBA(36, 36, 36, 255),    /* #242424 chrome_bg */
+    .popup_bg            = MZT_RGBA(46, 46, 46, 255),    /* #2e2e2e popup_bg */
     .surface_content     = MZT_RGBA(36, 36, 36, 255),    /* #242424 surface_base */
     .row_alt             = MZT_RGBA(43, 43, 43, 255),    /* #2b2b2b surface_alt */
-    .table_header_bg     = MZT_RGBA(44, 44, 48, 255),    /* #2c2c30 table_header_bg */
-    .recessed_dark       = MZT_RGBA(44, 44, 48, 255),
-    .status_bg           = MZT_RGBA(46, 46, 50, 255),
-    .chrome_elev         = MZT_RGBA(46, 46, 50, 255),
-    .surface_mid         = MZT_RGBA(52, 52, 56, 255),
+    .table_header_bg     = MZT_RGBA(41, 41, 41, 255),    /* #292929 table_header_bg */
+    .recessed_dark       = MZT_RGBA(31, 31, 31, 255),    /* #1f1f1f */
+    .status_bg           = MZT_RGBA(36, 36, 36, 255),    /* #242424 */
+    .chrome_elev         = MZT_RGBA(38, 38, 38, 255),    /* #262626 */
+    .surface_mid         = MZT_RGBA(44, 44, 44, 255),    /* #2c2c2c */
     .tab_active_bg       = MZT_RGBA(38, 60, 90, 255),    /* #263c5a nav_active_pill */
     .tab_active_border   = MZT_RGBA(53, 132, 228, 72),
     .tab_active_text     = MZT_RGBA(235, 235, 235, 255),
-    .input_bg            = MZT_RGBA(30, 30, 34, 255),
+    .input_bg            = MZT_RGBA(30, 30, 30, 255),    /* #1e1e1e */
 
-    .btn_normal          = MZT_RGBA(60, 60, 64, 255),
-    .btn_hover           = MZT_RGBA(255, 255, 255, 22),
-    .btn_pressed         = MZT_RGBA(255, 255, 255, 38),
-    .btn_border          = MZT_RGBA(78, 78, 84, 255),
+    .btn_normal          = MZT_RGBA(51, 51, 51, 255),    /* #333333 */
+    .btn_hover           = MZT_RGBA(61, 61, 61, 255),    /* #3d3d3d */
+    .btn_pressed         = MZT_RGBA(74, 74, 74, 255),    /* #4a4a4a */
+    .btn_border          = MZT_RGBA(69, 69, 69, 255),    /* #454545 */
     .seek_fill           = MZT_RGBA(53, 132, 228, 255),  /* #3584e4 */
-    .slider_trough       = MZT_RGBA(62, 62, 66, 255),    /* #3e3e42 */
-    .slider_trough_rim   = MZT_RGBA(48, 48, 52, 255),
-    .slider_knob         = MZT_RGBA(228, 228, 232, 255),
-    .slider_knob_border  = MZT_RGBA(24, 24, 28, 255),
+    .slider_trough       = MZT_RGBA(58, 58, 58, 255),    /* #3a3a3a */
+    .slider_trough_rim   = MZT_RGBA(46, 46, 46, 255),    /* #2e2e2e */
+    .slider_knob         = MZT_RGBA(228, 228, 228, 255), /* #e4e4e4 */
+    .slider_knob_border  = MZT_RGBA(24, 24, 24, 255),    /* #181818 */
 
     .accent              = MZT_RGBA(53, 132, 228, 255),  /* #3584e4 */
     .accent_hover        = MZT_RGBA(74, 147, 236, 255),
@@ -122,7 +122,7 @@ static const mzt_theme THEME_DARK = {
 
     .hairline_dark       = MZT_RGBA(30, 30, 30, 255),    /* #1e1e1e separator */
     .hairline_light      = MZT_RGBA(255, 255, 255, 26),
-    .border_subtle       = MZT_RGBA(58, 58, 62, 255),
+    .border_subtle       = MZT_RGBA(56, 56, 56, 255),    /* #383838 */
     .scroll_thumb        = MZT_RGBA(255, 255, 255, 56),
     .scroll_hover        = MZT_RGBA(255, 255, 255, 97),
 
@@ -142,8 +142,8 @@ static const mzt_theme THEME_DARK = {
 
     .sheet_scrim         = MZT_RGBA(0, 0, 0, 128),
     .shadow_soft         = MZT_RGBA(0, 0, 0, 145),
-    .placeholder_bg      = MZT_RGBA(32, 32, 34, 255),
-    .placeholder_disc    = MZT_RGBA(68, 68, 72, 255),
+    .placeholder_bg      = MZT_RGBA(32, 32, 32, 255),
+    .placeholder_disc    = MZT_RGBA(68, 68, 68, 255),
 };
 
 const mzt_theme *mzt_theme_get(mzt_theme_id id) {

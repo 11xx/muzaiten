@@ -1071,7 +1071,7 @@ static void emit_floating_corner_btn(mzt_ui *ui, uint32_t elem, const gishur_box
     bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, b);
     uint32_t bg = open ? th->tab_active_bg
                 : (hov ? th->btn_hover
-                       : (th->is_dark ? MZT_RGBA(42, 42, 46, 212) : MZT_RGBA(246, 246, 248, 218)));
+                       : (th->is_dark ? MZT_RGBA(42, 42, 42, 212) : MZT_RGBA(246, 246, 248, 218)));
     uint32_t bdr = (open || filter_active) ? th->accent : (hov ? th->btn_border : th->hairline_dark);
     if (hov || open) {
         mzt_emit_shadow(ui, elem, b, 6.0f, 8.0f, 2.0f, th->shadow_soft, clip);
@@ -1118,11 +1118,11 @@ static void emit_panel_search_bar(mzt_ui *ui, const gishur_box *bar, const mzt_i
     const char *mode_s = ui->psb_fuzzy ? "fuzzy" : "exact";
     const char *stat = NULL;
     if (q[0] == '\0') {
-        stat = mzt_arena_printf(ui, "%d rows · %s", ui->psb_total_rows, mode_s);
+        stat = mzt_arena_printf(ui, "%d rows, %s", ui->psb_total_rows, mode_s);
     } else if (ui->psb_match_count == 0) {
-        stat = mzt_arena_printf(ui, "No matches · %s", mode_s);
+        stat = mzt_arena_printf(ui, "No matches, %s", mode_s);
     } else {
-        stat = mzt_arena_printf(ui, "%d/%d · %s", ui->psb_match_cursor + 1, ui->psb_match_count, mode_s);
+        stat = mzt_arena_printf(ui, "%d/%d, %s", ui->psb_match_cursor + 1, ui->psb_match_count, mode_s);
     }
     float stat_w = mzt_measure_text_w(ui, stat, STYLE_CAPTION) + 10.0f;
     float right_ctrl_w = 22.0f + 22.0f + 22.0f + 12.0f;
@@ -2537,7 +2537,7 @@ static void push_player_bar_nodes(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_n
     rst.height = gishur_size_fixed(22.0f);
     mzt_push_node(ui->gctx, &rst);
 
-    /* Personal provider controls (Heart / Dislike / Details): hidden unless a personal provider is active. */
+    /* Personal provider controls (Heart / Dislike): hidden unless a personal provider is active. */
     if (mzt_ui_is_personal_provider_active(ipc)) {
         gishur_decl fav = gishur_decl_default(gishur_id_make(ID_PB_FAV_BTN), n_mr);
         fav.width = gishur_size_fixed(46.0f);
@@ -2550,11 +2550,6 @@ static void push_player_bar_nodes(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_n
             dis.height = gishur_size_fixed(24.0f);
             mzt_push_node(ui->gctx, &dis);
         }
-
-        gishur_decl det = gishur_decl_default(gishur_id_make(ID_PB_DETAILS_BTN), n_mr);
-        det.width = gishur_size_fixed(52.0f);
-        det.height = gishur_size_fixed(24.0f);
-        mzt_push_node(ui->gctx, &det);
     }
 
     gishur_decl tl = gishur_decl_default(gishur_id_make(ID_PB_TIMELINE_ROW), n_ctr);
@@ -2596,10 +2591,12 @@ static void push_player_bar_nodes(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_n
         mzt_push_node(ui->gctx, &sa);
     }
 
-    gishur_decl vi = gishur_decl_default(gishur_id_make(ID_BTN_VOL_ICON), n_rt);
-    vi.width = gishur_size_fixed(34.0f);
-    vi.height = gishur_size_fixed(34.0f);
-    mzt_push_node(ui->gctx, &vi);
+    if (mzt_ui_shows_player_volume(ipc)) {
+        gishur_decl vi = gishur_decl_default(gishur_id_make(ID_BTN_VOL_ICON), n_rt);
+        vi.width = gishur_size_fixed(34.0f);
+        vi.height = gishur_size_fixed(34.0f);
+        mzt_push_node(ui->gctx, &vi);
+    }
 
     gishur_decl rep = gishur_decl_default(gishur_id_make(ID_BTN_REPEAT), n_rt);
     rep.width = gishur_size_fixed(34.0f);
@@ -2755,17 +2752,6 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
                             b.x + 3.0f, b.y + 3.0f, 18.0f, 18.0f, 0.0f, th->err_red, 0U);
     }
 
-    if (mzt_find_box_ui(ui, gf, ID_PB_DETAILS_BTN, &b)) {
-        bool hov = has_track && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-        bool inspecting = has_track && ui->dlg.active == MZT_DLG_ANNOTATION_DETAILS;
-        if (inspecting || hov) {
-            mzt_emit_fill(ui, ID_PB_DETAILS_BTN, &b, 4.0f,
-                          inspecting ? th->tab_active_bg : th->btn_hover, 0U);
-        }
-        mzt_emit_text(ui, ID_PB_DETAILS_BTN, &b, "Details", STYLE_SMALL,
-                      has_track ? th->text_primary : th->text_muted, true, false, 0U);
-    }
-
     double dur = (ipc->duration_sec > 0.01) ? ipc->duration_sec
                : (active_tr != NULL && active_tr->duration_sec > 0.01 ? active_tr->duration_sec : 337.0);
     double el = (ipc->has_timebase) ? mzt_ipc_interpolated_elapsed_sec(ipc, mzt_now_ms())
@@ -2852,7 +2838,10 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
                       hov ? th->text_on_accent : th->accent, true, false, 0U);
     }
 
-    if (mzt_find_box_ui(ui, gf, ID_BTN_VOL_ICON, &b)) {
+    if (!mzt_ui_shows_player_volume(ipc)) {
+        ui->volume_popover_open = false;
+        if (ui->player_focus == ID_BTN_VOL_ICON) ui->player_focus = 0ULL;
+    } else if (mzt_find_box_ui(ui, gf, ID_BTN_VOL_ICON, &b)) {
         bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
         if (ui->volume_popover_open || hov) {
             mzt_emit_fill(ui, ID_BTN_VOL_ICON, &b, 5.0f,
@@ -4888,7 +4877,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
     }
 
     /* 3. PlayerBar Volume Vertical Slider Popover (36x120, matching 09-playerbar-volume.png!) */
-    if (ui->volume_popover_open && mzt_find_box_ui(ui, gf, ID_BTN_VOL_ICON, &anchor)) {
+    if (ui->volume_popover_open && mzt_ui_shows_player_volume(ipc) &&
+        mzt_find_box_ui(ui, gf, ID_BTN_VOL_ICON, &anchor)) {
         float pw = 36.0f, ph = 120.0f;
         float px = floorf(anchor.x + (anchor.width - pw) * 0.5f);
         float py = anchor.y + anchor.height + 2.0f;
@@ -6501,6 +6491,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     if (stalled) gsc_flags |= (1U << 15);
     if (dsd_seconds > 0) gsc_flags |= (1U << 16);
     gsc_flags |= failed_reads << 16U;
+    if (mzt_ui_shows_player_volume(ipc)) gsc_flags |= (UINT32_C(1) << 30U);
     if (catalogue_notice) gsc_flags |= (UINT32_C(1) << 31U);
 
     float cur_menu_h = mzt_ui_menu_height(ui);
@@ -8698,7 +8689,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         uint16_t hclip = mzt_push_clip(ui, &hclip_box);
                         float hy = top_y - hero_off;
                         gishur_box hb = {content_x, hy, content_w, hero_full_h - 6.0f, gishur_attach_idx_invalid(), 0U};
-                        mzt_emit_fill(ui, ID_LIST_VIEWPORT, &hb, 8.0f, th->surface_content, hclip);
+                        mzt_emit_fill(ui, ID_LIST_VIEWPORT, &hb, 8.0f,
+                                      th->is_dark ? th->row_alt : th->surface_content, hclip);
                         mzt_emit_border(ui, ID_LIST_VIEWPORT, &hb, 8.0f, 1.0f, th->border_subtle, hclip);
 
                         float art_s = 104.0f;
@@ -8931,7 +8923,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     if (has_hero) {
                         if (cy + hero_full_h >= vis_top && cy <= vis_bot) {
                             gishur_box hb = {content_x, cy, content_w, hero_full_h - 6.0f, gishur_attach_idx_invalid(), 0U};
-                            mzt_emit_fill(ui, ID_LIST_VIEWPORT, &hb, 8.0f, th->surface_content, eclip);
+                            mzt_emit_fill(ui, ID_LIST_VIEWPORT, &hb, 8.0f,
+                                          th->is_dark ? th->row_alt : th->surface_content, eclip);
                             mzt_emit_border(ui, ID_LIST_VIEWPORT, &hb, 8.0f, 1.0f, th->border_subtle, eclip);
 
                             float art_s = 104.0f;

@@ -7076,16 +7076,17 @@ static bool smoke_player_annotations(mzt_renderer *rnd) {
     umber_frame frame;
     const char *step = "handshake";
     if (!ui || !ipc || !smoke_scrobbler_peer(ipc, &peer)) goto done;
-    for (int i = 0; i < 2; ++i) {
-        step = i ? "title menu" : "Details button";
-        char playback[512];
-        snprintf(playback, sizeof(playback), "{\"type\":\"delta\",\"domain\":\"playback\","
+    {
+        step = "title menu";
+        const char *playback = "{\"type\":\"delta\",\"domain\":\"playback\","
             "\"status\":{\"playback\":{\"state\":\"Playing\"},\"track\":{\"path\":\"muzaiten-ext:fixture/song\","
-            "\"title\":\"Fixture song\",\"occurrence_id\":\"queue-%d\",\"extension_connection_id\":\"account-a\","
-            "\"personal\":true,\"preference\":\"neutral\",\"effective_rating\":80}}}", i);
+            "\"title\":\"Fixture song\",\"occurrence_id\":\"queue-0\",\"extension_connection_id\":\"account-a\","
+            "\"personal\":true,\"preference\":\"neutral\",\"effective_rating\":80}}}";
+        gishur_box det_b = {0};
         if (!smoke_peer_send_and_poll(peer, ipc, playback) ||
             !mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
-            !(i ? smoke_player_menu(ui, ipc, "Rating and preference") : smoke_click_label(ui, ipc, &frame, "Details")) ||
+            mzt_find_box(&ui->last_gframe, ID_PB_DETAILS_BTN, &det_b) ||
+            !smoke_player_menu(ui, ipc, "Rating and preference") ||
             ui->dlg.active != MZT_DLG_ANNOTATION_DETAILS) goto done;
         (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
         mzt_json *msg = smoke_find_command(wire, inspect);
@@ -13476,7 +13477,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     ex[0].sign_in_available = true;
                     (void)mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf);
                     bool personal_shown = mzt_find_box(&ui->last_gframe, ID_PB_FAV_BTN, &tmp_b) &&
-                                          mzt_find_box(&ui->last_gframe, ID_PB_DETAILS_BTN, &tmp_b);
+                                          !mzt_find_box(&ui->last_gframe, ID_PB_DETAILS_BTN, &tmp_b);
                     bool stop_after_ok = mzt_find_box(&ui->last_gframe, ID_PB_STOP_AFTER, &tmp_b);
                     bool attn_ok = mzt_find_box(&ui->last_gframe, ID_NAV_EXT_ATTENTION, &tmp_b);
 

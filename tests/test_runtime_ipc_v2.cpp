@@ -5085,6 +5085,26 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
         QCOMPARE(audioSet.value(QStringLiteral("gapless")).toBool(), true);
         QCOMPARE(audioSet.value(QStringLiteral("dsd_mode")).toString(), QStringLiteral("dop"));
 
+        /* Verify status.audio exposes shared_software_volume and exclusive_mode live. */
+        const QJsonObject stAfterDisable = admin.request(QStringLiteral("status"));
+        QVERIFY(stAfterDisable.value(QStringLiteral("ok")).toBool());
+        const QJsonObject stAudioOff = stAfterDisable.value(QStringLiteral("audio")).toObject();
+        QCOMPARE(stAudioOff.value(QStringLiteral("shared_software_volume")).toBool(true), false);
+        QCOMPARE(stAudioOff.value(QStringLiteral("exclusive_mode")).toBool(true), false);
+
+        /* Re-enable shared_software_volume and confirm playback delta carries updated status. */
+        const QJsonObject audioSetOn = admin.request(QStringLiteral("audio-profile-set"), {
+            {QStringLiteral("exclusive"), false},
+            {QStringLiteral("shared_software_volume"), true},
+        });
+        QVERIFY2(audioSetOn.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(audioSetOn).toJson(QJsonDocument::Compact)));
+        const QJsonObject stAfterEnable = admin.request(QStringLiteral("status"));
+        QVERIFY(stAfterEnable.value(QStringLiteral("ok")).toBool());
+        const QJsonObject stAudioOn = stAfterEnable.value(QStringLiteral("audio")).toObject();
+        QCOMPARE(stAudioOn.value(QStringLiteral("shared_software_volume")).toBool(false), true);
+        QCOMPARE(stAudioOn.value(QStringLiteral("exclusive_mode")).toBool(true), false);
+
         const QJsonObject audioRel = admin.request(QStringLiteral("audio-device-release"));
         QVERIFY2(audioRel.value(QStringLiteral("ok")).toBool(),
                  qPrintable(QJsonDocument(audioRel).toJson(QJsonDocument::Compact)));

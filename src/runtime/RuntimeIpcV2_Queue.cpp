@@ -1168,7 +1168,8 @@ QJsonObject RuntimeIpcV2::handleAudioProfileSet(const QJsonObject &args)
             m_core.setActivePlaybackProfile(profile);
             m_core.saveActivePlaybackProfile(profile);
         }
-        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")});
+        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")},
+                           {{QStringLiteral("status"), m_core.ipcStatus()}});
         return audioProfileJson(directDevices);
     };
 
@@ -1223,7 +1224,8 @@ QJsonObject RuntimeIpcV2::handleAudioDeviceTakeover(const QJsonObject &args)
             if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Could not take over audio device.") : err, QStringLiteral("device-error")));
             return;
         }
-        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")});
+        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")},
+                           {{QStringLiteral("status"), m_core.ipcStatus()}});
         auto *ctx2 = new QObject(this);
         AudioDeviceControl::readSnapshot(ctx2, [this, ctx2, sharedReply](const AudioDeviceControl::Snapshot &snap2) mutable {
             ctx2->deleteLater();
@@ -1240,7 +1242,8 @@ QJsonObject RuntimeIpcV2::handleAudioDeviceRelease(const QJsonObject &args)
         if (m_core.m_output != nullptr) {
             m_core.m_output->releaseHeldOutputDevice();
         }
-        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")});
+        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")},
+                           {{QStringLiteral("status"), m_core.ipcStatus()}});
         return handleAudioProfileStatus();
     }
     if (!AudioDeviceControl::toolingAvailable()) {
@@ -1267,7 +1270,8 @@ QJsonObject RuntimeIpcV2::handleAudioDeviceRelease(const QJsonObject &args)
             if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Could not release audio device.") : err, QStringLiteral("device-error")));
             return;
         }
-        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")});
+        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")},
+                           {{QStringLiteral("status"), m_core.ipcStatus()}});
         auto *ctx2 = new QObject(this);
         AudioDeviceControl::readSnapshot(ctx2, [this, ctx2, sharedReply](const AudioDeviceControl::Snapshot &snap2) mutable {
             ctx2->deleteLater();

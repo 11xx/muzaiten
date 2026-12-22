@@ -175,7 +175,6 @@ static const struct { uint64_t box; const char *id, *name; } player[] = {
     {ID_BTN_NEXT, "frame/next", "Next"},
     {ID_PB_FAV_BTN, "frame/favorite", "Like"},
     {ID_PB_DISLIKE_BTN, "frame/dislike", "Clear dislike"},
-    {ID_PB_DETAILS_BTN, "frame/details", "Details"},
     {ID_SEEK_TRACK, "frame/seek", "Seek"},
     {ID_PB_STOP_AFTER, "frame/stop-after", "Stop after"},
     {ID_BTN_VOL_ICON, "frame/volume", "Mute"},
@@ -228,6 +227,7 @@ static void transport(mzt_access *a, const char *root) {
             value = format(a, "%.0f of %.0f seconds", s->elapsed_sec, s->duration_sec);
             break;
         case ID_BTN_VOL_ICON:
+            if (!mzt_ui_shows_player_volume(s)) continue;
             if (s->volume_percent <= 0) name = "Unmute";
             value = format(a, "%.0f%%", s->volume_percent);
             break;

@@ -2338,15 +2338,35 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
 
         /* Dual-mode pacing:
          * - Active mode (smooth scroll, drag, flash, or dirty input): run at full display refresh_hz.
-         * - Idle mode: advance seek bar at ~100 ms when playing and sleep cleanly for near-0% idle CPU. */
+         * - Idle playback: pace seekbar redraws dynamically by physical-pixel movement while visible,
+         *   dropping back to 250 ms when occluded, minimized, paused, or in reduced-motion mode. */
         bool animating = mzt_ui_needs_continuous_frames(ui) ||
                          mzt_studio_bridge_is_animating(studio, (uint64_t)now);
         if (animating) {
             dirty = true;
         }
+        double play_interval_ms = 250.0;
+        if (st->conn == MZT_CONN_CONNECTED && st->is_playing && st->has_timebase) {
+            SDL_WindowFlags wf = win != NULL ? SDL_GetWindowFlags(win) : 0U;
+            bool occluded = !window_visible ||
+                            (wf & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED)) != 0U;
+            if (!occluded && !ui->system_reduced_motion) {
+                double frame_ms = (refresh_hz >= 24.0 && refresh_hz <= 480.0) ? (1000.0 / refresh_hz) : 16.6667;
+                if (frame_ms > 50.0) frame_ms = 50.0;
+                double pscale = (isfinite(snap.scale_x) && snap.scale_x > 0.0f) ? (double)snap.scale_x : 1.0;
+                double seek_px = ui->has_last_seek_box ? ((double)ui->last_seek_box.width * pscale) : 0.0;
+                double dur_ms = st->tb_duration_ms > 0 ? (double)st->tb_duration_ms : (st->duration_sec * 1000.0);
+                double rate = st->tb_rate > 0.0 ? st->tb_rate : 1.0;
+                double half_px_ms = (dur_ms > 0.0 && seek_px > 1.0)
+                    ? (0.5 * dur_ms / (seek_px * rate)) : 33.0;
+                if (half_px_ms < frame_ms) half_px_ms = frame_ms;
+                if (half_px_ms > 50.0) half_px_ms = 50.0;
+                play_interval_ms = half_px_ms;
+            }
+        }
         if (st->conn == MZT_CONN_CONNECTED && st->is_playing) {
             if (st->has_timebase) {
-                if (!dirty && (now - last_play_tick_ms) >= 100.0) {
+                if (!dirty && (now - last_play_tick_ms) >= play_interval_ms) {
                     last_play_tick_ms = now;
                     dirty = true;
                 }
@@ -2504,10 +2524,11 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 idle_wait_ms = 16;
             } else {
                 if (st->conn == MZT_CONN_CONNECTED && st->is_playing) {
-                    double next_play_ms = 100.0 - (now - last_play_tick_ms);
+                    double next_play_ms = play_interval_ms - (now - last_play_tick_ms);
                     int pw = (int)ceil(next_play_ms);
-                    if (pw < 8) pw = 8;
-                    if (pw > 100) pw = 100;
+                    int max_pw = (int)ceil(play_interval_ms);
+                    if (pw < 1) pw = 1;
+                    if (pw > max_pw) pw = max_pw;
                     if (pw < idle_wait_ms) idle_wait_ms = pw;
                 }
                 if (caret_focused) {
