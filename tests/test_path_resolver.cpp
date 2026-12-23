@@ -1,208 +1,215 @@
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
 #include "fs/LinkRoot.h"
 
-#include <QDir>
-#include <QFile>
-#include <QTemporaryDir>
-#include <QTest>
+#include <algorithm>
+#include <filesystem>
+#include <string>
+#include <vector>
 
-class PathResolverTest final : public QObject {
-    Q_OBJECT
-
-private slots:
-    void localPathResolvesToItself();
-    void higherPriorityLinkRootWins();
-    void mpdRelativeUriUsesMusicDirectory();
-    void writeResolutionPrefersWritableMirror();
-    void writeResolutionFailsWithoutWritableCandidate();
-    void writeResolutionHonorsLinkRootWritableFlag();
-    void readResolutionHonorsLinkRootReadableFlag();
-    void rootPrefixMatchesAndReplaces();
-    void mpdUriRejectsParentDirectoryTraversal();
-    void disabledLinkRootIsIgnored();
-};
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
-QString touchFile(const QString &path)
+std::filesystem::path touchFile(const std::filesystem::path &path)
 {
-    QDir().mkpath(QFileInfo(path).absolutePath());
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly)) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec || !nt::writeFile(path, "x")) {
         return {};
     }
-    file.write("x");
-    file.close();
     return path;
+}
+
+std::string cleanPath(const std::filesystem::path &path)
+{
+    return path.lexically_normal().string();
 }
 
 } // namespace
 
-void PathResolverTest::localPathResolvesToItself()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString path = touchFile(temp.filePath(QStringLiteral("Artist/Album/01.flac")));
-    QVERIFY(!path.isEmpty());
+class PathResolverTest final {
+public:
+    NT_SUITE(PathResolverTest)
+        NT_CASE(localPathResolvesToItself)
+        NT_CASE(higherPriorityLinkRootWins)
+        NT_CASE(mpdRelativeUriUsesMusicDirectory)
+        NT_CASE(writeResolutionPrefersWritableMirror)
+        NT_CASE(writeResolutionFailsWithoutWritableCandidate)
+        NT_CASE(writeResolutionHonorsLinkRootWritableFlag)
+        NT_CASE(readResolutionHonorsLinkRootReadableFlag)
+        NT_CASE(rootPrefixMatchesAndReplaces)
+        NT_CASE(mpdUriRejectsParentDirectoryTraversal)
+        NT_CASE(disabledLinkRootIsIgnored)
+    NT_END_SUITE()
 
-    const PathResolution resolution = PathResolver().resolveLocalPath(path.toStdString(), PathUse::Read);
-    QCOMPARE(QString::fromStdString(resolution.preferredPath), QDir::cleanPath(path));
-    QVERIFY(resolution.exists);
-    QVERIFY(resolution.readable);
-}
+    void localPathResolvesToItself()
+    {
+        nt::TempDir temp("path-resolver-");
+        NT_VERIFY(temp.isValid());
+        const auto path = touchFile(temp.filePath("Artist/Album/01.flac"));
+        NT_VERIFY(!path.empty());
 
-void PathResolverTest::higherPriorityLinkRootWins()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString low = touchFile(temp.filePath(QStringLiteral("low/Artist/Album/01.flac")));
-    const QString high = touchFile(temp.filePath(QStringLiteral("high/Artist/Album/01.flac")));
-    QVERIFY(!low.isEmpty());
-    QVERIFY(!high.isEmpty());
+        const PathResolution resolution = PathResolver().resolveLocalPath(path.string(), PathUse::Read);
+        NT_COMPARE(resolution.preferredPath, cleanPath(path));
+        NT_VERIFY(resolution.exists);
+        NT_VERIFY(resolution.readable);
+    }
 
-    std::vector<LinkRoot> roots;
-    roots.push_back({0, "low", "/gak/music", temp.filePath(QStringLiteral("low")).toStdString(), 10, true, false, true});
-    roots.push_back({0, "high", "/gak/music", temp.filePath(QStringLiteral("high")).toStdString(), 100, true, false, true});
+    void higherPriorityLinkRootWins()
+    {
+        nt::TempDir temp("path-resolver-");
+        NT_VERIFY(temp.isValid());
+        const auto low = touchFile(temp.filePath("low/Artist/Album/01.flac"));
+        const auto high = touchFile(temp.filePath("high/Artist/Album/01.flac"));
+        NT_VERIFY(!low.empty());
+        NT_VERIFY(!high.empty());
 
-    const PathResolution resolution = PathResolver(roots).resolveLocalPath("/gak/music/Artist/Album/01.flac", PathUse::Read);
-    QCOMPARE(QString::fromStdString(resolution.preferredPath), QDir::cleanPath(high));
-}
+        std::vector<LinkRoot> roots;
+        roots.push_back({0, "low", "/gak/music", temp.filePathString("low"), 10, true, false, true});
+        roots.push_back({0, "high", "/gak/music", temp.filePathString("high"), 100, true, false, true});
 
-void PathResolverTest::mpdRelativeUriUsesMusicDirectory()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString path = touchFile(temp.filePath(QStringLiteral("music/Artist/Album/02.flac")));
-    QVERIFY(!path.isEmpty());
+        const PathResolution resolution = PathResolver(roots).resolveLocalPath("/gak/music/Artist/Album/01.flac", PathUse::Read);
+        NT_COMPARE(resolution.preferredPath, cleanPath(high));
+    }
 
-    const PathResolution resolution = PathResolver().resolveMpdUri("Artist/Album/02.flac", temp.filePath(QStringLiteral("music")).toStdString(), PathUse::Read);
-    QCOMPARE(QString::fromStdString(resolution.preferredPath), QDir::cleanPath(path));
-}
+    void mpdRelativeUriUsesMusicDirectory()
+    {
+        nt::TempDir temp("path-resolver-");
+        NT_VERIFY(temp.isValid());
+        const auto path = touchFile(temp.filePath("music/Artist/Album/02.flac"));
+        NT_VERIFY(!path.empty());
 
-void PathResolverTest::writeResolutionPrefersWritableMirror()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString readOnlyPath = touchFile(temp.filePath(QStringLiteral("readonly/Artist/Album/03.flac")));
-    const QString writablePath = touchFile(temp.filePath(QStringLiteral("writable/Artist/Album/03.flac")));
-    QVERIFY(!readOnlyPath.isEmpty());
-    QVERIFY(!writablePath.isEmpty());
+        const PathResolution resolution = PathResolver().resolveMpdUri(
+            "Artist/Album/02.flac", temp.filePathString("music"), PathUse::Read);
+        NT_COMPARE(resolution.preferredPath, cleanPath(path));
+    }
 
-    QFile(readOnlyPath).setPermissions(QFile::ReadOwner | QFile::ReadUser | QFile::ReadGroup | QFile::ReadOther);
+    void writeResolutionPrefersWritableMirror()
+    {
+        nt::TempDir temp("path-resolver-");
+        NT_VERIFY(temp.isValid());
+        const auto readOnlyPath = touchFile(temp.filePath("readonly/Artist/Album/03.flac"));
+        const auto writablePath = touchFile(temp.filePath("writable/Artist/Album/03.flac"));
+        NT_VERIFY(!readOnlyPath.empty());
+        NT_VERIFY(!writablePath.empty());
 
-    std::vector<LinkRoot> roots;
-    roots.push_back({0, "writable", "/gak/music", temp.filePath(QStringLiteral("writable")).toStdString(), 100, true, true, true});
-    roots.push_back({0, "readonly", "/gak/music", temp.filePath(QStringLiteral("readonly")).toStdString(), 50, true, false, true});
+        NT_COMPARE(::chmod(readOnlyPath.c_str(), 0444), 0);
 
-    const PathResolution resolution = PathResolver(roots).resolveMpdUri("Artist/Album/03.flac", "/gak/music", PathUse::Write);
-    QCOMPARE(QString::fromStdString(resolution.preferredPath), QDir::cleanPath(writablePath));
-    QVERIFY(resolution.writable);
-}
+        std::vector<LinkRoot> roots;
+        roots.push_back({0, "writable", "/gak/music", temp.filePathString("writable"), 100, true, true, true});
+        roots.push_back({0, "readonly", "/gak/music", temp.filePathString("readonly"), 50, true, false, true});
 
-void PathResolverTest::writeResolutionFailsWithoutWritableCandidate()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString path = touchFile(temp.filePath(QStringLiteral("readonly/Artist/Album/04.flac")));
-    QVERIFY(!path.isEmpty());
-    QFile(path).setPermissions(QFile::ReadOwner | QFile::ReadUser | QFile::ReadGroup | QFile::ReadOther);
+        const PathResolution resolution = PathResolver(roots).resolveMpdUri("Artist/Album/03.flac", "/gak/music", PathUse::Write);
+        NT_COMPARE(resolution.preferredPath, cleanPath(writablePath));
+        NT_VERIFY(resolution.writable);
+    }
 
-    std::vector<LinkRoot> roots;
-    roots.push_back({0, "readonly", "/gak/music", temp.filePath(QStringLiteral("readonly")).toStdString(), 100, true, false, true});
+    void writeResolutionFailsWithoutWritableCandidate()
+    {
+        nt::TempDir temp("path-resolver-");
+        NT_VERIFY(temp.isValid());
+        const auto path = touchFile(temp.filePath("readonly/Artist/Album/04.flac"));
+        NT_VERIFY(!path.empty());
+        NT_COMPARE(::chmod(path.c_str(), 0444), 0);
 
-    const PathResolution resolution = PathResolver(roots).resolveMpdUri("Artist/Album/04.flac", "/gak/music", PathUse::Write);
-    QVERIFY(resolution.preferredPath.empty());
-    QVERIFY(!resolution.failureReason.empty());
-}
+        std::vector<LinkRoot> roots;
+        roots.push_back({0, "readonly", "/gak/music", temp.filePathString("readonly"), 100, true, false, true});
 
-void PathResolverTest::writeResolutionHonorsLinkRootWritableFlag()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    // File has OS write permissions, but its LinkRoot marks writable = false.
-    const QString mirrorPath = touchFile(temp.filePath(QStringLiteral("ro-root/Artist/Album/06.flac")));
-    QVERIFY(!mirrorPath.isEmpty());
-    QVERIFY(QFileInfo(mirrorPath).isWritable());
+        const PathResolution resolution = PathResolver(roots).resolveMpdUri("Artist/Album/04.flac", "/gak/music", PathUse::Write);
+        NT_VERIFY(resolution.preferredPath.empty());
+        NT_VERIFY(!resolution.failureReason.empty());
+    }
 
-    std::vector<LinkRoot> roots;
-    roots.push_back({0, "ro-root", "/gak/music",
-                     temp.filePath(QStringLiteral("ro-root")).toStdString(), 100, true, false, true});
+    void writeResolutionHonorsLinkRootWritableFlag()
+    {
+        nt::TempDir temp("path-resolver-");
+        NT_VERIFY(temp.isValid());
+        // File has OS write permissions, but its LinkRoot marks writable = false.
+        const auto mirrorPath = touchFile(temp.filePath("ro-root/Artist/Album/06.flac"));
+        NT_VERIFY(!mirrorPath.empty());
+        NT_VERIFY(::access(mirrorPath.c_str(), W_OK) == 0);
 
-    const PathResolution resolution = PathResolver(roots).resolveMpdUri(
-        "Artist/Album/06.flac", "/gak/music", PathUse::Write);
-    QVERIFY(resolution.preferredPath.empty());
-    const std::string cleanMirror = QDir::cleanPath(mirrorPath).toStdString();
-    QVERIFY(std::find(resolution.candidates.begin(), resolution.candidates.end(), cleanMirror) == resolution.candidates.end());
-}
+        std::vector<LinkRoot> roots;
+        roots.push_back({0, "ro-root", "/gak/music",
+                         temp.filePathString("ro-root"), 100, true, false, true});
 
-void PathResolverTest::readResolutionHonorsLinkRootReadableFlag()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    // File has OS read permissions, but its LinkRoot marks readable = false.
-    const QString writeOnlyMirror = touchFile(temp.filePath(QStringLiteral("wo-root/Artist/Album/07.flac")));
-    QVERIFY(!writeOnlyMirror.isEmpty());
-    QVERIFY(QFileInfo(writeOnlyMirror).isReadable());
+        const PathResolution resolution = PathResolver(roots).resolveMpdUri(
+            "Artist/Album/06.flac", "/gak/music", PathUse::Write);
+        NT_VERIFY(resolution.preferredPath.empty());
+        const std::string cleanMirror = cleanPath(mirrorPath);
+        NT_VERIFY(std::find(resolution.candidates.begin(), resolution.candidates.end(), cleanMirror) == resolution.candidates.end());
+    }
 
-    std::vector<LinkRoot> roots;
-    roots.push_back({0, "wo-root", "/gak/music",
-                     temp.filePath(QStringLiteral("wo-root")).toStdString(), 100, false, true, true});
+    void readResolutionHonorsLinkRootReadableFlag()
+    {
+        nt::TempDir temp("path-resolver-");
+        NT_VERIFY(temp.isValid());
+        // File has OS read permissions, but its LinkRoot marks readable = false.
+        const auto writeOnlyMirror = touchFile(temp.filePath("wo-root/Artist/Album/07.flac"));
+        NT_VERIFY(!writeOnlyMirror.empty());
+        NT_VERIFY(::access(writeOnlyMirror.c_str(), R_OK) == 0);
 
-    const PathResolution readRes = PathResolver(roots).resolveMpdUri(
-        "Artist/Album/07.flac", "/gak/music", PathUse::Read);
-    QVERIFY(readRes.preferredPath.empty());
-    const std::string cleanMirror = QDir::cleanPath(writeOnlyMirror).toStdString();
-    QVERIFY(std::find(readRes.candidates.begin(), readRes.candidates.end(), cleanMirror) == readRes.candidates.end());
+        std::vector<LinkRoot> roots;
+        roots.push_back({0, "wo-root", "/gak/music",
+                         temp.filePathString("wo-root"), 100, false, true, true});
 
-    const PathResolution writeRes = PathResolver(roots).resolveMpdUri(
-        "Artist/Album/07.flac", "/gak/music", PathUse::Write);
-    QCOMPARE(QString::fromStdString(writeRes.preferredPath), QDir::cleanPath(writeOnlyMirror));
-}
+        const PathResolution readRes = PathResolver(roots).resolveMpdUri(
+            "Artist/Album/07.flac", "/gak/music", PathUse::Read);
+        NT_VERIFY(readRes.preferredPath.empty());
+        const std::string cleanMirror = cleanPath(writeOnlyMirror);
+        NT_VERIFY(std::find(readRes.candidates.begin(), readRes.candidates.end(), cleanMirror) == readRes.candidates.end());
 
-void PathResolverTest::rootPrefixMatchesAndReplaces()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString mirror = touchFile(temp.filePath(QStringLiteral("mirror/music/song.flac")));
-    QVERIFY(!mirror.isEmpty());
+        const PathResolution writeRes = PathResolver(roots).resolveMpdUri(
+            "Artist/Album/07.flac", "/gak/music", PathUse::Write);
+        NT_COMPARE(writeRes.preferredPath, cleanPath(writeOnlyMirror));
+    }
 
-    std::vector<LinkRoot> roots;
-    roots.push_back({0, "root", "/",
-                     temp.filePath(QStringLiteral("mirror")).toStdString(), 100, true, false, true});
+    void rootPrefixMatchesAndReplaces()
+    {
+        nt::TempDir temp("path-resolver-");
+        NT_VERIFY(temp.isValid());
+        const auto mirror = touchFile(temp.filePath("mirror/music/song.flac"));
+        NT_VERIFY(!mirror.empty());
 
-    const PathResolution res = PathResolver(roots).resolveLocalPath(
-        "/music/song.flac", PathUse::Read);
-    QCOMPARE(QString::fromStdString(res.preferredPath), QDir::cleanPath(mirror));
-}
+        std::vector<LinkRoot> roots;
+        roots.push_back({0, "root", "/",
+                         temp.filePathString("mirror"), 100, true, false, true});
 
-void PathResolverTest::mpdUriRejectsParentDirectoryTraversal()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString secret = touchFile(temp.filePath(QStringLiteral("secret.flac")));
-    QVERIFY(!secret.isEmpty());
-    const QString musicDir = temp.filePath(QStringLiteral("music"));
-    QDir().mkpath(musicDir);
+        const PathResolution res = PathResolver(roots).resolveLocalPath(
+            "/music/song.flac", PathUse::Read);
+        NT_COMPARE(res.preferredPath, cleanPath(mirror));
+    }
 
-    const PathResolution res = PathResolver().resolveMpdUri(
-        "../secret.flac", musicDir.toStdString(), PathUse::Read);
-    QVERIFY(res.preferredPath.empty());
-    QVERIFY(!res.failureReason.empty());
-}
+    void mpdUriRejectsParentDirectoryTraversal()
+    {
+        nt::TempDir temp("path-resolver-");
+        NT_VERIFY(temp.isValid());
+        const auto secret = touchFile(temp.filePath("secret.flac"));
+        NT_VERIFY(!secret.empty());
+        NT_VERIFY(temp.mkpath("music"));
 
-void PathResolverTest::disabledLinkRootIsIgnored()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString disabledPath = touchFile(temp.filePath(QStringLiteral("disabled/Artist/Album/05.flac")));
-    QVERIFY(!disabledPath.isEmpty());
+        const PathResolution res = PathResolver().resolveMpdUri(
+            "../secret.flac", temp.filePathString("music"), PathUse::Read);
+        NT_VERIFY(res.preferredPath.empty());
+        NT_VERIFY(!res.failureReason.empty());
+    }
 
-    std::vector<LinkRoot> roots;
-    roots.push_back({0, "disabled", "/gak/music", temp.filePath(QStringLiteral("disabled")).toStdString(), 100, true, false, false});
+    void disabledLinkRootIsIgnored()
+    {
+        nt::TempDir temp("path-resolver-");
+        NT_VERIFY(temp.isValid());
+        const auto disabledPath = touchFile(temp.filePath("disabled/Artist/Album/05.flac"));
+        NT_VERIFY(!disabledPath.empty());
 
-    const PathResolution resolution = PathResolver(roots).resolveMpdUri("Artist/Album/05.flac", "/gak/music", PathUse::Read);
-    QVERIFY(resolution.preferredPath.empty());
-    QVERIFY(!resolution.failureReason.empty());
-}
+        std::vector<LinkRoot> roots;
+        roots.push_back({0, "disabled", "/gak/music", temp.filePathString("disabled"), 100, true, false, false});
 
-QTEST_MAIN(PathResolverTest)
-#include "test_path_resolver.moc"
+        const PathResolution resolution = PathResolver(roots).resolveMpdUri("Artist/Album/05.flac", "/gak/music", PathUse::Read);
+        NT_VERIFY(resolution.preferredPath.empty());
+        NT_VERIFY(!resolution.failureReason.empty());
+    }
+};
+
+NT_MAIN(PathResolverTest)

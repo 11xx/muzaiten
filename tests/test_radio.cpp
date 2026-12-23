@@ -1,13 +1,16 @@
 #include "core/FoldKey.h"
 #include "core/GenreTags.h"
-#include "TestJsonQt.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
-#include "TestSqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "features/QualityRank.h"
 #include "features/SongIdentity.h"
 #include "indexer/DspVersion.h"
+#include "native/Json.h"
+#include "native/SqliteDb.h"
+#include "native/Utf8.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 #include "reco/AffinityPool.h"
 #include "reco/ArtistRadio.h"
 #include "reco/RadioFilters.h"
@@ -19,47 +22,59 @@
 #include "reco/WeightLearnerData.h"
 #include "scrobble/ListenHistoryStore.h"
 
-#include <random>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QSet>
-#include <QTemporaryDir>
-#include <QUuid>
-#include <QtTest>
-#include <QVariant>
-
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <iomanip>
 #include <limits>
+#include <random>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace {
 
-QJsonObject toQObj(const muzaiten::native::Json &j)
+using muzaiten::native::Json;
+
+std::string padInt(int value, int width)
 {
-    return QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(j)).object();
+    std::ostringstream oss;
+    oss << std::setw(width) << std::setfill('0') << value;
+    return oss.str();
 }
 
-muzaiten::native::Json fromQObj(const QJsonObject &o)
+bool jsonArrayContainsString(const Json &arr, std::string_view target)
 {
-    return muzaiten::jsonqt::parseJsonObject(QJsonDocument(o).toJson(QJsonDocument::Compact))
-        .value_or(muzaiten::native::Json::object());
+    if (!arr.is_array()) {
+        return false;
+    }
+    for (const Json &elem : arr.asArray()) {
+        if (muzaiten::native::getString(elem) == target) {
+            return true;
+        }
+    }
+    return false;
 }
 
-TrackScorer::Candidate makeCandidate(const QString &path, const QString &artistFolded,
-                                     const QStringList &genresFolded, int year = 0,
+TrackScorer::Candidate makeCandidate(std::string_view path, std::string_view artistFolded,
+                                     const std::vector<std::string> &genresFolded, int year = 0,
                                      int rating = -1, bool hasUserRating = false,
-                                     const QString &albumKey = {}, const QString &songKey = {},
+                                     std::string_view albumKey = {}, std::string_view songKey = {},
                                      double tempoBpm = -1.0, double energy = -1.0,
                                      std::int64_t contentGroupId = -1)
 {
     TrackScorer::Candidate candidate;
-    candidate.path = path.toStdString();
+    candidate.path = std::string(path);
     candidate.contentGroupId = contentGroupId;
-    candidate.songKey = songKey.isEmpty() ? ("path:" + candidate.path) : songKey.toStdString();
-    candidate.artistFolded = artistFolded.toStdString();
-    candidate.albumKey = albumKey.isEmpty() ? (candidate.artistFolded + "\nalbum") : albumKey.toStdString();
-    for (const QString &g : genresFolded) candidate.genresFolded.push_back(g.toStdString());
+    candidate.songKey = songKey.empty() ? ("path:" + candidate.path) : std::string(songKey);
+    candidate.artistFolded = std::string(artistFolded);
+    candidate.albumKey = albumKey.empty() ? (candidate.artistFolded + "\nalbum") : std::string(albumKey);
+    candidate.genresFolded = genresFolded;
     candidate.year = year;
     candidate.tempoBpm = tempoBpm;
     candidate.energy = energy;
@@ -68,44 +83,40 @@ TrackScorer::Candidate makeCandidate(const QString &path, const QString &artistF
     return candidate;
 }
 
-double componentValue(const TrackScorer::Scored &scored, const QString &name)
+double componentValue(const TrackScorer::Scored &scored, std::string_view name)
 {
-    const std::string target = name.toStdString();
     for (const TrackScorer::Component &component : scored.components) {
-        if (component.name == target) {
+        if (component.name == name) {
             return component.value;
         }
     }
     return 0.0;
 }
 
-bool hasComponent(const TrackScorer::Scored &scored, const QString &name)
+bool hasComponent(const TrackScorer::Scored &scored, std::string_view name)
 {
-    const std::string target = name.toStdString();
     for (const TrackScorer::Component &component : scored.components) {
-        if (component.name == target) {
+        if (component.name == name) {
             return true;
         }
     }
     return false;
 }
 
-double componentValue(const std::vector<TrackScorer::Component> &components, const QString &name)
+double componentValue(const std::vector<TrackScorer::Component> &components, std::string_view name)
 {
-    const std::string target = name.toStdString();
     for (const TrackScorer::Component &component : components) {
-        if (component.name == target) {
+        if (component.name == name) {
             return component.value;
         }
     }
     return 0.0;
 }
 
-bool hasComponent(const std::vector<TrackScorer::Component> &components, const QString &name)
+bool hasComponent(const std::vector<TrackScorer::Component> &components, std::string_view name)
 {
-    const std::string target = name.toStdString();
     for (const TrackScorer::Component &component : components) {
-        if (component.name == target) {
+        if (component.name == name) {
             return true;
         }
     }
@@ -113,23 +124,22 @@ bool hasComponent(const std::vector<TrackScorer::Component> &components, const Q
 }
 
 WeightLearner::Sample learnerSample(bool earlySkip,
-                                    std::initializer_list<QPair<QString, double>> features,
+                                    std::initializer_list<std::pair<std::string, double>> features,
                                     double weight = 1.0)
 {
     WeightLearner::Sample sample;
     sample.earlySkip = earlySkip;
     sample.weight = weight;
-    for (const QPair<QString, double> &feature : features) {
-        sample.features.emplace(feature.first.toStdString(), feature.second);
+    for (const auto &feature : features) {
+        sample.features.emplace(feature.first, feature.second);
     }
     return sample;
 }
 
-double learnedMultiplier(const WeightLearner::Result &result, const QString &componentName)
+double learnedMultiplier(const WeightLearner::Result &result, std::string_view componentName)
 {
-    const std::string target = componentName.toStdString();
     for (const WeightLearner::ComponentResult &row : result.components) {
-        if (row.componentName == target) {
+        if (row.componentName == componentName) {
             return row.multiplier;
         }
     }
@@ -144,17 +154,6 @@ Track resolvePathToTrack(const std::string &path)
     return track;
 }
 
-TrackScorer::Candidate makeCandidate(const std::string &path, const QString &artistFolded,
-                                     const QStringList &genresFolded, int year = 0,
-                                     int rating = -1, bool hasUserRating = false,
-                                     const QString &albumKey = {}, const QString &songKey = {},
-                                     double tempoBpm = -1.0, double energy = -1.0,
-                                     std::int64_t contentGroupId = -1)
-{
-    return makeCandidate(QString::fromStdString(path), artistFolded, genresFolded, year, rating,
-                         hasUserRating, albumKey, songKey, tempoBpm, energy, contentGroupId);
-}
-
 Track playedTrack(const std::string &path, const std::string &artistName)
 {
     Track track = resolvePathToTrack(path);
@@ -162,28 +161,18 @@ Track playedTrack(const std::string &path, const std::string &artistName)
     return track;
 }
 
-Track playedTrack(const std::string &path, const QString &artistName)
+std::vector<std::string> trackPaths(const std::vector<Track> &tracks)
 {
-    return playedTrack(path, artistName.toStdString());
-}
-
-Track playedTrack(const QString &path, const QString &artistName)
-{
-    return playedTrack(path.toStdString(), artistName.toStdString());
-}
-
-QStringList trackPaths(const std::vector<Track> &tracks)
-{
-    QStringList paths;
-    paths.reserve(static_cast<qsizetype>(tracks.size()));
+    std::vector<std::string> paths;
+    paths.reserve(tracks.size());
     for (const Track &track : tracks) {
-        paths.push_back(QString::fromStdString(track.path));
+        paths.push_back(track.path);
     }
     return paths;
 }
 
 TrackScorer::Affinity makeAffinity(int playEvents, int finished, int skipped,
-                                   qint64 lastPlayedAtSecs, int listenCount, int baselineMax)
+                                   std::int64_t lastPlayedAtSecs, int listenCount, int baselineMax)
 {
     TrackScorer::Affinity affinity;
     affinity.playEvents = playEvents;
@@ -195,28 +184,17 @@ TrackScorer::Affinity makeAffinity(int playEvents, int finished, int skipped,
     return affinity;
 }
 
-void QCOMPARE_AFFINITY(const TrackScorer::Affinity &actual, const TrackScorer::Affinity &expected)
+void NT_COMPARE_AFFINITY(const TrackScorer::Affinity &actual, const TrackScorer::Affinity &expected)
 {
-    QCOMPARE(actual.playEvents, expected.playEvents);
-    QCOMPARE(actual.finished, expected.finished);
-    QCOMPARE(actual.skipped, expected.skipped);
-    QCOMPARE(actual.lastPlayedAtSecs, expected.lastPlayedAtSecs);
-    QCOMPARE(actual.listenCount, expected.listenCount);
-    QCOMPARE(actual.baselineMax, expected.baselineMax);
+    NT_COMPARE(actual.playEvents, expected.playEvents);
+    NT_COMPARE(actual.finished, expected.finished);
+    NT_COMPARE(actual.skipped, expected.skipped);
+    NT_COMPARE(actual.lastPlayedAtSecs, expected.lastPlayedAtSecs);
+    NT_COMPARE(actual.listenCount, expected.listenCount);
+    NT_COMPARE(actual.baselineMax, expected.baselineMax);
 }
 
-bool containsCandidatePath(const std::vector<TrackScorer::Candidate> &candidates, const QString &path)
-{
-    const std::string target = path.toStdString();
-    for (const TrackScorer::Candidate &candidate : candidates) {
-        if (candidate.path == target) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool containsCandidatePath(const std::vector<TrackScorer::Candidate> &candidates, const std::string &path)
+bool containsCandidatePath(const std::vector<TrackScorer::Candidate> &candidates, std::string_view path)
 {
     for (const TrackScorer::Candidate &candidate : candidates) {
         if (candidate.path == path) {
@@ -241,10 +219,151 @@ bool vecContains(const std::vector<T> &v, const T &val)
 
 } // namespace
 
-class RadioTest final : public QObject {
-    Q_OBJECT
+class RadioTest final {
+public:
+    NT_SUITE(RadioTest)
+        NT_CASE(songKeyPrefersRecordingMbid)
+        NT_CASE(songKeyFallsBackToFoldedArtistTitle)
+        NT_CASE(albumGroupKeyPrefersReleaseGroupMbid)
+        NT_CASE(affinityPoolSumsDuplicateSongHistory)
+        NT_CASE(affinityPoolLeavesUnmappedPathsUnchanged)
+        NT_CASE(affinityPoolEmptyMapIsNoOp)
+        NT_CASE(rediscoveryLovedOldPasses)
+        NT_CASE(rediscoveryRecentFails)
+        NT_CASE(rediscoveryUnlovedFails)
+        NT_CASE(rediscoveryRelaxationKicksIn)
+        NT_CASE(deepCutsLikedArtistRarePasses)
+        NT_CASE(deepCutsOverplayedFails)
+        NT_CASE(deepCutsSkipStainedFails)
+        NT_CASE(radioFiltersExcludeFlaggedCandidates)
+        NT_CASE(radioFiltersDropNoLearnBeforeSongPooling)
+        NT_CASE(genreOverlapDominates)
+        NT_CASE(genreIdfSaturatesOnRareSharedGenre)
+        NT_CASE(genreIdfPartialOnBroadSharedGenre)
+        NT_CASE(genreCrowdingDampensTagSoupMatches)
+        NT_CASE(genreAbsentWithNoSharedGenres)
+        NT_CASE(genreAbsentWithEmptyIdfMap)
+        NT_CASE(dspClapAvailabilitySuppressesGenre)
+        NT_CASE(genreFallbackActivatesWhenDspClapIsIncomplete)
+        NT_CASE(mixedDspClapAvailabilityFallsBackToGenre)
+        NT_CASE(scoringWeightsJsonOverridesDefaults)
+        NT_CASE(scoringWeightsJsonRoundTripsAllFields)
+        NT_CASE(scoringWeightSpecsRoundTripThroughJson)
+        NT_CASE(genreWeightSpecsAreMarkedFallbackOnly)
+        NT_CASE(scoringWeightsJsonRejectsUnknownAndInvalidFields)
+        NT_CASE(weightLearnerLearnsDirectionalMultipliers)
+        NT_CASE(weightLearnerStrengthensVindicatedPenalties)
+        NT_CASE(weightLearnerWeakensUselessPenalties)
+        NT_CASE(weightLearnerDataPreservesPenaltyGradientSign)
+        NT_CASE(weightLearnerIsDeterministic)
+        NT_CASE(weightLearnerClampsExtremeSuggestions)
+        NT_CASE(weightLearnerRefusesSparseData)
+        NT_CASE(weightLearnerScalesSamplesByWeight)
+        NT_CASE(eraDecaysWithYearGap)
+        NT_CASE(tempoAndEnergyUseSonicProximity)
+        NT_CASE(unknownTempoOrEnergyYieldsNoComponent)
+        NT_CASE(audioComponentUsesEmbeddingCosine)
+        NT_CASE(unknownAudioEmbeddingYieldsNoComponent)
+        NT_CASE(skipPenaltyScalesWithSkipRate)
+        NT_CASE(recencyPenaltyDecaysWithTime)
+        NT_CASE(noveltyAtZeroHistoryScalesWithExploration)
+        NT_CASE(decayInactiveBeforeThreshold)
+        NT_CASE(linearDecayProgression)
+        NT_CASE(exponentialDecayProgression)
+        NT_CASE(decayFloorsAreEnforced)
+        NT_CASE(sessionDepthDecaysBehavioralWeights)
+        NT_CASE(sessionDecayPreservesSonicHierarchy)
+        NT_CASE(componentsSumAndSignsMatchScore)
+        NT_CASE(unratedAndUnknownYearYieldNoComponent)
+        NT_CASE(mutationGenerationMovesEvenWhenNoPickResolves)
+        NT_CASE(unresolvedPinnedCandidateLeavesConstraintsUntouched)
+        NT_CASE(artistThrottleNeverPicksSameArtistConsecutively)
+        NT_CASE(albumCapLimitsTracksPerAlbum)
+        NT_CASE(songKeyDedupUsesRecordingMbid)
+        NT_CASE(songKeyDedupFallsBackToArtistTitle)
+        NT_CASE(albumCapUsesReleaseGroupKey)
+        NT_CASE(noRepeatsWithinSession)
+        NT_CASE(excludePathsAreRespected)
+        NT_CASE(rollingContextDriftsGenreWindow)
+        NT_CASE(rollingSonicContextUsesPlayedMean)
+        NT_CASE(anchorlessInitialContextUsesScalarsAndEmbedding)
+        NT_CASE(substitutedBestCopyFeedsRollingContext)
+        NT_CASE(rollingAudioContextUsesSeedAndPlayedEmbeddings)
+        NT_CASE(reasonForNonEmptyOnPick)
+        NT_CASE(reasonComponentsRoundTripFromPick)
+        NT_CASE(resolvedPickStoresReasonUnderResolvedPath)
+        NT_CASE(deferredResolutionAliasesWorkerPick)
+        NT_CASE(pickReasonsEnumeratesStoredComponents)
+        NT_CASE(reasonSentencePicksTopPhrases)
+        NT_CASE(reasonSentenceNamesAudio)
+        NT_CASE(reasonSentenceNamesTempoAndEnergy)
+        NT_CASE(reasonSentenceHandlesPenaltyOnly)
+        NT_CASE(reasonSentenceEmptyOnEmptyInput)
+        NT_CASE(reasonBreakdownFormatsSigned)
+        NT_CASE(setExplorationTakesEffectOnSubsequentPicks)
+        NT_CASE(batchOfFifteenRespectsThrottlesAndIsDistinct)
+        NT_CASE(movingBatchMatchesRepeatedSingles)
+        NT_CASE(movingPendingArtistThrottlePersistsAcrossCalls)
+        NT_CASE(retainPendingPathsReportsNoOpRemovalAndReorder)
+        NT_CASE(movingConfirmationReplacesPendingContext)
+        NT_CASE(movingPendingInvalidationDoesNotConfirm)
+        NT_CASE(movingConfirmedContextSurvivesPendingReconciliation)
+        NT_CASE(movingConfirmedWeightsOutliveArtistThrottle)
+        NT_CASE(movingConfirmedContextPrunesAtBoundedSize)
+        NT_CASE(movingWeightedContextUsesConfirmedFields)
+        NT_CASE(movingWeightedContextUsesDecayedFields)
+        NT_CASE(movingRestoredStateValidatesSnapshots)
+        NT_CASE(movingRestoredHistoryIsBounded)
+        NT_CASE(movingRestoredConfirmedRowsFilterBeforeBound)
+        NT_CASE(movingPendingOnlyGhostSnapshotIsRejected)
+        NT_CASE(movingAliasCollisionRejectsUnrelatedDestination)
+        NT_CASE(movingSinglePermanentVectorPreservesLegacySequence)
+        NT_CASE(movingAnchorsRoundRobinIsReproducible)
+        NT_CASE(multiAnchorSchedulingAndExclusion)
+        NT_CASE(movingConstraintStateRoundTrips)
+        NT_CASE(movingStateRestoresAliasesAndRngAcrossReorderedAnchors)
+        NT_CASE(movingUnresolvedAttemptsDoNotRecordState)
+        NT_CASE(movingAliasRewritesPendingIdentity)
+        NT_CASE(movingForeignTrackSurvivesFreshRestore)
+        NT_CASE(isEarlySkipUsesHalfDurationCappedAtFourMinutes)
+        NT_CASE(anchorlessSessionDriftsFromPlayedContext)
+        NT_CASE(syntheticArtistSeedThrottlesSeedArtistAndIsNotPickable)
+        NT_CASE(foreignNotePlayedEntersRollingConstraints)
+        NT_CASE(constraintStateRoundTripPreservesSequencing)
+        NT_CASE(artistConstraintStateMetadataRoundTrips)
+        NT_CASE(radioCandidatesJoinsGenresAndFallback)
+        NT_CASE(unplayableTracksAreNeverRadioCandidates)
+        NT_CASE(neighborCandidateRowsAugmentTagPoorPoolAndRespectFlags)
+        NT_CASE(featureStoreV3ScalarsFeedTempoEnergyScoring)
+        NT_CASE(genreAliasesExpandCandidatesAndMergeCounts)
+        NT_CASE(radioWeightProfilesRoundTrip)
+        NT_CASE(ignoredRadioGenresRoundTripAndSuppressCandidateJoins)
+        NT_CASE(ignoredRadioGenresCanonicalizeAliasesAndPreserveVisibility)
+        NT_CASE(genreTrackCountsAggregatesAcrossLibrary)
+        NT_CASE(artistSeedGenresAggregateFrequencyAliasesIgnoresAndCap)
+        NT_CASE(artistMedianYearIgnoresUnknowns)
+        NT_CASE(artistRepresentativeTrackUsesRatingThenAffinity)
+        NT_CASE(artistAudioCentroidAveragesUpToEightRatedAndAffinityGroupsDeterministically)
+        NT_CASE(artistAudioCentroidHandlesSparseInvalidIncompatibleDuplicatesAndFallbacks)
+        NT_CASE(artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsEligibility)
+        NT_CASE(sampleArtistsForGenreReturnsDeterministicNames)
+        NT_CASE(genrePipeBackfillResplitsStoredMetadata)
+        NT_CASE(trackAffinitiesAggregateAllSources)
+        NT_CASE(contentGroupAffinityPoolsDisagreeingTags)
+        NT_CASE(contentGroupSongKeyDedupsRadioSession)
+        NT_CASE(contentGroupResolverQueuesBestOrPinnedCopy)
+        NT_CASE(genreTagsSplitPipeSeparators)
+        NT_CASE(genreCanonicalIdentityAndMapping)
+        NT_CASE(genreCanonicalStoplistAfterMapping)
+        NT_CASE(nonGenrePlaceholdersAreStoplisted)
+        NT_CASE(informativeFiltersStoplistedGenres)
+        NT_CASE(foldKeyArtistTokensHandlesMultiArtistFeaturedAndBands)
+        NT_CASE(radioSessionThrottlesMultiArtistTokens)
+        NT_CASE(radioSessionUnifiesAlbumGroupCapWithReleaseGroupMbid)
+        NT_CASE(radioSessionBoltzmannExplorationScalesWindowAndSpread)
+        NT_CASE(radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossDecay)
+    NT_END_SUITE()
 
-private slots:
     // FoldKey
     void songKeyPrefersRecordingMbid();
     void songKeyFallsBackToFoldedArtistTitle();
@@ -408,22 +527,22 @@ private slots:
 
 void RadioTest::songKeyPrefersRecordingMbid()
 {
-    QCOMPARE(FoldKey::songKey("recording-1", "Artist", "Title"),
+    NT_COMPARE(FoldKey::songKey("recording-1", "Artist", "Title"),
              "mbid:recording-1");
 }
 
 void RadioTest::songKeyFallsBackToFoldedArtistTitle()
 {
-    QCOMPARE(FoldKey::songKey({}, "  The  Artist  ", "  The  Title  "),
+    NT_COMPARE(FoldKey::songKey({}, "  The  Artist  ", "  The  Title  "),
              "at:the artist\nthe title");
 }
 
 void RadioTest::albumGroupKeyPrefersReleaseGroupMbid()
 {
-    QCOMPARE(FoldKey::albumGroupKey("release-group-1", "Artist",
+    NT_COMPARE(FoldKey::albumGroupKey("release-group-1", "Artist",
                                     "Album"),
              "rg:release-group-1");
-    QCOMPARE(FoldKey::albumGroupKey({}, "  Album  Artist  ", "  Album  "),
+    NT_COMPARE(FoldKey::albumGroupKey({}, "  Album  Artist  ", "  Album  "),
              "album artist\nalbum");
 }
 
@@ -445,9 +564,9 @@ void RadioTest::affinityPoolSumsDuplicateSongHistory()
         AffinityPool::poolBySongKey(byPath, pathToSongKey);
     const TrackScorer::Affinity expected = makeAffinity(6, 4, 1, 250, 8, 12);
 
-    QCOMPARE_AFFINITY(pooled.at("/album.flac"), expected);
-    QCOMPARE_AFFINITY(pooled.at("/compilation.opus"), expected);
-    QCOMPARE_AFFINITY(pooled.at("/portable.mp3"), expected);
+    NT_COMPARE_AFFINITY(pooled.at("/album.flac"), expected);
+    NT_COMPARE_AFFINITY(pooled.at("/compilation.opus"), expected);
+    NT_COMPARE_AFFINITY(pooled.at("/portable.mp3"), expected);
 }
 
 void RadioTest::affinityPoolLeavesUnmappedPathsUnchanged()
@@ -463,8 +582,8 @@ void RadioTest::affinityPoolLeavesUnmappedPathsUnchanged()
     const std::unordered_map<std::string, TrackScorer::Affinity> pooled =
         AffinityPool::poolBySongKey(byPath, pathToSongKey);
 
-    QCOMPARE(pooled.size(), 1);
-    QCOMPARE_AFFINITY(pooled.at("/unmapped.flac"), original);
+    NT_COMPARE(pooled.size(), 1);
+    NT_COMPARE_AFFINITY(pooled.at("/unmapped.flac"), original);
 }
 
 void RadioTest::affinityPoolEmptyMapIsNoOp()
@@ -477,75 +596,75 @@ void RadioTest::affinityPoolEmptyMapIsNoOp()
     const std::unordered_map<std::string, TrackScorer::Affinity> pooled =
         AffinityPool::poolBySongKey(byPath, {});
 
-    QCOMPARE(pooled.size(), 1);
-    QCOMPARE_AFFINITY(pooled.at("/song.flac"), original);
+    NT_COMPARE(pooled.size(), 1);
+    NT_COMPARE_AFFINITY(pooled.at("/song.flac"), original);
 }
 
 // ---- RadioMix --------------------------------------------------------------
 
 void RadioTest::rediscoveryLovedOldPasses()
 {
-    constexpr qint64 now = 1'000'000'000;
+    constexpr std::int64_t now = 1'000'000'000;
     const std::vector<TrackScorer::Candidate> filtered = RadioMix::filterCandidates(
         RadioMix::Mode::Rediscovery,
-        {makeCandidate(QStringLiteral("/old-loved"), QStringLiteral("artist"), {}, 0, 80, true)},
+        {makeCandidate(std::string("/old-loved"), std::string("artist"), {}, 0, 80, true)},
         {{"/old-loved", makeAffinity(0, 0, 0, now - 181 * 86400, 0, 0)}},
         now);
 
-    QCOMPARE(filtered.size(), 1);
-    QCOMPARE(filtered.front().path, std::string("/old-loved"));
+    NT_COMPARE(filtered.size(), 1);
+    NT_COMPARE(filtered.front().path, std::string("/old-loved"));
 }
 
 void RadioTest::rediscoveryRecentFails()
 {
-    constexpr qint64 now = 1'000'000'000;
+    constexpr std::int64_t now = 1'000'000'000;
     const std::vector<TrackScorer::Candidate> filtered = RadioMix::filterCandidates(
         RadioMix::Mode::Rediscovery,
-        {makeCandidate(QStringLiteral("/recent-loved"), QStringLiteral("artist"), {}, 0, 90, true)},
+        {makeCandidate(std::string("/recent-loved"), std::string("artist"), {}, 0, 90, true)},
         {{"/recent-loved", makeAffinity(0, 0, 0, now - 30 * 86400, 0, 0)}},
         now);
 
-    QVERIFY(filtered.empty());
+    NT_VERIFY(filtered.empty());
 }
 
 void RadioTest::rediscoveryUnlovedFails()
 {
-    constexpr qint64 now = 1'000'000'000;
+    constexpr std::int64_t now = 1'000'000'000;
     const std::vector<TrackScorer::Candidate> filtered = RadioMix::filterCandidates(
         RadioMix::Mode::Rediscovery,
-        {makeCandidate(QStringLiteral("/old-unloved"), QStringLiteral("artist"), {}, 0, 40, true)},
+        {makeCandidate(std::string("/old-unloved"), std::string("artist"), {}, 0, 40, true)},
         {{"/old-unloved", makeAffinity(0, 4, 0, now - 220 * 86400, 0, 0)}},
         now);
 
-    QVERIFY(filtered.empty());
+    NT_VERIFY(filtered.empty());
 }
 
 void RadioTest::rediscoveryRelaxationKicksIn()
 {
-    constexpr qint64 now = 1'000'000'000;
+    constexpr std::int64_t now = 1'000'000'000;
     std::vector<TrackScorer::Candidate> candidates;
     std::unordered_map<std::string, TrackScorer::Affinity> affinities;
     for (int i = 0; i < 49; ++i) {
-        const QString path = QStringLiteral("/strict%1").arg(i);
-        candidates.push_back(makeCandidate(path, QStringLiteral("artist%1").arg(i), {}, 0, 75, true));
-        affinities.emplace(path.toStdString(), makeAffinity(0, 0, 0, now - 220 * 86400, 0, 0));
+        const std::string path = std::string("/strict") + std::to_string(i) + "";
+        candidates.push_back(makeCandidate(path, std::string("artist") + std::to_string(i) + "", {}, 0, 75, true));
+        affinities.emplace(path, makeAffinity(0, 0, 0, now - 220 * 86400, 0, 0));
     }
-    candidates.push_back(makeCandidate(QStringLiteral("/relaxed"), QStringLiteral("artist-relaxed"),
+    candidates.push_back(makeCandidate(std::string("/relaxed"), std::string("artist-relaxed"),
                                        {}, 0, 80, true));
     affinities.emplace("/relaxed", makeAffinity(0, 0, 0, now - 120 * 86400, 0, 0));
 
     const std::vector<TrackScorer::Candidate> filtered =
         RadioMix::filterCandidates(RadioMix::Mode::Rediscovery, candidates, affinities, now);
 
-    QCOMPARE(filtered.size(), 50);
-    QVERIFY(containsCandidatePath(filtered, QStringLiteral("/relaxed")));
+    NT_COMPARE(filtered.size(), 50);
+    NT_VERIFY(containsCandidatePath(filtered, std::string("/relaxed")));
 }
 
 void RadioTest::deepCutsLikedArtistRarePasses()
 {
     const std::vector<TrackScorer::Candidate> candidates{
-        makeCandidate(QStringLiteral("/hit"), QStringLiteral("liked-artist"), {}),
-        makeCandidate(QStringLiteral("/rare"), QStringLiteral("liked-artist"), {}),
+        makeCandidate(std::string("/hit"), std::string("liked-artist"), {}),
+        makeCandidate(std::string("/rare"), std::string("liked-artist"), {}),
     };
     const std::unordered_map<std::string, TrackScorer::Affinity> affinities{
         {"/hit", makeAffinity(0, 0, 0, 100, 20, 0)},
@@ -555,15 +674,15 @@ void RadioTest::deepCutsLikedArtistRarePasses()
     const std::vector<TrackScorer::Candidate> filtered =
         RadioMix::filterCandidates(RadioMix::Mode::DeepCuts, candidates, affinities, 1000);
 
-    QVERIFY(containsCandidatePath(filtered, QStringLiteral("/rare")));
-    QVERIFY(!containsCandidatePath(filtered, QStringLiteral("/hit")));
+    NT_VERIFY(containsCandidatePath(filtered, std::string("/rare")));
+    NT_VERIFY(!containsCandidatePath(filtered, std::string("/hit")));
 }
 
 void RadioTest::deepCutsOverplayedFails()
 {
     const std::vector<TrackScorer::Candidate> candidates{
-        makeCandidate(QStringLiteral("/hit"), QStringLiteral("liked-artist"), {}),
-        makeCandidate(QStringLiteral("/overplayed"), QStringLiteral("liked-artist"), {}),
+        makeCandidate(std::string("/hit"), std::string("liked-artist"), {}),
+        makeCandidate(std::string("/overplayed"), std::string("liked-artist"), {}),
     };
     const std::unordered_map<std::string, TrackScorer::Affinity> affinities{
         {"/hit", makeAffinity(0, 0, 0, 100, 20, 0)},
@@ -573,14 +692,14 @@ void RadioTest::deepCutsOverplayedFails()
     const std::vector<TrackScorer::Candidate> filtered =
         RadioMix::filterCandidates(RadioMix::Mode::DeepCuts, candidates, affinities, 1000);
 
-    QVERIFY(!containsCandidatePath(filtered, QStringLiteral("/overplayed")));
+    NT_VERIFY(!containsCandidatePath(filtered, std::string("/overplayed")));
 }
 
 void RadioTest::deepCutsSkipStainedFails()
 {
     const std::vector<TrackScorer::Candidate> candidates{
-        makeCandidate(QStringLiteral("/hit"), QStringLiteral("liked-artist"), {}),
-        makeCandidate(QStringLiteral("/skipped"), QStringLiteral("liked-artist"), {}),
+        makeCandidate(std::string("/hit"), std::string("liked-artist"), {}),
+        makeCandidate(std::string("/skipped"), std::string("liked-artist"), {}),
     };
     const std::unordered_map<std::string, TrackScorer::Affinity> affinities{
         {"/hit", makeAffinity(0, 0, 0, 100, 20, 0)},
@@ -590,7 +709,7 @@ void RadioTest::deepCutsSkipStainedFails()
     const std::vector<TrackScorer::Candidate> filtered =
         RadioMix::filterCandidates(RadioMix::Mode::DeepCuts, candidates, affinities, 1000);
 
-    QVERIFY(!containsCandidatePath(filtered, QStringLiteral("/skipped")));
+    NT_VERIFY(!containsCandidatePath(filtered, std::string("/skipped")));
 }
 
 // ---- RadioFilters ----------------------------------------------------------
@@ -598,18 +717,18 @@ void RadioTest::deepCutsSkipStainedFails()
 void RadioTest::radioFiltersExcludeFlaggedCandidates()
 {
     const std::vector<TrackScorer::Candidate> candidates = {
-        makeCandidate(QStringLiteral("/music/a.flac"), QStringLiteral("artist"), {QStringLiteral("rock")}),
-        makeCandidate(QStringLiteral("/music/b.flac"), QStringLiteral("artist"), {QStringLiteral("rock")}),
-        makeCandidate(QStringLiteral("/music/c.flac"), QStringLiteral("artist"), {QStringLiteral("rock")}),
+        makeCandidate(std::string("/music/a.flac"), std::string("artist"), {std::string("rock")}),
+        makeCandidate(std::string("/music/b.flac"), std::string("artist"), {std::string("rock")}),
+        makeCandidate(std::string("/music/c.flac"), std::string("artist"), {std::string("rock")}),
     };
 
     const std::vector<TrackScorer::Candidate> filtered = RadioFilters::excludeFlaggedCandidates(
         candidates, std::unordered_set<std::string>({"/music/b.flac"}));
 
-    QCOMPARE(filtered.size(), 2);
-    QVERIFY(containsCandidatePath(filtered, QStringLiteral("/music/a.flac")));
-    QVERIFY(!containsCandidatePath(filtered, QStringLiteral("/music/b.flac")));
-    QVERIFY(containsCandidatePath(filtered, QStringLiteral("/music/c.flac")));
+    NT_COMPARE(filtered.size(), 2);
+    NT_VERIFY(containsCandidatePath(filtered, std::string("/music/a.flac")));
+    NT_VERIFY(!containsCandidatePath(filtered, std::string("/music/b.flac")));
+    NT_VERIFY(containsCandidatePath(filtered, std::string("/music/c.flac")));
 }
 
 void RadioTest::radioFiltersDropNoLearnBeforeSongPooling()
@@ -633,10 +752,10 @@ void RadioTest::radioFiltersDropNoLearnBeforeSongPooling()
     const std::unordered_map<std::string, TrackScorer::Affinity> pooled =
         AffinityPool::poolBySongKey(filteredAffinities, filteredMappings);
 
-    QVERIFY(!pooled.contains("/music/compilation.flac"));
-    QCOMPARE_AFFINITY(pooled.at("/music/album.flac"),
+    NT_VERIFY(!pooled.contains("/music/compilation.flac"));
+    NT_COMPARE_AFFINITY(pooled.at("/music/album.flac"),
                       makeAffinity(2, 1, 0, 100, 3, 10));
-    QCOMPARE_AFFINITY(pooled.at("/music/other.flac"),
+    NT_COMPARE_AFFINITY(pooled.at("/music/other.flac"),
                       makeAffinity(1, 1, 0, 50, 1, 0));
 }
 
@@ -649,17 +768,17 @@ void RadioTest::genreOverlapDominates()
     seed.genreIdf = {{"dream pop", 2.0}, {"shoegaze", 2.5}};
 
     const TrackScorer::Scored match = TrackScorer::score(
-        makeCandidate(QStringLiteral("/m"), QStringLiteral("a"),
+        makeCandidate(std::string("/m"), std::string("a"),
                       {"dream pop", "shoegaze"}),
         {}, seed);
     const TrackScorer::Scored miss = TrackScorer::score(
-        makeCandidate(QStringLiteral("/x"), QStringLiteral("b"), {QStringLiteral("techno")}),
+        makeCandidate(std::string("/x"), std::string("b"), {std::string("techno")}),
         {}, seed);
 
-    QVERIFY(hasComponent(match, QStringLiteral("genre")));
-    QVERIFY(!hasComponent(miss, QStringLiteral("genre")));  // no overlap, no floor
-    QVERIFY(componentValue(match, QStringLiteral("genre")) > 0.0);
-    QVERIFY(match.score > miss.score);
+    NT_VERIFY(hasComponent(match, std::string("genre")));
+    NT_VERIFY(!hasComponent(miss, std::string("genre")));  // no overlap, no floor
+    NT_VERIFY(componentValue(match, std::string("genre")) > 0.0);
+    NT_VERIFY(match.score > miss.score);
 }
 
 void RadioTest::genreIdfSaturatesOnRareSharedGenre()
@@ -672,9 +791,9 @@ void RadioTest::genreIdfSaturatesOnRareSharedGenre()
     seed.genreIdf = {{"noise", 6.0}};  // far above the 4.0 saturation point
 
     const TrackScorer::Scored scored = TrackScorer::score(
-        makeCandidate(QStringLiteral("/m"), QStringLiteral("a"), {QStringLiteral("noise")}), {}, seed);
+        makeCandidate(std::string("/m"), std::string("a"), {std::string("noise")}), {}, seed);
 
-    QVERIFY(qFuzzyCompare(componentValue(scored, QStringLiteral("genre")), 3.0 * 1.0 * 1.10));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("genre")), 3.0 * 1.0 * 1.10));
 }
 
 void RadioTest::genreIdfPartialOnBroadSharedGenre()
@@ -686,9 +805,9 @@ void RadioTest::genreIdfPartialOnBroadSharedGenre()
     seed.genreIdf = {{"rock", 1.8}};
 
     const TrackScorer::Scored scored = TrackScorer::score(
-        makeCandidate(QStringLiteral("/m"), QStringLiteral("a"), {QStringLiteral("rock")}), {}, seed);
+        makeCandidate(std::string("/m"), std::string("a"), {std::string("rock")}), {}, seed);
 
-    QVERIFY(qFuzzyCompare(componentValue(scored, QStringLiteral("genre")), 3.0 * 0.45 * 1.10));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("genre")), 3.0 * 0.45 * 1.10));
 }
 
 void RadioTest::genreCrowdingDampensTagSoupMatches()
@@ -705,18 +824,18 @@ void RadioTest::genreCrowdingDampensTagSoupMatches()
     };
 
     const TrackScorer::Candidate soup =
-        makeCandidate(QStringLiteral("/soup"), QStringLiteral("a"),
-                      {QStringLiteral("electronic"), QStringLiteral("trance"), QStringLiteral("pop"),
-                       QStringLiteral("jazz"), QStringLiteral("alternative")});
-    const double damped = componentValue(TrackScorer::score(soup, {}, seed), QStringLiteral("genre"));
+        makeCandidate(std::string("/soup"), std::string("a"),
+                      {std::string("electronic"), std::string("trance"), std::string("pop"),
+                       std::string("jazz"), std::string("alternative")});
+    const double damped = componentValue(TrackScorer::score(soup, {}, seed), std::string("genre"));
 
     TrackScorer::Weights noCrowding = TrackScorer::defaultWeights();
     noCrowding.genreCrowdingSoftLimit = 99.0;
-    const double undamped = componentValue(TrackScorer::score(soup, {}, seed, noCrowding), QStringLiteral("genre"));
+    const double undamped = componentValue(TrackScorer::score(soup, {}, seed, noCrowding), std::string("genre"));
 
-    QVERIFY(damped > 0.0);
-    QVERIFY(damped < undamped);
-    QVERIFY(qFuzzyCompare(undamped, 3.0 * 1.0 * 1.10));
+    NT_VERIFY(damped > 0.0);
+    NT_VERIFY(damped < undamped);
+    NT_VERIFY(nt::fuzzyCompare(undamped, 3.0 * 1.0 * 1.10));
 }
 
 void RadioTest::genreAbsentWithNoSharedGenres()
@@ -726,23 +845,23 @@ void RadioTest::genreAbsentWithNoSharedGenres()
     seed.genreIdf = {{"rock", 2.0}};
 
     const TrackScorer::Scored scored = TrackScorer::score(
-        makeCandidate(QStringLiteral("/m"), QStringLiteral("a"), {QStringLiteral("jazz")}), {}, seed);
+        makeCandidate(std::string("/m"), std::string("a"), {std::string("jazz")}), {}, seed);
 
-    QVERIFY(!hasComponent(scored, QStringLiteral("genre")));
+    NT_VERIFY(!hasComponent(scored, std::string("genre")));
 }
 
 void RadioTest::genreAbsentWithEmptyIdfMap()
 {
     // Full genre overlap, but an empty idf map (the SeedContext default) means
-    // every genre resolves to IDF 0 — the component must not appear.
+    // every genre resolves to IDF 0: the component must not appear.
     TrackScorer::SeedContext seed;
     seed.genresFolded = {"rock"};
-    QVERIFY(seed.genreIdf.empty());
+    NT_VERIFY(seed.genreIdf.empty());
 
     const TrackScorer::Scored scored = TrackScorer::score(
-        makeCandidate(QStringLiteral("/m"), QStringLiteral("a"), {QStringLiteral("rock")}), {}, seed);
+        makeCandidate(std::string("/m"), std::string("a"), {std::string("rock")}), {}, seed);
 
-    QVERIFY(!hasComponent(scored, QStringLiteral("genre")));
+    NT_VERIFY(!hasComponent(scored, std::string("genre")));
 }
 
 void RadioTest::dspClapAvailabilitySuppressesGenre()
@@ -757,24 +876,24 @@ void RadioTest::dspClapAvailabilitySuppressesGenre()
     seed.embeddingsByGroup = &embeddings;
 
     const TrackScorer::Candidate candidate = makeCandidate(
-        QStringLiteral("/complete"), QStringLiteral("a"), {QStringLiteral("rock")}, 0, -1, false,
+        std::string("/complete"), std::string("a"), {std::string("rock")}, 0, -1, false,
         {}, {}, 120.0, 0.5, 10);
-    QVERIFY(candidate.hasValidDspClap());
-    QVERIFY(seed.hasValidDspClap());
-    QVERIFY(candidate.hasValidGenre());
-    QVERIFY(seed.hasValidGenre());
+    NT_VERIFY(candidate.hasValidDspClap());
+    NT_VERIFY(seed.hasValidDspClap());
+    NT_VERIFY(candidate.hasValidGenre());
+    NT_VERIFY(seed.hasValidGenre());
 
     const TrackScorer::Weights effective = TrackScorer::getWeights(true);
-    QCOMPARE(effective.genreWeight, 0.0);
-    QVERIFY(effective.tempoWeight > 0.0);
-    QVERIFY(effective.energyWeight > 0.0);
-    QVERIFY(effective.audioWeight > 0.0);
+    NT_COMPARE(effective.genreWeight, 0.0);
+    NT_VERIFY(effective.tempoWeight > 0.0);
+    NT_VERIFY(effective.energyWeight > 0.0);
+    NT_VERIFY(effective.audioWeight > 0.0);
 
     const TrackScorer::Scored scored = TrackScorer::score(candidate, {}, seed);
-    QVERIFY(!hasComponent(scored, QStringLiteral("genre")));
-    QVERIFY(hasComponent(scored, QStringLiteral("tempo")));
-    QVERIFY(hasComponent(scored, QStringLiteral("energy")));
-    QVERIFY(hasComponent(scored, QStringLiteral("audio")));
+    NT_VERIFY(!hasComponent(scored, std::string("genre")));
+    NT_VERIFY(hasComponent(scored, std::string("tempo")));
+    NT_VERIFY(hasComponent(scored, std::string("energy")));
+    NT_VERIFY(hasComponent(scored, std::string("audio")));
 }
 
 void RadioTest::genreFallbackActivatesWhenDspClapIsIncomplete()
@@ -792,22 +911,22 @@ void RadioTest::genreFallbackActivatesWhenDspClapIsIncomplete()
     seed.embeddingsByGroup = &embeddings;
 
     const TrackScorer::Candidate candidate = makeCandidate(
-        QStringLiteral("/missing-vector"), QStringLiteral("a"), {QStringLiteral("rock")}, 0, -1, false,
+        std::string("/missing-vector"), std::string("a"), {std::string("rock")}, 0, -1, false,
         {}, {}, 120.0, -1.0, 11);
-    QVERIFY(candidate.hasValidDspClap());
-    QVERIFY(seed.hasValidDspClap());
+    NT_VERIFY(candidate.hasValidDspClap());
+    NT_VERIFY(seed.hasValidDspClap());
 
     const TrackScorer::Weights effective = TrackScorer::getWeights(false);
-    QVERIFY(effective.genreWeight > 0.0);
-    QCOMPARE(effective.tempoWeight, 0.0);
-    QCOMPARE(effective.energyWeight, 0.0);
-    QCOMPARE(effective.audioWeight, 0.0);
+    NT_VERIFY(effective.genreWeight > 0.0);
+    NT_COMPARE(effective.tempoWeight, 0.0);
+    NT_COMPARE(effective.energyWeight, 0.0);
+    NT_COMPARE(effective.audioWeight, 0.0);
 
     const TrackScorer::Scored scored = TrackScorer::score(candidate, {}, seed);
-    QVERIFY(hasComponent(scored, QStringLiteral("genre")));
-    QVERIFY(!hasComponent(scored, QStringLiteral("tempo")));
-    QVERIFY(!hasComponent(scored, QStringLiteral("energy")));
-    QVERIFY(!hasComponent(scored, QStringLiteral("audio")));
+    NT_VERIFY(hasComponent(scored, std::string("genre")));
+    NT_VERIFY(!hasComponent(scored, std::string("tempo")));
+    NT_VERIFY(!hasComponent(scored, std::string("energy")));
+    NT_VERIFY(!hasComponent(scored, std::string("audio")));
 }
 
 void RadioTest::mixedDspClapAvailabilityFallsBackToGenre()
@@ -817,20 +936,20 @@ void RadioTest::mixedDspClapAvailabilityFallsBackToGenre()
     seed.genreIdf = {{"rock", 6.0}};
 
     const TrackScorer::Candidate incomplete = makeCandidate(
-        QStringLiteral("/missing-context"), QStringLiteral("a"), {QStringLiteral("rock")}, 0, -1, false,
+        std::string("/missing-context"), std::string("a"), {std::string("rock")}, 0, -1, false,
         {}, {}, 120.0, 0.5, 10);
-    QVERIFY(incomplete.hasValidDspClap());
-    QVERIFY(!seed.hasValidDspClap());
-    QVERIFY(incomplete.hasValidGenre());
+    NT_VERIFY(incomplete.hasValidDspClap());
+    NT_VERIFY(!seed.hasValidDspClap());
+    NT_VERIFY(incomplete.hasValidGenre());
 
     const TrackScorer::Scored scored = TrackScorer::score(incomplete, {}, seed);
-    QVERIFY(hasComponent(scored, QStringLiteral("genre")));
-    QVERIFY(!hasComponent(scored, QStringLiteral("tempo")));
-    QVERIFY(!hasComponent(scored, QStringLiteral("audio")));
+    NT_VERIFY(hasComponent(scored, std::string("genre")));
+    NT_VERIFY(!hasComponent(scored, std::string("tempo")));
+    NT_VERIFY(!hasComponent(scored, std::string("audio")));
 
     TrackScorer::Candidate placeholders = incomplete;
     placeholders.genresFolded = {"Unknown", "untagged"};
-    QVERIFY(!placeholders.hasValidGenre());
+    NT_VERIFY(!placeholders.hasValidGenre());
 }
 
 void RadioTest::scoringWeightsJsonOverridesDefaults()
@@ -839,23 +958,23 @@ void RadioTest::scoringWeightsJsonOverridesDefaults()
     const TrackScorer::Weights weights = TrackScorer::weightsFromJson(
         R"({"ratingWeight":0.75,"genreWeight":2.0,"tempoWeight":0.9,"energyWeight":1.1,"audioWeight":1.3,"skipPenalty":-3.5,"genreCrowdingSoftLimit":2})",
         &error);
-    QVERIFY(error.empty());
-    QVERIFY(qFuzzyCompare(weights.ratingWeight, 0.75));
-    QVERIFY(qFuzzyCompare(weights.genreWeight, 2.0));
-    QVERIFY(qFuzzyCompare(weights.tempoWeight, 0.9));
-    QVERIFY(qFuzzyCompare(weights.energyWeight, 1.1));
-    QVERIFY(qFuzzyCompare(weights.audioWeight, 1.3));
-    QVERIFY(qFuzzyCompare(weights.skipPenalty, -3.5));
-    QVERIFY(qFuzzyCompare(weights.genreCrowdingSoftLimit, 2.0));
+    NT_VERIFY(error.empty());
+    NT_VERIFY(nt::fuzzyCompare(weights.ratingWeight, 0.75));
+    NT_VERIFY(nt::fuzzyCompare(weights.genreWeight, 2.0));
+    NT_VERIFY(nt::fuzzyCompare(weights.tempoWeight, 0.9));
+    NT_VERIFY(nt::fuzzyCompare(weights.energyWeight, 1.1));
+    NT_VERIFY(nt::fuzzyCompare(weights.audioWeight, 1.3));
+    NT_VERIFY(nt::fuzzyCompare(weights.skipPenalty, -3.5));
+    NT_VERIFY(nt::fuzzyCompare(weights.genreCrowdingSoftLimit, 2.0));
 
     TrackScorer::SeedContext seed;
     const TrackScorer::Scored scored = TrackScorer::score(
-        makeCandidate(QStringLiteral("/rated"), QStringLiteral("a"), {}, 0, 100), {}, seed, weights);
-    QVERIFY(qFuzzyCompare(componentValue(scored, QStringLiteral("rating")), 0.75));
+        makeCandidate(std::string("/rated"), std::string("a"), {}, 0, 100), {}, seed, weights);
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("rating")), 0.75));
 
     const TrackScorer::Weights fallback = TrackScorer::weightsFromJson("{", &error);
-    QVERIFY(!error.empty());
-    QVERIFY(qFuzzyCompare(fallback.ratingWeight, TrackScorer::defaultWeights().ratingWeight));
+    NT_VERIFY(!error.empty());
+    NT_VERIFY(nt::fuzzyCompare(fallback.ratingWeight, TrackScorer::defaultWeights().ratingWeight));
 }
 
 void RadioTest::scoringWeightsJsonRoundTripsAllFields()
@@ -883,25 +1002,25 @@ void RadioTest::scoringWeightsJsonRoundTripsAllFields()
     std::string error;
     const TrackScorer::Weights roundTrip = TrackScorer::weightsFromJson(
         TrackScorer::weightsToJson(weights), &error);
-    QVERIFY(error.empty());
-    QVERIFY(qFuzzyCompare(roundTrip.genreWeight, weights.genreWeight));
-    QVERIFY(qFuzzyCompare(roundTrip.genreIdfSaturation, weights.genreIdfSaturation));
-    QVERIFY(qFuzzyCompare(roundTrip.genreCrowdingSoftLimit, weights.genreCrowdingSoftLimit));
-    QVERIFY(qFuzzyCompare(roundTrip.eraWeight, weights.eraWeight));
-    QVERIFY(qFuzzyCompare(roundTrip.eraSpanYears, weights.eraSpanYears));
-    QVERIFY(qFuzzyCompare(roundTrip.tempoWeight, weights.tempoWeight));
-    QVERIFY(qFuzzyCompare(roundTrip.energyWeight, weights.energyWeight));
-    QVERIFY(qFuzzyCompare(roundTrip.audioWeight, weights.audioWeight));
-    QVERIFY(qFuzzyCompare(roundTrip.ratingWeight, weights.ratingWeight));
-    QVERIFY(qFuzzyCompare(roundTrip.userRatingBoost, weights.userRatingBoost));
-    QVERIFY(qFuzzyCompare(roundTrip.historyWeight, weights.historyWeight));
-    QVERIFY(qFuzzyCompare(roundTrip.historySaturation, weights.historySaturation));
-    QVERIFY(qFuzzyCompare(roundTrip.noveltyWeight, weights.noveltyWeight));
-    QVERIFY(qFuzzyCompare(roundTrip.noveltyZeroAt, weights.noveltyZeroAt));
-    QVERIFY(qFuzzyCompare(roundTrip.recencyPenalty, weights.recencyPenalty));
-    QVERIFY(qFuzzyCompare(roundTrip.recencyHalfLifeDays, weights.recencyHalfLifeDays));
-    QVERIFY(qFuzzyCompare(roundTrip.skipPenalty, weights.skipPenalty));
-    QVERIFY(qFuzzyCompare(roundTrip.sameArtistPenalty, weights.sameArtistPenalty));
+    NT_VERIFY(error.empty());
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.genreWeight, weights.genreWeight));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.genreIdfSaturation, weights.genreIdfSaturation));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.genreCrowdingSoftLimit, weights.genreCrowdingSoftLimit));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.eraWeight, weights.eraWeight));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.eraSpanYears, weights.eraSpanYears));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.tempoWeight, weights.tempoWeight));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.energyWeight, weights.energyWeight));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.audioWeight, weights.audioWeight));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.ratingWeight, weights.ratingWeight));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.userRatingBoost, weights.userRatingBoost));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.historyWeight, weights.historyWeight));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.historySaturation, weights.historySaturation));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.noveltyWeight, weights.noveltyWeight));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.noveltyZeroAt, weights.noveltyZeroAt));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.recencyPenalty, weights.recencyPenalty));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.recencyHalfLifeDays, weights.recencyHalfLifeDays));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.skipPenalty, weights.skipPenalty));
+    NT_VERIFY(nt::fuzzyCompare(roundTrip.sameArtistPenalty, weights.sameArtistPenalty));
 }
 
 void RadioTest::scoringWeightSpecsRoundTripThroughJson()
@@ -909,38 +1028,40 @@ void RadioTest::scoringWeightSpecsRoundTripThroughJson()
     const std::vector<TrackScorer::WeightSpec> specs = TrackScorer::weightSpecs();
     TrackScorer::Weights weights = TrackScorer::defaultWeights();
     for (const TrackScorer::WeightSpec &spec : specs) {
-        QVERIFY(!spec.key.empty());
-        QVERIFY(!spec.label.empty());
-        QVERIFY(!spec.tooltip.empty());
-        QVERIFY(spec.minimum <= spec.defaultValue);
-        QVERIFY(spec.defaultValue <= spec.maximum);
+        NT_VERIFY(!spec.key.empty());
+        NT_VERIFY(!spec.label.empty());
+        NT_VERIFY(!spec.tooltip.empty());
+        NT_VERIFY(spec.minimum <= spec.defaultValue);
+        NT_VERIFY(spec.defaultValue <= spec.maximum);
         double current = 0.0;
-        QVERIFY(TrackScorer::weightValue(weights, spec.key, &current));
-        QVERIFY(qFuzzyCompare(current, spec.defaultValue));
+        NT_VERIFY(TrackScorer::weightValue(weights, spec.key, &current));
+        NT_VERIFY(nt::fuzzyCompare(current, spec.defaultValue));
         const double adjusted = spec.maximum <= 0.0 ? spec.maximum : spec.minimum;
-        QVERIFY(TrackScorer::setWeightValue(weights, spec.key, adjusted));
+        NT_VERIFY(TrackScorer::setWeightValue(weights, spec.key, adjusted));
     }
 
-    const QJsonObject json = QJsonDocument::fromJson(QByteArray::fromStdString(TrackScorer::weightsToJson(weights))).object();
-    QCOMPARE(json.size(), specs.size());
+    const auto parsedJson = muzaiten::native::parseJsonObject(TrackScorer::weightsToJson(weights));
+    NT_VERIFY(parsedJson.has_value());
+    const Json &json = *parsedJson;
+    NT_COMPARE(json.size(), specs.size());
     std::string error;
     const TrackScorer::Weights roundTrip = TrackScorer::weightsFromJson(TrackScorer::weightsToJson(weights), &error);
-    QVERIFY(error.empty());
+    NT_VERIFY(error.empty());
     for (const TrackScorer::WeightSpec &spec : specs) {
         double expected = 0.0;
         double actual = 0.0;
-        QVERIFY(TrackScorer::weightValue(weights, spec.key, &expected));
-        QVERIFY(TrackScorer::weightValue(roundTrip, spec.key, &actual));
-        QVERIFY(json.contains(QString::fromStdString(spec.key)));
-        QVERIFY(qFuzzyCompare(json.value(QString::fromStdString(spec.key)).toDouble(), expected));
-        QVERIFY(qFuzzyCompare(expected, actual));
+        NT_VERIFY(TrackScorer::weightValue(weights, spec.key, &expected));
+        NT_VERIFY(TrackScorer::weightValue(roundTrip, spec.key, &actual));
+        NT_VERIFY(muzaiten::native::hasField(json, spec.key));
+        NT_VERIFY(nt::fuzzyCompare(muzaiten::native::getDouble(json, spec.key), expected));
+        NT_VERIFY(nt::fuzzyCompare(expected, actual));
     }
 }
 
 void RadioTest::genreWeightSpecsAreMarkedFallbackOnly()
 {
     const std::vector<TrackScorer::WeightSpec> specs = TrackScorer::weightSpecs();
-    QCOMPARE(specs.size(), 18);
+    NT_COMPARE(specs.size(), 18);
 
     const std::unordered_set<std::string> fallbackKeys{
         "genreWeight",
@@ -949,38 +1070,38 @@ void RadioTest::genreWeightSpecsAreMarkedFallbackOnly()
     };
     std::unordered_set<std::string> markedFallbackKeys;
     for (const TrackScorer::WeightSpec &spec : specs) {
-        QCOMPARE(spec.fallbackOnly, fallbackKeys.contains(spec.key));
+        NT_COMPARE(spec.fallbackOnly, fallbackKeys.contains(spec.key));
         if (spec.fallbackOnly) {
             markedFallbackKeys.insert(spec.key);
         }
     }
-    QCOMPARE(markedFallbackKeys, fallbackKeys);
+    NT_COMPARE(markedFallbackKeys, fallbackKeys);
 }
 
 void RadioTest::scoringWeightsJsonRejectsUnknownAndInvalidFields()
 {
     std::string error;
     TrackScorer::weightsFromJson(R"({"unknownWeight":1.0})", &error);
-    QVERIFY((error.find("unknownWeight") != std::string::npos));
+    NT_VERIFY((error.find("unknownWeight") != std::string::npos));
 
     TrackScorer::weightsFromJson(R"({"genreWeight":"loud"})", &error);
-    QVERIFY((error.find("genreWeight") != std::string::npos));
+    NT_VERIFY((error.find("genreWeight") != std::string::npos));
 
     TrackScorer::weightsFromJson(R"({"recencyPenalty":1.0})", &error);
-    QVERIFY((error.find("recencyPenalty") != std::string::npos));
+    NT_VERIFY((error.find("recencyPenalty") != std::string::npos));
 
     TrackScorer::weightsFromJson(R"({"energyWeight":-0.1})", &error);
-    QVERIFY((error.find("energyWeight") != std::string::npos));
+    NT_VERIFY((error.find("energyWeight") != std::string::npos));
 
     TrackScorer::weightsFromJson(R"({"audioWeight":-0.1})", &error);
-    QVERIFY((error.find("audioWeight") != std::string::npos));
+    NT_VERIFY((error.find("audioWeight") != std::string::npos));
 
     // Rejection is all-or-nothing: a valid key before the failing one must not
     // survive into the returned weights.
     const TrackScorer::Weights partial =
         TrackScorer::weightsFromJson(R"({"genreWeight":9.0,"skipPenalty":1.0})", &error);
-    QVERIFY((error.find("skipPenalty") != std::string::npos));
-    QVERIFY(qFuzzyCompare(partial.genreWeight, TrackScorer::defaultWeights().genreWeight));
+    NT_VERIFY((error.find("skipPenalty") != std::string::npos));
+    NT_VERIFY(nt::fuzzyCompare(partial.genreWeight, TrackScorer::defaultWeights().genreWeight));
 }
 
 void RadioTest::weightLearnerLearnsDirectionalMultipliers()
@@ -1002,12 +1123,12 @@ void RadioTest::weightLearnerLearnsDirectionalMultipliers()
     }
 
     const WeightLearner::Result result = WeightLearner::learn(samples);
-    QVERIFY2(result.ok, result.error.c_str());
-    QCOMPARE(result.sampleCount, 240);
-    QCOMPARE(result.positiveLabels, 40);
-    QVERIFY(learnedMultiplier(result, QStringLiteral("genre")) < 1.0);
-    QVERIFY(learnedMultiplier(result, QStringLiteral("rating")) > 1.0);
-    QVERIFY(std::abs(learnedMultiplier(result, QStringLiteral("tempo")) - 1.0) < 0.10);
+    NT_VERIFY2(result.ok, result.error.c_str());
+    NT_COMPARE(result.sampleCount, 240);
+    NT_COMPARE(result.positiveLabels, 40);
+    NT_VERIFY(learnedMultiplier(result, std::string("genre")) < 1.0);
+    NT_VERIFY(learnedMultiplier(result, std::string("rating")) > 1.0);
+    NT_VERIFY(std::abs(learnedMultiplier(result, std::string("tempo")) - 1.0) < 0.10);
 }
 
 void RadioTest::weightLearnerStrengthensVindicatedPenalties()
@@ -1024,11 +1145,11 @@ void RadioTest::weightLearnerStrengthensVindicatedPenalties()
     }
 
     const WeightLearner::Result result = WeightLearner::learn(samples);
-    QVERIFY2(result.ok, result.error.c_str());
-    QVERIFY(learnedMultiplier(result, QStringLiteral("recency")) > 1.0);
-    QVERIFY(result.suggestedWeights.recencyPenalty
+    NT_VERIFY2(result.ok, result.error.c_str());
+    NT_VERIFY(learnedMultiplier(result, std::string("recency")) > 1.0);
+    NT_VERIFY(result.suggestedWeights.recencyPenalty
             < TrackScorer::defaultWeights().recencyPenalty);
-    QVERIFY(result.suggestedWeights.recencyPenalty <= 0.0);
+    NT_VERIFY(result.suggestedWeights.recencyPenalty <= 0.0);
 }
 
 void RadioTest::weightLearnerWeakensUselessPenalties()
@@ -1045,11 +1166,11 @@ void RadioTest::weightLearnerWeakensUselessPenalties()
     }
 
     const WeightLearner::Result result = WeightLearner::learn(samples);
-    QVERIFY2(result.ok, result.error.c_str());
-    QVERIFY(learnedMultiplier(result, QStringLiteral("skips")) < 1.0);
-    QVERIFY(result.suggestedWeights.skipPenalty
+    NT_VERIFY2(result.ok, result.error.c_str());
+    NT_VERIFY(learnedMultiplier(result, std::string("skips")) < 1.0);
+    NT_VERIFY(result.suggestedWeights.skipPenalty
             > TrackScorer::defaultWeights().skipPenalty);
-    QVERIFY(result.suggestedWeights.skipPenalty <= 0.0);
+    NT_VERIFY(result.suggestedWeights.skipPenalty <= 0.0);
 }
 
 void RadioTest::weightLearnerDataPreservesPenaltyGradientSign()
@@ -1058,20 +1179,20 @@ void RadioTest::weightLearnerDataPreservesPenaltyGradientSign()
     const std::string weightsJson = TrackScorer::weightsToJson(defaults);
 
     const auto runScenario = [&](bool penalizedSkipped) {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string historyPath = dir.filePathString("history.sqlite");
         {
-            ListenHistoryStore store(historyPath.toStdString());
-            QVERIFY(store.isOpen());
-            QVERIFY(store.beginBatch());
+            ListenHistoryStore store(historyPath);
+            NT_VERIFY(store.isOpen());
+            NT_VERIFY(store.beginBatch());
             for (int i = 0; i < 60; ++i) {
                 Track track;
-                track.path = (QStringLiteral("/music/penalized-%1.flac").arg(i)).toStdString();
-                track.title = (QStringLiteral("Penalized %1").arg(i)).toStdString();
+                track.path = std::string("/music/penalized-") + std::to_string(i) + ".flac";
+                track.title = std::string("Penalized ") + std::to_string(i) + "";
                 track.artistName = "Artist";
                 track.durationMs = 240000;
-                const qint64 pickAt = 10000 + i * 100;
+                const std::int64_t pickAt = 10000 + i * 100;
                 ListenHistoryStore::RadioPickEvent pick;
                 pick.occurredAtSecs = pickAt;
                 pick.sessionKind = "track";
@@ -1083,7 +1204,7 @@ void RadioTest::weightLearnerDataPreservesPenaltyGradientSign()
                     {"skips", defaults.skipPenalty * 0.6},
                     {"same-artist", defaults.sameArtistPenalty},
                 };
-                QVERIFY(store.recordRadioPick(pick) > 0);
+                NT_VERIFY(store.recordRadioPick(pick) > 0);
 
                 ListenHistoryStore::PlayEvent play;
                 play.startedAtSecs = pickAt + 10;
@@ -1094,15 +1215,15 @@ void RadioTest::weightLearnerDataPreservesPenaltyGradientSign()
                 play.source = "radio";
                 play.sessionId = "sess-1";
                 play.track = track;
-                QVERIFY(store.recordPlayEvent(play) > 0);
+                NT_VERIFY(store.recordPlayEvent(play) > 0);
             }
             for (int i = 0; i < 180; ++i) {
                 Track track;
-                track.path = (QStringLiteral("/music/clean-%1.flac").arg(i)).toStdString();
-                track.title = (QStringLiteral("Clean %1").arg(i)).toStdString();
+                track.path = std::string("/music/clean-") + std::to_string(i) + ".flac";
+                track.title = std::string("Clean ") + std::to_string(i) + "";
                 track.artistName = "Other";
                 track.durationMs = 240000;
-                const qint64 pickAt = 50000 + i * 100;
+                const std::int64_t pickAt = 50000 + i * 100;
                 ListenHistoryStore::RadioPickEvent pick;
                 pick.occurredAtSecs = pickAt;
                 pick.sessionKind = "track";
@@ -1112,7 +1233,7 @@ void RadioTest::weightLearnerDataPreservesPenaltyGradientSign()
                 pick.components = {
                     {"genre", defaults.genreWeight * 0.5},
                 };
-                QVERIFY(store.recordRadioPick(pick) > 0);
+                NT_VERIFY(store.recordRadioPick(pick) > 0);
 
                 const bool cleanSkipped = !penalizedSkipped && (i < 40);
                 ListenHistoryStore::PlayEvent play;
@@ -1124,46 +1245,46 @@ void RadioTest::weightLearnerDataPreservesPenaltyGradientSign()
                 play.source = "radio";
                 play.sessionId = "sess-1";
                 play.track = track;
-                QVERIFY(store.recordPlayEvent(play) > 0);
+                NT_VERIFY(store.recordPlayEvent(play) > 0);
             }
-            QVERIFY(store.commitBatch());
+            NT_VERIFY(store.commitBatch());
         }
 
         WeightLearnerData::LoadResult loaded;
         {
-            auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(historyPath));
-            QVERIFY(db.has_value());
+            auto db = muzaiten::native::SqliteDb::open(historyPath);
+            NT_VERIFY(db.has_value());
             loaded = WeightLearnerData::loadSamples(*db);
         }
-        QVERIFY2(loaded.error.empty(), loaded.error.c_str());
-        QCOMPARE(loaded.samples.size(), qsizetype(240));
+        NT_VERIFY2(loaded.error.empty(), loaded.error.c_str());
+        NT_COMPARE(loaded.samples.size(), std::size_t(240));
 
         // Penalty features extracted from negative TrackScorer contributions
         // must remain negative so logistic regression updates penalties in the
         // mathematically correct direction.
-        QVERIFY(mapVal(loaded.samples.front().features, std::string("recency")) < 0.0);
-        QVERIFY(mapVal(loaded.samples.front().features, std::string("skips")) < 0.0);
-        QVERIFY(mapVal(loaded.samples.front().features, std::string("same-artist")) < 0.0);
+        NT_VERIFY(mapVal(loaded.samples.front().features, std::string("recency")) < 0.0);
+        NT_VERIFY(mapVal(loaded.samples.front().features, std::string("skips")) < 0.0);
+        NT_VERIFY(mapVal(loaded.samples.front().features, std::string("same-artist")) < 0.0);
 
         const WeightLearner::Result learned = WeightLearner::learn(loaded.samples);
-        QVERIFY2(learned.ok, learned.error.c_str());
+        NT_VERIFY2(learned.ok, learned.error.c_str());
         if (penalizedSkipped) {
-            QVERIFY(learnedMultiplier(learned, QStringLiteral("recency")) > 1.0);
-            QVERIFY(learnedMultiplier(learned, QStringLiteral("skips")) > 1.0);
-            QVERIFY(learnedMultiplier(learned, QStringLiteral("same-artist")) > 1.0);
-            QVERIFY(learned.suggestedWeights.recencyPenalty < defaults.recencyPenalty);
-            QVERIFY(learned.suggestedWeights.skipPenalty < defaults.skipPenalty);
-            QVERIFY(learned.suggestedWeights.sameArtistPenalty < defaults.sameArtistPenalty);
+            NT_VERIFY(learnedMultiplier(learned, std::string("recency")) > 1.0);
+            NT_VERIFY(learnedMultiplier(learned, std::string("skips")) > 1.0);
+            NT_VERIFY(learnedMultiplier(learned, std::string("same-artist")) > 1.0);
+            NT_VERIFY(learned.suggestedWeights.recencyPenalty < defaults.recencyPenalty);
+            NT_VERIFY(learned.suggestedWeights.skipPenalty < defaults.skipPenalty);
+            NT_VERIFY(learned.suggestedWeights.sameArtistPenalty < defaults.sameArtistPenalty);
         } else {
-            QVERIFY(learnedMultiplier(learned, QStringLiteral("recency")) < 1.0);
-            QVERIFY(learnedMultiplier(learned, QStringLiteral("skips")) < 1.0);
-            QVERIFY(learnedMultiplier(learned, QStringLiteral("same-artist")) < 1.0);
-            QVERIFY(learned.suggestedWeights.recencyPenalty > defaults.recencyPenalty);
-            QVERIFY(learned.suggestedWeights.skipPenalty > defaults.skipPenalty);
-            QVERIFY(learned.suggestedWeights.sameArtistPenalty > defaults.sameArtistPenalty);
-            QVERIFY(learned.suggestedWeights.recencyPenalty <= 0.0);
-            QVERIFY(learned.suggestedWeights.skipPenalty <= 0.0);
-            QVERIFY(learned.suggestedWeights.sameArtistPenalty <= 0.0);
+            NT_VERIFY(learnedMultiplier(learned, std::string("recency")) < 1.0);
+            NT_VERIFY(learnedMultiplier(learned, std::string("skips")) < 1.0);
+            NT_VERIFY(learnedMultiplier(learned, std::string("same-artist")) < 1.0);
+            NT_VERIFY(learned.suggestedWeights.recencyPenalty > defaults.recencyPenalty);
+            NT_VERIFY(learned.suggestedWeights.skipPenalty > defaults.skipPenalty);
+            NT_VERIFY(learned.suggestedWeights.sameArtistPenalty > defaults.sameArtistPenalty);
+            NT_VERIFY(learned.suggestedWeights.recencyPenalty <= 0.0);
+            NT_VERIFY(learned.suggestedWeights.skipPenalty <= 0.0);
+            NT_VERIFY(learned.suggestedWeights.sameArtistPenalty <= 0.0);
         }
     };
 
@@ -1184,13 +1305,13 @@ void RadioTest::weightLearnerIsDeterministic()
 
     const WeightLearner::Result first = WeightLearner::learn(samples);
     const WeightLearner::Result second = WeightLearner::learn(samples);
-    QVERIFY(first.ok);
-    QVERIFY(second.ok);
-    QCOMPARE(first.suggestedWeightsJson, second.suggestedWeightsJson);
-    QCOMPARE(first.components.size(), second.components.size());
-    for (qsizetype i = 0; i < first.components.size(); ++i) {
-        QCOMPARE(first.components.at(i).componentName, second.components.at(i).componentName);
-        QVERIFY(qFuzzyCompare(first.components.at(i).multiplier, second.components.at(i).multiplier));
+    NT_VERIFY(first.ok);
+    NT_VERIFY(second.ok);
+    NT_COMPARE(first.suggestedWeightsJson, second.suggestedWeightsJson);
+    NT_COMPARE(first.components.size(), second.components.size());
+    for (std::size_t i = 0; i < first.components.size(); ++i) {
+        NT_COMPARE(first.components.at(i).componentName, second.components.at(i).componentName);
+        NT_VERIFY(nt::fuzzyCompare(first.components.at(i).multiplier, second.components.at(i).multiplier));
     }
 }
 
@@ -1210,12 +1331,12 @@ void RadioTest::weightLearnerClampsExtremeSuggestions()
     options.iterations = 5000;
     options.l2Lambda = 0.0;
     const WeightLearner::Result result = WeightLearner::learn(samples, options);
-    QVERIFY2(result.ok, result.error.c_str());
-    QVERIFY(qFuzzyCompare(learnedMultiplier(result, QStringLiteral("genre")), 0.25));
-    QVERIFY(qFuzzyCompare(learnedMultiplier(result, QStringLiteral("rating")), 4.0));
-    QVERIFY(qFuzzyCompare(result.suggestedWeights.genreWeight,
+    NT_VERIFY2(result.ok, result.error.c_str());
+    NT_VERIFY(nt::fuzzyCompare(learnedMultiplier(result, std::string("genre")), 0.25));
+    NT_VERIFY(nt::fuzzyCompare(learnedMultiplier(result, std::string("rating")), 4.0));
+    NT_VERIFY(nt::fuzzyCompare(result.suggestedWeights.genreWeight,
                           TrackScorer::defaultWeights().genreWeight * 0.25));
-    QVERIFY(qFuzzyCompare(result.suggestedWeights.ratingWeight,
+    NT_VERIFY(nt::fuzzyCompare(result.suggestedWeights.ratingWeight,
                           TrackScorer::defaultWeights().ratingWeight * 4.0));
 }
 
@@ -1224,16 +1345,16 @@ void RadioTest::weightLearnerRefusesSparseData()
     std::vector<WeightLearner::Sample> samples;
     samples.push_back(learnerSample(true, {{"genre", 1.0}}));
     const WeightLearner::Result tooFew = WeightLearner::learn(samples);
-    QVERIFY(!tooFew.ok);
-    QVERIFY((tooFew.error.find("have 1, need 200") != std::string::npos));
+    NT_VERIFY(!tooFew.ok);
+    NT_VERIFY((tooFew.error.find("have 1, need 200") != std::string::npos));
 
     samples.clear();
     for (int i = 0; i < 200; ++i) {
         samples.push_back(learnerSample(false, {{"genre", 0.5}}));
     }
     const WeightLearner::Result noSkips = WeightLearner::learn(samples);
-    QVERIFY(!noSkips.ok);
-    QVERIFY(noSkips.error.find("have 0, need 20") != std::string::npos);
+    NT_VERIFY(!noSkips.ok);
+    NT_VERIFY(noSkips.error.find("have 0, need 20") != std::string::npos);
 }
 
 void RadioTest::weightLearnerScalesSamplesByWeight()
@@ -1247,7 +1368,7 @@ void RadioTest::weightLearnerScalesSamplesByWeight()
         baseline.push_back(learnerSample(false, {{"genre", 0.0}}));
     }
     const WeightLearner::Result alone = WeightLearner::learn(baseline);
-    QVERIFY2(alone.ok, alone.error.c_str());
+    NT_VERIFY2(alone.ok, alone.error.c_str());
 
     // Mirror every sample with the opposite label; the mirrors contradict the
     // baseline exactly, so at full weight they cancel the genre signal.
@@ -1265,23 +1386,23 @@ void RadioTest::weightLearnerScalesSamplesByWeight()
     // Weightless mirrors leave the fit exactly as it was, even though they
     // are counted as samples and as positive labels.
     const WeightLearner::Result ignored = WeightLearner::learn(mirrored(0.0));
-    QVERIFY2(ignored.ok, ignored.error.c_str());
-    QCOMPARE(ignored.sampleCount, 480);
-    QCOMPARE(ignored.positiveLabels, 240);
-    QCOMPARE(ignored.suggestedWeightsJson, alone.suggestedWeightsJson);
+    NT_VERIFY2(ignored.ok, ignored.error.c_str());
+    NT_COMPARE(ignored.sampleCount, 480);
+    NT_COMPARE(ignored.positiveLabels, 240);
+    NT_COMPARE(ignored.suggestedWeightsJson, alone.suggestedWeightsJson);
 
     // Full-weight mirrors cancel the signal; half-weight mirrors only dilute it.
     const WeightLearner::Result cancelled = WeightLearner::learn(mirrored(1.0));
     const WeightLearner::Result diluted = WeightLearner::learn(mirrored(0.5));
-    QVERIFY2(cancelled.ok, cancelled.error.c_str());
-    QVERIFY2(diluted.ok, diluted.error.c_str());
-    const double aloneGenre = learnedMultiplier(alone, QStringLiteral("genre"));
-    const double dilutedGenre = learnedMultiplier(diluted, QStringLiteral("genre"));
-    const double cancelledGenre = learnedMultiplier(cancelled, QStringLiteral("genre"));
-    QVERIFY(aloneGenre < 1.0);
-    QVERIFY(std::abs(cancelledGenre - 1.0) < 0.01);
-    QVERIFY(aloneGenre < dilutedGenre);
-    QVERIFY(dilutedGenre < cancelledGenre);
+    NT_VERIFY2(cancelled.ok, cancelled.error.c_str());
+    NT_VERIFY2(diluted.ok, diluted.error.c_str());
+    const double aloneGenre = learnedMultiplier(alone, std::string("genre"));
+    const double dilutedGenre = learnedMultiplier(diluted, std::string("genre"));
+    const double cancelledGenre = learnedMultiplier(cancelled, std::string("genre"));
+    NT_VERIFY(aloneGenre < 1.0);
+    NT_VERIFY(std::abs(cancelledGenre - 1.0) < 0.01);
+    NT_VERIFY(aloneGenre < dilutedGenre);
+    NT_VERIFY(dilutedGenre < cancelledGenre);
 }
 
 void RadioTest::eraDecaysWithYearGap()
@@ -1290,17 +1411,17 @@ void RadioTest::eraDecaysWithYearGap()
     seed.year = 2000;
 
     const double same = componentValue(
-        TrackScorer::score(makeCandidate(QStringLiteral("/a"), QStringLiteral("a"), {}, 2000), {}, seed),
-        QStringLiteral("era"));
+        TrackScorer::score(makeCandidate(std::string("/a"), std::string("a"), {}, 2000), {}, seed),
+        std::string("era"));
     const double near = componentValue(
-        TrackScorer::score(makeCandidate(QStringLiteral("/b"), QStringLiteral("b"), {}, 2015), {}, seed),
-        QStringLiteral("era"));
+        TrackScorer::score(makeCandidate(std::string("/b"), std::string("b"), {}, 2015), {}, seed),
+        std::string("era"));
     const TrackScorer::Scored farScored =
-        TrackScorer::score(makeCandidate(QStringLiteral("/c"), QStringLiteral("c"), {}, 2031), {}, seed);
+        TrackScorer::score(makeCandidate(std::string("/c"), std::string("c"), {}, 2031), {}, seed);
 
-    QVERIFY(qFuzzyCompare(same, 1.0));
-    QVERIFY(qFuzzyCompare(near, 0.5));
-    QVERIFY(!hasComponent(farScored, QStringLiteral("era")));  // capped at 30 years → 0
+    NT_VERIFY(nt::fuzzyCompare(same, 1.0));
+    NT_VERIFY(nt::fuzzyCompare(near, 0.5));
+    NT_VERIFY(!hasComponent(farScored, std::string("era")));  // capped at 30 years → 0
 }
 
 void RadioTest::tempoAndEnergyUseSonicProximity()
@@ -1317,55 +1438,55 @@ void RadioTest::tempoAndEnergyUseSonicProximity()
     weights.energyWeight = 0.6;
 
     const TrackScorer::Scored adjacent = TrackScorer::score(
-        makeCandidate(QStringLiteral("/near"), QStringLiteral("a"), {}, 0, -1, false,
-                      QStringLiteral("album"), QStringLiteral("song"), 150.0, 0.25, 1),
+        makeCandidate(std::string("/near"), std::string("a"), {}, 0, -1, false,
+                      std::string("album"), std::string("song"), 150.0, 0.25, 1),
         {}, seed, weights);
-    QVERIFY(qFuzzyCompare(componentValue(adjacent, QStringLiteral("tempo")),
+    NT_VERIFY(nt::fuzzyCompare(componentValue(adjacent, std::string("tempo")),
                            0.4 * (1.0 - std::log2(1.25))));
-    QVERIFY(qFuzzyCompare(componentValue(adjacent, QStringLiteral("energy")), 0.6 * 0.5));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(adjacent, std::string("energy")), 0.6 * 0.5));
 
     const TrackScorer::Scored exact = TrackScorer::score(
-        makeCandidate(QStringLiteral("/exact"), QStringLiteral("a"), {}, 0, -1, false,
-                      QStringLiteral("album"), QStringLiteral("song"), 120.0, 0.75, 1),
+        makeCandidate(std::string("/exact"), std::string("a"), {}, 0, -1, false,
+                      std::string("album"), std::string("song"), 120.0, 0.75, 1),
         {}, seed, weights);
-    QVERIFY(qFuzzyCompare(componentValue(exact, QStringLiteral("tempo")), 0.4));
-    QVERIFY(qFuzzyCompare(componentValue(exact, QStringLiteral("energy")), 0.6));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(exact, std::string("tempo")), 0.4));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(exact, std::string("energy")), 0.6));
 
     const TrackScorer::Scored distant = TrackScorer::score(
-        makeCandidate(QStringLiteral("/far"), QStringLiteral("a"), {}, 0, -1, false,
-                      QStringLiteral("album"), QStringLiteral("song"), 480.0, 1.9, 1),
+        makeCandidate(std::string("/far"), std::string("a"), {}, 0, -1, false,
+                      std::string("album"), std::string("song"), 480.0, 1.9, 1),
         {}, seed, weights);
-    QVERIFY(!hasComponent(distant, QStringLiteral("tempo")));
-    QVERIFY(!hasComponent(distant, QStringLiteral("energy")));
+    NT_VERIFY(!hasComponent(distant, std::string("tempo")));
+    NT_VERIFY(!hasComponent(distant, std::string("energy")));
 
     // Tempo estimation can fold an otherwise matching rhythm to a half or
     // double octave. Those estimates must score as exact tempo matches.
     seed.contextTempoBpm = 85.0;
     const TrackScorer::Scored sameOctave = TrackScorer::score(
-        makeCandidate(QStringLiteral("/85"), QStringLiteral("a"), {}, 0, -1, false,
-                      QStringLiteral("album"), QStringLiteral("song"), 85.0, 0.75, 1),
+        makeCandidate(std::string("/85"), std::string("a"), {}, 0, -1, false,
+                      std::string("album"), std::string("song"), 85.0, 0.75, 1),
         {}, seed, weights);
     const TrackScorer::Scored nearby = TrackScorer::score(
-        makeCandidate(QStringLiteral("/95"), QStringLiteral("a"), {}, 0, -1, false,
-                      QStringLiteral("album"), QStringLiteral("song"), 95.0, 0.75, 1),
+        makeCandidate(std::string("/95"), std::string("a"), {}, 0, -1, false,
+                      std::string("album"), std::string("song"), 95.0, 0.75, 1),
         {}, seed, weights);
     const TrackScorer::Scored doubleOctave = TrackScorer::score(
-        makeCandidate(QStringLiteral("/170"), QStringLiteral("a"), {}, 0, -1, false,
-                      QStringLiteral("album"), QStringLiteral("song"), 170.0, 0.75, 1),
+        makeCandidate(std::string("/170"), std::string("a"), {}, 0, -1, false,
+                      std::string("album"), std::string("song"), 170.0, 0.75, 1),
         {}, seed, weights);
-    const double sameTempo = componentValue(sameOctave, QStringLiteral("tempo"));
-    const double nearbyTempo = componentValue(nearby, QStringLiteral("tempo"));
-    const double doubleOctaveTempo = componentValue(doubleOctave, QStringLiteral("tempo"));
-    QVERIFY(sameTempo > nearbyTempo);
-    QVERIFY(nearbyTempo > 0.0);
-    QVERIFY(qFuzzyCompare(doubleOctaveTempo, sameTempo));
+    const double sameTempo = componentValue(sameOctave, std::string("tempo"));
+    const double nearbyTempo = componentValue(nearby, std::string("tempo"));
+    const double doubleOctaveTempo = componentValue(doubleOctave, std::string("tempo"));
+    NT_VERIFY(sameTempo > nearbyTempo);
+    NT_VERIFY(nearbyTempo > 0.0);
+    NT_VERIFY(nt::fuzzyCompare(doubleOctaveTempo, sameTempo));
 
     seed.contextTempoBpm = 90.0;
     const TrackScorer::Scored halfOctave = TrackScorer::score(
-        makeCandidate(QStringLiteral("/45"), QStringLiteral("a"), {}, 0, -1, false,
-                      QStringLiteral("album"), QStringLiteral("song"), 45.0, 0.75),
+        makeCandidate(std::string("/45"), std::string("a"), {}, 0, -1, false,
+                      std::string("album"), std::string("song"), 45.0, 0.75),
         {}, seed, weights);
-    QVERIFY(qFuzzyCompare(componentValue(halfOctave, QStringLiteral("tempo")), 0.4));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(halfOctave, std::string("tempo")), 0.4));
 }
 
 void RadioTest::unknownTempoOrEnergyYieldsNoComponent()
@@ -1375,17 +1496,17 @@ void RadioTest::unknownTempoOrEnergyYieldsNoComponent()
     knownContext.contextEnergy = 0.5;
 
     const TrackScorer::Scored unknownCandidate = TrackScorer::score(
-        makeCandidate(QStringLiteral("/unknown"), QStringLiteral("a"), {}), {}, knownContext);
-    QVERIFY(!hasComponent(unknownCandidate, QStringLiteral("tempo")));
-    QVERIFY(!hasComponent(unknownCandidate, QStringLiteral("energy")));
+        makeCandidate(std::string("/unknown"), std::string("a"), {}), {}, knownContext);
+    NT_VERIFY(!hasComponent(unknownCandidate, std::string("tempo")));
+    NT_VERIFY(!hasComponent(unknownCandidate, std::string("energy")));
 
     TrackScorer::SeedContext unknownContext;
     const TrackScorer::Scored knownCandidate = TrackScorer::score(
-        makeCandidate(QStringLiteral("/known"), QStringLiteral("a"), {}, 0, -1, false,
-                      QStringLiteral("album"), QStringLiteral("song"), 120.0, 0.5),
+        makeCandidate(std::string("/known"), std::string("a"), {}, 0, -1, false,
+                      std::string("album"), std::string("song"), 120.0, 0.5),
         {}, unknownContext);
-    QVERIFY(!hasComponent(knownCandidate, QStringLiteral("tempo")));
-    QVERIFY(!hasComponent(knownCandidate, QStringLiteral("energy")));
+    NT_VERIFY(!hasComponent(knownCandidate, std::string("tempo")));
+    NT_VERIFY(!hasComponent(knownCandidate, std::string("energy")));
 }
 
 void RadioTest::audioComponentUsesEmbeddingCosine()
@@ -1404,21 +1525,21 @@ void RadioTest::audioComponentUsesEmbeddingCosine()
     TrackScorer::Weights weights = TrackScorer::defaultWeights();
     weights.audioWeight = 2.0;
 
-    TrackScorer::Candidate same = makeCandidate(QStringLiteral("/same"), QStringLiteral("a"), {}, 0, -1, false,
+    TrackScorer::Candidate same = makeCandidate(std::string("/same"), std::string("a"), {}, 0, -1, false,
                                                   {}, {}, 120.0, 0.5, 10);
-    TrackScorer::Candidate near = makeCandidate(QStringLiteral("/near"), QStringLiteral("b"), {}, 0, -1, false,
+    TrackScorer::Candidate near = makeCandidate(std::string("/near"), std::string("b"), {}, 0, -1, false,
                                                   {}, {}, 120.0, 0.5, 11);
-    TrackScorer::Candidate inverse = makeCandidate(QStringLiteral("/inverse"), QStringLiteral("c"), {}, 0, -1, false,
+    TrackScorer::Candidate inverse = makeCandidate(std::string("/inverse"), std::string("c"), {}, 0, -1, false,
                                                      {}, {}, 120.0, 0.5, 12);
 
     const TrackScorer::Scored sameScored = TrackScorer::score(same, {}, seed, weights);
-    QVERIFY(qFuzzyCompare(componentValue(sameScored, QStringLiteral("audio")), 2.0));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(sameScored, std::string("audio")), 2.0));
 
     const TrackScorer::Scored nearScored = TrackScorer::score(near, {}, seed, weights);
-    QVERIFY(std::abs(componentValue(nearScored, QStringLiteral("audio")) - 1.2) < 0.000001);
+    NT_VERIFY(std::abs(componentValue(nearScored, std::string("audio")) - 1.2) < 0.000001);
 
     const TrackScorer::Scored inverseScored = TrackScorer::score(inverse, {}, seed, weights);
-    QVERIFY(!hasComponent(inverseScored, QStringLiteral("audio")));
+    NT_VERIFY(!hasComponent(inverseScored, std::string("audio")));
 }
 
 void RadioTest::unknownAudioEmbeddingYieldsNoComponent()
@@ -1427,27 +1548,27 @@ void RadioTest::unknownAudioEmbeddingYieldsNoComponent()
         {10, std::vector<float>{1.0F, 0.0F}},
         {11, std::vector<float>{1.0F}},
     };
-    TrackScorer::Candidate candidate = makeCandidate(QStringLiteral("/known"), QStringLiteral("a"), {});
+    TrackScorer::Candidate candidate = makeCandidate(std::string("/known"), std::string("a"), {});
     candidate.contentGroupId = 10;
 
     TrackScorer::SeedContext noCentroid;
     noCentroid.embeddingsByGroup = &embeddings;
-    QVERIFY(!hasComponent(TrackScorer::score(candidate, {}, noCentroid), QStringLiteral("audio")));
+    NT_VERIFY(!hasComponent(TrackScorer::score(candidate, {}, noCentroid), std::string("audio")));
 
     TrackScorer::SeedContext noLookup;
     noLookup.audioCentroid = {1.0F, 0.0F};
-    QVERIFY(!hasComponent(TrackScorer::score(candidate, {}, noLookup), QStringLiteral("audio")));
+    NT_VERIFY(!hasComponent(TrackScorer::score(candidate, {}, noLookup), std::string("audio")));
 
     TrackScorer::SeedContext knownContext;
     knownContext.audioCentroid = {1.0F, 0.0F};
     knownContext.embeddingsByGroup = &embeddings;
-    TrackScorer::Candidate missing = makeCandidate(QStringLiteral("/missing"), QStringLiteral("b"), {});
+    TrackScorer::Candidate missing = makeCandidate(std::string("/missing"), std::string("b"), {});
     missing.contentGroupId = 999;
-    QVERIFY(!hasComponent(TrackScorer::score(missing, {}, knownContext), QStringLiteral("audio")));
+    NT_VERIFY(!hasComponent(TrackScorer::score(missing, {}, knownContext), std::string("audio")));
 
-    TrackScorer::Candidate mismatched = makeCandidate(QStringLiteral("/mismatch"), QStringLiteral("c"), {});
+    TrackScorer::Candidate mismatched = makeCandidate(std::string("/mismatch"), std::string("c"), {});
     mismatched.contentGroupId = 11;
-    QVERIFY(!hasComponent(TrackScorer::score(mismatched, {}, knownContext), QStringLiteral("audio")));
+    NT_VERIFY(!hasComponent(TrackScorer::score(mismatched, {}, knownContext), std::string("audio")));
 }
 
 void RadioTest::skipPenaltyScalesWithSkipRate()
@@ -1459,8 +1580,8 @@ void RadioTest::skipPenaltyScalesWithSkipRate()
 
     // Smoothed rate: skipped / (playEvents + 2), so evidence tempers the blow.
     const TrackScorer::Scored scored =
-        TrackScorer::score(makeCandidate(QStringLiteral("/a"), QStringLiteral("a"), {}), affinity, seed);
-    QVERIFY(qFuzzyCompare(componentValue(scored, QStringLiteral("skips")), -2.5 * (5.0 / 12.0)));
+        TrackScorer::score(makeCandidate(std::string("/a"), std::string("a"), {}), affinity, seed);
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("skips")), -2.5 * (5.0 / 12.0)));
 
     // A lone "not right now" skip on a barely-played track is a light touch,
     // not the maximum penalty the raw ratio would give.
@@ -1468,8 +1589,8 @@ void RadioTest::skipPenaltyScalesWithSkipRate()
     lone.playEvents = 1;
     lone.skipped = 1;
     const TrackScorer::Scored loneScored =
-        TrackScorer::score(makeCandidate(QStringLiteral("/b"), QStringLiteral("b"), {}), lone, seed);
-    QVERIFY(qFuzzyCompare(componentValue(loneScored, QStringLiteral("skips")), -2.5 * (1.0 / 3.0)));
+        TrackScorer::score(makeCandidate(std::string("/b"), std::string("b"), {}), lone, seed);
+    NT_VERIFY(nt::fuzzyCompare(componentValue(loneScored, std::string("skips")), -2.5 * (1.0 / 3.0)));
 }
 
 void RadioTest::recencyPenaltyDecaysWithTime()
@@ -1483,16 +1604,16 @@ void RadioTest::recencyPenaltyDecaysWithTime()
     twoWeeks.lastPlayedAtSecs = seed.nowSecs - 14 * 86400;
 
     const double recent = componentValue(
-        TrackScorer::score(makeCandidate(QStringLiteral("/a"), QStringLiteral("a"), {}), justPlayed, seed),
-        QStringLiteral("recency"));
+        TrackScorer::score(makeCandidate(std::string("/a"), std::string("a"), {}), justPlayed, seed),
+        std::string("recency"));
     const double older = componentValue(
-        TrackScorer::score(makeCandidate(QStringLiteral("/b"), QStringLiteral("b"), {}), twoWeeks, seed),
-        QStringLiteral("recency"));
+        TrackScorer::score(makeCandidate(std::string("/b"), std::string("b"), {}), twoWeeks, seed),
+        std::string("recency"));
 
-    QVERIFY(recent < 0.0);
-    QVERIFY(older < 0.0);
-    QVERIFY(recent < older);  // more negative when played more recently
-    QVERIFY(qFuzzyCompare(recent, -2.0));
+    NT_VERIFY(recent < 0.0);
+    NT_VERIFY(older < 0.0);
+    NT_VERIFY(recent < older);  // more negative when played more recently
+    NT_VERIFY(nt::fuzzyCompare(recent, -2.0));
 }
 
 void RadioTest::noveltyAtZeroHistoryScalesWithExploration()
@@ -1503,38 +1624,38 @@ void RadioTest::noveltyAtZeroHistoryScalesWithExploration()
     exploratory.exploration0To100 = 100;
 
     const double low = componentValue(
-        TrackScorer::score(makeCandidate(QStringLiteral("/a"), QStringLiteral("a"), {}), {}, conservative),
-        QStringLiteral("novelty"));
+        TrackScorer::score(makeCandidate(std::string("/a"), std::string("a"), {}), {}, conservative),
+        std::string("novelty"));
     const double high = componentValue(
-        TrackScorer::score(makeCandidate(QStringLiteral("/a"), QStringLiteral("a"), {}), {}, exploratory),
-        QStringLiteral("novelty"));
+        TrackScorer::score(makeCandidate(std::string("/a"), std::string("a"), {}), {}, exploratory),
+        std::string("novelty"));
 
-    QVERIFY(qFuzzyCompare(low, 0.8 * 1.0 * 0.5));   // (0.5 + 0/100)
-    QVERIFY(qFuzzyCompare(high, 0.8 * 1.0 * 1.5));  // (0.5 + 100/100)
-    QVERIFY(high > low);
+    NT_VERIFY(nt::fuzzyCompare(low, 0.8 * 1.0 * 0.5));   // (0.5 + 0/100)
+    NT_VERIFY(nt::fuzzyCompare(high, 0.8 * 1.0 * 1.5));  // (0.5 + 100/100)
+    NT_VERIFY(high > low);
 
     // Novelty fully decays once a track has been heard enough.
     TrackScorer::Affinity heard;
     heard.playEvents = 12;
     const TrackScorer::Scored scored =
-        TrackScorer::score(makeCandidate(QStringLiteral("/a"), QStringLiteral("a"), {}), heard, exploratory);
-    QVERIFY(!hasComponent(scored, QStringLiteral("novelty")));
+        TrackScorer::score(makeCandidate(std::string("/a"), std::string("a"), {}), heard, exploratory);
+    NT_VERIFY(!hasComponent(scored, std::string("novelty")));
 }
 
 void RadioTest::decayInactiveBeforeThreshold()
 {
     const TrackScorer::RadioSessionDecay decay = TrackScorer::defaultSessionDecay();
-    QVERIFY(qFuzzyCompare(TrackScorer::computeDecayFactor(1, decay), 1.0));
-    QVERIFY(qFuzzyCompare(TrackScorer::computeDecayFactor(4, decay), 1.0));
-    QVERIFY(qFuzzyCompare(TrackScorer::computeDecayFactor(5, decay), 1.0));
+    NT_VERIFY(nt::fuzzyCompare(TrackScorer::computeDecayFactor(1, decay), 1.0));
+    NT_VERIFY(nt::fuzzyCompare(TrackScorer::computeDecayFactor(4, decay), 1.0));
+    NT_VERIFY(nt::fuzzyCompare(TrackScorer::computeDecayFactor(5, decay), 1.0));
 }
 
 void RadioTest::linearDecayProgression()
 {
     const TrackScorer::RadioSessionDecay decay = TrackScorer::defaultSessionDecay();
-    QVERIFY(qFuzzyCompare(TrackScorer::computeDecayFactor(5, decay), 1.0));
-    QVERIFY(qFuzzyCompare(TrackScorer::computeDecayFactor(6, decay), 0.9));
-    QVERIFY(qFuzzyCompare(TrackScorer::computeDecayFactor(7, decay), 0.8));
+    NT_VERIFY(nt::fuzzyCompare(TrackScorer::computeDecayFactor(5, decay), 1.0));
+    NT_VERIFY(nt::fuzzyCompare(TrackScorer::computeDecayFactor(6, decay), 0.9));
+    NT_VERIFY(nt::fuzzyCompare(TrackScorer::computeDecayFactor(7, decay), 0.8));
 }
 
 void RadioTest::exponentialDecayProgression()
@@ -1542,9 +1663,9 @@ void RadioTest::exponentialDecayProgression()
     TrackScorer::RadioSessionDecay decay = TrackScorer::defaultSessionDecay();
     decay.decayCurve = 1.0;
 
-    QVERIFY(qFuzzyCompare(TrackScorer::computeDecayFactor(5, decay), 1.0));
-    QVERIFY(std::abs(TrackScorer::computeDecayFactor(10, decay) - std::exp(-0.75)) < 0.000001);
-    QVERIFY(std::abs(TrackScorer::computeDecayFactor(20, decay) - std::exp(-2.25)) < 0.000001);
+    NT_VERIFY(nt::fuzzyCompare(TrackScorer::computeDecayFactor(5, decay), 1.0));
+    NT_VERIFY(std::abs(TrackScorer::computeDecayFactor(10, decay) - std::exp(-0.75)) < 0.000001);
+    NT_VERIFY(std::abs(TrackScorer::computeDecayFactor(20, decay) - std::exp(-2.25)) < 0.000001);
 }
 
 void RadioTest::decayFloorsAreEnforced()
@@ -1552,32 +1673,32 @@ void RadioTest::decayFloorsAreEnforced()
     TrackScorer::RadioSessionDecay decay = TrackScorer::defaultSessionDecay();
     decay.decayStartTrack = 0;
 
-    QVERIFY(qFuzzyCompare(TrackScorer::applyDecayToNoveltyWeight(0.8, 100, decay),
+    NT_VERIFY(nt::fuzzyCompare(TrackScorer::applyDecayToNoveltyWeight(0.8, 100, decay),
                            decay.noveltyDecayFloor));
-    QVERIFY(qFuzzyCompare(TrackScorer::applyDecayToRatingWeight(1.5, 100, decay),
+    NT_VERIFY(nt::fuzzyCompare(TrackScorer::applyDecayToRatingWeight(1.5, 100, decay),
                            decay.ratingDecayFloor));
-    QCOMPARE(TrackScorer::applyDecayToNoveltyWeight(0.0, 100, decay), 0.0);
-    QCOMPARE(TrackScorer::applyDecayToRatingWeight(0.0, 100, decay), 0.0);
+    NT_COMPARE(TrackScorer::applyDecayToNoveltyWeight(0.0, 100, decay), 0.0);
+    NT_COMPARE(TrackScorer::applyDecayToRatingWeight(0.0, 100, decay), 0.0);
 }
 
 void RadioTest::sessionDepthDecaysBehavioralWeights()
 {
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 6; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/track%1").arg(i), QStringLiteral("artist%1").arg(i),
+        pool.push_back(makeCandidate(std::string("/track") + std::to_string(i) + "", std::string("artist") + std::to_string(i) + "",
                                      {}, 0, 100));
     }
     std::mt19937_64 rng(71u);
     RadioSession session(pool, {}, {}, 30, 1'000'000'000, &rng);
 
     const std::vector<Track> picks = session.nextTracks(6, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 6);
+    NT_COMPARE(picks.size(), 6);
     const std::vector<TrackScorer::Component> fifth = session.reasonComponentsFor(picks.at(4).path);
     const std::vector<TrackScorer::Component> sixth = session.reasonComponentsFor(picks.at(5).path);
-    QVERIFY(qFuzzyCompare(componentValue(fifth, QStringLiteral("rating")), 1.5));
-    QVERIFY(qFuzzyCompare(componentValue(sixth, QStringLiteral("rating")), 1.5 * 0.9));
-    QVERIFY(qFuzzyCompare(componentValue(fifth, QStringLiteral("novelty")), 0.8 * 0.8));
-    QVERIFY(qFuzzyCompare(componentValue(sixth, QStringLiteral("novelty")), 0.8 * 0.9 * 0.8));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(fifth, std::string("rating")), 1.5));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(sixth, std::string("rating")), 1.5 * 0.9));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(fifth, std::string("novelty")), 0.8 * 0.8));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(sixth, std::string("novelty")), 0.8 * 0.9 * 0.8));
 }
 
 void RadioTest::sessionDecayPreservesSonicHierarchy()
@@ -1593,25 +1714,25 @@ void RadioTest::sessionDecayPreservesSonicHierarchy()
     early.sessionTrackNumber = 1;
 
     const TrackScorer::Candidate candidate = makeCandidate(
-        QStringLiteral("/complete"), QStringLiteral("artist"), {QStringLiteral("rock")}, 0, 100, false,
+        std::string("/complete"), std::string("artist"), {std::string("rock")}, 0, 100, false,
         {}, {}, 120.0, 0.5, 10);
     TrackScorer::SeedContext deep = early;
     deep.sessionTrackNumber = 100;
 
     const TrackScorer::Scored earlyScored = TrackScorer::score(candidate, {}, early);
     const TrackScorer::Scored deepScored = TrackScorer::score(candidate, {}, deep);
-    QVERIFY(!hasComponent(earlyScored, QStringLiteral("genre")));
-    QVERIFY(!hasComponent(deepScored, QStringLiteral("genre")));
-    QVERIFY(qFuzzyCompare(componentValue(earlyScored, QStringLiteral("tempo")),
-                           componentValue(deepScored, QStringLiteral("tempo"))));
-    QVERIFY(qFuzzyCompare(componentValue(earlyScored, QStringLiteral("energy")),
-                           componentValue(deepScored, QStringLiteral("energy"))));
-    QVERIFY(qFuzzyCompare(componentValue(earlyScored, QStringLiteral("audio")),
-                           componentValue(deepScored, QStringLiteral("audio"))));
-    QVERIFY(componentValue(deepScored, QStringLiteral("rating"))
-            < componentValue(earlyScored, QStringLiteral("rating")));
-    QVERIFY(componentValue(deepScored, QStringLiteral("novelty"))
-            < componentValue(earlyScored, QStringLiteral("novelty")));
+    NT_VERIFY(!hasComponent(earlyScored, std::string("genre")));
+    NT_VERIFY(!hasComponent(deepScored, std::string("genre")));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(earlyScored, std::string("tempo")),
+                           componentValue(deepScored, std::string("tempo"))));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(earlyScored, std::string("energy")),
+                           componentValue(deepScored, std::string("energy"))));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(earlyScored, std::string("audio")),
+                           componentValue(deepScored, std::string("audio"))));
+    NT_VERIFY(componentValue(deepScored, std::string("rating"))
+            < componentValue(earlyScored, std::string("rating")));
+    NT_VERIFY(componentValue(deepScored, std::string("novelty"))
+            < componentValue(earlyScored, std::string("novelty")));
 }
 
 void RadioTest::componentsSumAndSignsMatchScore()
@@ -1625,17 +1746,17 @@ void RadioTest::componentsSumAndSignsMatchScore()
     affinity.skipped = 2;
 
     const TrackScorer::Scored scored = TrackScorer::score(
-        makeCandidate(QStringLiteral("/a"), QStringLiteral("a"), {QStringLiteral("rock")}), affinity, seed);
+        makeCandidate(std::string("/a"), std::string("a"), {std::string("rock")}), affinity, seed);
 
     double sum = 0.0;
     for (const TrackScorer::Component &component : scored.components) {
         sum += component.value;
-        QVERIFY(component.value != 0.0);  // zero-valued components are skipped
+        NT_VERIFY(component.value != 0.0);  // zero-valued components are skipped
     }
-    QVERIFY(qFuzzyCompare(sum, scored.score));
-    QVERIFY(componentValue(scored, QStringLiteral("genre")) > 0.0);
-    QVERIFY(componentValue(scored, QStringLiteral("skips")) < 0.0);
-    QVERIFY(componentValue(scored, QStringLiteral("same-artist")) < 0.0);
+    NT_VERIFY(nt::fuzzyCompare(sum, scored.score));
+    NT_VERIFY(componentValue(scored, std::string("genre")) > 0.0);
+    NT_VERIFY(componentValue(scored, std::string("skips")) < 0.0);
+    NT_VERIFY(componentValue(scored, std::string("same-artist")) < 0.0);
 }
 
 void RadioTest::unratedAndUnknownYearYieldNoComponent()
@@ -1644,10 +1765,10 @@ void RadioTest::unratedAndUnknownYearYieldNoComponent()
     seed.year = 2000;  // known, but the candidate's year is unknown
 
     const TrackScorer::Scored scored = TrackScorer::score(
-        makeCandidate(QStringLiteral("/a"), QStringLiteral("a"), {}, /*year=*/0, /*rating=*/-1), {}, seed);
+        makeCandidate(std::string("/a"), std::string("a"), {}, /*year=*/0, /*rating=*/-1), {}, seed);
 
-    QVERIFY(!hasComponent(scored, QStringLiteral("rating")));
-    QVERIFY(!hasComponent(scored, QStringLiteral("era")));
+    NT_VERIFY(!hasComponent(scored, std::string("rating")));
+    NT_VERIFY(!hasComponent(scored, std::string("era")));
 }
 
 // ---- RadioSession ----------------------------------------------------------
@@ -1657,25 +1778,25 @@ void RadioTest::mutationGenerationMovesEvenWhenNoPickResolves()
     // A moving-context batch whose candidates all fail to resolve still
     // advances the owned RNG even though no pick enters the queue.
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/a.flac"), QStringLiteral("artist-a"), {QStringLiteral("rock")}, 2000),
-        makeCandidate(QStringLiteral("/b.flac"), QStringLiteral("artist-b"), {QStringLiteral("rock")}, 2000),
-        makeCandidate(QStringLiteral("/c.flac"), QStringLiteral("artist-c"), {QStringLiteral("rock")}, 2000),
+        makeCandidate(std::string("/a.flac"), std::string("artist-a"), {std::string("rock")}, 2000),
+        makeCandidate(std::string("/b.flac"), std::string("artist-b"), {std::string("rock")}, 2000),
+        makeCandidate(std::string("/c.flac"), std::string("artist-c"), {std::string("rock")}, 2000),
     };
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(7u);
     RadioSession session(pool, {}, {}, std::vector<TrackScorer::Candidate>{seed},
                          RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &rng);
 
-    const quint64 before = session.mutationGeneration();
+    const std::uint64_t before = session.mutationGeneration();
     const std::vector<Track> picks = session.nextTracks(3, {}, [](const std::string &) { return Track{}; });
 
-    QVERIFY(picks.empty());
-    QVERIFY2(session.mutationGeneration() != before,
+    NT_VERIFY(picks.empty());
+    NT_VERIFY2(session.mutationGeneration() != before,
              "a queue-silent moving-context batch still advanced the owned RNG");
-    QVERIFY(session.reasonFor("/a.flac").empty());
-    QVERIFY(session.reasonFor("/b.flac").empty());
-    QVERIFY(session.reasonFor("/c.flac").empty());
+    NT_VERIFY(session.reasonFor("/a.flac").empty());
+    NT_VERIFY(session.reasonFor("/b.flac").empty());
+    NT_VERIFY(session.reasonFor("/c.flac").empty());
 }
 
 void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
@@ -1684,31 +1805,31 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
     // empty Track must not consume repeat, song-key, artist, album-cap, or
     // reason state before falling through to playable candidates.
     TrackScorer::Candidate unresolvable = makeCandidate(
-        QStringLiteral("/missing.flac"), QStringLiteral("same-artist"), {QStringLiteral("rock")},
-        2000, 100, true, QStringLiteral("shared-album"), QStringLiteral("shared-song"));
+        std::string("/missing.flac"), std::string("same-artist"), {std::string("rock")},
+        2000, 100, true, std::string("shared-album"), std::string("shared-song"));
     TrackScorer::Candidate sameSongAndArtist = makeCandidate(
-        QStringLiteral("/playable-same.flac"), QStringLiteral("same-artist"), {QStringLiteral("rock")},
-        2000, 90, true, QStringLiteral("shared-album"), QStringLiteral("shared-song"));
+        std::string("/playable-same.flac"), std::string("same-artist"), {std::string("rock")},
+        2000, 90, true, std::string("shared-album"), std::string("shared-song"));
     TrackScorer::Candidate secondFromSameAlbum = makeCandidate(
-        QStringLiteral("/playable-album-2.flac"), QStringLiteral("other-artist"), {QStringLiteral("rock")},
-        2000, 80, true, QStringLiteral("shared-album"), QStringLiteral("other-song"));
+        std::string("/playable-album-2.flac"), std::string("other-artist"), {std::string("rock")},
+        2000, 80, true, std::string("shared-album"), std::string("other-song"));
     TrackScorer::Candidate seed = makeCandidate(
-        QStringLiteral("/seed.flac"), QStringLiteral("seed-artist"), {QStringLiteral("rock")}, 2000);
+        std::string("/seed.flac"), std::string("seed-artist"), {std::string("rock")}, 2000);
 
     // 1. All-unresolvable draw leaves mutationGeneration and constraints intact
     // so the candidate remains eligible once resolvable again.
     {
         std::mt19937_64 rng(7u);
         RadioSession session({unresolvable}, {}, {}, seed, 0, 1'000'000'000, &rng);
-        const quint64 before = session.mutationGeneration();
+        const std::uint64_t before = session.mutationGeneration();
         const std::vector<Track> empty = session.nextTracks(1, {}, [](const std::string &) { return Track{}; });
-        QVERIFY(empty.empty());
-        QCOMPARE(session.mutationGeneration(), before);
-        QVERIFY(session.reasonFor(unresolvable.path).empty());
+        NT_VERIFY(empty.empty());
+        NT_COMPARE(session.mutationGeneration(), before);
+        NT_VERIFY(session.reasonFor(unresolvable.path).empty());
 
         const std::vector<Track> recovered = session.nextTracks(1, {}, resolvePathToTrack);
-        QCOMPARE(recovered.size(), 1);
-        QCOMPARE(recovered.front().path, unresolvable.path);
+        NT_COMPARE(recovered.size(), 1);
+        NT_COMPARE(recovered.front().path, unresolvable.path);
     }
 
     // 2. Unresolvable draw falls through without blocking same songKey, same
@@ -1720,13 +1841,13 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
         const std::vector<Track> picks = session.nextTracks(2, {}, [&](const std::string &path) {
             return path == unresolvable.path ? Track{} : resolvePathToTrack(path);
         });
-        QCOMPARE(picks.size(), 2);
+        NT_COMPARE(picks.size(), 2);
         const std::unordered_set<std::string> pickedPaths{picks.at(0).path, picks.at(1).path};
-        QVERIFY(pickedPaths.contains(sameSongAndArtist.path));
-        QVERIFY(pickedPaths.contains(secondFromSameAlbum.path));
-        QVERIFY(session.reasonFor(unresolvable.path).empty());
-        QVERIFY(!session.reasonFor(sameSongAndArtist.path).empty());
-        QVERIFY(!session.reasonFor(secondFromSameAlbum.path).empty());
+        NT_VERIFY(pickedPaths.contains(sameSongAndArtist.path));
+        NT_VERIFY(pickedPaths.contains(secondFromSameAlbum.path));
+        NT_VERIFY(session.reasonFor(unresolvable.path).empty());
+        NT_VERIFY(!session.reasonFor(sameSongAndArtist.path).empty());
+        NT_VERIFY(!session.reasonFor(secondFromSameAlbum.path).empty());
     }
 
     // 3. Large all-unresolvable pools bound runtime resolver work without
@@ -1736,27 +1857,27 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
         largePool.reserve(4000);
         for (int i = 0; i < 4000; ++i) {
             largePool.push_back(makeCandidate(
-                QStringLiteral("/bulk-%1.flac").arg(i),
-                QStringLiteral("artist-%1").arg(i),
-                {QStringLiteral("rock")}, 2000, 50 + (i % 50), true,
-                QStringLiteral("album-%1").arg(i),
-                QStringLiteral("song-%1").arg(i)));
+                std::string("/bulk-") + std::to_string(i) + ".flac",
+                std::string("artist-") + std::to_string(i) + "",
+                {std::string("rock")}, 2000, 50 + (i % 50), true,
+                std::string("album-") + std::to_string(i) + "",
+                std::string("song-") + std::to_string(i) + ""));
         }
 
         // Single-anchor permanent mode.
         {
             std::mt19937_64 rng(17u);
             RadioSession session(largePool, {}, {}, seed, 0, 1'000'000'000, &rng);
-            const quint64 before = session.mutationGeneration();
+            const std::uint64_t before = session.mutationGeneration();
             int resolveCalls = 0;
             const std::vector<Track> empty = session.nextTracks(1, {}, [&resolveCalls](const std::string &) {
                 ++resolveCalls;
                 return Track{};
             });
-            QVERIFY(empty.empty());
-            QVERIFY2(resolveCalls > 0 && resolveCalls <= 64,
-                     qPrintable(QStringLiteral("expected bounded resolver calls, got %1").arg(resolveCalls)));
-            QCOMPARE(session.mutationGeneration(), before);
+            NT_VERIFY(empty.empty());
+            NT_VERIFY2(resolveCalls > 0 && resolveCalls <= 64,
+                     "expected bounded resolver calls, got " + std::to_string(resolveCalls) + "");
+            NT_COMPARE(session.mutationGeneration(), before);
         }
 
         // Moving-context mode.
@@ -1769,9 +1890,9 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
                 ++resolveCalls;
                 return Track{};
             });
-            QVERIFY(empty.empty());
-            QVERIFY2(resolveCalls > 0 && resolveCalls <= 64,
-                     qPrintable(QStringLiteral("expected bounded moving-context resolver calls, got %1").arg(resolveCalls)));
+            NT_VERIFY(empty.empty());
+            NT_VERIFY2(resolveCalls > 0 && resolveCalls <= 64,
+                     "expected bounded moving-context resolver calls, got " + std::to_string(resolveCalls) + "");
         }
     }
 
@@ -1782,14 +1903,14 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
         std::unordered_set<std::string> missingPaths;
         pool.reserve(500);
         for (int i = 0; i < 500; ++i) {
-            const QString path = QStringLiteral("/ranked-%1.flac").arg(i, 4, 10, QLatin1Char('0'));
+            const std::string path = std::string("/ranked-") + padInt(i, 4) + ".flac";
             const int rating = i < 10 ? 100 : (90 - (i % 40));
             if (i < 10) {
-                missingPaths.insert(path.toStdString());
+                missingPaths.insert(path);
             }
             pool.push_back(makeCandidate(
-                path, QStringLiteral("artist-%1").arg(i), {QStringLiteral("rock")}, 2000, rating, true,
-                QStringLiteral("album-%1").arg(i), QStringLiteral("song-%1").arg(i)));
+                path, std::string("artist-") + std::to_string(i) + "", {std::string("rock")}, 2000, rating, true,
+                std::string("album-") + std::to_string(i) + "", std::string("song-") + std::to_string(i) + ""));
         }
         std::mt19937_64 rng(23u);
         RadioSession session(pool, {}, {}, seed, 0, 1'000'000'000, &rng);
@@ -1798,12 +1919,12 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
             ++resolveCalls;
             return missingPaths.contains(path) ? Track{} : resolvePathToTrack(path);
         });
-        QCOMPARE(picks.size(), 1);
-        QVERIFY(!missingPaths.contains(picks.front().path));
-        QVERIFY2(resolveCalls <= 15,
-                 qPrintable(QStringLiteral("expected reuse without excessive retries, got %1").arg(resolveCalls)));
+        NT_COMPARE(picks.size(), 1);
+        NT_VERIFY(!missingPaths.contains(picks.front().path));
+        NT_VERIFY2(resolveCalls <= 15,
+                 "expected reuse without excessive retries, got " + std::to_string(resolveCalls) + "");
         for (const std::string &missing : std::as_const(missingPaths)) {
-            QVERIFY(session.reasonFor(missing).empty());
+            NT_VERIFY(session.reasonFor(missing).empty());
         }
     }
 }
@@ -1814,29 +1935,29 @@ void RadioTest::artistThrottleNeverPicksSameArtistConsecutively()
     // throttle must keep any artist out of three consecutive picks.
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 4; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/hot%1").arg(i), QStringLiteral("hot"),
-                                     {QStringLiteral("rock")}, 2000, 100, true,
-                                     QStringLiteral("hot\nalbum%1").arg(i)));
+        pool.push_back(makeCandidate(std::string("/hot") + std::to_string(i) + "", std::string("hot"),
+                                     {std::string("rock")}, 2000, 100, true,
+                                     std::string("hot\nalbum") + std::to_string(i) + ""));
     }
     for (int i = 0; i < 6; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/f%1").arg(i), QStringLiteral("filler%1").arg(i),
-                                     {QStringLiteral("rock")}, 2000, 40, false));
+        pool.push_back(makeCandidate(std::string("/f") + std::to_string(i) + "", std::string("filler") + std::to_string(i) + "",
+                                     {std::string("rock")}, 2000, 40, false));
     }
 
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(12345u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const std::vector<Track> picks = session.nextTracks(8, {}, resolvePathToTrack);
-    QVERIFY(picks.size() >= 4);
+    NT_VERIFY(picks.size() >= 4);
     // Reconstruct each pick's artist (all "hot" tracks share one artist; each
     // filler is its own) and assert no artist is ever picked back-to-back.
     const auto artistOf = [](const std::string &path) {
         return path.starts_with("/hot") ? std::string("hot") : path.substr(2);
     };
-    for (int i = 1; i < picks.size(); ++i) {
-        QVERIFY(artistOf(picks.at(i - 1).path) != artistOf(picks.at(i).path));
+    for (std::size_t i = 1; i < picks.size(); ++i) {
+        NT_VERIFY(artistOf(picks.at(i - 1).path) != artistOf(picks.at(i).path));
     }
 }
 
@@ -1846,18 +1967,18 @@ void RadioTest::albumCapLimitsTracksPerAlbum()
     // not interfere); at most two may be committed per session.
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 3; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/alb%1").arg(i), QStringLiteral("artist%1").arg(i),
-                                     {QStringLiteral("rock")}, 2000, 100, true,
-                                     QStringLiteral("shared\nalbum")));
+        pool.push_back(makeCandidate(std::string("/alb") + std::to_string(i) + "", std::string("artist") + std::to_string(i) + "",
+                                     {std::string("rock")}, 2000, 100, true,
+                                     std::string("shared\nalbum")));
     }
     for (int i = 0; i < 6; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/o%1").arg(i), QStringLiteral("other%1").arg(i),
-                                     {QStringLiteral("rock")}, 2000, 30, false,
-                                     QStringLiteral("other%1\nalbum").arg(i)));
+        pool.push_back(makeCandidate(std::string("/o") + std::to_string(i) + "", std::string("other") + std::to_string(i) + "",
+                                     {std::string("rock")}, 2000, 30, false,
+                                     std::string("other") + std::to_string(i) + "\nalbum"));
     }
 
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(999u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
@@ -1868,26 +1989,26 @@ void RadioTest::albumCapLimitsTracksPerAlbum()
             ++albumCount;
         }
     }
-    QVERIFY2(albumCount <= 2, "more than two tracks from one album in a session");
+    NT_VERIFY2(albumCount <= 2, "more than two tracks from one album in a session");
 }
 
 void RadioTest::songKeyDedupUsesRecordingMbid()
 {
     const std::string sharedSong = FoldKey::songKey("recording-1", {}, {});
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/copy-a"), QStringLiteral("artist-a"), {QStringLiteral("rock")}, 2000,
-                      100, true, QStringLiteral("album-a"), QString::fromStdString(sharedSong)),
-        makeCandidate(QStringLiteral("/copy-b"), QStringLiteral("artist-b"), {QStringLiteral("rock")}, 2000,
-                      100, true, QStringLiteral("album-b"), QString::fromStdString(sharedSong)),
+        makeCandidate(std::string("/copy-a"), std::string("artist-a"), {std::string("rock")}, 2000,
+                      100, true, std::string("album-a"), sharedSong),
+        makeCandidate(std::string("/copy-b"), std::string("artist-b"), {std::string("rock")}, 2000,
+                      100, true, std::string("album-b"), sharedSong),
     };
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(11u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const std::vector<Track> picks = session.nextTracks(2, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 1);
-    QVERIFY(picks.front().path == "/copy-a" || picks.front().path == "/copy-b");
+    NT_COMPARE(picks.size(), 1);
+    NT_VERIFY(picks.front().path == "/copy-a" || picks.front().path == "/copy-b");
 }
 
 void RadioTest::songKeyDedupFallsBackToArtistTitle()
@@ -1895,19 +2016,19 @@ void RadioTest::songKeyDedupFallsBackToArtistTitle()
     const std::string sharedSong = FoldKey::songKey({}, "  The Artist  ",
                                                 "  The Song  ");
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/lossless.flac"), QStringLiteral("artist-a"), {QStringLiteral("rock")},
-                      2000, 100, true, QStringLiteral("album-a"), QString::fromStdString(sharedSong)),
-        makeCandidate(QStringLiteral("/portable.opus"), QStringLiteral("artist-b"), {QStringLiteral("rock")},
-                      2000, 100, true, QStringLiteral("album-b"), QString::fromStdString(sharedSong)),
+        makeCandidate(std::string("/lossless.flac"), std::string("artist-a"), {std::string("rock")},
+                      2000, 100, true, std::string("album-a"), sharedSong),
+        makeCandidate(std::string("/portable.opus"), std::string("artist-b"), {std::string("rock")},
+                      2000, 100, true, std::string("album-b"), sharedSong),
     };
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(12u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const std::vector<Track> picks = session.nextTracks(2, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 1);
-    QVERIFY(picks.front().path == "/lossless.flac"
+    NT_COMPARE(picks.size(), 1);
+    NT_VERIFY(picks.front().path == "/lossless.flac"
             || picks.front().path == "/portable.opus");
 }
 
@@ -1918,17 +2039,17 @@ void RadioTest::albumCapUsesReleaseGroupKey()
                                                        "Original Edition");
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 3; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/rg%1").arg(i), QStringLiteral("rg-artist%1").arg(i),
-                                     {QStringLiteral("rock")}, 2000, 100, true, QString::fromStdString(sharedAlbum)));
+        pool.push_back(makeCandidate(std::string("/rg") + std::to_string(i) + "", std::string("rg-artist") + std::to_string(i) + "",
+                                     {std::string("rock")}, 2000, 100, true, sharedAlbum));
     }
     for (int i = 0; i < 6; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/other%1").arg(i), QStringLiteral("other%1").arg(i),
-                                     {QStringLiteral("rock")}, 2000, 30, false,
-                                     QStringLiteral("other%1\nalbum").arg(i)));
+        pool.push_back(makeCandidate(std::string("/other") + std::to_string(i) + "", std::string("other") + std::to_string(i) + "",
+                                     {std::string("rock")}, 2000, 30, false,
+                                     std::string("other") + std::to_string(i) + "\nalbum"));
     }
 
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(13u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
@@ -1939,46 +2060,46 @@ void RadioTest::albumCapUsesReleaseGroupKey()
             ++albumCount;
         }
     }
-    QVERIFY2(albumCount <= 2, "more than two tracks from one release group in a session");
+    NT_VERIFY2(albumCount <= 2, "more than two tracks from one release group in a session");
 }
 
 void RadioTest::noRepeatsWithinSession()
 {
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 5; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/t%1").arg(i), QStringLiteral("artist%1").arg(i),
-                                     {QStringLiteral("rock")}, 2000));
+        pool.push_back(makeCandidate(std::string("/t") + std::to_string(i) + "", std::string("artist") + std::to_string(i) + "",
+                                     {std::string("rock")}, 2000));
     }
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(7u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const std::vector<Track> picks = session.nextTracks(20, {}, resolvePathToTrack);  // more than the pool
     std::unordered_set<std::string> seen;
     for (const Track &pick : picks) {
-        QVERIFY2(!seen.contains(pick.path), "a path was picked twice in one session");
+        NT_VERIFY2(!seen.contains(pick.path), "a path was picked twice in one session");
         seen.insert(pick.path);
     }
-    QVERIFY(picks.size() <= pool.size());
+    NT_VERIFY(picks.size() <= pool.size());
 }
 
 void RadioTest::excludePathsAreRespected()
 {
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 5; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/t%1").arg(i), QStringLiteral("artist%1").arg(i),
-                                     {QStringLiteral("rock")}, 2000));
+        pool.push_back(makeCandidate(std::string("/t") + std::to_string(i) + "", std::string("artist") + std::to_string(i) + "",
+                                     {std::string("rock")}, 2000));
     }
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(3u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const std::unordered_set<std::string> exclude{"/t0", "/t3"};
     const std::vector<Track> picks = session.nextTracks(20, exclude, resolvePathToTrack);
     for (const Track &pick : picks) {
-        QVERIFY(!exclude.contains(pick.path));
+        NT_VERIFY(!exclude.contains(pick.path));
     }
 }
 
@@ -1990,18 +2111,18 @@ void RadioTest::rollingContextDriftsGenreWindow()
     // up "rock", so a rock pick now scores on genre.
     const auto buildPool = []() {
         std::vector<TrackScorer::Candidate> pool;
-        pool.push_back(makeCandidate(QStringLiteral("/rockA"), QStringLiteral("rocka"),
-                                     {QStringLiteral("rock")}, 2000));
-        pool.push_back(makeCandidate(QStringLiteral("/rockB"), QStringLiteral("rockb"),
-                                     {QStringLiteral("rock")}, 2000));
+        pool.push_back(makeCandidate(std::string("/rockA"), std::string("rocka"),
+                                     {std::string("rock")}, 2000));
+        pool.push_back(makeCandidate(std::string("/rockB"), std::string("rockb"),
+                                     {std::string("rock")}, 2000));
         for (int i = 0; i < 3; ++i) {
-            pool.push_back(makeCandidate(QStringLiteral("/r%1").arg(i), QStringLiteral("feed%1").arg(i),
-                                         {QStringLiteral("rock")}, 2000));
+            pool.push_back(makeCandidate(std::string("/r") + std::to_string(i) + "", std::string("feed") + std::to_string(i) + "",
+                                         {std::string("rock")}, 2000));
         }
         return pool;
     };
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("pop")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("pop")}, 2000);
 
     // A non-empty IDF map is needed so a genre match actually contributes: an
     // empty map (the default) makes every genre score as IDF 0.
@@ -2010,37 +2131,37 @@ void RadioTest::rollingContextDriftsGenreWindow()
     std::mt19937_64 rngA(42u);
     RadioSession noDrift(buildPool(), {}, genreIdf, seed, 30, 1'000'000'000, &rngA);
     const std::vector<Track> before = noDrift.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(before.size(), 1);
-    QVERIFY2(!(noDrift.reasonFor(before.front().path).find("genre") != std::string::npos),
+    NT_COMPARE(before.size(), 1);
+    NT_VERIFY2(!(noDrift.reasonFor(before.front().path).find("genre") != std::string::npos),
              "genre matched before any rock was played");
 
     std::mt19937_64 rngB(42u);
     RadioSession drifted(buildPool(), {}, genreIdf, seed, 30, 1'000'000'000, &rngB);
     for (int i = 0; i < 3; ++i) {
-        drifted.notePlayed(resolvePathToTrack(QStringLiteral("/r%1").arg(i).toStdString()));
+        drifted.notePlayed(resolvePathToTrack(std::string("/r") + std::to_string(i) + ""));
     }
     const std::vector<Track> after = drifted.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(after.size(), 1);
-    QVERIFY2(after.front().path == "/rockA" || after.front().path == "/rockB",
+    NT_COMPARE(after.size(), 1);
+    NT_VERIFY2(after.front().path == "/rockA" || after.front().path == "/rockB",
              "feed tracks should be exhausted, leaving the rock candidates");
-    QVERIFY2((drifted.reasonFor(after.front().path).find("genre") != std::string::npos),
+    NT_VERIFY2((drifted.reasonFor(after.front().path).find("genre") != std::string::npos),
              "rolling window did not drift genre toward rock");
 }
 
 void RadioTest::rollingSonicContextUsesPlayedMean()
 {
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/target"), QStringLiteral("target"), {}, 0, -1, false,
-                      QStringLiteral("album-target"), QStringLiteral("song-target"), 110.0, 0.5),
-        makeCandidate(QStringLiteral("/feed-a"), QStringLiteral("feed-a"), {}, 0, -1, false,
-                      QStringLiteral("album-feed-a"), QStringLiteral("song-feed-a"), 90.0, 0.2),
-        makeCandidate(QStringLiteral("/feed-b"), QStringLiteral("feed-b"), {}, 0, -1, false,
-                      QStringLiteral("album-feed-b"), QStringLiteral("song-feed-b"), 130.0, 0.8),
-        makeCandidate(QStringLiteral("/feed-unknown"), QStringLiteral("feed-unknown"), {}, 0, -1, false,
-                      QStringLiteral("album-feed-u"), QStringLiteral("song-feed-u")),
+        makeCandidate(std::string("/target"), std::string("target"), {}, 0, -1, false,
+                      std::string("album-target"), std::string("song-target"), 110.0, 0.5),
+        makeCandidate(std::string("/feed-a"), std::string("feed-a"), {}, 0, -1, false,
+                      std::string("album-feed-a"), std::string("song-feed-a"), 90.0, 0.2),
+        makeCandidate(std::string("/feed-b"), std::string("feed-b"), {}, 0, -1, false,
+                      std::string("album-feed-b"), std::string("song-feed-b"), 130.0, 0.8),
+        makeCandidate(std::string("/feed-unknown"), std::string("feed-unknown"), {}, 0, -1, false,
+                      std::string("album-feed-u"), std::string("song-feed-u")),
     };
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"), {}, 0, -1, false,
-                                                QStringLiteral("album-seed"), QStringLiteral("song-seed"), 60.0, 0.0);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"), {}, 0, -1, false,
+                                                std::string("album-seed"), std::string("song-seed"), 60.0, 0.0);
     std::mt19937_64 rng(7u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
@@ -2049,12 +2170,12 @@ void RadioTest::rollingSonicContextUsesPlayedMean()
     session.notePlayed(resolvePathToTrack("/feed-unknown"));
 
     const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 1);
-    QCOMPARE(picks.front().path, std::string("/target"));
+    NT_COMPARE(picks.size(), 1);
+    NT_COMPARE(picks.front().path, std::string("/target"));
 
     const std::vector<TrackScorer::Component> components = session.reasonComponentsFor("/target");
-    QVERIFY(qFuzzyCompare(componentValue(components, QStringLiteral("tempo")), 0.4));
-    QVERIFY(qFuzzyCompare(componentValue(components, QStringLiteral("energy")), 0.6));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(components, std::string("tempo")), 0.4));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(components, std::string("energy")), 0.6));
 }
 
 void RadioTest::anchorlessInitialContextUsesScalarsAndEmbedding()
@@ -2064,11 +2185,11 @@ void RadioTest::anchorlessInitialContextUsesScalarsAndEmbedding()
         {2, std::vector<float>{1.0F, 0.0F}},
     };
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/target"), QStringLiteral("target"), {QStringLiteral("rock")},
-                      2000, -1, false, QStringLiteral("album-target"), QStringLiteral("song-target"),
+        makeCandidate(std::string("/target"), std::string("target"), {std::string("rock")},
+                      2000, -1, false, std::string("album-target"), std::string("song-target"),
                       120.0, 0.5, 2),
-        makeCandidate(QStringLiteral("/current"), QStringLiteral("current"), {QStringLiteral("rock")},
-                      2000, -1, false, QStringLiteral("album-current"), QStringLiteral("song-current"),
+        makeCandidate(std::string("/current"), std::string("current"), {std::string("rock")},
+                      2000, -1, false, std::string("album-current"), std::string("song-current"),
                       120.0, 0.5, 1),
     };
     std::mt19937_64 rng(9u);
@@ -2076,50 +2197,50 @@ void RadioTest::anchorlessInitialContextUsesScalarsAndEmbedding()
                          TrackScorer::defaultWeights(), embeddings);
     // Radio Shuffle remains anchorless, but registers the enriched current
     // candidate before feeding the audible track into its rolling context.
-    session.notePlayed(playedTrack(QStringLiteral("/current"), QStringLiteral("current")));
+    session.notePlayed(playedTrack(std::string("/current"), std::string("current")));
 
     const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 1);
-    QCOMPARE(picks.front().path, std::string("/target"));
+    NT_COMPARE(picks.size(), 1);
+    NT_COMPARE(picks.front().path, std::string("/target"));
 
     const std::vector<TrackScorer::Component> components = session.reasonComponentsFor("/target");
-    QVERIFY(hasComponent(components, QStringLiteral("tempo")));
-    QVERIFY(hasComponent(components, QStringLiteral("energy")));
-    QVERIFY(hasComponent(components, QStringLiteral("audio")));
+    NT_VERIFY(hasComponent(components, std::string("tempo")));
+    NT_VERIFY(hasComponent(components, std::string("energy")));
+    NT_VERIFY(hasComponent(components, std::string("audio")));
 }
 
 void RadioTest::substitutedBestCopyFeedsRollingContext()
 {
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/dup-a"), QStringLiteral("dup"), {}, 0, -1, false,
-                      QStringLiteral("album-dup"), QStringLiteral("song-dup"), 100.0, 0.4),
-        makeCandidate(QStringLiteral("/target"), QStringLiteral("target"), {}, 0, -1, false,
-                      QStringLiteral("album-target"), QStringLiteral("song-target"), 100.0, 0.4),
+        makeCandidate(std::string("/dup-a"), std::string("dup"), {}, 0, -1, false,
+                      std::string("album-dup"), std::string("song-dup"), 100.0, 0.4),
+        makeCandidate(std::string("/target"), std::string("target"), {}, 0, -1, false,
+                      std::string("album-target"), std::string("song-target"), 100.0, 0.4),
     };
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"), {});
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"), {});
     std::mt19937_64 rng(9u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     // Force the dup pick, substituted by the resolver to a non-pool best copy.
     const std::vector<Track> firstPicks =
         session.nextTracks(1, {"/target"}, [](const std::string &path) {
-            Q_UNUSED(path);
-            return playedTrack(QStringLiteral("/dup-best"), QStringLiteral("dup"));
+            (void)path;
+            return playedTrack(std::string("/dup-best"), std::string("dup"));
         });
-    QCOMPARE(firstPicks.size(), 1);
-    QCOMPARE(firstPicks.front().path, std::string("/dup-best"));
+    NT_COMPARE(firstPicks.size(), 1);
+    NT_COMPARE(firstPicks.front().path, std::string("/dup-best"));
 
     session.notePlayed(firstPicks.front());
 
     const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 1);
-    QCOMPARE(picks.front().path, std::string("/target"));
+    NT_COMPARE(picks.size(), 1);
+    NT_COMPARE(picks.front().path, std::string("/target"));
 
     // The played best copy resolves through the aliased candidate row, so the
     // rolling sonic context knows its scalars and the target scores on them.
     const std::vector<TrackScorer::Component> components = session.reasonComponentsFor("/target");
-    QVERIFY(qFuzzyCompare(componentValue(components, QStringLiteral("tempo")), 0.4));
-    QVERIFY(qFuzzyCompare(componentValue(components, QStringLiteral("energy")), 0.6));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(components, std::string("tempo")), 0.4));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(components, std::string("energy")), 0.6));
 }
 
 void RadioTest::rollingAudioContextUsesSeedAndPlayedEmbeddings()
@@ -2131,17 +2252,17 @@ void RadioTest::rollingAudioContextUsesSeedAndPlayedEmbeddings()
         {4, std::vector<float>{0.4472136F, 0.8944272F}},
     };
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/target"), QStringLiteral("target"), {}, 0, -1, false,
-                      QStringLiteral("album-target"), QStringLiteral("song-target"), -1.0, -1.0, 4),
-        makeCandidate(QStringLiteral("/feed-a"), QStringLiteral("feed-a"), {}, 0, -1, false,
-                      QStringLiteral("album-feed-a"), QStringLiteral("song-feed-a"), -1.0, -1.0, 2),
-        makeCandidate(QStringLiteral("/feed-b"), QStringLiteral("feed-b"), {}, 0, -1, false,
-                      QStringLiteral("album-feed-b"), QStringLiteral("song-feed-b"), -1.0, -1.0, 3),
-        makeCandidate(QStringLiteral("/feed-unknown"), QStringLiteral("feed-unknown"), {}, 0, -1, false,
-                      QStringLiteral("album-feed-u"), QStringLiteral("song-feed-u")),
+        makeCandidate(std::string("/target"), std::string("target"), {}, 0, -1, false,
+                      std::string("album-target"), std::string("song-target"), -1.0, -1.0, 4),
+        makeCandidate(std::string("/feed-a"), std::string("feed-a"), {}, 0, -1, false,
+                      std::string("album-feed-a"), std::string("song-feed-a"), -1.0, -1.0, 2),
+        makeCandidate(std::string("/feed-b"), std::string("feed-b"), {}, 0, -1, false,
+                      std::string("album-feed-b"), std::string("song-feed-b"), -1.0, -1.0, 3),
+        makeCandidate(std::string("/feed-unknown"), std::string("feed-unknown"), {}, 0, -1, false,
+                      std::string("album-feed-u"), std::string("song-feed-u")),
     };
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"), {}, 0, -1, false,
-                                                QStringLiteral("album-seed"), QStringLiteral("song-seed"),
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"), {}, 0, -1, false,
+                                                std::string("album-seed"), std::string("song-seed"),
                                                 -1.0, -1.0, 1);
     std::mt19937_64 rng(8u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng,
@@ -2152,53 +2273,53 @@ void RadioTest::rollingAudioContextUsesSeedAndPlayedEmbeddings()
     session.notePlayed(resolvePathToTrack("/feed-unknown"));
 
     const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 1);
-    QCOMPARE(picks.front().path, std::string("/target"));
+    NT_COMPARE(picks.size(), 1);
+    NT_COMPARE(picks.front().path, std::string("/target"));
 
     const std::vector<TrackScorer::Component> components = session.reasonComponentsFor("/target");
-    QVERIFY(std::abs(componentValue(components, QStringLiteral("audio")) - 1.2) < 0.000001);
+    NT_VERIFY(std::abs(componentValue(components, std::string("audio")) - 1.2) < 0.000001);
 }
 
 void RadioTest::reasonForNonEmptyOnPick()
 {
-    std::vector<TrackScorer::Candidate> pool{makeCandidate(QStringLiteral("/t0"), QStringLiteral("a"),
-                                                       {QStringLiteral("rock")}, 2000, 90, true)};
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    std::vector<TrackScorer::Candidate> pool{makeCandidate(std::string("/t0"), std::string("a"),
+                                                       {std::string("rock")}, 2000, 90, true)};
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 1);
-    QVERIFY(!session.reasonFor(picks.front().path).empty());
-    QVERIFY(session.reasonFor("/never").empty());
+    NT_COMPARE(picks.size(), 1);
+    NT_VERIFY(!session.reasonFor(picks.front().path).empty());
+    NT_VERIFY(session.reasonFor("/never").empty());
 }
 
 void RadioTest::reasonComponentsRoundTripFromPick()
 {
-    std::vector<TrackScorer::Candidate> pool{makeCandidate(QStringLiteral("/t0"), QStringLiteral("a"),
-                                                       {QStringLiteral("rock")}, 2000, 90, true)};
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    std::vector<TrackScorer::Candidate> pool{makeCandidate(std::string("/t0"), std::string("a"),
+                                                       {std::string("rock")}, 2000, 90, true)};
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 1);
-    QVERIFY(!session.reasonComponentsFor(picks.front().path).empty());
-    QVERIFY(session.reasonComponentsFor("/never").empty());
+    NT_COMPARE(picks.size(), 1);
+    NT_VERIFY(!session.reasonComponentsFor(picks.front().path).empty());
+    NT_VERIFY(session.reasonComponentsFor("/never").empty());
 }
 
 void RadioTest::resolvedPickStoresReasonUnderResolvedPath()
 {
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/low-quality.flac"), QStringLiteral("a"), {QStringLiteral("rock")}, 2000, 90, true,
-                      QStringLiteral("album-low"), QStringLiteral("song:shared")),
-        makeCandidate(QStringLiteral("/best-copy.flac"), QStringLiteral("b"), {QStringLiteral("rock")}, 2000, 50, true,
-                      QStringLiteral("album-best"), QStringLiteral("song:other")),
+        makeCandidate(std::string("/low-quality.flac"), std::string("a"), {std::string("rock")}, 2000, 90, true,
+                      std::string("album-low"), std::string("song:shared")),
+        makeCandidate(std::string("/best-copy.flac"), std::string("b"), {std::string("rock")}, 2000, 50, true,
+                      std::string("album-best"), std::string("song:other")),
     };
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
@@ -2208,73 +2329,69 @@ void RadioTest::resolvedPickStoresReasonUnderResolvedPath()
     };
 
     const std::vector<Track> picks = session.nextTracks(1, excludeBest, resolveBestCopy);
-    QCOMPARE(picks.size(), 1);
-    QCOMPARE(picks.front().path, std::string("/best-copy.flac"));
-    QVERIFY(!session.reasonComponentsFor("/low-quality.flac").empty());
-    QVERIFY(!session.reasonComponentsFor("/best-copy.flac").empty());
+    NT_COMPARE(picks.size(), 1);
+    NT_COMPARE(picks.front().path, std::string("/best-copy.flac"));
+    NT_VERIFY(!session.reasonComponentsFor("/low-quality.flac").empty());
+    NT_VERIFY(!session.reasonComponentsFor("/best-copy.flac").empty());
 
     const std::vector<RadioSession::PickReason> reasons = session.pickReasons();
-    QCOMPARE(reasons.size(), 1);
-    QCOMPARE(reasons.front().path, std::string("/best-copy.flac"));
+    NT_COMPARE(reasons.size(), 1);
+    NT_COMPARE(reasons.front().path, std::string("/best-copy.flac"));
 
-    const QJsonArray usedPaths = toQObj(session.constraintState()).value(QStringLiteral("usedPaths")).toArray();
-    QStringList used;
-    used.reserve(usedPaths.size());
-    for (const QJsonValue &value : usedPaths) {
-        used.push_back(value.toString());
-    }
-    QVERIFY(used.contains(QStringLiteral("/low-quality.flac")));
-    QVERIFY(used.contains(QStringLiteral("/best-copy.flac")));
+    const Json usedPaths = muzaiten::native::getArrayOrEmpty(session.constraintState(), "usedPaths");
+    NT_VERIFY(jsonArrayContainsString(usedPaths, "/low-quality.flac"));
+    NT_VERIFY(jsonArrayContainsString(usedPaths, "/best-copy.flac"));
 
     const std::vector<Track> later = session.nextTracks(2, {}, resolvePathToTrack);
-    QVERIFY(later.empty());
+    NT_VERIFY(later.empty());
 }
 
 void RadioTest::deferredResolutionAliasesWorkerPick()
 {
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/candidate.flac"), QStringLiteral("artist"),
-                      {QStringLiteral("rock")}, 2000, 90, true),
+        makeCandidate(std::string("/candidate.flac"), std::string("artist"),
+                      {std::string("rock")}, 2000, 90, true),
     };
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const std::vector<Track> workerPicks = session.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(workerPicks.size(), 1);
+    NT_COMPARE(workerPicks.size(), 1);
     session.aliasResolvedPath(workerPicks.front().path, "/preferred.flac");
 
-    QVERIFY(!session.reasonComponentsFor("/preferred.flac").empty());
-    QCOMPARE(session.pickReasons().front().path, std::string("/preferred.flac"));
-    const QJsonArray usedPaths = toQObj(session.constraintState()).value(QStringLiteral("usedPaths")).toArray();
-    QVERIFY(usedPaths.contains(QJsonValue(QStringLiteral("/candidate.flac"))));
-    QVERIFY(usedPaths.contains(QJsonValue(QStringLiteral("/preferred.flac"))));
+    NT_VERIFY(!session.reasonComponentsFor("/preferred.flac").empty());
+    const auto reasons = session.pickReasons();
+    NT_COMPARE(reasons.front().path, std::string("/preferred.flac"));
+    const Json usedPaths = muzaiten::native::getArrayOrEmpty(session.constraintState(), "usedPaths");
+    NT_VERIFY(jsonArrayContainsString(usedPaths, "/candidate.flac"));
+    NT_VERIFY(jsonArrayContainsString(usedPaths, "/preferred.flac"));
 }
 
 void RadioTest::pickReasonsEnumeratesStoredComponents()
 {
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/t0"), QStringLiteral("a"), {QStringLiteral("rock")}, 2000, 90, true),
-        makeCandidate(QStringLiteral("/t1"), QStringLiteral("b"), {QStringLiteral("rock")}, 2001, 70, true),
+        makeCandidate(std::string("/t0"), std::string("a"), {std::string("rock")}, 2000, 90, true),
+        makeCandidate(std::string("/t1"), std::string("b"), {std::string("rock")}, 2001, 70, true),
     };
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const std::vector<Track> picks = session.nextTracks(2, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 2);
+    NT_COMPARE(picks.size(), 2);
 
     const std::vector<RadioSession::PickReason> reasons = session.pickReasons();
-    QCOMPARE(reasons.size(), picks.size());
-    for (qsizetype i = 0; i < reasons.size(); ++i) {
-        QCOMPARE(reasons.at(i).path, picks.at(i).path);
+    NT_COMPARE(reasons.size(), picks.size());
+    for (std::size_t i = 0; i < reasons.size(); ++i) {
+        NT_COMPARE(reasons.at(i).path, picks.at(i).path);
         const std::vector<TrackScorer::Component> byPath = session.reasonComponentsFor(reasons.at(i).path);
-        QCOMPARE(reasons.at(i).components.size(), byPath.size());
-        for (qsizetype j = 0; j < reasons.at(i).components.size(); ++j) {
-            QCOMPARE(reasons.at(i).components.at(j).name, byPath.at(j).name);
-            QCOMPARE(reasons.at(i).components.at(j).value, byPath.at(j).value);
+        NT_COMPARE(reasons.at(i).components.size(), byPath.size());
+        for (std::size_t j = 0; j < reasons.at(i).components.size(); ++j) {
+            NT_COMPARE(reasons.at(i).components.at(j).name, byPath.at(j).name);
+            NT_COMPARE(reasons.at(i).components.at(j).value, byPath.at(j).value);
         }
     }
 }
@@ -2288,9 +2405,9 @@ void RadioTest::reasonSentencePicksTopPhrases()
         {"recency", -0.6},
     };
 
-    QCOMPARE(ReasonText::sentence(components),
-             QStringLiteral("Radio pick: matches the session's mood · you rate it highly "
-	                            "(held back: heard recently)"));
+    NT_COMPARE(ReasonText::sentence(components),
+             std::string("Radio pick: matches the session's mood \u00b7 you rate it highly "
+                         "(held back: heard recently)"));
 }
 
 void RadioTest::reasonSentenceNamesAudio()
@@ -2300,8 +2417,8 @@ void RadioTest::reasonSentenceNamesAudio()
         {"energy", 0.6},
     };
 
-    QCOMPARE(ReasonText::sentence(components),
-             QStringLiteral("Radio pick: sounds similar · similar energy"));
+    NT_COMPARE(ReasonText::sentence(components),
+             std::string("Radio pick: sounds similar \u00b7 similar energy"));
 }
 
 void RadioTest::reasonSentenceNamesTempoAndEnergy()
@@ -2311,8 +2428,8 @@ void RadioTest::reasonSentenceNamesTempoAndEnergy()
         {"energy", 0.6},
     };
 
-    QCOMPARE(ReasonText::sentence(components),
-             QStringLiteral("Radio pick: similar energy · matches the pace"));
+    NT_COMPARE(ReasonText::sentence(components),
+             std::string("Radio pick: similar energy \u00b7 matches the pace"));
 }
 
 void RadioTest::reasonSentenceHandlesPenaltyOnly()
@@ -2322,13 +2439,13 @@ void RadioTest::reasonSentenceHandlesPenaltyOnly()
         {"recency", -0.6},
     };
 
-    QCOMPARE(ReasonText::sentence(components),
-             QStringLiteral("Radio pick (held back): often skipped early · heard recently"));
+    NT_COMPARE(ReasonText::sentence(components),
+             std::string("Radio pick (held back): often skipped early \u00b7 heard recently"));
 }
 
 void RadioTest::reasonSentenceEmptyOnEmptyInput()
 {
-    QVERIFY(ReasonText::sentence({}).empty());
+    NT_VERIFY(ReasonText::sentence({}).empty());
 }
 
 void RadioTest::reasonBreakdownFormatsSigned()
@@ -2338,7 +2455,7 @@ void RadioTest::reasonBreakdownFormatsSigned()
         {"genre", 2.1},
     };
 
-    QCOMPARE(ReasonText::breakdown(components), QStringLiteral("genre +2.1 · recency -0.6"));
+    NT_COMPARE(ReasonText::breakdown(components), std::string("genre +2.1 \u00b7 recency -0.6"));
 }
 
 void RadioTest::setExplorationTakesEffectOnSubsequentPicks()
@@ -2349,24 +2466,24 @@ void RadioTest::setExplorationTakesEffectOnSubsequentPicks()
     // RadioTest::noveltyAtZeroHistoryScalesWithExploration for the same math
     // against TrackScorer directly).
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/a"), QStringLiteral("artist-a"), {}),
-        makeCandidate(QStringLiteral("/b"), QStringLiteral("artist-b"), {}),
+        makeCandidate(std::string("/a"), std::string("artist-a"), {}),
+        makeCandidate(std::string("/b"), std::string("artist-b"), {}),
     };
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"), {});
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"), {});
     std::mt19937_64 rng(1u);
     RadioSession session(pool, {}, {}, seed, /*exploration=*/0, 1'000'000'000, &rng);
 
     const std::vector<Track> first = session.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(first.size(), 1);
+    NT_COMPARE(first.size(), 1);
     // kNoveltyWeight(0.8) * noveltyRatio(1.0) * explorationScale(0.5 + 0/100).
-    QVERIFY2((session.reasonFor(first.front().path).find("novelty +0.4") != std::string::npos),
+    NT_VERIFY2((session.reasonFor(first.front().path).find("novelty +0.4") != std::string::npos),
              session.reasonFor(first.front().path).c_str());
 
     session.setExploration(100);
     const std::vector<Track> second = session.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(second.size(), 1);
+    NT_COMPARE(second.size(), 1);
     // kNoveltyWeight(0.8) * noveltyRatio(1.0) * explorationScale(0.5 + 100/100).
-    QVERIFY2((session.reasonFor(second.front().path).find("novelty +1.2") != std::string::npos),
+    NT_VERIFY2((session.reasonFor(second.front().path).find("novelty +1.2") != std::string::npos),
              session.reasonFor(second.front().path).c_str());
 }
 
@@ -2378,41 +2495,41 @@ void RadioTest::batchOfFifteenRespectsThrottlesAndIsDistinct()
     // YT-Music-style batch size AppCore now requests at once (15).
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 5; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/hot%1").arg(i), QStringLiteral("hot"),
-                                     {QStringLiteral("rock")}, 2000, 100, true,
-                                     QStringLiteral("hot\nalbum%1").arg(i)));
+        pool.push_back(makeCandidate(std::string("/hot") + std::to_string(i) + "", std::string("hot"),
+                                     {std::string("rock")}, 2000, 100, true,
+                                     std::string("hot\nalbum") + std::to_string(i) + ""));
     }
     for (int i = 0; i < 15; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/f%1").arg(i), QStringLiteral("filler%1").arg(i),
-                                     {QStringLiteral("rock")}, 2000, 40, false));
+        pool.push_back(makeCandidate(std::string("/f") + std::to_string(i) + "", std::string("filler") + std::to_string(i) + "",
+                                     {std::string("rock")}, 2000, 40, false));
     }
-    TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
-                                                {QStringLiteral("rock")}, 2000);
+    TrackScorer::Candidate seed = makeCandidate(std::string("/seed"), std::string("seed"),
+                                                {std::string("rock")}, 2000);
     std::mt19937_64 rng(2024u);
     RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
 
     const std::vector<Track> picks = session.nextTracks(15, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 15);
-    QStringList paths;
+    NT_COMPARE(picks.size(), 15);
+    std::vector<std::string> paths;
     for (const Track &pick : picks) {
-        paths.push_back(QString::fromStdString(pick.path));
+        paths.push_back(pick.path);
     }
     std::reverse(pool.begin(), pool.end());
     std::mt19937_64 replayRng(2024u);
     RadioSession replay(pool, {}, {}, seed, 30, 1'000'000'000, &replayRng);
-    QStringList expectedPaths;
-    for (const Track &pick : replay.nextTracks(15, {}, resolvePathToTrack)) expectedPaths.push_back(QString::fromStdString(pick.path));
-    QCOMPARE(paths, expectedPaths);
+    std::vector<std::string> expectedPaths;
+    for (const Track &pick : replay.nextTracks(15, {}, resolvePathToTrack)) expectedPaths.push_back(pick.path);
+    NT_COMPARE(paths, expectedPaths);
 
     const auto artistOf = [](const std::string &path) {
         return path.starts_with("/hot") ? std::string("hot") : path.substr(2);
     };
     std::unordered_set<std::string> seen;
-    for (int i = 0; i < picks.size(); ++i) {
-        QVERIFY2(!seen.contains(picks.at(i).path), "a path repeated within a 15-pick batch");
+    for (std::size_t i = 0; i < picks.size(); ++i) {
+        NT_VERIFY2(!seen.contains(picks.at(i).path), "a path repeated within a 15-pick batch");
         seen.insert(picks.at(i).path);
         if (i > 0) {
-            QVERIFY2(artistOf(picks.at(i - 1).path) != artistOf(picks.at(i).path),
+            NT_VERIFY2(artistOf(picks.at(i - 1).path) != artistOf(picks.at(i).path),
                      "same artist picked back-to-back in a 15-pick batch");
         }
     }
@@ -2422,14 +2539,14 @@ void RadioTest::movingBatchMatchesRepeatedSingles()
 {
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 10; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/moving%1").arg(i), QStringLiteral("artist%1").arg(i),
-                                     {QStringLiteral("rock")}, 2000));
+        pool.push_back(makeCandidate(std::string("/moving") + std::to_string(i) + "", std::string("artist") + std::to_string(i) + "",
+                                     {std::string("rock")}, 2000));
     }
     const std::vector<TrackScorer::Candidate> anchors{
-        makeCandidate(QStringLiteral("/anchor-rock"), QStringLiteral("anchor-rock"),
-                      {QStringLiteral("rock")}, 2000),
-        makeCandidate(QStringLiteral("/anchor-jazz"), QStringLiteral("anchor-jazz"),
-                      {QStringLiteral("jazz")}, 2000),
+        makeCandidate(std::string("/anchor-rock"), std::string("anchor-rock"),
+                      {std::string("rock")}, 2000),
+        makeCandidate(std::string("/anchor-jazz"), std::string("anchor-jazz"),
+                      {std::string("jazz")}, 2000),
     };
     const std::unordered_map<std::string, double> genreIdf{
         {"rock", 2.0},
@@ -2448,18 +2565,18 @@ void RadioTest::movingBatchMatchesRepeatedSingles()
         { const auto step = singles.nextTracks(1, {}, resolvePathToTrack); singlePicks.insert(singlePicks.end(), step.begin(), step.end()); }
     }
 
-    QCOMPARE(trackPaths(batchPicks), trackPaths(singlePicks));
-    QCOMPARE(QJsonDocument(toQObj(batch.constraintState())).toJson(QJsonDocument::Compact),
-             QJsonDocument(toQObj(singles.constraintState())).toJson(QJsonDocument::Compact));
+    NT_COMPARE(trackPaths(batchPicks), trackPaths(singlePicks));
+    NT_COMPARE(muzaiten::native::dumpJson(batch.constraintState()),
+               muzaiten::native::dumpJson(singles.constraintState()));
 }
 
 void RadioTest::movingPendingArtistThrottlePersistsAcrossCalls()
 {
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 12; ++i) {
-        const QString artist = QStringLiteral("artist%1").arg(i % 4);
-        pool.push_back(makeCandidate(QStringLiteral("/pending-artist%1").arg(i), artist, {}, 2000,
-                                     -1, false, QStringLiteral("album%1\n%2").arg(artist).arg(i)));
+        const std::string artist = std::string("artist") + std::to_string(i % 4) + "";
+        pool.push_back(makeCandidate(std::string("/pending-artist") + std::to_string(i) + "", artist, {}, 2000,
+                                     -1, false, "album" + artist + "\n" + std::to_string(i)));
     }
 
     std::mt19937_64 batchRng(2026u);
@@ -2475,47 +2592,44 @@ void RadioTest::movingPendingArtistThrottlePersistsAcrossCalls()
         { const auto step = singles.nextTracks(1, {}, resolvePathToTrack); singlePicks.insert(singlePicks.end(), step.begin(), step.end()); }
     }
 
-    QCOMPARE(trackPaths(batchPicks), trackPaths(singlePicks));
-    QCOMPARE(QJsonDocument(toQObj(batch.constraintState())).toJson(QJsonDocument::Compact),
-             QJsonDocument(toQObj(singles.constraintState())).toJson(QJsonDocument::Compact));
+    NT_COMPARE(trackPaths(batchPicks), trackPaths(singlePicks));
+    NT_COMPARE(muzaiten::native::dumpJson(batch.constraintState()),
+               muzaiten::native::dumpJson(singles.constraintState()));
 }
 
 void RadioTest::retainPendingPathsReportsNoOpRemovalAndReorder()
 {
     const std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/pending-a"), QStringLiteral("artist-a"), {QStringLiteral("rock")}),
-        makeCandidate(QStringLiteral("/pending-b"), QStringLiteral("artist-b"), {QStringLiteral("rock")}),
-        makeCandidate(QStringLiteral("/pending-c"), QStringLiteral("artist-c"), {QStringLiteral("rock")}),
+        makeCandidate(std::string("/pending-a"), std::string("artist-a"), {std::string("rock")}),
+        makeCandidate(std::string("/pending-b"), std::string("artist-b"), {std::string("rock")}),
+        makeCandidate(std::string("/pending-c"), std::string("artist-c"), {std::string("rock")}),
     };
     std::mt19937_64 rng(37u);
     RadioSession session(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
-    QCOMPARE(session.nextTracks(2, {}, resolvePathToTrack).size(), 2);
+    NT_COMPARE(session.nextTracks(2, {}, resolvePathToTrack).size(), 2);
 
-    const QJsonArray pendingJson = toQObj(session.constraintState()).value(QStringLiteral("pendingPaths")).toArray();
-    std::vector<std::string> pending;
-    for (const QJsonValue &value : pendingJson) {
-        pending.push_back(value.toString().toStdString());
-    }
-    QCOMPARE(pending.size(), std::size_t(2));
-    QVERIFY(!session.retainPendingPaths(pending));
+    const std::vector<std::string> pending =
+        muzaiten::native::getStringList(session.constraintState(), "pendingPaths");
+    NT_COMPARE(pending.size(), std::size_t(2));
+    NT_VERIFY(!session.retainPendingPaths(pending));
 
     const std::vector<std::string> reordered{pending.at(1), pending.at(0)};
-    QVERIFY(session.retainPendingPaths(reordered));
-    QVERIFY(!session.retainPendingPaths(reordered));
-    QVERIFY(session.retainPendingPaths({reordered.front()}));
-    QVERIFY(!session.retainPendingPaths({reordered.front()}));
+    NT_VERIFY(session.retainPendingPaths(reordered));
+    NT_VERIFY(!session.retainPendingPaths(reordered));
+    NT_VERIFY(session.retainPendingPaths({reordered.front()}));
+    NT_VERIFY(!session.retainPendingPaths({reordered.front()}));
 }
 
 void RadioTest::movingConfirmationReplacesPendingContext()
 {
     const std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/started"), QStringLiteral("started"), {QStringLiteral("rock")}, 2000,
+        makeCandidate(std::string("/started"), std::string("started"), {std::string("rock")}, 2000,
                       100, true),
-        makeCandidate(QStringLiteral("/future"), QStringLiteral("future"), {QStringLiteral("rock")}, 2000),
+        makeCandidate(std::string("/future"), std::string("future"), {std::string("rock")}, 2000),
     };
     const std::vector<TrackScorer::Candidate> anchors{
-        makeCandidate(QStringLiteral("/anchor"), QStringLiteral("anchor"), {QStringLiteral("jazz")}, 2000),
+        makeCandidate(std::string("/anchor"), std::string("anchor"), {std::string("jazz")}, 2000),
     };
     const std::unordered_map<std::string, double> genreIdf{
         {"rock", 4.0},
@@ -2531,44 +2645,44 @@ void RadioTest::movingConfirmationReplacesPendingContext()
     const std::unordered_set<std::string> holdFuture{"/future"};
     const std::vector<Track> started = confirmed.nextTracks(1, holdFuture, resolvePathToTrack);
     const std::vector<Track> pendingStarted = pending.nextTracks(1, holdFuture, resolvePathToTrack);
-    QCOMPARE(started.size(), 1);
-    QCOMPARE(trackPaths(started), trackPaths(pendingStarted));
-    QCOMPARE(started.front().path, std::string("/started"));
+    NT_COMPARE(started.size(), 1);
+    NT_COMPARE(trackPaths(started), trackPaths(pendingStarted));
+    NT_COMPARE(started.front().path, std::string("/started"));
 
-    const QJsonObject pendingBefore = toQObj(confirmed.constraintState());
-    QCOMPARE(pendingBefore.value(QStringLiteral("confirmedContext")).toArray().size(), 0);
-    QCOMPARE(pendingBefore.value(QStringLiteral("pendingPaths")).toArray().size(), 1);
+    const Json pendingBefore = confirmed.constraintState();
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(pendingBefore, "confirmedContext").size(), 0u);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(pendingBefore, "pendingPaths").size(), 1u);
 
     confirmed.notePlayed(started.front());
-    const QJsonObject confirmedState = toQObj(confirmed.constraintState());
-    QCOMPARE(confirmedState.value(QStringLiteral("pendingPaths")).toArray().size(), 0);
-    const QJsonArray confirmedRows = confirmedState.value(QStringLiteral("confirmedContext")).toArray();
-    QCOMPARE(confirmedRows.size(), 1);
-    QCOMPARE(confirmedRows.first().toObject().value(QStringLiteral("path")).toString(), started.front().path);
-    QCOMPARE(confirmedRows.first().toObject().value(QStringLiteral("weight")).toDouble(), 1.0);
+    const Json confirmedState = confirmed.constraintState();
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(confirmedState, "pendingPaths").size(), 0u);
+    const Json confirmedRows = muzaiten::native::getArrayOrEmpty(confirmedState, "confirmedContext");
+    NT_COMPARE(confirmedRows.size(), 1u);
+    NT_COMPARE(muzaiten::native::getString(confirmedRows[0], "path"), started.front().path);
+    NT_COMPARE(muzaiten::native::getDouble(confirmedRows[0], "weight"), 1.0);
 
     const std::vector<Track> futureConfirmed = confirmed.nextTracks(1, {}, resolvePathToTrack);
     const std::vector<Track> futurePending = pending.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(futureConfirmed.size(), 1);
-    QCOMPARE(futurePending.size(), 1);
-    QCOMPARE(futureConfirmed.front().path, std::string("/future"));
-    QCOMPARE(futurePending.front().path, std::string("/future"));
+    NT_COMPARE(futureConfirmed.size(), 1);
+    NT_COMPARE(futurePending.size(), 1);
+    NT_COMPARE(futureConfirmed.front().path, std::string("/future"));
+    NT_COMPARE(futurePending.front().path, std::string("/future"));
     const double confirmedGenre = componentValue(confirmed.reasonComponentsFor("/future"),
-                                                 QStringLiteral("genre"));
+                                                 std::string("genre"));
     const double pendingGenre = componentValue(pending.reasonComponentsFor("/future"),
-                                               QStringLiteral("genre"));
-    QVERIFY(confirmedGenre > pendingGenre);
+                                               std::string("genre"));
+    NT_VERIFY(confirmedGenre > pendingGenre);
 }
 
 void RadioTest::movingPendingInvalidationDoesNotConfirm()
 {
     const std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/pending"), QStringLiteral("pending"), {QStringLiteral("rock")}, 2000,
+        makeCandidate(std::string("/pending"), std::string("pending"), {std::string("rock")}, 2000,
                       100, true),
-        makeCandidate(QStringLiteral("/future"), QStringLiteral("future"), {QStringLiteral("rock")}, 2000),
+        makeCandidate(std::string("/future"), std::string("future"), {std::string("rock")}, 2000),
     };
     const std::vector<TrackScorer::Candidate> anchors{
-        makeCandidate(QStringLiteral("/anchor"), QStringLiteral("anchor"), {QStringLiteral("jazz")}, 2000),
+        makeCandidate(std::string("/anchor"), std::string("anchor"), {std::string("jazz")}, 2000),
     };
     const std::unordered_map<std::string, double> genreIdf{
         {"rock", 4.0},
@@ -2581,35 +2695,35 @@ void RadioTest::movingPendingInvalidationDoesNotConfirm()
     RadioSession invalidated(pool, {}, genreIdf, anchors, RadioSession::ContextMode::MovingContext,
                              30, 1'000'000'000, &invalidatedRng);
     const std::unordered_set<std::string> holdFuture{"/future"};
-    QCOMPARE(retained.nextTracks(1, holdFuture, resolvePathToTrack).size(), 1);
-    QCOMPARE(invalidated.nextTracks(1, holdFuture, resolvePathToTrack).size(), 1);
+    NT_COMPARE(retained.nextTracks(1, holdFuture, resolvePathToTrack).size(), 1);
+    NT_COMPARE(invalidated.nextTracks(1, holdFuture, resolvePathToTrack).size(), 1);
     invalidated.retainPendingPaths({"/not-pending"});
 
-    const QJsonObject invalidatedState = toQObj(invalidated.constraintState());
-    QCOMPARE(invalidatedState.value(QStringLiteral("pendingPaths")).toArray().size(), 0);
-    QCOMPARE(invalidatedState.value(QStringLiteral("confirmedContext")).toArray().size(), 0);
+    const Json invalidatedState = invalidated.constraintState();
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(invalidatedState, "pendingPaths").size(), 0u);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(invalidatedState, "confirmedContext").size(), 0u);
 
     const std::vector<Track> retainedFuture = retained.nextTracks(1, {}, resolvePathToTrack);
     const std::vector<Track> invalidatedFuture = invalidated.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(retainedFuture.size(), 1);
-    QCOMPARE(invalidatedFuture.size(), 1);
-    QCOMPARE(retainedFuture.front().path, std::string("/future"));
-    QCOMPARE(invalidatedFuture.front().path, std::string("/future"));
+    NT_COMPARE(retainedFuture.size(), 1);
+    NT_COMPARE(invalidatedFuture.size(), 1);
+    NT_COMPARE(retainedFuture.front().path, std::string("/future"));
+    NT_COMPARE(invalidatedFuture.front().path, std::string("/future"));
     const double retainedGenre = componentValue(retained.reasonComponentsFor("/future"),
-                                                QStringLiteral("genre"));
-    QVERIFY(retainedGenre > 0.0);
-    QVERIFY((invalidated.reasonFor("/future").find("genre") == std::string::npos));
+                                                std::string("genre"));
+    NT_VERIFY(retainedGenre > 0.0);
+    NT_VERIFY((invalidated.reasonFor("/future").find("genre") == std::string::npos));
 }
 
 void RadioTest::movingConfirmedContextSurvivesPendingReconciliation()
 {
     const std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/started"), QStringLiteral("started"), {QStringLiteral("rock")}, 2000,
+        makeCandidate(std::string("/started"), std::string("started"), {std::string("rock")}, 2000,
                       100, true),
-        makeCandidate(QStringLiteral("/future"), QStringLiteral("future"), {QStringLiteral("rock")}, 2000),
+        makeCandidate(std::string("/future"), std::string("future"), {std::string("rock")}, 2000),
     };
     const std::vector<TrackScorer::Candidate> anchors{
-        makeCandidate(QStringLiteral("/anchor"), QStringLiteral("anchor"), {QStringLiteral("jazz")}, 2000),
+        makeCandidate(std::string("/anchor"), std::string("anchor"), {std::string("jazz")}, 2000),
     };
     const std::unordered_map<std::string, double> genreIdf{
         {"rock", 4.0},
@@ -2620,40 +2734,40 @@ void RadioTest::movingConfirmedContextSurvivesPendingReconciliation()
                          30, 1'000'000'000, &rng);
     const std::unordered_set<std::string> holdFuture{"/future"};
     const std::vector<Track> started = session.nextTracks(1, holdFuture, resolvePathToTrack);
-    QCOMPARE(started.size(), 1);
+    NT_COMPARE(started.size(), 1);
     session.notePlayed(started.front());
     session.retainPendingPaths({});
 
-    const QJsonObject state = toQObj(session.constraintState());
-    QCOMPARE(state.value(QStringLiteral("pendingPaths")).toArray().size(), 0);
-    QCOMPARE(state.value(QStringLiteral("confirmedContext")).toArray().size(), 1);
+    const Json state = session.constraintState();
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(state, "pendingPaths").size(), 0u);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(state, "confirmedContext").size(), 1u);
     const std::vector<Track> future = session.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(future.size(), 1);
-    QCOMPARE(future.front().path, std::string("/future"));
-    QVERIFY((session.reasonFor("/future").find("genre") != std::string::npos));
+    NT_COMPARE(future.size(), 1);
+    NT_COMPARE(future.front().path, std::string("/future"));
+    NT_VERIFY((session.reasonFor("/future").find("genre") != std::string::npos));
 }
 
 void RadioTest::movingConfirmedWeightsOutliveArtistThrottle()
 {
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 5; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/confirmed%1").arg(i), QStringLiteral("artist%1").arg(i),
-                                     {QStringLiteral("genre%1").arg(i)}, 2000));
+        pool.push_back(makeCandidate(std::string("/confirmed") + std::to_string(i) + "", std::string("artist") + std::to_string(i) + "",
+                                     {std::string("genre") + std::to_string(i) + ""}, 2000));
     }
     RadioSession session(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000);
-    for (int i = 0; i < pool.size(); ++i) {
-        session.notePlayed(playedTrack(pool.at(i).path, QStringLiteral("Artist %1").arg(i)));
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+        session.notePlayed(playedTrack(pool.at(i).path, std::string("Artist ") + std::to_string(i)));
     }
 
-    const QJsonObject state = toQObj(session.constraintState());
-    QCOMPARE(state.value(QStringLiteral("recentArtists")).toArray().size(), 3);
-    const QJsonArray rows = state.value(QStringLiteral("confirmedContext")).toArray();
-    QCOMPARE(rows.size(), 5);
+    const Json state = session.constraintState();
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(state, "recentArtists").size(), 3u);
+    const Json rows = muzaiten::native::getArrayOrEmpty(state, "confirmedContext");
+    NT_COMPARE(rows.size(), 5u);
     const double decay = std::exp2(-1.0 / 3.0);
-    for (int i = 0; i < rows.size(); ++i) {
-        const double expected = std::pow(decay, rows.size() - i - 1);
-        QVERIFY(std::abs(rows.at(i).toObject().value(QStringLiteral("weight")).toDouble() - expected) < 0.000001);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const double expected = std::pow(decay, static_cast<double>(rows.size() - i - 1));
+        NT_VERIFY(std::abs(muzaiten::native::getDouble(rows[i], "weight") - expected) < 0.000001);
     }
 }
 
@@ -2661,8 +2775,8 @@ void RadioTest::movingConfirmedContextPrunesAtBoundedSize()
 {
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 300; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/long-context%1").arg(i),
-                                     QStringLiteral("long-artist%1").arg(i), {}, 2000));
+        pool.push_back(makeCandidate(std::string("/long-context") + std::to_string(i) + "",
+                                     std::string("long-artist") + std::to_string(i) + "", {}, 2000));
     }
     RadioSession session(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000);
@@ -2670,51 +2784,51 @@ void RadioTest::movingConfirmedContextPrunesAtBoundedSize()
         session.notePlayed(playedTrack(candidate.path, candidate.artistFolded));
     }
 
-    const QJsonObject state = toQObj(session.constraintState());
-    const QJsonArray rows = state.value(QStringLiteral("confirmedContext")).toArray();
-    QVERIFY(rows.size() < 70);
-    QVERIFY(rows.size() > 1);
-    QCOMPARE(rows.last().toObject().value(QStringLiteral("path")).toString(), QStringLiteral("/long-context299"));
-    QCOMPARE(rows.last().toObject().value(QStringLiteral("weight")).toDouble(), 1.0);
-    QVERIFY(rows.first().toObject().value(QStringLiteral("weight")).toDouble() < 1.0);
-    QCOMPARE(state.value(QStringLiteral("contextCandidates")).toArray().size(), rows.size());
+    const Json state = session.constraintState();
+    const Json rows = muzaiten::native::getArrayOrEmpty(state, "confirmedContext");
+    NT_VERIFY(rows.size() < 70u);
+    NT_VERIFY(rows.size() > 1u);
+    NT_COMPARE(muzaiten::native::getString(rows[rows.size() - 1], "path"), std::string("/long-context299"));
+    NT_COMPARE(muzaiten::native::getDouble(rows[rows.size() - 1], "weight"), 1.0);
+    NT_VERIFY(muzaiten::native::getDouble(rows[0], "weight") < 1.0);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(state, "contextCandidates").size(), rows.size());
 }
 
 void RadioTest::movingWeightedContextUsesConfirmedFields()
 {
     {
         const std::vector<TrackScorer::Candidate> pool{
-            makeCandidate(QStringLiteral("/played-genre"), QStringLiteral("played"), {QStringLiteral("jazz")}),
-            makeCandidate(QStringLiteral("/target-genre"), QStringLiteral("target"), {QStringLiteral("jazz")}),
+            makeCandidate(std::string("/played-genre"), std::string("played"), {std::string("jazz")}),
+            makeCandidate(std::string("/target-genre"), std::string("target"), {std::string("jazz")}),
         };
         std::mt19937_64 rng(1u);
         RadioSession session(pool, {}, {{"jazz", 2.0}}, {},
                              RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &rng);
         session.notePlayed(resolvePathToTrack("/played-genre"));
         const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
-        QCOMPARE(picks.size(), 1);
-        QVERIFY(hasComponent(session.reasonComponentsFor(picks.front().path), QStringLiteral("genre")));
+        NT_COMPARE(picks.size(), 1);
+        NT_VERIFY(hasComponent(session.reasonComponentsFor(picks.front().path), std::string("genre")));
     }
 
     {
         const std::vector<TrackScorer::Candidate> pool{
-            makeCandidate(QStringLiteral("/played-year"), QStringLiteral("played"), {}, 1990),
-            makeCandidate(QStringLiteral("/target-year"), QStringLiteral("target"), {}, 1990),
+            makeCandidate(std::string("/played-year"), std::string("played"), {}, 1990),
+            makeCandidate(std::string("/target-year"), std::string("target"), {}, 1990),
         };
         std::mt19937_64 rng(2u);
         RadioSession session(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                              30, 1'000'000'000, &rng);
         session.notePlayed(resolvePathToTrack("/played-year"));
         const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
-        QCOMPARE(picks.size(), 1);
-        QVERIFY(hasComponent(session.reasonComponentsFor(picks.front().path), QStringLiteral("era")));
+        NT_COMPARE(picks.size(), 1);
+        NT_VERIFY(hasComponent(session.reasonComponentsFor(picks.front().path), std::string("era")));
     }
 
     {
         const std::vector<TrackScorer::Candidate> pool{
-            makeCandidate(QStringLiteral("/played-sonic"), QStringLiteral("played"), {}, 0, -1, false,
+            makeCandidate(std::string("/played-sonic"), std::string("played"), {}, 0, -1, false,
                           {}, {}, 120.0, 0.5),
-            makeCandidate(QStringLiteral("/target-sonic"), QStringLiteral("target"), {}, 0, -1, false,
+            makeCandidate(std::string("/target-sonic"), std::string("target"), {}, 0, -1, false,
                           {}, {}, 120.0, 0.5),
         };
         std::mt19937_64 rng(3u);
@@ -2722,10 +2836,10 @@ void RadioTest::movingWeightedContextUsesConfirmedFields()
                              30, 1'000'000'000, &rng);
         session.notePlayed(resolvePathToTrack("/played-sonic"));
         const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
-        QCOMPARE(picks.size(), 1);
+        NT_COMPARE(picks.size(), 1);
         const std::vector<TrackScorer::Component> components = session.reasonComponentsFor(picks.front().path);
-        QVERIFY(hasComponent(components, QStringLiteral("tempo")));
-        QVERIFY(hasComponent(components, QStringLiteral("energy")));
+        NT_VERIFY(hasComponent(components, std::string("tempo")));
+        NT_VERIFY(hasComponent(components, std::string("energy")));
     }
 
     {
@@ -2734,9 +2848,9 @@ void RadioTest::movingWeightedContextUsesConfirmedFields()
             {2, {1.0F, 0.0F}},
         };
         const std::vector<TrackScorer::Candidate> pool{
-            makeCandidate(QStringLiteral("/played-audio"), QStringLiteral("played"), {}, 0, -1, false,
+            makeCandidate(std::string("/played-audio"), std::string("played"), {}, 0, -1, false,
                           {}, {}, -1.0, -1.0, 1),
-            makeCandidate(QStringLiteral("/target-audio"), QStringLiteral("target"), {}, 0, -1, false,
+            makeCandidate(std::string("/target-audio"), std::string("target"), {}, 0, -1, false,
                           {}, {}, -1.0, -1.0, 2),
         };
         std::mt19937_64 rng(4u);
@@ -2744,8 +2858,8 @@ void RadioTest::movingWeightedContextUsesConfirmedFields()
                              30, 1'000'000'000, &rng, TrackScorer::defaultWeights(), embeddings);
         session.notePlayed(resolvePathToTrack("/played-audio"));
         const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
-        QCOMPARE(picks.size(), 1);
-        QVERIFY(hasComponent(session.reasonComponentsFor(picks.front().path), QStringLiteral("audio")));
+        NT_COMPARE(picks.size(), 1);
+        NT_VERIFY(hasComponent(session.reasonComponentsFor(picks.front().path), std::string("audio")));
     }
 }
 
@@ -2759,17 +2873,17 @@ void RadioTest::movingWeightedContextUsesDecayedFields()
                              30, 1'000'000'000, &rng, TrackScorer::defaultWeights(), embeddings);
         session.notePlayed(resolvePathToTrack(history.at(0).path));
         session.notePlayed(resolvePathToTrack(history.at(1).path));
-        return toQObj(session.constraintState());
+        return session.constraintState();
     };
-    const auto componentFor = [](const QJsonObject &state, TrackScorer::Candidate target,
+    const auto componentFor = [](const Json &state, TrackScorer::Candidate target,
                                  const std::unordered_map<std::string, double> &genreIdf,
                                  const std::unordered_map<std::int64_t, std::vector<float>> &embeddings,
-                                 const QString &component) {
+                                 const std::string &component) {
         std::mt19937_64 rng(502u);
         RadioSession session({std::move(target)}, {}, genreIdf, {},
                              RadioSession::ContextMode::MovingContext, 30, 1'000'000'000,
                              &rng, TrackScorer::defaultWeights(), embeddings);
-        session.restoreConstraintState(fromQObj(state));
+        session.restoreConstraintState(state);
         const std::vector<Track> picks = session.nextTracks(1, {}, resolvePathToTrack);
         if (picks.size() != 1) {
             return -1.0;
@@ -2779,67 +2893,67 @@ void RadioTest::movingWeightedContextUsesDecayedFields()
 
     {
         const std::vector<TrackScorer::Candidate> history{
-            makeCandidate(QStringLiteral("/old-genre"), QStringLiteral("old-genre"), {QStringLiteral("old")}),
-            makeCandidate(QStringLiteral("/new-genre"), QStringLiteral("new-genre"), {QStringLiteral("new")}),
+            makeCandidate(std::string("/old-genre"), std::string("old-genre"), {std::string("old")}),
+            makeCandidate(std::string("/new-genre"), std::string("new-genre"), {std::string("new")}),
         };
         const std::unordered_map<std::string, double> idf{{"old", 4.0}, {"new", 4.0}};
-        const QJsonObject state = historyState(history, idf, {});
+        const Json state = historyState(history, idf, {});
         const double recent = componentFor(
-            state, makeCandidate(QStringLiteral("/target-new-genre"), QStringLiteral("target"), {QStringLiteral("new")}),
-            idf, {}, QStringLiteral("genre"));
+            state, makeCandidate(std::string("/target-new-genre"), std::string("target"), {std::string("new")}),
+            idf, {}, std::string("genre"));
         const double older = componentFor(
-            state, makeCandidate(QStringLiteral("/target-old-genre"), QStringLiteral("target"), {QStringLiteral("old")}),
-            idf, {}, QStringLiteral("genre"));
-        QVERIFY(recent > older + 0.01);
+            state, makeCandidate(std::string("/target-old-genre"), std::string("target"), {std::string("old")}),
+            idf, {}, std::string("genre"));
+        NT_VERIFY(recent > older + 0.01);
     }
 
     {
         const std::vector<TrackScorer::Candidate> history{
-            makeCandidate(QStringLiteral("/old-year"), QStringLiteral("old-year"), {}, 1980),
-            makeCandidate(QStringLiteral("/new-year"), QStringLiteral("new-year"), {}, 2020),
+            makeCandidate(std::string("/old-year"), std::string("old-year"), {}, 1980),
+            makeCandidate(std::string("/new-year"), std::string("new-year"), {}, 2020),
         };
-        const QJsonObject state = historyState(history, {}, {});
+        const Json state = historyState(history, {}, {});
         const double recent = componentFor(
-            state, makeCandidate(QStringLiteral("/target-new-year"), QStringLiteral("target"), {}, 2020),
-            {}, {}, QStringLiteral("era"));
+            state, makeCandidate(std::string("/target-new-year"), std::string("target"), {}, 2020),
+            {}, {}, std::string("era"));
         const double older = componentFor(
-            state, makeCandidate(QStringLiteral("/target-old-year"), QStringLiteral("target"), {}, 1980),
-            {}, {}, QStringLiteral("era"));
-        QVERIFY(recent > older + 0.01);
+            state, makeCandidate(std::string("/target-old-year"), std::string("target"), {}, 1980),
+            {}, {}, std::string("era"));
+        NT_VERIFY(recent > older + 0.01);
     }
 
     {
         const std::vector<TrackScorer::Candidate> history{
-            makeCandidate(QStringLiteral("/old-tempo"), QStringLiteral("old-tempo"), {}, 0, -1, false,
+            makeCandidate(std::string("/old-tempo"), std::string("old-tempo"), {}, 0, -1, false,
                           {}, {}, 100.0, 0.5),
-            makeCandidate(QStringLiteral("/new-tempo"), QStringLiteral("new-tempo"), {}, 0, -1, false,
+            makeCandidate(std::string("/new-tempo"), std::string("new-tempo"), {}, 0, -1, false,
                           {}, {}, 130.0, 0.5),
         };
-        const QJsonObject state = historyState(history, {}, {});
+        const Json state = historyState(history, {}, {});
         const double recent = componentFor(
-            state, makeCandidate(QStringLiteral("/target-new-tempo"), QStringLiteral("target"), {}, 0, -1, false,
-                                 {}, {}, 130.0, 0.5), {}, {}, QStringLiteral("tempo"));
+            state, makeCandidate(std::string("/target-new-tempo"), std::string("target"), {}, 0, -1, false,
+                                 {}, {}, 130.0, 0.5), {}, {}, std::string("tempo"));
         const double older = componentFor(
-            state, makeCandidate(QStringLiteral("/target-old-tempo"), QStringLiteral("target"), {}, 0, -1, false,
-                                 {}, {}, 100.0, 0.5), {}, {}, QStringLiteral("tempo"));
-        QVERIFY(recent > older + 0.01);
+            state, makeCandidate(std::string("/target-old-tempo"), std::string("target"), {}, 0, -1, false,
+                                 {}, {}, 100.0, 0.5), {}, {}, std::string("tempo"));
+        NT_VERIFY(recent > older + 0.01);
     }
 
     {
         const std::vector<TrackScorer::Candidate> history{
-            makeCandidate(QStringLiteral("/old-energy"), QStringLiteral("old-energy"), {}, 0, -1, false,
+            makeCandidate(std::string("/old-energy"), std::string("old-energy"), {}, 0, -1, false,
                           {}, {}, 120.0, 0.0),
-            makeCandidate(QStringLiteral("/new-energy"), QStringLiteral("new-energy"), {}, 0, -1, false,
+            makeCandidate(std::string("/new-energy"), std::string("new-energy"), {}, 0, -1, false,
                           {}, {}, 120.0, 1.0),
         };
-        const QJsonObject state = historyState(history, {}, {});
+        const Json state = historyState(history, {}, {});
         const double recent = componentFor(
-            state, makeCandidate(QStringLiteral("/target-new-energy"), QStringLiteral("target"), {}, 0, -1, false,
-                                 {}, {}, 120.0, 1.0), {}, {}, QStringLiteral("energy"));
+            state, makeCandidate(std::string("/target-new-energy"), std::string("target"), {}, 0, -1, false,
+                                 {}, {}, 120.0, 1.0), {}, {}, std::string("energy"));
         const double older = componentFor(
-            state, makeCandidate(QStringLiteral("/target-old-energy"), QStringLiteral("target"), {}, 0, -1, false,
-                                 {}, {}, 120.0, 0.0), {}, {}, QStringLiteral("energy"));
-        QVERIFY(recent > older + 0.01);
+            state, makeCandidate(std::string("/target-old-energy"), std::string("target"), {}, 0, -1, false,
+                                 {}, {}, 120.0, 0.0), {}, {}, std::string("energy"));
+        NT_VERIFY(recent > older + 0.01);
     }
 
     {
@@ -2848,86 +2962,86 @@ void RadioTest::movingWeightedContextUsesDecayedFields()
             {2, {0.0F, 1.0F}},
         };
         const std::vector<TrackScorer::Candidate> history{
-            makeCandidate(QStringLiteral("/old-audio"), QStringLiteral("old-audio"), {}, 0, -1, false,
+            makeCandidate(std::string("/old-audio"), std::string("old-audio"), {}, 0, -1, false,
                           {}, {}, -1.0, -1.0, 1),
-            makeCandidate(QStringLiteral("/new-audio"), QStringLiteral("new-audio"), {}, 0, -1, false,
+            makeCandidate(std::string("/new-audio"), std::string("new-audio"), {}, 0, -1, false,
                           {}, {}, -1.0, -1.0, 2),
         };
-        const QJsonObject state = historyState(history, {}, embeddings);
+        const Json state = historyState(history, {}, embeddings);
         const double recent = componentFor(
-            state, makeCandidate(QStringLiteral("/target-new-audio"), QStringLiteral("target"), {}, 0, -1, false,
-                                 {}, {}, -1.0, -1.0, 2), {}, embeddings, QStringLiteral("audio"));
+            state, makeCandidate(std::string("/target-new-audio"), std::string("target"), {}, 0, -1, false,
+                                 {}, {}, -1.0, -1.0, 2), {}, embeddings, std::string("audio"));
         const double older = componentFor(
-            state, makeCandidate(QStringLiteral("/target-old-audio"), QStringLiteral("target"), {}, 0, -1, false,
-                                 {}, {}, -1.0, -1.0, 1), {}, embeddings, QStringLiteral("audio"));
-        QVERIFY(recent > older + 0.01);
+            state, makeCandidate(std::string("/target-old-audio"), std::string("target"), {}, 0, -1, false,
+                                 {}, {}, -1.0, -1.0, 1), {}, embeddings, std::string("audio"));
+        NT_VERIFY(recent > older + 0.01);
     }
 }
 
 void RadioTest::movingRestoredStateValidatesSnapshots()
 {
     const TrackScorer::Candidate live = makeCandidate(
-        QStringLiteral("/live"), QStringLiteral("live"), {QStringLiteral("live")}, 2020, 80, true,
-        QStringLiteral("live\nalbum"), QStringLiteral("song:live"), 120.0, 0.5, 7);
+        std::string("/live"), std::string("live"), {std::string("live")}, 2020, 80, true,
+        std::string("live\nalbum"), std::string("song:live"), 120.0, 0.5, 7);
     std::mt19937_64 rng(503u);
     RadioSession source({live}, {}, {{"live", 2.0}}, {},
                         RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &rng);
     source.notePlayed(resolvePathToTrack(live.path));
-    QJsonObject state = toQObj(source.constraintState());
+    Json state = source.constraintState();
 
-    const QJsonArray originalCandidates = state.value(QStringLiteral("contextCandidates")).toArray();
-    QCOMPARE(originalCandidates.size(), 1);
-    const QJsonObject liveRow = originalCandidates.first().toObject();
+    const Json originalCandidates = muzaiten::native::getArrayOrEmpty(state, "contextCandidates");
+    NT_COMPARE(originalCandidates.size(), 1u);
+    const Json liveRow = originalCandidates[0];
 
-    QJsonObject malformedLive = liveRow;
-    malformedLive.insert(QStringLiteral("contentGroupId"), QStringLiteral("9223372036854775808"));
-    malformedLive.insert(QStringLiteral("genresFolded"), QJsonArray{QStringLiteral("corrupt")});
-    malformedLive.insert(QStringLiteral("hasUserRating"), 1);
+    Json malformedLive = liveRow;
+    malformedLive["contentGroupId"] = "9223372036854775808";
+    malformedLive["genresFolded"] = Json::array({"corrupt"});
+    malformedLive["hasUserRating"] = 1;
 
-    QJsonObject unreferenced = liveRow;
-    unreferenced.insert(QStringLiteral("path"), QStringLiteral("/unreferenced"));
-    unreferenced.insert(QStringLiteral("sourcePath"), QStringLiteral("/unreferenced"));
-    unreferenced.insert(QStringLiteral("songKey"), QStringLiteral("song:unreferenced"));
+    Json unreferenced = liveRow;
+    unreferenced["path"] = "/unreferenced";
+    unreferenced["sourcePath"] = "/unreferenced";
+    unreferenced["songKey"] = "song:unreferenced";
 
-    QJsonObject foreign = liveRow;
-    foreign.insert(QStringLiteral("path"), QStringLiteral("/foreign"));
-    foreign.insert(QStringLiteral("sourcePath"), QStringLiteral("/foreign"));
-    foreign.insert(QStringLiteral("songKey"), QStringLiteral("song:foreign"));
-    foreign.insert(QStringLiteral("artistFolded"), QStringLiteral("foreign"));
-    foreign.insert(QStringLiteral("albumKey"), QStringLiteral("foreign\nalbum"));
-    foreign.insert(QStringLiteral("contentGroupId"), QStringLiteral("9223372036854775808"));
+    Json foreign = liveRow;
+    foreign["path"] = "/foreign";
+    foreign["sourcePath"] = "/foreign";
+    foreign["songKey"] = "song:foreign";
+    foreign["artistFolded"] = "foreign";
+    foreign["albumKey"] = "foreign\nalbum";
+    foreign["contentGroupId"] = "9223372036854775808";
 
-    QJsonObject mismatchedAlias = liveRow;
-    mismatchedAlias.insert(QStringLiteral("path"), QStringLiteral("/alias"));
-    mismatchedAlias.insert(QStringLiteral("sourcePath"), QString::fromStdString(live.path));
-    mismatchedAlias.insert(QStringLiteral("songKey"), QStringLiteral("song:mismatch"));
+    Json mismatchedAlias = liveRow;
+    mismatchedAlias["path"] = "/alias";
+    mismatchedAlias["sourcePath"] = live.path;
+    mismatchedAlias["songKey"] = "song:mismatch";
 
-    state.insert(QStringLiteral("confirmedContext"), QJsonArray{
-        QJsonObject{{QStringLiteral("path"), QString::fromStdString(live.path)}, {"weight", 1.0}},
-        QJsonObject{{"path", "/foreign"}, {"weight", 1.0}},
+    state["confirmedContext"] = Json::array({
+        Json::object({{"path", live.path}, {"weight", 1.0}}),
+        Json::object({{"path", "/foreign"}, {"weight", 1.0}}),
     });
-    state.insert(QStringLiteral("pendingPaths"), QJsonArray{QStringLiteral("/alias")});
-    state.insert(QStringLiteral("contextCandidates"), QJsonArray{
+    state["pendingPaths"] = Json::array({"/alias"});
+    state["contextCandidates"] = Json::array({
         malformedLive, liveRow, unreferenced, foreign, mismatchedAlias,
     });
 
     RadioSession restored({live}, {}, {{"live", 2.0}}, {},
                           RadioSession::ContextMode::MovingContext, 30, 1'000'000'000);
-    restored.restoreConstraintState(fromQObj(state));
-    const QJsonObject restoredState = toQObj(restored.constraintState());
-    const QJsonArray confirmed = restoredState.value(QStringLiteral("confirmedContext")).toArray();
-    QCOMPARE(confirmed.size(), 1);
-    QCOMPARE(confirmed.first().toObject().value(QStringLiteral("path")).toString(), live.path);
-    QCOMPARE(restoredState.value(QStringLiteral("pendingPaths")).toArray().size(), 0);
+    restored.restoreConstraintState(state);
+    const Json restoredState = restored.constraintState();
+    const Json confirmed = muzaiten::native::getArrayOrEmpty(restoredState, "confirmedContext");
+    NT_COMPARE(confirmed.size(), 1u);
+    NT_COMPARE(muzaiten::native::getString(confirmed[0], "path"), live.path);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(restoredState, "pendingPaths").size(), 0u);
 
-    const QJsonArray candidates = restoredState.value(QStringLiteral("contextCandidates")).toArray();
-    QCOMPARE(candidates.size(), 1);
-    const QJsonObject restoredLive = candidates.first().toObject();
-    QCOMPARE(restoredLive.value(QStringLiteral("path")).toString(), live.path);
-    QCOMPARE(restoredLive.value(QStringLiteral("contentGroupId")).toString(), QStringLiteral("7"));
-    QCOMPARE(restoredLive.value(QStringLiteral("genresFolded")).toArray(),
-             QJsonArray{QStringLiteral("live")});
-    QCOMPARE(restoredLive.value(QStringLiteral("hasUserRating")).toBool(), true);
+    const Json candidates = muzaiten::native::getArrayOrEmpty(restoredState, "contextCandidates");
+    NT_COMPARE(candidates.size(), 1u);
+    const Json &restoredLive = candidates[0];
+    NT_COMPARE(muzaiten::native::getString(restoredLive, "path"), live.path);
+    NT_COMPARE(muzaiten::native::getString(restoredLive, "contentGroupId"), std::string("7"));
+    NT_COMPARE(muzaiten::native::getStringList(restoredLive, "genresFolded"),
+               std::vector<std::string>{"live"});
+    NT_COMPARE(muzaiten::native::getBool(restoredLive, "hasUserRating"), true);
 }
 
 void RadioTest::movingRestoredHistoryIsBounded()
@@ -2935,38 +3049,39 @@ void RadioTest::movingRestoredHistoryIsBounded()
     std::mt19937_64 rng(504u);
     RadioSession session({}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
-    QJsonObject state = toQObj(session.constraintState());
-    QJsonArray confirmed;
-    QJsonArray candidates;
+    Json state = session.constraintState();
+    Json confirmed = Json::array();
+    Json candidates = Json::array();
     for (int i = 0; i < 80; ++i) {
-        const QString path = QStringLiteral("/restored-history%1").arg(i);
-        confirmed.append(QJsonObject{{QStringLiteral("path"), path}, {"weight", 1.0}});
-        candidates.append(QJsonObject{
-            {QStringLiteral("path"), path},
+        const std::string path = std::string("/restored-history") + std::to_string(i);
+        confirmed.push_back(Json::object({{"path", path}, {"weight", 1.0}}));
+        candidates.push_back(Json::object({
+            {"path", path},
             {"contentGroupId", "-1"},
-            {QStringLiteral("songKey"), QStringLiteral("path:") + path},
-            {QStringLiteral("artistFolded"), QStringLiteral("artist%1").arg(i)},
-            {QStringLiteral("albumKey"), QStringLiteral("album%1").arg(i)},
-            {QStringLiteral("genresFolded"), QJsonArray{}},
+            {"songKey", std::string("path:") + path},
+            {"artistFolded", std::string("artist") + std::to_string(i)},
+            {"albumKey", std::string("album") + std::to_string(i)},
+            {"genresFolded", Json::array()},
             {"year", 0},
             {"tempoBpm", -1.0},
             {"energy", -1.0},
             {"effectiveRating0To100", -1},
-            {QStringLiteral("hasUserRating"), false},
-            {QStringLiteral("sourcePath"), path},
-        });
+            {"hasUserRating", false},
+            {"sourcePath", path},
+        }));
     }
-    state.insert(QStringLiteral("confirmedContext"), confirmed);
-    state.insert(QStringLiteral("contextCandidates"), candidates);
+    state["confirmedContext"] = std::move(confirmed);
+    state["contextCandidates"] = std::move(candidates);
 
-    session.restoreConstraintState(fromQObj(state));
-    const QJsonArray restored = toQObj(session.constraintState()).value(QStringLiteral("confirmedContext")).toArray();
-    QCOMPARE(restored.size(), 60);
-    QCOMPARE(restored.first().toObject().value(QStringLiteral("path")).toString(),
-             QStringLiteral("/restored-history20"));
-    QCOMPARE(restored.last().toObject().value(QStringLiteral("path")).toString(),
-             QStringLiteral("/restored-history79"));
-    QCOMPARE(toQObj(session.constraintState()).value(QStringLiteral("contextCandidates")).toArray().size(), 60);
+    session.restoreConstraintState(state);
+    const Json restoredState = session.constraintState();
+    const Json restored = muzaiten::native::getArrayOrEmpty(restoredState, "confirmedContext");
+    NT_COMPARE(restored.size(), 60u);
+    NT_COMPARE(muzaiten::native::getString(restored[0], "path"),
+               std::string("/restored-history20"));
+    NT_COMPARE(muzaiten::native::getString(restored[restored.size() - 1], "path"),
+               std::string("/restored-history79"));
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(restoredState, "contextCandidates").size(), 60u);
 }
 
 void RadioTest::movingRestoredConfirmedRowsFilterBeforeBound()
@@ -2974,39 +3089,38 @@ void RadioTest::movingRestoredConfirmedRowsFilterBeforeBound()
     std::mt19937_64 rng(506u);
     RadioSession session({}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
-    QJsonObject state = toQObj(session.constraintState());
-    QJsonArray confirmed;
-    QJsonArray candidates;
+    Json state = session.constraintState();
+    Json confirmed = Json::array();
+    Json candidates = Json::array();
     for (int i = 0; i < 60; ++i) {
-        const QString path = QStringLiteral("/valid-confirmed%1").arg(i);
-        confirmed.append(QJsonObject{{QStringLiteral("path"), path}, {"weight", 1.0}});
-        candidates.append(QJsonObject{
-            {QStringLiteral("path"), path},
+        const std::string path = std::string("/valid-confirmed") + std::to_string(i);
+        confirmed.push_back(Json::object({{"path", path}, {"weight", 1.0}}));
+        candidates.push_back(Json::object({
+            {"path", path},
             {"contentGroupId", "-1"},
-            {QStringLiteral("songKey"), QStringLiteral("song:") + path},
-            {QStringLiteral("artistFolded"), QStringLiteral("artist%1").arg(i)},
-            {QStringLiteral("albumKey"), QStringLiteral("album%1").arg(i)},
-            {QStringLiteral("genresFolded"), QJsonArray{}},
+            {"songKey", std::string("song:") + path},
+            {"artistFolded", std::string("artist") + std::to_string(i)},
+            {"albumKey", std::string("album") + std::to_string(i)},
+            {"genresFolded", Json::array()},
             {"year", 0},
             {"tempoBpm", -1.0},
             {"energy", -1.0},
             {"effectiveRating0To100", -1},
-            {QStringLiteral("hasUserRating"), false},
-            {QStringLiteral("sourcePath"), path},
-        });
+            {"hasUserRating", false},
+            {"sourcePath", path},
+        }));
     }
-    confirmed.append(QJsonObject{{"path", "/missing-confirmed"},
-                                 {"weight", 1.0}});
-    state.insert(QStringLiteral("confirmedContext"), confirmed);
-    state.insert(QStringLiteral("contextCandidates"), candidates);
+    confirmed.push_back(Json::object({{"path", "/missing-confirmed"}, {"weight", 1.0}}));
+    state["confirmedContext"] = std::move(confirmed);
+    state["contextCandidates"] = std::move(candidates);
 
-    session.restoreConstraintState(fromQObj(state));
-    const QJsonArray restored = toQObj(session.constraintState()).value(QStringLiteral("confirmedContext")).toArray();
-    QCOMPARE(restored.size(), 60);
-    QCOMPARE(restored.first().toObject().value(QStringLiteral("path")).toString(),
-             QStringLiteral("/valid-confirmed0"));
-    QCOMPARE(restored.last().toObject().value(QStringLiteral("path")).toString(),
-             QStringLiteral("/valid-confirmed59"));
+    session.restoreConstraintState(state);
+    const Json restored = muzaiten::native::getArrayOrEmpty(session.constraintState(), "confirmedContext");
+    NT_COMPARE(restored.size(), 60u);
+    NT_COMPARE(muzaiten::native::getString(restored[0], "path"),
+               std::string("/valid-confirmed0"));
+    NT_COMPARE(muzaiten::native::getString(restored[restored.size() - 1], "path"),
+               std::string("/valid-confirmed59"));
 }
 
 void RadioTest::movingPendingOnlyGhostSnapshotIsRejected()
@@ -3014,79 +3128,79 @@ void RadioTest::movingPendingOnlyGhostSnapshotIsRejected()
     std::mt19937_64 rng(507u);
     RadioSession session({}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
-    QJsonObject state = toQObj(session.constraintState());
-    const QString path = QStringLiteral("/pending-ghost");
-    state.insert(QStringLiteral("pendingPaths"), QJsonArray{path});
-    state.insert(QStringLiteral("contextCandidates"), QJsonArray{QJsonObject{
-        {QStringLiteral("path"), path},
+    Json state = session.constraintState();
+    const std::string path = "/pending-ghost";
+    state["pendingPaths"] = Json::array({path});
+    state["contextCandidates"] = Json::array({Json::object({
+        {"path", path},
         {"contentGroupId", "-1"},
         {"songKey", "song:pending-ghost"},
         {"artistFolded", "ghost"},
         {"albumKey", "ghost\nalbum"},
-        {QStringLiteral("genresFolded"), QJsonArray{}},
+        {"genresFolded", Json::array()},
         {"year", 0},
         {"tempoBpm", -1.0},
         {"energy", -1.0},
         {"effectiveRating0To100", -1},
-        {QStringLiteral("hasUserRating"), false},
-        {QStringLiteral("sourcePath"), path},
-    }});
+        {"hasUserRating", false},
+        {"sourcePath", path},
+    })});
 
-    session.restoreConstraintState(fromQObj(state));
-    const QJsonObject restored = toQObj(session.constraintState());
-    QCOMPARE(restored.value(QStringLiteral("pendingPaths")).toArray().size(), 0);
-    QCOMPARE(restored.value(QStringLiteral("confirmedContext")).toArray().size(), 0);
-    QCOMPARE(restored.value(QStringLiteral("contextCandidates")).toArray().size(), 0);
+    session.restoreConstraintState(state);
+    const Json restored = session.constraintState();
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(restored, "pendingPaths").size(), 0u);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(restored, "confirmedContext").size(), 0u);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(restored, "contextCandidates").size(), 0u);
 }
 
 void RadioTest::movingAliasCollisionRejectsUnrelatedDestination()
 {
     const TrackScorer::Candidate source = makeCandidate(
-        QStringLiteral("/alias-source"), QStringLiteral("source"), {QStringLiteral("rock")}, 2000,
-        -1, false, QStringLiteral("source\nalbum"), QStringLiteral("song:source"));
+        std::string("/alias-source"), std::string("source"), {std::string("rock")}, 2000,
+        -1, false, std::string("source\nalbum"), std::string("song:source"));
     const TrackScorer::Candidate destination = makeCandidate(
-        QStringLiteral("/alias-destination"), QStringLiteral("destination"), {QStringLiteral("jazz")}, 1990,
-        -1, false, QStringLiteral("destination\nalbum"), QStringLiteral("song:destination"));
+        std::string("/alias-destination"), std::string("destination"), {std::string("jazz")}, 1990,
+        -1, false, std::string("destination\nalbum"), std::string("song:destination"));
     std::mt19937_64 rng(508u);
     RadioSession session({source, destination}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
-    QJsonObject state = toQObj(session.constraintState());
-    state.insert(QStringLiteral("confirmedContext"), QJsonArray{
-        QJsonObject{{QStringLiteral("path"), QString::fromStdString(destination.path)}, {"weight", 1.0}},
+    Json state = session.constraintState();
+    state["confirmedContext"] = Json::array({
+        Json::object({{"path", destination.path}, {"weight", 1.0}}),
     });
-    state.insert(QStringLiteral("pendingPaths"), QJsonArray{QString::fromStdString(destination.path)});
-    state.insert(QStringLiteral("contextCandidates"), QJsonArray{QJsonObject{
-        {QStringLiteral("path"), QString::fromStdString(destination.path)},
+    state["pendingPaths"] = Json::array({destination.path});
+    state["contextCandidates"] = Json::array({Json::object({
+        {"path", destination.path},
         {"contentGroupId", "-1"},
-        {QStringLiteral("songKey"), QString::fromStdString(source.songKey)},
-        {QStringLiteral("artistFolded"), QString::fromStdString(source.artistFolded)},
-        {QStringLiteral("albumKey"), QString::fromStdString(source.albumKey)},
-        {QStringLiteral("genresFolded"), QJsonArray{QStringLiteral("rock")}},
-        {QStringLiteral("year"), source.year},
+        {"songKey", source.songKey},
+        {"artistFolded", source.artistFolded},
+        {"albumKey", source.albumKey},
+        {"genresFolded", Json::array({"rock"})},
+        {"year", source.year},
         {"tempoBpm", -1.0},
         {"energy", -1.0},
         {"effectiveRating0To100", -1},
-        {QStringLiteral("hasUserRating"), false},
-        {QStringLiteral("sourcePath"), QString::fromStdString(source.path)},
-    }});
+        {"hasUserRating", false},
+        {"sourcePath", source.path},
+    })});
 
-    session.restoreConstraintState(fromQObj(state));
-    const QJsonObject restored = toQObj(session.constraintState());
-    QCOMPARE(restored.value(QStringLiteral("confirmedContext")).toArray().size(), 0);
-    QCOMPARE(restored.value(QStringLiteral("pendingPaths")).toArray().size(), 0);
-    QCOMPARE(restored.value(QStringLiteral("contextCandidates")).toArray().size(), 0);
+    session.restoreConstraintState(state);
+    const Json restored = session.constraintState();
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(restored, "confirmedContext").size(), 0u);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(restored, "pendingPaths").size(), 0u);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(restored, "contextCandidates").size(), 0u);
 }
 
 void RadioTest::movingSinglePermanentVectorPreservesLegacySequence()
 {
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 8; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/legacy%1").arg(i),
-                                     QStringLiteral("legacy-artist%1").arg(i),
-                                     {QStringLiteral("rock")}, 2000));
+        pool.push_back(makeCandidate(std::string("/legacy") + std::to_string(i) + "",
+                                     std::string("legacy-artist") + std::to_string(i) + "",
+                                     {std::string("rock")}, 2000));
     }
     const TrackScorer::Candidate seed = makeCandidate(
-        QStringLiteral("/legacy-seed"), QStringLiteral("legacy-seed"), {QStringLiteral("rock")}, 2000);
+        std::string("/legacy-seed"), std::string("legacy-seed"), {std::string("rock")}, 2000);
     std::mt19937_64 legacyRng(505u);
     std::mt19937_64 vectorRng(505u);
     RadioSession legacy(pool, {}, {{"rock", 2.0}}, seed,
@@ -3095,25 +3209,25 @@ void RadioTest::movingSinglePermanentVectorPreservesLegacySequence()
                         RadioSession::ContextMode::PermanentAnchor, 30, 1'000'000'000,
                         &vectorRng);
 
-    QCOMPARE(trackPaths(legacy.nextTracks(5, {}, resolvePathToTrack)),
+    NT_COMPARE(trackPaths(legacy.nextTracks(5, {}, resolvePathToTrack)),
              trackPaths(vector.nextTracks(5, {}, resolvePathToTrack)));
-    QCOMPARE(legacyRng(), vectorRng());
-    const QJsonObject legacyState = toQObj(legacy.constraintState());
-    QVERIFY(!legacyState.contains(QStringLiteral("pendingPaths")));
-    QVERIFY(!legacyState.contains(QStringLiteral("rngState")));
-    QVERIFY(!legacyState.contains(QStringLiteral("confirmedContext")));
+    NT_COMPARE(legacyRng(), vectorRng());
+    const Json legacyState = legacy.constraintState();
+    NT_VERIFY(!muzaiten::native::hasField(legacyState, "pendingPaths"));
+    NT_VERIFY(!muzaiten::native::hasField(legacyState, "rngState"));
+    NT_VERIFY(!muzaiten::native::hasField(legacyState, "confirmedContext"));
 }
 
 void RadioTest::movingAnchorsRoundRobinIsReproducible()
 {
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 8; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/round%1").arg(i), QStringLiteral("artist%1").arg(i), {}));
+        pool.push_back(makeCandidate(std::string("/round") + std::to_string(i) + "", std::string("artist") + std::to_string(i) + "", {}));
     }
     const std::vector<TrackScorer::Candidate> anchors{
-        makeCandidate(QStringLiteral("/anchor0"), QStringLiteral("anchor0"), {}),
-        makeCandidate(QStringLiteral("/anchor1"), QStringLiteral("anchor1"), {}),
-        makeCandidate(QStringLiteral("/anchor2"), QStringLiteral("anchor2"), {}),
+        makeCandidate(std::string("/anchor0"), std::string("anchor0"), {}),
+        makeCandidate(std::string("/anchor1"), std::string("anchor1"), {}),
+        makeCandidate(std::string("/anchor2"), std::string("anchor2"), {}),
     };
     std::mt19937_64 rngA(34u);
     std::mt19937_64 rngB(34u);
@@ -3123,59 +3237,53 @@ void RadioTest::movingAnchorsRoundRobinIsReproducible()
                         30, 1'000'000'000, &rngB);
 
     const std::vector<Track> firstRound = first.nextTracks(3, {}, resolvePathToTrack);
-    const QJsonObject firstState = toQObj(first.constraintState());
-    const QJsonArray firstOrder = firstState.value(QStringLiteral("anchorRoundOrder")).toArray();
-    QCOMPARE(firstRound.size(), 3);
-    QCOMPARE(firstOrder.size(), 3);
-    QCOMPARE(firstState.value(QStringLiteral("anchorCursor")).toInt(), 3);
-    std::unordered_set<std::string> firstIdentities;
-    for (const QJsonValue &value : firstOrder) {
-        firstIdentities.insert(value.toString().toStdString());
-    }
-    QCOMPARE(firstIdentities, std::unordered_set<std::string>({"path:/anchor0",
+    const Json firstState = first.constraintState();
+    const std::vector<std::string> firstOrder = muzaiten::native::getStringList(firstState, "anchorRoundOrder");
+    NT_COMPARE(firstRound.size(), 3u);
+    NT_COMPARE(firstOrder.size(), 3u);
+    NT_COMPARE(muzaiten::native::getInt(firstState, "anchorCursor"), 3);
+    std::unordered_set<std::string> firstIdentities(firstOrder.begin(), firstOrder.end());
+    NT_COMPARE(firstIdentities, std::unordered_set<std::string>({"path:/anchor0",
                                               "path:/anchor1",
                                               "path:/anchor2"}));
 
     const std::vector<Track> secondRound = first.nextTracks(3, {}, resolvePathToTrack);
-    const QJsonObject secondState = toQObj(first.constraintState());
-    const QJsonArray secondOrder = secondState.value(QStringLiteral("anchorRoundOrder")).toArray();
-    QCOMPARE(secondRound.size(), 3);
-    QCOMPARE(secondOrder.size(), 3);
-    QCOMPARE(secondState.value(QStringLiteral("anchorCursor")).toInt(), 3);
-    std::unordered_set<std::string> secondIdentities;
-    for (const QJsonValue &value : secondOrder) {
-        secondIdentities.insert(value.toString().toStdString());
-    }
-    QCOMPARE(secondIdentities, std::unordered_set<std::string>({"path:/anchor0",
+    const Json secondState = first.constraintState();
+    const std::vector<std::string> secondOrder = muzaiten::native::getStringList(secondState, "anchorRoundOrder");
+    NT_COMPARE(secondRound.size(), 3u);
+    NT_COMPARE(secondOrder.size(), 3u);
+    NT_COMPARE(muzaiten::native::getInt(secondState, "anchorCursor"), 3);
+    std::unordered_set<std::string> secondIdentities(secondOrder.begin(), secondOrder.end());
+    NT_COMPARE(secondIdentities, std::unordered_set<std::string>({"path:/anchor0",
                                                "path:/anchor1",
                                                "path:/anchor2"}));
 
     const std::vector<Track> secondFirstRound = second.nextTracks(3, {}, resolvePathToTrack);
     const std::vector<Track> secondSecondRound = second.nextTracks(3, {}, resolvePathToTrack);
-    QCOMPARE(trackPaths(firstRound), trackPaths(secondFirstRound));
-    QCOMPARE(trackPaths(secondRound), trackPaths(secondSecondRound));
+    NT_COMPARE(trackPaths(firstRound), trackPaths(secondFirstRound));
+    NT_COMPARE(trackPaths(secondRound), trackPaths(secondSecondRound));
 }
 
 void RadioTest::multiAnchorSchedulingAndExclusion()
 {
     const TrackScorer::Candidate rockAnchor = makeCandidate(
-        QStringLiteral("/anchor-rock"), QStringLiteral("anchor-rock"), {QStringLiteral("rock")}, 2000,
-        -1, false, QStringLiteral("anchor-rock\nalbum"), QStringLiteral("song:anchor-rock"));
+        std::string("/anchor-rock"), std::string("anchor-rock"), {std::string("rock")}, 2000,
+        -1, false, std::string("anchor-rock\nalbum"), std::string("song:anchor-rock"));
     const TrackScorer::Candidate jazzAnchor = makeCandidate(
-        QStringLiteral("/anchor-jazz"), QStringLiteral("anchor-jazz"), {QStringLiteral("jazz")}, 2000,
-        -1, false, QStringLiteral("anchor-jazz\nalbum"), QStringLiteral("song:anchor-jazz"));
+        std::string("/anchor-jazz"), std::string("anchor-jazz"), {std::string("jazz")}, 2000,
+        -1, false, std::string("anchor-jazz\nalbum"), std::string("song:anchor-jazz"));
     std::vector<TrackScorer::Candidate> pool{rockAnchor, jazzAnchor,
-        makeCandidate(QStringLiteral("/anchor-rock-copy"), QStringLiteral("anchor-rock-copy"),
-                      {QStringLiteral("rock")}, 2000, -1, false, {}, QString::fromStdString(rockAnchor.songKey)),
-        makeCandidate(QStringLiteral("/anchor-jazz-copy"), QStringLiteral("anchor-jazz-copy"),
-                      {QStringLiteral("jazz")}, 2000, -1, false, {}, QString::fromStdString(jazzAnchor.songKey))};
+        makeCandidate(std::string("/anchor-rock-copy"), std::string("anchor-rock-copy"),
+                      {std::string("rock")}, 2000, -1, false, {}, rockAnchor.songKey),
+        makeCandidate(std::string("/anchor-jazz-copy"), std::string("anchor-jazz-copy"),
+                      {std::string("jazz")}, 2000, -1, false, {}, jazzAnchor.songKey)};
     for (int i = 0; i < 7; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/rock-pool%1").arg(i),
-                                     QStringLiteral("rock-pool%1").arg(i), {QStringLiteral("rock")}, 2000,
-                                     -1, false, QStringLiteral("rock-album%1").arg(i)));
-        pool.push_back(makeCandidate(QStringLiteral("/jazz-pool%1").arg(i),
-                                     QStringLiteral("jazz-pool%1").arg(i), {QStringLiteral("jazz")}, 2000,
-                                     -1, false, QStringLiteral("jazz-album%1").arg(i)));
+        pool.push_back(makeCandidate(std::string("/rock-pool") + std::to_string(i) + "",
+                                     std::string("rock-pool") + std::to_string(i) + "", {std::string("rock")}, 2000,
+                                     -1, false, std::string("rock-album") + std::to_string(i) + ""));
+        pool.push_back(makeCandidate(std::string("/jazz-pool") + std::to_string(i) + "",
+                                     std::string("jazz-pool") + std::to_string(i) + "", {std::string("jazz")}, 2000,
+                                     -1, false, std::string("jazz-album") + std::to_string(i) + ""));
     }
     const std::vector<TrackScorer::Candidate> anchors{rockAnchor, jazzAnchor};
     const std::unordered_map<std::string, double> genreIdf{{"rock", 4.0},
@@ -3185,19 +3293,20 @@ void RadioTest::multiAnchorSchedulingAndExclusion()
         std::mt19937_64 rng(77u);
         RadioSession session(pool, {}, genreIdf, anchors, mode, 30, 1'000'000'000, &rng);
         const std::vector<Track> picks = session.nextTracks(2, {}, resolvePathToTrack);
-        QCOMPARE(picks.size(), 2);
-        const QJsonArray order = toQObj(session.constraintState()).value(QStringLiteral("anchorRoundOrder")).toArray();
-        QCOMPARE(order.size(), 2);
-        for (int i = 0; i < picks.size(); ++i) {
-            const QString expectedGenre = order.at(i).toString().contains(QStringLiteral("rock"))
-                ? QStringLiteral("rock") : QStringLiteral("jazz");
-            QVERIFY(picks.at(i).path.starts_with(QStringLiteral("/%1-pool").arg(expectedGenre).toStdString()));
-            QVERIFY(hasComponent(session.reasonComponentsFor(picks.at(i).path), QStringLiteral("genre")));
+        NT_COMPARE(picks.size(), 2u);
+        const std::vector<std::string> order =
+            muzaiten::native::getStringList(session.constraintState(), "anchorRoundOrder");
+        NT_COMPARE(order.size(), 2u);
+        for (std::size_t i = 0; i < picks.size(); ++i) {
+            const std::string expectedGenre = order.at(i).find("rock") != std::string::npos
+                ? std::string("rock") : std::string("jazz");
+            NT_VERIFY(picks.at(i).path.starts_with("/" + expectedGenre + "-pool"));
+            NT_VERIFY(hasComponent(session.reasonComponentsFor(picks.at(i).path), std::string("genre")));
         }
-        QVERIFY(!trackPaths(picks).contains(QStringLiteral("/anchor-rock")));
-        QVERIFY(!trackPaths(picks).contains(QStringLiteral("/anchor-jazz")));
-        QVERIFY(!trackPaths(picks).contains(QStringLiteral("/anchor-rock-copy")));
-        QVERIFY(!trackPaths(picks).contains(QStringLiteral("/anchor-jazz-copy")));
+        NT_VERIFY(!vecContains(trackPaths(picks), std::string("/anchor-rock")));
+        NT_VERIFY(!vecContains(trackPaths(picks), std::string("/anchor-jazz")));
+        NT_VERIFY(!vecContains(trackPaths(picks), std::string("/anchor-rock-copy")));
+        NT_VERIFY(!vecContains(trackPaths(picks), std::string("/anchor-jazz-copy")));
     };
 
     checkMode(RadioSession::ContextMode::MovingContext);
@@ -3208,14 +3317,14 @@ void RadioTest::movingConstraintStateRoundTrips()
 {
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 8; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/state%1").arg(i), QStringLiteral("artist%1").arg(i),
-                                     {QStringLiteral("genre%1").arg(i % 2)}));
+        pool.push_back(makeCandidate(std::string("/state") + std::to_string(i) + "", std::string("artist") + std::to_string(i) + "",
+                                     {std::string("genre") + std::to_string(i % 2) + ""}));
     }
     const std::vector<TrackScorer::Candidate> anchors{
-        makeCandidate(QStringLiteral("/state-anchor0"), QStringLiteral("state-anchor0"),
-                      {QStringLiteral("genre0")}),
-        makeCandidate(QStringLiteral("/state-anchor1"), QStringLiteral("state-anchor1"),
-                      {QStringLiteral("genre1")}),
+        makeCandidate(std::string("/state-anchor0"), std::string("state-anchor0"),
+                      {std::string("genre0")}),
+        makeCandidate(std::string("/state-anchor1"), std::string("state-anchor1"),
+                      {std::string("genre1")}),
     };
     const std::unordered_map<std::string, double> genreIdf{
         {"genre0", 2.0},
@@ -3230,45 +3339,47 @@ void RadioTest::movingConstraintStateRoundTrips()
 
     const std::vector<Track> originalPrefix = original.nextTracks(2, {}, resolvePathToTrack);
     const std::vector<Track> restoredPrefix = restored.nextTracks(2, {}, resolvePathToTrack);
-    QCOMPARE(trackPaths(originalPrefix), trackPaths(restoredPrefix));
+    NT_COMPARE(trackPaths(originalPrefix), trackPaths(restoredPrefix));
     original.notePlayed(originalPrefix.front());
     restored.notePlayed(restoredPrefix.front());
-    QCOMPARE(trackPaths(original.nextTracks(1, {}, resolvePathToTrack)),
+    NT_COMPARE(trackPaths(original.nextTracks(1, {}, resolvePathToTrack)),
              trackPaths(restored.nextTracks(1, {}, resolvePathToTrack)));
-    const QJsonObject state = toQObj(original.constraintState());
-    QVERIFY(state.contains(QStringLiteral("generatedPickCount")));
-    QVERIFY(state.contains(QStringLiteral("confirmedContext")));
-    QVERIFY(state.contains(QStringLiteral("pendingPaths")));
-    QVERIFY(state.contains(QStringLiteral("anchorRoundOrder")));
-    QVERIFY(state.contains(QStringLiteral("anchorCursor")));
+    const Json state = original.constraintState();
+    NT_VERIFY(muzaiten::native::hasField(state, "generatedPickCount"));
+    NT_VERIFY(muzaiten::native::hasField(state, "confirmedContext"));
+    NT_VERIFY(muzaiten::native::hasField(state, "pendingPaths"));
+    NT_VERIFY(muzaiten::native::hasField(state, "anchorRoundOrder"));
+    NT_VERIFY(muzaiten::native::hasField(state, "anchorCursor"));
 
-    restored.restoreConstraintState(fromQObj(state));
+    restored.restoreConstraintState(state);
     const std::vector<Track> originalContinuation = original.nextTracks(3, {}, resolvePathToTrack);
     const std::vector<Track> restoredContinuation = restored.nextTracks(3, {}, resolvePathToTrack);
-    QCOMPARE(trackPaths(originalContinuation), trackPaths(restoredContinuation));
-    QCOMPARE(QJsonDocument(toQObj(original.constraintState())).toJson(QJsonDocument::Compact),
-             QJsonDocument(toQObj(restored.constraintState())).toJson(QJsonDocument::Compact));
+    NT_COMPARE(trackPaths(originalContinuation), trackPaths(restoredContinuation));
+    NT_COMPARE(muzaiten::native::dumpJson(original.constraintState()),
+               muzaiten::native::dumpJson(restored.constraintState()));
 }
 
 void RadioTest::movingStateRestoresAliasesAndRngAcrossReorderedAnchors()
 {
     std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 12; ++i) {
-        pool.push_back(makeCandidate(QStringLiteral("/restore%1").arg(i),
-                                     QStringLiteral("restore-artist%1").arg(i), {}, 2000));
+        pool.push_back(makeCandidate(std::string("/restore") + std::to_string(i) + "",
+                                     std::string("restore-artist") + std::to_string(i) + "", {}, 2000));
     }
     const std::vector<TrackScorer::Candidate> anchors{
-        makeCandidate(QStringLiteral("/restore-anchor0"), QStringLiteral("anchor0"), {}),
-        makeCandidate(QStringLiteral("/restore-anchor1"), QStringLiteral("anchor1"), {}),
-        makeCandidate(QStringLiteral("/restore-anchor2"), QStringLiteral("anchor2"), {}),
+        makeCandidate(std::string("/restore-anchor0"), std::string("anchor0"), {}),
+        makeCandidate(std::string("/restore-anchor1"), std::string("anchor1"), {}),
+        makeCandidate(std::string("/restore-anchor2"), std::string("anchor2"), {}),
     };
     std::mt19937_64 originalRng(88u);
     RadioSession original(pool, {}, {}, anchors, RadioSession::ContextMode::MovingContext,
                           30, 1'000'000'000, &originalRng);
-    QCOMPARE(original.nextTracks(1, {}, resolvePathToTrack).size(), 1);
-    const QJsonObject state = toQObj(original.constraintState());
-    QVERIFY(state.value(QStringLiteral("rngState")).isString());
-    QVERIFY(state.value(QStringLiteral("anchorRoundOrder")).toArray().first().isString());
+    NT_COMPARE(original.nextTracks(1, {}, resolvePathToTrack).size(), 1u);
+    const Json state = original.constraintState();
+    const Json *rngField = muzaiten::native::findField(state, "rngState");
+    NT_VERIFY(rngField != nullptr && rngField->is_string());
+    const Json orderArr = muzaiten::native::getArrayOrEmpty(state, "anchorRoundOrder");
+    NT_VERIFY(!orderArr.empty() && orderArr[0].is_string());
 
     const std::vector<TrackScorer::Candidate> reordered{anchors.at(2), anchors.at(0), anchors.at(1)};
     std::mt19937_64 restoredRng(999u);
@@ -3277,49 +3388,49 @@ void RadioTest::movingStateRestoresAliasesAndRngAcrossReorderedAnchors()
                           30, 1'000'000'000, &restoredRng);
 
     const std::vector<Track> originalContinuation = original.nextTracks(4, {}, resolvePathToTrack);
-    restored.restoreConstraintState(fromQObj(state));
+    restored.restoreConstraintState(state);
     const std::vector<Track> restoredContinuation = restored.nextTracks(4, {}, resolvePathToTrack);
-    QCOMPARE(trackPaths(restoredContinuation), trackPaths(originalContinuation));
-    QCOMPARE(QJsonDocument(toQObj(restored.constraintState())).toJson(QJsonDocument::Compact),
-             QJsonDocument(toQObj(original.constraintState())).toJson(QJsonDocument::Compact));
+    NT_COMPARE(trackPaths(restoredContinuation), trackPaths(originalContinuation));
+    NT_COMPARE(muzaiten::native::dumpJson(restored.constraintState()),
+               muzaiten::native::dumpJson(original.constraintState()));
 }
 
 void RadioTest::movingUnresolvedAttemptsDoNotRecordState()
 {
     const std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/unresolved"), QStringLiteral("unresolved"), {}, 2000),
-        makeCandidate(QStringLiteral("/resolved"), QStringLiteral("resolved"), {}, 2000),
+        makeCandidate(std::string("/unresolved"), std::string("unresolved"), {}, 2000),
+        makeCandidate(std::string("/resolved"), std::string("resolved"), {}, 2000),
     };
     const std::vector<TrackScorer::Candidate> anchors{
-        makeCandidate(QStringLiteral("/unresolved-anchor0"), QStringLiteral("anchor0"), {}),
-        makeCandidate(QStringLiteral("/unresolved-anchor1"), QStringLiteral("anchor1"), {}),
+        makeCandidate(std::string("/unresolved-anchor0"), std::string("anchor0"), {}),
+        makeCandidate(std::string("/unresolved-anchor1"), std::string("anchor1"), {}),
     };
     std::mt19937_64 rng(90u);
     RadioSession session(pool, {}, {}, anchors, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000, &rng);
-    QStringList attempts;
+    std::vector<std::string> attempts;
     const std::vector<Track> picks = session.nextTracks(1, {}, [&](const std::string &path) {
-        attempts.push_back(QString::fromStdString(path));
+        attempts.push_back(path);
         return attempts.size() == 1 ? Track{} : resolvePathToTrack(path);
     });
 
-    QCOMPARE(attempts.size(), 2);
-    QCOMPARE(picks.size(), 1);
-    QVERIFY(attempts.first() != picks.front().path);
-    const QJsonObject state = toQObj(session.constraintState());
-    QCOMPARE(state.value(QStringLiteral("generatedPickCount")).toInt(), 1);
-    QCOMPARE(state.value(QStringLiteral("pendingPaths")).toArray().size(), 1);
-    QCOMPARE(state.value(QStringLiteral("confirmedContext")).toArray().size(), 0);
-    QCOMPARE(state.value(QStringLiteral("anchorCursor")).toInt(), 1);
-    QVERIFY(!state.value(QStringLiteral("usedPaths")).toArray().contains(QJsonValue(attempts.first())));
-    QVERIFY(session.reasonFor(attempts.first().toStdString()).empty());
-    QVERIFY(!session.reasonFor(picks.front().path).empty());
+    NT_COMPARE(attempts.size(), 2u);
+    NT_COMPARE(picks.size(), 1u);
+    NT_VERIFY(attempts.front() != picks.front().path);
+    const Json state = session.constraintState();
+    NT_COMPARE(muzaiten::native::getInt(state, "generatedPickCount"), 1);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(state, "pendingPaths").size(), 1u);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(state, "confirmedContext").size(), 0u);
+    NT_COMPARE(muzaiten::native::getInt(state, "anchorCursor"), 1);
+    NT_VERIFY(!jsonArrayContainsString(muzaiten::native::getArrayOrEmpty(state, "usedPaths"), attempts.front()));
+    NT_VERIFY(session.reasonFor(attempts.front()).empty());
+    NT_VERIFY(!session.reasonFor(picks.front().path).empty());
 
     std::vector<TrackScorer::Candidate> sameAlbum;
     for (int i = 0; i < 4; ++i) {
-        sameAlbum.push_back(makeCandidate(QStringLiteral("/same-album%1").arg(i),
-                                          QStringLiteral("same-album-artist%1").arg(i), {}, 2000,
-                                          -1, false, QStringLiteral("same-album")));
+        sameAlbum.push_back(makeCandidate(std::string("/same-album") + std::to_string(i) + "",
+                                          std::string("same-album-artist") + std::to_string(i) + "", {}, 2000,
+                                          -1, false, std::string("same-album")));
     }
     std::mt19937_64 albumRng(91u);
     RadioSession albumSession(sameAlbum, {}, {}, {}, RadioSession::ContextMode::MovingContext,
@@ -3329,72 +3440,74 @@ void RadioTest::movingUnresolvedAttemptsDoNotRecordState()
         ++albumAttempts;
         return albumAttempts <= 3 ? Track{} : resolvePathToTrack(path);
     });
-    QCOMPARE(albumAttempts, 4);
-    QCOMPARE(albumPicks.size(), 1);
-    QCOMPARE(toQObj(albumSession.constraintState()).value(QStringLiteral("albumGroupCounts"))
-                 .toObject().value(QStringLiteral("same-album")).toInt(), 1);
+    NT_COMPARE(albumAttempts, 4);
+    NT_COMPARE(albumPicks.size(), 1u);
+    NT_COMPARE(muzaiten::native::getInt(
+                   muzaiten::native::getObjectOrEmpty(albumSession.constraintState(), "albumGroupCounts"),
+                   "same-album"),
+               1);
 }
 
 void RadioTest::movingAliasRewritesPendingIdentity()
 {
     const std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/worker"), QStringLiteral("worker"), {QStringLiteral("rock")}),
+        makeCandidate(std::string("/worker"), std::string("worker"), {std::string("rock")}),
     };
     RadioSession session(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                          30, 1'000'000'000);
     const std::vector<Track> picks = session.nextTracks(1, {}, [](const std::string &path) {
         return resolvePathToTrack(path);
     });
-    QCOMPARE(picks.size(), 1);
-    const QJsonArray pending = toQObj(session.constraintState()).value(QStringLiteral("pendingPaths")).toArray();
-    QCOMPARE(pending.size(), 1);
-    QCOMPARE(pending.first().toString(), QStringLiteral("/worker"));
+    NT_COMPARE(picks.size(), 1u);
+    const std::vector<std::string> pending =
+        muzaiten::native::getStringList(session.constraintState(), "pendingPaths");
+    NT_COMPARE(pending.size(), 1u);
+    NT_COMPARE(pending.front(), std::string("/worker"));
 
     session.aliasResolvedPath("/worker", "/resolved");
-    const QJsonObject aliased = toQObj(session.constraintState());
-    const QJsonArray aliasedPending = aliased.value(QStringLiteral("pendingPaths")).toArray();
-    QCOMPARE(aliasedPending.size(), 1);
-    QCOMPARE(aliasedPending.first().toString(), QStringLiteral("/resolved"));
-    const QJsonArray contextCandidates = aliased.value(QStringLiteral("contextCandidates")).toArray();
-    QCOMPARE(contextCandidates.size(), 1);
-    QCOMPARE(contextCandidates.first().toObject().value(QStringLiteral("sourcePath")).toString(),
-             QStringLiteral("/worker"));
+    const Json aliased = session.constraintState();
+    const std::vector<std::string> aliasedPending = muzaiten::native::getStringList(aliased, "pendingPaths");
+    NT_COMPARE(aliasedPending.size(), 1u);
+    NT_COMPARE(aliasedPending.front(), std::string("/resolved"));
+    const Json contextCandidates = muzaiten::native::getArrayOrEmpty(aliased, "contextCandidates");
+    NT_COMPARE(contextCandidates.size(), 1u);
+    NT_COMPARE(muzaiten::native::getString(contextCandidates[0], "sourcePath"),
+               std::string("/worker"));
 
     RadioSession fresh(pool, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                        30, 1'000'000'000);
-    fresh.restoreConstraintState(fromQObj(aliased));
-    QCOMPARE(toQObj(fresh.constraintState()).value(QStringLiteral("pendingPaths")).toArray().size(), 1);
+    fresh.restoreConstraintState(aliased);
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(fresh.constraintState(), "pendingPaths").size(), 1u);
     fresh.notePlayed(resolvePathToTrack("/resolved"));
-    const QJsonArray confirmed = toQObj(fresh.constraintState()).value(QStringLiteral("confirmedContext")).toArray();
-    QCOMPARE(confirmed.size(), 1);
-    QCOMPARE(confirmed.first().toObject().value(QStringLiteral("path")).toString(), QStringLiteral("/resolved"));
+    const Json confirmed = muzaiten::native::getArrayOrEmpty(fresh.constraintState(), "confirmedContext");
+    NT_COMPARE(confirmed.size(), 1u);
+    NT_COMPARE(muzaiten::native::getString(confirmed[0], "path"), std::string("/resolved"));
 
-    QJsonObject corruptedAlias = aliased;
-    QJsonObject aliasRow = corruptedAlias.value(QStringLiteral("contextCandidates")).toArray().first().toObject();
-    aliasRow.insert(QStringLiteral("genresFolded"), QJsonArray{QStringLiteral("jazz")});
-    aliasRow.insert(QStringLiteral("year"), 1900);
-    aliasRow.insert(QStringLiteral("tempoBpm"), 60.0);
-    aliasRow.insert(QStringLiteral("energy"), 0.1);
-    corruptedAlias.insert(QStringLiteral("contextCandidates"), QJsonArray{aliasRow});
+    Json corruptedAlias = aliased;
+    Json aliasRow = muzaiten::native::getArrayOrEmpty(corruptedAlias, "contextCandidates")[0];
+    aliasRow["genresFolded"] = Json::array({"jazz"});
+    aliasRow["year"] = 1900;
+    aliasRow["tempoBpm"] = 60.0;
+    aliasRow["energy"] = 0.1;
+    corruptedAlias["contextCandidates"] = Json::array({aliasRow});
 
     const TrackScorer::Candidate targetRock = makeCandidate(
-        QStringLiteral("/target-rock"), QStringLiteral("target-rock"), {QStringLiteral("rock")});
+        std::string("/target-rock"), std::string("target-rock"), {std::string("rock")});
     const TrackScorer::Candidate targetJazz = makeCandidate(
-        QStringLiteral("/target-jazz"), QStringLiteral("target-jazz"), {QStringLiteral("jazz")});
+        std::string("/target-jazz"), std::string("target-jazz"), {std::string("jazz")});
     std::mt19937_64 scoringRng(92u);
     RadioSession scoring({pool.front(), targetRock, targetJazz}, {},
                          {{"rock", 4.0}, {"jazz", 4.0}}, {},
                          RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &scoringRng);
-    scoring.restoreConstraintState(fromQObj(corruptedAlias));
-    const QJsonObject restoredAlias = toQObj(scoring.constraintState()).value(QStringLiteral("contextCandidates"))
-                                          .toArray().first().toObject();
-    QCOMPARE(restoredAlias.value(QStringLiteral("genresFolded")).toArray(),
-             QJsonArray{QStringLiteral("rock")});
+    scoring.restoreConstraintState(corruptedAlias);
+    const Json restoredCandidates = muzaiten::native::getArrayOrEmpty(scoring.constraintState(), "contextCandidates");
+    NT_COMPARE(muzaiten::native::getStringList(restoredCandidates[0], "genresFolded"),
+               std::vector<std::string>{"rock"});
     scoring.notePlayed(resolvePathToTrack("/resolved"));
     const std::vector<Track> scoringPick = scoring.nextTracks(
         1, std::unordered_set<std::string>{"/target-jazz"}, resolvePathToTrack);
-    QCOMPARE(scoringPick.size(), 1);
-    QVERIFY(hasComponent(scoring.reasonComponentsFor(scoringPick.front().path), QStringLiteral("genre")));
+    NT_COMPARE(scoringPick.size(), 1u);
+    NT_VERIFY(hasComponent(scoring.reasonComponentsFor(scoringPick.front().path), std::string("genre")));
 }
 
 void RadioTest::movingForeignTrackSurvivesFreshRestore()
@@ -3413,49 +3526,49 @@ void RadioTest::movingForeignTrackSurvivesFreshRestore()
     foreign.hasUserRating = true;
     session.notePlayed(foreign);
 
-    const QJsonObject state = toQObj(session.constraintState());
-    QCOMPARE(state.value(QStringLiteral("confirmedContext")).toArray().size(), 1);
-    const QJsonArray candidates = state.value(QStringLiteral("contextCandidates")).toArray();
-    QCOMPARE(candidates.size(), 1);
-    const QJsonObject candidate = candidates.first().toObject();
-    QCOMPARE(candidate.value(QStringLiteral("path")).toString(), foreign.path);
-    QCOMPARE(candidate.value(QStringLiteral("artistFolded")).toString(), QStringLiteral("foreign artist"));
-    QCOMPARE(candidate.value(QStringLiteral("year")).toInt(), 1999);
-    QCOMPARE(candidate.value(QStringLiteral("songKey")).toString(),
-             QStringLiteral("mbid:foreign-recording"));
+    const Json state = session.constraintState();
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(state, "confirmedContext").size(), 1u);
+    const Json candidates = muzaiten::native::getArrayOrEmpty(state, "contextCandidates");
+    NT_COMPARE(candidates.size(), 1u);
+    const Json &candidate = candidates[0];
+    NT_COMPARE(muzaiten::native::getString(candidate, "path"), foreign.path);
+    NT_COMPARE(muzaiten::native::getString(candidate, "artistFolded"), std::string("foreign artist"));
+    NT_COMPARE(muzaiten::native::getInt(candidate, "year"), 1999);
+    NT_COMPARE(muzaiten::native::getString(candidate, "songKey"),
+               std::string("mbid:foreign-recording"));
 
     RadioSession restored({}, {}, {}, {}, RadioSession::ContextMode::MovingContext,
                           30, 1'000'000'000);
-    restored.restoreConstraintState(fromQObj(state));
-    const QJsonObject restoredState = toQObj(restored.constraintState());
-    QCOMPARE(restoredState.value(QStringLiteral("confirmedContext")).toArray().size(), 1);
-    QCOMPARE(restoredState.value(QStringLiteral("confirmedContext")).toArray().first()
-                 .toObject().value(QStringLiteral("path")).toString(), foreign.path);
+    restored.restoreConstraintState(state);
+    const Json restoredState = restored.constraintState();
+    const Json restoredConfirmed = muzaiten::native::getArrayOrEmpty(restoredState, "confirmedContext");
+    NT_COMPARE(restoredConfirmed.size(), 1u);
+    NT_COMPARE(muzaiten::native::getString(restoredConfirmed[0], "path"), foreign.path);
 }
 
 void RadioTest::isEarlySkipUsesHalfDurationCappedAtFourMinutes()
 {
     // Half-duration rule for a short track (mirrors the ListenHistoryStore /
     // ListenTracker examples: a 4-minute track's threshold is 120 s).
-    QVERIFY(RadioSession::isEarlySkip(30000, 240000));
-    QVERIFY(!RadioSession::isEarlySkip(200000, 240000));
+    NT_VERIFY(RadioSession::isEarlySkip(30000, 240000));
+    NT_VERIFY(!RadioSession::isEarlySkip(200000, 240000));
 
     // The 4-minute cap kicks in for a long track (here ~16.7 min): half the
     // duration would be 500 s, but the threshold caps at 240 s.
-    QVERIFY(RadioSession::isEarlySkip(200000, 1000000));
-    QVERIFY(!RadioSession::isEarlySkip(250000, 1000000));
+    NT_VERIFY(RadioSession::isEarlySkip(200000, 1000000));
+    NT_VERIFY(!RadioSession::isEarlySkip(250000, 1000000));
 
     // Unknown duration (<= 0) falls back to the 4-minute cap outright.
-    QVERIFY(RadioSession::isEarlySkip(200000, 0));
-    QVERIFY(!RadioSession::isEarlySkip(250000, 0));
+    NT_VERIFY(RadioSession::isEarlySkip(200000, 0));
+    NT_VERIFY(!RadioSession::isEarlySkip(250000, 0));
 }
 
 void RadioTest::anchorlessSessionDriftsFromPlayedContext()
 {
     const auto buildPool = []() {
         return std::vector<TrackScorer::Candidate>{
-            makeCandidate(QStringLiteral("/feed"), QStringLiteral("feed"), {QStringLiteral("rock")}, 2000),
-            makeCandidate(QStringLiteral("/rock"), QStringLiteral("rock"), {QStringLiteral("rock")}, 2000),
+            makeCandidate(std::string("/feed"), std::string("feed"), {std::string("rock")}, 2000),
+            makeCandidate(std::string("/rock"), std::string("rock"), {std::string("rock")}, 2000),
         };
     };
     const std::unordered_map<std::string, double> genreIdf{{"rock", 2.0}};
@@ -3463,25 +3576,25 @@ void RadioTest::anchorlessSessionDriftsFromPlayedContext()
     std::mt19937_64 rngA(44u);
     RadioSession noContext(buildPool(), {}, genreIdf, 30, 1'000'000'000, &rngA);
     const std::vector<Track> before = noContext.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(before.size(), 1);
-    QVERIFY2(!(noContext.reasonFor(before.front().path).find("genre") != std::string::npos),
+    NT_COMPARE(before.size(), 1);
+    NT_VERIFY2(!(noContext.reasonFor(before.front().path).find("genre") != std::string::npos),
              "anchorless session had genre context before notePlayed");
 
     std::mt19937_64 rngB(44u);
     RadioSession drifted(buildPool(), {}, genreIdf, 30, 1'000'000'000, &rngB);
     drifted.notePlayed(resolvePathToTrack("/feed"));
     const std::vector<Track> after = drifted.nextTracks(1, {}, resolvePathToTrack);
-    QCOMPARE(after.size(), 1);
-    QCOMPARE(after.front().path, std::string("/rock"));
-    QVERIFY2((drifted.reasonFor(after.front().path).find("genre") != std::string::npos),
+    NT_COMPARE(after.size(), 1);
+    NT_COMPARE(after.front().path, std::string("/rock"));
+    NT_VERIFY2((drifted.reasonFor(after.front().path).find("genre") != std::string::npos),
              "anchorless session did not use notePlayed genre context");
 }
 
 void RadioTest::syntheticArtistSeedThrottlesSeedArtistAndIsNotPickable()
 {
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/same"), QStringLiteral("seed artist"), {QStringLiteral("rock")}, 2000, 100, true),
-        makeCandidate(QStringLiteral("/other"), QStringLiteral("other artist"), {QStringLiteral("rock")}, 2000, 60, true),
+        makeCandidate(std::string("/same"), std::string("seed artist"), {std::string("rock")}, 2000, 100, true),
+        makeCandidate(std::string("/other"), std::string("other artist"), {std::string("rock")}, 2000, 60, true),
     };
     TrackScorer::Candidate seed = ArtistRadio::syntheticSeedCandidate(
         "Seed Artist", {"rock"}, 2000);
@@ -3489,10 +3602,10 @@ void RadioTest::syntheticArtistSeedThrottlesSeedArtistAndIsNotPickable()
     RadioSession session(pool, {}, {{"rock", 2.0}}, seed, 30, 1'000'000'000, &rng);
 
     const std::vector<Track> picks = session.nextTracks(2, {}, resolvePathToTrack);
-    QCOMPARE(picks.size(), 1);
-    QCOMPARE(picks.front().path, std::string("/other"));
+    NT_COMPARE(picks.size(), 1);
+    NT_COMPARE(picks.front().path, std::string("/other"));
     for (const Track &pick : picks) {
-        QVERIFY(!pick.path.empty());
+        NT_VERIFY(!pick.path.empty());
     }
 }
 
@@ -3502,27 +3615,27 @@ void RadioTest::foreignNotePlayedEntersRollingConstraints()
                                                     "Manual Song");
     const std::string foreignAlbum = FoldKey::albumKey("Foreign", "Manual Album");
     const std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/manual-foreign"), QStringLiteral("foreign"),
-                      {QStringLiteral("rock")}, 2000, 100, true,
-                      QString::fromStdString(foreignAlbum), QString::fromStdString(foreignSongKey)),
-        makeCandidate(QStringLiteral("/same-artist"), QStringLiteral("foreign"),
-                      {QStringLiteral("rock")}, 2000, 100, true,
-                      QStringLiteral("same-artist\nalbum"), QStringLiteral("song:same-artist")),
-        makeCandidate(QStringLiteral("/same-song"), QStringLiteral("other"),
-                      {QStringLiteral("rock")}, 2000, 100, true,
-                      QStringLiteral("same-song\nalbum"), QString::fromStdString(foreignSongKey)),
-        makeCandidate(QStringLiteral("/same-album"), QStringLiteral("album-a"),
-                      {QStringLiteral("rock")}, 2000, 100, true,
-                      QString::fromStdString(foreignAlbum), QStringLiteral("song:album-a")),
-        makeCandidate(QStringLiteral("/same-album-2"), QStringLiteral("album-b"),
-                      {QStringLiteral("rock")}, 2000, 100, true,
-                      QString::fromStdString(foreignAlbum), QStringLiteral("song:album-b")),
-        makeCandidate(QStringLiteral("/same-album-3"), QStringLiteral("album-c"),
-                      {QStringLiteral("rock")}, 2000, 100, true,
-                      QString::fromStdString(foreignAlbum), QStringLiteral("song:album-c")),
-        makeCandidate(QStringLiteral("/rock-target"), QStringLiteral("target"),
-                      {QStringLiteral("rock")}, 2000, 100, true,
-                      QStringLiteral("target\nalbum"), QStringLiteral("song:target")),
+        makeCandidate(std::string("/manual-foreign"), std::string("foreign"),
+                      {std::string("rock")}, 2000, 100, true,
+                      foreignAlbum, foreignSongKey),
+        makeCandidate(std::string("/same-artist"), std::string("foreign"),
+                      {std::string("rock")}, 2000, 100, true,
+                      std::string("same-artist\nalbum"), std::string("song:same-artist")),
+        makeCandidate(std::string("/same-song"), std::string("other"),
+                      {std::string("rock")}, 2000, 100, true,
+                      std::string("same-song\nalbum"), foreignSongKey),
+        makeCandidate(std::string("/same-album"), std::string("album-a"),
+                      {std::string("rock")}, 2000, 100, true,
+                      foreignAlbum, std::string("song:album-a")),
+        makeCandidate(std::string("/same-album-2"), std::string("album-b"),
+                      {std::string("rock")}, 2000, 100, true,
+                      foreignAlbum, std::string("song:album-b")),
+        makeCandidate(std::string("/same-album-3"), std::string("album-c"),
+                      {std::string("rock")}, 2000, 100, true,
+                      foreignAlbum, std::string("song:album-c")),
+        makeCandidate(std::string("/rock-target"), std::string("target"),
+                      {std::string("rock")}, 2000, 100, true,
+                      std::string("target\nalbum"), std::string("song:target")),
     };
     const std::unordered_map<std::string, double> genreIdf{{"rock", 2.0}};
     RadioSession session(pool, {}, genreIdf, 30, 1'000'000'000);
@@ -3543,8 +3656,8 @@ void RadioTest::foreignNotePlayedEntersRollingConstraints()
         pickedPaths.insert(pick.path);
     }
 
-    QVERIFY(!pickedPaths.contains("/same-artist"));
-    QVERIFY(!pickedPaths.contains("/same-song"));
+    NT_VERIFY(!pickedPaths.contains("/same-artist"));
+    NT_VERIFY(!pickedPaths.contains("/same-song"));
     int sameAlbumPicks = 0;
     for (const std::string &path : {std::string("/same-album"), std::string("/same-album-2"),
                                    std::string("/same-album-3")}) {
@@ -3552,40 +3665,40 @@ void RadioTest::foreignNotePlayedEntersRollingConstraints()
             ++sameAlbumPicks;
         }
     }
-    QCOMPARE(sameAlbumPicks, 1);
-    QVERIFY(pickedPaths.contains("/rock-target"));
-    QVERIFY2((session.reasonFor("/rock-target").find("genre") != std::string::npos),
+    NT_COMPARE(sameAlbumPicks, 1);
+    NT_VERIFY(pickedPaths.contains("/rock-target"));
+    NT_VERIFY2((session.reasonFor("/rock-target").find("genre") != std::string::npos),
              "foreign notePlayed track did not enter the rolling genre context");
 }
 
 void RadioTest::constraintStateRoundTripPreservesSequencing()
 {
-    const QString usedSongKey = QStringLiteral("song:already-used");
-    const QString cappedAlbum = QStringLiteral("album:already-capped");
+    const std::string usedSongKey = std::string("song:already-used");
+    const std::string cappedAlbum = std::string("album:already-capped");
     std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/used-a"), QStringLiteral("used-a"), {}, 0, -1, false,
-                      QStringLiteral("album:used-a"), usedSongKey),
-        makeCandidate(QStringLiteral("/used-b"), QStringLiteral("used-b"), {}, 0, -1, false,
-                      QStringLiteral("album:used-b"), usedSongKey),
-        makeCandidate(QStringLiteral("/album-a"), QStringLiteral("album-a"), {}, 0, -1, false,
-                      cappedAlbum, QStringLiteral("song:album-a")),
-        makeCandidate(QStringLiteral("/album-b"), QStringLiteral("album-b"), {}, 0, -1, false,
-                      cappedAlbum, QStringLiteral("song:album-b")),
-        makeCandidate(QStringLiteral("/album-c"), QStringLiteral("album-c"), {}, 0, -1, false,
-                      cappedAlbum, QStringLiteral("song:album-c")),
-        makeCandidate(QStringLiteral("/recent-feed"), QStringLiteral("recent"), {}, 0, -1, false,
-                      QStringLiteral("album:recent-feed"), QStringLiteral("song:recent-feed")),
-        makeCandidate(QStringLiteral("/recent-c"), QStringLiteral("recent"), {}, 0, -1, false,
-                      QStringLiteral("album:recent-c"), QStringLiteral("song:recent-c")),
-        makeCandidate(QStringLiteral("/allowed"), QStringLiteral("allowed"), {}, 0, -1, false,
-                      QStringLiteral("album:allowed"), QStringLiteral("song:allowed")),
+        makeCandidate(std::string("/used-a"), std::string("used-a"), {}, 0, -1, false,
+                      std::string("album:used-a"), usedSongKey),
+        makeCandidate(std::string("/used-b"), std::string("used-b"), {}, 0, -1, false,
+                      std::string("album:used-b"), usedSongKey),
+        makeCandidate(std::string("/album-a"), std::string("album-a"), {}, 0, -1, false,
+                      cappedAlbum, std::string("song:album-a")),
+        makeCandidate(std::string("/album-b"), std::string("album-b"), {}, 0, -1, false,
+                      cappedAlbum, std::string("song:album-b")),
+        makeCandidate(std::string("/album-c"), std::string("album-c"), {}, 0, -1, false,
+                      cappedAlbum, std::string("song:album-c")),
+        makeCandidate(std::string("/recent-feed"), std::string("recent"), {}, 0, -1, false,
+                      std::string("album:recent-feed"), std::string("song:recent-feed")),
+        makeCandidate(std::string("/recent-c"), std::string("recent"), {}, 0, -1, false,
+                      std::string("album:recent-c"), std::string("song:recent-c")),
+        makeCandidate(std::string("/allowed"), std::string("allowed"), {}, 0, -1, false,
+                      std::string("album:allowed"), std::string("song:allowed")),
     };
 
     RadioSession original(pool, {}, {}, 30, 1'000'000'000);
-    original.notePlayed(playedTrack(QStringLiteral("/used-a"), QStringLiteral("Used A")));
-    original.notePlayed(playedTrack(QStringLiteral("/album-a"), QStringLiteral("Album A")));
-    original.notePlayed(playedTrack(QStringLiteral("/album-b"), QStringLiteral("Album B")));
-    original.notePlayed(playedTrack(QStringLiteral("/recent-feed"), QStringLiteral("Recent")));
+    original.notePlayed(playedTrack(std::string("/used-a"), std::string("Used A")));
+    original.notePlayed(playedTrack(std::string("/album-a"), std::string("Album A")));
+    original.notePlayed(playedTrack(std::string("/album-b"), std::string("Album B")));
+    original.notePlayed(playedTrack(std::string("/recent-feed"), std::string("Recent")));
 
     RadioSession restored(pool, {}, {}, 30, 1'000'000'000);
     restored.restoreConstraintState(original.constraintState());
@@ -3595,10 +3708,10 @@ void RadioTest::constraintStateRoundTripPreservesSequencing()
     for (const Track &track : picks) {
         pickedPaths.insert(track.path);
     }
-    QVERIFY(pickedPaths.contains("/allowed"));
-    QVERIFY(!pickedPaths.contains("/used-b"));
-    QVERIFY(!pickedPaths.contains("/album-c"));
-    QVERIFY(!pickedPaths.contains("/recent-c"));
+    NT_VERIFY(pickedPaths.contains("/allowed"));
+    NT_VERIFY(!pickedPaths.contains("/used-b"));
+    NT_VERIFY(!pickedPaths.contains("/album-c"));
+    NT_VERIFY(!pickedPaths.contains("/recent-c"));
 }
 
 void RadioTest::artistConstraintStateMetadataRoundTrips()
@@ -3606,52 +3719,53 @@ void RadioTest::artistConstraintStateMetadataRoundTrips()
     RadioSession session({}, {}, {}, ArtistRadio::syntheticSeedCandidate("The Artist", {"rock"}, 1999),
                          30, 1'000'000'000);
 
-    QJsonObject root = toQObj(session.constraintState());
-    root.insert(QStringLiteral("active"), true);
-    root.insert(QStringLiteral("kind"), QStringLiteral("artist"));
-    root.insert(QStringLiteral("artistName"), QStringLiteral("The Artist"));
-    root.insert(QStringLiteral("exploration"), 30);
+    Json root = session.constraintState();
+    root["active"] = true;
+    root["kind"] = "artist";
+    root["artistName"] = "The Artist";
+    root["exploration"] = 30;
 
-    const QJsonObject restored = QJsonDocument(root).object();
-    QCOMPARE(restored.value(QStringLiteral("kind")).toString(), QStringLiteral("artist"));
-    QCOMPARE(restored.value(QStringLiteral("artistName")).toString(), QStringLiteral("The Artist"));
-    QVERIFY(restored.value(QStringLiteral("seedPath")).toString().isEmpty());
+    const auto parsed = muzaiten::native::parseJsonObject(muzaiten::native::dumpJson(root));
+    NT_VERIFY(parsed.has_value());
+    NT_COMPARE(muzaiten::native::getString(*parsed, "kind"), std::string("artist"));
+    NT_COMPARE(muzaiten::native::getString(*parsed, "artistName"), std::string("The Artist"));
+    NT_VERIFY(muzaiten::native::getString(*parsed, "seedPath").empty());
 }
 
 // ---- Database + ListenHistoryStore -----------------------------------------
 
 namespace {
 
-Track makeDbTrack(const QTemporaryDir &dir, const QString &filename, const QStringList &genres,
-                  const QString &originalDate, const QString &recordingId = {},
-                  const QString &releaseGroupId = {},
-                  const QStringList &mediaTags = QStringList())
+Track makeDbTrack(const nt::TempDir &dir, const std::string &filename, const std::vector<std::string> &genres,
+                  const std::string &originalDate, const std::string &recordingId = {},
+                  const std::string &releaseGroupId = {},
+                  const std::vector<std::string> &mediaTags = std::vector<std::string>())
 {
     Track track;
-    track.path = dir.filePath(QStringLiteral("Artist/Album/%1").arg(filename)).toStdString();
-    track.parentDir = dir.filePath(QStringLiteral("Artist/Album")).toStdString();
-    track.filename = filename.toStdString();
-    track.title = filename.toStdString();
+    track.path = dir.filePathString("Artist/Album/" + filename);
+    track.parentDir = dir.filePathString("Artist/Album");
+    track.filename = filename;
+    track.title = filename;
     track.artistName = "Artist";
     track.albumArtistName = "Album Artist";
     track.albumTitle = "Album";
-    track.originalDate = originalDate.toStdString();
-    track.musicBrainz.recordingId = recordingId.toStdString();
-    track.musicBrainz.releaseGroupId = releaseGroupId.toStdString();
+    track.originalDate = originalDate;
+    track.musicBrainz.recordingId = recordingId;
+    track.musicBrainz.releaseGroupId = releaseGroupId;
     track.fileSize = 10;
     track.fileMtime = 20;
     // A scanned track always has a length; radio candidacy now depends on it.
     track.durationMs = 210'000;
-    if (!genres.empty() || !mediaTags.isEmpty()) {
+    if (!genres.empty() || !mediaTags.empty()) {
         MetadataBlob::FullMetadata meta;
         if (!genres.empty()) {
             std::vector<std::string> gs;
-            for (const QString &g : genres) gs.push_back(g.toStdString());
+            for (const std::string &g : genres) gs.push_back(g);
             meta.tags.emplace("GENRE", std::move(gs));
         }
-        if (!mediaTags.isEmpty()) {
+        if (!mediaTags.empty()) {
             std::vector<std::string> ms;
-            for (const QString &m : mediaTags) ms.push_back(m.toStdString());
+            for (const std::string &m : mediaTags) ms.push_back(m);
             meta.tags.emplace("MEDIA", std::move(ms));
         }
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
@@ -3662,8 +3776,8 @@ Track makeDbTrack(const QTemporaryDir &dir, const QString &filename, const QStri
 }
 
 struct FeatureNeighborRow {
-    qint64 contentGroupId = -1;
-    qint64 neighborGroupId = -1;
+    std::int64_t contentGroupId = -1;
+    std::int64_t neighborGroupId = -1;
     int rank = 0;
     double cosine = 0.0;
 };
@@ -3673,27 +3787,27 @@ struct FeatureScalarRow {
     double energy = -1.0;
 };
 
-bool execFeatureFixtureSql(muzaiten::native::SqliteDb &db, std::string_view sql, QString *error)
+bool execFeatureFixtureSql(muzaiten::native::SqliteDb &db, std::string_view sql, std::string *error)
 {
     if (auto res = db.exec(sql); res.has_value()) {
         return true;
     } else if (error != nullptr) {
-        *error = SqlUtil::fromUtf8(res.error()) + QStringLiteral(": ") + SqlUtil::fromUtf8(sql);
+        *error = res.error() + ": " + std::string(sql);
     }
     return false;
 }
 
-QString createRadioFeatureFixture(const QTemporaryDir &dir,
-                                  const std::unordered_map<std::string, std::int64_t> &contentGroups,
-                                  QString *error,
-                                  const QList<FeatureNeighborRow> &neighbors = {},
-                                  QHash<qint64, FeatureScalarRow> scalars = {})
+std::string createRadioFeatureFixture(const nt::TempDir &dir,
+                                      const std::unordered_map<std::string, std::int64_t> &contentGroups,
+                                      std::string *error,
+                                      const std::vector<FeatureNeighborRow> &neighbors = {},
+                                      std::unordered_map<std::int64_t, FeatureScalarRow> scalars = {})
 {
-    const QString path = dir.filePath(QStringLiteral("features.sqlite"));
-    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+    const std::string path = dir.filePathString("features.sqlite");
+    auto opened = muzaiten::native::SqliteDb::open(path);
     if (!opened) {
-        if (error != nullptr) *error = SqlUtil::fromUtf8(opened.error());
-        return QString();
+        if (error != nullptr) *error = opened.error();
+        return {};
     }
     auto &fixture = *opened;
 
@@ -3729,7 +3843,7 @@ QString createRadioFeatureFixture(const QTemporaryDir &dir,
                                      " extractor TEXT NOT NULL,"
                                      " version TEXT NOT NULL)",
                                      error);
-    if (!neighbors.isEmpty()) {
+    if (!neighbors.empty()) {
         ok = ok && execFeatureFixtureSql(fixture,
                                          "CREATE TABLE embeddings("
                                          " content_group_id INTEGER PRIMARY KEY,"
@@ -3749,20 +3863,20 @@ QString createRadioFeatureFixture(const QTemporaryDir &dir,
     }
     ok = ok && execFeatureFixtureSql(fixture, "INSERT INTO meta(key, value) VALUES('schema_version', '3')", error);
 
-    QSet<qint64> insertedGroups;
+    std::unordered_set<std::int64_t> insertedGroups;
     if (ok) {
         auto group = fixture.prepare("INSERT INTO content_groups(id) VALUES(?)");
         if (!group) {
-            if (error != nullptr) *error = SqlUtil::fromUtf8(group.error());
+            if (error != nullptr) *error = group.error();
             ok = false;
         } else {
             for (const auto &[k, v] : contentGroups) {
-                Q_UNUSED(k);
+                (void)k;
                 if (v < 0 || insertedGroups.contains(v)) continue;
                 group->resetAndClear();
                 group->bind(1, v);
                 if (auto res = group->exec(); !res) {
-                    if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+                    if (error != nullptr) *error = res.error();
                     ok = false;
                     break;
                 }
@@ -3776,19 +3890,19 @@ QString createRadioFeatureFixture(const QTemporaryDir &dir,
             "INSERT INTO files(path, mtime, size, duration_ms, decode_hash, chromaprint_fp, "
             "content_group_id, analyzed_at, status) VALUES(?, 1, 1, 1000, ?, ?, ?, 1000, 'ok')");
         if (!insert) {
-            if (error != nullptr) *error = SqlUtil::fromUtf8(insert.error());
+            if (error != nullptr) *error = insert.error();
             ok = false;
         } else {
-            const QByteArray fp = QByteArray::fromHex("01020304");
+            const std::array<std::uint8_t, 4> fp{0x01, 0x02, 0x03, 0x04};
             for (const auto &[k, v] : contentGroups) {
                 insert->resetAndClear();
-                SqlUtil::bindText(*insert, 1, k);
-                SqlUtil::bindText(*insert, 2, QStringLiteral("hash-%1").arg(v));
-                SqlUtil::bindBlob(*insert, 3, fp);
+                insert->bind(1, k);
+                insert->bind(2, std::string("hash-") + std::to_string(v));
+                insert->bindBlob(3, fp);
                 if (v >= 0) insert->bind(4, v);
                 else insert->bindNull(4);
                 if (auto res = insert->exec(); !res) {
-                    if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+                    if (error != nullptr) *error = res.error();
                     ok = false;
                     break;
                 }
@@ -3803,19 +3917,19 @@ QString createRadioFeatureFixture(const QTemporaryDir &dir,
             "zero_crossing_rate, onset_rate_hz, energy, extractor, version) "
             "VALUES(?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 'fixture', ?)");
         if (!insert) {
-            if (error != nullptr) *error = SqlUtil::fromUtf8(insert.error());
+            if (error != nullptr) *error = insert.error();
             ok = false;
         } else {
-            for (auto it = scalars.cbegin(); it != scalars.cend(); ++it) {
+            for (const auto &[gid, row] : scalars) {
                 insert->resetAndClear();
-                insert->bind(1, it.key());
-                if (it.value().tempoBpm > 0.0) insert->bind(2, it.value().tempoBpm);
+                insert->bind(1, gid);
+                if (row.tempoBpm > 0.0) insert->bind(2, row.tempoBpm);
                 else insert->bindNull(2);
-                if (it.value().energy >= 0.0) insert->bind(3, it.value().energy);
+                if (row.energy >= 0.0) insert->bind(3, row.energy);
                 else insert->bindNull(3);
                 insert->bind(4, std::string_view(Dsp::kDspVersion));
                 if (auto res = insert->exec(); !res) {
-                    if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+                    if (error != nullptr) *error = res.error();
                     ok = false;
                     break;
                 }
@@ -3823,12 +3937,12 @@ QString createRadioFeatureFixture(const QTemporaryDir &dir,
         }
     }
 
-    if (ok && !neighbors.isEmpty()) {
+    if (ok && !neighbors.empty()) {
         auto insert = fixture.prepare(
             "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine) "
             "VALUES(?, ?, ?, ?)");
         if (!insert) {
-            if (error != nullptr) *error = SqlUtil::fromUtf8(insert.error());
+            if (error != nullptr) *error = insert.error();
             ok = false;
         } else {
             for (const FeatureNeighborRow &neighbor : neighbors) {
@@ -3838,7 +3952,7 @@ QString createRadioFeatureFixture(const QTemporaryDir &dir,
                 insert->bind(3, neighbor.rank);
                 insert->bind(4, neighbor.cosine);
                 if (auto res = insert->exec(); !res) {
-                    if (error != nullptr) *error = SqlUtil::fromUtf8(res.error());
+                    if (error != nullptr) *error = res.error();
                     ok = false;
                     break;
                 }
@@ -3846,7 +3960,7 @@ QString createRadioFeatureFixture(const QTemporaryDir &dir,
         }
     }
 
-    return ok ? path : QString();
+    return ok ? path : std::string();
 }
 
 std::unordered_map<std::string, std::string> resolvedSongKeysFromFixture(Database &db, FeatureStore &features)
@@ -3855,9 +3969,9 @@ std::unordered_map<std::string, std::string> resolvedSongKeysFromFixture(Databas
     std::vector<std::string> paths;
     paths.reserve(rows.size());
     for (const auto &[path, artist, title, recordingMbid] : rows) {
-        Q_UNUSED(artist);
-        Q_UNUSED(title);
-        Q_UNUSED(recordingMbid);
+        (void)artist;
+        (void)title;
+        (void)recordingMbid;
         paths.push_back(path);
     }
 
@@ -3915,7 +4029,7 @@ std::vector<std::string> mediaTagsFromFixtureDb(Database &db, const std::string 
     std::vector<std::string> media;
     const MetadataBlob::FullMetadata metadata = db.fullMetadata(path);
     for (const auto &[key, values] : metadata.tags) {
-        if (QString::fromStdString(key).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
+        if (muzaiten::native::toLowerAscii(key) == "media") {
             for (const auto &v : values) media.push_back(v);
         }
     }
@@ -3972,176 +4086,176 @@ Track resolveBestFixtureCopy(Database &db, FeatureStore &features, const std::st
 
 void RadioTest::radioCandidatesJoinsGenresAndFallback()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("radio-cand-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("radio-cand-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-    const Track rockPop = makeDbTrack(dir, QStringLiteral("01.flac"),
+    const Track rockPop = makeDbTrack(dir, std::string("01.flac"),
                                       {"Rock", "Pop"},
-                                      QStringLiteral("2004-05-06"), QStringLiteral("recording-1"),
-                                      QStringLiteral("release-group-1"));
-    const Track jazz = makeDbTrack(dir, QStringLiteral("02.flac"), {QStringLiteral("Jazz")},
-                                   QStringLiteral("1999"));
-    const Track noGenre = makeDbTrack(dir, QStringLiteral("03.flac"), {}, QStringLiteral("2010-01-01"));
-    QVERIFY2(db.upsertTrack(rockPop), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(jazz), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(noGenre), db.lastError().c_str());
-    QVERIFY(db.setUserTrackRating(rockPop.path, 80));
+                                      std::string("2004-05-06"), std::string("recording-1"),
+                                      std::string("release-group-1"));
+    const Track jazz = makeDbTrack(dir, std::string("02.flac"), {std::string("Jazz")},
+                                   std::string("1999"));
+    const Track noGenre = makeDbTrack(dir, std::string("03.flac"), {}, std::string("2010-01-01"));
+    NT_VERIFY2(db.upsertTrack(rockPop), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(jazz), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(noGenre), db.lastError().c_str());
+    NT_VERIFY(db.setUserTrackRating(rockPop.path, 80));
 
     const std::vector<RadioCandidateRow> rockRows =
         db.radioCandidates({GenreTags::folded("Rock")});
-    QCOMPARE(rockRows.size(), std::size_t(1));
-    QCOMPARE(rockRows.front().path, rockPop.path);
-    QCOMPARE(rockRows.front().title, rockPop.title);
-    QCOMPARE(rockRows.front().mbRecordingId, std::string("recording-1"));
-    QCOMPARE(rockRows.front().releaseGroupId, std::string("release-group-1"));
-    QCOMPARE(rockRows.front().year, 2004);
-    QVERIFY(rockRows.front().hasUserRating);
-    QCOMPARE(rockRows.front().effectiveRating0To100, 80);
+    NT_COMPARE(rockRows.size(), std::size_t(1));
+    NT_COMPARE(rockRows.front().path, rockPop.path);
+    NT_COMPARE(rockRows.front().title, rockPop.title);
+    NT_COMPARE(rockRows.front().mbRecordingId, std::string("recording-1"));
+    NT_COMPARE(rockRows.front().releaseGroupId, std::string("release-group-1"));
+    NT_COMPARE(rockRows.front().year, 2004);
+    NT_VERIFY(rockRows.front().hasUserRating);
+    NT_COMPARE(rockRows.front().effectiveRating0To100, 80);
     // The row carries the track's FULL folded genre set, not just the match.
-    QVERIFY(vecContains(rockRows.front().genresFolded, GenreTags::folded("Rock")));
-    QVERIFY(vecContains(rockRows.front().genresFolded, GenreTags::folded("Pop")));
+    NT_VERIFY(vecContains(rockRows.front().genresFolded, GenreTags::folded("Rock")));
+    NT_VERIFY(vecContains(rockRows.front().genresFolded, GenreTags::folded("Pop")));
 
     // A genre nobody has returns nothing.
-    QVERIFY(db.radioCandidates({GenreTags::folded("Techno")}).empty());
+    NT_VERIFY(db.radioCandidates({GenreTags::folded("Techno")}).empty());
 
     // Fallback samples every scanned track regardless of genre.
     const std::vector<RadioCandidateRow> fallback = db.radioFallbackCandidates();
-    QCOMPARE(fallback.size(), 3);
+    NT_COMPARE(fallback.size(), 3);
 }
 
 void RadioTest::unplayableTracksAreNeverRadioCandidates()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("radio-unplayable-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("radio-unplayable-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-    const Track good = makeDbTrack(dir, QStringLiteral("01.flac"), {QStringLiteral("Rock")},
-                                   QStringLiteral("2004"));
+    const Track good = makeDbTrack(dir, std::string("01.flac"), {std::string("Rock")},
+                                   std::string("2004"));
 
     // TagLib could not open it: the row exists and is visible, but nothing
     // should offer it up to be played.
-    Track broken = makeDbTrack(dir, QStringLiteral("02.flac"), {QStringLiteral("Rock")},
-                               QStringLiteral("2004"));
+    Track broken = makeDbTrack(dir, std::string("02.flac"), {std::string("Rock")},
+                               std::string("2004"));
     broken.scanError = "TagLib could not open file";
 
     // Audio whose length TagLib could not work out, which is what a valid FLAC
     // stream in an Ogg container looks like. It is playable and must be kept:
     // an unknown length is not evidence of anything.
-    Track lengthless = makeDbTrack(dir, QStringLiteral("03.flac"), {QStringLiteral("Rock")},
-                                   QStringLiteral("2004"));
+    Track lengthless = makeDbTrack(dir, std::string("03.flac"), {std::string("Rock")},
+                                   std::string("2004"));
     lengthless.durationMs = 0;
 
-    QVERIFY2(db.upsertTrack(good), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(broken), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(lengthless), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(good), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(broken), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(lengthless), db.lastError().c_str());
 
     const auto paths = [](const std::vector<RadioCandidateRow> &rows) {
-        QStringList out;
+        std::vector<std::string> out;
         for (const RadioCandidateRow &row : rows) {
-            out.push_back(QString::fromStdString(row.path));
+            out.push_back(row.path);
         }
-        out.sort();
+        std::sort(out.begin(), out.end());
         return out;
     };
-    QStringList kept{QString::fromStdString(good.path), QString::fromStdString(lengthless.path)};
-    kept.sort();
+    std::vector<std::string> kept{good.path, lengthless.path};
+    std::sort(kept.begin(), kept.end());
 
-    QCOMPARE(paths(db.radioCandidates({GenreTags::folded("Rock")})), kept);
-    QCOMPARE(paths(db.radioFallbackCandidates()), kept);
+    NT_COMPARE(paths(db.radioCandidates({GenreTags::folded("Rock")})), kept);
+    NT_COMPARE(paths(db.radioFallbackCandidates()), kept);
 
     // Neighbour augmentation resolves specific paths and must apply the same
     // rule, or an unplayable copy re-enters through that door.
-    QCOMPARE(paths(db.radioCandidatesForPaths({good.path, broken.path, lengthless.path})), kept);
+    NT_COMPARE(paths(db.radioCandidatesForPaths({good.path, broken.path, lengthless.path})), kept);
 
     // Library shuffle is automatic selection too: the user did not ask for that
     // particular track, so handing them one that cannot play is the same defect
     // arriving by another door. Playing it deliberately from the library still
     // works; only the automatic pickers refuse it.
-    QStringList shuffledPaths;
+    std::vector<std::string> shuffledPaths;
     for (const Track &track : db.randomTracks(10)) {
-        shuffledPaths.push_back(QString::fromStdString(track.path));
+        shuffledPaths.push_back(track.path);
     }
-    shuffledPaths.sort();
-    QCOMPARE(shuffledPaths, kept);
+    std::sort(shuffledPaths.begin(), shuffledPaths.end());
+    NT_COMPARE(shuffledPaths, kept);
 }
 
 void RadioTest::neighborCandidateRowsAugmentTagPoorPoolAndRespectFlags()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("radio-neighbor-pool-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("radio-neighbor-pool-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-    const Track seed = makeDbTrack(dir, QStringLiteral("seed.flac"), {QStringLiteral("Rock")},
-                                   QStringLiteral("2004"));
-    const Track sameGenre = makeDbTrack(dir, QStringLiteral("same.flac"), {QStringLiteral("Rock")},
-                                        QStringLiteral("2005"));
-    const Track tagPoorNeighbor = makeDbTrack(dir, QStringLiteral("neighbor.flac"), {},
-                                              QStringLiteral("2006"));
-    QVERIFY2(db.upsertTrack(seed), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(sameGenre), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(tagPoorNeighbor), db.lastError().c_str());
+    const Track seed = makeDbTrack(dir, std::string("seed.flac"), {std::string("Rock")},
+                                   std::string("2004"));
+    const Track sameGenre = makeDbTrack(dir, std::string("same.flac"), {std::string("Rock")},
+                                        std::string("2005"));
+    const Track tagPoorNeighbor = makeDbTrack(dir, std::string("neighbor.flac"), {},
+                                              std::string("2006"));
+    NT_VERIFY2(db.upsertTrack(seed), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(sameGenre), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(tagPoorNeighbor), db.lastError().c_str());
 
-    QString featureError;
-    const QString featuresPath = createRadioFeatureFixture(dir, {
+    std::string featureError;
+    const std::string featuresPath = createRadioFeatureFixture(dir, {
                                                                {seed.path, 100},
                                                                {sameGenre.path, 101},
                                                                {tagPoorNeighbor.path, 200},
                                                            },
                                                            &featureError,
                                                            {{100, 200, 1, 0.95}});
-    QVERIFY2(!featuresPath.isEmpty(), qPrintable(featureError));
-    FeatureStore features(featuresPath.toStdString());
-    QVERIFY(features.isOpen());
+    NT_VERIFY2(!featuresPath.empty(), featureError);
+    FeatureStore features(featuresPath);
+    NT_VERIFY(features.isOpen());
 
     const std::unordered_map<std::string, std::string> resolvedSongKeys = resolvedSongKeysFromFixture(db, features);
     std::vector<TrackScorer::Candidate> pool;
     for (const RadioCandidateRow &row : db.radioCandidates({GenreTags::folded("Rock")})) {
         pool.push_back(candidateFromFixtureRow(row, resolvedSongKeys));
     }
-    QVERIFY(containsCandidatePath(pool, seed.path));
-    QVERIFY(containsCandidatePath(pool, sameGenre.path));
-    QVERIFY(!containsCandidatePath(pool, tagPoorNeighbor.path));
+    NT_VERIFY(containsCandidatePath(pool, seed.path));
+    NT_VERIFY(containsCandidatePath(pool, sameGenre.path));
+    NT_VERIFY(!containsCandidatePath(pool, tagPoorNeighbor.path));
 
     std::vector<std::string> neighborPaths;
     const std::int64_t seedGroup = features.contentGroupForPath(seed.path);
     const std::vector<std::pair<std::int64_t, double>> neighbors = features.neighborsOfGroup(seedGroup, 200);
-    QCOMPARE(neighbors.size(), std::size_t(1));
+    NT_COMPARE(neighbors.size(), std::size_t(1));
     const std::vector<std::string> groupPaths = features.pathsInGroup(neighbors.front().first);
-    QCOMPARE(groupPaths.size(), std::size_t(1));
+    NT_COMPARE(groupPaths.size(), std::size_t(1));
     neighborPaths.push_back(groupPaths.front());
 
     for (const RadioCandidateRow &row : db.radioCandidatesForPaths(neighborPaths)) {
         pool.push_back(candidateFromFixtureRow(row, resolvedSongKeys));
     }
-    QVERIFY(containsCandidatePath(pool, tagPoorNeighbor.path));
+    NT_VERIFY(containsCandidatePath(pool, tagPoorNeighbor.path));
 
-    QVERIFY2(db.setTrackFlag(tagPoorNeighbor.path, Database::TrackFlag::NeverRadio, true),
+    NT_VERIFY2(db.setTrackFlag(tagPoorNeighbor.path, Database::TrackFlag::NeverRadio, true),
              db.lastError().c_str());
     const std::vector<TrackScorer::Candidate> filtered = RadioFilters::excludeFlaggedCandidates(
         pool, db.flaggedPaths(Database::TrackFlag::NeverRadio));
-    QVERIFY(!containsCandidatePath(filtered, tagPoorNeighbor.path));
+    NT_VERIFY(!containsCandidatePath(filtered, tagPoorNeighbor.path));
 }
 
 void RadioTest::featureStoreV3ScalarsFeedTempoEnergyScoring()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("radio-v3-scalars-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("radio-v3-scalars-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-    const Track seed = makeDbTrack(dir, QStringLiteral("seed.flac"), {QStringLiteral("Rock")},
-                                   QStringLiteral("2004"));
-    const Track candidateTrack = makeDbTrack(dir, QStringLiteral("candidate.flac"), {QStringLiteral("Rock")},
-                                             QStringLiteral("2004"));
-    QVERIFY2(db.upsertTrack(seed), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(candidateTrack), db.lastError().c_str());
+    const Track seed = makeDbTrack(dir, std::string("seed.flac"), {std::string("Rock")},
+                                   std::string("2004"));
+    const Track candidateTrack = makeDbTrack(dir, std::string("candidate.flac"), {std::string("Rock")},
+                                             std::string("2004"));
+    NT_VERIFY2(db.upsertTrack(seed), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(candidateTrack), db.lastError().c_str());
 
-    QString featureError;
-    const QString featuresPath = createRadioFeatureFixture(dir, {
+    std::string featureError;
+    const std::string featuresPath = createRadioFeatureFixture(dir, {
                                                                {seed.path, 10},
                                                                {candidateTrack.path, 11},
                                                            },
@@ -4151,17 +4265,17 @@ void RadioTest::featureStoreV3ScalarsFeedTempoEnergyScoring()
                                                                {10, {120.0, 0.6}},
                                                                {11, {120.0, 0.6}},
                                                            });
-    QVERIFY2(!featuresPath.isEmpty(), qPrintable(featureError));
-    FeatureStore features(featuresPath.toStdString());
-    QVERIFY(features.isOpen());
-    QCOMPARE(features.schemaVersion(), 3);
+    NT_VERIFY2(!featuresPath.empty(), featureError);
+    FeatureStore features(featuresPath);
+    NT_VERIFY(features.isOpen());
+    NT_COMPARE(features.schemaVersion(), 3);
 
     const std::unordered_map<std::string, std::int64_t> groups = features.contentGroupsForPaths({seed.path, candidateTrack.path});
     const std::unordered_map<std::int64_t, FeatureStore::Scalars> scalars = features.scalarsForGroups({10, 11});
 
     TrackScorer::Candidate candidate = makeCandidate(candidateTrack.path,
-                                                     QString::fromStdString(FoldKey::fold(candidateTrack.artistName)),
-                                                     {QString::fromStdString(GenreTags::folded("Rock"))},
+                                                     FoldKey::fold(candidateTrack.artistName),
+                                                     {GenreTags::folded("Rock")},
                                                      2004);
     candidate.contentGroupId = mapVal<std::string, std::int64_t>(groups, candidateTrack.path, -1);
     candidate.tempoBpm = mapVal(scalars, candidate.contentGroupId).tempoBpm;
@@ -4175,197 +4289,197 @@ void RadioTest::featureStoreV3ScalarsFeedTempoEnergyScoring()
     context.contextEnergy = mapVal(scalars, mapVal<std::string, std::int64_t>(groups, seed.path, -1)).energy;
 
     const TrackScorer::Scored scored = TrackScorer::score(candidate, {}, context);
-    QVERIFY(qFuzzyCompare(componentValue(scored, QStringLiteral("tempo")), 0.4));
-    QVERIFY(qFuzzyCompare(componentValue(scored, QStringLiteral("energy")), 0.6));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("tempo")), 0.4));
+    NT_VERIFY(nt::fuzzyCompare(componentValue(scored, std::string("energy")), 0.6));
 }
 
 void RadioTest::genreAliasesExpandCandidatesAndMergeCounts()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("genre-alias-radio-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("genre-alias-radio-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-    const Track canonical = makeDbTrack(dir, QStringLiteral("01.flac"), {QStringLiteral("Classical")},
-                                        QStringLiteral("2004-05-06"));
-    const Track portuguese = makeDbTrack(dir, QStringLiteral("02.flac"), {QString::fromUtf8("Clássica")},
-                                         QStringLiteral("1999"));
-    QVERIFY2(db.upsertTrack(canonical), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(portuguese), db.lastError().c_str());
+    const Track canonical = makeDbTrack(dir, std::string("01.flac"), {std::string("Classical")},
+                                        std::string("2004-05-06"));
+    const Track portuguese = makeDbTrack(dir, std::string("02.flac"), {std::string("Clássica")},
+                                         std::string("1999"));
+    NT_VERIFY2(db.upsertTrack(canonical), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(portuguese), db.lastError().c_str());
 
     const std::vector<RadioCandidateRow> rows = db.radioCandidates({"classical"});
-    QCOMPARE(rows.size(), std::size_t(2));
-    QVERIFY(containsCandidatePath(std::vector<TrackScorer::Candidate>{
-                                      makeCandidate(rows.at(0).path, QStringLiteral("artist"), {}),
-                                      makeCandidate(rows.at(1).path, QStringLiteral("artist"), {}),
+    NT_COMPARE(rows.size(), std::size_t(2));
+    NT_VERIFY(containsCandidatePath(std::vector<TrackScorer::Candidate>{
+                                      makeCandidate(rows.at(0).path, std::string("artist"), {}),
+                                      makeCandidate(rows.at(1).path, std::string("artist"), {}),
                                   },
                                   portuguese.path));
 
     int taggedTrackTotal = 0;
     const std::unordered_map<std::string, int> rawCounts = db.genreTrackCounts(&taggedTrackTotal);
     const std::unordered_map<std::string, std::string> aliases = db.genreAliases();
-    QHash<QString, int> canonicalCounts;
+    std::unordered_map<std::string, int> canonicalCounts;
     for (const auto &[k, v] : rawCounts) {
-        canonicalCounts[QString::fromStdString(GenreTags::canonical(k, aliases))] += v;
+        canonicalCounts[GenreTags::canonical(k, aliases)] += v;
     }
-    QCOMPARE(canonicalCounts.value(QStringLiteral("classical")), 2);
-    QCOMPARE(taggedTrackTotal, 2);
+    NT_COMPARE(mapVal(canonicalCounts, std::string("classical")), 2);
+    NT_COMPARE(taggedTrackTotal, 2);
 }
 
 void RadioTest::radioWeightProfilesRoundTrip()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("radio-weight-profiles-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("radio-weight-profiles-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
     TrackScorer::Weights weights = TrackScorer::defaultWeights();
     weights.genreWeight = 2.25;
     weights.ratingWeight = 0.75;
     const std::string balanced = TrackScorer::weightsToJson(weights);
-    QVERIFY2(db.saveRadioWeightProfile("balanced", balanced), db.lastError().c_str());
-    QCOMPARE(db.radioWeightProfile("balanced"), balanced);
+    NT_VERIFY2(db.saveRadioWeightProfile("balanced", balanced), db.lastError().c_str());
+    NT_COMPARE(db.radioWeightProfile("balanced"), balanced);
 
     weights.genreWeight = 1.0;
     weights.noveltyWeight = 1.4;
     const std::string exploratory = TrackScorer::weightsToJson(weights);
-    QVERIFY2(db.saveRadioWeightProfile("explore", exploratory), db.lastError().c_str());
+    NT_VERIFY2(db.saveRadioWeightProfile("explore", exploratory), db.lastError().c_str());
 
     std::vector<Database::RadioWeightProfile> profiles = db.radioWeightProfiles();
-    QCOMPARE(profiles.size(), std::size_t(2));
-    QCOMPARE(profiles.at(0).name, std::string("balanced"));
-    QCOMPARE(profiles.at(0).weightsJson, balanced);
-    QVERIFY(!profiles.at(0).updatedAt.empty());
-    QCOMPARE(profiles.at(1).name, std::string("explore"));
+    NT_COMPARE(profiles.size(), std::size_t(2));
+    NT_COMPARE(profiles.at(0).name, std::string("balanced"));
+    NT_COMPARE(profiles.at(0).weightsJson, balanced);
+    NT_VERIFY(!profiles.at(0).updatedAt.empty());
+    NT_COMPARE(profiles.at(1).name, std::string("explore"));
 
     weights.ratingWeight = 1.1;
     const std::string updated = TrackScorer::weightsToJson(weights);
-    QVERIFY2(db.saveRadioWeightProfile("balanced", updated), db.lastError().c_str());
-    QCOMPARE(db.radioWeightProfile("balanced"), updated);
-    QCOMPARE(db.radioWeightProfiles().size(), std::size_t(2));
+    NT_VERIFY2(db.saveRadioWeightProfile("balanced", updated), db.lastError().c_str());
+    NT_COMPARE(db.radioWeightProfile("balanced"), updated);
+    NT_COMPARE(db.radioWeightProfiles().size(), std::size_t(2));
 
-    QVERIFY2(db.removeRadioWeightProfile("explore"), db.lastError().c_str());
-    QVERIFY(db.radioWeightProfile("explore").empty());
+    NT_VERIFY2(db.removeRadioWeightProfile("explore"), db.lastError().c_str());
+    NT_VERIFY(db.radioWeightProfile("explore").empty());
     profiles = db.radioWeightProfiles();
-    QCOMPARE(profiles.size(), std::size_t(1));
-    QCOMPARE(profiles.front().name, std::string("balanced"));
+    NT_COMPARE(profiles.size(), std::size_t(1));
+    NT_COMPARE(profiles.front().name, std::string("balanced"));
 }
 
 void RadioTest::ignoredRadioGenresRoundTripAndSuppressCandidateJoins()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("radio-ignored-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("radio-ignored-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-    const Track rock = makeDbTrack(dir, QStringLiteral("01.flac"), {QStringLiteral("Rock")},
-                                   QStringLiteral("2004-05-06"));
-    const Track metal = makeDbTrack(dir, QStringLiteral("02.flac"), {QStringLiteral("Metal")},
-                                    QStringLiteral("2005"));
-    QVERIFY2(db.upsertTrack(rock), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(metal), db.lastError().c_str());
+    const Track rock = makeDbTrack(dir, std::string("01.flac"), {std::string("Rock")},
+                                   std::string("2004-05-06"));
+    const Track metal = makeDbTrack(dir, std::string("02.flac"), {std::string("Metal")},
+                                    std::string("2005"));
+    NT_VERIFY2(db.upsertTrack(rock), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(metal), db.lastError().c_str());
 
     const std::string rockFolded = GenreTags::folded("Rock");
-    QCOMPARE(db.radioCandidates({rockFolded}).size(), std::size_t(1));
+    NT_COMPARE(db.radioCandidates({rockFolded}).size(), std::size_t(1));
 
-    QVERIFY2(db.setRadioGenreIgnored(rockFolded, true), db.lastError().c_str());
-    QVERIFY(db.ignoredRadioGenres().contains(rockFolded));
-    QVERIFY(db.radioCandidates({rockFolded}).empty());
-    QCOMPARE(db.radioCandidates({GenreTags::folded("Metal")}).size(), std::size_t(1));
+    NT_VERIFY2(db.setRadioGenreIgnored(rockFolded, true), db.lastError().c_str());
+    NT_VERIFY(db.ignoredRadioGenres().contains(rockFolded));
+    NT_VERIFY(db.radioCandidates({rockFolded}).empty());
+    NT_COMPARE(db.radioCandidates({GenreTags::folded("Metal")}).size(), std::size_t(1));
 
-    QVERIFY2(db.setRadioGenreIgnored(rockFolded, false), db.lastError().c_str());
-    QVERIFY(!db.ignoredRadioGenres().contains(rockFolded));
-    QCOMPARE(db.radioCandidates({rockFolded}).size(), std::size_t(1));
+    NT_VERIFY2(db.setRadioGenreIgnored(rockFolded, false), db.lastError().c_str());
+    NT_VERIFY(!db.ignoredRadioGenres().contains(rockFolded));
+    NT_COMPARE(db.radioCandidates({rockFolded}).size(), std::size_t(1));
 }
 
 void RadioTest::ignoredRadioGenresCanonicalizeAliasesAndPreserveVisibility()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("radio-ignored-alias-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("radio-ignored-alias-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-    const Track aliasOnly = makeDbTrack(dir, QStringLiteral("01.flac"), {QStringLiteral("Alt Rock")},
-                                        QStringLiteral("2004-05-06"));
-    const Track mixed = makeDbTrack(dir, QStringLiteral("02.flac"),
+    const Track aliasOnly = makeDbTrack(dir, std::string("01.flac"), {std::string("Alt Rock")},
+                                        std::string("2004-05-06"));
+    const Track mixed = makeDbTrack(dir, std::string("02.flac"),
                                     {"Alt Rock", "Metal"},
-                                    QStringLiteral("2005"));
-    QVERIFY2(db.upsertTrack(aliasOnly), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(mixed), db.lastError().c_str());
-    QVERIFY2(db.setGenreAlias("Alt Rock", "Rock"), db.lastError().c_str());
+                                    std::string("2005"));
+    NT_VERIFY2(db.upsertTrack(aliasOnly), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(mixed), db.lastError().c_str());
+    NT_VERIFY2(db.setGenreAlias("Alt Rock", "Rock"), db.lastError().c_str());
 
     const std::unordered_map<std::string, std::string> aliases = db.genreAliases();
     const std::string canonical = GenreTags::canonical(GenreTags::folded("Alt Rock"), aliases);
-    QCOMPARE(canonical, std::string("rock"));
-    QVERIFY2(db.setRadioGenreIgnored(canonical, true), db.lastError().c_str());
+    NT_COMPARE(canonical, std::string("rock"));
+    NT_VERIFY2(db.setRadioGenreIgnored(canonical, true), db.lastError().c_str());
 
-    QVERIFY(db.radioCandidates({GenreTags::folded("Alt Rock")}).empty());
+    NT_VERIFY(db.radioCandidates({GenreTags::folded("Alt Rock")}).empty());
     const std::vector<RadioCandidateRow> metalRows = db.radioCandidates({GenreTags::folded("Metal")});
-    QCOMPARE(metalRows.size(), std::size_t(1));
-    QCOMPARE(metalRows.front().path, mixed.path);
-    QVERIFY(vecContains(metalRows.front().genresFolded, GenreTags::folded("Alt Rock")));
-    QVERIFY(vecContains(metalRows.front().genresFolded, GenreTags::folded("Metal")));
+    NT_COMPARE(metalRows.size(), std::size_t(1));
+    NT_COMPARE(metalRows.front().path, mixed.path);
+    NT_VERIFY(vecContains(metalRows.front().genresFolded, GenreTags::folded("Alt Rock")));
+    NT_VERIFY(vecContains(metalRows.front().genresFolded, GenreTags::folded("Metal")));
 
-    QCOMPARE(db.genresForTrack(aliasOnly.path), std::vector<std::string>{"Alt Rock"});
+    NT_COMPARE(db.genresForTrack(aliasOnly.path), std::vector<std::string>{"Alt Rock"});
 }
 
 void RadioTest::genreTrackCountsAggregatesAcrossLibrary()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("genre-counts-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("genre-counts-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
     // rock+pop, jazz, and a genre-less track: df(rock)=1, df(pop)=1, df(jazz)=1,
     // taggedTrackTotal=2 (the genre-less track does not count).
-    const Track rockPop = makeDbTrack(dir, QStringLiteral("01.flac"),
+    const Track rockPop = makeDbTrack(dir, std::string("01.flac"),
                                       {"Rock", "Pop"},
-                                      QStringLiteral("2004-05-06"));
-    const Track jazz = makeDbTrack(dir, QStringLiteral("02.flac"), {QStringLiteral("Jazz")},
-                                   QStringLiteral("1999"));
-    const Track noGenre = makeDbTrack(dir, QStringLiteral("03.flac"), {}, QStringLiteral("2010-01-01"));
-    QVERIFY2(db.upsertTrack(rockPop), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(jazz), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(noGenre), db.lastError().c_str());
+                                      std::string("2004-05-06"));
+    const Track jazz = makeDbTrack(dir, std::string("02.flac"), {std::string("Jazz")},
+                                   std::string("1999"));
+    const Track noGenre = makeDbTrack(dir, std::string("03.flac"), {}, std::string("2010-01-01"));
+    NT_VERIFY2(db.upsertTrack(rockPop), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(jazz), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(noGenre), db.lastError().c_str());
 
     int taggedTrackTotal = 0;
     const std::unordered_map<std::string, int> counts = db.genreTrackCounts(&taggedTrackTotal);
-    QCOMPARE(mapVal(counts, GenreTags::folded("Rock")), 1);
-    QCOMPARE(mapVal(counts, GenreTags::folded("Pop")), 1);
-    QCOMPARE(mapVal(counts, GenreTags::folded("Jazz")), 1);
-    QCOMPARE(taggedTrackTotal, 2);
+    NT_COMPARE(mapVal(counts, GenreTags::folded("Rock")), 1);
+    NT_COMPARE(mapVal(counts, GenreTags::folded("Pop")), 1);
+    NT_COMPARE(mapVal(counts, GenreTags::folded("Jazz")), 1);
+    NT_COMPARE(taggedTrackTotal, 2);
 }
 
 void RadioTest::artistSeedGenresAggregateFrequencyAliasesIgnoresAndCap()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("artist-seed-genres-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("artist-seed-genres-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
     std::vector<Track> tracks{
-        makeDbTrack(dir, QStringLiteral("01.flac"), {"Alt Rock", "Metal"},
-                    QStringLiteral("2000")),
-        makeDbTrack(dir, QStringLiteral("02.flac"), {"Rock", "Metal"},
-                    QStringLiteral("2001")),
-        makeDbTrack(dir, QStringLiteral("03.flac"), {"Alt Rock", "Jazz"},
-                    QStringLiteral("2002")),
-        makeDbTrack(dir, QStringLiteral("04.flac"), {QStringLiteral("Pop")}, QStringLiteral("2003")),
-        makeDbTrack(dir, QStringLiteral("05.flac"), {QStringLiteral("Classical")}, QStringLiteral("2004")),
-        makeDbTrack(dir, QStringLiteral("06.flac"), {QStringLiteral("Electronic")}, QStringLiteral("2005")),
-        makeDbTrack(dir, QStringLiteral("07.flac"), {QStringLiteral("Other")}, QStringLiteral("2006")),
+        makeDbTrack(dir, std::string("01.flac"), {"Alt Rock", "Metal"},
+                    std::string("2000")),
+        makeDbTrack(dir, std::string("02.flac"), {"Rock", "Metal"},
+                    std::string("2001")),
+        makeDbTrack(dir, std::string("03.flac"), {"Alt Rock", "Jazz"},
+                    std::string("2002")),
+        makeDbTrack(dir, std::string("04.flac"), {std::string("Pop")}, std::string("2003")),
+        makeDbTrack(dir, std::string("05.flac"), {std::string("Classical")}, std::string("2004")),
+        makeDbTrack(dir, std::string("06.flac"), {std::string("Electronic")}, std::string("2005")),
+        makeDbTrack(dir, std::string("07.flac"), {std::string("Other")}, std::string("2006")),
     };
     for (Track &track : tracks) {
         track.albumArtistName = "Artist Radio";
-        QVERIFY2(db.upsertTrack(track), db.lastError().c_str());
+        NT_VERIFY2(db.upsertTrack(track), db.lastError().c_str());
     }
-    QVERIFY2(db.setGenreAlias("Alt Rock", "Rock"), db.lastError().c_str());
-    QVERIFY2(db.setRadioGenreIgnored(GenreTags::folded("Pop"), true), db.lastError().c_str());
+    NT_VERIFY2(db.setGenreAlias("Alt Rock", "Rock"), db.lastError().c_str());
+    NT_VERIFY2(db.setRadioGenreIgnored(GenreTags::folded("Pop"), true), db.lastError().c_str());
 
     const std::vector<std::string> seedGenres = ArtistRadio::aggregateSeedGenres(
         db.genreCountsForArtist("Artist Radio"), db.genreAliases(), db.ignoredRadioGenres());
 
-    QCOMPARE(seedGenres, std::vector<std::string>({"rock", "metal", "classical", "electronic"}));
+    NT_COMPARE(seedGenres, std::vector<std::string>({"rock", "metal", "classical", "electronic"}));
 }
 
 void RadioTest::artistMedianYearIgnoresUnknowns()
@@ -4375,17 +4489,17 @@ void RadioTest::artistMedianYearIgnoresUnknowns()
     odd[1].date = "1999";
     odd[2].originalDate = "2010";
     odd[3].date = "unknown";
-    QCOMPARE(ArtistRadio::medianTrackYear(odd), 2001);
+    NT_COMPARE(ArtistRadio::medianTrackYear(odd), 2001);
 
     std::vector<Track> even(3);
     even[0].date = "1990";
     even[1].originalDate = "2000-05-06";
     even[2].date = "not-a-year";
-    QCOMPARE(ArtistRadio::medianTrackYear(even), 1995);
+    NT_COMPARE(ArtistRadio::medianTrackYear(even), 1995);
 
     std::vector<Track> unknownOnly(1);
     unknownOnly[0].date = "xxxx";
-    QCOMPARE(ArtistRadio::medianTrackYear(unknownOnly), 0);
+    NT_COMPARE(ArtistRadio::medianTrackYear(unknownOnly), 0);
 }
 
 void RadioTest::artistRepresentativeTrackUsesRatingThenAffinity()
@@ -4406,7 +4520,7 @@ void RadioTest::artistRepresentativeTrackUsesRatingThenAffinity()
     affinities.emplace("/b", makeAffinity(3, 2, 0, 0, 3, 0));
     affinities.emplace("/c", makeAffinity(1, 0, 1, 0, 1, 0));
 
-    QCOMPARE(ArtistRadio::representativeTrack({lowerRated, lowerAffinity, higherAffinity}, affinities).path,
+    NT_COMPARE(ArtistRadio::representativeTrack({lowerRated, lowerAffinity, higherAffinity}, affinities).path,
              std::string("/b"));
 }
 
@@ -4421,38 +4535,38 @@ void RadioTest::artistAudioCentroidAveragesUpToEightRatedAndAffinityGroupsDeterm
     std::unordered_map<std::string, std::int64_t> groupByPath;
     std::unordered_map<std::int64_t, std::vector<float>> embeddings;
 
-    const auto addTrack = [&](const QString &path, const QString &title, int rating, bool userRating,
-                              TrackScorer::Affinity affinity, qint64 groupId, const std::vector<float> &vec) {
+    const auto addTrack = [&](const std::string &path, const std::string &title, int rating, bool userRating,
+                              TrackScorer::Affinity affinity, std::int64_t groupId, const std::vector<float> &vec) {
         Track track;
-        track.path = path.toStdString();
-        track.title = title.toStdString();
+        track.path = path;
+        track.title = title;
         track.artistName = track.albumArtistName = "Centroid Artist";
         track.effectiveRating0To100 = rating;
         track.hasUserRating = userRating;
         tracks.push_back(track);
-        affinities.emplace(path.toStdString(), affinity);
-        groupByPath.emplace(path.toStdString(), groupId);
+        affinities.emplace(path, affinity);
+        groupByPath.emplace(path, groupId);
         embeddings.emplace(groupId, vec);
     };
 
     // Unnormalized input vectors verify unit normalization happens before averaging.
-    addTrack(QStringLiteral("/artist/t01.flac"), QStringLiteral("T1"), 100, true, {}, 101, {4.0F, 0.0F, 0.0F});
-    addTrack(QStringLiteral("/artist/t02.flac"), QStringLiteral("T2"), 80, true, {}, 102, {3.0F, 0.0F, 0.0F});
-    addTrack(QStringLiteral("/artist/t03.flac"), QStringLiteral("T3"), 80, false, makeAffinity(5, 5, 0, 0, 5, 0), 103,
+    addTrack(std::string("/artist/t01.flac"), std::string("T1"), 100, true, {}, 101, {4.0F, 0.0F, 0.0F});
+    addTrack(std::string("/artist/t02.flac"), std::string("T2"), 80, true, {}, 102, {3.0F, 0.0F, 0.0F});
+    addTrack(std::string("/artist/t03.flac"), std::string("T3"), 80, false, makeAffinity(5, 5, 0, 0, 5, 0), 103,
              {2.0F, 0.0F, 0.0F});
-    addTrack(QStringLiteral("/artist/t04.flac"), QStringLiteral("T4"), 60, false, {}, 104, {1.0F, 0.0F, 0.0F});
-    addTrack(QStringLiteral("/artist/t05.flac"), QStringLiteral("T5"), -1, false, makeAffinity(0, 0, 0, 0, 1, std::numeric_limits<int>::max()), 105,
+    addTrack(std::string("/artist/t04.flac"), std::string("T4"), 60, false, {}, 104, {1.0F, 0.0F, 0.0F});
+    addTrack(std::string("/artist/t05.flac"), std::string("T5"), -1, false, makeAffinity(0, 0, 0, 0, 1, std::numeric_limits<int>::max()), 105,
              {0.0F, 5.0F, 0.0F});
-    addTrack(QStringLiteral("/artist/t06.flac"), QStringLiteral("T6"), -1, false, makeAffinity(4, 4, 0, 0, 4, 0), 106,
+    addTrack(std::string("/artist/t06.flac"), std::string("T6"), -1, false, makeAffinity(4, 4, 0, 0, 4, 0), 106,
              {0.0F, 2.0F, 0.0F});
-    addTrack(QStringLiteral("/artist/t07.flac"), QStringLiteral("T7"), -1, false, makeAffinity(2, 2, 0, 0, 2, 0), 107,
+    addTrack(std::string("/artist/t07.flac"), std::string("T7"), -1, false, makeAffinity(2, 2, 0, 0, 2, 0), 107,
              {0.0F, 1.0F, 0.0F});
-    addTrack(QStringLiteral("/artist/t08.flac"), QStringLiteral("T8"), -1, false, makeAffinity(2, 1, 1, 0, 2, 0), 108,
+    addTrack(std::string("/artist/t08.flac"), std::string("T8"), -1, false, makeAffinity(2, 1, 1, 0, 2, 0), 108,
              {0.0F, 9.0F, 0.0F});
     // Tracks 9..10 point exclusively along axis 2; exclusion by cap leaves component 2 at 0.
-    addTrack(QStringLiteral("/artist/t09.flac"), QStringLiteral("T9"), -1, false, makeAffinity(1, 0, 0, 0, 1, 0), 109,
+    addTrack(std::string("/artist/t09.flac"), std::string("T9"), -1, false, makeAffinity(1, 0, 0, 0, 1, 0), 109,
              {0.0F, 0.0F, 1.0F});
-    addTrack(QStringLiteral("/artist/t10.flac"), QStringLiteral("T10"), -1, false, {}, 110, {0.0F, 0.0F, 1.0F});
+    addTrack(std::string("/artist/t10.flac"), std::string("T10"), -1, false, {}, 110, {0.0F, 0.0F, 1.0F});
 
     const ArtistRadio::AudioCentroid forward = ArtistRadio::aggregateAudioCentroid(
         tracks, affinities, groupByPath, embeddings);
@@ -4462,75 +4576,75 @@ void RadioTest::artistAudioCentroidAveragesUpToEightRatedAndAffinityGroupsDeterm
     const ArtistRadio::AudioCentroid reverseOrder = ArtistRadio::aggregateAudioCentroid(
         reversed, affinities, groupByPath, embeddings);
 
-    QCOMPARE(forward.contentGroupIds, std::vector<std::int64_t>({101, 102, 103, 104, 105, 106, 107, 108}));
-    QCOMPARE(forward.primaryPath, std::string("/artist/t01.flac"));
-    QCOMPARE(reverseOrder.contentGroupIds, forward.contentGroupIds);
-    QCOMPARE(reverseOrder.primaryPath, forward.primaryPath);
-    QCOMPARE(forward.vector.size(), 3);
-    QCOMPARE(reverseOrder.vector.size(), 3);
+    NT_COMPARE(forward.contentGroupIds, std::vector<std::int64_t>({101, 102, 103, 104, 105, 106, 107, 108}));
+    NT_COMPARE(forward.primaryPath, std::string("/artist/t01.flac"));
+    NT_COMPARE(reverseOrder.contentGroupIds, forward.contentGroupIds);
+    NT_COMPARE(reverseOrder.primaryPath, forward.primaryPath);
+    NT_COMPARE(forward.vector.size(), 3);
+    NT_COMPARE(reverseOrder.vector.size(), 3);
 
     // 4 unit vectors on +X and 4 unit vectors on +Y -> normalized mean is (1/sqrt(2), 1/sqrt(2), 0).
     const float expectedCoord = static_cast<float>(1.0 / std::sqrt(2.0));
-    QVERIFY(std::abs(forward.vector.at(0) - expectedCoord) < 1e-5F);
-    QVERIFY(std::abs(forward.vector.at(1) - expectedCoord) < 1e-5F);
-    QVERIFY(std::abs(forward.vector.at(2)) < 1e-6F);
+    NT_VERIFY(std::abs(forward.vector.at(0) - expectedCoord) < 1e-5F);
+    NT_VERIFY(std::abs(forward.vector.at(1) - expectedCoord) < 1e-5F);
+    NT_VERIFY(std::abs(forward.vector.at(2)) < 1e-6F);
     for (int i = 0; i < 3; ++i) {
-        QVERIFY(std::abs(forward.vector.at(i) - reverseOrder.vector.at(i)) < 1e-6F);
+        NT_VERIFY(std::abs(forward.vector.at(i) - reverseOrder.vector.at(i)) < 1e-6F);
     }
     const double norm = std::sqrt(static_cast<double>(forward.vector.at(0)) * forward.vector.at(0)
                                   + static_cast<double>(forward.vector.at(1)) * forward.vector.at(1)
                                   + static_cast<double>(forward.vector.at(2)) * forward.vector.at(2));
-    QVERIFY(std::abs(norm - 1.0) < 1e-5);
+    NT_VERIFY(std::abs(norm - 1.0) < 1e-5);
 }
 
 void RadioTest::artistAudioCentroidHandlesSparseInvalidIncompatibleDuplicatesAndFallbacks()
 {
-    const auto makeTrack = [](const QString &path, const QString &title, int rating,
-                              const QString &mbid = {}) {
+    const auto makeTrack = [](const std::string &path, const std::string &title, int rating,
+                              const std::string &mbid = {}) {
         Track t;
-        t.path = path.toStdString();
-        t.title = title.toStdString();
+        t.path = path;
+        t.title = title;
         t.artistName = t.albumArtistName = "Edge Artist";
         t.effectiveRating0To100 = rating;
-        t.musicBrainz.recordingId = mbid.toStdString();
+        t.musicBrainz.recordingId = mbid;
         return t;
     };
 
     // 1. Zero analyzed tracks -> empty fallback.
-    const Track unanalyzed = makeTrack(QStringLiteral("/edge/u1.flac"), QStringLiteral("U1"), 100);
+    const Track unanalyzed = makeTrack(std::string("/edge/u1.flac"), std::string("U1"), 100);
     const ArtistRadio::AudioCentroid none = ArtistRadio::aggregateAudioCentroid({unanalyzed}, {}, {}, {});
-    QVERIFY(none.vector.empty());
-    QVERIFY(none.contentGroupIds.empty());
-    QVERIFY(none.primaryPath.empty());
+    NT_VERIFY(none.vector.empty());
+    NT_VERIFY(none.contentGroupIds.empty());
+    NT_VERIFY(none.primaryPath.empty());
 
     // 2. Single analyzed track with non-unit vector -> unit normalized single vector.
-    const Track single = makeTrack(QStringLiteral("/edge/s1.flac"), QStringLiteral("S1"), 90);
+    const Track single = makeTrack(std::string("/edge/s1.flac"), std::string("S1"), 90);
     const ArtistRadio::AudioCentroid one = ArtistRadio::aggregateAudioCentroid(
         {single}, {}, {{single.path, 10}}, {{10, {3.0F, 4.0F}}});
-    QCOMPARE(one.contentGroupIds, std::vector<std::int64_t>({10}));
-    QCOMPARE(one.primaryPath, single.path);
-    QCOMPARE(one.vector.size(), 2);
-    QVERIFY(std::abs(one.vector.at(0) - 0.6F) < 1e-5F);
-    QVERIFY(std::abs(one.vector.at(1) - 0.8F) < 1e-5F);
+    NT_COMPARE(one.contentGroupIds, std::vector<std::int64_t>({10}));
+    NT_COMPARE(one.primaryPath, single.path);
+    NT_COMPARE(one.vector.size(), 2);
+    NT_VERIFY(std::abs(one.vector.at(0) - 0.6F) < 1e-5F);
+    NT_VERIFY(std::abs(one.vector.at(1) - 0.8F) < 1e-5F);
 
     // 3. Sparse, excluded (NeverRadio), invalid (NaN/Inf/zero/empty), incompatible dim,
     //    and duplicate copies (same contentGroupId and same resolvedSongKey across groups).
-    const Track neverRadio = makeTrack(QStringLiteral("/edge/never.flac"), QStringLiteral("Never"), 100);
-    const Track sparseTop = makeTrack(QStringLiteral("/edge/sparse.flac"), QStringLiteral("Sparse"), 99);
-    const Track nanTrack = makeTrack(QStringLiteral("/edge/nan.flac"), QStringLiteral("NaN"), 98);
-    const Track infTrack = makeTrack(QStringLiteral("/edge/inf.flac"), QStringLiteral("Inf"), 97);
-    const Track zeroTrack = makeTrack(QStringLiteral("/edge/zero.flac"), QStringLiteral("Zero"), 96);
-    const Track emptyVec = makeTrack(QStringLiteral("/edge/empty.flac"), QStringLiteral("Empty"), 95);
-    const Track dupUnanalyzed = makeTrack(QStringLiteral("/edge/song1-mp3.mp3"), QStringLiteral("Song 1"), 94,
-                                          QStringLiteral("mbid-song-1"));
-    const Track song1Flac = makeTrack(QStringLiteral("/edge/song1-a.flac"), QStringLiteral("Song 1"), 90,
-                                      QStringLiteral("mbid-song-1"));
-    const Track song1SameGroup = makeTrack(QStringLiteral("/edge/song1-b.flac"), QStringLiteral("Song 1"), 89,
-                                           QStringLiteral("mbid-song-1"));
-    const Track song1AltGroup = makeTrack(QStringLiteral("/edge/song1-alt.flac"), QStringLiteral("Song 1"), 88,
-                                          QStringLiteral("mbid-song-1"));
-    const Track wrongDim = makeTrack(QStringLiteral("/edge/wrong-dim.flac"), QStringLiteral("WrongDim"), 87);
-    const Track song2 = makeTrack(QStringLiteral("/edge/song2.flac"), QStringLiteral("Song 2"), 80);
+    const Track neverRadio = makeTrack(std::string("/edge/never.flac"), std::string("Never"), 100);
+    const Track sparseTop = makeTrack(std::string("/edge/sparse.flac"), std::string("Sparse"), 99);
+    const Track nanTrack = makeTrack(std::string("/edge/nan.flac"), std::string("NaN"), 98);
+    const Track infTrack = makeTrack(std::string("/edge/inf.flac"), std::string("Inf"), 97);
+    const Track zeroTrack = makeTrack(std::string("/edge/zero.flac"), std::string("Zero"), 96);
+    const Track emptyVec = makeTrack(std::string("/edge/empty.flac"), std::string("Empty"), 95);
+    const Track dupUnanalyzed = makeTrack(std::string("/edge/song1-mp3.mp3"), std::string("Song 1"), 94,
+                                          std::string("mbid-song-1"));
+    const Track song1Flac = makeTrack(std::string("/edge/song1-a.flac"), std::string("Song 1"), 90,
+                                      std::string("mbid-song-1"));
+    const Track song1SameGroup = makeTrack(std::string("/edge/song1-b.flac"), std::string("Song 1"), 89,
+                                           std::string("mbid-song-1"));
+    const Track song1AltGroup = makeTrack(std::string("/edge/song1-alt.flac"), std::string("Song 1"), 88,
+                                          std::string("mbid-song-1"));
+    const Track wrongDim = makeTrack(std::string("/edge/wrong-dim.flac"), std::string("WrongDim"), 87);
+    const Track song2 = makeTrack(std::string("/edge/song2.flac"), std::string("Song 2"), 80);
 
     const std::vector<Track> mixedTracks{
         neverRadio, sparseTop, nanTrack, infTrack, zeroTrack, emptyVec,
@@ -4569,32 +4683,32 @@ void RadioTest::artistAudioCentroidHandlesSparseInvalidIncompatibleDuplicatesAnd
     const ArtistRadio::AudioCentroid cleaned = ArtistRadio::aggregateAudioCentroid(
         mixedTracks, {}, groups, embs, {neverRadio.path}, songKeys);
     // Only group 10 (Song 1) and group 20 (Song 2) survive; duplicates do not double-count Song 1.
-    QCOMPARE(cleaned.contentGroupIds, std::vector<std::int64_t>({10, 20}));
-    QCOMPARE(cleaned.primaryPath, song1Flac.path);
+    NT_COMPARE(cleaned.contentGroupIds, std::vector<std::int64_t>({10, 20}));
+    NT_COMPARE(cleaned.primaryPath, song1Flac.path);
     const float halfDiag = static_cast<float>(1.0 / std::sqrt(2.0));
-    QVERIFY(std::abs(cleaned.vector.at(0) - halfDiag) < 1e-5F);
-    QVERIFY(std::abs(cleaned.vector.at(1) - halfDiag) < 1e-5F);
-    QVERIFY(std::abs(cleaned.vector.at(2)) < 1e-6F);
+    NT_VERIFY(std::abs(cleaned.vector.at(0) - halfDiag) < 1e-5F);
+    NT_VERIFY(std::abs(cleaned.vector.at(1) - halfDiag) < 1e-5F);
+    NT_VERIFY(std::abs(cleaned.vector.at(2)) < 1e-6F);
 
     // 4. Explicit expectedDimension rejects a higher-rated wrong-dimension row and keeps matching rows.
     const ArtistRadio::AudioCentroid dimFiltered = ArtistRadio::aggregateAudioCentroid(
         {wrongDim, song2}, {}, {{wrongDim.path, 12}, {song2.path, 20}}, embs, {}, {}, /*expectedDimension=*/3);
-    QCOMPARE(dimFiltered.contentGroupIds, std::vector<std::int64_t>({20}));
-    QCOMPARE(dimFiltered.vector, std::vector<float>({0.0F, 1.0F, 0.0F}));
+    NT_COMPARE(dimFiltered.contentGroupIds, std::vector<std::int64_t>({20}));
+    NT_COMPARE(dimFiltered.vector, std::vector<float>({0.0F, 1.0F, 0.0F}));
 
     // 5. All incompatible dimensions -> empty fallback.
     const ArtistRadio::AudioCentroid allWrongDim = ArtistRadio::aggregateAudioCentroid(
         {wrongDim}, {}, {{wrongDim.path, 12}}, embs, {}, {}, /*expectedDimension=*/3);
-    QVERIFY(allWrongDim.vector.empty());
-    QVERIFY(allWrongDim.contentGroupIds.empty());
+    NT_VERIFY(allWrongDim.vector.empty());
+    NT_VERIFY(allWrongDim.contentGroupIds.empty());
 
     // 6. Exact canceling unit vectors ([1, 0] + [-1, 0] = [0, 0]) -> empty fallback.
-    const Track pos = makeTrack(QStringLiteral("/edge/pos.flac"), QStringLiteral("Pos"), 90);
-    const Track neg = makeTrack(QStringLiteral("/edge/neg.flac"), QStringLiteral("Neg"), 80);
+    const Track pos = makeTrack(std::string("/edge/pos.flac"), std::string("Pos"), 90);
+    const Track neg = makeTrack(std::string("/edge/neg.flac"), std::string("Neg"), 80);
     const ArtistRadio::AudioCentroid canceled = ArtistRadio::aggregateAudioCentroid(
         {pos, neg}, {}, {{pos.path, 30}, {neg.path, 31}}, {{30, {1.0F, 0.0F}}, {31, {-1.0F, 0.0F}}});
-    QVERIFY(canceled.vector.empty());
-    QVERIFY(canceled.contentGroupIds.empty());
+    NT_VERIFY(canceled.vector.empty());
+    NT_VERIFY(canceled.contentGroupIds.empty());
 }
 
 void RadioTest::artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsEligibility()
@@ -4616,8 +4730,8 @@ void RadioTest::artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsE
     };
     for (int i = 0; i < 4; ++i) {
         Track t;
-        t.path = (QStringLiteral("/seed-artist/track-%1.flac").arg(i)).toStdString();
-        t.title = (QStringLiteral("Artist Track %1").arg(i)).toStdString();
+        t.path = std::string("/seed-artist/track-") + std::to_string(i) + ".flac";
+        t.title = std::string("Artist Track ") + std::to_string(i) + "";
         t.artistName = t.albumArtistName = "Contrast Artist";
         t.effectiveRating0To100 = 100 - i * 5;
         artistTracks.push_back(t);
@@ -4626,28 +4740,28 @@ void RadioTest::artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsE
 
     const ArtistRadio::AudioCentroid centroid = ArtistRadio::aggregateAudioCentroid(
         artistTracks, {}, artistGroups, embeddings);
-    QCOMPARE(centroid.contentGroupIds, std::vector<std::int64_t>({10, 11, 12, 13}));
-    QCOMPARE(centroid.vector.size(), 2);
-    QVERIFY(centroid.vector.at(1) > centroid.vector.at(0));
+    NT_COMPARE(centroid.contentGroupIds, std::vector<std::int64_t>({10, 11, 12, 13}));
+    NT_COMPARE(centroid.vector.size(), 2);
+    NT_VERIFY(centroid.vector.at(1) > centroid.vector.at(0));
 
     // Pool holds two competing non-artist candidates with identical metadata plus
     // one additional eligible song by Contrast Artist (to verify song eligibility).
     const std::vector<TrackScorer::Candidate> pool{
-        makeCandidate(QStringLiteral("/pool/outlier-match.flac"), QStringLiteral("other-a"),
-                      {QStringLiteral("rock")}, 2000, 70, false,
-                      QStringLiteral("other-a\nalbum"), QStringLiteral("song:outlier"), -1.0, -1.0, 100),
-        makeCandidate(QStringLiteral("/pool/core-match.flac"), QStringLiteral("other-b"),
-                      {QStringLiteral("rock")}, 2000, 70, false,
-                      QStringLiteral("other-b\nalbum"), QStringLiteral("song:core"), -1.0, -1.0, 200),
-        makeCandidate(QStringLiteral("/pool/filler-c.flac"), QStringLiteral("other-c"),
-                      {QStringLiteral("rock")}, 2000, 50, false,
-                      QStringLiteral("other-c\nalbum"), QStringLiteral("song:filler-c"), -1.0, -1.0, 200),
-        makeCandidate(QStringLiteral("/pool/filler-d.flac"), QStringLiteral("other-d"),
-                      {QStringLiteral("rock")}, 2000, 50, false,
-                      QStringLiteral("other-d\nalbum"), QStringLiteral("song:filler-d"), -1.0, -1.0, 200),
-        makeCandidate(artistTracks.at(1).path, QStringLiteral("contrast artist"),
-                      {QStringLiteral("rock")}, 2000, 95, false,
-                      QStringLiteral("contrast artist\nalbum"), QStringLiteral("song:artist-1"), -1.0, -1.0, 11),
+        makeCandidate(std::string("/pool/outlier-match.flac"), std::string("other-a"),
+                      {std::string("rock")}, 2000, 70, false,
+                      std::string("other-a\nalbum"), std::string("song:outlier"), -1.0, -1.0, 100),
+        makeCandidate(std::string("/pool/core-match.flac"), std::string("other-b"),
+                      {std::string("rock")}, 2000, 70, false,
+                      std::string("other-b\nalbum"), std::string("song:core"), -1.0, -1.0, 200),
+        makeCandidate(std::string("/pool/filler-c.flac"), std::string("other-c"),
+                      {std::string("rock")}, 2000, 50, false,
+                      std::string("other-c\nalbum"), std::string("song:filler-c"), -1.0, -1.0, 200),
+        makeCandidate(std::string("/pool/filler-d.flac"), std::string("other-d"),
+                      {std::string("rock")}, 2000, 50, false,
+                      std::string("other-d\nalbum"), std::string("song:filler-d"), -1.0, -1.0, 200),
+        makeCandidate(artistTracks.at(1).path, std::string("contrast artist"),
+                      {std::string("rock")}, 2000, 95, false,
+                      std::string("contrast artist\nalbum"), std::string("song:artist-1"), -1.0, -1.0, 11),
     };
     const std::unordered_map<std::string, double> genreIdf{{"rock", 2.0}};
 
@@ -4659,20 +4773,20 @@ void RadioTest::artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsE
         RadioSession control(pool, {}, genreIdf, singleRepSeed, /*exploration=*/0, 1'700'000'000,
                              &rng, TrackScorer::defaultWeights(), embeddings);
         const std::vector<Track> picks = control.nextTracks(2, {}, resolvePathToTrack);
-        QCOMPARE(picks.size(), 2);
+        NT_COMPARE(picks.size(), 2);
         const double outlierAudio = componentValue(control.reasonComponentsFor("/pool/outlier-match.flac"),
-                                                   QStringLiteral("audio"));
+                                                   std::string("audio"));
         const double coreAudio = componentValue(control.reasonComponentsFor("/pool/core-match.flac"),
-                                                QStringLiteral("audio"));
-        QVERIFY(outlierAudio > coreAudio);
+                                                std::string("audio"));
+        NT_VERIFY(outlierAudio > coreAudio);
     }
 
     // Multi-recording centroid seed keeps synthetic seed identity (empty path/songKey, contentGroupId == -1).
     const TrackScorer::Candidate multiSeed = ArtistRadio::syntheticSeedCandidate(
         "Contrast Artist", {"rock"}, 2000, -1, centroid.vector);
-    QVERIFY(multiSeed.path.empty());
-    QVERIFY(multiSeed.songKey.empty());
-    QCOMPARE(multiSeed.contentGroupId, qint64(-1));
+    NT_VERIFY(multiSeed.path.empty());
+    NT_VERIFY(multiSeed.songKey.empty());
+    NT_COMPARE(multiSeed.contentGroupId, std::int64_t(-1));
 
     // Pinned mode: core-match scores decisively higher than outlier-match, and
     // Contrast Artist's other track remains eligible once artist throttling clears.
@@ -4681,14 +4795,14 @@ void RadioTest::artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsE
         RadioSession pinned(pool, {}, genreIdf, multiSeed, /*exploration=*/0, 1'700'000'000,
                             &rng, TrackScorer::defaultWeights(), embeddings);
         const std::vector<Track> picks = pinned.nextTracks(5, {}, resolvePathToTrack);
-        QCOMPARE(picks.size(), 5);
+        NT_COMPARE(picks.size(), 5);
         const double coreAudio = componentValue(pinned.reasonComponentsFor("/pool/core-match.flac"),
-                                                QStringLiteral("audio"));
+                                                std::string("audio"));
         const double outlierAudio = componentValue(pinned.reasonComponentsFor("/pool/outlier-match.flac"),
-                                                   QStringLiteral("audio"));
-        QVERIFY2(coreAudio > outlierAudio + 0.5,
-                 qPrintable(QStringLiteral("expected core (%1) >> outlier (%2)").arg(coreAudio).arg(outlierAudio)));
-        QVERIFY(trackPaths(picks).contains(QString::fromStdString(artistTracks.at(1).path)));
+                                                   std::string("audio"));
+        NT_VERIFY2(coreAudio > outlierAudio + 0.5,
+                 "expected core (" + std::to_string(coreAudio) + ") >> outlier (" + std::to_string(outlierAudio) + ")");
+        NT_VERIFY(vecContains(trackPaths(picks), artistTracks.at(1).path));
     }
 
     // Drift (MovingContext) mode: core-match likewise gets the multi-recording centroid audio score.
@@ -4698,85 +4812,85 @@ void RadioTest::artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsE
                            RadioSession::ContextMode::MovingContext, /*exploration=*/0, 1'700'000'000,
                            &rng, TrackScorer::defaultWeights(), embeddings);
         const std::vector<Track> picks = drift.nextTracks(2, {}, resolvePathToTrack);
-        QCOMPARE(picks.size(), 2);
+        NT_COMPARE(picks.size(), 2);
         const double coreAudio = componentValue(drift.reasonComponentsFor("/pool/core-match.flac"),
-                                                QStringLiteral("audio"));
+                                                std::string("audio"));
         const double outlierAudio = componentValue(drift.reasonComponentsFor("/pool/outlier-match.flac"),
-                                                   QStringLiteral("audio"));
-        QVERIFY2(coreAudio > outlierAudio + 0.5,
-                 qPrintable(QStringLiteral("expected drift core (%1) >> outlier (%2)").arg(coreAudio).arg(outlierAudio)));
+                                                   std::string("audio"));
+        NT_VERIFY2(coreAudio > outlierAudio + 0.5,
+                 "expected drift core (" + std::to_string(coreAudio) + ") >> outlier (" + std::to_string(outlierAudio) + ")");
     }
 }
 
 void RadioTest::sampleArtistsForGenreReturnsDeterministicNames()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("genre-sample-artists-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("genre-sample-artists-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-    Track beta = makeDbTrack(dir, QStringLiteral("01.flac"), {QStringLiteral("Rock")},
-                             QStringLiteral("2004-05-06"));
+    Track beta = makeDbTrack(dir, std::string("01.flac"), {std::string("Rock")},
+                             std::string("2004-05-06"));
     beta.artistName = "Beta Artist";
-    Track alpha = makeDbTrack(dir, QStringLiteral("02.flac"), {QStringLiteral("Rock")},
-                              QStringLiteral("2004-05-06"));
+    Track alpha = makeDbTrack(dir, std::string("02.flac"), {std::string("Rock")},
+                              std::string("2004-05-06"));
     alpha.artistName = "Alpha Artist";
-    Track jazz = makeDbTrack(dir, QStringLiteral("03.flac"), {QStringLiteral("Jazz")},
-                             QStringLiteral("2004-05-06"));
+    Track jazz = makeDbTrack(dir, std::string("03.flac"), {std::string("Jazz")},
+                             std::string("2004-05-06"));
     jazz.artistName = "Jazz Artist";
 
-    QVERIFY2(db.upsertTrack(beta), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(alpha), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(jazz), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(beta), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(alpha), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(jazz), db.lastError().c_str());
 
-    QCOMPARE(db.sampleArtistsForGenre(GenreTags::folded("Rock"), 3),
+    NT_COMPARE(db.sampleArtistsForGenre(GenreTags::folded("Rock"), 3),
              std::vector<std::string>({"Alpha Artist", "Beta Artist"}));
-    QCOMPARE(db.sampleArtistsForGenre(GenreTags::folded("Rock"), 1),
+    NT_COMPARE(db.sampleArtistsForGenre(GenreTags::folded("Rock"), 1),
              std::vector<std::string>({"Alpha Artist"}));
 }
 
 void RadioTest::genrePipeBackfillResplitsStoredMetadata()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString dbPath = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString connectionName = QStringLiteral("genre-pipe-backfill-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string dbPath = dir.filePathString("library.sqlite");
+    const std::string connectionName = std::string("genre-pipe-backfill-") + nt::randomUuid();
 
-    const Track track = makeDbTrack(dir, QStringLiteral("01.flac"),
-                                    {QStringLiteral("Alternative | Other")},
-                                    QStringLiteral("2004-05-06"));
+    const Track track = makeDbTrack(dir, std::string("01.flac"),
+                                    {std::string("Alternative | Other")},
+                                    std::string("2004-05-06"));
     {
-        Database db(connectionName.toStdString());
-        QVERIFY2(db.open(dbPath.toStdString()), db.lastError().c_str());
-        QVERIFY2(db.upsertTrack(track), db.lastError().c_str());
-        QCOMPARE(db.genresForTrack(track.path),
+        Database db(connectionName);
+        NT_VERIFY2(db.open(dbPath), db.lastError().c_str());
+        NT_VERIFY2(db.upsertTrack(track), db.lastError().c_str());
+        NT_COMPARE(db.genresForTrack(track.path),
                  std::vector<std::string>({"Alternative", "Other"}));
     }
 
     {
-        auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
-        QVERIFY(raw.has_value());
-        QVERIFY(raw->exec("DELETE FROM track_genres").has_value());
-        QVERIFY(raw->exec(
+        auto raw = muzaiten::native::SqliteDb::open(dbPath);
+        NT_VERIFY(raw.has_value());
+        NT_VERIFY(raw->exec("DELETE FROM track_genres").has_value());
+        NT_VERIFY(raw->exec(
             "INSERT INTO track_genres(track_id, genre, genre_folded) "
             "SELECT id, 'Alternative | Other', 'alternative | other' FROM tracks WHERE path LIKE '%01.flac'").has_value());
-        QVERIFY(raw->exec("DELETE FROM schema_migrations WHERE version = 13").has_value());
+        NT_VERIFY(raw->exec("DELETE FROM schema_migrations WHERE version = 13").has_value());
     }
 
     {
-        Database db(connectionName.toStdString());
-        QVERIFY2(db.open(dbPath.toStdString()), db.lastError().c_str());
-        QCOMPARE(db.genresForTrack(track.path),
+        Database db(connectionName);
+        NT_VERIFY2(db.open(dbPath), db.lastError().c_str());
+        NT_COMPARE(db.genresForTrack(track.path),
                  std::vector<std::string>({"Alternative", "Other"}));
     }
 }
 
 void RadioTest::trackAffinitiesAggregateAllSources()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")).toStdString());
-    QVERIFY(store.isOpen());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    ListenHistoryStore store(dir.filePathString("history.sqlite"));
+    NT_VERIFY(store.isOpen());
 
     const std::string path = "/music/song.flac";
 
@@ -4805,12 +4919,12 @@ void RadioTest::trackAffinitiesAggregateAllSources()
         }
         event.source = "queue_auto";
         event.sessionId = "s1";
-        QVERIFY(store.recordPlayEvent(event) > 0);
+        NT_VERIFY(store.recordPlayEvent(event) > 0);
     }
 
     // listens: 2 local listens (distinct timestamps).
-    QVERIFY(store.recordListen(track, 5000, {}) > 0);
-    QVERIFY(store.recordListen(track, 6000, {}) > 0);
+    NT_VERIFY(store.recordListen(track, 5000, {}) > 0);
+    NT_VERIFY(store.recordListen(track, 6000, {}) > 0);
 
     // imported_listens: 3 matched to the path.
     std::vector<ListenHistoryStore::ImportedListen> imported;
@@ -4823,7 +4937,7 @@ void RadioTest::trackAffinitiesAggregateAllSources()
         row.matchedTrackPath = path;
         imported.push_back(row);
     }
-    QCOMPARE(store.recordImportedListens(imported), 3);
+    NT_COMPARE(store.recordImportedListens(imported), 3);
 
     // baselines: max across services (never summed).
     ListenHistoryStore::PlaycountBaseline lastfm;
@@ -4833,55 +4947,55 @@ void RadioTest::trackAffinitiesAggregateAllSources()
     lastfm.matchedTrackPath = path;
     lastfm.count = 42;
     lastfm.syncedAtSecs = 8000;
-    QVERIFY(store.upsertPlaycountBaseline(lastfm));
+    NT_VERIFY(store.upsertPlaycountBaseline(lastfm));
     ListenHistoryStore::PlaycountBaseline lb = lastfm;
     lb.source = "listenbrainz";
     lb.count = 30;
-    QVERIFY(store.upsertPlaycountBaseline(lb));
+    NT_VERIFY(store.upsertPlaycountBaseline(lb));
 
     const std::unordered_map<std::string, ListenHistoryStore::TrackAffinityRow> affinities = store.trackAffinities();
-    QVERIFY(affinities.contains(path));
+    NT_VERIFY(affinities.contains(path));
     const ListenHistoryStore::TrackAffinityRow row = affinities.at(path);
-    QCOMPARE(row.playEvents, 5);
-    QCOMPARE(row.finished, 3);
-    QCOMPARE(row.skipped, 1);          // the late skip is not a dislike
-    QCOMPARE(row.lastPlayedAtSecs, qint64(7002)); // latest across play_events, local listens, and imported listens
-    QCOMPARE(row.listenCount, 5);      // 2 local + 3 imported
-    QCOMPARE(row.baselineMax, 42);     // max(42, 30), never 72
+    NT_COMPARE(row.playEvents, 5);
+    NT_COMPARE(row.finished, 3);
+    NT_COMPARE(row.skipped, 1);          // the late skip is not a dislike
+    NT_COMPARE(row.lastPlayedAtSecs, std::int64_t(7002)); // latest across play_events, local listens, and imported listens
+    NT_COMPARE(row.listenCount, 5);      // 2 local + 3 imported
+    NT_COMPARE(row.baselineMax, 42);     // max(42, 30), never 72
 }
 
 void RadioTest::contentGroupAffinityPoolsDisagreeingTags()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("content-group-affinity-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("content-group-affinity-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-    Track albumCopy = makeDbTrack(dir, QStringLiteral("album-copy.flac"), {QStringLiteral("Rock")},
-                                  QStringLiteral("2001"), QStringLiteral("mbid-album"));
-    Track compilationCopy = makeDbTrack(dir, QStringLiteral("compilation-copy.flac"), {QStringLiteral("Jazz")},
-                                        QStringLiteral("2001"), QStringLiteral("mbid-compilation"));
+    Track albumCopy = makeDbTrack(dir, std::string("album-copy.flac"), {std::string("Rock")},
+                                  std::string("2001"), std::string("mbid-album"));
+    Track compilationCopy = makeDbTrack(dir, std::string("compilation-copy.flac"), {std::string("Jazz")},
+                                        std::string("2001"), std::string("mbid-compilation"));
     albumCopy.artistName = "Album Artist";
     albumCopy.title = "Album Title";
     compilationCopy.artistName = "Compilation Artist";
     compilationCopy.title = "Compilation Title";
-    QVERIFY2(db.upsertTrack(albumCopy), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(compilationCopy), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(albumCopy), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(compilationCopy), db.lastError().c_str());
 
-    QString featureError;
-    const QString featuresPath = createRadioFeatureFixture(dir, {
+    std::string featureError;
+    const std::string featuresPath = createRadioFeatureFixture(dir, {
                                                                {albumCopy.path, 77},
                                                                {compilationCopy.path, 77},
                                                            },
                                                            &featureError);
-    QVERIFY2(!featuresPath.isEmpty(), qPrintable(featureError));
-    FeatureStore features(featuresPath.toStdString());
-    QVERIFY(features.isOpen());
+    NT_VERIFY2(!featuresPath.empty(), featureError);
+    FeatureStore features(featuresPath);
+    NT_VERIFY(features.isOpen());
 
-    ListenHistoryStore history(dir.filePath(QStringLiteral("history.sqlite")).toStdString());
-    QVERIFY(history.isOpen());
-    QVERIFY(history.recordListen(albumCopy, 1000, {}) > 0);
-    QVERIFY(history.recordListen(compilationCopy, 2000, {}) > 0);
+    ListenHistoryStore history(dir.filePathString("history.sqlite"));
+    NT_VERIFY(history.isOpen());
+    NT_VERIFY(history.recordListen(albumCopy, 1000, {}) > 0);
+    NT_VERIFY(history.recordListen(compilationCopy, 2000, {}) > 0);
 
     std::unordered_map<std::string, TrackScorer::Affinity> affinities;
     const std::unordered_map<std::string, ListenHistoryStore::TrackAffinityRow> rows = history.trackAffinities();
@@ -4890,85 +5004,85 @@ void RadioTest::contentGroupAffinityPoolsDisagreeingTags()
     }
 
     const std::unordered_map<std::string, std::string> resolvedSongKeys = resolvedSongKeysFromFixture(db, features);
-    QCOMPARE(mapVal(resolvedSongKeys, albumCopy.path), mapVal(resolvedSongKeys, compilationCopy.path));
+    NT_COMPARE(mapVal(resolvedSongKeys, albumCopy.path), mapVal(resolvedSongKeys, compilationCopy.path));
 
     const std::unordered_map<std::string, TrackScorer::Affinity> pooled =
         AffinityPool::poolBySongKey(affinities, resolvedSongKeys);
-    QCOMPARE(mapVal(pooled, albumCopy.path).listenCount, 2);
-    QCOMPARE(mapVal(pooled, compilationCopy.path).listenCount, 2);
+    NT_COMPARE(mapVal(pooled, albumCopy.path).listenCount, 2);
+    NT_COMPARE(mapVal(pooled, compilationCopy.path).listenCount, 2);
 }
 
 void RadioTest::contentGroupSongKeyDedupsRadioSession()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("content-group-radio-dedup-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("content-group-radio-dedup-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-    Track first = makeDbTrack(dir, QStringLiteral("copy-a.flac"), {QStringLiteral("Rock")},
-                              QStringLiteral("2001"), QStringLiteral("mbid-a"));
-    Track second = makeDbTrack(dir, QStringLiteral("copy-b.flac"), {QStringLiteral("Jazz")},
-                               QStringLiteral("2001"), QStringLiteral("mbid-b"));
+    Track first = makeDbTrack(dir, std::string("copy-a.flac"), {std::string("Rock")},
+                              std::string("2001"), std::string("mbid-a"));
+    Track second = makeDbTrack(dir, std::string("copy-b.flac"), {std::string("Jazz")},
+                               std::string("2001"), std::string("mbid-b"));
     first.artistName = "Artist A";
     first.title = "Title A";
     second.artistName = "Artist B";
     second.title = "Title B";
-    QVERIFY2(db.upsertTrack(first), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(second), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(first), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(second), db.lastError().c_str());
 
-    QString featureError;
-    const QString featuresPath = createRadioFeatureFixture(dir, {
+    std::string featureError;
+    const std::string featuresPath = createRadioFeatureFixture(dir, {
                                                                {first.path, 78},
                                                                {second.path, 78},
                                                            },
                                                            &featureError);
-    QVERIFY2(!featuresPath.isEmpty(), qPrintable(featureError));
-    FeatureStore features(featuresPath.toStdString());
-    QVERIFY(features.isOpen());
+    NT_VERIFY2(!featuresPath.empty(), featureError);
+    FeatureStore features(featuresPath);
+    NT_VERIFY(features.isOpen());
 
     const std::unordered_map<std::string, std::string> resolvedSongKeys = resolvedSongKeysFromFixture(db, features);
-    QCOMPARE(mapVal(resolvedSongKeys, first.path), mapVal(resolvedSongKeys, second.path));
+    NT_COMPARE(mapVal(resolvedSongKeys, first.path), mapVal(resolvedSongKeys, second.path));
 
     const std::vector<TrackScorer::Candidate> pool = fixtureCandidates(db, resolvedSongKeys);
-    QCOMPARE(pool.size(), 2);
+    NT_COMPARE(pool.size(), 2);
     RadioSession session(pool, {}, {}, 30, 1'000'000'000);
 
     const std::vector<Track> picks = session.nextTracks(10, {}, [&db](const std::string &path) {
         return db.trackForPath(path);
     });
-    QCOMPARE(picks.size(), 1);
+    NT_COMPARE(picks.size(), 1);
 }
 
 void RadioTest::contentGroupResolverQueuesBestOrPinnedCopy()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    Database db((QStringLiteral("content-group-best-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))).toStdString());
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("content-group-best-copy-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-    Track low = makeDbTrack(dir, QStringLiteral("portable.mp3"), {QStringLiteral("Rock")},
-                            QStringLiteral("2001"), QStringLiteral("mbid-low"));
+    Track low = makeDbTrack(dir, std::string("portable.mp3"), {std::string("Rock")},
+                            std::string("2001"), std::string("mbid-low"));
     low.codec = "mp3";
     low.bitrateKbps = 320;
     low.sampleRateHz = 44100;
-    Track high = makeDbTrack(dir, QStringLiteral("archive.flac"), {QStringLiteral("Rock")},
-                             QStringLiteral("2001"), QStringLiteral("mbid-high"));
+    Track high = makeDbTrack(dir, std::string("archive.flac"), {std::string("Rock")},
+                             std::string("2001"), std::string("mbid-high"));
     high.codec = "flac";
     high.bitDepth = 24;
     high.sampleRateHz = 96000;
     high.bitrateKbps = 3000;
-    QVERIFY2(db.upsertTrack(low), db.lastError().c_str());
-    QVERIFY2(db.upsertTrack(high), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(low), db.lastError().c_str());
+    NT_VERIFY2(db.upsertTrack(high), db.lastError().c_str());
 
-    QString featureError;
-    const QString featuresPath = createRadioFeatureFixture(dir, {
+    std::string featureError;
+    const std::string featuresPath = createRadioFeatureFixture(dir, {
                                                                {low.path, 79},
                                                                {high.path, 79},
                                                            },
                                                            &featureError);
-    QVERIFY2(!featuresPath.isEmpty(), qPrintable(featureError));
-    FeatureStore features(featuresPath.toStdString());
-    QVERIFY(features.isOpen());
+    NT_VERIFY2(!featuresPath.empty(), featureError);
+    FeatureStore features(featuresPath);
+    NT_VERIFY(features.isOpen());
 
     const std::unordered_map<std::string, std::string> resolvedSongKeys = resolvedSongKeysFromFixture(db, features);
     TrackScorer::Candidate lowCandidate;
@@ -4978,31 +5092,31 @@ void RadioTest::contentGroupResolverQueuesBestOrPinnedCopy()
             break;
         }
     }
-    QVERIFY(!lowCandidate.path.empty());
+    NT_VERIFY(!lowCandidate.path.empty());
     const std::vector<TrackScorer::Candidate> pool{lowCandidate};
 
     RadioSession qualitySession(pool, {}, {}, 30, 1'000'000'000);
     const std::vector<Track> qualityPicks = qualitySession.nextTracks(1, {}, [&db, &features](const std::string &path) {
         return resolveBestFixtureCopy(db, features, path);
     });
-    QCOMPARE(qualityPicks.size(), 1);
-    QCOMPARE(qualityPicks.front().path, high.path);
+    NT_COMPARE(qualityPicks.size(), 1);
+    NT_COMPARE(qualityPicks.front().path, high.path);
 
     RadioSession blockedSession(pool, {}, {}, 30, 1'000'000'000);
     const std::unordered_set<std::string> blockedBest{high.path};
     const std::vector<Track> blockedPicks = blockedSession.nextTracks(1, {}, [&db, &features, blockedBest](const std::string &path) {
         return resolveBestFixtureCopy(db, features, path, blockedBest);
     });
-    QCOMPARE(blockedPicks.size(), 1);
-    QCOMPARE(blockedPicks.front().path, low.path);
+    NT_COMPARE(blockedPicks.size(), 1);
+    NT_COMPARE(blockedPicks.front().path, low.path);
 
-    QVERIFY2(db.setContentGroupPin(79, low.path), db.lastError().c_str());
+    NT_VERIFY2(db.setContentGroupPin(79, low.path), db.lastError().c_str());
     RadioSession pinnedSession(pool, {}, {}, 30, 1'000'000'000);
     const std::vector<Track> pinnedPicks = pinnedSession.nextTracks(1, {}, [&db, &features](const std::string &path) {
         return resolveBestFixtureCopy(db, features, path);
     });
-    QCOMPARE(pinnedPicks.size(), 1);
-    QCOMPARE(pinnedPicks.front().path, low.path);
+    NT_COMPARE(pinnedPicks.size(), 1);
+    NT_COMPARE(pinnedPicks.front().path, low.path);
 }
 
 // ---- GenreTags --------------------------------------------------------------
@@ -5016,7 +5130,7 @@ void RadioTest::genreTagsSplitPipeSeparators()
         "Jazz/Fusion;Soul,Neo Soul",
     });
 
-    QCOMPARE(GenreTags::fromMetadata(metadata),
+    NT_COMPARE(GenreTags::fromMetadata(metadata),
              (std::vector<std::string>{"Alternative", "Other",
                                        "Dream Pop", "Shoegaze",
                                        "Jazz", "Fusion",
@@ -5029,8 +5143,8 @@ void RadioTest::genreCanonicalIdentityAndMapping()
         {"clássica", "classical"},
     };
 
-    QCOMPARE(GenreTags::canonical("rock", aliases), std::string("rock"));
-    QCOMPARE(GenreTags::canonical("clássica", aliases), std::string("classical"));
+    NT_COMPARE(GenreTags::canonical("rock", aliases), std::string("rock"));
+    NT_COMPARE(GenreTags::canonical("clássica", aliases), std::string("classical"));
 }
 
 void RadioTest::genreCanonicalStoplistAfterMapping()
@@ -5040,8 +5154,8 @@ void RadioTest::genreCanonicalStoplistAfterMapping()
     };
 
     const std::string canonical = GenreTags::canonical("miscellaneous", aliases);
-    QCOMPARE(canonical, std::string("misc"));
-    QVERIFY(GenreTags::isNonGenre(canonical));
+    NT_COMPARE(canonical, std::string("misc"));
+    NT_VERIFY(GenreTags::isNonGenre(canonical));
 }
 
 void RadioTest::nonGenrePlaceholdersAreStoplisted()
@@ -5052,68 +5166,68 @@ void RadioTest::nonGenrePlaceholdersAreStoplisted()
         "unclassifiable", "various", "genre",
     };
     for (const std::string &placeholder : placeholders) {
-        QVERIFY2(GenreTags::isNonGenre(placeholder), placeholder.c_str());
+        NT_VERIFY2(GenreTags::isNonGenre(placeholder), placeholder.c_str());
     }
     // Case/whitespace variation is handled by folding upstream (see folded());
     // isNonGenre itself compares already-folded input.
-    QVERIFY(GenreTags::isNonGenre(GenreTags::folded("  Other  ")));
+    NT_VERIFY(GenreTags::isNonGenre(GenreTags::folded("  Other  ")));
 
-    QVERIFY(!GenreTags::isNonGenre("rock"));
-    QVERIFY(!GenreTags::isNonGenre("dream pop"));
-    QVERIFY(!GenreTags::isNonGenre(""));
+    NT_VERIFY(!GenreTags::isNonGenre("rock"));
+    NT_VERIFY(!GenreTags::isNonGenre("dream pop"));
+    NT_VERIFY(!GenreTags::isNonGenre(""));
 }
 
 void RadioTest::informativeFiltersStoplistedGenres()
 {
     const std::vector<std::string> mixed = {"rock", "other", "shoegaze", "unknown"};
-    QCOMPARE(GenreTags::informative(mixed), (std::vector<std::string>{"rock", "shoegaze"}));
+    NT_COMPARE(GenreTags::informative(mixed), (std::vector<std::string>{"rock", "shoegaze"}));
 
     // Junk-only input filters down to nothing (the seed's whole genre list, in
     // the bug this fix addresses).
-    QVERIFY(GenreTags::informative({"other"}).empty());
+    NT_VERIFY(GenreTags::informative({"other"}).empty());
 
-    QVERIFY(GenreTags::informative({}).empty());
+    NT_VERIFY(GenreTags::informative({}).empty());
 }
 
 void RadioTest::foldKeyArtistTokensHandlesMultiArtistFeaturedAndBands()
 {
-    QCOMPARE(FoldKey::artistTokens("Daft Punk; Pharrell Williams"),
+    NT_COMPARE(FoldKey::artistTokens("Daft Punk; Pharrell Williams"),
              std::vector<std::string>({"daft punk", "pharrell williams"}));
-    QCOMPARE(FoldKey::artistTokens("The Weeknd feat. Daft Punk"),
+    NT_COMPARE(FoldKey::artistTokens("The Weeknd feat. Daft Punk"),
              std::vector<std::string>({"the weeknd", "daft punk"}));
-    QCOMPARE(FoldKey::artistTokens("Miles Davis (ft. John Coltrane)"),
+    NT_COMPARE(FoldKey::artistTokens("Miles Davis (ft. John Coltrane)"),
              std::vector<std::string>({"miles davis", "john coltrane"}));
-    QCOMPARE(FoldKey::artistTokens("Simon & Garfunkel"),
+    NT_COMPARE(FoldKey::artistTokens("Simon & Garfunkel"),
              std::vector<std::string>({"simon & garfunkel"}));
-    QCOMPARE(FoldKey::artistTokens("Crosby, Stills & Nash"),
+    NT_COMPARE(FoldKey::artistTokens("Crosby, Stills & Nash"),
              std::vector<std::string>({"crosby, stills & nash"}));
 
     const std::unordered_set<std::string> recent{"daft punk"};
-    QVERIFY(FoldKey::artistsOverlap("Daft Punk; Pharrell Williams", recent));
-    QVERIFY(FoldKey::artistsOverlap("The Weeknd feat. Daft Punk", recent));
-    QVERIFY(!FoldKey::artistsOverlap("Pharrell Williams", recent));
+    NT_VERIFY(FoldKey::artistsOverlap("Daft Punk; Pharrell Williams", recent));
+    NT_VERIFY(FoldKey::artistsOverlap("The Weeknd feat. Daft Punk", recent));
+    NT_VERIFY(!FoldKey::artistsOverlap("Pharrell Williams", recent));
 }
 
 void RadioTest::radioSessionThrottlesMultiArtistTokens()
 {
-    const auto makeCand = [](const QString &path, const QString &artist, const QString &album) {
+    const auto makeCand = [](const std::string &path, const std::string &artist, const std::string &album) {
         TrackScorer::Candidate c;
-        c.path = path.toStdString();
-        c.songKey = "song:" + path.toStdString();
-        c.artistFolded = FoldKey::fold(artist.toStdString());
-        c.albumKey = FoldKey::albumKey(artist.toStdString(), album.toStdString());
+        c.path = path;
+        c.songKey = "song:" + path;
+        c.artistFolded = FoldKey::fold(artist);
+        c.albumKey = FoldKey::albumKey(artist, album);
         c.genresFolded = {"electronic"};
         c.effectiveRating0To100 = 80;
         return c;
     };
 
     const TrackScorer::Candidate seed = makeCand(
-        QStringLiteral("/seed.flac"), QStringLiteral("Artist A; Artist B"), QStringLiteral("Collab"));
+        std::string("/seed.flac"), std::string("Artist A; Artist B"), std::string("Collab"));
     const std::vector<TrackScorer::Candidate> pool{
-        makeCand(QStringLiteral("/solo-a.flac"), QStringLiteral("Artist A"), QStringLiteral("A1")),
-        makeCand(QStringLiteral("/solo-b.flac"), QStringLiteral("Artist B"), QStringLiteral("B1")),
-        makeCand(QStringLiteral("/feat-b.flac"), QStringLiteral("Artist C feat. Artist B"), QStringLiteral("C1")),
-        makeCand(QStringLiteral("/other.flac"), QStringLiteral("Artist D"), QStringLiteral("D1")),
+        makeCand(std::string("/solo-a.flac"), std::string("Artist A"), std::string("A1")),
+        makeCand(std::string("/solo-b.flac"), std::string("Artist B"), std::string("B1")),
+        makeCand(std::string("/feat-b.flac"), std::string("Artist C feat. Artist B"), std::string("C1")),
+        makeCand(std::string("/other.flac"), std::string("Artist D"), std::string("D1")),
     };
     const std::unordered_map<std::string, double> idf{{"electronic", 2.0}};
     std::mt19937_64 rng(77);
@@ -5123,28 +5237,28 @@ void RadioTest::radioSessionThrottlesMultiArtistTokens()
         t.path = path;
         return t;
     });
-    QCOMPARE(picks.size(), 1);
-    QCOMPARE(picks.front().path, std::string("/other.flac"));
+    NT_COMPARE(picks.size(), 1);
+    NT_COMPARE(picks.front().path, std::string("/other.flac"));
 }
 
 void RadioTest::radioSessionUnifiesAlbumGroupCapWithReleaseGroupMbid()
 {
-    const QString rg = QStringLiteral("rg-shared-001");
-    const auto makeCand = [&](const QString &path, const QString &artist, const QString &album) {
+    const std::string rg = std::string("rg-shared-001");
+    const auto makeCand = [&](const std::string &path, const std::string &artist, const std::string &album) {
         TrackScorer::Candidate c;
-        c.path = path.toStdString();
-        c.songKey = "song:" + path.toStdString();
-        c.artistFolded = FoldKey::fold(artist.toStdString());
-        c.albumKey = FoldKey::albumGroupKey(rg.toStdString(), artist.toStdString(), album.toStdString());
+        c.path = path;
+        c.songKey = "song:" + path;
+        c.artistFolded = FoldKey::fold(artist);
+        c.albumKey = FoldKey::albumGroupKey(rg, artist, album);
         c.genresFolded = {"jazz"};
         c.effectiveRating0To100 = 90;
         return c;
     };
 
     const std::vector<TrackScorer::Candidate> pool{
-        makeCand(QStringLiteral("/t1.flac"), QStringLiteral("Artist 1"), QStringLiteral("Album")),
-        makeCand(QStringLiteral("/t2.flac"), QStringLiteral("Artist 2"), QStringLiteral("Album (Deluxe)")),
-        makeCand(QStringLiteral("/t3.flac"), QStringLiteral("Artist 3"), QStringLiteral("Album (Remaster)")),
+        makeCand(std::string("/t1.flac"), std::string("Artist 1"), std::string("Album")),
+        makeCand(std::string("/t2.flac"), std::string("Artist 2"), std::string("Album (Deluxe)")),
+        makeCand(std::string("/t3.flac"), std::string("Artist 3"), std::string("Album (Remaster)")),
     };
     const std::unordered_map<std::string, double> idf{{"jazz", 2.0}};
     std::mt19937_64 rng(99);
@@ -5157,7 +5271,7 @@ void RadioTest::radioSessionUnifiesAlbumGroupCapWithReleaseGroupMbid()
     seedTrack.artistName = "Artist 0";
     seedTrack.albumArtistName = "Artist 0";
     seedTrack.albumTitle = "Original Pressing";
-    seedTrack.musicBrainz.releaseGroupId = rg.toStdString();
+    seedTrack.musicBrainz.releaseGroupId = rg;
     session.notePlayed(seedTrack);
 
     const std::vector<Track> picks = session.nextTracks(3, {}, [](const std::string &path) {
@@ -5165,7 +5279,7 @@ void RadioTest::radioSessionUnifiesAlbumGroupCapWithReleaseGroupMbid()
         t.path = path;
         return t;
     });
-    QCOMPARE(picks.size(), 1);
+    NT_COMPARE(picks.size(), 1);
 }
 
 void RadioTest::radioSessionBoltzmannExplorationScalesWindowAndSpread()
@@ -5174,10 +5288,10 @@ void RadioTest::radioSessionBoltzmannExplorationScalesWindowAndSpread()
     pool.reserve(30);
     for (int i = 0; i < 30; ++i) {
         TrackScorer::Candidate c;
-        c.path = (QStringLiteral("/cand-%1.flac").arg(i, 2, 10, QLatin1Char('0'))).toStdString();
-        c.songKey = (QStringLiteral("song-%1").arg(i)).toStdString();
-        c.artistFolded = (QStringLiteral("artist-%1").arg(i)).toStdString();
-        c.albumKey = (QStringLiteral("album-%1").arg(i)).toStdString();
+        c.path = "/cand-" + padInt(i, 2) + ".flac";
+        c.songKey = std::string("song-") + std::to_string(i) + "";
+        c.artistFolded = std::string("artist-") + std::to_string(i) + "";
+        c.albumKey = std::string("album-") + std::to_string(i) + "";
         c.genresFolded = {"ambient"};
         // Descending ratings so index 0..2 are top-ranked and 15..24 are lower-ranked.
         c.effectiveRating0To100 = 100 - i * 3;
@@ -5187,13 +5301,13 @@ void RadioTest::radioSessionBoltzmannExplorationScalesWindowAndSpread()
 
     std::unordered_set<std::string> lowExpPicks;
     std::unordered_set<std::string> highExpPicks;
-    for (quint32 seed = 1; seed <= 80; ++seed) {
+    for (std::uint32_t seed = 1; seed <= 80; ++seed) {
         std::mt19937_64 rngLow(seed);
         RadioSession lowSession(pool, {}, idf, /*exploration=*/0, 1'700'000'000, &rngLow);
         const auto lowPick = lowSession.nextTracks(1, {}, [](const std::string &p) {
             Track t; t.path = p; return t;
         });
-        QCOMPARE(lowPick.size(), 1);
+        NT_COMPARE(lowPick.size(), 1);
         lowExpPicks.insert(lowPick.front().path);
 
         std::mt19937_64 rngHigh(seed);
@@ -5201,16 +5315,16 @@ void RadioTest::radioSessionBoltzmannExplorationScalesWindowAndSpread()
         const auto highPick = highSession.nextTracks(1, {}, [](const std::string &p) {
             Track t; t.path = p; return t;
         });
-        QCOMPARE(highPick.size(), 1);
+        NT_COMPARE(highPick.size(), 1);
         highExpPicks.insert(highPick.front().path);
     }
     // At exploration=0 (effectiveTopK=3, T=0.15), picks stay strictly within top 3.
-    QVERIFY(lowExpPicks.size() <= 3);
+    NT_VERIFY(lowExpPicks.size() <= 3);
     for (const std::string &p : lowExpPicks) {
-        QVERIFY2(p == "/cand-00.flac" || p == "/cand-01.flac" || p == "/cand-02.flac", p.c_str());
+        NT_VERIFY2(p == "/cand-00.flac" || p == "/cand-01.flac" || p == "/cand-02.flac", p.c_str());
     }
     // At exploration=100 (effectiveTopK=25, T=2.0), picks explore well beyond top 5.
-    QVERIFY2(highExpPicks.size() >= 10, qPrintable(QString::number(highExpPicks.size())));
+    NT_VERIFY2(highExpPicks.size() >= 10, std::to_string(highExpPicks.size()));
 }
 
 void RadioTest::radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossDecay()
@@ -5219,10 +5333,10 @@ void RadioTest::radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossD
     std::unordered_map<std::string, TrackScorer::Affinity> affinities;
     for (int i = 0; i < 20; ++i) {
         TrackScorer::Candidate c;
-        c.path = (QStringLiteral("/decay-%1.flac").arg(i, 2, 10, QLatin1Char('0'))).toStdString();
-        c.songKey = (QStringLiteral("song-%1").arg(i)).toStdString();
-        c.artistFolded = (QStringLiteral("artist-%1").arg(i % 7)).toStdString();
-        c.albumKey = (QStringLiteral("album-%1").arg(i)).toStdString();
+        c.path = "/decay-" + padInt(i, 2) + ".flac";
+        c.songKey = std::string("song-") + std::to_string(i) + "";
+        c.artistFolded = std::string("artist-") + std::to_string(i % 7) + "";
+        c.albumKey = std::string("album-") + std::to_string(i) + "";
         c.genresFolded = {"shoegaze"};
         c.year = 1990 + (i % 10);
         c.effectiveRating0To100 = 40 + (i * 3) % 61;
@@ -5260,7 +5374,7 @@ void RadioTest::radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossD
     RadioSession batchSession(pool, affinities, idf, seed, /*exploration=*/30, 1'700'000'000,
                               &batchRng, TrackScorer::defaultWeights(), {}, decay);
     const std::vector<Track> batchPicks = batchSession.nextTracks(8, {}, resolve);
-    QCOMPARE(batchPicks.size(), 8);
+    NT_COMPARE(batchPicks.size(), 8);
 
     // Reference: step one pick at a time while syncing only the batch-local artist window,
     // verifying every pick's exact score components match fresh TrackScorer::score().
@@ -5270,7 +5384,7 @@ void RadioTest::radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossD
         const auto candIt = std::find_if(pool.cbegin(), pool.cend(), [&](const auto &c) {
             return c.path == pickedPath;
         });
-        QVERIFY(candIt != pool.cend());
+        NT_VERIFY(candIt != pool.cend());
         TrackScorer::SeedContext ctx;
         ctx.genresFolded = seed.genresFolded;
         ctx.genreIdf = idf;
@@ -5281,15 +5395,14 @@ void RadioTest::radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossD
         ctx.sessionDecay = decay;
         const TrackScorer::Scored fresh = TrackScorer::score(*candIt, mapVal(affinities, pickedPath), ctx);
         const auto recorded = batchSession.reasonComponentsFor(pickedPath);
-        QCOMPARE(recorded.size(), fresh.components.size());
+        NT_COMPARE(recorded.size(), fresh.components.size());
         for (std::size_t ci = 0; ci < recorded.size(); ++ci) {
-            QCOMPARE(recorded.at(ci).name, fresh.components.at(ci).name);
-            QVERIFY(qFuzzyCompare(recorded.at(ci).value + 1.0, fresh.components.at(ci).value + 1.0));
+            NT_COMPARE(recorded.at(ci).name, fresh.components.at(ci).name);
+            NT_VERIFY(nt::fuzzyCompare(recorded.at(ci).value + 1.0, fresh.components.at(ci).value + 1.0));
         }
         recentArtists.push_back(candIt->artistFolded);
         while (recentArtists.size() > 3) recentArtists.erase(recentArtists.begin());
     }
 }
 
-QTEST_GUILESS_MAIN(RadioTest)
-#include "test_radio.moc"
+NT_MAIN(RadioTest)

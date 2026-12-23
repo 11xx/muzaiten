@@ -1,23 +1,29 @@
-#include <QScopeGuard>
-#include <QSet>
-#include <QString>
-#include <QTest>
-#include <QThread>
-#include <QVector>
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
+#include "native/Utf8.h"
+#include "search/SearchIndex.h"
+#include "search/SearchQuery.h"
+#include "search/SearchRecord.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <climits>
+#include <cstddef>
+#include <set>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #ifdef __linux__
 #include <dlfcn.h>
 #include <pthread.h>
 #endif
 
-#include "search/SearchIndex.h"
-#include "search/SearchQuery.h"
-#include "search/SearchRecord.h"
-
 using namespace Search;
+namespace native = muzaiten::native;
 
 #ifdef __linux__
 namespace {
@@ -45,78 +51,133 @@ extern "C" int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 }
 #endif
 
-static SearchRecord makeRecord(const QString &title,
-                                const QString &artist,
-                                const QString &album,
-                                const QString &path = {},
-                                const QString &date = {},
-                                const QString &codec = {},
-                                int sampleRateHz = 0,
-                                int bitrateKbps = 0,
-                                int channels = 0,
-                                int rating = -1)
+namespace {
+
+std::string fromUcs4(std::u32string_view s)
+{
+    std::string out;
+    for (char32_t cp : s) {
+        native::appendUtf8(out, cp);
+    }
+    return out;
+}
+
+SearchRecord makeRecord(std::string_view title,
+                        std::string_view artist,
+                        std::string_view album,
+                        std::string_view path = {},
+                        std::string_view date = {},
+                        std::string_view codec = {},
+                        int sampleRateHz = 0,
+                        int bitrateKbps = 0,
+                        int channels = 0,
+                        int rating = -1)
 {
     SearchRecord r;
-    r.title           = title.toStdString();
-    r.artistName      = artist.toStdString();
-    r.albumArtistName = artist.toStdString();
-    r.albumTitle      = album.toStdString();
-    r.date            = date.toStdString();
-    const QString fn  = path.section(QLatin1Char('/'), -1);
-    r.filename        = fn.toStdString();
-    r.path            = path.toStdString();
-    r.codec           = codec.toStdString();
+    r.title           = std::string(title);
+    r.artistName      = std::string(artist);
+    r.albumArtistName = std::string(artist);
+    r.albumTitle      = std::string(album);
+    r.date            = std::string(date);
+    const auto slash  = path.rfind('/');
+    const std::string_view fn = slash == std::string_view::npos ? path : path.substr(slash + 1);
+    r.filename        = std::string(fn);
+    r.path            = std::string(path);
+    r.codec           = std::string(codec);
     r.sampleRateHz    = sampleRateHz;
     r.bitrateKbps     = bitrateKbps;
     r.channels        = channels;
     r.rating0To100    = rating;
-    r.normTitle        = title.toLower().toStdString();
-    r.normArtist       = artist.toLower().toStdString();
-    r.normAlbumArtist  = artist.toLower().toStdString();
-    r.normAlbum        = album.toLower().toStdString();
-    r.normFilename     = fn.toLower().toStdString();
-    r.normPath         = path.toLower().toStdString();
+    r.normTitle       = native::toLowerUnicode(title);
+    r.normArtist      = native::toLowerUnicode(artist);
+    r.normAlbumArtist = r.normArtist;
+    r.normAlbum       = native::toLowerUnicode(album);
+    r.normFilename    = native::toLowerUnicode(fn);
+    r.normPath        = native::toLowerUnicode(path);
     return r;
 }
 
-static SearchRecord foldedPath(const QString &path)
+SearchRecord foldedPath(std::string_view path)
 {
     SearchRecord record = makeRecord({}, {}, {}, path);
     foldRecordNorms(record);
     return record;
 }
 
-class TestSearchIndex : public QObject {
-    Q_OBJECT
+} // namespace
 
-private slots:
+class TestSearchIndex final {
+public:
+    NT_SUITE(TestSearchIndex)
+        NT_CASE(persistenceSnapshotSurvivesClearAndRebuild)
+        NT_CASE(folderTreePreservesPlainResults)
+        NT_CASE(fuzzyPathStaysInsideAComponent)
+        NT_DATA_CASE(fuzzyIndexAgreesWithPerRecordMatcher)
+        NT_DATA_CASE(boundaryAndOrAgreeWithPerRecordMatcher)
+        NT_CASE(boundaryAndOrHighlight)
+        NT_CASE(fuzzyPathHighlightUsesOneComponent)
+        NT_CASE(emptyQuery_returnsNothing)
+        NT_CASE(singleTermMatchesTitle)
+        NT_CASE(orderlessAnd_bothTermsMustMatch)
+        NT_CASE(noMatchIfOnlyPartialAndMatch)
+        NT_CASE(smartCase_lowercaseIsCI)
+        NT_CASE(negatedTerm)
+        NT_CASE(fieldToken_artist)
+        NT_CASE(fieldToken_ext)
+        NT_CASE(fieldToken_khz_ge)
+        NT_CASE(fieldToken_rating_ge)
+        NT_CASE(rankingByScore)
+        NT_CASE(refactorStillScoreSortsInsteadOfDisplayOrder)
+        NT_CASE(fuzzyMode_matchesSubsequence)
+        NT_CASE(highlightPositionsPopulated)
+        NT_CASE(multipleTermsHighlightAllMatchesPerField)
+        NT_CASE(extendedFoldEnablesRomajiMatching)
+        NT_CASE(romanizedQueriesFindNonLatinArtists)
+        NT_CASE(conventionalKoreanNameQueriesFindHangul)
+        NT_CASE(chinesePolyphoneQueriesMatchBothReadings)
+        NT_CASE(crossScriptSearchFixtureMatrix)
+        NT_CASE(crossScriptReadingCollisionsKeepFieldRank)
+        NT_CASE(queriesInTheirOwnScriptFindTextContainingThem)
+        NT_CASE(highlightFollowsAlternateReadings)
+        NT_CASE(anchorsApplyToEachFoldedForm)
+        NT_CASE(appendGrowsIndexIncrementally)
+        NT_CASE(highlightMapsFoldedPositionsToDisplayChars)
+        NT_CASE(largeIndex_parallelScanCoversEveryRowOnce)
+        NT_CASE(batchFoldMatchesSerialFoldInOrder)
+        NT_CASE(batchFoldDegradesWhenThreadCreationFails)
+        NT_CASE(koreanRieulHieutLateralizationRecall)
+        NT_CASE(tiedChineseSegmentationRecall)
+        NT_CASE(escapedSpaceWholeWordPhraseMatching)
+        NT_CASE(totalMatchesReported)
+    NT_END_SUITE()
+
     void persistenceSnapshotSurvivesClearAndRebuild()
     {
         SearchIndex index;
-        index.build({makeRecord(QStringLiteral("Original"), {}, {})});
+        index.build({makeRecord("Original", {}, {})});
         const std::vector<SearchRecord> snapshot = index.records();
         const auto generation = index.generation();
         index.clear();
-        QVERIFY(index.isEmpty());
-        QVERIFY(index.generation() != generation);
-        QCOMPARE(index.records().capacity(), std::size_t(0));
-        index.append({makeRecord(QStringLiteral("Latest"), {}, {})});
-        QCOMPARE(snapshot.front().title, std::string("Original"));
-        QCOMPARE(index.records().front().title, std::string("Latest"));
+        NT_VERIFY(index.isEmpty());
+        NT_VERIFY(index.generation() != generation);
+        NT_COMPARE(index.records().capacity(), std::size_t{0});
+        index.append({makeRecord("Latest", {}, {})});
+        NT_COMPARE(snapshot.front().title, std::string("Original"));
+        NT_COMPARE(index.records().front().title, std::string("Latest"));
     }
 
     void folderTreePreservesPlainResults()
     {
         const std::vector<SearchRecord> records = {
-            foldedPath(QStringLiteral("/Music/Shared/Alpha/song.flac")),
-            foldedPath(QStringLiteral("/Music/Shared/Beta/other.mp3")),
-            foldedPath(QStringLiteral("/Other/Shared/Alpha/third.flac")),
-            foldedPath(QString::fromUtf8("/Рыбин/Борисенкоі/song.flac")),
-            foldedPath(QString::fromUtf8("/Рыбин/Борисенкоі/друга.flac")),
-            foldedPath(QString::fromUtf8("/Музика/Яблуко/пісня.flac")),
-            foldedPath(QStringLiteral("mpd:station")),
-            foldedPath(QStringLiteral("baretrack.flac")),
-            foldedPath(QString::fromUtf8("Music／Shared／Fullwidth.flac")),
+            foldedPath("/Music/Shared/Alpha/song.flac"),
+            foldedPath("/Music/Shared/Beta/other.mp3"),
+            foldedPath("/Other/Shared/Alpha/third.flac"),
+            foldedPath("/Рыбин/Борисенкоі/song.flac"),
+            foldedPath("/Рыбин/Борисенкоі/друга.flac"),
+            foldedPath("/Музика/Яблуко/пісня.flac"),
+            foldedPath("mpd:station"),
+            foldedPath("baretrack.flac"),
+            foldedPath("Music／Shared／Fullwidth.flac"),
         };
         SearchIndex built;
         built.build(records);
@@ -125,22 +186,18 @@ private slots:
         appended.append(std::vector<SearchRecord>(records.begin() + 3, records.begin() + 7));
         appended.append(std::vector<SearchRecord>(records.begin() + 7, records.end()));
         SearchIndex cleared;
-        cleared.build({foldedPath(QStringLiteral("obsolete/name.flac"))});
+        cleared.build({foldedPath("obsolete/name.flac")});
         cleared.clear();
         cleared.build(records);
 
-        const QStringList queries = {
-            QStringLiteral("music"), QStringLiteral("shared"), QStringLiteral("alpha"),
-            QStringLiteral("song"), QStringLiteral("path:shared"), QStringLiteral("path:music"),
-            QStringLiteral("path:mpd"), QStringLiteral("station"), QStringLiteral("baretrack"),
-            QStringLiteral("fullwidth"), QStringLiteral("ry"), QStringLiteral("borys"),
-            QStringLiteral("path:ry"), QStringLiteral("path:borys"),
-            QStringLiteral("^path:music"), QStringLiteral("path:shared/alpha"),
-            QStringLiteral("'music"), QStringLiteral("!shared"),
-            QStringLiteral("shared song"), QStringLiteral("shared !beta"),
+        const std::vector<std::string> queries = {
+            "music", "shared", "alpha", "song", "path:shared", "path:music",
+            "path:mpd", "station", "baretrack", "fullwidth", "ry", "borys",
+            "path:ry", "path:borys", "^path:music", "path:shared/alpha",
+            "'music", "!shared", "shared song", "shared !beta",
         };
-        for (const QString &text : queries) {
-            const SearchQuery query = SearchQuery::parse(text.toStdString());
+        for (const std::string &text : queries) {
+            const SearchQuery query = SearchQuery::parse(text);
             struct Hit { int score; int index; };
             std::vector<Hit> expected;
             for (std::size_t i = 0; i < records.size(); ++i) {
@@ -153,24 +210,24 @@ private slots:
             for (const SearchIndex *index : {&built, &appended, &cleared}) {
                 int total = -1;
                 const auto actual = index->match(query, false, {}, &total);
-                QCOMPARE(total, static_cast<int>(expected.size()));
-                QCOMPARE(actual.size(), expected.size());
+                NT_COMPARE(total, static_cast<int>(expected.size()));
+                NT_COMPARE(actual.size(), expected.size());
                 for (std::size_t i = 0; i < actual.size(); ++i) {
-                    QCOMPARE(actual[i].index, expected[i].index);
-                    QCOMPARE(actual[i].score, expected[i].score);
+                    NT_COMPARE(actual[i].index, expected[i].index);
+                    NT_COMPARE(actual[i].score, expected[i].score);
                 }
             }
         }
-        for (const QString &text : {QStringLiteral("shared"), QStringLiteral("song"),
-                                    QStringLiteral("borys"), QStringLiteral("path:ry")}) {
-            const SearchQuery query = SearchQuery::parse(text.toStdString());
+        for (const std::string &text : {std::string("shared"), std::string("song"),
+                                        std::string("borys"), std::string("path:ry")}) {
+            const SearchQuery query = SearchQuery::parse(text);
             const auto expected = built.match(query, true);
             for (const SearchIndex *index : {&appended, &cleared}) {
                 const auto actual = index->match(query, true);
-                QCOMPARE(actual.size(), expected.size());
+                NT_COMPARE(actual.size(), expected.size());
                 for (std::size_t i = 0; i < actual.size(); ++i) {
-                    QCOMPARE(actual[i].index, expected[i].index);
-                    QCOMPARE(actual[i].score, expected[i].score);
+                    NT_COMPARE(actual[i].index, expected[i].index);
+                    NT_COMPARE(actual[i].score, expected[i].score);
                 }
             }
         }
@@ -179,14 +236,14 @@ private slots:
     void fuzzyPathStaysInsideAComponent()
     {
         SearchIndex index;
-        index.build({foldedPath(QStringLiteral("/a/c/zzz.bin")),
-                     foldedPath(QStringLiteral("/ac/zzz.bin")),
-                     foldedPath(QStringLiteral("/root/zzz.bin"))});
+        index.build({foldedPath("/a/c/zzz.bin"),
+                     foldedPath("/ac/zzz.bin"),
+                     foldedPath("/root/zzz.bin")});
         const auto free = index.match(SearchQuery::parse("ac"), true);
-        QCOMPARE(free.size(), std::size_t{1});
-        QCOMPARE(free[0].index, 1);
+        NT_COMPARE(free.size(), std::size_t{1});
+        NT_COMPARE(free[0].index, 1);
         const auto scoped = index.match(SearchQuery::parse("path:ac"), true);
-        QCOMPARE(scoped.size(), std::size_t{2});
+        NT_COMPARE(scoped.size(), std::size_t{2});
     }
 
     // Each case is one class of record the index used to decide differently
@@ -195,37 +252,32 @@ private slots:
     // documented rule.
     void fuzzyIndexAgreesWithPerRecordMatcher_data()
     {
-        QTest::addColumn<QString>("path");
-        QTest::addColumn<QString>("query");
-        QTest::addColumn<bool>("referenceMatches");
         // The matcher let a fuzzy free-text term span folders, so the index,
         // which aligns inside one folder or file name, dropped the record.
-        QTest::newRow("term spanning folders") << QStringLiteral("/a/c/zzz.bin") << QStringLiteral("ac") << false;
+        nt::addRow("term spanning folders", std::string("/a/c/zzz.bin"), std::string("ac"), false);
         // A negated term was a fuzzy exclusion: the matcher excluded letters
         // spanning folders that the index let through. `!` is exact.
-        QTest::newRow("negation spanning folders") << QStringLiteral("/a/c/zzz.bin") << QStringLiteral("!ac") << true;
-        QTest::newRow("negation inside a folder") << QStringLiteral("/abc/zzz.bin") << QStringLiteral("!ac") << true;
+        nt::addRow("negation spanning folders", std::string("/a/c/zzz.bin"), std::string("!ac"), true);
+        nt::addRow("negation inside a folder", std::string("/abc/zzz.bin"), std::string("!ac"), true);
         // Both matched, but the matcher scored the alignment inside the whole
         // path while the index scored it inside the file name, so rank differed.
-        QTest::newRow("score of a file name") << QStringLiteral("/xy/ab.flac") << QStringLiteral("ab") << true;
+        nt::addRow("score of a file name", std::string("/xy/ab.flac"), std::string("ab"), true);
     }
 
     void fuzzyIndexAgreesWithPerRecordMatcher()
     {
-        QFETCH(QString, path);
-        QFETCH(QString, query);
-        QFETCH(bool, referenceMatches);
+        const auto &[path, query, referenceMatches] = nt::fetch<std::string, std::string, bool>();
         const SearchRecord record = foldedPath(path);
-        const SearchQuery parsed = SearchQuery::parse(query.toStdString());
+        const SearchQuery parsed = SearchQuery::parse(query);
         const int reference = matchSearchRecord(record, parsed, true);
         SearchIndex index;
         index.build({record});
         int total = -1;
         const auto results = index.match(parsed, true, {}, &total);
-        QCOMPARE(total, reference != INT_MIN ? 1 : 0);
-        QCOMPARE(static_cast<int>(results.size()), total);
-        if (total) QCOMPARE(results.front().score, reference);
-        QCOMPARE(reference != INT_MIN, referenceMatches);
+        NT_COMPARE(total, reference != INT_MIN ? 1 : 0);
+        NT_COMPARE(static_cast<int>(results.size()), total);
+        if (total) NT_COMPARE(results.front().score, reference);
+        NT_COMPARE(reference != INT_MIN, referenceMatches);
     }
 
     // The index answers `'word'` and `|` exactly as the per-record matcher
@@ -235,62 +287,58 @@ private slots:
     // combining mark.
     void boundaryAndOrAgreeWithPerRecordMatcher_data()
     {
-        QTest::addColumn<QString>("query");
-        QTest::addColumn<QVector<int>>("expected");
-        QTest::newRow("word in a folder") << QStringLiteral("'rock'") << QVector<int>{0, 1};
-        QTest::newRow("part of a folder") << QStringLiteral("'roc'") << QVector<int>{};
-        QTest::newRow("word in a file name") << QStringLiteral("'roll'") << QVector<int>{0};
-        QTest::newRow("path field") << QStringLiteral("'path:rock'") << QVector<int>{0, 1};
-        QTest::newRow("single letter") << QStringLiteral("'a'") << QVector<int>{2};
-        QTest::newRow("negated word") << QStringLiteral("!'rock'") << QVector<int>{2, 3, 4, 5};
-        QTest::newRow("astral letter continues a word")
-            << QString::fromUtf8("'\xf0\xa0\x80\x80'") << QVector<int>{3};
-        QTest::newRow("mark continues a word")
-            << QString::fromUtf8("'\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4'")
-            << QVector<int>{};
-        QTest::newRow("whole word with marks")
-            << QString::fromUtf8("'\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4\xe0\xa5\x87'")
-            << QVector<int>{4};
-        QTest::newRow("alternatives") << QStringLiteral("jazz | 'rock'") << QVector<int>{0, 1, 2};
-        QTest::newRow("alternatives and a term") << QStringLiteral("jazz | rock 'roll'") << QVector<int>{0};
-        QTest::newRow("negated alternative") << QStringLiteral("!rock | jazz") << QVector<int>{2, 3, 4, 5};
-        QTest::newRow("field alternatives") << QStringLiteral("artist:quiet | title:a") << QVector<int>{1, 2};
-        QTest::newRow("anchored alternatives") << QStringLiteral("^/m | ^a") << QVector<int>{0, 1, 2, 3, 4, 5};
+        nt::addRow("word in a folder", std::string("'rock'"), std::vector<int>{0, 1});
+        nt::addRow("part of a folder", std::string("'roc'"), std::vector<int>{});
+        nt::addRow("word in a file name", std::string("'roll'"), std::vector<int>{0});
+        nt::addRow("path field", std::string("'path:rock'"), std::vector<int>{0, 1});
+        nt::addRow("single letter", std::string("'a'"), std::vector<int>{2});
+        nt::addRow("negated word", std::string("!'rock'"), std::vector<int>{2, 3, 4, 5});
+        nt::addRow("astral letter continues a word",
+                   std::string("'\xf0\xa0\x80\x80'"), std::vector<int>{3});
+        nt::addRow("mark continues a word",
+                   std::string("'\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4'"),
+                   std::vector<int>{});
+        nt::addRow("whole word with marks",
+                   std::string("'\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4\xe0\xa5\x87'"),
+                   std::vector<int>{4});
+        nt::addRow("alternatives", std::string("jazz | 'rock'"), std::vector<int>{0, 1, 2});
+        nt::addRow("alternatives and a term", std::string("jazz | rock 'roll'"), std::vector<int>{0});
+        nt::addRow("negated alternative", std::string("!rock | jazz"), std::vector<int>{2, 3, 4, 5});
+        nt::addRow("field alternatives", std::string("artist:quiet | title:a"), std::vector<int>{1, 2});
+        nt::addRow("anchored alternatives", std::string("^/m | ^a"), std::vector<int>{0, 1, 2, 3, 4, 5});
     }
 
     void boundaryAndOrAgreeWithPerRecordMatcher()
     {
-        QFETCH(QString, query);
-        QFETCH(QVector<int>, expected);
+        const auto &[query, expected] = nt::fetch<std::string, std::vector<int>>();
         const std::vector<SearchRecord> records = {
-            makeRecord(QStringLiteral("Night"), QStringLiteral("Loud"), QStringLiteral("One"),
-                       QStringLiteral("/music/rock/roll.flac")),
-            makeRecord(QStringLiteral("Day"), QStringLiteral("Quiet"), QStringLiteral("Two"),
-                       QStringLiteral("/music/rock/rolls.flac")),
-            makeRecord(QStringLiteral("A jazz tune"), QStringLiteral("Quiet"), QStringLiteral("Three"),
-                       QStringLiteral("/music/rocks/x.flac")),
-            makeRecord(QString::fromUtf8("\xf0\xa0\x80\x80 \xf0\xa0\x80\x80\xf0\xa0\x80\x81"),
-                       QStringLiteral("Other"), QStringLiteral("Four"), QStringLiteral("/music/y.flac")),
-            makeRecord(QString::fromUtf8("\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4\xe0\xa5\x87"),
-                       QStringLiteral("Other"), QStringLiteral("Five"), QStringLiteral("/music/z.flac")),
-            makeRecord(QString::fromUtf8("\xf0\xa0\x80\x81\xf0\xa0\x80\x80 \xf0\xa0\x80\x80\xf0\xa0\x80\x81"),
-                       QStringLiteral("Other"), QStringLiteral("Six"), QStringLiteral("/music/w.flac")),
+            makeRecord("Night", "Loud", "One", "/music/rock/roll.flac"),
+            makeRecord("Day", "Quiet", "Two", "/music/rock/rolls.flac"),
+            makeRecord("A jazz tune", "Quiet", "Three", "/music/rocks/x.flac"),
+            makeRecord("\xf0\xa0\x80\x80 \xf0\xa0\x80\x80\xf0\xa0\x80\x81",
+                       "Other", "Four", "/music/y.flac"),
+            makeRecord("\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4\xe0\xa5\x87",
+                       "Other", "Five", "/music/z.flac"),
+            makeRecord("\xf0\xa0\x80\x81\xf0\xa0\x80\x80 \xf0\xa0\x80\x80\xf0\xa0\x80\x81",
+                       "Other", "Six", "/music/w.flac"),
         };
         SearchIndex index;
         index.build(records);
-        const SearchQuery parsed = SearchQuery::parse(query.toStdString());
+        const SearchQuery parsed = SearchQuery::parse(query);
         for (const bool fuzzy : {false, true}) {
-            QVector<int> reference;
+            std::vector<int> reference;
             for (std::size_t i = 0; i < records.size(); ++i) {
-                if (matchSearchRecord(records[i], parsed, fuzzy) != INT_MIN) reference.append(static_cast<int>(i));
+                if (matchSearchRecord(records[i], parsed, fuzzy) != INT_MIN) {
+                    reference.push_back(static_cast<int>(i));
+                }
             }
-            QCOMPARE(reference, expected);
+            NT_COMPARE(reference, expected);
             int total = -1;
             const auto results = index.match(parsed, fuzzy, {}, &total);
-            QCOMPARE(total, static_cast<int>(expected.size()));
+            NT_COMPARE(total, static_cast<int>(expected.size()));
             for (const ScoredResult &result : results) {
-                QVERIFY(expected.contains(result.index));
-                QCOMPARE(result.score, matchSearchRecord(records[static_cast<std::size_t>(result.index)], parsed, fuzzy));
+                NT_VERIFY(std::find(expected.begin(), expected.end(), result.index) != expected.end());
+                NT_COMPARE(result.score, matchSearchRecord(records[static_cast<std::size_t>(result.index)], parsed, fuzzy));
             }
         }
     }
@@ -300,15 +348,15 @@ private slots:
     void boundaryAndOrHighlight()
     {
         for (const bool fuzzy : {false, true}) {
-            QCOMPARE(highlightPositions("Rocky Rock", SearchQuery::parse("'rock'"),
-                                        HighlightField::Title, fuzzy),
-                     (std::vector<int>{6, 7, 8, 9}));
-            QCOMPARE(highlightPositions("Rock Rocky", SearchQuery::parse("^'rock'"),
-                                        HighlightField::Title, fuzzy),
-                     (std::vector<int>{0, 1, 2, 3}));
-            QCOMPARE(highlightPositions("Blue Jazz", SearchQuery::parse("'jazz' | blue"),
-                                        HighlightField::Title, fuzzy),
-                     (std::vector<int>{0, 1, 2, 3, 5, 6, 7, 8}));
+            NT_COMPARE(highlightPositions("Rocky Rock", SearchQuery::parse("'rock'"),
+                                          HighlightField::Title, fuzzy),
+                       (std::vector<int>{6, 7, 8, 9}));
+            NT_COMPARE(highlightPositions("Rock Rocky", SearchQuery::parse("^'rock'"),
+                                          HighlightField::Title, fuzzy),
+                       (std::vector<int>{0, 1, 2, 3}));
+            NT_COMPARE(highlightPositions("Blue Jazz", SearchQuery::parse("'jazz' | blue"),
+                                          HighlightField::Title, fuzzy),
+                       (std::vector<int>{0, 1, 2, 3, 5, 6, 7, 8}));
         }
     }
 
@@ -317,137 +365,121 @@ private slots:
         const auto free = highlightPositions("/archive/acme/file.flac",
                                              SearchQuery::parse("ame"),
                                              HighlightField::Path, true);
-        QCOMPARE(free, (std::vector<int>{9, 11, 12}));
+        NT_COMPARE(free, (std::vector<int>{9, 11, 12}));
         const auto scoped = highlightPositions("/a/c/file.flac",
                                                SearchQuery::parse("path:ac"),
                                                HighlightField::Path, true);
-        QVERIFY(std::find(scoped.begin(), scoped.end(), 1) != scoped.end());
-        QVERIFY(std::find(scoped.begin(), scoped.end(), 3) != scoped.end());
+        NT_VERIFY(std::find(scoped.begin(), scoped.end(), 1) != scoped.end());
+        NT_VERIFY(std::find(scoped.begin(), scoped.end(), 3) != scoped.end());
     }
 
     void emptyQuery_returnsNothing()
     {
         SearchIndex idx;
-        idx.build({makeRecord(QStringLiteral("So What"), QStringLiteral("Miles Davis"),
-                               QStringLiteral("Kind of Blue"))});
+        idx.build({makeRecord("So What", "Miles Davis", "Kind of Blue")});
         const SearchQuery q = SearchQuery::parse("");
         const auto results = idx.match(q, false);
-        QVERIFY(results.empty());
+        NT_VERIFY(results.empty());
     }
 
     void singleTermMatchesTitle()
     {
         SearchIndex idx;
-        idx.build({makeRecord(QStringLiteral("So What"), QStringLiteral("Miles Davis"),
-                               QStringLiteral("Kind of Blue"))});
+        idx.build({makeRecord("So What", "Miles Davis", "Kind of Blue")});
         const auto results = idx.match(SearchQuery::parse("what"), false);
-        QCOMPARE(results.size(), std::size_t{1});
-        QCOMPARE(results[0].rec.title, std::string("So What"));
+        NT_COMPARE(results.size(), std::size_t{1});
+        NT_COMPARE(results[0].rec.title, std::string("So What"));
     }
 
     void orderlessAnd_bothTermsMustMatch()
     {
         SearchIndex idx;
         idx.build({
-            makeRecord(QStringLiteral("So What"), QStringLiteral("Miles Davis"),
-                       QStringLiteral("Kind of Blue")),
-            makeRecord(QStringLiteral("Autumn Leaves"), QStringLiteral("Miles Davis"),
-                       QStringLiteral("Workin'")),
+            makeRecord("So What", "Miles Davis", "Kind of Blue"),
+            makeRecord("Autumn Leaves", "Miles Davis", "Workin'"),
         });
-        // "blue miles" — both must match somewhere
+        // "blue miles": both must match somewhere
         const auto results = idx.match(SearchQuery::parse("blue miles"), false);
-        QCOMPARE(results.size(), std::size_t{1});
-        QCOMPARE(results[0].rec.title, std::string("So What"));
+        NT_COMPARE(results.size(), std::size_t{1});
+        NT_COMPARE(results[0].rec.title, std::string("So What"));
     }
 
     void noMatchIfOnlyPartialAndMatch()
     {
         SearchIndex idx;
-        idx.build({makeRecord(QStringLiteral("So What"), QStringLiteral("Miles Davis"),
-                               QStringLiteral("Kind of Blue"))});
+        idx.build({makeRecord("So What", "Miles Davis", "Kind of Blue")});
         const auto results = idx.match(SearchQuery::parse("blue bowie"), false);
-        QVERIFY(results.empty());
+        NT_VERIFY(results.empty());
     }
 
     void smartCase_lowercaseIsCI()
     {
         SearchIndex idx;
-        idx.build({makeRecord(QStringLiteral("Kind of Blue"), QStringLiteral("Miles Davis"),
-                               QStringLiteral("Kind of Blue"))});
-        // lowercase query → case-insensitive
+        idx.build({makeRecord("Kind of Blue", "Miles Davis", "Kind of Blue")});
+        // lowercase query -> case-insensitive
         const auto results = idx.match(SearchQuery::parse("kind of blue"), false);
-        QCOMPARE(results.size(), std::size_t{1});
+        NT_COMPARE(results.size(), std::size_t{1});
     }
 
     void negatedTerm()
     {
         SearchIndex idx;
         idx.build({
-            makeRecord(QStringLiteral("So What"), QStringLiteral("Miles Davis"),
-                       QStringLiteral("Kind of Blue")),
-            makeRecord(QStringLiteral("Autumn Leaves"), QStringLiteral("Miles Davis"),
-                       QStringLiteral("Workin'")),
+            makeRecord("So What", "Miles Davis", "Kind of Blue"),
+            makeRecord("Autumn Leaves", "Miles Davis", "Workin'"),
         });
         // All miles tracks except those matching "blue"
         const auto results = idx.match(SearchQuery::parse("miles !blue"), false);
-        QCOMPARE(results.size(), std::size_t{1});
-        QCOMPARE(results[0].rec.title, std::string("Autumn Leaves"));
+        NT_COMPARE(results.size(), std::size_t{1});
+        NT_COMPARE(results[0].rec.title, std::string("Autumn Leaves"));
     }
 
     void fieldToken_artist()
     {
         SearchIndex idx;
         idx.build({
-            makeRecord(QStringLiteral("So What"), QStringLiteral("Miles Davis"),
-                       QStringLiteral("Kind of Blue")),
-            makeRecord(QStringLiteral("Hello"),   QStringLiteral("Adele"),
-                       QStringLiteral("21")),
+            makeRecord("So What", "Miles Davis", "Kind of Blue"),
+            makeRecord("Hello", "Adele", "21"),
         });
         const auto results = idx.match(SearchQuery::parse("artist:davis"), false);
-        QCOMPARE(results.size(), std::size_t{1});
-        QCOMPARE(results[0].rec.artistName, std::string("Miles Davis"));
+        NT_COMPARE(results.size(), std::size_t{1});
+        NT_COMPARE(results[0].rec.artistName, std::string("Miles Davis"));
     }
 
     void fieldToken_ext()
     {
         SearchIndex idx;
         idx.build({
-            makeRecord(QStringLiteral("Track 1"), QStringLiteral("Artist"), QStringLiteral("Album"),
-                       QStringLiteral("/music/a.flac"), {}, QStringLiteral("flac")),
-            makeRecord(QStringLiteral("Track 2"), QStringLiteral("Artist"), QStringLiteral("Album"),
-                       QStringLiteral("/music/b.mp3"), {}, QStringLiteral("mp3")),
+            makeRecord("Track 1", "Artist", "Album", "/music/a.flac", {}, "flac"),
+            makeRecord("Track 2", "Artist", "Album", "/music/b.mp3", {}, "mp3"),
         });
         const auto results = idx.match(SearchQuery::parse("ext:flac"), false);
-        QCOMPARE(results.size(), std::size_t{1});
-        QCOMPARE(results[0].rec.codec, std::string("flac"));
+        NT_COMPARE(results.size(), std::size_t{1});
+        NT_COMPARE(results[0].rec.codec, std::string("flac"));
     }
 
     void fieldToken_khz_ge()
     {
         SearchIndex idx;
         idx.build({
-            makeRecord(QStringLiteral("HiRes"), QStringLiteral("A"), QStringLiteral("B"),
-                       {}, {}, {}, 96000, 0),
-            makeRecord(QStringLiteral("RedBook"), QStringLiteral("A"), QStringLiteral("B"),
-                       {}, {}, {}, 44100, 0),
+            makeRecord("HiRes", "A", "B", {}, {}, {}, 96000, 0),
+            makeRecord("RedBook", "A", "B", {}, {}, {}, 44100, 0),
         });
         const auto results = idx.match(SearchQuery::parse("khz:>=96"), false);
-        QCOMPARE(results.size(), std::size_t{1});
-        QCOMPARE(results[0].rec.title, std::string("HiRes"));
+        NT_COMPARE(results.size(), std::size_t{1});
+        NT_COMPARE(results[0].rec.title, std::string("HiRes"));
     }
 
     void fieldToken_rating_ge()
     {
         SearchIndex idx;
         idx.build({
-            makeRecord(QStringLiteral("Loved"), QStringLiteral("A"), QStringLiteral("B"),
-                       {}, {}, {}, 0, 0, 0, 90),
-            makeRecord(QStringLiteral("Meh"),   QStringLiteral("A"), QStringLiteral("B"),
-                       {}, {}, {}, 0, 0, 0, 50),
+            makeRecord("Loved", "A", "B", {}, {}, {}, 0, 0, 0, 90),
+            makeRecord("Meh", "A", "B", {}, {}, {}, 0, 0, 0, 50),
         });
         const auto results = idx.match(SearchQuery::parse("rating:>=80"), false);
-        QCOMPARE(results.size(), std::size_t{1});
-        QCOMPARE(results[0].rec.title, std::string("Loved"));
+        NT_COMPARE(results.size(), std::size_t{1});
+        NT_COMPARE(results[0].rec.title, std::string("Loved"));
     }
 
     void rankingByScore()
@@ -455,39 +487,34 @@ private slots:
         // A title match should rank higher than a path-only match.
         SearchIndex idx;
         idx.build({
-            makeRecord(QStringLiteral("Some Random Song"), QStringLiteral("Artist"),
-                       QStringLiteral("Album"), QStringLiteral("/music/miles/some_random_song.flac")),
-            makeRecord(QStringLiteral("Miles Davis Special"), QStringLiteral("Artist"),
-                       QStringLiteral("Album"), QStringLiteral("/other/other.flac")),
+            makeRecord("Some Random Song", "Artist", "Album", "/music/miles/some_random_song.flac"),
+            makeRecord("Miles Davis Special", "Artist", "Album", "/other/other.flac"),
         });
         const auto results = idx.match(SearchQuery::parse("miles"), false);
         // Both should match, title match should come first
-        QCOMPARE(results.size(), std::size_t{2});
-        QCOMPARE(results[0].rec.title, std::string("Miles Davis Special"));
+        NT_COMPARE(results.size(), std::size_t{2});
+        NT_COMPARE(results[0].rec.title, std::string("Miles Davis Special"));
     }
 
     void refactorStillScoreSortsInsteadOfDisplayOrder()
     {
         SearchIndex idx;
         idx.build({
-            makeRecord(QStringLiteral("Path Only"), QStringLiteral("Artist"),
-                       QStringLiteral("Album"), QStringLiteral("/music/blue/path_only.flac")),
-            makeRecord(QStringLiteral("Blue Title"), QStringLiteral("Artist"),
-                       QStringLiteral("Album"), QStringLiteral("/music/zzz/blue_title.flac")),
+            makeRecord("Path Only", "Artist", "Album", "/music/blue/path_only.flac"),
+            makeRecord("Blue Title", "Artist", "Album", "/music/zzz/blue_title.flac"),
         });
         const auto results = idx.match(SearchQuery::parse("blue"), false);
-        QCOMPARE(results.size(), std::size_t{2});
-        QCOMPARE(results[0].rec.title, std::string("Blue Title"));
+        NT_COMPARE(results.size(), std::size_t{2});
+        NT_COMPARE(results[0].rec.title, std::string("Blue Title"));
     }
 
     void fuzzyMode_matchesSubsequence()
     {
         SearchIndex idx;
-        idx.build({makeRecord(QStringLiteral("So What"), QStringLiteral("Miles Davis"),
-                               QStringLiteral("Kind of Blue"))});
+        idx.build({makeRecord("So What", "Miles Davis", "Kind of Blue")});
         // "sw" should match "So What" in fuzzy mode (s from "So", w from "What")
         const auto results = idx.match(SearchQuery::parse("sw"), true);
-        QCOMPARE(results.size(), std::size_t{1});
+        NT_COMPARE(results.size(), std::size_t{1});
     }
 
     void highlightPositionsPopulated()
@@ -497,9 +524,9 @@ private slots:
             "So What",
             SearchQuery::parse("what"),
             Search::HighlightField::Title, false);
-        QVERIFY(!pos.empty());
-        QVERIFY(std::find(pos.begin(), pos.end(), 3) != pos.end());
-        QVERIFY(std::find(pos.begin(), pos.end(), 6) != pos.end());
+        NT_VERIFY(!pos.empty());
+        NT_VERIFY(std::find(pos.begin(), pos.end(), 3) != pos.end());
+        NT_VERIFY(std::find(pos.begin(), pos.end(), 6) != pos.end());
     }
 
     void multipleTermsHighlightAllMatchesPerField()
@@ -511,30 +538,30 @@ private slots:
             SearchQuery::parse("the nation of one"),
             Search::HighlightField::Title, false);
         // "The Nation Of One" has 14 non-space characters; all should be highlighted.
-        QSet<int> unique(pos.begin(), pos.end());
-        QVERIFY(unique.size() >= 14);
+        std::set<int> unique(pos.begin(), pos.end());
+        NT_VERIFY(unique.size() >= 14);
     }
 
     void extendedFoldEnablesRomajiMatching()
     {
         // A kana/kanji title with a kana sort reading: the unified fold romanizes
-        // both the title and the sort reading, so a romaji query matches — and
+        // both the title and the sort reading, so a romaji query matches, and
         // the raw sort name is folded in then freed.
-        SearchRecord r = makeRecord(QString::fromUtf8("三線の花"), QStringLiteral("BEGIN"), QStringLiteral("Best"));
+        SearchRecord r = makeRecord("三線の花", "BEGIN", "Best");
         r.titleSort = "サンシンノハナ";
         foldRecordNorms(r);
-        QVERIFY(r.titleSort.empty()); // folded in and reclaimed
+        NT_VERIFY(r.titleSort.empty()); // folded in and reclaimed
 
         SearchIndex idx;
         idx.build({r});
-        QCOMPARE(idx.match(SearchQuery::parse("sanshin"), false).size(), std::size_t{1});
+        NT_COMPARE(idx.match(SearchQuery::parse("sanshin"), false).size(), std::size_t{1});
     }
 
     void romanizedQueriesFindNonLatinArtists()
     {
-        SearchRecord korean = makeRecord(QStringLiteral("Song"), QString::fromUtf8("악단광칠"), QStringLiteral("Album"));
-        SearchRecord pronounced = makeRecord(QString::fromUtf8("한국어"), QStringLiteral("Artist"), QStringLiteral("Album"));
-        SearchRecord japanese = makeRecord(QString::fromUtf8("東京の夜"), QStringLiteral("Artist"), QStringLiteral("Album"));
+        SearchRecord korean = makeRecord("Song", "악단광칠", "Album");
+        SearchRecord pronounced = makeRecord("한국어", "Artist", "Album");
+        SearchRecord japanese = makeRecord("東京の夜", "Artist", "Album");
         for (SearchRecord *r : {&korean, &pronounced, &japanese}) foldRecordNorms(*r);
 
         SearchIndex idx;
@@ -543,49 +570,47 @@ private slots:
             const auto results = idx.match(SearchQuery::parse(query), false);
             return results.size() == 1 ? results.front().rec.title : std::string();
         };
-        QCOMPARE(titleOf("ak dan chil"), std::string("Song"));
-        QCOMPARE(titleOf("악단"), std::string("Song"));
-        QCOMPARE(titleOf("hangugeo"), std::string("한국어"));
-        QCOMPARE(titleOf("hangukeo"), std::string("한국어"));
-        QCOMPARE(titleOf("tokyo"), std::string("東京の夜"));
-        QCOMPARE(titleOf("dongjing"), std::string("東京の夜"));
-        QCOMPARE(titleOf("東"), std::string("東京の夜"));
-        QCOMPARE(titleOf("^title:tokyo"), std::string("東京の夜"));
+        NT_COMPARE(titleOf("ak dan chil"), std::string("Song"));
+        NT_COMPARE(titleOf("악단"), std::string("Song"));
+        NT_COMPARE(titleOf("hangugeo"), std::string("한국어"));
+        NT_COMPARE(titleOf("hangukeo"), std::string("한국어"));
+        NT_COMPARE(titleOf("tokyo"), std::string("東京の夜"));
+        NT_COMPARE(titleOf("dongjing"), std::string("東京の夜"));
+        NT_COMPARE(titleOf("東"), std::string("東京の夜"));
+        NT_COMPARE(titleOf("^title:tokyo"), std::string("東京の夜"));
 
-        SearchRecord mixed = makeRecord(QString::fromUtf8("한국어Müller"), QStringLiteral("Artist"), QStringLiteral("Album"));
+        SearchRecord mixed = makeRecord("한국어Müller", "Artist", "Album");
         foldRecordNorms(mixed);
         SearchIndex mixedIndex;
         mixedIndex.build({mixed});
-        for (const std::string &query : {"hangugeoMüller", "hangugeomueller", "한국어mueller"}) {
-            QVERIFY2(mixedIndex.match(SearchQuery::parse(query), false).size() == 1, query.c_str());
+        for (const char *query : {"hangugeoMüller", "hangugeomueller", "한국어mueller"}) {
+            NT_VERIFY2(mixedIndex.match(SearchQuery::parse(query), false).size() == 1, query);
         }
     }
 
     void conventionalKoreanNameQueriesFindHangul()
     {
-        SearchRecord artist = makeRecord(QStringLiteral("Song"), QString::fromUtf8("이지은"),
-                                         QStringLiteral("Album"));
+        SearchRecord artist = makeRecord("Song", "이지은", "Album");
         foldRecordNorms(artist);
 
         SearchIndex idx;
         idx.build({artist});
         const auto results = idx.match(SearchQuery::parse("lee jieun"), false);
-        QCOMPARE(results.size(), std::size_t{1});
-        QCOMPARE(results.front().rec.artistName, std::string("이지은"));
+        NT_COMPARE(results.size(), std::size_t{1});
+        NT_COMPARE(results.front().rec.artistName, std::string("이지은"));
     }
 
     void chinesePolyphoneQueriesMatchBothReadings()
     {
-        SearchRecord record = makeRecord(QString::fromUtf8("长发"), QStringLiteral("Artist"),
-                                         QStringLiteral("Album"));
+        SearchRecord record = makeRecord("长发", "Artist", "Album");
         foldRecordNorms(record);
 
         SearchIndex idx;
         idx.build({record});
-        for (const std::string &query : {"zhangfa", "changfa"}) {
+        for (const char *query : {"zhangfa", "changfa"}) {
             const auto results = idx.match(SearchQuery::parse(query), false);
-            QCOMPARE(results.size(), std::size_t{1});
-            QCOMPARE(results.front().rec.title, std::string("长发"));
+            NT_COMPARE(results.size(), std::size_t{1});
+            NT_COMPARE(results.front().rec.title, std::string("长发"));
         }
     }
 
@@ -653,63 +678,60 @@ private slots:
         // FoldJapanese.cpp reads the seeded 三線 word; its seed table has no single 線 reading.
         // foldgen.py has no Mro transliteration rule, so unhandled letters keep their surface.
         for (const Fixture &fixture : fixtures) {
-            SearchRecord record = makeRecord(QString::fromUtf8(fixture.title), QStringLiteral("Artist"),
-                                             QStringLiteral("Album"));
+            SearchRecord record = makeRecord(fixture.title, "Artist", "Album");
             record.titleSort = fixture.titleSort;
             foldRecordNorms(record);
 
             SearchIndex index;
             index.build({record});
             const auto results = index.match(SearchQuery::parse(fixture.query), false);
-            QVERIFY2(results.size() == (fixture.matches ? 1u : 0u), fixture.name);
-            if (fixture.matches) QCOMPARE(results.front().rec.title, std::string(fixture.title));
+            NT_VERIFY2(results.size() == (fixture.matches ? 1u : 0u), fixture.name);
+            if (fixture.matches) NT_COMPARE(results.front().rec.title, std::string(fixture.title));
         }
     }
 
     void crossScriptReadingCollisionsKeepFieldRank()
     {
-        SearchRecord simplifiedTitle = makeRecord(QString::fromUtf8("音乐"), QStringLiteral("Artist"),
-                                                  QStringLiteral("Album"));
-        SearchRecord traditionalArtist = makeRecord(QStringLiteral("Track"), QString::fromUtf8("音樂"),
-                                                    QStringLiteral("Album"));
+        SearchRecord simplifiedTitle = makeRecord("音乐", "Artist", "Album");
+        SearchRecord traditionalArtist = makeRecord("Track", "音樂", "Album");
         foldRecordNorms(simplifiedTitle);
         foldRecordNorms(traditionalArtist);
 
         SearchIndex index;
         index.build({simplifiedTitle, traditionalArtist});
         const auto results = index.match(SearchQuery::parse("yinyue"), false);
-        QCOMPARE(results.size(), std::size_t{2});
-        QCOMPARE(results[0].rec.title, std::string("音乐"));
-        QCOMPARE(results[1].rec.title, std::string("Track"));
-        QVERIFY(results[0].score > results[1].score);
+        NT_COMPARE(results.size(), std::size_t{2});
+        NT_COMPARE(results[0].rec.title, std::string("音乐"));
+        NT_COMPARE(results[1].rec.title, std::string("Track"));
+        NT_VERIFY(results[0].score > results[1].score);
     }
 
     void queriesInTheirOwnScriptFindTextContainingThem()
     {
         // A query typed in a script folds to its primary form, which must
         // occur in some fold of any text containing the query.
-        const QList<QPair<QString, QString>> cases = {
-            {QString::fromUtf8("パーティー"), QString::fromUtf8("テ")},
-            {QString::fromUtf8("パーティー"), QString::fromUtf8("ティ")},
-            {QString::fromUtf8("きゃく"), QString::fromUtf8("き")},
-            {QString::fromUtf8("きゃく"), QString::fromUtf8("ゃく")},
-            {QString::fromUtf8("հետ"), QString::fromUtf8("ետ")},
-            {QString::fromUtf8("Ուրախ"), QString::fromUtf8("րախ")},
-            {QString::fromUtf8("한국어"), QString::fromUtf8("국어")},
-            {QString::fromUtf8("東京の夜"), QString::fromUtf8("京の")},
-            {QString::fromUtf8("สวัสดี"), QString::fromUtf8("วัส")},
-            {QString::fromUtf8("Їхав Київ"), QString::fromUtf8("иїв")},
-            {QString::fromUtf8("こゝろ"), QString::fromUtf8("コヽロ")},
-            {QString::fromUtf8("つゞく"), QString::fromUtf8("ツヾク")},
-            {QString::fromUtf8("木々"), QString::fromUtf8("木〻")},
+        const std::vector<std::pair<std::string, std::string>> cases = {
+            {"パーティー", "テ"},
+            {"パーティー", "ティ"},
+            {"きゃく", "き"},
+            {"きゃく", "ゃく"},
+            {"հետ", "ետ"},
+            {"Ուրախ", "րախ"},
+            {"한국어", "국어"},
+            {"東京の夜", "京の"},
+            {"สวัสดี", "วัส"},
+            {"Їхав Київ", "иїв"},
+            {"こゝろ", "コヽロ"},
+            {"つゞく", "ツヾク"},
+            {"木々", "木〻"},
         };
         for (const auto &[text, query] : cases) {
-            SearchRecord r = makeRecord(text, QStringLiteral("Artist"), QStringLiteral("Album"));
+            SearchRecord r = makeRecord(text, "Artist", "Album");
             foldRecordNorms(r);
             SearchIndex idx;
             idx.build({r});
-            QVERIFY2(idx.match(SearchQuery::parse(query.toStdString()), false).size() == 1,
-                     qPrintable(query + QStringLiteral(" in ") + text));
+            NT_VERIFY2(idx.match(SearchQuery::parse(query), false).size() == 1,
+                       query + " in " + text);
         }
     }
 
@@ -720,24 +742,24 @@ private slots:
         const std::vector<int> pos = Search::highlightPositions(
             "한국어 노래", SearchQuery::parse("hangugeo"),
             Search::HighlightField::Title, false);
-        QCOMPARE(pos, (std::vector<int>{0, 1, 2}));
+        NT_COMPARE(pos, (std::vector<int>{0, 1, 2}));
     }
 
     void anchorsApplyToEachFoldedForm()
     {
         // The norm carries the display fold and the sort-name fold; an anchor
         // answers against either one, never against their concatenation.
-        SearchRecord r = makeRecord(QStringLiteral("The Wall"), QStringLiteral("Pink Floyd"), QStringLiteral("The Wall"));
+        SearchRecord r = makeRecord("The Wall", "Pink Floyd", "The Wall");
         r.titleSort = "Wall, The";
         foldRecordNorms(r);
 
         SearchIndex idx;
         idx.build({r});
-        for (const std::string &query : {"title:wall$", "^title:wall", "^title:the", "title:the$"}) {
-            QVERIFY2(idx.match(SearchQuery::parse(query), false).size() == 1, query.c_str());
-            QVERIFY2(idx.match(SearchQuery::parse(query), true).size() == 1, query.c_str());
+        for (const char *query : {"title:wall$", "^title:wall", "^title:the", "title:the$"}) {
+            NT_VERIFY2(idx.match(SearchQuery::parse(query), false).size() == 1, query);
+            NT_VERIFY2(idx.match(SearchQuery::parse(query), true).size() == 1, query);
         }
-        QVERIFY(idx.match(SearchQuery::parse("^title:floyd"), false).empty());
+        NT_VERIFY(idx.match(SearchQuery::parse("^title:floyd"), false).empty());
     }
 
     void appendGrowsIndexIncrementally()
@@ -745,54 +767,54 @@ private slots:
         // Streaming build: append() must extend the index without disturbing the
         // records already in it, and queries must see the appended ones.
         SearchIndex idx;
-        idx.append({makeRecord(QStringLiteral("Alpha"), QStringLiteral("A"), QStringLiteral("X"))});
-        QCOMPARE(idx.size(), 1);
-        QCOMPARE(idx.match(SearchQuery::parse("alpha"), false).size(), std::size_t{1});
+        idx.append({makeRecord("Alpha", "A", "X")});
+        NT_COMPARE(idx.size(), 1);
+        NT_COMPARE(idx.match(SearchQuery::parse("alpha"), false).size(), std::size_t{1});
 
-        idx.append({makeRecord(QStringLiteral("Beta"), QStringLiteral("B"), QStringLiteral("Y")),
-                    makeRecord(QStringLiteral("Gamma"), QStringLiteral("G"), QStringLiteral("Z"))});
-        QCOMPARE(idx.size(), 3);
-        QCOMPARE(idx.match(SearchQuery::parse("alpha"), false).size(), std::size_t{1}); // still there
-        QCOMPARE(idx.match(SearchQuery::parse("gamma"), false).size(), std::size_t{1}); // newly visible
+        idx.append({makeRecord("Beta", "B", "Y"),
+                    makeRecord("Gamma", "G", "Z")});
+        NT_COMPARE(idx.size(), 3);
+        NT_COMPARE(idx.match(SearchQuery::parse("alpha"), false).size(), std::size_t{1}); // still there
+        NT_COMPARE(idx.match(SearchQuery::parse("gamma"), false).size(), std::size_t{1}); // newly visible
     }
 
     void highlightMapsFoldedPositionsToDisplayChars()
     {
-        // Accented title, plain query — highlight the original (accented) chars.
+        // Accented title, plain query: highlight the original (accented) chars.
         const std::vector<int> cafe = Search::highlightPositions(
             "Café", SearchQuery::parse("cafe"),
             Search::HighlightField::Title, false);
-        QCOMPARE(cafe, (std::vector<int>{0, 1, 2, 3}));
+        NT_COMPARE(cafe, (std::vector<int>{0, 1, 2, 3}));
 
-        // Expansion (ß→ss): both folded chars map back to the single source char.
+        // Expansion (ß->ss): both folded chars map back to the single source char.
         const std::vector<int> strasse = Search::highlightPositions(
             "Straße", SearchQuery::parse("strasse"),
             Search::HighlightField::Title, false);
-        QCOMPARE(strasse, (std::vector<int>{0, 1, 2, 3, 4, 5}));
+        NT_COMPARE(strasse, (std::vector<int>{0, 1, 2, 3, 4, 5}));
 
         // A character normalization replaces highlights itself (Kelvin sign).
         const std::vector<int> kelvin = Search::highlightPositions(
-            QString::fromUcs4(U"A\u212A").toStdString(), SearchQuery::parse("k"),
+            fromUcs4(U"A\u212A"), SearchQuery::parse("k"),
             Search::HighlightField::Title, false);
-        QCOMPARE(kelvin, (std::vector<int>{1}));
+        NT_COMPARE(kelvin, (std::vector<int>{1}));
         const std::vector<int> vowel = Search::highlightPositions(
-            QString::fromUcs4(U"A\u1169").toStdString(), SearchQuery::parse("o"),
+            fromUcs4(U"A\u1169"), SearchQuery::parse("o"),
             Search::HighlightField::Title, false);
-        QCOMPARE(vowel, (std::vector<int>{1}));
+        NT_COMPARE(vowel, (std::vector<int>{1}));
 
         // Romaji query highlights the underlying kana it romanizes.
         const std::vector<int> kana = Search::highlightPositions(
             "さんしん", SearchQuery::parse("shin"),
             Search::HighlightField::Title, false);
-        QVERIFY(std::find(kana.begin(), kana.end(), 2) != kana.end()); // し
-        QVERIFY(std::find(kana.begin(), kana.end(), 3) != kana.end()); // ん
+        NT_VERIFY(std::find(kana.begin(), kana.end(), 2) != kana.end()); // し
+        NT_VERIFY(std::find(kana.begin(), kana.end(), 3) != kana.end()); // ん
 
         // Dictionary word: a romaji query bolds the underlying kanji, spread
         // across the surface (三 and 線 both lit for "sanshin").
         const std::vector<int> kanji = Search::highlightPositions(
             "三線", SearchQuery::parse("sanshin"),
             Search::HighlightField::Title, false);
-        QCOMPARE(kanji, (std::vector<int>{0, 1}));
+        NT_COMPARE(kanji, (std::vector<int>{0, 1}));
     }
 
     void largeIndex_parallelScanCoversEveryRowOnce()
@@ -800,22 +822,23 @@ private slots:
         // Large indexes are scanned by several threads over contiguous slices.
         // Plant known matches straddling chunk boundaries (multiples of the
         // per-thread chunk) and at the first/last rows, then confirm each is
-        // found exactly once — no record skipped or double-scored at a seam.
+        // found exactly once: no record skipped or double-scored at a seam.
         const int N = 20000;
         std::vector<SearchRecord> recs;
         recs.reserve(static_cast<std::size_t>(N));
         for (int i = 0; i < N; ++i) {
             // Filler that never matches "zylophone"; carries its row in `date`.
-            recs.push_back(makeRecord(QStringLiteral("Filler Song"), QStringLiteral("Nobody"),
-                                      QStringLiteral("Misc"), {}, QString::number(i)));
+            recs.push_back(makeRecord("Filler Song", "Nobody", "Misc", {}, std::to_string(i)));
         }
-        QList<int> hitRows = {0, 1, N - 2, N - 1};
+        std::vector<int> hitRows = {0, 1, N - 2, N - 1};
         for (int b = 2500; b < N; b += 2500) {
-            hitRows << (b - 1) << b << (b + 1); // straddle each likely seam
+            hitRows.push_back(b - 1);
+            hitRows.push_back(b);
+            hitRows.push_back(b + 1); // straddle each likely seam
         }
         for (int row : hitRows) {
-            recs[static_cast<std::size_t>(row)] = makeRecord(QStringLiteral("Zylophone Dreams"), QStringLiteral("Nobody"),
-                                                             QStringLiteral("Misc"), {}, QString::number(row));
+            recs[static_cast<std::size_t>(row)] = makeRecord(
+                "Zylophone Dreams", "Nobody", "Misc", {}, std::to_string(row));
         }
 
         SearchIndex idx;
@@ -824,21 +847,21 @@ private slots:
         for (bool fuzzy : {false, true}) {
             int total = -1;
             const auto res = idx.match(SearchQuery::parse("zylophone"), fuzzy, {}, &total);
-            QCOMPARE(total, static_cast<int>(hitRows.size()));
-            QCOMPARE(res.size(), static_cast<std::size_t>(hitRows.size()));
+            NT_COMPARE(total, static_cast<int>(hitRows.size()));
+            NT_COMPARE(res.size(), hitRows.size());
 
             // Exactly the planted rows, each once (set equality catches any
             // boundary skip or duplicate).
-            QSet<int> found;
+            std::set<int> found;
             for (const auto &r : res) {
                 found.insert(std::stoi(r.rec.date));
             }
-            QCOMPARE(found, QSet<int>(hitRows.begin(), hitRows.end()));
+            NT_COMPARE(found, (std::set<int>(hitRows.begin(), hitRows.end())));
 
             // Equal-score ties resolve by ascending original row, and the merge
             // must preserve that across slices.
             for (std::size_t k = 1; k < res.size(); ++k) {
-                QVERIFY(std::stoi(res[k].rec.date) > std::stoi(res[k - 1].rec.date));
+                NT_VERIFY(std::stoi(res[k].rec.date) > std::stoi(res[k - 1].rec.date));
             }
         }
     }
@@ -873,26 +896,26 @@ private slots:
         StringInternPool batchPool;
         foldRecordBatch(batch, &batchPool);
 
-        QCOMPARE(batch.size(), serial.size());
+        NT_COMPARE(batch.size(), serial.size());
         for (std::size_t i = 0; i < count; ++i) {
             const SearchRecord &b = batch[i];
             const SearchRecord &s = serial[i];
-            const auto row = QByteArray::number(static_cast<qulonglong>(i));
-            QVERIFY2(b.normTitle == s.normTitle && b.normArtist == s.normArtist
-                         && b.normAlbumArtist == s.normAlbumArtist && b.normAlbum == s.normAlbum
-                         && b.normFilename == s.normFilename && b.normPath == s.normPath,
-                     row.constData());
-            QVERIFY2(b.titleSort.empty() && b.artistSort.empty(), row.constData());
+            const std::string row = std::to_string(i);
+            NT_VERIFY2(b.normTitle == s.normTitle && b.normArtist == s.normArtist
+                           && b.normAlbumArtist == s.normAlbumArtist && b.normAlbum == s.normAlbum
+                           && b.normFilename == s.normFilename && b.normPath == s.normPath,
+                       row);
+            NT_VERIFY2(b.titleSort.empty() && b.artistSort.empty(), row);
         }
-        QCOMPARE(batch[0].normArtist, batch[5 * 7].normArtist);
-        QCOMPARE(batch[0].normArtist, batch[0].normAlbumArtist);
-        QCOMPARE(batchPool.size(), serialPool.size());
+        NT_COMPARE(batch[0].normArtist, batch[5 * 7].normArtist);
+        NT_COMPARE(batch[0].normArtist, batch[0].normAlbumArtist);
+        NT_COMPARE(batchPool.size(), serialPool.size());
     }
 
     void batchFoldDegradesWhenThreadCreationFails()
     {
 #ifndef __linux__
-        QSKIP("pthread_create fault injection requires Linux ELF interposition");
+        NT_SKIP("pthread_create fault injection requires Linux ELF interposition");
 #else
         const std::vector<std::string> titles = {"音樂觀", "뚫는", "東京の夜", "Rock Roll"};
         constexpr std::size_t count = 1600;
@@ -919,7 +942,7 @@ private slots:
             g_pthreadFailFrom.store(failFrom, std::memory_order_relaxed);
             g_injectThread = pthread_self();
             g_injectPthreadCreate.store(true, std::memory_order_release);
-            const auto restore = qScopeGuard([] {
+            const auto restore = nt::makeScopeGuard([] {
                 g_injectPthreadCreate.store(false, std::memory_order_release);
                 g_pthreadFailFrom.store(0, std::memory_order_relaxed);
             });
@@ -927,24 +950,26 @@ private slots:
             foldRecordBatch(batch, &batchPool);
 
             const int attempts = g_pthreadAttempts.load(std::memory_order_relaxed);
-            if (QThread::idealThreadCount() >= 4) QVERIFY2(attempts >= failFrom, qPrintable(QString::number(attempts)));
-            QCOMPARE(batch.size(), serial.size());
-            for (std::size_t i = 0; i < count; ++i) {
-                QCOMPARE(batch[i].normTitle, serial[i].normTitle);
-                QCOMPARE(batch[i].normArtist, serial[i].normArtist);
-                QCOMPARE(batch[i].normAlbum, serial[i].normAlbum);
-                QCOMPARE(batch[i].normPath, serial[i].normPath);
+            if (std::thread::hardware_concurrency() >= 4) {
+                NT_VERIFY2(attempts >= failFrom, std::to_string(attempts));
             }
-            QCOMPARE(batchPool.size(), serialPool.size());
+            NT_COMPARE(batch.size(), serial.size());
+            for (std::size_t i = 0; i < count; ++i) {
+                NT_COMPARE(batch[i].normTitle, serial[i].normTitle);
+                NT_COMPARE(batch[i].normArtist, serial[i].normArtist);
+                NT_COMPARE(batch[i].normAlbum, serial[i].normAlbum);
+                NT_COMPARE(batch[i].normPath, serial[i].normPath);
+            }
+            NT_COMPARE(batchPool.size(), serialPool.size());
         }
 
         // Parallel SearchIndex::match also degrades cleanly under thread creation failure.
         std::vector<SearchRecord> many;
         many.reserve(10000);
         for (int i = 0; i < 10000; ++i) {
-            many.push_back(makeRecord(i % 100 == 0 ? QStringLiteral("Needle Track") : QStringLiteral("Filler"),
-                                      QStringLiteral("Artist"), QStringLiteral("Album"),
-                                      QStringLiteral("/music/%1.flac").arg(i)));
+            many.push_back(makeRecord(i % 100 == 0 ? "Needle Track" : "Filler",
+                                      "Artist", "Album",
+                                      "/music/" + std::to_string(i) + ".flac"));
         }
         SearchIndex index;
         index.build(many);
@@ -952,68 +977,68 @@ private slots:
         g_pthreadFailFrom.store(2, std::memory_order_relaxed);
         g_injectThread = pthread_self();
         g_injectPthreadCreate.store(true, std::memory_order_release);
-        const auto restoreMatch = qScopeGuard([] {
+        const auto restoreMatch = nt::makeScopeGuard([] {
             g_injectPthreadCreate.store(false, std::memory_order_release);
             g_pthreadFailFrom.store(0, std::memory_order_relaxed);
         });
         int total = -1;
         const auto matched = index.match(SearchQuery::parse("needle"), false, {}, &total);
-        QCOMPARE(total, 100);
-        QCOMPARE(matched.size(), std::size_t{100});
+        NT_COMPARE(total, 100);
+        NT_COMPARE(matched.size(), std::size_t{100});
 #endif
     }
 
     void koreanRieulHieutLateralizationRecall()
     {
-        SearchRecord ttulleun = makeRecord(QString::fromUtf8("뚫는"), QStringLiteral("Artist"), QStringLiteral("Album"));
-        SearchRecord ttulle = makeRecord(QString::fromUtf8("뚫네"), QStringLiteral("Artist"), QStringLiteral("Album"));
+        SearchRecord ttulleun = makeRecord("뚫는", "Artist", "Album");
+        SearchRecord ttulle = makeRecord("뚫네", "Artist", "Album");
         foldRecordNorms(ttulleun);
         foldRecordNorms(ttulle);
 
         SearchIndex idx;
         idx.build({ttulleun, ttulle});
         for (const bool fuzzy : {false, true}) {
-            for (const std::string &query : {"ttulleun", "ttulneun", "뚫는"}) {
+            for (const char *query : {"ttulleun", "ttulneun", "뚫는"}) {
                 const auto results = idx.match(SearchQuery::parse(query), fuzzy);
-                QCOMPARE(results.size(), std::size_t{1});
-                QCOMPARE(results.front().rec.title, std::string("뚫는"));
+                NT_COMPARE(results.size(), std::size_t{1});
+                NT_COMPARE(results.front().rec.title, std::string("뚫는"));
             }
-            for (const std::string &query : {"ttulle", "ttulne", "뚫네"}) {
+            for (const char *query : {"ttulle", "ttulne", "뚫네"}) {
                 const auto results = idx.match(SearchQuery::parse(query), fuzzy);
-                QVERIFY2(std::any_of(results.cbegin(), results.cend(), [](const ScoredResult &r) {
+                NT_VERIFY2(std::any_of(results.cbegin(), results.cend(), [](const ScoredResult &r) {
                     return r.rec.title == "뚫네";
-                }), query.c_str());
+                }), query);
             }
         }
     }
 
     void tiedChineseSegmentationRecall()
     {
-        for (const QString &title : {QString::fromUtf8("音樂觀"), QString::fromUtf8("音乐观")}) {
-            SearchRecord record = makeRecord(title, QStringLiteral("Artist"), QStringLiteral("Album"));
+        for (const std::string &title : {std::string("音樂觀"), std::string("音乐观")}) {
+            SearchRecord record = makeRecord(title, "Artist", "Album");
             foldRecordNorms(record);
             SearchIndex idx;
             idx.build({record});
             for (const bool fuzzy : {false, true}) {
-                for (const std::string &query : {"yinyueguan", "yinleguan", "音樂觀", "音乐观"}) {
+                for (const char *query : {"yinyueguan", "yinleguan", "音樂觀", "音乐观"}) {
                     const auto results = idx.match(SearchQuery::parse(query), fuzzy);
-                    QCOMPARE(results.size(), std::size_t{1});
-                    QCOMPARE(results.front().rec.title, title.toStdString());
+                    NT_COMPARE(results.size(), std::size_t{1});
+                    NT_COMPARE(results.front().rec.title, title);
                 }
             }
-            QCOMPARE(highlightPositions(title.toStdString(), SearchQuery::parse("yinyueguan"),
-                                        HighlightField::Title, false),
-                     (std::vector<int>{0, 1, 2}));
+            NT_COMPARE(highlightPositions(title, SearchQuery::parse("yinyueguan"),
+                                          HighlightField::Title, false),
+                       (std::vector<int>{0, 1, 2}));
         }
     }
 
     void escapedSpaceWholeWordPhraseMatching()
     {
         const std::vector<SearchRecord> records = {
-            makeRecord(QStringLiteral("Rock Roll"), QStringLiteral("A"), QStringLiteral("X")),
-            makeRecord(QStringLiteral("Hard Rock Roll"), QStringLiteral("B"), QStringLiteral("Y")),
-            makeRecord(QStringLiteral("Rock Roller"), QStringLiteral("C"), QStringLiteral("Z")),
-            makeRecord(QStringLiteral("rock\\ roll"), QStringLiteral("D"), QStringLiteral("W")),
+            makeRecord("Rock Roll", "A", "X"),
+            makeRecord("Hard Rock Roll", "B", "Y"),
+            makeRecord("Rock Roller", "C", "Z"),
+            makeRecord("rock\\ roll", "D", "W"),
         };
         SearchIndex idx;
         idx.build(records);
@@ -1021,35 +1046,34 @@ private slots:
         for (const bool fuzzy : {false, true}) {
             int total = -1;
             const auto results = idx.match(query, fuzzy, {}, &total);
-            QCOMPARE(total, 2);
-            QCOMPARE(results.size(), std::size_t{2});
-            QSet<int> indices;
+            NT_COMPARE(total, 2);
+            NT_COMPARE(results.size(), std::size_t{2});
+            std::set<int> indices;
             for (const ScoredResult &r : results) {
                 indices.insert(r.index);
-                QCOMPARE(r.score, matchSearchRecord(records[static_cast<std::size_t>(r.index)], query, fuzzy));
+                NT_COMPARE(r.score, matchSearchRecord(records[static_cast<std::size_t>(r.index)], query, fuzzy));
             }
-            QCOMPARE(indices, (QSet<int>{0, 1}));
-            QCOMPARE(matchSearchRecord(records[2], query, fuzzy), INT_MIN);
-            QCOMPARE(matchSearchRecord(records[3], query, fuzzy), INT_MIN);
+            NT_COMPARE(indices, (std::set<int>{0, 1}));
+            NT_COMPARE(matchSearchRecord(records[2], query, fuzzy), INT_MIN);
+            NT_COMPARE(matchSearchRecord(records[3], query, fuzzy), INT_MIN);
         }
-        QCOMPARE(highlightPositions("Hard Rock Roll", query, HighlightField::Title, false),
-                 (std::vector<int>{5, 6, 7, 8, 9, 10, 11, 12, 13}));
+        NT_COMPARE(highlightPositions("Hard Rock Roll", query, HighlightField::Title, false),
+                   (std::vector<int>{5, 6, 7, 8, 9, 10, 11, 12, 13}));
     }
 
     void totalMatchesReported()
     {
         SearchIndex idx;
         idx.build({
-            makeRecord(QStringLiteral("Blue One"),   QStringLiteral("A"), QStringLiteral("X")),
-            makeRecord(QStringLiteral("Blue Two"),   QStringLiteral("A"), QStringLiteral("X")),
-            makeRecord(QStringLiteral("Green Three"),QStringLiteral("A"), QStringLiteral("X")),
+            makeRecord("Blue One", "A", "X"),
+            makeRecord("Blue Two", "A", "X"),
+            makeRecord("Green Three", "A", "X"),
         });
         int total = -1;
         const auto results = idx.match(SearchQuery::parse("blue"), false, {}, &total);
-        QCOMPARE(results.size(), std::size_t{2});
-        QCOMPARE(total, 2);
+        NT_COMPARE(results.size(), std::size_t{2});
+        NT_COMPARE(total, 2);
     }
 };
 
-QTEST_MAIN(TestSearchIndex)
-#include "test_search_index.moc"
+NT_MAIN(TestSearchIndex)

@@ -1,10 +1,11 @@
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
 #include "fs/MediaProbe.h"
 
-#include <QDir>
-#include <QFile>
-#include <QScopeGuard>
-#include <QTemporaryDir>
-#include <QTest>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
 
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -18,234 +19,238 @@ constexpr unsigned long kZfsMagic = 0x2FC12FC1UL;
 constexpr unsigned long kOverlayMagic = 0x794C7630UL;
 constexpr unsigned long kExt4Magic = 0xEF53UL;
 
-void writeTextFile(const QString &path, const QByteArray &text)
+void writeTextFile(const std::filesystem::path &path, std::string_view text)
 {
-    QDir().mkpath(QFileInfo(path).absolutePath());
-    QFile f(path);
-    QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
-    QCOMPARE(f.write(text), text.size());
-    f.close();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    NT_VERIFY(!ec);
+    NT_VERIFY(nt::writeFile(path, text));
 }
 
-void makeSymlink(const QString &target, const QString &linkPath)
+void makeSymlink(const std::filesystem::path &target, const std::filesystem::path &linkPath)
 {
-    QDir().mkpath(QFileInfo(linkPath).absolutePath());
-    QVERIFY(::symlink(QFile::encodeName(target).constData(), QFile::encodeName(linkPath).constData()) == 0);
+    std::error_code ec;
+    std::filesystem::create_directories(linkPath.parent_path(), ec);
+    NT_VERIFY(!ec);
+    NT_COMPARE(::symlink(target.c_str(), linkPath.c_str()), 0);
 }
 
 } // namespace
 
-class MediaProbeTest final : public QObject {
-    Q_OBJECT
+class MediaProbeTest final {
+public:
+    NT_SUITE(MediaProbeTest)
+        NT_CASE(btrfsAnonymousDeviceResolvesRotationalAndFast)
+        NT_CASE(anonymousDeviceResolvesViaMountInfoBlockSource)
+        NT_CASE(stackedBlockDeviceChecksSlaves)
+        NT_CASE(tmpfsAnonymousDeviceIsFast)
+        NT_CASE(overlayOverRotationalBackingIsRotational)
+        NT_CASE(unresolvedAnonymousDeviceFallsBackToRotational)
+    NT_END_SUITE()
 
-private slots:
-    void btrfsAnonymousDeviceResolvesRotationalAndFast();
-    void anonymousDeviceResolvesViaMountInfoBlockSource();
-    void stackedBlockDeviceChecksSlaves();
-    void tmpfsAnonymousDeviceIsFast();
-    void overlayOverRotationalBackingIsRotational();
-    void unresolvedAnonymousDeviceFallsBackToRotational();
+    void btrfsAnonymousDeviceResolvesRotationalAndFast()
+    {
+        nt::TempDir temp("media-probe-");
+        NT_VERIFY(temp.isValid());
+        const auto sysfs = temp.filePath("sys");
+        const std::string uuid = "11111111-2222-3333-4444-555555555555";
+
+        const auto hddDisk = sysfs / "devices/pci/block/sda";
+        const auto hddPart = hddDisk / "sda1";
+        writeTextFile(hddDisk / "queue/rotational", "1\n");
+        std::error_code ec;
+        std::filesystem::create_directories(hddPart, ec);
+        NT_VERIFY(!ec);
+        makeSymlink(hddPart, sysfs / "fs/btrfs" / uuid / "devices/sda1");
+
+        const auto cleanup = nt::makeScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
+        MediaProbe::ProbeHooksForTesting hooks;
+        hooks.sysfsRoot = sysfs.string();
+        hooks.mountInfoPath = temp.filePathString("empty-mountinfo");
+        hooks.statFn = [](std::string_view, struct stat *out) {
+            *out = {};
+            out->st_mode = S_IFDIR | 0755;
+            out->st_dev = makedev(0, 42);
+            return true;
+        };
+        hooks.fsTypeFn = [](std::string_view, unsigned long *out) {
+            *out = kBtrfsMagic;
+            return true;
+        };
+        hooks.btrfsUuidFn = [uuid](std::string_view) { return uuid; };
+        MediaProbe::setProbeHooksForTesting(hooks);
+
+        NT_COMPARE(MediaProbe::classify("/music/btrfs-hdd"), MediaProbe::Class::Rotational);
+
+        // Mixed SSD + HDD Btrfs pool must still classify as Rotational.
+        const auto ssdDisk = sysfs / "devices/pci/block/nvme0n1";
+        writeTextFile(ssdDisk / "queue/rotational", "0\n");
+        makeSymlink(ssdDisk, sysfs / "fs/btrfs" / uuid / "devices/nvme0n1");
+        NT_COMPARE(MediaProbe::classify("/music/btrfs-mixed"), MediaProbe::Class::Rotational);
+
+        // Pure SSD Btrfs pool classifies as Fast.
+        NT_VERIFY(std::filesystem::remove(sysfs / "fs/btrfs" / uuid / "devices/sda1", ec));
+        NT_COMPARE(MediaProbe::classify("/music/btrfs-ssd"), MediaProbe::Class::Fast);
+    }
+
+    void anonymousDeviceResolvesViaMountInfoBlockSource()
+    {
+        nt::TempDir temp("media-probe-");
+        NT_VERIFY(temp.isValid());
+        const auto sysfs = temp.filePath("sys");
+        const auto mountInfo = temp.filePath("mountinfo");
+
+        const auto hddDisk = sysfs / "devices/pci/block/sdb";
+        const auto hddPart = hddDisk / "sdb2";
+        writeTextFile(hddDisk / "queue/rotational", "1\n");
+        std::error_code ec;
+        std::filesystem::create_directories(hddPart, ec);
+        NT_VERIFY(!ec);
+        makeSymlink(hddPart, sysfs / "dev/block/8:18");
+
+        writeTextFile(mountInfo,
+                      "35 28 0:55 / /music/archive rw,relatime - btrfs /dev/sdb2 rw,space_cache=v2\n");
+
+        const auto cleanup = nt::makeScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
+        MediaProbe::ProbeHooksForTesting hooks;
+        hooks.sysfsRoot = sysfs.string();
+        hooks.mountInfoPath = mountInfo.string();
+        hooks.statFn = [](std::string_view path, struct stat *out) {
+            *out = {};
+            if (path == "/dev/sdb2") {
+                out->st_mode = S_IFBLK | 0660;
+                out->st_rdev = makedev(8, 18);
+                return true;
+            }
+            out->st_mode = S_IFDIR | 0755;
+            out->st_dev = makedev(0, 55);
+            return true;
+        };
+        hooks.fsTypeFn = [](std::string_view, unsigned long *out) {
+            *out = kBtrfsMagic;
+            return true;
+        };
+        hooks.btrfsUuidFn = [](std::string_view) { return std::string{}; };
+        MediaProbe::setProbeHooksForTesting(hooks);
+
+        NT_COMPARE(MediaProbe::classify("/music/archive/album"), MediaProbe::Class::Rotational);
+    }
+
+    void stackedBlockDeviceChecksSlaves()
+    {
+        nt::TempDir temp("media-probe-");
+        NT_VERIFY(temp.isValid());
+        const auto sysfs = temp.filePath("sys");
+
+        const auto hddDisk = sysfs / "devices/pci/block/sdc";
+        writeTextFile(hddDisk / "queue/rotational", "1\n");
+
+        // Virtual dm-0 reports queue/rotational=0, but its slave sdc is rotational=1.
+        const auto dmDir = sysfs / "devices/virtual/block/dm-0";
+        writeTextFile(dmDir / "queue/rotational", "0\n");
+        makeSymlink(hddDisk, dmDir / "slaves/sdc");
+        makeSymlink(dmDir, sysfs / "dev/block/254:0");
+
+        const auto cleanup = nt::makeScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
+        MediaProbe::ProbeHooksForTesting hooks;
+        hooks.sysfsRoot = sysfs.string();
+        hooks.statFn = [](std::string_view, struct stat *out) {
+            *out = {};
+            out->st_mode = S_IFDIR | 0755;
+            out->st_dev = makedev(254, 0);
+            return true;
+        };
+        hooks.fsTypeFn = [](std::string_view, unsigned long *out) {
+            *out = kExt4Magic;
+            return true;
+        };
+        MediaProbe::setProbeHooksForTesting(hooks);
+
+        NT_COMPARE(MediaProbe::classify("/encrypted/music"), MediaProbe::Class::Rotational);
+    }
+
+    void tmpfsAnonymousDeviceIsFast()
+    {
+        const auto cleanup = nt::makeScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
+        MediaProbe::ProbeHooksForTesting hooks;
+        hooks.statFn = [](std::string_view, struct stat *out) {
+            *out = {};
+            out->st_mode = S_IFDIR | 0755;
+            out->st_dev = makedev(0, 77);
+            return true;
+        };
+        hooks.fsTypeFn = [](std::string_view, unsigned long *out) {
+            *out = kTmpfsMagic;
+            return true;
+        };
+        MediaProbe::setProbeHooksForTesting(hooks);
+
+        NT_COMPARE(MediaProbe::classify("/ramdisk/music"), MediaProbe::Class::Fast);
+    }
+
+    void overlayOverRotationalBackingIsRotational()
+    {
+        nt::TempDir temp("media-probe-");
+        NT_VERIFY(temp.isValid());
+        const auto sysfs = temp.filePath("sys");
+        const auto mountInfo = temp.filePath("mountinfo");
+
+        const auto hddDisk = sysfs / "devices/pci/block/sdd";
+        writeTextFile(hddDisk / "queue/rotational", "1\n");
+        makeSymlink(hddDisk, sysfs / "dev/block/8:48");
+
+        writeTextFile(mountInfo,
+                      "44 28 0:88 / /merged rw - overlay overlay rw,lowerdir=/backing/lower,upperdir=/backing/upper\n");
+
+        const auto cleanup = nt::makeScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
+        MediaProbe::ProbeHooksForTesting hooks;
+        hooks.sysfsRoot = sysfs.string();
+        hooks.mountInfoPath = mountInfo.string();
+        hooks.statFn = [](std::string_view path, struct stat *out) {
+            *out = {};
+            out->st_mode = S_IFDIR | 0755;
+            if (path == "/backing/lower") {
+                out->st_dev = makedev(8, 48);
+            } else {
+                out->st_dev = makedev(0, 88);
+            }
+            return true;
+        };
+        hooks.fsTypeFn = [](std::string_view path, unsigned long *out) {
+            *out = (path == "/backing/lower") ? kExt4Magic : kOverlayMagic;
+            return true;
+        };
+        MediaProbe::setProbeHooksForTesting(hooks);
+
+        NT_COMPARE(MediaProbe::classify("/merged/track.flac"), MediaProbe::Class::Rotational);
+    }
+
+    void unresolvedAnonymousDeviceFallsBackToRotational()
+    {
+        nt::TempDir temp("media-probe-");
+        NT_VERIFY(temp.isValid());
+        const auto mountInfo = temp.filePath("mountinfo");
+        writeTextFile(mountInfo,
+                      "60 28 0:99 / /zfs/music rw - zfs tank/music rw,xattr\n");
+
+        const auto cleanup = nt::makeScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
+        MediaProbe::ProbeHooksForTesting hooks;
+        hooks.sysfsRoot = temp.filePathString("empty-sys");
+        hooks.mountInfoPath = mountInfo.string();
+        hooks.statFn = [](std::string_view, struct stat *out) {
+            *out = {};
+            out->st_mode = S_IFDIR | 0755;
+            out->st_dev = makedev(0, 99);
+            return true;
+        };
+        hooks.fsTypeFn = [](std::string_view, unsigned long *out) {
+            *out = kZfsMagic;
+            return true;
+        };
+        MediaProbe::setProbeHooksForTesting(hooks);
+
+        NT_COMPARE(MediaProbe::classify("/zfs/music"), MediaProbe::Class::Rotational);
+    }
 };
 
-void MediaProbeTest::btrfsAnonymousDeviceResolvesRotationalAndFast()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString sysfs = temp.filePath(QStringLiteral("sys"));
-    const QString uuid = QStringLiteral("11111111-2222-3333-4444-555555555555");
-
-    const QString hddDisk = sysfs + QStringLiteral("/devices/pci/block/sda");
-    const QString hddPart = hddDisk + QStringLiteral("/sda1");
-    writeTextFile(hddDisk + QStringLiteral("/queue/rotational"), "1\n");
-    QDir().mkpath(hddPart);
-    makeSymlink(hddPart, sysfs + QStringLiteral("/fs/btrfs/%1/devices/sda1").arg(uuid));
-
-    const auto cleanup = qScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
-    MediaProbe::ProbeHooksForTesting hooks;
-    hooks.sysfsRoot = sysfs.toStdString();
-    hooks.mountInfoPath = temp.filePath(QStringLiteral("empty-mountinfo")).toStdString();
-    hooks.statFn = [](std::string_view, struct stat *out) {
-        *out = {};
-        out->st_mode = S_IFDIR | 0755;
-        out->st_dev = makedev(0, 42);
-        return true;
-    };
-    hooks.fsTypeFn = [](std::string_view, unsigned long *out) {
-        *out = kBtrfsMagic;
-        return true;
-    };
-    hooks.btrfsUuidFn = [uuid = uuid.toStdString()](std::string_view) { return uuid; };
-    MediaProbe::setProbeHooksForTesting(hooks);
-
-    QCOMPARE(MediaProbe::classify("/music/btrfs-hdd"), MediaProbe::Class::Rotational);
-
-    // Mixed SSD + HDD Btrfs pool must still classify as Rotational.
-    const QString ssdDisk = sysfs + QStringLiteral("/devices/pci/block/nvme0n1");
-    writeTextFile(ssdDisk + QStringLiteral("/queue/rotational"), "0\n");
-    makeSymlink(ssdDisk, sysfs + QStringLiteral("/fs/btrfs/%1/devices/nvme0n1").arg(uuid));
-    QCOMPARE(MediaProbe::classify("/music/btrfs-mixed"), MediaProbe::Class::Rotational);
-
-    // Pure SSD Btrfs pool classifies as Fast.
-    QVERIFY(QFile::remove(sysfs + QStringLiteral("/fs/btrfs/%1/devices/sda1").arg(uuid)));
-    QCOMPARE(MediaProbe::classify("/music/btrfs-ssd"), MediaProbe::Class::Fast);
-}
-
-void MediaProbeTest::anonymousDeviceResolvesViaMountInfoBlockSource()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString sysfs = temp.filePath(QStringLiteral("sys"));
-    const QString mountInfo = temp.filePath(QStringLiteral("mountinfo"));
-
-    const QString hddDisk = sysfs + QStringLiteral("/devices/pci/block/sdb");
-    const QString hddPart = hddDisk + QStringLiteral("/sdb2");
-    writeTextFile(hddDisk + QStringLiteral("/queue/rotational"), "1\n");
-    QDir().mkpath(hddPart);
-    makeSymlink(hddPart, sysfs + QStringLiteral("/dev/block/8:18"));
-
-    writeTextFile(mountInfo,
-                  "35 28 0:55 / /music/archive rw,relatime - btrfs /dev/sdb2 rw,space_cache=v2\n");
-
-    const auto cleanup = qScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
-    MediaProbe::ProbeHooksForTesting hooks;
-    hooks.sysfsRoot = sysfs.toStdString();
-    hooks.mountInfoPath = mountInfo.toStdString();
-    hooks.statFn = [](std::string_view path, struct stat *out) {
-        *out = {};
-        if (path == "/dev/sdb2") {
-            out->st_mode = S_IFBLK | 0660;
-            out->st_rdev = makedev(8, 18);
-            return true;
-        }
-        out->st_mode = S_IFDIR | 0755;
-        out->st_dev = makedev(0, 55);
-        return true;
-    };
-    hooks.fsTypeFn = [](std::string_view, unsigned long *out) {
-        *out = kBtrfsMagic;
-        return true;
-    };
-    hooks.btrfsUuidFn = [](std::string_view) { return std::string{}; };
-    MediaProbe::setProbeHooksForTesting(hooks);
-
-    QCOMPARE(MediaProbe::classify("/music/archive/album"), MediaProbe::Class::Rotational);
-}
-
-void MediaProbeTest::stackedBlockDeviceChecksSlaves()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString sysfs = temp.filePath(QStringLiteral("sys"));
-
-    const QString hddDisk = sysfs + QStringLiteral("/devices/pci/block/sdc");
-    writeTextFile(hddDisk + QStringLiteral("/queue/rotational"), "1\n");
-
-    // Virtual dm-0 reports queue/rotational=0, but its slave sdc is rotational=1.
-    const QString dmDir = sysfs + QStringLiteral("/devices/virtual/block/dm-0");
-    writeTextFile(dmDir + QStringLiteral("/queue/rotational"), "0\n");
-    makeSymlink(hddDisk, dmDir + QStringLiteral("/slaves/sdc"));
-    makeSymlink(dmDir, sysfs + QStringLiteral("/dev/block/254:0"));
-
-    const auto cleanup = qScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
-    MediaProbe::ProbeHooksForTesting hooks;
-    hooks.sysfsRoot = sysfs.toStdString();
-    hooks.statFn = [](std::string_view, struct stat *out) {
-        *out = {};
-        out->st_mode = S_IFDIR | 0755;
-        out->st_dev = makedev(254, 0);
-        return true;
-    };
-    hooks.fsTypeFn = [](std::string_view, unsigned long *out) {
-        *out = kExt4Magic;
-        return true;
-    };
-    MediaProbe::setProbeHooksForTesting(hooks);
-
-    QCOMPARE(MediaProbe::classify("/encrypted/music"), MediaProbe::Class::Rotational);
-}
-
-void MediaProbeTest::tmpfsAnonymousDeviceIsFast()
-{
-    const auto cleanup = qScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
-    MediaProbe::ProbeHooksForTesting hooks;
-    hooks.statFn = [](std::string_view, struct stat *out) {
-        *out = {};
-        out->st_mode = S_IFDIR | 0755;
-        out->st_dev = makedev(0, 77);
-        return true;
-    };
-    hooks.fsTypeFn = [](std::string_view, unsigned long *out) {
-        *out = kTmpfsMagic;
-        return true;
-    };
-    MediaProbe::setProbeHooksForTesting(hooks);
-
-    QCOMPARE(MediaProbe::classify("/ramdisk/music"), MediaProbe::Class::Fast);
-}
-
-void MediaProbeTest::overlayOverRotationalBackingIsRotational()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString sysfs = temp.filePath(QStringLiteral("sys"));
-    const QString mountInfo = temp.filePath(QStringLiteral("mountinfo"));
-
-    const QString hddDisk = sysfs + QStringLiteral("/devices/pci/block/sdd");
-    writeTextFile(hddDisk + QStringLiteral("/queue/rotational"), "1\n");
-    makeSymlink(hddDisk, sysfs + QStringLiteral("/dev/block/8:48"));
-
-    writeTextFile(mountInfo,
-                  "44 28 0:88 / /merged rw - overlay overlay rw,lowerdir=/backing/lower,upperdir=/backing/upper\n");
-
-    const auto cleanup = qScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
-    MediaProbe::ProbeHooksForTesting hooks;
-    hooks.sysfsRoot = sysfs.toStdString();
-    hooks.mountInfoPath = mountInfo.toStdString();
-    hooks.statFn = [](std::string_view path, struct stat *out) {
-        *out = {};
-        out->st_mode = S_IFDIR | 0755;
-        if (path == "/backing/lower") {
-            out->st_dev = makedev(8, 48);
-        } else {
-            out->st_dev = makedev(0, 88);
-        }
-        return true;
-    };
-    hooks.fsTypeFn = [](std::string_view path, unsigned long *out) {
-        *out = (path == "/backing/lower") ? kExt4Magic : kOverlayMagic;
-        return true;
-    };
-    MediaProbe::setProbeHooksForTesting(hooks);
-
-    QCOMPARE(MediaProbe::classify("/merged/track.flac"), MediaProbe::Class::Rotational);
-}
-
-void MediaProbeTest::unresolvedAnonymousDeviceFallsBackToRotational()
-{
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString mountInfo = temp.filePath(QStringLiteral("mountinfo"));
-    writeTextFile(mountInfo,
-                  "60 28 0:99 / /zfs/music rw - zfs tank/music rw,xattr\n");
-
-    const auto cleanup = qScopeGuard([] { MediaProbe::setProbeHooksForTesting(std::nullopt); });
-    MediaProbe::ProbeHooksForTesting hooks;
-    hooks.sysfsRoot = temp.filePath(QStringLiteral("empty-sys")).toStdString();
-    hooks.mountInfoPath = mountInfo.toStdString();
-    hooks.statFn = [](std::string_view, struct stat *out) {
-        *out = {};
-        out->st_mode = S_IFDIR | 0755;
-        out->st_dev = makedev(0, 99);
-        return true;
-    };
-    hooks.fsTypeFn = [](std::string_view, unsigned long *out) {
-        *out = kZfsMagic;
-        return true;
-    };
-    MediaProbe::setProbeHooksForTesting(hooks);
-
-    QCOMPARE(MediaProbe::classify("/zfs/music"), MediaProbe::Class::Rotational);
-}
-
-QTEST_APPLESS_MAIN(MediaProbeTest)
-#include "test_media_probe.moc"
+NT_MAIN(MediaProbeTest)

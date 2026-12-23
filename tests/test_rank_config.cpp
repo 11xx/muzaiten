@@ -1,21 +1,27 @@
-#include <QTest>
-
+#include "NativeTest.h"
 #include "search/RankConfig.h"
+
+#include <cstddef>
+#include <string>
 
 using namespace Search;
 
-class TestRankConfig : public QObject {
-    Q_OBJECT
+class TestRankConfig final {
+public:
+    NT_SUITE(TestRankConfig)
+        NT_CASE(defaultHasRelevanceQualityLibrary)
+        NT_CASE(jsonRoundTrip)
+        NT_CASE(emptyStringFallsBackToDefault)
+    NT_END_SUITE()
 
-private slots:
     void defaultHasRelevanceQualityLibrary()
     {
         const RankConfig c = RankConfig::defaultConfig();
-        QCOMPARE(c.rules.size(), std::size_t{3});
-        QCOMPARE(c.rules[0].kind, RankKind::Relevance);
-        QCOMPARE(c.rules[1].kind, RankKind::AudioQuality);
-        QCOMPARE(c.rules[2].kind, RankKind::LibraryOrder);
-        QVERIFY(c.excludes.empty());
+        NT_COMPARE(c.rules.size(), std::size_t{3});
+        NT_COMPARE(c.rules[0].kind, RankKind::Relevance);
+        NT_COMPARE(c.rules[1].kind, RankKind::AudioQuality);
+        NT_COMPARE(c.rules[2].kind, RankKind::LibraryOrder);
+        NT_VERIFY(c.excludes.empty());
     }
 
     void jsonRoundTrip()
@@ -31,25 +37,24 @@ private slots:
         c.excludes.push_back({"*live*", ExcludeScope::AnyField});
 
         const RankConfig back = RankConfig::fromJsonString(c.toJsonString());
-        QCOMPARE(back.rules.size(), std::size_t{3});
-        QCOMPARE(back.rules[0].kind, RankKind::AudioQuality);
-        QCOMPARE(back.rules[1].kind, RankKind::PreferredDirectory);
-        QCOMPARE(back.rules[1].param, std::string("/gak/hires"));
-        QCOMPARE(back.rules[2].kind, RankKind::MusicField);
-        QCOMPARE(back.rules[2].field, MusicSort::SortField::Year);
-        QCOMPARE(back.rules[2].enabled, false);
-        QCOMPARE(back.excludes.size(), std::size_t{2});
-        QCOMPARE(back.excludes[0].glob, std::string("*/Podcasts/*"));
-        QCOMPARE(back.excludes[1].scope, ExcludeScope::AnyField);
+        NT_COMPARE(back.rules.size(), std::size_t{3});
+        NT_COMPARE(back.rules[0].kind, RankKind::AudioQuality);
+        NT_COMPARE(back.rules[1].kind, RankKind::PreferredDirectory);
+        NT_COMPARE(back.rules[1].param, std::string("/gak/hires"));
+        NT_COMPARE(back.rules[2].kind, RankKind::MusicField);
+        NT_COMPARE(back.rules[2].field, MusicSort::SortField::Year);
+        NT_COMPARE(back.rules[2].enabled, false);
+        NT_COMPARE(back.excludes.size(), std::size_t{2});
+        NT_COMPARE(back.excludes[0].glob, std::string("*/Podcasts/*"));
+        NT_COMPARE(back.excludes[1].scope, ExcludeScope::AnyField);
     }
 
     void emptyStringFallsBackToDefault()
     {
         const RankConfig c = RankConfig::fromJsonString("");
-        QCOMPARE(c.rules.size(), std::size_t{3});
-        QCOMPARE(c.rules[0].kind, RankKind::Relevance);
+        NT_COMPARE(c.rules.size(), std::size_t{3});
+        NT_COMPARE(c.rules[0].kind, RankKind::Relevance);
     }
 };
 
-QTEST_MAIN(TestRankConfig)
-#include "test_rank_config.moc"
+NT_MAIN(TestRankConfig)

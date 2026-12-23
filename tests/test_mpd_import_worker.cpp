@@ -1,16 +1,15 @@
-#include "MpdLoopbackFixture.h"
-#include "StoreFixtureFile.h"
+#include "NativeMpdLoopbackFixture.h"
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
+#include "app/StoreFile.h"
 #include "db/Database.h"
-#include "TestSqlUtilQt.h"
-#include "mpd/MpdImportWorker.h"
 
-#include <QElapsedTimer>
-#include <QFileInfo>
-#include <QScopeGuard>
-#include <QSignalSpy>
-#include <QTemporaryDir>
-#include <QTest>
-#include <QThread>
+class StoreFixtureFile {
+public:
+    static StoreFile at(std::string path) { return StoreFile(std::move(path)); }
+};
+#include "mpd/MpdImportWorker.h"
+#include "native/SqliteDb.h"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -19,14 +18,24 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 
 // Binds a one-shot loopback server on an ephemeral port; returns the listening
 // fd, or -1 with errno set, and reports the bound port.
-int makeLoopbackServer(quint16 *port)
+int makeLoopbackServer(std::uint16_t *port)
 {
     const int serverFd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (serverFd < 0) {
@@ -47,180 +56,193 @@ int makeLoopbackServer(quint16 *port)
     return serverFd;
 }
 
-QByteArray listAllInfo(int tracks)
+std::string listAllInfo(int tracks)
 {
-    QByteArray response;
+    std::string response;
+    char buf[16];
     for (int i = 1; i <= tracks; ++i) {
-        response += QStringLiteral("file: Artist/Album/%1.flac\nTitle: Track %1\nArtist: Artist\nAlbum: Album\nTrack: %1\n")
-                        .arg(i, 2, 10, QLatin1Char('0'))
-                        .toUtf8();
+        std::snprintf(buf, sizeof(buf), "%02d", i);
+        const std::string num(buf);
+        response += "file: Artist/Album/" + num + ".flac\nTitle: Track " + num
+            + "\nArtist: Artist\nAlbum: Album\nTrack: " + num + "\n";
     }
     return response + "OK\n";
 }
 
+int envInt(const char *name)
+{
+    const char *raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') {
+        return 0;
+    }
+    return std::atoi(raw);
+}
+
 } // namespace
 
-class MpdImportWorkerTest final : public QObject {
-    Q_OBJECT
+class MpdImportWorkerTest final {
+public:
+    NT_SUITE(MpdImportWorkerTest)
+        NT_CASE(importWaitsForAnotherLibraryWriter)
+        NT_CASE(legacyEditWhileReplacementIsStaged)
+    NT_END_SUITE()
 
-private slots:
-    void importWaitsForAnotherLibraryWriter();
-    void legacyEditWhileReplacementIsStaged();
-};
-
-// Claim: an import that reaches the library while another connection (the scan
-// writer, the window) holds the write lock waits for that writer and then
-// commits every track. Rejects a deferred import transaction: its first read
-// takes a snapshot, and SQLite fails the later upgrade to a write with
-// SQLITE_BUSY at once instead of waiting, so the import reports "database is
-// locked" and writes nothing.
-void MpdImportWorkerTest::importWaitsForAnotherLibraryWriter()
-{
-    QTemporaryDir dir;
-    const QString path = dir.filePath(QStringLiteral("library.sqlite"));
+    // Claim: an import that reaches the library while another connection (the scan
+    // writer, the window) holds the write lock waits for that writer and then
+    // commits every track. Rejects a deferred import transaction: its first read
+    // takes a snapshot, and SQLite fails the later upgrade to a write with
+    // SQLITE_BUSY at once instead of waiting, so the import reports "database is
+    // locked" and writes nothing.
+    void importWaitsForAnotherLibraryWriter()
     {
-        Database setup("mpd-import-setup");
-        QVERIFY2(setup.open(path.toStdString()), setup.lastError().c_str());
-    }
-    quint16 port = 0;
-    const int serverFd = makeLoopbackServer(&port);
-    if (serverFd < 0 && errno == EPERM) {
-        QSKIP("loopback TCP sockets are blocked by this sandbox");
-    }
-    QVERIFY(serverFd >= 0);
-
-    constexpr int kTracks = 3;
-    QString holderError;
-    std::thread server([serverFd, &path, &holderError] {
-        const int clientFd = ::accept(serverFd, nullptr, nullptr);
-        if (clientFd < 0) {
-            return;
-        }
-        const char *greeting = "OK MPD 0.23.0\n";
-        ::send(clientFd, greeting, std::strlen(greeting), 0);
-        QByteArray received;
-        char buffer[256] {};
-        while (!received.contains("listallinfo\n")) {
-            const ssize_t bytes = ::recv(clientFd, buffer, sizeof(buffer), 0);
-            if (bytes <= 0) {
-                break;
-            }
-            received.append(buffer, static_cast<qsizetype>(bytes));
-        }
+        nt::TempDir dir("mpd-import-");
+        NT_VERIFY(dir.isValid());
+        const auto path = dir.filePath("library.sqlite");
         {
-            auto holder = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
-            // The lock is held from before the listing is sent until well after
-            // the import has received it and reached the library.
-            if (!holder) {
-                holderError = SqlUtil::fromUtf8(holder.error());
-            } else if (auto r1 = holder->exec("BEGIN IMMEDIATE"); !r1) {
-                holderError = SqlUtil::fromUtf8(r1.error());
-            } else if (auto r2 = holder->exec(
-                    "INSERT INTO app_settings(key, value, updated_at) VALUES('holder', 'kept', datetime('now'))"); !r2) {
-                holderError = SqlUtil::fromUtf8(r2.error());
+            Database setup("mpd-import-setup");
+            NT_VERIFY2(setup.open(path.string()), setup.lastError());
+        }
+        std::uint16_t port = 0;
+        const int serverFd = makeLoopbackServer(&port);
+        if (serverFd < 0 && errno == EPERM) {
+            NT_SKIP("loopback TCP sockets are blocked by this sandbox");
+        }
+        NT_VERIFY(serverFd >= 0);
+
+        constexpr int kTracks = 3;
+        std::string holderError;
+        std::thread server([serverFd, &path, &holderError] {
+            const int clientFd = ::accept(serverFd, nullptr, nullptr);
+            if (clientFd < 0) {
+                return;
             }
-            const QByteArray response = listAllInfo(kTracks);
-            ::send(clientFd, response.constData(), static_cast<size_t>(response.size()), 0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-            if (holder) {
-                if (auto r3 = holder->exec("COMMIT"); !r3) {
-                    holderError = SqlUtil::fromUtf8(r3.error());
+            const char *greeting = "OK MPD 0.23.0\n";
+            (void)::send(clientFd, greeting, std::strlen(greeting), 0);
+            std::string received;
+            char buffer[256] {};
+            while (received.find("listallinfo\n") == std::string::npos) {
+                const ssize_t bytes = ::recv(clientFd, buffer, sizeof(buffer), 0);
+                if (bytes <= 0) {
+                    break;
+                }
+                received.append(buffer, static_cast<std::size_t>(bytes));
+            }
+            {
+                auto holder = muzaiten::native::SqliteDb::open(path);
+                // The lock is held from before the listing is sent until well after
+                // the import has received it and reached the library.
+                if (!holder) {
+                    holderError = holder.error();
+                } else if (auto r1 = holder->exec("BEGIN IMMEDIATE"); !r1) {
+                    holderError = r1.error();
+                } else if (auto r2 = holder->exec(
+                        "INSERT INTO app_settings(key, value, updated_at) VALUES('holder', 'kept', datetime('now'))"); !r2) {
+                    holderError = r2.error();
+                }
+                const std::string response = listAllInfo(kTracks);
+                (void)::send(clientFd, response.data(), response.size(), 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                if (holder) {
+                    if (auto r3 = holder->exec("COMMIT"); !r3) {
+                        holderError = r3.error();
+                    }
                 }
             }
-        }
-        ::close(clientFd);
-    });
+            ::close(clientFd);
+        });
 
-    MpdImportWorker worker(StoreFixtureFile::at(path), "/etc/mpd.conf", "/music",
-                           "127.0.0.1", port, 3000);
-    QVector<std::pair<int, std::string>> finished;
-    auto finConn = worker.finished.connectScoped([&](int count, std::string err) {
-        finished.push_back({count, std::move(err)});
-    });
-    worker.run();
-    server.join();
-    ::close(serverFd);
+        MpdImportWorker worker(StoreFixtureFile::at(path.string()), "/etc/mpd.conf", "/music",
+                               "127.0.0.1", port, 3000);
+        std::vector<std::pair<int, std::string>> finished;
+        auto finConn = worker.finished.connectScoped([&](int count, std::string err) {
+            finished.push_back({count, std::move(err)});
+        });
+        worker.run();
+        server.join();
+        ::close(serverFd);
 
-    QVERIFY2(holderError.isEmpty(), qPrintable(holderError));
-    QCOMPARE(finished.count(), 1);
-    QCOMPARE(finished.first().second, std::string());
-    QCOMPARE(finished.first().first, kTracks);
-    Database check("mpd-import-check");
-    QVERIFY(check.open(path.toStdString()));
-    QCOMPARE(check.mpdTrackCount(check.mpdSourceId()), kTracks);
-    QCOMPARE(check.setting("holder"), std::string("kept"));
-}
+        NT_VERIFY2(holderError.empty(), holderError);
+        NT_COMPARE(finished.size(), std::size_t{1});
+        NT_COMPARE(finished.front().second, std::string());
+        NT_COMPARE(finished.front().first, kTracks);
+        Database check("mpd-import-check");
+        NT_VERIFY(check.open(path.string()));
+        NT_COMPARE(check.mpdTrackCount(check.mpdSourceId()), kTracks);
+        NT_COMPARE(check.setting("holder"), std::string("kept"));
+    }
 
-// A fully staged batch leaves the old catalogue searchable and releases the
-// writer so a competing edit commits before the listing terminator arrives.
-void MpdImportWorkerTest::legacyEditWhileReplacementIsStaged()
-{
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const auto path = dir.filePath(QStringLiteral("library.sqlite"));
-    Database library("mpd-stage-check");
-    QVERIFY(library.open(path.toStdString()));
-    const auto source = library.upsertMediaSource("mpd", "local", {}, {});
-    const auto other = library.upsertMediaSource("mpd", "other", {}, {});
-    QVERIFY(source > 0 && other > 0 && source != other);
-    MpdTrack old;
-    old.uri = "original.flac";
-    old.title = "Original";
-    old.albumArtistName = "Original artist";
-    QVERIFY(library.upsertMpdTrack(source, old));
-    QVERIFY(library.upsertMpdTrack(other, old));
-    const auto startRevision = library.searchContentState().revision;
+    // A fully staged batch leaves the old catalogue searchable and releases the
+    // writer so a competing edit commits before the listing terminator arrives.
+    void legacyEditWhileReplacementIsStaged()
+    {
+        nt::TempDir dir("mpd-stage-");
+        NT_VERIFY(dir.isValid());
+        const auto path = dir.filePath("library.sqlite");
+        Database library("mpd-stage-check");
+        NT_VERIFY(library.open(path.string()));
+        const auto source = library.upsertMediaSource("mpd", "local", {}, {});
+        const auto other = library.upsertMediaSource("mpd", "other", {}, {});
+        NT_VERIFY(source > 0 && other > 0 && source != other);
+        MpdTrack old;
+        old.uri = "original.flac";
+        old.title = "Original";
+        old.albumArtistName = "Original artist";
+        NT_VERIFY(library.upsertMpdTrack(source, old));
+        NT_VERIFY(library.upsertMpdTrack(other, old));
+        const auto startRevision = library.searchContentState().revision;
 
-    MpdLoopbackFixture fixture;
-    QVERIFY(fixture.listen());
-    auto worker = std::make_unique<MpdImportWorker>(StoreFixtureFile::at(path), "private.conf",
-        dir.path().toStdString(), "127.0.0.1", fixture.port(), 3000);
-    std::mutex spyMutex;
-    int progressCount = 0;
-    QVector<std::pair<int, std::string>> finished;
-    auto progConn = worker->progress.connectScoped([&](int, int) {
-        std::lock_guard lock(spyMutex);
-        ++progressCount;
-    });
-    auto finConn = worker->finished.connectScoped([&](int imported, std::string err) {
-        std::lock_guard lock(spyMutex);
-        finished.push_back({imported, std::move(err)});
-    });
-    std::jthread thread([&worker]() { worker->run(); });
-    QTRY_VERIFY_WITH_TIMEOUT(fixture.requested(), 3000);
-    const int configured = qEnvironmentVariableIntValue("MUZAITEN_MPD_PROBE_ROWS");
-    const int count = configured >= 520 ? configured : 1200;
-    QElapsedTimer elapsed;
-    elapsed.start();
-    constexpr int pausedRows = 520;
-    fixture.send(MpdLoopbackFixture::listing(QStringLiteral("Staged artist"), pausedRows, QStringLiteral("staged")));
-    QTRY_VERIFY_WITH_TIMEOUT(([&] { std::lock_guard lock(spyMutex); return progressCount > 0; }()), 3000);
-    QCOMPARE(library.mpdTrackCount(source), 1);
-    QCOMPARE(library.searchContentState().revision, startRevision);
-    QCOMPARE(library.mpdTracksForArtist("Staged artist", dir.path().toStdString()).size(), std::size_t{0});
+        nt::MpdLoopbackFixture fixture;
+        NT_VERIFY(fixture.listen());
+        auto worker = std::make_unique<MpdImportWorker>(StoreFixtureFile::at(path.string()), "private.conf",
+            dir.pathString(), "127.0.0.1", fixture.port(), 3000);
+        std::mutex spyMutex;
+        int progressCount = 0;
+        std::vector<std::pair<int, std::string>> finished;
+        auto progConn = worker->progress.connectScoped([&](int, int) {
+            std::lock_guard lock(spyMutex);
+            ++progressCount;
+        });
+        auto finConn = worker->finished.connectScoped([&](int imported, std::string err) {
+            std::lock_guard lock(spyMutex);
+            finished.push_back({imported, std::move(err)});
+        });
+        std::jthread thread([&worker]() { worker->run(); });
+        NT_TRY_VERIFY_WITH_TIMEOUT(fixture.requested(), 3000);
+        const int configured = envInt("MUZAITEN_MPD_PROBE_ROWS");
+        const int count = configured >= 520 ? configured : 1200;
+        const auto start = std::chrono::steady_clock::now();
+        constexpr int pausedRows = 520;
+        fixture.send(nt::MpdLoopbackFixture::listing("Staged artist", pausedRows, "staged"));
+        NT_TRY_VERIFY_WITH_TIMEOUT(([&] { std::lock_guard lock(spyMutex); return progressCount > 0; }()), 3000);
+        NT_COMPARE(library.mpdTrackCount(source), 1);
+        NT_COMPARE(library.searchContentState().revision, startRevision);
+        NT_COMPARE(library.mpdTracksForArtist("Staged artist", dir.pathString()).size(), std::size_t{0});
 
-    QElapsedTimer edit;
-    edit.start();
-    const std::string editedPath = dir.filePath(QStringLiteral("unrelated.flac")).toStdString();
-    QVERIFY2(library.setTrackFlag(editedPath, Database::TrackFlag::NeverRadio, true), library.lastError().c_str());
-    QVERIFY(library.trackFlag(editedPath, Database::TrackFlag::NeverRadio));
-    const auto editMs = edit.elapsed();
-    QVERIFY(editMs < 1000);
-    QVERIFY(([&] { std::lock_guard lock(spyMutex); return finished.isEmpty(); }()));
-    fixture.send(MpdLoopbackFixture::listing(QStringLiteral("Staged artist"), count - pausedRows,
-        QStringLiteral("remaining")) + "OK\n");
-    QTRY_COMPARE_WITH_TIMEOUT(([&] { std::lock_guard lock(spyMutex); return finished.size(); }()), 1, 3000);
-    thread.join();
-    QCOMPARE(finished.front().second, std::string());
-    QCOMPARE(finished.front().first, count);
-    QCOMPARE(library.mpdTrackCount(source), count);
-    QCOMPARE(library.mpdTrackCount(other), 1);
-    QCOMPARE(library.mpdTracksForArtist("Original artist", dir.path().toStdString()).size(), std::size_t{1});
-    QVERIFY(library.trackFlag(editedPath, Database::TrackFlag::NeverRadio));
-    QVERIFY(library.searchContentState().revision > startRevision);
-    qInfo() << "Legacy MPD" << count << "rows, edit ms" << editMs << "import ms" << elapsed.elapsed()
-            << "WAL bytes" << QFileInfo(path + QStringLiteral("-wal")).size();
-}
+        const auto editStart = std::chrono::steady_clock::now();
+        const std::string editedPath = dir.filePathString("unrelated.flac");
+        NT_VERIFY2(library.setTrackFlag(editedPath, Database::TrackFlag::NeverRadio, true), library.lastError());
+        NT_VERIFY(library.trackFlag(editedPath, Database::TrackFlag::NeverRadio));
+        const auto editMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - editStart).count();
+        NT_VERIFY(editMs < 1000);
+        NT_VERIFY(([&] { std::lock_guard lock(spyMutex); return finished.empty(); }()));
+        fixture.send(nt::MpdLoopbackFixture::listing("Staged artist", count - pausedRows, "remaining") + "OK\n");
+        NT_TRY_COMPARE_WITH_TIMEOUT(([&] { std::lock_guard lock(spyMutex); return finished.size(); }()), std::size_t{1}, 3000);
+        thread.join();
+        NT_COMPARE(finished.front().second, std::string());
+        NT_COMPARE(finished.front().first, count);
+        NT_COMPARE(library.mpdTrackCount(source), count);
+        NT_COMPARE(library.mpdTrackCount(other), 1);
+        NT_COMPARE(library.mpdTracksForArtist("Original artist", dir.pathString()).size(), std::size_t{1});
+        NT_VERIFY(library.trackFlag(editedPath, Database::TrackFlag::NeverRadio));
+        NT_VERIFY(library.searchContentState().revision > startRevision);
+        const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        const auto walBytes = nt::fileSize(path.string() + "-wal").value_or(0);
+        std::fprintf(stderr, "Legacy MPD %d rows, edit ms %lld, import ms %lld, WAL bytes %llu\n",
+                     count, static_cast<long long>(editMs), static_cast<long long>(totalMs),
+                     static_cast<unsigned long long>(walBytes));
+    }
+};
 
-QTEST_GUILESS_MAIN(MpdImportWorkerTest)
-#include "test_mpd_import_worker.moc"
+NT_MAIN(MpdImportWorkerTest)

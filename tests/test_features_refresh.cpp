@@ -1,42 +1,61 @@
-#include "TestSqlUtilQt.h"
 #include "indexer/Dsp.h"
+#include "native/Json.h"
+#include "native/SqliteDb.h"
+#include "native/Utf8.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 
-#include <QCoreApplication>
-#include <QDateTime>
-#include <QDir>
-#include <QElapsedTimer>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QProcess>
-#include <QProcessEnvironment>
-#include <QRegularExpression>
-#include <QScopeGuard>
-#include <QStandardPaths>
-#include <QTemporaryDir>
-#include <QTest>
-#include <QUuid>
-#include <QVariant>
-#include <QVector>
-#include <QtEndian>
-
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
+#include <cstdlib>
+#include <expected>
+#include <filesystem>
+#include <iostream>
 #include <limits>
 #include <optional>
+#include <regex>
+#include <span>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-class IndexerScanTest final : public QObject {
-    Q_OBJECT
+class IndexerScanTest final {
+public:
+    NT_SUITE(IndexerScanTest)
+        NT_CASE(generatedFixtureMatrixWritesSchemaV5Features)
+        NT_CASE(groupIdsStayStableWhenLibraryGrows)
+        NT_CASE(incrementalRegroupSplitsAndMergesAffectedGroup)
+        NT_CASE(contentGroupLookupIsIndexed)
+        NT_CASE(powerOptionsReportEffectiveJobs)
+        NT_CASE(cancelPersistsCompletedRowsAndRerunSkipsThem)
+        NT_CASE(incrementalRescanPreservesFeatureRows)
+        NT_CASE(featurePhaseProgressAndStaleDenom)
+        NT_CASE(featurePhaseCancelPreservesWrittenRows)
+        NT_DATA_CASE(lateNativeCompletionCancelReportsCanceled)
+        NT_CASE(schemaV3StoreUpgradesInPlaceKeepingFeatureRows)
+        NT_CASE(interruptedSemanticMigrationResumesWithoutDuplicateRows)
+        NT_CASE(providerStatusAllowsSlowModelInspection)
+        NT_CASE(forcedRefreshCopiesWithoutTouchingAudio)
+        NT_CASE(orphanedFileFeatureRowsAreSwept)
+        NT_CASE(decodeCeilingReportsOversizedWithoutPartialWrite)
+        NT_CASE(replacingAnalyzedFileWithOversizedClearsFileFeatures)
+        NT_DATA_CASE(semanticProviderCancelEmitsTerminalResult)
+        NT_CASE(semanticProviderCancelWithPinnedWalReaderFinishesUnderDeadline)
+        NT_CASE(decodeBudgetBoundsReservationsWithoutChangingResults)
+        NT_CASE(refreshCheckpointsWalToZero)
+    NT_END_SUITE()
 
-private slots:
     void generatedFixtureMatrixWritesSchemaV5Features();
     void groupIdsStayStableWhenLibraryGrows();
     void incrementalRegroupSplitsAndMergesAffectedGroup();
@@ -64,197 +83,210 @@ private slots:
 
 namespace {
 
+using muzaiten::native::Json;
+
 constexpr double kFingerprintBerGate = 0.05;
 constexpr int kChromaprintOffsetFrames = 3;
 
-QString muzaitenIndexPath()
+std::string muzaitenIndexPath()
 {
-    QDir buildDir(QCoreApplication::applicationDirPath());
-    buildDir.cdUp();
-    return buildDir.filePath(QStringLiteral("muzaiten"));
+    return (nt::executableDir().parent_path() / "muzaiten").string();
 }
 
-void requireTool(const QString &name)
+void requireTool(std::string_view name)
 {
-    if (QStandardPaths::findExecutable(name).isEmpty()) {
-        QSKIP(qPrintable(QStringLiteral("%1 is not installed").arg(name)));
+    if (!nt::findExecutable(name).has_value()) {
+        NT_SKIP(std::string(name) + " is not installed");
     }
 }
 
-bool runProcess(const QString &program, const QStringList &arguments, QByteArray *stdoutBytes,
-                QByteArray *stderrBytes, QString *error)
+bool containsArg(const std::vector<std::string> &args, std::string_view value)
 {
-    QProcess process;
-    process.start(program, program == muzaitenIndexPath()
-        ? QStringList{QStringLiteral("features")} + arguments : arguments);
-    if (!process.waitForStarted(5000)) {
-        if (error != nullptr) {
-            *error = QStringLiteral("could not start %1").arg(program);
+    return std::ranges::find(args, value) != args.end();
+}
+
+std::string joinStrings(const std::vector<std::string> &parts, std::string_view sep)
+{
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) {
+            out.append(sep);
         }
-        return false;
+        out.append(parts[i]);
     }
-    if (!process.waitForFinished(10 * 60 * 1000)) {
-        process.kill();
-        process.waitForFinished(1000);
-        if (error != nullptr) {
-            *error = QStringLiteral("%1 timed out").arg(program);
-        }
-        return false;
+    return out;
+}
+
+bool runToolProcess(const std::string &program, const std::vector<std::string> &arguments,
+                    std::string *stdoutBytes, std::string *stderrBytes, std::string *error)
+{
+    std::vector<std::string> effectiveArgs;
+    if (program == muzaitenIndexPath()) {
+        effectiveArgs.reserve(arguments.size() + 1);
+        effectiveArgs.push_back("features");
+        effectiveArgs.insert(effectiveArgs.end(), arguments.begin(), arguments.end());
+    } else {
+        effectiveArgs = arguments;
     }
-    const QByteArray capturedStdout = process.readAllStandardOutput();
-    const QByteArray capturedStderr = process.readAllStandardError();
+
+    const auto result = nt::runProcess(program, effectiveArgs, 10 * 60 * 1000);
     if (stdoutBytes != nullptr) {
-        *stdoutBytes = capturedStdout;
+        *stdoutBytes = result.stdoutData;
     }
     if (stderrBytes != nullptr) {
-        *stderrBytes = capturedStderr;
+        *stderrBytes = result.stderrData;
     }
-    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+    if (!result.error.empty()) {
         if (error != nullptr) {
-            *error = QStringLiteral("%1 exited %2: %3")
-                         .arg(program)
-                         .arg(process.exitCode())
-                         .arg(QString::fromUtf8(capturedStderr).trimmed());
+            *error = "could not start " + program + ": " + result.error;
+        }
+        return false;
+    }
+    if (result.timedOut) {
+        if (error != nullptr) {
+            *error = program + " timed out";
+        }
+        return false;
+    }
+    if (result.termSignal != 0 || result.exitCode != 0) {
+        if (error != nullptr) {
+            *error = program + " exited " + std::to_string(result.exitCode) + ": "
+                + std::string(muzaiten::native::trim(result.stderrData));
         }
         return false;
     }
     return true;
 }
 
-void ffmpeg(const QStringList &arguments)
+void ffmpeg(const std::vector<std::string> &arguments)
 {
-    QString error;
-    QByteArray stderrBytes;
-    QStringList args{
-        QStringLiteral("-hide_banner"),
-        QStringLiteral("-loglevel"),
-        QStringLiteral("error"),
-        QStringLiteral("-y"),
+    std::string error;
+    std::string stderrBytes;
+    std::vector<std::string> args{
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
     };
-    args.append(arguments);
-    QVERIFY2(runProcess(QStringLiteral("ffmpeg"), args, nullptr, &stderrBytes, &error),
-             qPrintable(error.isEmpty() ? QString::fromUtf8(stderrBytes) : error));
+    args.insert(args.end(), arguments.begin(), arguments.end());
+    NT_VERIFY2(runToolProcess("ffmpeg", args, nullptr, &stderrBytes, &error),
+               error.empty() ? stderrBytes : error);
 }
 
-QJsonObject runIndexer(const QStringList &arguments, QByteArray *stderrBytes = nullptr)
+Json parseJsonObjectChecked(std::string_view bytes)
 {
-    QStringList effectiveArguments = arguments;
-    if (effectiveArguments.value(0) == QLatin1String("refresh")
-        && !effectiveArguments.contains(QStringLiteral("--semantic"))
-        && !effectiveArguments.contains(QStringLiteral("--no-semantic"))) {
-        effectiveArguments.append(QStringLiteral("--no-semantic"));
+    auto parsed = muzaiten::native::parseJsonObject(bytes);
+    if (!parsed) {
+        NT_FAIL("invalid JSON: " + parsed.error() + "\n" + std::string(bytes));
     }
-    QByteArray stdoutBytes;
-    QByteArray capturedStderr;
-    QString error;
-    if (!runProcess(muzaitenIndexPath(), effectiveArguments, &stdoutBytes, &capturedStderr, &error)) {
-        const QByteArray message = (error.isEmpty() ? QString::fromUtf8(capturedStderr) : error).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return {};
+    return std::move(*parsed);
+}
+
+Json parseJsonlResult(std::string_view bytes)
+{
+    const std::string_view trimmed = muzaiten::native::trim(bytes);
+    const auto lines = muzaiten::native::split(trimmed, '\n', true);
+    if (lines.empty()) {
+        return Json::object();
     }
-    const bool jsonl = effectiveArguments.contains(QStringLiteral("--progress=jsonl"));
+    const Json terminal = parseJsonObjectChecked(lines.back());
+    return muzaiten::native::getObjectOrEmpty(terminal, "result");
+}
+
+Json runIndexer(const std::vector<std::string> &arguments, std::string *stderrBytes = nullptr)
+{
+    std::vector<std::string> effectiveArguments = arguments;
+    if (!effectiveArguments.empty() && effectiveArguments[0] == "refresh"
+        && !containsArg(effectiveArguments, "--semantic")
+        && !containsArg(effectiveArguments, "--no-semantic")) {
+        effectiveArguments.push_back("--no-semantic");
+    }
+    std::string stdoutBytes;
+    std::string capturedStderr;
+    std::string error;
+    if (!runToolProcess(muzaitenIndexPath(), effectiveArguments, &stdoutBytes, &capturedStderr, &error)) {
+        NT_FAIL(error.empty() ? capturedStderr : error);
+    }
+    const bool jsonl = containsArg(effectiveArguments, "--progress=jsonl");
     if (stderrBytes != nullptr) {
         *stderrBytes = jsonl ? stdoutBytes : capturedStderr;
     }
 
-    QJsonParseError parseError;
-    QByteArray resultBytes = stdoutBytes;
     if (jsonl) {
-        const QList<QByteArray> lines = stdoutBytes.trimmed().split('\n');
-        if (!lines.isEmpty()) {
-            const QJsonDocument terminal = QJsonDocument::fromJson(lines.last(), &parseError);
-            if (terminal.isObject()
-                && terminal.object().value(QStringLiteral("event")).toString() == QLatin1String("result")) {
-                return terminal.object().value(QStringLiteral("result")).toObject();
+        const std::string_view trimmed = muzaiten::native::trim(stdoutBytes);
+        const auto lines = muzaiten::native::split(trimmed, '\n', true);
+        if (!lines.empty()) {
+            auto terminal = muzaiten::native::parseJsonObject(lines.back());
+            if (terminal && muzaiten::native::getString(*terminal, "event") == "result") {
+                return muzaiten::native::getObjectOrEmpty(*terminal, "result");
             }
         }
     }
-    const QJsonDocument document = QJsonDocument::fromJson(resultBytes, &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-        const QByteArray message = QStringLiteral("invalid indexer JSON: %1\n%2")
-                                       .arg(parseError.errorString(), QString::fromUtf8(stdoutBytes))
-                                       .toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return {};
+    auto parsed = muzaiten::native::parseJsonObject(stdoutBytes);
+    if (!parsed) {
+        NT_FAIL("invalid indexer JSON: " + parsed.error() + "\n" + stdoutBytes);
     }
-    return document.object();
+    return std::move(*parsed);
 }
 
-QJsonObject parseJsonObject(const QByteArray &bytes)
+std::vector<std::uint8_t> encodeFingerprint(const Json &fingerprint)
 {
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(bytes, &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-        const QByteArray message = QStringLiteral("invalid JSON: %1\n%2")
-                                       .arg(parseError.errorString(), QString::fromUtf8(bytes))
-                                       .toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return {};
+    std::vector<std::uint8_t> blob;
+    if (!fingerprint.is_array()) {
+        return blob;
     }
-    return document.object();
-}
-
-QJsonObject parseJsonlResult(const QByteArray &bytes)
-{
-    const QList<QByteArray> lines = bytes.trimmed().split('\n');
-    if (lines.isEmpty()) {
-        return {};
-    }
-    const QJsonObject terminal = parseJsonObject(lines.last());
-    return terminal.value(QStringLiteral("result")).toObject();
-}
-
-QByteArray encodeFingerprint(const QJsonArray &fingerprint)
-{
-    QByteArray blob;
-    blob.resize(static_cast<qsizetype>(fingerprint.size() * static_cast<qsizetype>(sizeof(qint32))));
-    auto *data = reinterpret_cast<uchar *>(blob.data());
-    for (qsizetype index = 0; index < fingerprint.size(); ++index) {
-        const auto raw = static_cast<quint32>(fingerprint.at(index).toDouble());
-        qToLittleEndian<qint32>(static_cast<qint32>(raw),
-                                data + index * static_cast<qsizetype>(sizeof(qint32)));
+    const auto &arr = fingerprint.asArray();
+    blob.resize(arr.size() * sizeof(std::int32_t));
+    for (std::size_t index = 0; index < arr.size(); ++index) {
+        const auto raw = static_cast<std::uint32_t>(muzaiten::native::getDoubleOr(arr[index], 0.0));
+        const std::size_t off = index * 4;
+        blob[off + 0] = static_cast<std::uint8_t>(raw & 0xffu);
+        blob[off + 1] = static_cast<std::uint8_t>((raw >> 8) & 0xffu);
+        blob[off + 2] = static_cast<std::uint8_t>((raw >> 16) & 0xffu);
+        blob[off + 3] = static_cast<std::uint8_t>((raw >> 24) & 0xffu);
     }
     return blob;
 }
 
-QByteArray fpcalcFingerprint(const QString &path)
+std::vector<std::uint8_t> fpcalcFingerprint(const std::string &path)
 {
-    QByteArray stdoutBytes;
-    QByteArray stderrBytes;
-    QString error;
-    const QStringList args{
-        QStringLiteral("-raw"),
-        QStringLiteral("-json"),
-        QStringLiteral("-length"),
-        QStringLiteral("120"),
+    std::string stdoutBytes;
+    std::string stderrBytes;
+    std::string error;
+    const std::vector<std::string> args{
+        "-raw",
+        "-json",
+        "-length",
+        "120",
         path,
     };
-    if (!runProcess(QStringLiteral("fpcalc"), args, &stdoutBytes, &stderrBytes, &error)) {
-        const QByteArray message = (error.isEmpty() ? QString::fromUtf8(stderrBytes) : error).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return {};
+    if (!runToolProcess("fpcalc", args, &stdoutBytes, &stderrBytes, &error)) {
+        NT_FAIL(error.empty() ? stderrBytes : error);
     }
-    const QJsonObject object = parseJsonObject(stdoutBytes);
-    return encodeFingerprint(object.value(QStringLiteral("fingerprint")).toArray());
+    const Json object = parseJsonObjectChecked(stdoutBytes);
+    return encodeFingerprint(muzaiten::native::getArrayOrEmpty(object, "fingerprint"));
 }
 
-std::vector<qint32> decodeFingerprint(const QByteArray &blob)
+std::vector<std::int32_t> decodeFingerprint(std::span<const std::uint8_t> blob)
 {
-    std::vector<qint32> values;
-    if (blob.size() % static_cast<qsizetype>(sizeof(qint32)) != 0) {
+    std::vector<std::int32_t> values;
+    if (blob.size() % sizeof(std::int32_t) != 0) {
         return values;
     }
-    const qsizetype count = blob.size() / static_cast<qsizetype>(sizeof(qint32));
-    values.reserve(static_cast<std::size_t>(count));
-    const auto *data = reinterpret_cast<const uchar *>(blob.constData());
-    for (qsizetype index = 0; index < count; ++index) {
-        values.push_back(qFromLittleEndian<qint32>(
-            data + index * static_cast<qsizetype>(sizeof(qint32))));
+    const std::size_t count = blob.size() / sizeof(std::int32_t);
+    values.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        const std::size_t off = index * 4;
+        const std::uint32_t raw = static_cast<std::uint32_t>(blob[off + 0])
+            | (static_cast<std::uint32_t>(blob[off + 1]) << 8)
+            | (static_cast<std::uint32_t>(blob[off + 2]) << 16)
+            | (static_cast<std::uint32_t>(blob[off + 3]) << 24);
+        values.push_back(static_cast<std::int32_t>(raw));
     }
     return values;
 }
 
-double bitErrorRate(const std::vector<qint32> &left, const std::vector<qint32> &right, int offset)
+double bitErrorRate(const std::vector<std::int32_t> &left, const std::vector<std::int32_t> &right, int offset)
 {
     const std::size_t leftStart = offset >= 0 ? static_cast<std::size_t>(offset) : 0;
     const std::size_t rightStart = offset < 0 ? static_cast<std::size_t>(-offset) : 0;
@@ -265,7 +297,7 @@ double bitErrorRate(const std::vector<qint32> &left, const std::vector<qint32> &
     if (overlap == 0) {
         return std::numeric_limits<double>::infinity();
     }
-    quint64 errors = 0;
+    std::uint64_t errors = 0;
     for (std::size_t index = 0; index < overlap; ++index) {
         const std::uint32_t diff = static_cast<std::uint32_t>(
             left[leftStart + index] ^ right[rightStart + index]);
@@ -274,10 +306,10 @@ double bitErrorRate(const std::vector<qint32> &left, const std::vector<qint32> &
     return static_cast<double>(errors) / (static_cast<double>(overlap) * 32.0);
 }
 
-double bestBitErrorRate(const QByteArray &leftBlob, const QByteArray &rightBlob)
+double bestBitErrorRate(std::span<const std::uint8_t> leftBlob, std::span<const std::uint8_t> rightBlob)
 {
-    const std::vector<qint32> left = decodeFingerprint(leftBlob);
-    const std::vector<qint32> right = decodeFingerprint(rightBlob);
+    const std::vector<std::int32_t> left = decodeFingerprint(leftBlob);
+    const std::vector<std::int32_t> right = decodeFingerprint(rightBlob);
     double best = std::numeric_limits<double>::infinity();
     for (int offset = -kChromaprintOffsetFrames; offset <= kChromaprintOffsetFrames; ++offset) {
         best = std::min(best, bitErrorRate(left, right, offset));
@@ -285,150 +317,141 @@ double bestBitErrorRate(const QByteArray &leftBlob, const QByteArray &rightBlob)
     return best;
 }
 
-bool execSql(muzaiten::native::SqliteDb &db, const QString &sql, QString *error)
+bool execSql(muzaiten::native::SqliteDb &db, std::string_view sql, std::string *error)
 {
-    if (auto res = db.exec(SqlUtil::toUtf8(sql)); res.has_value()) {
+    if (auto res = db.exec(sql); res.has_value()) {
         return true;
     } else if (error != nullptr) {
-        *error = SqlUtil::fromUtf8(res.error()) + QStringLiteral(": ") + sql;
+        *error = res.error() + ": " + std::string(sql);
     }
     return false;
 }
 
-QPair<qint64, qint64> fileStats(const QString &path)
+std::pair<std::int64_t, std::int64_t> fileStats(const std::string &path)
 {
-    const QFileInfo info(path);
-    return {info.lastModified().toSecsSinceEpoch(), info.size()};
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        return {0, 0};
+    }
+    return {static_cast<std::int64_t>(st.st_mtime), static_cast<std::int64_t>(st.st_size)};
 }
 
-void createLibrary(const QString &path, const QStringList &files)
+bool setFileMtime(const std::string &path, std::int64_t epochSecs)
 {
-    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
-    QVERIFY(opened.has_value());
+    struct timespec times[2];
+    times[0].tv_sec = 0;
+    times[0].tv_nsec = UTIME_OMIT;
+    times[1].tv_sec = static_cast<time_t>(epochSecs);
+    times[1].tv_nsec = 0;
+    return ::utimensat(AT_FDCWD, path.c_str(), times, 0) == 0;
+}
+
+void createLibrary(const std::string &path, const std::vector<std::string> &files)
+{
+    auto opened = muzaiten::native::SqliteDb::open(path);
+    NT_VERIFY(opened.has_value());
     auto &db = *opened;
-    QString error;
-    QVERIFY2(execSql(db, QStringLiteral(
-                             "CREATE TABLE tracks("
-                             " path TEXT PRIMARY KEY,"
-                             " file_mtime INTEGER NOT NULL,"
-                             " file_size INTEGER NOT NULL,"
-                             " duration_ms INTEGER,"
-                             " scan_error TEXT,"
-                             " missing INTEGER NOT NULL DEFAULT 0)"),
-                     &error),
-             qPrintable(error));
+    std::string error;
+    NT_VERIFY2(execSql(db,
+                       "CREATE TABLE tracks("
+                       " path TEXT PRIMARY KEY,"
+                       " file_mtime INTEGER NOT NULL,"
+                       " file_size INTEGER NOT NULL,"
+                       " duration_ms INTEGER,"
+                       " scan_error TEXT,"
+                       " missing INTEGER NOT NULL DEFAULT 0)",
+                       &error),
+               error);
 
     auto insert = db.prepare(
         "INSERT INTO tracks(path, file_mtime, file_size, duration_ms, missing) "
         "VALUES(?, ?, ?, 210000, 0)");
-    QVERIFY(insert.has_value());
-    for (const QString &file : files) {
-        const QPair<qint64, qint64> stats = fileStats(file);
+    NT_VERIFY(insert.has_value());
+    for (const std::string &file : files) {
+        const auto stats = fileStats(file);
         insert->resetAndClear();
-        SqlUtil::bindText(*insert, 1, file);
+        insert->bind(1, file);
         insert->bind(2, stats.first);
         insert->bind(3, stats.second);
         auto res = insert->exec();
-        QVERIFY2(res.has_value(), res.error().c_str());
+        NT_VERIFY2(res.has_value(), res ? "" : res.error());
     }
 }
 
-std::expected<muzaiten::native::SqliteDb, std::string> openReadOnly(const QString &path)
+std::expected<muzaiten::native::SqliteDb, std::string> openReadOnly(const std::string &path)
 {
     muzaiten::native::SqliteOpenOptions opts;
     opts.readOnly = true;
     opts.createIfMissing = false;
     opts.walMode = false;
-    return muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts);
+    return muzaiten::native::SqliteDb::open(path, opts);
 }
 
-qint64 groupFor(const muzaiten::native::SqliteDb &db, const QString &path)
+std::int64_t groupFor(const muzaiten::native::SqliteDb &db, const std::string &path)
 {
     auto query = db.prepare("SELECT content_group_id FROM files WHERE path = ?");
     if (!query) {
-        const QByteArray message = QStringLiteral("missing content group for %1: %2")
-                                       .arg(path, SqlUtil::fromUtf8(query.error())).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return -1;
+        NT_FAIL("missing content group for " + path + ": " + query.error());
     }
-    SqlUtil::bindText(*query, 1, path);
+    query->bind(1, path);
     auto row = query->step();
     if (!row || !*row) {
-        const QByteArray message = QStringLiteral("missing content group for %1: %2")
-                                       .arg(path, row ? QStringLiteral("no row") : SqlUtil::fromUtf8(row.error())).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return -1;
+        NT_FAIL("missing content group for " + path + ": " + (row ? std::string("no row") : row.error()));
     }
     return query->columnInt64(0);
 }
 
-QString decodeHashFor(const muzaiten::native::SqliteDb &db, const QString &path)
+std::string decodeHashFor(const muzaiten::native::SqliteDb &db, const std::string &path)
 {
     auto query = db.prepare("SELECT decode_hash FROM files WHERE path = ?");
     if (!query) {
-        const QByteArray message = QStringLiteral("missing decode hash for %1: %2")
-                                       .arg(path, SqlUtil::fromUtf8(query.error())).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return {};
+        NT_FAIL("missing decode hash for " + path + ": " + query.error());
     }
-    SqlUtil::bindText(*query, 1, path);
+    query->bind(1, path);
     auto row = query->step();
     if (!row || !*row) {
-        const QByteArray message = QStringLiteral("missing decode hash for %1: %2")
-                                       .arg(path, row ? QStringLiteral("no row") : SqlUtil::fromUtf8(row.error())).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return {};
+        NT_FAIL("missing decode hash for " + path + ": " + (row ? std::string("no row") : row.error()));
     }
-    return SqlUtil::columnStringQt(*query, 0);
+    return query->columnText(0);
 }
 
-QByteArray chromaprintFor(const muzaiten::native::SqliteDb &db, const QString &path)
+std::vector<std::uint8_t> chromaprintFor(const muzaiten::native::SqliteDb &db, const std::string &path)
 {
     auto query = db.prepare("SELECT chromaprint_fp FROM files WHERE path = ?");
     if (!query) {
-        const QByteArray message = QStringLiteral("missing chromaprint for %1: %2")
-                                       .arg(path, SqlUtil::fromUtf8(query.error())).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return {};
+        NT_FAIL("missing chromaprint for " + path + ": " + query.error());
     }
-    SqlUtil::bindText(*query, 1, path);
+    query->bind(1, path);
     auto row = query->step();
     if (!row || !*row) {
-        const QByteArray message = QStringLiteral("missing chromaprint for %1: %2")
-                                       .arg(path, row ? QStringLiteral("no row") : SqlUtil::fromUtf8(row.error())).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return {};
+        NT_FAIL("missing chromaprint for " + path + ": " + (row ? std::string("no row") : row.error()));
     }
-    return SqlUtil::columnBytesQt(*query, 0);
+    const auto view = query->columnBlobView(0);
+    return std::vector<std::uint8_t>(view.begin(), view.end());
 }
 
-void replaceStoredFingerprint(muzaiten::native::SqliteDb &db, const QString &path, const QByteArray &fingerprint)
+void replaceStoredFingerprint(muzaiten::native::SqliteDb &db, const std::string &path,
+                              std::span<const std::uint8_t> fingerprint)
 {
     auto query = db.prepare("UPDATE files SET chromaprint_fp = ? WHERE path = ?");
-    QVERIFY(query.has_value());
-    SqlUtil::bindBlob(*query, 1, fingerprint);
-    SqlUtil::bindText(*query, 2, path);
+    NT_VERIFY(query.has_value());
+    query->bindBlob(1, fingerprint);
+    query->bind(2, path);
     auto res = query->exec();
-    QVERIFY2(res.has_value(), res.error().c_str());
+    NT_VERIFY2(res.has_value(), res ? "" : res.error());
 }
 
-std::optional<double> optionalFeature(const muzaiten::native::SqliteDb &db, qint64 groupId, const QString &column)
+std::optional<double> optionalFeature(const muzaiten::native::SqliteDb &db, std::int64_t groupId, std::string_view column)
 {
-    auto query = db.prepare(SqlUtil::toUtf8(QStringLiteral("SELECT %1 FROM features WHERE content_group_id = ?").arg(column)));
+    auto query = db.prepare("SELECT " + std::string(column) + " FROM features WHERE content_group_id = ?");
     if (!query) {
-        const QByteArray message = QStringLiteral("missing feature %1 for group %2: %3")
-                                       .arg(column).arg(groupId).arg(SqlUtil::fromUtf8(query.error())).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return std::nullopt;
+        NT_FAIL("missing feature " + std::string(column) + " for group " + std::to_string(groupId) + ": " + query.error());
     }
     query->bind(1, groupId);
     auto row = query->step();
     if (!row || !*row) {
-        const QByteArray message = QStringLiteral("missing feature %1 for group %2: %3")
-                                       .arg(column).arg(groupId)
-                                       .arg(row ? QStringLiteral("no row") : SqlUtil::fromUtf8(row.error())).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return std::nullopt;
+        NT_FAIL("missing feature " + std::string(column) + " for group " + std::to_string(groupId) + ": "
+                + (row ? std::string("no row") : row.error()));
     }
     if (query->columnIsNull(0)) {
         return std::nullopt;
@@ -436,63 +459,55 @@ std::optional<double> optionalFeature(const muzaiten::native::SqliteDb &db, qint
     return query->columnDouble(0);
 }
 
-QStringList featureRows(const muzaiten::native::SqliteDb &db)
+std::vector<std::string> featureRows(const muzaiten::native::SqliteDb &db)
 {
     auto query = db.prepare(
         "SELECT content_group_id, tempo_bpm, loudness_lufs, onset_rate_hz, energy, version "
         "FROM features ORDER BY content_group_id");
     if (!query) {
-        QTest::qFail(query.error().c_str(), __FILE__, __LINE__);
-        return {};
+        NT_FAIL(query.error());
     }
-    QStringList rows;
+    std::vector<std::string> rows;
     while (true) {
         auto r = query->step();
         if (!r) {
-            QTest::qFail(r.error().c_str(), __FILE__, __LINE__);
-            return {};
+            NT_FAIL(r.error());
         }
         if (!*r) break;
-        QStringList columns;
+        std::vector<std::string> columns;
         for (int index = 0; index < 6; ++index) {
-            columns << (query->columnIsNull(index) ? QStringLiteral("NULL") : SqlUtil::columnStringQt(*query, index));
+            columns.push_back(query->columnIsNull(index) ? std::string("NULL") : query->columnText(index));
         }
-        rows << columns.join(QLatin1Char('|'));
+        rows.push_back(joinStrings(columns, "|"));
     }
     return rows;
 }
 
-int fileRowCount(const QString &featuresPath)
+int fileRowCount(const std::string &featuresPath)
 {
-    int count = 0;
     auto db = openReadOnly(featuresPath);
     if (!db) {
-        QTest::qFail(db.error().c_str(), __FILE__, __LINE__);
-        return 0;
+        NT_FAIL(db.error());
     }
     auto query = db->prepare("SELECT COUNT(*) FROM files");
     if (!query) {
-        QTest::qFail(query.error().c_str(), __FILE__, __LINE__);
-        return 0;
+        NT_FAIL(query.error());
     }
     auto row = query->step();
     if (!row || !*row) {
-        QTest::qFail(row ? "no row" : row.error().c_str(), __FILE__, __LINE__);
-        return 0;
+        NT_FAIL(row ? std::string("no row") : row.error());
     }
-    count = query->columnInt(0);
-    return count;
+    return query->columnInt(0);
 }
 
 // Every identity and per-file scalar row of a store, one line each, values
 // in their stored text form.
-QStringList storeSnapshot(const QString &featuresPath)
+std::vector<std::string> storeSnapshot(const std::string &featuresPath)
 {
-    QStringList rows;
+    std::vector<std::string> rows;
     auto db = openReadOnly(featuresPath);
     if (!db) {
-        QTest::qFail(db.error().c_str(), __FILE__, __LINE__);
-        return rows;
+        NT_FAIL(db.error());
     }
     const std::array<const char *, 2> queries{
         "SELECT path, duration_ms, decode_hash, "
@@ -506,64 +521,53 @@ QStringList storeSnapshot(const QString &featuresPath)
     for (const char *sql : queries) {
         auto query = db->prepare(sql);
         if (!query) {
-            QTest::qFail(query.error().c_str(), __FILE__, __LINE__);
-            break;
+            NT_FAIL(query.error());
         }
         const int colCount = query->columnCount();
         while (true) {
             auto r = query->step();
             if (!r) {
-                QTest::qFail(r.error().c_str(), __FILE__, __LINE__);
-                break;
+                NT_FAIL(r.error());
             }
             if (!*r) break;
-            QStringList columns;
+            std::vector<std::string> columns;
             for (int index = 0; index < colCount; ++index) {
-                columns << (query->columnIsNull(index)
-                                ? QStringLiteral("NULL")
-                                : SqlUtil::columnStringQt(*query, index));
+                columns.push_back(query->columnIsNull(index) ? std::string("NULL") : query->columnText(index));
             }
-            rows << columns.join(QLatin1Char('|'));
+            rows.push_back(joinStrings(columns, "|"));
         }
     }
     return rows;
 }
 
-double ffmpegIntegratedLufs(const QString &path)
+double ffmpegIntegratedLufs(const std::string &path)
 {
-    QByteArray stdoutBytes;
-    QByteArray stderrBytes;
-    QString error;
-    const QStringList args{
-        QStringLiteral("-hide_banner"),
-        QStringLiteral("-nostats"),
-        QStringLiteral("-i"),
+    std::string stdoutBytes;
+    std::string stderrBytes;
+    std::string error;
+    const std::vector<std::string> args{
+        "-hide_banner",
+        "-nostats",
+        "-i",
         path,
-        QStringLiteral("-vn"),
-        QStringLiteral("-af"),
-        QStringLiteral("aresample=22050,ebur128"),
-        QStringLiteral("-f"),
-        QStringLiteral("null"),
-        QStringLiteral("-"),
+        "-vn",
+        "-af",
+        "aresample=22050,ebur128",
+        "-f",
+        "null",
+        "-",
     };
-    if (!runProcess(QStringLiteral("ffmpeg"), args, &stdoutBytes, &stderrBytes, &error)) {
-        const QByteArray message = (error.isEmpty() ? QString::fromUtf8(stderrBytes) : error).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return std::numeric_limits<double>::quiet_NaN();
+    if (!runToolProcess("ffmpeg", args, &stdoutBytes, &stderrBytes, &error)) {
+        NT_FAIL(error.empty() ? stderrBytes : error);
     }
-    Q_UNUSED(stdoutBytes);
 
-    const QString log = QString::fromUtf8(stderrBytes);
-    const QRegularExpression integrated(QStringLiteral("\\bI:\\s*(-?\\d+(?:\\.\\d+)?)\\s+LUFS"));
-    QRegularExpressionMatchIterator it = integrated.globalMatch(log);
+    const std::regex integrated(R"(\bI:\s*(-?\d+(?:\.\d+)?)\s+LUFS)");
     std::optional<double> last;
-    while (it.hasNext()) {
-        last = it.next().captured(1).toDouble();
+    for (std::sregex_iterator it(stderrBytes.begin(), stderrBytes.end(), integrated), end; it != end; ++it) {
+        last = std::stod((*it)[1].str());
     }
     if (!last.has_value()) {
-        const QByteArray message = QStringLiteral("could not parse ebur128 output:\n%1").arg(log).toUtf8();
-        QTest::qFail(message.constData(), __FILE__, __LINE__);
-        return std::numeric_limits<double>::quiet_NaN();
+        NT_FAIL("could not parse ebur128 output:\n" + stderrBytes);
     }
     return *last;
 }
@@ -572,103 +576,99 @@ double ffmpegIntegratedLufs(const QString &path)
 
 void IndexerScanTest::generatedFixtureMatrixWritesSchemaV5Features()
 {
-    requireTool(QStringLiteral("ffmpeg"));
-    requireTool(QStringLiteral("fpcalc"));
+    requireTool("ffmpeg");
+    requireTool("fpcalc");
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
-    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
 
-    const QString sineFlac = audioDir.filePath(QStringLiteral("sine.flac"));
-    const QString sineWav = audioDir.filePath(QStringLiteral("sine.wav"));
-    const QString sineMp3 = audioDir.filePath(QStringLiteral("sine.mp3"));
-    const QString padded = audioDir.filePath(QStringLiteral("padded.flac"));
-    const QString click120 = audioDir.filePath(QStringLiteral("click-120.wav"));
-    const QString click90 = audioDir.filePath(QStringLiteral("click-90.wav"));
-    const QString pink = audioDir.filePath(QStringLiteral("pink.wav"));
-    const QString silence = audioDir.filePath(QStringLiteral("near-silence.wav"));
+    const std::string sineFlac = (audioDir / "sine.flac").string();
+    const std::string sineWav = (audioDir / "sine.wav").string();
+    const std::string sineMp3 = (audioDir / "sine.mp3").string();
+    const std::string padded = (audioDir / "padded.flac").string();
+    const std::string click120 = (audioDir / "click-120.wav").string();
+    const std::string click90 = (audioDir / "click-90.wav").string();
+    const std::string pink = (audioDir / "pink.wav").string();
+    const std::string silence = (audioDir / "near-silence.wav").string();
 
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("sine=frequency=440:duration=30:sample_rate=44100"), sineFlac});
-    ffmpeg({QStringLiteral("-i"), sineFlac, sineWav});
-    ffmpeg({QStringLiteral("-i"), sineFlac, QStringLiteral("-b:a"), QStringLiteral("128k"), sineMp3});
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("sine=frequency=440:duration=33:sample_rate=44100"), padded});
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("aevalsrc=(lt(mod(t\\,0.5)\\,0.002))*0.9:duration=30:sample_rate=44100"),
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=30:sample_rate=44100", sineFlac});
+    ffmpeg({"-i", sineFlac, sineWav});
+    ffmpeg({"-i", sineFlac, "-b:a", "128k", sineMp3});
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=33:sample_rate=44100", padded});
+    ffmpeg({"-f", "lavfi", "-i",
+            "aevalsrc=(lt(mod(t\\,0.5)\\,0.002))*0.9:duration=30:sample_rate=44100",
             click120});
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("aevalsrc=(lt(mod(t\\,0.6666667)\\,0.002))*0.9:duration=33:sample_rate=44100"),
+    ffmpeg({"-f", "lavfi", "-i",
+            "aevalsrc=(lt(mod(t\\,0.6666667)\\,0.002))*0.9:duration=33:sample_rate=44100",
             click90});
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100"), pink});
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("sine=frequency=440:duration=12:sample_rate=44100"),
-            QStringLiteral("-af"), QStringLiteral("volume=0.0001"), silence});
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100", pink});
+    ffmpeg({"-f", "lavfi", "-i",
+            "sine=frequency=440:duration=12:sample_rate=44100",
+            "-af", "volume=0.0001", silence});
 
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, {sineFlac, sineWav, sineMp3, padded, click120, click90, pink, silence});
 
-    QByteArray progressStderr;
-    const QJsonObject first = runIndexer({
-        QStringLiteral("refresh"),
-        QStringLiteral("--library"),
+    std::string progressLog;
+    const Json first = runIndexer({
+        "refresh",
+        "--library",
         library,
-        QStringLiteral("--features"),
+        "--features",
         features,
-        QStringLiteral("--jobs"),
-        QStringLiteral("2"),
-        QStringLiteral("--progress=jsonl"),
-    }, &progressStderr);
-    const QString progressLog = QString::fromUtf8(progressStderr);
-    QVERIFY2(progressLog.contains(QStringLiteral("\"event\":\"progress\"")),
-             qPrintable(progressLog));
-    const qsizetype groupingIndex = progressLog.indexOf(QStringLiteral("\"phase\":\"grouping\""));
-    const qsizetype featuresIndex = progressLog.indexOf(QStringLiteral("\"phase\":\"features\""));
-    QVERIFY2(groupingIndex >= 0, qPrintable(progressLog));
-    QVERIFY2(featuresIndex > groupingIndex, qPrintable(progressLog));
-    const QString afterFeatures = progressLog.mid(featuresIndex);
-    QVERIFY2(afterFeatures.contains(QStringLiteral("\"completed\":0"))
-                 && afterFeatures.contains(QStringLiteral("\"phase\":\"scalar-features\"")),
-             qPrintable(afterFeatures));
-    QVERIFY(first.contains(QStringLiteral("feature_groups_processed")));
-    QVERIFY(first.contains(QStringLiteral("features_written")));
-    QVERIFY(first.contains(QStringLiteral("feature_groups_failed")));
-    QVERIFY(first.value(QStringLiteral("features_written")).toInt() >= 6);
-    QCOMPARE(first.value(QStringLiteral("feature_groups_failed")).toInt(), 0);
-    QCOMPARE(first.value(QStringLiteral("schema_version")).toInt(), 5);
-    QCOMPARE(first.value(QStringLiteral("scanned")).toInt(), 8);
-    QCOMPARE(first.value(QStringLiteral("skipped")).toInt(), 0);
-    QCOMPARE(first.value(QStringLiteral("failed")).toInt(), 0);
-    QCOMPARE(first.value(QStringLiteral("dsp_version")).toString(), QString::fromLatin1(Dsp::kDspVersion));
-    QVERIFY(first.contains(QStringLiteral("elapsed_secs")));
-    const QJsonObject timings = first.value(QStringLiteral("timings")).toObject();
-    for (const QString &stage : {QStringLiteral("decode"), QStringLiteral("hash"), QStringLiteral("dsp"), QStringLiteral("fp")}) {
-        const QJsonObject stats = timings.value(stage).toObject();
-        QVERIFY2(stats.contains(QStringLiteral("total_ms")), qPrintable(stage));
-        QVERIFY2(stats.contains(QStringLiteral("mean_ms")), qPrintable(stage));
-        QVERIFY2(stats.contains(QStringLiteral("p50_ms")), qPrintable(stage));
-        QVERIFY2(stats.contains(QStringLiteral("p95_ms")), qPrintable(stage));
+        "--jobs",
+        "2",
+        "--progress=jsonl",
+    }, &progressLog);
+    NT_VERIFY2(progressLog.find("\"event\":\"progress\"") != std::string::npos, progressLog);
+    const std::size_t groupingIndex = progressLog.find("\"phase\":\"grouping\"");
+    const std::size_t featuresIndex = progressLog.find("\"phase\":\"features\"");
+    NT_VERIFY2(groupingIndex != std::string::npos, progressLog);
+    NT_VERIFY2(featuresIndex != std::string::npos && featuresIndex > groupingIndex, progressLog);
+    const std::string afterFeatures = progressLog.substr(featuresIndex);
+    NT_VERIFY2(afterFeatures.find("\"completed\":0") != std::string::npos
+                   && afterFeatures.find("\"phase\":\"scalar-features\"") != std::string::npos,
+               afterFeatures);
+    NT_VERIFY(muzaiten::native::hasField(first, "feature_groups_processed"));
+    NT_VERIFY(muzaiten::native::hasField(first, "features_written"));
+    NT_VERIFY(muzaiten::native::hasField(first, "feature_groups_failed"));
+    NT_VERIFY(muzaiten::native::getInt(first, "features_written") >= 6);
+    NT_COMPARE(muzaiten::native::getInt(first, "feature_groups_failed"), 0);
+    NT_COMPARE(muzaiten::native::getInt(first, "schema_version"), 5);
+    NT_COMPARE(muzaiten::native::getInt(first, "scanned"), 8);
+    NT_COMPARE(muzaiten::native::getInt(first, "skipped"), 0);
+    NT_COMPARE(muzaiten::native::getInt(first, "failed"), 0);
+    NT_COMPARE(muzaiten::native::getString(first, "dsp_version"), std::string(Dsp::kDspVersion));
+    NT_VERIFY(muzaiten::native::hasField(first, "elapsed_secs"));
+    const Json timings = muzaiten::native::getObjectOrEmpty(first, "timings");
+    for (const std::string_view stage : {"decode", "hash", "dsp", "fp"}) {
+        const Json stats = muzaiten::native::getObjectOrEmpty(timings, stage);
+        NT_VERIFY2(muzaiten::native::hasField(stats, "total_ms"), stage);
+        NT_VERIFY2(muzaiten::native::hasField(stats, "mean_ms"), stage);
+        NT_VERIFY2(muzaiten::native::hasField(stats, "p50_ms"), stage);
+        NT_VERIFY2(muzaiten::native::hasField(stats, "p95_ms"), stage);
     }
-    const QJsonObject featureFillTimings = first.value(QStringLiteral("feature_fill_timings")).toObject();
-    for (const QString &stage : {QStringLiteral("decode"), QStringLiteral("dsp")}) {
-        const QJsonObject stats = featureFillTimings.value(stage).toObject();
-        QVERIFY2(stats.contains(QStringLiteral("total_ms")), qPrintable(stage));
-        QVERIFY2(stats.contains(QStringLiteral("mean_ms")), qPrintable(stage));
-        QVERIFY2(stats.contains(QStringLiteral("p50_ms")), qPrintable(stage));
-        QVERIFY2(stats.contains(QStringLiteral("p95_ms")), qPrintable(stage));
+    const Json featureFillTimings = muzaiten::native::getObjectOrEmpty(first, "feature_fill_timings");
+    for (const std::string_view stage : {"decode", "dsp"}) {
+        const Json stats = muzaiten::native::getObjectOrEmpty(featureFillTimings, stage);
+        NT_VERIFY2(muzaiten::native::hasField(stats, "total_ms"), stage);
+        NT_VERIFY2(muzaiten::native::hasField(stats, "mean_ms"), stage);
+        NT_VERIFY2(muzaiten::native::hasField(stats, "p50_ms"), stage);
+        NT_VERIFY2(muzaiten::native::hasField(stats, "p95_ms"), stage);
     }
-    QVERIFY(first.value(QStringLiteral("featured_groups")).toInt() >= 6);
-    QCOMPARE(first.value(QStringLiteral("featured_fresh")).toInt(),
-             first.value(QStringLiteral("featured_groups")).toInt());
-    QCOMPARE(first.value(QStringLiteral("featured_stale")).toInt(), 0);
+    NT_VERIFY(muzaiten::native::getInt(first, "featured_groups") >= 6);
+    NT_COMPARE(muzaiten::native::getInt(first, "featured_fresh"),
+               muzaiten::native::getInt(first, "featured_groups"));
+    NT_COMPARE(muzaiten::native::getInt(first, "featured_stale"), 0);
 
-    QStringList beforeRows;
+    std::vector<std::string> beforeRows;
     {
         auto opened = openReadOnly(features);
-        QVERIFY(opened.has_value());
+        NT_VERIFY(opened.has_value());
         auto &db = *opened;
 
         // PF-1 contract: every successful file analysis persists its scalar
@@ -677,401 +677,402 @@ void IndexerScanTest::generatedFixtureMatrixWritesSchemaV5Features()
         // itself is still a fresh, final result.
         {
             auto fileFeatureCount = db.prepare("SELECT COUNT(*), SUM(version = ?) FROM file_features");
-            QVERIFY(fileFeatureCount.has_value());
+            NT_VERIFY(fileFeatureCount.has_value());
             fileFeatureCount->bind(1, std::string_view(Dsp::kDspVersion));
             auto row = fileFeatureCount->step();
-            QVERIFY(row.has_value() && *row);
-            QCOMPARE(fileFeatureCount->columnInt(0), 8);
-            QCOMPARE(fileFeatureCount->columnInt(1), 8);
+            NT_VERIFY(row.has_value() && *row);
+            NT_COMPARE(fileFeatureCount->columnInt(0), 8);
+            NT_COMPARE(fileFeatureCount->columnInt(1), 8);
 
             auto silentFileFeatures = db.prepare(
                 "SELECT tempo_bpm, loudness_lufs, energy, version "
                 "FROM file_features WHERE path = ?");
-            QVERIFY(silentFileFeatures.has_value());
-            SqlUtil::bindText(*silentFileFeatures, 1, silence);
+            NT_VERIFY(silentFileFeatures.has_value());
+            silentFileFeatures->bind(1, silence);
             auto sRow = silentFileFeatures->step();
-            QVERIFY(sRow.has_value() && *sRow);
-            QVERIFY(silentFileFeatures->columnIsNull(0));
-            QVERIFY(silentFileFeatures->columnIsNull(1));
-            QVERIFY(silentFileFeatures->columnIsNull(2));
-            QCOMPARE(SqlUtil::columnString(*silentFileFeatures, 3), QString::fromLatin1(Dsp::kDspVersion));
+            NT_VERIFY(sRow.has_value() && *sRow);
+            NT_VERIFY(silentFileFeatures->columnIsNull(0));
+            NT_VERIFY(silentFileFeatures->columnIsNull(1));
+            NT_VERIFY(silentFileFeatures->columnIsNull(2));
+            NT_COMPARE(silentFileFeatures->columnText(3), std::string(Dsp::kDspVersion));
         }
 
-        for (const QString &file : {sineFlac, sineWav, sineMp3, padded, click120, click90, pink, silence}) {
-            const QByteArray indexed = chromaprintFor(db, file);
-            const QByteArray fpcalc = fpcalcFingerprint(file);
+        for (const std::string &file : {sineFlac, sineWav, sineMp3, padded, click120, click90, pink, silence}) {
+            const auto indexed = chromaprintFor(db, file);
+            const auto fpcalc = fpcalcFingerprint(file);
             const auto indexedValues = decodeFingerprint(indexed);
             const auto fpcalcValues = decodeFingerprint(fpcalc);
-            QVERIFY2(!indexedValues.empty(), qPrintable(file));
-            QVERIFY2(!fpcalcValues.empty(), qPrintable(file));
+            NT_VERIFY2(!indexedValues.empty(), file);
+            NT_VERIFY2(!fpcalcValues.empty(), file);
             const double lengthRatio = static_cast<double>(indexedValues.size()) / static_cast<double>(fpcalcValues.size());
-            QVERIFY2(lengthRatio >= 0.9 && lengthRatio <= 1.1,
-                     qPrintable(QStringLiteral("%1 fingerprint length ratio %2").arg(file).arg(lengthRatio)));
+            NT_VERIFY2(lengthRatio >= 0.9 && lengthRatio <= 1.1,
+                       file + " fingerprint length ratio " + std::to_string(lengthRatio));
             const double ber = bestBitErrorRate(indexed, fpcalc);
-            QVERIFY2(ber < kFingerprintBerGate,
-                     qPrintable(QStringLiteral("%1 BER %2").arg(file).arg(ber)));
+            NT_VERIFY2(ber < kFingerprintBerGate,
+                       file + " BER " + std::to_string(ber));
         }
 
-        const qint64 sineGroup = groupFor(db, sineFlac);
-        QCOMPARE(groupFor(db, sineWav), sineGroup);
-        QCOMPARE(groupFor(db, sineMp3), sineGroup);
-        QVERIFY(groupFor(db, padded) != sineGroup);
-        QCOMPARE(decodeHashFor(db, sineFlac), decodeHashFor(db, sineWav));
+        const std::int64_t sineGroup = groupFor(db, sineFlac);
+        NT_COMPARE(groupFor(db, sineWav), sineGroup);
+        NT_COMPARE(groupFor(db, sineMp3), sineGroup);
+        NT_VERIFY(groupFor(db, padded) != sineGroup);
+        NT_COMPARE(decodeHashFor(db, sineFlac), decodeHashFor(db, sineWav));
 
-        const qint64 click120Group = groupFor(db, click120);
-        const qint64 click90Group = groupFor(db, click90);
-        const std::optional<double> tempo120 = optionalFeature(db, click120Group, QStringLiteral("tempo_bpm"));
-        const std::optional<double> tempo90 = optionalFeature(db, click90Group, QStringLiteral("tempo_bpm"));
-        QVERIFY(tempo120.has_value());
-        QVERIFY(tempo90.has_value());
-        QVERIFY2(std::abs(*tempo120 - 120.0) <= 3.0,
-                 qPrintable(QStringLiteral("120 BPM fixture estimated %1").arg(*tempo120)));
-        QVERIFY2(std::abs(*tempo90 - 90.0) <= 3.0,
-                 qPrintable(QStringLiteral("90 BPM fixture estimated %1").arg(*tempo90)));
+        const std::int64_t click120Group = groupFor(db, click120);
+        const std::int64_t click90Group = groupFor(db, click90);
+        const std::optional<double> tempo120 = optionalFeature(db, click120Group, "tempo_bpm");
+        const std::optional<double> tempo90 = optionalFeature(db, click90Group, "tempo_bpm");
+        NT_VERIFY(tempo120.has_value());
+        NT_VERIFY(tempo90.has_value());
+        NT_VERIFY2(std::abs(*tempo120 - 120.0) <= 3.0,
+                   "120 BPM fixture estimated " + std::to_string(*tempo120));
+        NT_VERIFY2(std::abs(*tempo90 - 90.0) <= 3.0,
+                   "90 BPM fixture estimated " + std::to_string(*tempo90));
 
-        const std::optional<double> onset120 = optionalFeature(db, click120Group, QStringLiteral("onset_rate_hz"));
-        QVERIFY(onset120.has_value());
-        QVERIFY2(std::abs(*onset120 - 2.0) <= 0.4,
-                 qPrintable(QStringLiteral("120 BPM onset rate estimated %1").arg(*onset120)));
+        const std::optional<double> onset120 = optionalFeature(db, click120Group, "onset_rate_hz");
+        NT_VERIFY(onset120.has_value());
+        NT_VERIFY2(std::abs(*onset120 - 2.0) <= 0.4,
+                   "120 BPM onset rate estimated " + std::to_string(*onset120));
 
-        const qint64 pinkGroup = groupFor(db, pink);
-        const std::optional<double> indexedPinkLufs = optionalFeature(db, pinkGroup, QStringLiteral("loudness_lufs"));
-        QVERIFY(indexedPinkLufs.has_value());
+        const std::int64_t pinkGroup = groupFor(db, pink);
+        const std::optional<double> indexedPinkLufs = optionalFeature(db, pinkGroup, "loudness_lufs");
+        NT_VERIFY(indexedPinkLufs.has_value());
         const double measuredPinkLufs = ffmpegIntegratedLufs(pink);
-        QVERIFY2(std::abs(*indexedPinkLufs - measuredPinkLufs) <= 0.5,
-                 qPrintable(QStringLiteral("indexed %1 LUFS, ffmpeg ebur128 %2 LUFS")
-                                .arg(*indexedPinkLufs)
-                                .arg(measuredPinkLufs)));
+        NT_VERIFY2(std::abs(*indexedPinkLufs - measuredPinkLufs) <= 0.5,
+                   "indexed " + std::to_string(*indexedPinkLufs) + " LUFS, ffmpeg ebur128 "
+                       + std::to_string(measuredPinkLufs) + " LUFS");
 
-        const qint64 silenceGroup = groupFor(db, silence);
-        QVERIFY(!optionalFeature(db, silenceGroup, QStringLiteral("tempo_bpm")).has_value());
-        QVERIFY(!optionalFeature(db, silenceGroup, QStringLiteral("loudness_lufs")).has_value());
-        QVERIFY(!optionalFeature(db, silenceGroup, QStringLiteral("energy")).has_value());
+        const std::int64_t silenceGroup = groupFor(db, silence);
+        NT_VERIFY(!optionalFeature(db, silenceGroup, "tempo_bpm").has_value());
+        NT_VERIFY(!optionalFeature(db, silenceGroup, "loudness_lufs").has_value());
+        NT_VERIFY(!optionalFeature(db, silenceGroup, "energy").has_value());
 
         beforeRows = featureRows(db);
     }
 
-    const QJsonObject second = runIndexer({
-        QStringLiteral("refresh"),
-        QStringLiteral("--library"),
+    const Json second = runIndexer({
+        "refresh",
+        "--library",
         library,
-        QStringLiteral("--features"),
+        "--features",
         features,
-        QStringLiteral("--jobs"),
-        QStringLiteral("2"),
-        QStringLiteral("--json"),
+        "--jobs",
+        "2",
+        "--json",
     });
-    QCOMPARE(second.value(QStringLiteral("scanned")).toInt(), 0);
-    QCOMPARE(second.value(QStringLiteral("skipped")).toInt(), 8);
+    NT_COMPARE(muzaiten::native::getInt(second, "scanned"), 0);
+    NT_COMPARE(muzaiten::native::getInt(second, "skipped"), 8);
 
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
-        QCOMPARE(featureRows(*db), beforeRows);
+        NT_VERIFY(db.has_value());
+        NT_COMPARE(featureRows(*db), beforeRows);
     }
 
-    const QJsonObject status = runIndexer({
-        QStringLiteral("status"),
-        QStringLiteral("--features"),
+    const Json status = runIndexer({
+        "status",
+        "--features",
         features,
-        QStringLiteral("--json"),
+        "--json",
     });
-    QCOMPARE(status.value(QStringLiteral("schema_version")).toInt(), 5);
-    QCOMPARE(status.value(QStringLiteral("dsp_version")).toString(), QString::fromLatin1(Dsp::kDspVersion));
-    QCOMPARE(status.value(QStringLiteral("files")).toInt(), 8);
-    QCOMPARE(status.value(QStringLiteral("statuses")).toObject().value(QStringLiteral("ok")).toInt(), 8);
-    QCOMPARE(status.value(QStringLiteral("featured_groups")).toInt(),
-             first.value(QStringLiteral("featured_groups")).toInt());
-    QCOMPARE(status.value(QStringLiteral("featured_fresh")).toInt(),
-             status.value(QStringLiteral("featured_groups")).toInt());
-    QCOMPARE(status.value(QStringLiteral("featured_stale")).toInt(), 0);
+    NT_COMPARE(muzaiten::native::getInt(status, "schema_version"), 5);
+    NT_COMPARE(muzaiten::native::getString(status, "dsp_version"), std::string(Dsp::kDspVersion));
+    NT_COMPARE(muzaiten::native::getInt(status, "files"), 8);
+    NT_COMPARE(muzaiten::native::getInt(muzaiten::native::getObjectOrEmpty(status, "statuses"), "ok"), 8);
+    NT_COMPARE(muzaiten::native::getInt(status, "featured_groups"),
+               muzaiten::native::getInt(first, "featured_groups"));
+    NT_COMPARE(muzaiten::native::getInt(status, "featured_fresh"),
+               muzaiten::native::getInt(status, "featured_groups"));
+    NT_COMPARE(muzaiten::native::getInt(status, "featured_stale"), 0);
 }
 
 void IndexerScanTest::groupIdsStayStableWhenLibraryGrows()
 {
-    requireTool(QStringLiteral("ffmpeg"));
-    requireTool(QStringLiteral("fpcalc"));
+    requireTool("ffmpeg");
+    requireTool("fpcalc");
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
-    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
 
     // The file added later sorts alphabetically FIRST: under renumber-style
     // regrouping it would claim id 1 and shift every existing group.
-    const QString tone = audioDir.filePath(QStringLiteral("m-tone.flac"));
-    const QString click = audioDir.filePath(QStringLiteral("z-click.wav"));
-    const QString added = audioDir.filePath(QStringLiteral("aaa-noise.wav"));
+    const std::string tone = (audioDir / "m-tone.flac").string();
+    const std::string click = (audioDir / "z-click.wav").string();
+    const std::string added = (audioDir / "aaa-noise.wav").string();
 
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("sine=frequency=550:duration=12:sample_rate=44100"), tone});
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("aevalsrc=(lt(mod(t\\,0.5)\\,0.002))*0.9:duration=15:sample_rate=44100"),
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=550:duration=12:sample_rate=44100", tone});
+    ffmpeg({"-f", "lavfi", "-i",
+            "aevalsrc=(lt(mod(t\\,0.5)\\,0.002))*0.9:duration=15:sample_rate=44100",
             click});
 
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, {tone, click});
 
-    const QStringList scanArgs{
-        QStringLiteral("refresh"),
-        QStringLiteral("--library"),
+    const std::vector<std::string> scanArgs{
+        "refresh",
+        "--library",
         library,
-        QStringLiteral("--features"),
+        "--features",
         features,
-        QStringLiteral("--json"),
+        "--json",
     };
     runIndexer(scanArgs);
 
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
-        QVERIFY(db.has_value());
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
         replaceStoredFingerprint(*db, tone, fpcalcFingerprint(tone));
         replaceStoredFingerprint(*db, click, fpcalcFingerprint(click));
     }
 
-    qint64 toneGroup = -1;
-    qint64 clickGroup = -1;
-    QStringList toneFeatureBefore;
+    std::int64_t toneGroup = -1;
+    std::int64_t clickGroup = -1;
+    std::vector<std::string> toneFeatureBefore;
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
+        NT_VERIFY(db.has_value());
         toneGroup = groupFor(*db, tone);
         clickGroup = groupFor(*db, click);
-        QVERIFY(toneGroup != clickGroup);
-        for (const QString &row : featureRows(*db)) {
-            if (row.startsWith(QStringLiteral("%1|").arg(toneGroup))) {
-                toneFeatureBefore << row;
+        NT_VERIFY(toneGroup != clickGroup);
+        const std::string prefix = std::to_string(toneGroup) + "|";
+        for (const std::string &row : featureRows(*db)) {
+            if (row.starts_with(prefix)) {
+                toneFeatureBefore.push_back(row);
             }
         }
     }
-    QCOMPARE(toneFeatureBefore.size(), 1);
+    NT_COMPARE(toneFeatureBefore.size(), 1u);
 
     // Plant embedder-owned rows the way tools/features-clap writes them; a
     // regroup must never orphan or misassociate these while their content
     // still exists.
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
-        QVERIFY(db.has_value());
-        QString error;
-        QVERIFY2(execSql(*db, QStringLiteral(
-                                   "CREATE TABLE IF NOT EXISTS embeddings("
-                                   " content_group_id INTEGER PRIMARY KEY,"
-                                   " model TEXT NOT NULL, version TEXT NOT NULL,"
-                                   " dim INTEGER NOT NULL, vector BLOB NOT NULL)"),
-                         &error),
-                 qPrintable(error));
-        QVERIFY2(execSql(*db, QStringLiteral(
-                                   "CREATE TABLE IF NOT EXISTS track_neighbors("
-                                   " content_group_id INTEGER NOT NULL,"
-                                   " neighbor_group_id INTEGER NOT NULL,"
-                                   " rank INTEGER NOT NULL, cosine REAL NOT NULL,"
-                                   " PRIMARY KEY(content_group_id, rank))"),
-                         &error),
-                 qPrintable(error));
-        QVERIFY2(execSql(*db, QStringLiteral(
-                                   "INSERT INTO semantic_generations("
-                                   "capability, model, checkpoint_sha256, feature_revision, vector_dim,"
-                                   " created_at, active) VALUES('clap', 'test-model', 'test-sha', 'v1', 2, 1, 1)"),
-                         &error), qPrintable(error));
-        const qint64 generationId = db->lastInsertRowId();
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        std::string error;
+        NT_VERIFY2(execSql(*db,
+                           "CREATE TABLE IF NOT EXISTS embeddings("
+                           " content_group_id INTEGER PRIMARY KEY,"
+                           " model TEXT NOT NULL, version TEXT NOT NULL,"
+                           " dim INTEGER NOT NULL, vector BLOB NOT NULL)",
+                           &error),
+                   error);
+        NT_VERIFY2(execSql(*db,
+                           "CREATE TABLE IF NOT EXISTS track_neighbors("
+                           " content_group_id INTEGER NOT NULL,"
+                           " neighbor_group_id INTEGER NOT NULL,"
+                           " rank INTEGER NOT NULL, cosine REAL NOT NULL,"
+                           " PRIMARY KEY(content_group_id, rank))",
+                           &error),
+                   error);
+        NT_VERIFY2(execSql(*db,
+                           "INSERT INTO semantic_generations("
+                           "capability, model, checkpoint_sha256, feature_revision, vector_dim,"
+                           " created_at, active) VALUES('clap', 'test-model', 'test-sha', 'v1', 2, 1, 1)",
+                           &error),
+                   error);
+        const std::int64_t generationId = db->lastInsertRowId();
         {
             auto insert = db->prepare(
                 "INSERT INTO embeddings(content_group_id, generation_id, dim, vector)"
                 " VALUES(?, ?, 2, x'0000803f00000000')");
-            QVERIFY(insert.has_value());
+            NT_VERIFY(insert.has_value());
             insert->bind(1, toneGroup);
             insert->bind(2, generationId);
             auto res = insert->exec();
-            QVERIFY2(res.has_value(), res.error().c_str());
+            NT_VERIFY2(res.has_value(), res ? "" : res.error());
         }
         {
             auto neighbor = db->prepare(
                 "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine,"
                 " generation_id, algorithm_revision, top_k)"
                 " VALUES(?, ?, 1, 0.5, ?, 'cosine-blockwise-v1', 1)");
-            QVERIFY(neighbor.has_value());
+            NT_VERIFY(neighbor.has_value());
             neighbor->bind(1, toneGroup);
             neighbor->bind(2, clickGroup);
             neighbor->bind(3, generationId);
             auto res = neighbor->exec();
-            QVERIFY2(res.has_value(), res.error().c_str());
+            NT_VERIFY2(res.has_value(), res ? "" : res.error());
         }
         // A one-file addition must not rebuild/delete stable components.
         // The full-regroup path deletes every group before reinserting it;
         // this trigger makes that accidental fallback a hard failure.
-        QVERIFY2(execSql(*db, QStringLiteral(
-            "CREATE TRIGGER preserve_existing_groups BEFORE DELETE ON content_groups "
-            "WHEN OLD.id IN (%1, %2) "
-            "BEGIN SELECT RAISE(ABORT, 'stable group was rebuilt'); END")
-            .arg(toneGroup)
-            .arg(clickGroup), &error), qPrintable(error));
+        NT_VERIFY2(execSql(*db,
+                           "CREATE TRIGGER preserve_existing_groups BEFORE DELETE ON content_groups "
+                           "WHEN OLD.id IN (" + std::to_string(toneGroup) + ", " + std::to_string(clickGroup) + ") "
+                           "BEGIN SELECT RAISE(ABORT, 'stable group was rebuilt'); END",
+                           &error),
+                   error);
     }
 
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100"),
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100",
             added});
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(library));
-        QVERIFY(db.has_value());
-        const QPair<qint64, qint64> stats = fileStats(added);
+        auto db = muzaiten::native::SqliteDb::open(library);
+        NT_VERIFY(db.has_value());
+        const auto stats = fileStats(added);
         auto insert = db->prepare(
             "INSERT INTO tracks(path, file_mtime, file_size, duration_ms, missing) "
             "VALUES(?, ?, ?, 210000, 0)");
-        QVERIFY(insert.has_value());
-        SqlUtil::bindText(*insert, 1, added);
+        NT_VERIFY(insert.has_value());
+        insert->bind(1, added);
         insert->bind(2, stats.first);
         insert->bind(3, stats.second);
         auto res = insert->exec();
-        QVERIFY2(res.has_value(), res.error().c_str());
+        NT_VERIFY2(res.has_value(), res ? "" : res.error());
     }
 
-    const QJsonObject grown = runIndexer(scanArgs);
-    QCOMPARE(grown.value(QStringLiteral("scanned")).toInt(), 1);
-    QCOMPARE(grown.value(QStringLiteral("skipped")).toInt(), 2);
+    const Json grown = runIndexer(scanArgs);
+    NT_COMPARE(muzaiten::native::getInt(grown, "scanned"), 1);
+    NT_COMPARE(muzaiten::native::getInt(grown, "skipped"), 2);
 
     auto db = openReadOnly(features);
-    QVERIFY(db.has_value());
+    NT_VERIFY(db.has_value());
 
-    QCOMPARE(groupFor(*db, tone), toneGroup);
-    QCOMPARE(groupFor(*db, click), clickGroup);
-    const qint64 addedGroup = groupFor(*db, added);
-    QVERIFY(addedGroup != toneGroup && addedGroup != clickGroup);
+    NT_COMPARE(groupFor(*db, tone), toneGroup);
+    NT_COMPARE(groupFor(*db, click), clickGroup);
+    const std::int64_t addedGroup = groupFor(*db, added);
+    NT_VERIFY(addedGroup != toneGroup && addedGroup != clickGroup);
 
-    QStringList toneFeatureAfter;
-    for (const QString &row : featureRows(*db)) {
-        if (row.startsWith(QStringLiteral("%1|").arg(toneGroup))) {
-            toneFeatureAfter << row;
+    std::vector<std::string> toneFeatureAfter;
+    const std::string prefix = std::to_string(toneGroup) + "|";
+    for (const std::string &row : featureRows(*db)) {
+        if (row.starts_with(prefix)) {
+            toneFeatureAfter.push_back(row);
         }
     }
-    QCOMPARE(toneFeatureAfter, toneFeatureBefore);
+    NT_COMPARE(toneFeatureAfter, toneFeatureBefore);
 
     {
         auto embedding = db->prepare(
             "SELECT g.model FROM embeddings e JOIN semantic_generations g ON g.id = e.generation_id"
             " WHERE e.content_group_id = ?");
-        QVERIFY(embedding.has_value());
+        NT_VERIFY(embedding.has_value());
         embedding->bind(1, toneGroup);
         auto r = embedding->step();
-        QVERIFY2(r.has_value() && *r, "planted embedding lost its group");
-        QCOMPARE(SqlUtil::columnString(*embedding, 0), QStringLiteral("test-model"));
+        NT_VERIFY2(r.has_value() && *r, "planted embedding lost its group");
+        NT_COMPARE(embedding->columnText(0), std::string("test-model"));
     }
 
     {
         auto neighbor = db->prepare(
             "SELECT neighbor_group_id FROM track_neighbors WHERE content_group_id = ?");
-        QVERIFY(neighbor.has_value());
+        NT_VERIFY(neighbor.has_value());
         neighbor->bind(1, toneGroup);
         auto r = neighbor->step();
-        QVERIFY2(r.has_value() && *r, "planted neighbor row lost its group");
-        QCOMPARE(neighbor->columnInt64(0), clickGroup);
+        NT_VERIFY2(r.has_value() && *r, "planted neighbor row lost its group");
+        NT_COMPARE(neighbor->columnInt64(0), clickGroup);
     }
 }
 
 void IndexerScanTest::incrementalRegroupSplitsAndMergesAffectedGroup()
 {
-    requireTool(QStringLiteral("ffmpeg"));
-    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
+    requireTool("ffmpeg");
+    NT_VERIFY(nt::fileExists(muzaitenIndexPath()));
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
-    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
-    const QString original = audioDir.filePath(QStringLiteral("a-original.flac"));
-    const QString copy = audioDir.filePath(QStringLiteral("b-copy.flac"));
-    const QString stable = audioDir.filePath(QStringLiteral("z-stable.flac"));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
+    const std::string original = (audioDir / "a-original.flac").string();
+    const std::string copy = (audioDir / "b-copy.flac").string();
+    const std::string stable = (audioDir / "z-stable.flac").string();
 
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("sine=frequency=440:duration=8:sample_rate=44100"), original});
-    QVERIFY(QFile::copy(original, copy));
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=11:amplitude=0.2:sample_rate=44100:seed=77"),
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=8:sample_rate=44100", original});
+    NT_VERIFY(nt::copyFile(original, copy));
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=11:amplitude=0.2:sample_rate=44100:seed=77",
             stable});
 
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, {original, copy, stable});
-    const QStringList scanArgs{
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features, QStringLiteral("--jobs"),
-        QStringLiteral("1"), QStringLiteral("--json"),
+    const std::vector<std::string> scanArgs{
+        "refresh", "--library", library,
+        "--features", features, "--jobs",
+        "1", "--json",
     };
     runIndexer(scanArgs);
 
-    qint64 originalGroup = -1;
-    qint64 stableGroup = -1;
+    std::int64_t originalGroup = -1;
+    std::int64_t stableGroup = -1;
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
+        NT_VERIFY(db.has_value());
         originalGroup = groupFor(*db, original);
-        QCOMPARE(groupFor(*db, copy), originalGroup);
+        NT_COMPARE(groupFor(*db, copy), originalGroup);
         stableGroup = groupFor(*db, stable);
-        QVERIFY(stableGroup != originalGroup);
+        NT_VERIFY(stableGroup != originalGroup);
     }
 
     // Protect the unrelated component: incremental split/merge may delete an
     // affected id that becomes orphaned, but it must never rebuild this one.
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
-        QVERIFY(db.has_value());
-        QVERIFY(db->exec(SqlUtil::toUtf8(QStringLiteral(
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        NT_VERIFY(db->exec(
             "CREATE TRIGGER preserve_stable_group BEFORE DELETE ON content_groups "
-            "WHEN OLD.id=%1 BEGIN SELECT RAISE(ABORT, 'stable group was rebuilt'); END")
-            .arg(stableGroup))).has_value());
+            "WHEN OLD.id=" + std::to_string(stableGroup)
+            + " BEGIN SELECT RAISE(ABORT, 'stable group was rebuilt'); END").has_value());
     }
 
-    const auto markChanged = [&](const QString &path) {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(library));
-        QVERIFY(db.has_value());
+    const auto markChanged = [&](const std::string &path) {
+        auto db = muzaiten::native::SqliteDb::open(library);
+        NT_VERIFY(db.has_value());
         auto update = db->prepare("UPDATE tracks SET file_mtime=file_mtime+1, file_size=? WHERE path=?");
-        QVERIFY(update.has_value());
-        update->bind(1, QFileInfo(path).size());
-        SqlUtil::bindText(*update, 2, path);
-        QVERIFY(update->exec().has_value());
-        QCOMPARE(db->changes(), 1);
+        NT_VERIFY(update.has_value());
+        update->bind(1, fileStats(path).second);
+        update->bind(2, path);
+        NT_VERIFY(update->exec().has_value());
+        NT_COMPARE(db->changes(), 1);
     };
 
     // Changing one member can split a previously transitive component. The
     // untouched member keeps the stable id; the changed path gets a fresh id.
-    QVERIFY(QFile::remove(copy));
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=white:duration=13:amplitude=0.2:sample_rate=44100:seed=91"),
+    std::error_code ec;
+    NT_VERIFY(std::filesystem::remove(copy, ec) && !ec);
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=white:duration=13:amplitude=0.2:sample_rate=44100:seed=91",
             copy});
     markChanged(copy);
-    const QJsonObject split = runIndexer(scanArgs);
-    QCOMPARE(split.value(QStringLiteral("scanned")).toInt(), 1);
+    const Json split = runIndexer(scanArgs);
+    NT_COMPARE(muzaiten::native::getInt(split, "scanned"), 1);
 
-    qint64 splitGroup = -1;
+    std::int64_t splitGroup = -1;
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
-        QCOMPARE(groupFor(*db, original), originalGroup);
+        NT_VERIFY(db.has_value());
+        NT_COMPARE(groupFor(*db, original), originalGroup);
         splitGroup = groupFor(*db, copy);
-        QVERIFY(splitGroup != originalGroup);
-        QCOMPARE(groupFor(*db, stable), stableGroup);
-        QCOMPARE(split.value(QStringLiteral("groups")).toInt(), 3);
+        NT_VERIFY(splitGroup != originalGroup);
+        NT_COMPARE(groupFor(*db, stable), stableGroup);
+        NT_COMPARE(muzaiten::native::getInt(split, "groups"), 3);
     }
 
     // Restoring exact decoded identity merges only the two affected groups;
     // the smaller surviving old id wins and the transient split id is swept.
-    QVERIFY(QFile::remove(copy));
-    QVERIFY(QFile::copy(original, copy));
+    NT_VERIFY(std::filesystem::remove(copy, ec) && !ec);
+    NT_VERIFY(nt::copyFile(original, copy));
     markChanged(copy);
-    const QJsonObject merged = runIndexer(scanArgs);
-    QCOMPARE(merged.value(QStringLiteral("scanned")).toInt(), 1);
+    const Json merged = runIndexer(scanArgs);
+    NT_COMPARE(muzaiten::native::getInt(merged, "scanned"), 1);
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
-        QCOMPARE(groupFor(*db, original), originalGroup);
-        QCOMPARE(groupFor(*db, copy), originalGroup);
-        QCOMPARE(groupFor(*db, stable), stableGroup);
-        QCOMPARE(merged.value(QStringLiteral("groups")).toInt(), 2);
+        NT_VERIFY(db.has_value());
+        NT_COMPARE(groupFor(*db, original), originalGroup);
+        NT_COMPARE(groupFor(*db, copy), originalGroup);
+        NT_COMPARE(groupFor(*db, stable), stableGroup);
+        NT_COMPARE(muzaiten::native::getInt(merged, "groups"), 2);
         auto transient = db->prepare("SELECT COUNT(*) FROM content_groups WHERE id=?");
-        QVERIFY(transient.has_value());
+        NT_VERIFY(transient.has_value());
         transient->bind(1, splitGroup);
         auto r = transient->step();
-        QVERIFY(r.has_value() && *r);
-        QCOMPARE(transient->columnInt(0), 0);
+        NT_VERIFY(r.has_value() && *r);
+        NT_COMPARE(transient->columnInt(0), 0);
     }
 }
 
@@ -1081,419 +1082,417 @@ void IndexerScanTest::contentGroupLookupIsIndexed()
     // an index that question is a full scan of `files`, which is what made
     // putting a pick in the queue cost more than choosing it. No audio is
     // needed: this is about the schema a refresh leaves behind.
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, {});
 
-    runIndexer({QStringLiteral("refresh"), QStringLiteral("--library"), library,
-                QStringLiteral("--features"), features, QStringLiteral("--progress=jsonl")});
+    runIndexer({"refresh", "--library", library,
+                "--features", features, "--progress=jsonl"});
 
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
+        NT_VERIFY(db.has_value());
         auto plan = db->prepare(
             "EXPLAIN QUERY PLAN SELECT path FROM files WHERE content_group_id = 1 ORDER BY path");
-        QVERIFY(plan.has_value());
+        NT_VERIFY(plan.has_value());
         auto r = plan->step();
-        QVERIFY(r.has_value() && *r);
-        const QString detail = SqlUtil::columnStringQt(*plan, 3);
+        NT_VERIFY(r.has_value() && *r);
+        const std::string detail = plan->columnText(3);
         // The planner names the index it chose; a scan says SCAN instead.
-        QVERIFY2(detail.contains(QStringLiteral("idx_files_content_group")), qPrintable(detail));
+        NT_VERIFY2(detail.find("idx_files_content_group") != std::string::npos, detail);
     }
 }
 
 void IndexerScanTest::powerOptionsReportEffectiveJobs()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
 
     const int cores = static_cast<int>(std::max<std::size_t>(1, std::thread::hardware_concurrency()));
     struct Case {
-        QString power;
-        QStringList extra;
+        std::string power;
+        std::vector<std::string> extra;
         int expectedJobs;
     };
-    const QVector<Case> cases{
-        {QStringLiteral("background"), {}, std::max(1, cores / 4)},
-        {QStringLiteral("balanced"), {}, std::max(2, cores / 2)},
-        {QStringLiteral("turbo"), {}, cores},
-        {QStringLiteral("background"), {QStringLiteral("--jobs"), QStringLiteral("3")}, 3},
+    const std::vector<Case> cases{
+        {"background", {}, std::max(1, cores / 4)},
+        {"balanced", {}, std::max(2, cores / 2)},
+        {"turbo", {}, cores},
+        {"background", {"--jobs", "3"}, 3},
     };
 
     for (const Case &item : cases) {
-        QStringList args{
-            QStringLiteral("refresh"),
-            QStringLiteral("--stage"),
-            QStringLiteral("features"),
-            QStringLiteral("--features"),
-            dir.filePath(QStringLiteral("%1.sqlite").arg(item.power + item.extra.join(QString()))),
-            QStringLiteral("--power"),
+        std::vector<std::string> args{
+            "refresh",
+            "--stage",
+            "features",
+            "--features",
+            dir.filePathString(item.power + joinStrings(item.extra, "") + ".sqlite"),
+            "--power",
             item.power,
-            QStringLiteral("--json"),
+            "--json",
         };
-        args.append(item.extra);
-        const QJsonObject result = runIndexer(args);
-        QCOMPARE(result.value(QStringLiteral("power")).toString(), item.power);
-        QCOMPARE(result.value(QStringLiteral("jobs")).toInt(), item.expectedJobs);
+        args.insert(args.end(), item.extra.begin(), item.extra.end());
+        const Json result = runIndexer(args);
+        NT_COMPARE(muzaiten::native::getString(result, "power"), item.power);
+        NT_COMPARE(muzaiten::native::getInt(result, "jobs"), item.expectedJobs);
     }
 }
 
 void IndexerScanTest::cancelPersistsCompletedRowsAndRerunSkipsThem()
 {
-    requireTool(QStringLiteral("ffmpeg"));
-    requireTool(QStringLiteral("fpcalc"));
+    requireTool("ffmpeg");
+    requireTool("fpcalc");
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
-    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
 
     constexpr int kFiles = 4;
     constexpr int kCompleted = kFiles - 1;
     const auto tone = [](int index) {
-        return QStringLiteral("sine=frequency=%1:duration=10:sample_rate=44100").arg(330 + index * 70);
+        return "sine=frequency=" + std::to_string(330 + index * 70) + ":duration=10:sample_rate=44100";
     };
-    QStringList files;
+    std::vector<std::string> files;
     for (int index = 0; index < kFiles; ++index) {
-        files << audioDir.filePath(QStringLiteral("cancel-%1.wav").arg(index));
+        files.push_back((audioDir / ("cancel-" + std::to_string(index) + ".wav")).string());
     }
     for (int index = 0; index < kCompleted; ++index) {
-        ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), tone(index), files.at(index)});
+        ffmpeg({"-f", "lavfi", "-i", tone(index), files[index]});
     }
     // The last file in path order is a FIFO nobody writes: the single worker
     // stalls opening it once the others complete, so the cancel always lands
     // mid-scan with exactly kCompleted analyzed files, however loaded the host.
-    const QString stalled = files.last();
-    QCOMPARE(::mkfifo(QFile::encodeName(stalled).constData(), 0600), 0);
+    const std::string stalled = files.back();
+    NT_COMPARE(::mkfifo(stalled.c_str(), 0600), 0);
 
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, files);
 
     // An explicit state path and --no-semantic keep the invoking user's
     // settings from adding a provider phase or staging readers to the run.
-    const QStringList scanArgs{
-        QStringLiteral("refresh"),
-        QStringLiteral("--library"),
+    const std::vector<std::string> scanArgs{
+        "refresh",
+        "--library",
         library,
-        QStringLiteral("--features"),
+        "--features",
         features,
-        QStringLiteral("--state"),
-        dir.filePath(QStringLiteral("state.sqlite")),
-        QStringLiteral("--no-semantic"),
-        QStringLiteral("--jobs"),
-        QStringLiteral("1"),
-        QStringLiteral("--progress=jsonl"),
+        "--state",
+        dir.filePathString("state.sqlite"),
+        "--no-semantic",
+        "--jobs",
+        "1",
+        "--progress=jsonl",
     };
 
-    QProcess process;
-    // Runs before the QProcess destructor kills an indexer a failed check left
+    nt::AsyncProcess process;
+    // Runs before the AsyncProcess destructor kills an indexer a failed check left
     // running: opening the FIFO for writing hands its ffmpeg child EOF instead
     // of leaving it blocked forever on a FIFO nobody will open.
-    const auto releaseStalledDecode = qScopeGuard([&stalled]() {
-        const int fd = ::open(QFile::encodeName(stalled).constData(), O_WRONLY | O_NONBLOCK);
+    const auto releaseStalledDecode = nt::makeScopeGuard([&stalled]() {
+        const int fd = ::open(stalled.c_str(), O_WRONLY | O_NONBLOCK);
         if (fd >= 0) {
             ::close(fd);
         }
     });
-    process.setReadChannel(QProcess::StandardError);
-    process.start(muzaitenIndexPath(), QStringList{QStringLiteral("features")} + scanArgs
-        + QStringList{QStringLiteral("--verbose")});
-    QVERIFY2(process.waitForStarted(5000), qPrintable(process.errorString()));
+    std::vector<std::string> fullArgs{"features"};
+    fullArgs.insert(fullArgs.end(), scanArgs.begin(), scanArgs.end());
+    fullArgs.push_back("--verbose");
+    NT_VERIFY2(process.start(muzaitenIndexPath(), fullArgs), process.startError());
+    NT_VERIFY2(process.waitForStarted(5000), process.startError());
 
     // --verbose reports each analyzed file on stderr as it is recorded.
-    QByteArray progressBytes;
-    QByteArray verboseBytes;
+    std::string progressBytes;
+    std::string verboseBytes;
     const auto completedFiles = [&]() {
         int count = 0;
         for (int index = 0; index < kCompleted; ++index) {
-            if (verboseBytes.contains(QFile::encodeName(files.at(index)) + '\n')) {
+            if (verboseBytes.find(files[index] + '\n') != std::string::npos) {
                 ++count;
             }
         }
         return count;
     };
-    QElapsedTimer timer;
-    timer.start();
-    while (timer.elapsed() < 120000 && process.state() != QProcess::NotRunning
+    const auto startTime = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - startTime < std::chrono::seconds(120)
+           && !process.hasFinished()
            && completedFiles() < kCompleted) {
-        process.waitForReadyRead(1000);
-        verboseBytes.append(process.readAllStandardError());
-        progressBytes.append(process.readAllStandardOutput());
+        (void)process.waitForReadyReadStderr(1000);
+        verboseBytes += process.readAllStandardError();
+        progressBytes += process.readAllStandardOutput();
     }
-    QVERIFY2(completedFiles() == kCompleted, qPrintable(QString::fromUtf8(verboseBytes + progressBytes)));
+    NT_VERIFY2(completedFiles() == kCompleted, verboseBytes + progressBytes);
 
-    process.terminate();
-    QVERIFY2(process.waitForFinished(120000), qPrintable(process.errorString()));
-    progressBytes.append(process.readAllStandardOutput());
-    QCOMPARE(process.exitStatus(), QProcess::NormalExit);
-    QCOMPARE(process.exitCode(), 130);
+    NT_VERIFY(process.sendSignal(SIGTERM));
+    NT_VERIFY2(process.waitForFinished(120000), process.startError());
+    progressBytes += process.readAllStandardOutput();
+    NT_VERIFY(process.exitedNormally());
+    NT_COMPARE(process.exitCode(), 130);
 
-    const QJsonObject canceled = parseJsonlResult(progressBytes);
-    QVERIFY2(canceled.value(QStringLiteral("canceled")).toBool(), progressBytes.constData());
-    QCOMPARE(canceled.value(QStringLiteral("scanned")).toInt(), kCompleted);
+    const Json canceled = parseJsonlResult(progressBytes);
+    NT_VERIFY2(muzaiten::native::getBool(canceled, "canceled"), progressBytes);
+    NT_COMPARE(muzaiten::native::getInt(canceled, "scanned"), kCompleted);
     const int persisted = fileRowCount(features);
-    QCOMPARE(persisted, kCompleted);
+    NT_COMPARE(persisted, kCompleted);
 
-    QVERIFY(QFile::remove(stalled));
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), tone(kCompleted), stalled});
-    const QJsonObject rerun = runIndexer(scanArgs);
-    QCOMPARE(rerun.value(QStringLiteral("canceled")).toBool(), false);
-    QCOMPARE(rerun.value(QStringLiteral("skipped")).toInt(), persisted);
-    QCOMPARE(rerun.value(QStringLiteral("scanned")).toInt(), files.size() - persisted);
+    std::error_code ec;
+    NT_VERIFY(std::filesystem::remove(stalled, ec) && !ec);
+    ffmpeg({"-f", "lavfi", "-i", tone(kCompleted), stalled});
+    const Json rerun = runIndexer(scanArgs);
+    NT_COMPARE(muzaiten::native::getBool(rerun, "canceled"), false);
+    NT_COMPARE(muzaiten::native::getInt(rerun, "skipped"), persisted);
+    NT_COMPARE(muzaiten::native::getInt(rerun, "scanned"), static_cast<int>(files.size()) - persisted);
 }
 
 void IndexerScanTest::incrementalRescanPreservesFeatureRows()
 {
-    requireTool(QStringLiteral("ffmpeg"));
+    requireTool("ffmpeg");
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
-    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
 
     // Synthetic steady signals produce chromaprints degenerate enough to
     // BER-match each other (even 440 vs 660 sines), so distinct durations
-    // beyond the ±2 s grouping bucket are what guarantee separate groups.
-    const QString toneA = audioDir.filePath(QStringLiteral("tone-a.wav"));
-    const QString toneB = audioDir.filePath(QStringLiteral("tone-b.wav"));
-    const QString added = audioDir.filePath(QStringLiteral("tone-added.wav"));
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("sine=frequency=440:duration=10:sample_rate=44100"), toneA});
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("sine=frequency=660:duration=15:sample_rate=44100"), toneB});
+    // beyond the +/-2 s grouping bucket are what guarantee separate groups.
+    const std::string toneA = (audioDir / "tone-a.wav").string();
+    const std::string toneB = (audioDir / "tone-b.wav").string();
+    const std::string added = (audioDir / "tone-added.wav").string();
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100", toneA});
+    ffmpeg({"-f", "lavfi", "-i", "sine=frequency=660:duration=15:sample_rate=44100", toneB});
 
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, {toneA, toneB});
 
-    const QStringList scanArgs{
-        QStringLiteral("refresh"),
-        QStringLiteral("--library"),
+    const std::vector<std::string> scanArgs{
+        "refresh",
+        "--library",
         library,
-        QStringLiteral("--features"),
+        "--features",
         features,
-        QStringLiteral("--json"),
+        "--json",
     };
-    const QJsonObject first = runIndexer(scanArgs);
-    QCOMPARE(first.value(QStringLiteral("scanned")).toInt(), 2);
+    const Json first = runIndexer(scanArgs);
+    NT_COMPARE(muzaiten::native::getInt(first, "scanned"), 2);
 
-    qint64 toneAGroup = -1;
+    std::int64_t toneAGroup = -1;
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
+        NT_VERIFY(db.has_value());
         toneAGroup = groupFor(*db, toneA);
     }
 
     // Plant a sentinel in toneA's feature row: incremental rescans must keep
     // the row (freshness is keyed on the dsp version), not wipe + recompute.
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
-        QVERIFY(db.has_value());
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
         auto update = db->prepare("UPDATE features SET tempo_bpm = 999.5 WHERE content_group_id = ?");
-        QVERIFY(update.has_value());
+        NT_VERIFY(update.has_value());
         update->bind(1, toneAGroup);
         auto res = update->exec();
-        QVERIFY2(res.has_value(), res.error().c_str());
+        NT_VERIFY2(res.has_value(), res ? "" : res.error());
     }
 
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=20:amplitude=0.2:sample_rate=44100"), added});
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=20:amplitude=0.2:sample_rate=44100", added});
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(library));
-        QVERIFY(db.has_value());
-        const QPair<qint64, qint64> stats = fileStats(added);
+        auto db = muzaiten::native::SqliteDb::open(library);
+        NT_VERIFY(db.has_value());
+        const auto stats = fileStats(added);
         auto insert = db->prepare(
             "INSERT INTO tracks(path, file_mtime, file_size, duration_ms, missing) "
             "VALUES(?, ?, ?, 210000, 0)");
-        QVERIFY(insert.has_value());
-        SqlUtil::bindText(*insert, 1, added);
+        NT_VERIFY(insert.has_value());
+        insert->bind(1, added);
         insert->bind(2, stats.first);
         insert->bind(3, stats.second);
         auto res = insert->exec();
-        QVERIFY2(res.has_value(), res.error().c_str());
+        NT_VERIFY2(res.has_value(), res ? "" : res.error());
     }
 
-    const QJsonObject second = runIndexer(scanArgs);
-    QCOMPARE(second.value(QStringLiteral("scanned")).toInt(), 1);
-    QCOMPARE(second.value(QStringLiteral("skipped")).toInt(), 2);
+    const Json second = runIndexer(scanArgs);
+    NT_COMPARE(muzaiten::native::getInt(second, "scanned"), 1);
+    NT_COMPARE(muzaiten::native::getInt(second, "skipped"), 2);
 
-    const QJsonObject third = runIndexer(scanArgs);
-    QCOMPARE(third.value(QStringLiteral("scanned")).toInt(), 0);
+    const Json third = runIndexer(scanArgs);
+    NT_COMPARE(muzaiten::native::getInt(third, "scanned"), 0);
 
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
-        const std::optional<double> tempo = optionalFeature(*db, toneAGroup, QStringLiteral("tempo_bpm"));
-        QVERIFY2(tempo.has_value(), "sentinel feature row was wiped by a rescan");
-        QCOMPARE(*tempo, 999.5);
-        const qint64 addedGroup = groupFor(*db, added);
-        QVERIFY(addedGroup != toneAGroup);
+        NT_VERIFY(db.has_value());
+        const std::optional<double> tempo = optionalFeature(*db, toneAGroup, "tempo_bpm");
+        NT_VERIFY2(tempo.has_value(), "sentinel feature row was wiped by a rescan");
+        NT_COMPARE(*tempo, 999.5);
+        const std::int64_t addedGroup = groupFor(*db, added);
+        NT_VERIFY(addedGroup != toneAGroup);
         {
             auto count = db->prepare("SELECT COUNT(*) FROM features");
-            QVERIFY(count.has_value());
+            NT_VERIFY(count.has_value());
             auto r = count->step();
-            QVERIFY(r.has_value() && *r);
-            QCOMPARE(count->columnInt(0), 3);
+            NT_VERIFY(r.has_value() && *r);
+            NT_COMPARE(count->columnInt(0), 3);
         }
         // The no-op third run must not clobber the incremental run's summary.
         {
             auto meta = db->prepare("SELECT value FROM meta WHERE key = 'last_scan_scanned'");
-            QVERIFY(meta.has_value());
+            NT_VERIFY(meta.has_value());
             auto r = meta->step();
-            QVERIFY(r.has_value() && *r);
-            QCOMPARE(SqlUtil::columnString(*meta, 0), QStringLiteral("1"));
+            NT_VERIFY(r.has_value() && *r);
+            NT_COMPARE(meta->columnText(0), std::string("1"));
         }
     }
 }
 
 void IndexerScanTest::featurePhaseProgressAndStaleDenom()
 {
-    requireTool(QStringLiteral("ffmpeg"));
-    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
+    requireTool("ffmpeg");
+    NT_VERIFY(nt::fileExists(muzaitenIndexPath()));
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString audioDirPath = dir.filePath(QStringLiteral("audio"));
-    QVERIFY(QDir().mkpath(audioDirPath));
-    const QDir audioDir(audioDirPath);
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
 
     // Distinct duration + timbre so content grouping yields enough separate groups.
-    const QStringList sources{
-        QStringLiteral("aevalsrc=(lt(mod(t\\,0.5)\\,0.002))*0.9:duration=6:sample_rate=44100"),
-        QStringLiteral("aevalsrc=(lt(mod(t\\,0.6666667)\\,0.002))*0.9:duration=8:sample_rate=44100"),
-        QStringLiteral("aevalsrc=(lt(mod(t\\,0.4)\\,0.002))*0.9:duration=10:sample_rate=44100"),
-        QStringLiteral("anoisesrc=color=pink:duration=5:amplitude=0.2:sample_rate=44100:seed=41"),
-        QStringLiteral("anoisesrc=color=brown:duration=9:amplitude=0.2:sample_rate=44100:seed=42"),
-        QStringLiteral("sine=frequency=440:duration=7:sample_rate=44100"),
+    const std::vector<std::string> sources{
+        "aevalsrc=(lt(mod(t\\,0.5)\\,0.002))*0.9:duration=6:sample_rate=44100",
+        "aevalsrc=(lt(mod(t\\,0.6666667)\\,0.002))*0.9:duration=8:sample_rate=44100",
+        "aevalsrc=(lt(mod(t\\,0.4)\\,0.002))*0.9:duration=10:sample_rate=44100",
+        "anoisesrc=color=pink:duration=5:amplitude=0.2:sample_rate=44100:seed=41",
+        "anoisesrc=color=brown:duration=9:amplitude=0.2:sample_rate=44100:seed=42",
+        "sine=frequency=440:duration=7:sample_rate=44100",
     };
-    QStringList paths;
-    for (int i = 0; i < sources.size(); ++i) {
-        const QString path = audioDir.filePath(QStringLiteral("item%1.wav").arg(i));
-        ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), sources.at(i), path});
+    std::vector<std::string> paths;
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        const std::string path = (audioDir / ("item" + std::to_string(i) + ".wav")).string();
+        ffmpeg({"-f", "lavfi", "-i", sources[i], path});
         paths.push_back(path);
     }
 
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, paths);
 
-    const QJsonObject first = runIndexer({
-        QStringLiteral("refresh"),
-        QStringLiteral("--library"),
+    const Json first = runIndexer({
+        "refresh",
+        "--library",
         library,
-        QStringLiteral("--features"),
+        "--features",
         features,
-        QStringLiteral("--jobs"),
-        QStringLiteral("1"),
-        QStringLiteral("--json"),
+        "--jobs",
+        "1",
+        "--json",
     });
-    QCOMPARE(first.value(QStringLiteral("scanned")).toInt(), sources.size());
-    QCOMPARE(first.value(QStringLiteral("canceled")).toBool(), false);
+    NT_COMPARE(muzaiten::native::getInt(first, "scanned"), static_cast<int>(sources.size()));
+    NT_COMPARE(muzaiten::native::getBool(first, "canceled"), false);
 
-    QVector<qint64> groupIds;
+    std::vector<std::int64_t> groupIds;
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
+        NT_VERIFY(db.has_value());
         auto query = db->prepare("SELECT content_group_id FROM features ORDER BY content_group_id");
-        QVERIFY(query.has_value());
+        NT_VERIFY(query.has_value());
         while (true) {
             auto r = query->step();
-            QVERIFY(r.has_value());
+            NT_VERIFY(r.has_value());
             if (!*r) break;
             groupIds.push_back(query->columnInt64(0));
         }
     }
     // Need missing + older + NULL + at least one fresh remaining.
-    QVERIFY2(groupIds.size() >= 4,
-             qPrintable(QStringLiteral("expected >=4 content groups, got %1").arg(groupIds.size())));
+    NT_VERIFY2(groupIds.size() >= 4,
+               "expected >=4 content groups, got " + std::to_string(groupIds.size()));
     const int totalGroups = static_cast<int>(groupIds.size());
     const int expectedStale = 3;
 
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
-        QVERIFY(db.has_value());
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
         {
             auto del = db->prepare("DELETE FROM features WHERE content_group_id = ?");
-            QVERIFY(del.has_value());
-            del->bind(1, groupIds.at(0));
+            NT_VERIFY(del.has_value());
+            del->bind(1, groupIds[0]);
             auto res = del->exec();
-            QVERIFY2(res.has_value(), res.error().c_str());
+            NT_VERIFY2(res.has_value(), res ? "" : res.error());
         }
         {
             auto stale = db->prepare("UPDATE features SET version = '0' WHERE content_group_id = ?");
-            QVERIFY(stale.has_value());
-            stale->bind(1, groupIds.at(1));
+            NT_VERIFY(stale.has_value());
+            stale->bind(1, groupIds[1]);
             auto res = stale->exec();
-            QVERIFY2(res.has_value(), res.error().c_str());
+            NT_VERIFY2(res.has_value(), res ? "" : res.error());
         }
         // Schema is NOT NULL; empty version is the null-ish stale stand-in
         // (true SQL NULL only appears via LEFT JOIN on a missing row).
         {
             auto emptyVersion = db->prepare("UPDATE features SET version = '' WHERE content_group_id = ?");
-            QVERIFY(emptyVersion.has_value());
-            emptyVersion->bind(1, groupIds.at(2));
+            NT_VERIFY(emptyVersion.has_value());
+            emptyVersion->bind(1, groupIds[2]);
             auto res = emptyVersion->exec();
-            QVERIFY2(res.has_value(), res.error().c_str());
+            NT_VERIFY2(res.has_value(), res ? "" : res.error());
         }
     }
 
-    const QJsonObject staleStatus = runIndexer({
-        QStringLiteral("status"),
-        QStringLiteral("--features"),
+    const Json staleStatus = runIndexer({
+        "status",
+        "--features",
         features,
-        QStringLiteral("--json"),
+        "--json",
     });
-    QCOMPARE(staleStatus.value(QStringLiteral("featured_groups")).toInt(), totalGroups - 1);
-    QCOMPARE(staleStatus.value(QStringLiteral("featured_fresh")).toInt(), totalGroups - expectedStale);
-    QCOMPARE(staleStatus.value(QStringLiteral("featured_stale")).toInt(), expectedStale - 1);
+    NT_COMPARE(muzaiten::native::getInt(staleStatus, "featured_groups"), totalGroups - 1);
+    NT_COMPARE(muzaiten::native::getInt(staleStatus, "featured_fresh"), totalGroups - expectedStale);
+    NT_COMPARE(muzaiten::native::getInt(staleStatus, "featured_stale"), expectedStale - 1);
 
-    QByteArray progressStderr;
-    const QJsonObject refresh = runIndexer({
-        QStringLiteral("refresh"),
-        QStringLiteral("--library"),
+    std::string progressLog;
+    const Json refresh = runIndexer({
+        "refresh",
+        "--library",
         library,
-        QStringLiteral("--features"),
+        "--features",
         features,
-        QStringLiteral("--stage"),
-        QStringLiteral("features"),
-        QStringLiteral("--jobs"),
-        QStringLiteral("2"),
-        QStringLiteral("--progress=jsonl"),
-    }, &progressStderr);
-    const QString progressLog = QString::fromUtf8(progressStderr);
-    const qsizetype featuresIndex = progressLog.indexOf(QStringLiteral("\"phase\":\"features\""));
-    QVERIFY2(featuresIndex >= 0, qPrintable(progressLog));
-    const QString afterFeatures = progressLog.mid(featuresIndex);
-    QVERIFY2(afterFeatures.contains(QStringLiteral("\"completed\":0"))
-                 && afterFeatures.contains(QStringLiteral("\"total\":%1").arg(expectedStale)),
-             qPrintable(afterFeatures));
-    QCOMPARE(refresh.value(QStringLiteral("feature_groups_processed")).toInt(), expectedStale);
-    QCOMPARE(refresh.value(QStringLiteral("features_written")).toInt(), expectedStale);
-    QCOMPARE(refresh.value(QStringLiteral("feature_groups_failed")).toInt(), 0);
-    QCOMPARE(refresh.value(QStringLiteral("canceled")).toBool(), false);
-    QCOMPARE(refresh.value(QStringLiteral("featured_fresh")).toInt(), totalGroups);
-    QCOMPARE(refresh.value(QStringLiteral("featured_stale")).toInt(), 0);
+        "--stage",
+        "features",
+        "--jobs",
+        "2",
+        "--progress=jsonl",
+    }, &progressLog);
+    const std::size_t featuresIndex = progressLog.find("\"phase\":\"features\"");
+    NT_VERIFY2(featuresIndex != std::string::npos, progressLog);
+    const std::string afterFeatures = progressLog.substr(featuresIndex);
+    NT_VERIFY2(afterFeatures.find("\"completed\":0") != std::string::npos
+                   && afterFeatures.find("\"total\":" + std::to_string(expectedStale)) != std::string::npos,
+               afterFeatures);
+    NT_COMPARE(muzaiten::native::getInt(refresh, "feature_groups_processed"), expectedStale);
+    NT_COMPARE(muzaiten::native::getInt(refresh, "features_written"), expectedStale);
+    NT_COMPARE(muzaiten::native::getInt(refresh, "feature_groups_failed"), 0);
+    NT_COMPARE(muzaiten::native::getBool(refresh, "canceled"), false);
+    NT_COMPARE(muzaiten::native::getInt(refresh, "featured_fresh"), totalGroups);
+    NT_COMPARE(muzaiten::native::getInt(refresh, "featured_stale"), 0);
 
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
+        NT_VERIFY(db.has_value());
         {
             auto count = db->prepare("SELECT COUNT(*) FROM features");
-            QVERIFY(count.has_value());
+            NT_VERIFY(count.has_value());
             auto r = count->step();
-            QVERIFY(r.has_value() && *r);
-            QCOMPARE(count->columnInt(0), totalGroups);
+            NT_VERIFY(r.has_value() && *r);
+            NT_COMPARE(count->columnInt(0), totalGroups);
         }
         {
             auto versions = db->prepare("SELECT COUNT(*) FROM features WHERE version = ?");
-            QVERIFY(versions.has_value());
+            NT_VERIFY(versions.has_value());
             versions->bind(1, std::string_view(Dsp::kDspVersion));
             auto r = versions->step();
-            QVERIFY(r.has_value() && *r);
-            QCOMPARE(versions->columnInt(0), totalGroups);
+            NT_VERIFY(r.has_value() && *r);
+            NT_COMPARE(versions->columnInt(0), totalGroups);
         }
     }
 }
@@ -1502,372 +1501,358 @@ namespace {
 
 constexpr int kCopyCancelItems = 4;
 
-QString cancellationFixtureTemplate()
+nt::TempDir createCancellationFixtureDir()
 {
-    const QString evidenceRoot = qEnvironmentVariable("MUZAITEN_TEST_EVIDENCE_DIR");
-    const QString root = evidenceRoot.isEmpty() ? QDir::tempPath() : evidenceRoot;
-    return QDir(root).filePath(QStringLiteral("%1-%2-XXXXXX")
-        .arg(QString::fromLatin1(QTest::currentTestFunction()),
-             QString::fromLatin1(QTest::currentDataTag())));
-}
-
-void retainCancellationFixture(QTemporaryDir &dir)
-{
-    if (!qEnvironmentVariableIsEmpty("MUZAITEN_TEST_EVIDENCE_DIR")) {
+    const char *evidenceRoot = std::getenv("MUZAITEN_TEST_EVIDENCE_DIR");
+    const std::string prefix = std::string(nt::currentCaseName()) + "-"
+        + std::string(nt::currentRowName()) + "-";
+    if (evidenceRoot != nullptr && evidenceRoot[0] != '\0') {
+        auto dir = nt::TempDir::createIn(std::filesystem::path(evidenceRoot), prefix);
         dir.setAutoRemove(false);
-        qInfo("Retained fixture: %s", qPrintable(dir.path()));
+        std::cerr << "Retained fixture: " << dir.pathString() << "\n";
+        return dir;
     }
+    return nt::TempDir(prefix);
 }
 
-void recordCancellationEvidence(const QTemporaryDir &dir, const QString &name,
-                                const QByteArray &bytes)
+void recordCancellationEvidence(const nt::TempDir &dir, std::string_view name,
+                                std::string_view bytes)
 {
     if (dir.autoRemove()) {
         return;
     }
-    QFile file(dir.filePath(name));
-    QVERIFY(file.open(QIODevice::WriteOnly));
-    QCOMPARE(file.write(bytes), bytes.size());
+    NT_VERIFY(dir.writeFile(name, bytes));
 }
 
-void snapshotCancellationStore(const QTemporaryDir &dir, const QString &name)
+void snapshotCancellationStore(const nt::TempDir &dir, std::string_view name)
 {
     if (!dir.autoRemove()) {
-        QVERIFY(QFile::copy(dir.filePath(QStringLiteral("features.sqlite")), dir.filePath(name)));
+        NT_VERIFY(nt::copyFile(dir.filePath("features.sqlite"), dir.filePath(name), true));
     }
 }
 
-QStringList featureCopyArguments(const QTemporaryDir &dir, const QString &output)
+std::vector<std::string> featureCopyArguments(const nt::TempDir &dir, const std::string &output)
 {
     return {
-        QStringLiteral("refresh"),
-        QStringLiteral("--library"), dir.filePath(QStringLiteral("library.sqlite")),
-        QStringLiteral("--features"), dir.filePath(QStringLiteral("features.sqlite")),
-        QStringLiteral("--state"), dir.filePath(QStringLiteral("state.sqlite")),
-        QStringLiteral("--stage"), QStringLiteral("features"),
-        QStringLiteral("--jobs"), QStringLiteral("2"),
-        QStringLiteral("--no-semantic"), output,
+        "refresh",
+        "--library", dir.filePathString("library.sqlite"),
+        "--features", dir.filePathString("features.sqlite"),
+        "--state", dir.filePathString("state.sqlite"),
+        "--stage", "features",
+        "--jobs", "2",
+        "--no-semantic", output,
     };
 }
 
-void prepareFeatureCopyFixture(const QTemporaryDir &dir)
+void prepareFeatureCopyFixture(const nt::TempDir &dir)
 {
-    const QString audioPath = dir.filePath(QStringLiteral("audio"));
-    QVERIFY(QDir().mkpath(audioPath));
-    QStringList paths;
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioPath = dir.filePath("audio");
+    std::vector<std::string> paths;
     for (int index = 0; index < kCopyCancelItems; ++index) {
-        const QString path = QDir(audioPath).filePath(QStringLiteral("copy-%1.wav").arg(index));
+        const std::string path = (audioPath / ("copy-" + std::to_string(index) + ".wav")).string();
         // Duration buckets keep each synthetic tone in a distinct group.
-        ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-                QStringLiteral("sine=frequency=%1:duration=%2:sample_rate=44100")
-                    .arg(220 + index * 37).arg(20 + index * 3), path});
+        ffmpeg({"-f", "lavfi", "-i",
+                "sine=frequency=" + std::to_string(220 + index * 37)
+                    + ":duration=" + std::to_string(20 + index * 3) + ":sample_rate=44100",
+                path});
         paths.push_back(path);
     }
-    createLibrary(dir.filePath(QStringLiteral("library.sqlite")), paths);
-    QStringList setupArgs = featureCopyArguments(dir, QStringLiteral("--json"));
-    setupArgs[setupArgs.indexOf(QStringLiteral("--stage")) + 1] = QStringLiteral("all");
-    const QJsonObject setup = runIndexer(setupArgs);
-    recordCancellationEvidence(dir, QStringLiteral("setup.json"), QJsonDocument(setup).toJson());
-    QCOMPARE(setup.value(QStringLiteral("scanned")).toInt(), kCopyCancelItems);
-    QCOMPARE(setup.value(QStringLiteral("featured_fresh")).toInt(), kCopyCancelItems);
+    createLibrary(dir.filePathString("library.sqlite"), paths);
+    std::vector<std::string> setupArgs = featureCopyArguments(dir, "--json");
+    auto stageIt = std::ranges::find(setupArgs, std::string_view("--stage"));
+    NT_VERIFY(stageIt != setupArgs.end() && (stageIt + 1) != setupArgs.end());
+    *(stageIt + 1) = "all";
+    const Json setup = runIndexer(setupArgs);
+    recordCancellationEvidence(dir, "setup.json", muzaiten::native::dumpJson(setup, 2));
+    NT_COMPARE(muzaiten::native::getInt(setup, "scanned"), kCopyCancelItems);
+    NT_COMPARE(muzaiten::native::getInt(setup, "featured_fresh"), kCopyCancelItems);
 
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dir.filePath(QStringLiteral("features.sqlite"))));
-        QVERIFY(db.has_value());
+        auto db = muzaiten::native::SqliteDb::open(dir.filePathString("features.sqlite"));
+        NT_VERIFY(db.has_value());
         {
             auto query = db->prepare(
                 "SELECT COUNT(*) FROM (SELECT MIN(path) AS path FROM files "
                 "WHERE status='ok' AND content_group_id IS NOT NULL GROUP BY content_group_id) reps "
                 "JOIN file_features ff ON ff.path=reps.path WHERE ff.version=?");
-            QVERIFY(query.has_value());
+            NT_VERIFY(query.has_value());
             query->bind(1, std::string_view(Dsp::kDspVersion));
             auto r = query->step();
-            QVERIFY(r.has_value() && *r);
-            QCOMPARE(query->columnInt(0), kCopyCancelItems);
+            NT_VERIFY(r.has_value() && *r);
+            NT_COMPARE(query->columnInt(0), kCopyCancelItems);
         }
-        QVERIFY(db->exec("UPDATE features SET version='0'").has_value());
+        NT_VERIFY(db->exec("UPDATE features SET version='0'").has_value());
     }
     // Missing source paths make a decode fallback fail, so success proves the
     // durable group writes came from the fresh per-file cache.
-    QVERIFY(QDir().rename(audioPath, dir.filePath(QStringLiteral("input-audio"))));
-    snapshotCancellationStore(dir, QStringLiteral("before.sqlite"));
+    std::error_code ec;
+    std::filesystem::rename(audioPath, dir.filePath("input-audio"), ec);
+    NT_VERIFY(!ec);
+    snapshotCancellationStore(dir, "before.sqlite");
 }
 
-void cancelAtCheckpoint(const QTemporaryDir &dir, const QByteArray &checkpoint,
-                        const QString &output, QByteArray &stdoutBytes)
+void cancelAtCheckpoint(const nt::TempDir &dir, const std::string &checkpoint,
+                        const std::string &output, std::string &stdoutBytes)
 {
-    QProcess process;
-    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-    environment.insert(QStringLiteral("MUZAITEN_TEST_CHECKPOINT"), QString::fromLatin1(checkpoint));
-    process.setProcessEnvironment(environment);
-    process.setReadChannel(QProcess::StandardError);
-    const QString fixture = QDir(QCoreApplication::applicationDirPath())
-        .filePath(QStringLiteral("features_cancel_fixture"));
-    process.start(fixture, featureCopyArguments(dir, output));
-    QVERIFY2(process.waitForStarted(5000), qPrintable(process.errorString()));
+    nt::AsyncProcess process;
+    const std::string fixture = (nt::executableDir() / "features_cancel_fixture").string();
+    NT_VERIFY2(process.start(fixture, featureCopyArguments(dir, output),
+                             {{"MUZAITEN_TEST_CHECKPOINT", checkpoint}}),
+               process.startError());
+    NT_VERIFY2(process.waitForStarted(5000), process.startError());
 
-    QByteArray stderrBytes;
-    const QByteArray marker = "checkpoint " + checkpoint + '\n';
-    QElapsedTimer timer;
-    timer.start();
-    while (timer.elapsed() < 5000 && process.state() != QProcess::NotRunning
-           && !stderrBytes.contains(marker)) {
-        process.waitForReadyRead(100);
+    std::string stderrBytes;
+    const std::string marker = "checkpoint " + checkpoint + '\n';
+    const auto startTime = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - startTime < std::chrono::milliseconds(5000)
+           && !process.hasFinished()
+           && stderrBytes.find(marker) == std::string::npos) {
+        (void)process.waitForReadyReadStderr(100);
         stderrBytes += process.readAllStandardError();
     }
     stdoutBytes += process.readAllStandardOutput();
-    if (!stderrBytes.contains(marker)) {
-        recordCancellationEvidence(dir, QStringLiteral("cancel.stdout"), stdoutBytes);
-        recordCancellationEvidence(dir, QStringLiteral("cancel.stderr"), stderrBytes);
-        QFAIL(qPrintable(QString::fromUtf8(stderrBytes + stdoutBytes)));
+    if (stderrBytes.find(marker) == std::string::npos) {
+        recordCancellationEvidence(dir, "cancel.stdout", stdoutBytes);
+        recordCancellationEvidence(dir, "cancel.stderr", stderrBytes);
+        NT_FAIL(stderrBytes + stdoutBytes);
     }
-    process.terminate();
+    NT_VERIFY(process.sendSignal(SIGTERM));
     const bool finished = process.waitForFinished(5000);
     stdoutBytes += process.readAllStandardOutput();
     stderrBytes += process.readAllStandardError();
-    recordCancellationEvidence(dir, QStringLiteral("cancel.stdout"), stdoutBytes);
-    recordCancellationEvidence(dir, QStringLiteral("cancel.stderr"), stderrBytes);
-    QVERIFY2(finished, qPrintable(process.errorString()));
-    QCOMPARE(process.exitStatus(), QProcess::NormalExit);
-    QCOMPARE(process.exitCode(), 130);
-    snapshotCancellationStore(dir, QStringLiteral("canceled.sqlite"));
+    recordCancellationEvidence(dir, "cancel.stdout", stdoutBytes);
+    recordCancellationEvidence(dir, "cancel.stderr", stderrBytes);
+    NT_VERIFY2(finished, process.startError());
+    NT_VERIFY(process.exitedNormally());
+    NT_COMPARE(process.exitCode(), 130);
+    snapshotCancellationStore(dir, "canceled.sqlite");
 }
 
-void checkFeatureInventory(const QTemporaryDir &dir, int freshCount, int staleCount)
+void checkFeatureInventory(const nt::TempDir &dir, int freshCount, int staleCount)
 {
-    auto db = openReadOnly(dir.filePath(QStringLiteral("features.sqlite")));
-    QVERIFY(db.has_value());
+    auto db = openReadOnly(dir.filePathString("features.sqlite"));
+    NT_VERIFY(db.has_value());
     {
         auto query = db->prepare("SELECT COUNT(*) FROM features WHERE version=?");
-        QVERIFY(query.has_value());
+        NT_VERIFY(query.has_value());
         query->bind(1, std::string_view(Dsp::kDspVersion));
         auto r = query->step();
-        QVERIFY(r.has_value() && *r);
-        QCOMPARE(query->columnInt(0), freshCount);
+        NT_VERIFY(r.has_value() && *r);
+        NT_COMPARE(query->columnInt(0), freshCount);
     }
     {
         auto query = db->prepare("SELECT COUNT(*) FROM features WHERE version='0'");
-        QVERIFY(query.has_value());
+        NT_VERIFY(query.has_value());
         auto r = query->step();
-        QVERIFY(r.has_value() && *r);
-        QCOMPARE(query->columnInt(0), staleCount);
+        NT_VERIFY(r.has_value() && *r);
+        NT_COMPARE(query->columnInt(0), staleCount);
     }
 }
 
-void checkCancellationJsonl(const QByteArray &bytes, int completed)
+void checkCancellationJsonl(std::string_view bytes, int completed)
 {
-    QString requestId;
+    std::string requestId;
     int terminalEvents = 0;
     int lastCompleted = -1;
-    for (const QByteArray &line : bytes.trimmed().split('\n')) {
-        const QJsonObject event = parseJsonObject(line);
-        QCOMPARE(event.value(QStringLiteral("protocol_version")).toInt(), 1);
-        const QString id = event.value(QStringLiteral("request_id")).toString();
-        QVERIFY(!id.isEmpty());
-        if (requestId.isEmpty()) {
+    const std::string_view trimmed = muzaiten::native::trim(bytes);
+    for (std::string_view line : muzaiten::native::split(trimmed, '\n', true)) {
+        const Json event = parseJsonObjectChecked(line);
+        NT_COMPARE(muzaiten::native::getInt(event, "protocol_version"), 1);
+        const std::string id = muzaiten::native::getString(event, "request_id");
+        NT_VERIFY(!id.empty());
+        if (requestId.empty()) {
             requestId = id;
         }
-        QCOMPARE(id, requestId);
+        NT_COMPARE(id, requestId);
         // A result is terminal; diagnostics never enter the JSONL stream.
-        QCOMPARE(terminalEvents, 0);
-        const QString type = event.value(QStringLiteral("event")).toString();
-        QVERIFY(type == QLatin1String("phase") || type == QLatin1String("progress")
-                || type == QLatin1String("result"));
-        if (type == QLatin1String("progress")) {
-            QCOMPARE(event.value(QStringLiteral("phase")).toString(), QStringLiteral("scalar-features"));
-            QCOMPARE(event.value(QStringLiteral("unit")).toString(), QStringLiteral("groups"));
-            QCOMPARE(event.value(QStringLiteral("total")).toInt(), kCopyCancelItems);
-            lastCompleted = event.value(QStringLiteral("completed")).toInt();
-        } else if (type == QLatin1String("result")) {
+        NT_COMPARE(terminalEvents, 0);
+        const std::string type = muzaiten::native::getString(event, "event");
+        NT_VERIFY(type == "phase" || type == "progress" || type == "result");
+        if (type == "progress") {
+            NT_COMPARE(muzaiten::native::getString(event, "phase"), std::string("scalar-features"));
+            NT_COMPARE(muzaiten::native::getString(event, "unit"), std::string("groups"));
+            NT_COMPARE(muzaiten::native::getInt(event, "total"), kCopyCancelItems);
+            lastCompleted = muzaiten::native::getInt(event, "completed");
+        } else if (type == "result") {
             ++terminalEvents;
         }
     }
-    QCOMPARE(terminalEvents, 1);
-    QCOMPARE(lastCompleted, completed);
+    NT_COMPARE(terminalEvents, 1);
+    NT_COMPARE(lastCompleted, completed);
 }
 
 } // namespace
 
 void IndexerScanTest::featurePhaseCancelPreservesWrittenRows()
 {
-    requireTool(QStringLiteral("ffmpeg"));
-    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
-    QTemporaryDir dir(cancellationFixtureTemplate());
-    QVERIFY(dir.isValid());
-    retainCancellationFixture(dir);
+    requireTool("ffmpeg");
+    NT_VERIFY(nt::fileExists(muzaitenIndexPath()));
+    nt::TempDir dir = createCancellationFixtureDir();
+    NT_VERIFY(dir.isValid());
     prepareFeatureCopyFixture(dir);
-    QVERIFY(!QTest::currentTestFailed());
 
-    QByteArray progressBytes;
-    cancelAtCheckpoint(dir, "feature-copy:1", QStringLiteral("--progress=jsonl"), progressBytes);
-    QVERIFY(!QTest::currentTestFailed());
+    std::string progressBytes;
+    cancelAtCheckpoint(dir, "feature-copy:1", "--progress=jsonl", progressBytes);
     checkCancellationJsonl(progressBytes, 1);
-    const QJsonObject canceled = parseJsonlResult(progressBytes);
-    QVERIFY2(canceled.value(QStringLiteral("canceled")).toBool(), progressBytes.constData());
-    const int written = canceled.value(QStringLiteral("features_written")).toInt();
-    QCOMPARE(written, 1);
-    QVERIFY(written < kCopyCancelItems);
-    QCOMPARE(canceled.value(QStringLiteral("feature_groups_processed")).toInt(), written);
-    QCOMPARE(canceled.value(QStringLiteral("feature_groups_failed")).toInt(), 0);
-    QCOMPARE(canceled.value(QStringLiteral("featured_fresh")).toInt(), written);
-    QCOMPARE(canceled.value(QStringLiteral("featured_stale")).toInt(), kCopyCancelItems - written);
+    const Json canceled = parseJsonlResult(progressBytes);
+    NT_VERIFY2(muzaiten::native::getBool(canceled, "canceled"), progressBytes);
+    const int written = muzaiten::native::getInt(canceled, "features_written");
+    NT_COMPARE(written, 1);
+    NT_VERIFY(written < kCopyCancelItems);
+    NT_COMPARE(muzaiten::native::getInt(canceled, "feature_groups_processed"), written);
+    NT_COMPARE(muzaiten::native::getInt(canceled, "feature_groups_failed"), 0);
+    NT_COMPARE(muzaiten::native::getInt(canceled, "featured_fresh"), written);
+    NT_COMPARE(muzaiten::native::getInt(canceled, "featured_stale"), kCopyCancelItems - written);
     checkFeatureInventory(dir, written, kCopyCancelItems - written);
-    QVERIFY(!QTest::currentTestFailed());
 
-    QByteArray resumeBytes;
-    const QJsonObject resume = runIndexer(featureCopyArguments(dir, QStringLiteral("--progress=jsonl")),
-                                         &resumeBytes);
-    recordCancellationEvidence(dir, QStringLiteral("resume.jsonl"), resumeBytes);
-    snapshotCancellationStore(dir, QStringLiteral("resumed.sqlite"));
-    const QString resumeLog = QString::fromUtf8(resumeBytes);
-    const qsizetype resumeFeatures = resumeLog.indexOf(QStringLiteral("\"phase\":\"features\""));
-    QVERIFY2(resumeFeatures >= 0, qPrintable(resumeLog));
-    const QRegularExpression zeroProgress(
-        QStringLiteral("\"completed\":0.*\"event\":\"progress\".*\"total\":(\\d+)"));
-    const QRegularExpressionMatch match = zeroProgress.match(resumeLog.mid(resumeFeatures));
-    QVERIFY2(match.hasMatch(), qPrintable(resumeLog));
-    QCOMPARE(match.captured(1).toInt(), kCopyCancelItems - written);
-    QCOMPARE(resume.value(QStringLiteral("feature_groups_processed")).toInt(), kCopyCancelItems - written);
-    QCOMPARE(resume.value(QStringLiteral("features_written")).toInt(), kCopyCancelItems - written);
-    QCOMPARE(resume.value(QStringLiteral("feature_groups_failed")).toInt(), 0);
-    QCOMPARE(resume.value(QStringLiteral("canceled")).toBool(), false);
-    QCOMPARE(resume.value(QStringLiteral("featured_fresh")).toInt(), kCopyCancelItems);
-    QCOMPARE(resume.value(QStringLiteral("featured_stale")).toInt(), 0);
+    std::string resumeBytes;
+    const Json resume = runIndexer(featureCopyArguments(dir, "--progress=jsonl"), &resumeBytes);
+    recordCancellationEvidence(dir, "resume.jsonl", resumeBytes);
+    snapshotCancellationStore(dir, "resumed.sqlite");
+    const std::size_t resumeFeatures = resumeBytes.find("\"phase\":\"features\"");
+    NT_VERIFY2(resumeFeatures != std::string::npos, resumeBytes);
+    const std::string afterResume = resumeBytes.substr(resumeFeatures);
+    const std::regex zeroProgress(R"("completed":0.*"event":"progress".*"total":(\d+))");
+    std::smatch match;
+    NT_VERIFY2(std::regex_search(afterResume, match, zeroProgress), resumeBytes);
+    NT_COMPARE(std::stoi(match[1].str()), kCopyCancelItems - written);
+    NT_COMPARE(muzaiten::native::getInt(resume, "feature_groups_processed"), kCopyCancelItems - written);
+    NT_COMPARE(muzaiten::native::getInt(resume, "features_written"), kCopyCancelItems - written);
+    NT_COMPARE(muzaiten::native::getInt(resume, "feature_groups_failed"), 0);
+    NT_COMPARE(muzaiten::native::getBool(resume, "canceled"), false);
+    NT_COMPARE(muzaiten::native::getInt(resume, "featured_fresh"), kCopyCancelItems);
+    NT_COMPARE(muzaiten::native::getInt(resume, "featured_stale"), 0);
     checkFeatureInventory(dir, kCopyCancelItems, 0);
 }
 
 void IndexerScanTest::lateNativeCompletionCancelReportsCanceled_data()
 {
-    QTest::addColumn<QString>("output");
-    QTest::newRow("json") << QStringLiteral("--json");
-    QTest::newRow("jsonl") << QStringLiteral("--progress=jsonl");
+    nt::addRow("json", std::string("--json"));
+    nt::addRow("jsonl", std::string("--progress=jsonl"));
 }
 
 void IndexerScanTest::lateNativeCompletionCancelReportsCanceled()
 {
-    QFETCH(QString, output);
-    requireTool(QStringLiteral("ffmpeg"));
-    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
-    QTemporaryDir dir(cancellationFixtureTemplate());
-    QVERIFY(dir.isValid());
-    retainCancellationFixture(dir);
+    const std::string output = nt::fetch<std::string>();
+    requireTool("ffmpeg");
+    NT_VERIFY(nt::fileExists(muzaitenIndexPath()));
+    nt::TempDir dir = createCancellationFixtureDir();
+    NT_VERIFY(dir.isValid());
     prepareFeatureCopyFixture(dir);
-    QVERIFY(!QTest::currentTestFailed());
 
-    QByteArray bytes;
+    std::string bytes;
     cancelAtCheckpoint(dir, "native-complete:0", output, bytes);
-    QVERIFY(!QTest::currentTestFailed());
-    if (output == QLatin1String("--progress=jsonl")) {
+    if (output == "--progress=jsonl") {
         checkCancellationJsonl(bytes, kCopyCancelItems);
     }
-    const QJsonObject result = output == QLatin1String("--json")
-        ? parseJsonObject(bytes) : parseJsonlResult(bytes);
-    QVERIFY2(result.value(QStringLiteral("canceled")).toBool(), bytes.constData());
-    QCOMPARE(result.value(QStringLiteral("features_written")).toInt(), kCopyCancelItems);
-    QCOMPARE(result.value(QStringLiteral("feature_groups_processed")).toInt(), kCopyCancelItems);
-    QCOMPARE(result.value(QStringLiteral("feature_groups_failed")).toInt(), 0);
-    QCOMPARE(result.value(QStringLiteral("featured_fresh")).toInt(), kCopyCancelItems);
-    QCOMPARE(result.value(QStringLiteral("featured_stale")).toInt(), 0);
-    QVERIFY(!result.contains(QStringLiteral("semantic")));
+    const Json result = output == "--json"
+        ? parseJsonObjectChecked(bytes) : parseJsonlResult(bytes);
+    NT_VERIFY2(muzaiten::native::getBool(result, "canceled"), bytes);
+    NT_COMPARE(muzaiten::native::getInt(result, "features_written"), kCopyCancelItems);
+    NT_COMPARE(muzaiten::native::getInt(result, "feature_groups_processed"), kCopyCancelItems);
+    NT_COMPARE(muzaiten::native::getInt(result, "feature_groups_failed"), 0);
+    NT_COMPARE(muzaiten::native::getInt(result, "featured_fresh"), kCopyCancelItems);
+    NT_COMPARE(muzaiten::native::getInt(result, "featured_stale"), 0);
+    NT_VERIFY(!muzaiten::native::hasField(result, "semantic"));
     checkFeatureInventory(dir, kCopyCancelItems, 0);
 }
 
 void IndexerScanTest::schemaV3StoreUpgradesInPlaceKeepingFeatureRows()
 {
-    requireTool(QStringLiteral("ffmpeg"));
-    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
+    requireTool("ffmpeg");
+    NT_VERIFY(nt::fileExists(muzaitenIndexPath()));
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString audioDirPath = dir.filePath(QStringLiteral("audio"));
-    QVERIFY(QDir().mkpath(audioDirPath));
-    const QDir audioDir(audioDirPath);
-    QStringList paths;
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
+    std::vector<std::string> paths;
     for (int i = 0; i < 2; ++i) {
-        const QString path = audioDir.filePath(QStringLiteral("up%1.wav").arg(i));
-        ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-                QStringLiteral("sine=frequency=%1:duration=6:sample_rate=44100").arg(330 + i * 220),
+        const std::string path = (audioDir / ("up" + std::to_string(i) + ".wav")).string();
+        ffmpeg({"-f", "lavfi", "-i",
+                "sine=frequency=" + std::to_string(330 + i * 220) + ":duration=6:sample_rate=44100",
                 path});
         paths.push_back(path);
     }
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, paths);
 
-    const QJsonObject first = runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features,
-        QStringLiteral("--jobs"), QStringLiteral("1"), QStringLiteral("--json"),
+    const Json first = runIndexer({
+        "refresh", "--library", library,
+        "--features", features,
+        "--jobs", "1", "--json",
     });
-    QCOMPARE(first.value(QStringLiteral("scanned")).toInt(), 2);
-    const int featuredBefore = first.value(QStringLiteral("featured_groups")).toInt();
-    QVERIFY(featuredBefore >= 1);
+    NT_COMPARE(muzaiten::native::getInt(first, "scanned"), 2);
+    const int featuredBefore = muzaiten::native::getInt(first, "featured_groups");
+    NT_VERIFY(featuredBefore >= 1);
 
     // Regress the store to schema v3: version stamp back, additive table
     // gone. The upgrade must recreate the table and must NOT drop the
     // v3-shaped features rows (the historical version-mismatch drop wiped
     // them; upgrades are additive now).
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
-        QVERIFY(db.has_value());
-        QVERIFY(db->exec("UPDATE meta SET value='3' WHERE key='schema_version'").has_value());
-        QVERIFY(db->exec("DROP TABLE IF EXISTS file_features").has_value());
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        NT_VERIFY(db->exec("UPDATE meta SET value='3' WHERE key='schema_version'").has_value());
+        NT_VERIFY(db->exec("DROP TABLE IF EXISTS file_features").has_value());
     }
 
-    const QJsonObject rescan = runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features,
-        QStringLiteral("--jobs"), QStringLiteral("1"), QStringLiteral("--json"),
+    const Json rescan = runIndexer({
+        "refresh", "--library", library,
+        "--features", features,
+        "--jobs", "1", "--json",
     });
-    QCOMPARE(rescan.value(QStringLiteral("scanned")).toInt(), 0);
-    QCOMPARE(rescan.value(QStringLiteral("featured_groups")).toInt(), featuredBefore);
-    QCOMPARE(rescan.value(QStringLiteral("schema_version")).toInt(), 5);
+    NT_COMPARE(muzaiten::native::getInt(rescan, "scanned"), 0);
+    NT_COMPARE(muzaiten::native::getInt(rescan, "featured_groups"), featuredBefore);
+    NT_COMPARE(muzaiten::native::getInt(rescan, "schema_version"), 5);
 
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
+        NT_VERIFY(db.has_value());
         {
             auto meta = db->prepare("SELECT value FROM meta WHERE key='schema_version'");
-            QVERIFY(meta.has_value());
+            NT_VERIFY(meta.has_value());
             auto r = meta->step();
-            QVERIFY(r.has_value() && *r);
-            QCOMPARE(SqlUtil::columnString(*meta, 0), QStringLiteral("5"));
+            NT_VERIFY(r.has_value() && *r);
+            NT_COMPARE(meta->columnText(0), std::string("5"));
         }
         {
             auto count = db->prepare("SELECT COUNT(*) FROM features");
-            QVERIFY(count.has_value());
+            NT_VERIFY(count.has_value());
             auto r = count->step();
-            QVERIFY(r.has_value() && *r);
-            QCOMPARE(count->columnInt(0), featuredBefore);
+            NT_VERIFY(r.has_value() && *r);
+            NT_COMPARE(count->columnInt(0), featuredBefore);
         }
         {
             auto table = db->prepare(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='file_features'");
-            QVERIFY(table.has_value());
+            NT_VERIFY(table.has_value());
             auto r = table->step();
-            QVERIFY(r.has_value() && *r);
-            QCOMPARE(table->columnInt(0), 1);
+            NT_VERIFY(r.has_value() && *r);
+            NT_COMPARE(table->columnInt(0), 1);
         }
     }
 }
 
 void IndexerScanTest::interruptedSemanticMigrationResumesWithoutDuplicateRows()
 {
-    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    NT_VERIFY(nt::fileExists(muzaitenIndexPath()));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, {});
-    runIndexer({QStringLiteral("refresh"), QStringLiteral("--library"), library,
-                QStringLiteral("--features"), features, QStringLiteral("--no-semantic"),
-                QStringLiteral("--json")});
+    runIndexer({"refresh", "--library", library,
+                "--features", features, "--no-semantic",
+                "--json"});
 
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
-        QVERIFY(db.has_value());
-        QString error;
-        const QString setup = QStringLiteral(
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        std::string error;
+        const std::string setup =
             "UPDATE meta SET value='4' WHERE key='schema_version';"
             "CREATE TABLE embeddings_v4(content_group_id INTEGER PRIMARY KEY, model TEXT NOT NULL,"
             " version TEXT NOT NULL, dim INTEGER NOT NULL, vector BLOB NOT NULL);"
@@ -1883,50 +1868,48 @@ void IndexerScanTest::interruptedSemanticMigrationResumesWithoutDuplicateRows()
             " 'fae3e9c087f2909c28a09dc31c8dfcdacbc42ba44c70e972b58c1bd1caf6dedd',"
             " 'clap-htsat-base-audio-window-v1', 512, 'legacy-v4-migration', 1, 1, 1);"
             "INSERT INTO embeddings VALUES(10, 1, 512, x'00000000');"
-            "INSERT INTO track_neighbors VALUES(10, 11, 1, 0.5, 1, 'cosine-blockwise-v1', 1);");
-        for (const QString &statement : setup.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
-            QVERIFY2(execSql(*db, statement, &error), qPrintable(error));
+            "INSERT INTO track_neighbors VALUES(10, 11, 1, 0.5, 1, 'cosine-blockwise-v1', 1);";
+        for (std::string_view statement : muzaiten::native::split(setup, ';', true)) {
+            NT_VERIFY2(execSql(*db, statement, &error), error);
         }
     }
 
-    const QJsonObject result = runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--stage"), QStringLiteral("features"),
-        QStringLiteral("--features"), features, QStringLiteral("--no-semantic"),
-        QStringLiteral("--json"),
+    const Json result = runIndexer({
+        "refresh", "--stage", "features",
+        "--features", features, "--no-semantic",
+        "--json",
     });
-    QCOMPARE(result.value(QStringLiteral("schema_version")).toInt(), 5);
+    NT_COMPARE(muzaiten::native::getInt(result, "schema_version"), 5);
 
     auto db = openReadOnly(features);
-    QVERIFY(db.has_value());
+    NT_VERIFY(db.has_value());
     auto scalarInt = [&](std::string_view sql) -> int {
         auto q = db->prepare(sql);
         if (!q) return -1;
         auto r = q->step();
         return (r && *r) ? q->columnInt(0) : -1;
     };
-    QCOMPARE(scalarInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
-                       " AND name IN ('embeddings_v4', 'track_neighbors_v4')"), 0);
-    QCOMPARE(scalarInt("SELECT COUNT(*) FROM semantic_generations"), 1);
-    QCOMPARE(scalarInt("SELECT COUNT(*) FROM embeddings"), 1);
-    QCOMPARE(scalarInt("SELECT COUNT(*) FROM track_neighbors"), 1);
+    NT_COMPARE(scalarInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                         " AND name IN ('embeddings_v4', 'track_neighbors_v4')"), 0);
+    NT_COMPARE(scalarInt("SELECT COUNT(*) FROM semantic_generations"), 1);
+    NT_COMPARE(scalarInt("SELECT COUNT(*) FROM embeddings"), 1);
+    NT_COMPARE(scalarInt("SELECT COUNT(*) FROM track_neighbors"), 1);
 }
 
 void IndexerScanTest::providerStatusAllowsSlowModelInspection()
 {
-    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    NT_VERIFY(nt::fileExists(muzaitenIndexPath()));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, {});
-    runIndexer({QStringLiteral("refresh"), QStringLiteral("--library"), library,
-                QStringLiteral("--features"), features, QStringLiteral("--no-semantic"),
-                QStringLiteral("--json")});
+    runIndexer({"refresh", "--library", library,
+                "--features", features, "--no-semantic",
+                "--json"});
 
-    const QString provider = dir.filePath(QStringLiteral("slow-provider"));
-    QFile script(provider);
-    QVERIFY(script.open(QIODevice::WriteOnly | QIODevice::Truncate));
-    script.write(R"PY(#!/usr/bin/env python3
+    const std::string provider = dir.filePathString("slow-provider");
+    NT_VERIFY(nt::writeFile(provider, R"PY(#!/usr/bin/env python3
 import json, sys, time
 request = json.load(sys.stdin)
 if request["operation"] == "status":
@@ -1940,87 +1923,84 @@ result = {
 }
 print(json.dumps({"protocol_version": 1, "request_id": request["request_id"],
                   "event": "result", "result": result}), flush=True)
-)PY");
-    script.close();
-    QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+)PY"));
+    NT_COMPARE(::chmod(provider.c_str(), 0700), 0);
 
-    QByteArray stdoutBytes;
-    QByteArray stderrBytes;
-    QString error;
-    QElapsedTimer elapsed;
-    elapsed.start();
-    QVERIFY2(runProcess(muzaitenIndexPath(),
-                        {QStringLiteral("doctor"), QStringLiteral("--features"), features,
-                         QStringLiteral("--state"), dir.filePath(QStringLiteral("state.sqlite")),
-                         QStringLiteral("--provider"), provider, QStringLiteral("--json")},
-                        &stdoutBytes, &stderrBytes, &error),
-             qPrintable(error.isEmpty() ? QString::fromUtf8(stderrBytes) : error));
-    QVERIFY(elapsed.elapsed() >= 5'000);
-    QVERIFY(elapsed.elapsed() < 20'000);
-    const QJsonObject result = parseJsonObject(stdoutBytes);
-    QCOMPARE(result.value(QStringLiteral("semantic")).toObject()
-                 .value(QStringLiteral("state")).toString(),
-             QStringLiteral("provider-ready"));
+    std::string stdoutBytes;
+    std::string stderrBytes;
+    std::string error;
+    const auto start = std::chrono::steady_clock::now();
+    NT_VERIFY2(runToolProcess(muzaitenIndexPath(),
+                              {"doctor", "--features", features,
+                               "--state", dir.filePathString("state.sqlite"),
+                               "--provider", provider, "--json"},
+                              &stdoutBytes, &stderrBytes, &error),
+               error.empty() ? stderrBytes : error);
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    NT_VERIFY(elapsedMs >= 5'000);
+    NT_VERIFY(elapsedMs < 20'000);
+    const Json result = parseJsonObjectChecked(stdoutBytes);
+    NT_COMPARE(muzaiten::native::getString(muzaiten::native::getObjectOrEmpty(result, "semantic"), "state"),
+               std::string("provider-ready"));
 }
 
 void IndexerScanTest::forcedRefreshCopiesWithoutTouchingAudio()
 {
-    requireTool(QStringLiteral("ffmpeg"));
-    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
+    requireTool("ffmpeg");
+    NT_VERIFY(nt::fileExists(muzaitenIndexPath()));
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString audioDirPath = dir.filePath(QStringLiteral("audio"));
-    QVERIFY(QDir().mkpath(audioDirPath));
-    const QDir audioDir(audioDirPath);
-    QStringList paths;
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
+    std::vector<std::string> paths;
     for (int i = 0; i < 4; ++i) {
-        const QString path = audioDir.filePath(QStringLiteral("copy%1.wav").arg(i));
-        ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-                QStringLiteral("anoisesrc=color=pink:duration=%1:amplitude=0.2:sample_rate=44100:seed=%2")
-                    .arg(6 + i * 3)
-                    .arg(i),
+        const std::string path = (audioDir / ("copy" + std::to_string(i) + ".wav")).string();
+        ffmpeg({"-f", "lavfi", "-i",
+                "anoisesrc=color=pink:duration=" + std::to_string(6 + i * 3)
+                    + ":amplitude=0.2:sample_rate=44100:seed=" + std::to_string(i),
                 path});
         paths.push_back(path);
     }
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, paths);
 
-    const QStringList scanArgs{
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features,
-        QStringLiteral("--jobs"), QStringLiteral("2"), QStringLiteral("--json"),
+    const std::vector<std::string> scanArgs{
+        "refresh", "--library", library,
+        "--features", features,
+        "--jobs", "2", "--json",
     };
-    const QJsonObject first = runIndexer(scanArgs);
-    QCOMPARE(first.value(QStringLiteral("scanned")).toInt(), 4);
-    const int groups = first.value(QStringLiteral("featured_groups")).toInt();
-    QVERIFY(groups >= 2);
+    const Json first = runIndexer(scanArgs);
+    NT_COMPARE(muzaiten::native::getInt(first, "scanned"), 4);
+    const int groups = muzaiten::native::getInt(first, "featured_groups");
+    NT_VERIFY(groups >= 2);
 
     // Migration shape: BOTH group and per-file rows stale (an older-version
     // store meeting a newer binary). The refresh must decode representatives
     // and, as a side effect, backfill fresh file_features rows.
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
-        QVERIFY(db.has_value());
-        QVERIFY(db->exec("UPDATE features SET version='old'").has_value());
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        NT_VERIFY(db->exec("UPDATE features SET version='old'").has_value());
         // Poison the stale cache too: a version-blind copy would leak
         // these impossible values into current group rows. The fallback
         // must decode, replace each representative's cache row, and copy
         // none of these sentinels.
-        QVERIFY(db->exec("UPDATE file_features SET version='old', tempo_bpm=999, energy=999").has_value());
+        NT_VERIFY(db->exec("UPDATE file_features SET version='old', tempo_bpm=999, energy=999").has_value());
     }
-    const QJsonObject migration = runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features, QStringLiteral("--stage"),
-        QStringLiteral("features"), QStringLiteral("--jobs"), QStringLiteral("2"),
-        QStringLiteral("--json"),
+    const Json migration = runIndexer({
+        "refresh", "--library", library,
+        "--features", features, "--stage",
+        "features", "--jobs", "2",
+        "--json",
     });
-    QCOMPARE(migration.value(QStringLiteral("features_written")).toInt(), groups);
-    QCOMPARE(migration.value(QStringLiteral("feature_groups_failed")).toInt(), 0);
+    NT_COMPARE(muzaiten::native::getInt(migration, "features_written"), groups);
+    NT_COMPARE(muzaiten::native::getInt(migration, "feature_groups_failed"), 0);
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
+        NT_VERIFY(db.has_value());
         {
             auto freshRepresentatives = db->prepare(
                 "SELECT COUNT(*) FROM ("
@@ -2029,18 +2009,18 @@ void IndexerScanTest::forcedRefreshCopiesWithoutTouchingAudio()
                 " GROUP BY content_group_id"
                 ") reps JOIN file_features ff ON ff.path=reps.path "
                 "WHERE ff.version=?");
-            QVERIFY(freshRepresentatives.has_value());
+            NT_VERIFY(freshRepresentatives.has_value());
             freshRepresentatives->bind(1, std::string_view(Dsp::kDspVersion));
             auto r = freshRepresentatives->step();
-            QVERIFY(r.has_value() && *r);
-            QCOMPARE(freshRepresentatives->columnInt(0), groups);
+            NT_VERIFY(r.has_value() && *r);
+            NT_COMPARE(freshRepresentatives->columnInt(0), groups);
         }
         {
             auto poison = db->prepare("SELECT COUNT(*) FROM features WHERE tempo_bpm=999 OR energy=999");
-            QVERIFY(poison.has_value());
+            NT_VERIFY(poison.has_value());
             auto r = poison->step();
-            QVERIFY(r.has_value() && *r);
-            QCOMPARE(poison->columnInt(0), 0);
+            NT_VERIFY(r.has_value() && *r);
+            NT_COMPARE(poison->columnInt(0), 0);
         }
     }
 
@@ -2050,90 +2030,90 @@ void IndexerScanTest::forcedRefreshCopiesWithoutTouchingAudio()
     // the feature-only command does not rebuild already-clean content groups;
     // that unrelated O(files) work would erase the warm-path latency win.
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
-        QVERIFY(db.has_value());
-        QVERIFY(db->exec("UPDATE features SET version='old'").has_value());
-        QVERIFY(db->exec(
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
+        NT_VERIFY(db->exec("UPDATE features SET version='old'").has_value());
+        NT_VERIFY(db->exec(
             "CREATE TRIGGER reject_unneeded_regroup BEFORE DELETE ON content_groups "
             "BEGIN SELECT RAISE(ABORT, 'feature-only refresh regrouped clean store'); END").has_value());
     }
-    for (const QString &path : paths) {
-        QVERIFY(QFile::remove(path));
+    for (const std::string &path : paths) {
+        std::error_code ec;
+        NT_VERIFY(std::filesystem::remove(path, ec) && !ec);
     }
-    const QJsonObject copies = runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features, QStringLiteral("--stage"),
-        QStringLiteral("features"), QStringLiteral("--jobs"), QStringLiteral("2"),
-        QStringLiteral("--json"),
+    const Json copies = runIndexer({
+        "refresh", "--library", library,
+        "--features", features, "--stage",
+        "features", "--jobs", "2",
+        "--json",
     });
-    QCOMPARE(copies.value(QStringLiteral("features_written")).toInt(), groups);
-    QCOMPARE(copies.value(QStringLiteral("feature_groups_failed")).toInt(), 0);
-    QCOMPARE(copies.value(QStringLiteral("featured_stale")).toInt(), 0);
-    QCOMPARE(copies.value(QStringLiteral("canceled")).toBool(), false);
+    NT_COMPARE(muzaiten::native::getInt(copies, "features_written"), groups);
+    NT_COMPARE(muzaiten::native::getInt(copies, "feature_groups_failed"), 0);
+    NT_COMPARE(muzaiten::native::getInt(copies, "featured_stale"), 0);
+    NT_COMPARE(muzaiten::native::getBool(copies, "canceled"), false);
 }
 
 void IndexerScanTest::orphanedFileFeatureRowsAreSwept()
 {
-    requireTool(QStringLiteral("ffmpeg"));
-    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
+    requireTool("ffmpeg");
+    NT_VERIFY(nt::fileExists(muzaitenIndexPath()));
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString audioDirPath = dir.filePath(QStringLiteral("audio"));
-    QVERIFY(QDir().mkpath(audioDirPath));
-    const QDir audioDir(audioDirPath);
-    QStringList paths;
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
+    std::vector<std::string> paths;
     for (int i = 0; i < 2; ++i) {
-        const QString path = audioDir.filePath(QStringLiteral("sweep%1.wav").arg(i));
-        ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-                QStringLiteral("anoisesrc=color=pink:duration=%1:amplitude=0.2:sample_rate=44100:seed=%2")
-                    .arg(6 + i * 3)
-                    .arg(10 + i),
+        const std::string path = (audioDir / ("sweep" + std::to_string(i) + ".wav")).string();
+        ffmpeg({"-f", "lavfi", "-i",
+                "anoisesrc=color=pink:duration=" + std::to_string(6 + i * 3)
+                    + ":amplitude=0.2:sample_rate=44100:seed=" + std::to_string(10 + i),
                 path});
         paths.push_back(path);
     }
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, paths);
     runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features,
-        QStringLiteral("--jobs"), QStringLiteral("1"), QStringLiteral("--json"),
+        "refresh", "--library", library,
+        "--features", features,
+        "--jobs", "1", "--json",
     });
 
     // Simulate a pruned files row; the per-file scalar row must follow it on
     // the next scan that regroups (adding a third file forces that path).
     {
-        auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(features));
-        QVERIFY(db.has_value());
+        auto db = muzaiten::native::SqliteDb::open(features);
+        NT_VERIFY(db.has_value());
         auto prune = db->prepare("DELETE FROM files WHERE path = ?");
-        QVERIFY(prune.has_value());
-        SqlUtil::bindText(*prune, 1, paths.first());
-        QVERIFY(prune->exec().has_value());
+        NT_VERIFY(prune.has_value());
+        prune->bind(1, paths.front());
+        NT_VERIFY(prune->exec().has_value());
     }
-    const QString extra = audioDir.filePath(QStringLiteral("sweep-extra.wav"));
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100:seed=99"),
+    const std::string extra = (audioDir / "sweep-extra.wav").string();
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100:seed=99",
             extra});
     // The pruned file leaves the library too, or the rescan would simply
     // re-analyze it and rewrite the very row the sweep should remove.
-    QVERIFY(QFile::remove(library));
-    createLibrary(library, QStringList() << paths.at(1) << extra);
+    std::error_code ec;
+    NT_VERIFY(std::filesystem::remove(library, ec) && !ec);
+    createLibrary(library, {paths[1], extra});
     runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features,
-        QStringLiteral("--jobs"), QStringLiteral("1"), QStringLiteral("--json"),
+        "refresh", "--library", library,
+        "--features", features,
+        "--jobs", "1", "--json",
     });
 
     {
         auto db = openReadOnly(features);
-        QVERIFY(db.has_value());
+        NT_VERIFY(db.has_value());
         auto gone = db->prepare("SELECT COUNT(*) FROM file_features WHERE path = ?");
-        QVERIFY(gone.has_value());
-        SqlUtil::bindText(*gone, 1, paths.first());
+        NT_VERIFY(gone.has_value());
+        gone->bind(1, paths.front());
         auto r = gone->step();
-        QVERIFY(r.has_value() && *r);
-        QCOMPARE(gone->columnInt(0), 0);
+        NT_VERIFY(r.has_value() && *r);
+        NT_COMPARE(gone->columnInt(0), 0);
     }
 }
 
@@ -2143,50 +2123,51 @@ void IndexerScanTest::orphanedFileFeatureRowsAreSwept()
 // recording) a stream beyond the ceiling.
 void IndexerScanTest::decodeCeilingReportsOversizedWithoutPartialWrite()
 {
-    requireTool(QStringLiteral("ffmpeg"));
+    requireTool("ffmpeg");
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
-    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
     // 10 s decodes to about 0.9 MB of canonical PCM, 40 s to about 3.5 MB.
-    const QString fits = audioDir.filePath(QStringLiteral("fits.wav"));
-    const QString runaway = audioDir.filePath(QStringLiteral("runaway.wav"));
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=10:amplitude=0.2:sample_rate=44100:seed=3"), fits});
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=40:amplitude=0.2:sample_rate=44100:seed=4"), runaway});
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const std::string fits = (audioDir / "fits.wav").string();
+    const std::string runaway = (audioDir / "runaway.wav").string();
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=10:amplitude=0.2:sample_rate=44100:seed=3", fits});
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=40:amplitude=0.2:sample_rate=44100:seed=4", runaway});
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, {fits, runaway});
 
-    const QJsonObject result = runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features, QStringLiteral("--jobs"), QStringLiteral("2"),
-        QStringLiteral("--decode-ceiling"), QStringLiteral("2M"), QStringLiteral("--json"),
+    const Json result = runIndexer({
+        "refresh", "--library", library,
+        "--features", features, "--jobs", "2",
+        "--decode-ceiling", "2M", "--json",
     });
-    QCOMPARE(result.value(QStringLiteral("scanned")).toInt(), 2);
-    QCOMPARE(result.value(QStringLiteral("failed")).toInt(), 1);
-    const QJsonObject budget = result.value(QStringLiteral("decode_budget")).toObject();
-    QCOMPARE(budget.value(QStringLiteral("ceiling_bytes")).toDouble(), 2.0 * 1024 * 1024);
-    QCOMPARE(budget.value(QStringLiteral("oversized")).toInt(), 1);
+    NT_COMPARE(muzaiten::native::getInt(result, "scanned"), 2);
+    NT_COMPARE(muzaiten::native::getInt(result, "failed"), 1);
+    const Json budget = muzaiten::native::getObjectOrEmpty(result, "decode_budget");
+    NT_COMPARE(muzaiten::native::getDouble(budget, "ceiling_bytes"), 2.0 * 1024 * 1024);
+    NT_COMPARE(muzaiten::native::getInt(budget, "oversized"), 1);
 
-    const QStringList rows = storeSnapshot(features);
-    QVERIFY2(rows.contains(runaway + QStringLiteral("|NULL|NULL|NULL|oversized")), qPrintable(rows.join(QLatin1Char('\n'))));
-    QStringList runawayRows;
-    QStringList fitsRows;
-    for (const QString &row : rows) {
-        if (row.startsWith(runaway + QLatin1Char('|'))) {
-            runawayRows << row;
-        } else if (row.startsWith(fits + QLatin1Char('|'))) {
-            fitsRows << row;
+    const std::vector<std::string> rows = storeSnapshot(features);
+    const std::string expectedOversized = runaway + "|NULL|NULL|NULL|oversized";
+    NT_VERIFY2(std::ranges::find(rows, expectedOversized) != rows.end(), joinStrings(rows, "\n"));
+    std::vector<std::string> runawayRows;
+    std::vector<std::string> fitsRows;
+    for (const std::string &row : rows) {
+        if (row.starts_with(runaway + "|")) {
+            runawayRows.push_back(row);
+        } else if (row.starts_with(fits + "|")) {
+            fitsRows.push_back(row);
         }
     }
     // The files row only, no file_features row.
-    QCOMPARE(runawayRows.size(), 1);
-    QCOMPARE(fitsRows.size(), 2);
-    QVERIFY(fitsRows.first().endsWith(QStringLiteral("|ok")));
-    QCOMPARE(result.value(QStringLiteral("featured_groups")).toInt(), 1);
+    NT_COMPARE(runawayRows.size(), 1u);
+    NT_COMPARE(fitsRows.size(), 2u);
+    NT_VERIFY(fitsRows.front().ends_with("|ok"));
+    NT_COMPARE(muzaiten::native::getInt(result, "featured_groups"), 1);
 }
 
 // Claim: replacing an analyzed track at the same path with an oversized track
@@ -2194,151 +2175,138 @@ void IndexerScanTest::decodeCeilingReportsOversizedWithoutPartialWrite()
 // the oversized files upsert, even if the run is canceled before regrouping.
 void IndexerScanTest::replacingAnalyzedFileWithOversizedClearsFileFeatures()
 {
-    requireTool(QStringLiteral("ffmpeg"));
+    requireTool("ffmpeg");
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
-    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
     // 1. Normal refresh: replacing a fitting track at the same path with an
     //    oversized stream updates files to oversized with null identity and
     //    removes its previous file_features and group feature rows.
-    const QString normalTrack = audioDir.filePath(QStringLiteral("normal-track.wav"));
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=10:amplitude=0.2:sample_rate=44100:seed=10"), normalTrack});
-    const QString normalLibrary = dir.filePath(QStringLiteral("normal-library.sqlite"));
-    const QString normalFeatures = dir.filePath(QStringLiteral("normal-features.sqlite"));
-    const QString state = dir.filePath(QStringLiteral("state.sqlite"));
+    const std::string normalTrack = (audioDir / "normal-track.wav").string();
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=10:amplitude=0.2:sample_rate=44100:seed=10", normalTrack});
+    const std::string normalLibrary = dir.filePathString("normal-library.sqlite");
+    const std::string normalFeatures = dir.filePathString("normal-features.sqlite");
+    const std::string state = dir.filePathString("state.sqlite");
     createLibrary(normalLibrary, {normalTrack});
 
-    const QJsonObject normalFirst = runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), normalLibrary,
-        QStringLiteral("--features"), normalFeatures, QStringLiteral("--state"), state,
-        QStringLiteral("--jobs"), QStringLiteral("1"),
-        QStringLiteral("--decode-ceiling"), QStringLiteral("2M"), QStringLiteral("--json"),
+    const Json normalFirst = runIndexer({
+        "refresh", "--library", normalLibrary,
+        "--features", normalFeatures, "--state", state,
+        "--jobs", "1",
+        "--decode-ceiling", "2M", "--json",
     });
-    QCOMPARE(normalFirst.value(QStringLiteral("scanned")).toInt(), 1);
-    QCOMPARE(normalFirst.value(QStringLiteral("failed")).toInt(), 0);
-    QCOMPARE(normalFirst.value(QStringLiteral("featured_groups")).toInt(), 1);
-    QCOMPARE(storeSnapshot(normalFeatures).size(), 2);
+    NT_COMPARE(muzaiten::native::getInt(normalFirst, "scanned"), 1);
+    NT_COMPARE(muzaiten::native::getInt(normalFirst, "failed"), 0);
+    NT_COMPARE(muzaiten::native::getInt(normalFirst, "featured_groups"), 1);
+    NT_COMPARE(storeSnapshot(normalFeatures).size(), 2u);
 
-    const QFileInfo normalPrevious(normalTrack);
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=40:amplitude=0.2:sample_rate=44100:seed=13"), normalTrack});
-    {
-        QFile file(normalTrack);
-        QVERIFY(file.open(QIODevice::ReadWrite));
-        QVERIFY(file.setFileTime(normalPrevious.lastModified().addSecs(10), QFileDevice::FileModificationTime));
-    }
-    QVERIFY(QFile::remove(normalLibrary));
+    const std::int64_t normalPreviousMtime = fileStats(normalTrack).first;
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=40:amplitude=0.2:sample_rate=44100:seed=13", normalTrack});
+    NT_VERIFY(setFileMtime(normalTrack, normalPreviousMtime + 10));
+    std::error_code ec;
+    NT_VERIFY(std::filesystem::remove(normalLibrary, ec) && !ec);
     createLibrary(normalLibrary, {normalTrack});
-    const QJsonObject normalSecond = runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), normalLibrary,
-        QStringLiteral("--features"), normalFeatures, QStringLiteral("--state"), state,
-        QStringLiteral("--jobs"), QStringLiteral("1"),
-        QStringLiteral("--decode-ceiling"), QStringLiteral("2M"), QStringLiteral("--json"),
+    const Json normalSecond = runIndexer({
+        "refresh", "--library", normalLibrary,
+        "--features", normalFeatures, "--state", state,
+        "--jobs", "1",
+        "--decode-ceiling", "2M", "--json",
     });
-    QCOMPARE(normalSecond.value(QStringLiteral("scanned")).toInt(), 1);
-    QCOMPARE(normalSecond.value(QStringLiteral("failed")).toInt(), 1);
-    QCOMPARE(normalSecond.value(QStringLiteral("decode_budget")).toObject().value(QStringLiteral("oversized")).toInt(), 1);
-    QCOMPARE(normalSecond.value(QStringLiteral("featured_groups")).toInt(), 0);
-    QCOMPARE(storeSnapshot(normalFeatures), QStringList{normalTrack + QStringLiteral("|NULL|NULL|NULL|oversized")});
+    NT_COMPARE(muzaiten::native::getInt(normalSecond, "scanned"), 1);
+    NT_COMPARE(muzaiten::native::getInt(normalSecond, "failed"), 1);
+    NT_COMPARE(muzaiten::native::getInt(muzaiten::native::getObjectOrEmpty(normalSecond, "decode_budget"), "oversized"), 1);
+    NT_COMPARE(muzaiten::native::getInt(normalSecond, "featured_groups"), 0);
+    NT_COMPARE(storeSnapshot(normalFeatures), std::vector<std::string>{normalTrack + "|NULL|NULL|NULL|oversized"});
 
     // 2. Canceled before regrouping: proves file_features is deleted inside the
     //    same committed transaction as the oversized files upsert, rather than
     //    relying on deleteOrphanedGroupRows() later.
-    const QString track = audioDir.filePath(QStringLiteral("a-track.wav"));
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=10:amplitude=0.2:sample_rate=44100:seed=11"), track});
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const std::string track = (audioDir / "a-track.wav").string();
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=10:amplitude=0.2:sample_rate=44100:seed=11", track});
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, {track});
 
-    const QJsonObject first = runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features, QStringLiteral("--state"), state,
-        QStringLiteral("--jobs"), QStringLiteral("1"),
-        QStringLiteral("--decode-ceiling"), QStringLiteral("2M"), QStringLiteral("--json"),
+    const Json first = runIndexer({
+        "refresh", "--library", library,
+        "--features", features, "--state", state,
+        "--jobs", "1",
+        "--decode-ceiling", "2M", "--json",
     });
-    QCOMPARE(first.value(QStringLiteral("scanned")).toInt(), 1);
-    QCOMPARE(first.value(QStringLiteral("failed")).toInt(), 0);
-    QCOMPARE(first.value(QStringLiteral("featured_groups")).toInt(), 1);
-    QCOMPARE(storeSnapshot(features).size(), 2);
+    NT_COMPARE(muzaiten::native::getInt(first, "scanned"), 1);
+    NT_COMPARE(muzaiten::native::getInt(first, "failed"), 0);
+    NT_COMPARE(muzaiten::native::getInt(first, "featured_groups"), 1);
+    NT_COMPARE(storeSnapshot(features).size(), 2u);
 
-    const QFileInfo previousInfo(track);
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=40:amplitude=0.2:sample_rate=44100:seed=12"), track});
-    {
-        QFile file(track);
-        QVERIFY(file.open(QIODevice::ReadWrite));
-        QVERIFY(file.setFileTime(previousInfo.lastModified().addSecs(10), QFileDevice::FileModificationTime));
-    }
-    const QString stalled = audioDir.filePath(QStringLiteral("z-stalled.wav"));
-    QCOMPARE(::mkfifo(QFile::encodeName(stalled).constData(), 0600), 0);
-    QVERIFY(QFile::remove(library));
+    const std::int64_t previousMtime = fileStats(track).first;
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=40:amplitude=0.2:sample_rate=44100:seed=12", track});
+    NT_VERIFY(setFileMtime(track, previousMtime + 10));
+    const std::string stalled = (audioDir / "z-stalled.wav").string();
+    NT_COMPARE(::mkfifo(stalled.c_str(), 0600), 0);
+    NT_VERIFY(std::filesystem::remove(library, ec) && !ec);
     createLibrary(library, {track, stalled});
 
     {
-        QProcess process;
-        const auto releaseStalled = qScopeGuard([&stalled]() {
-            const int fd = ::open(QFile::encodeName(stalled).constData(), O_WRONLY | O_NONBLOCK);
+        nt::AsyncProcess process;
+        const auto releaseStalled = nt::makeScopeGuard([&stalled]() {
+            const int fd = ::open(stalled.c_str(), O_WRONLY | O_NONBLOCK);
             if (fd >= 0) ::close(fd);
         });
-        process.setReadChannel(QProcess::StandardError);
-        process.start(muzaitenIndexPath(), {
-            QStringLiteral("features"),
-            QStringLiteral("refresh"), QStringLiteral("--library"), library,
-            QStringLiteral("--features"), features, QStringLiteral("--state"), state,
-            QStringLiteral("--no-semantic"), QStringLiteral("--jobs"), QStringLiteral("1"),
-            QStringLiteral("--decode-ceiling"), QStringLiteral("2M"),
-            QStringLiteral("--progress=jsonl"), QStringLiteral("--verbose"),
-        });
-        QVERIFY2(process.waitForStarted(5000), qPrintable(process.errorString()));
-        QByteArray verboseBytes;
-        QElapsedTimer timer;
-        timer.start();
-        while (timer.elapsed() < 30000 && process.state() != QProcess::NotRunning
-               && !verboseBytes.contains(QFile::encodeName(track) + '\n')) {
-            process.waitForReadyRead(200);
-            verboseBytes.append(process.readAllStandardError());
+        NT_VERIFY2(process.start(muzaitenIndexPath(), {
+            "features",
+            "refresh", "--library", library,
+            "--features", features, "--state", state,
+            "--no-semantic", "--jobs", "1",
+            "--decode-ceiling", "2M",
+            "--progress=jsonl", "--verbose",
+        }), process.startError());
+        NT_VERIFY2(process.waitForStarted(5000), process.startError());
+        std::string verboseBytes;
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < std::chrono::seconds(30)
+               && !process.hasFinished()
+               && verboseBytes.find(track + '\n') == std::string::npos) {
+            (void)process.waitForReadyReadStderr(200);
+            verboseBytes += process.readAllStandardError();
         }
-        QVERIFY2(verboseBytes.contains(QFile::encodeName(track) + '\n'), qPrintable(QString::fromUtf8(verboseBytes)));
-        process.terminate();
-        QVERIFY2(process.waitForFinished(30000), qPrintable(process.errorString()));
-        QCOMPARE(process.exitCode(), 130);
+        NT_VERIFY2(verboseBytes.find(track + '\n') != std::string::npos, verboseBytes);
+        NT_VERIFY(process.sendSignal(SIGTERM));
+        NT_VERIFY2(process.waitForFinished(30000), process.startError());
+        NT_COMPARE(process.exitCode(), 130);
     }
 
-    const QStringList canceledRows = storeSnapshot(features);
-    QCOMPARE(canceledRows, QStringList{track + QStringLiteral("|NULL|NULL|NULL|oversized")});
+    const std::vector<std::string> canceledRows = storeSnapshot(features);
+    NT_COMPARE(canceledRows, std::vector<std::string>{track + "|NULL|NULL|NULL|oversized"});
 }
 
 void IndexerScanTest::semanticProviderCancelEmitsTerminalResult_data()
 {
-    QTest::addColumn<QString>("stage");
-    QTest::addColumn<QString>("output");
-    QTest::newRow("scan-jsonl") << QStringLiteral("scan") << QStringLiteral("--progress=jsonl");
-    QTest::newRow("scan-json") << QStringLiteral("scan") << QStringLiteral("--json");
-    QTest::newRow("neighbors-jsonl") << QStringLiteral("neighbors") << QStringLiteral("--progress=jsonl");
+    nt::addRow("scan-jsonl", std::string("scan"), std::string("--progress=jsonl"));
+    nt::addRow("scan-json", std::string("scan"), std::string("--json"));
+    nt::addRow("neighbors-jsonl", std::string("neighbors"), std::string("--progress=jsonl"));
 }
 
 void IndexerScanTest::semanticProviderCancelEmitsTerminalResult()
 {
-    QFETCH(QString, stage);
-    QFETCH(QString, output);
-    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
+    const auto &[stage, output] = nt::fetch<std::string, std::string>();
+    NT_VERIFY(nt::fileExists(muzaitenIndexPath()));
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
-    const QString state = dir.filePath(QStringLiteral("state.sqlite"));
-    const QString readyMarker = dir.filePath(QStringLiteral("provider-ready"));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    const std::string state = dir.filePathString("state.sqlite");
+    const std::string readyMarker = dir.filePathString("provider-ready");
     createLibrary(library, {});
 
-    const QString provider = dir.filePath(QStringLiteral("slow-cancel-provider"));
-    QFile script(provider);
-    QVERIFY(script.open(QIODevice::WriteOnly | QIODevice::Truncate));
-    script.write(R"PY(#!/usr/bin/env python3
+    const std::string provider = dir.filePathString("slow-cancel-provider");
+    NT_VERIFY(nt::writeFile(provider, R"PY(#!/usr/bin/env python3
 import json, os, pathlib, signal, sys, time
 
 stop = False
@@ -2377,76 +2345,73 @@ if op == "scan":
     sys.exit(0)
 
 sys.exit(2)
-)PY");
-    script.close();
-    QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+)PY"));
+    NT_COMPARE(::chmod(provider.c_str(), 0700), 0);
 
-    QProcess process;
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    env.insert(QStringLiteral("MUZAITEN_TEST_WAIT_OP"), stage);
-    env.insert(QStringLiteral("MUZAITEN_TEST_READY_MARKER"), readyMarker);
-    process.setProcessEnvironment(env);
-    process.start(muzaitenIndexPath(), {
-            QStringLiteral("features"),
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features, QStringLiteral("--state"), state,
-        QStringLiteral("--semantic"), QStringLiteral("--provider"), provider,
-        QStringLiteral("--jobs"), QStringLiteral("1"), output,
-    });
-    QVERIFY2(process.waitForStarted(5000), qPrintable(process.errorString()));
+    nt::AsyncProcess process;
+    NT_VERIFY2(process.start(muzaitenIndexPath(), {
+        "features",
+        "refresh", "--library", library,
+        "--features", features, "--state", state,
+        "--semantic", "--provider", provider,
+        "--jobs", "1", output,
+    }, {
+        {"MUZAITEN_TEST_WAIT_OP", stage},
+        {"MUZAITEN_TEST_READY_MARKER", readyMarker},
+    }), process.startError());
+    NT_VERIFY2(process.waitForStarted(5000), process.startError());
 
-    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(readyMarker), 15000);
-    process.terminate();
-    QVERIFY2(process.waitForFinished(15000), qPrintable(process.errorString()));
-    const QByteArray stdoutBytes = process.readAllStandardOutput();
-    const QByteArray stderrBytes = process.readAllStandardError();
-    QCOMPARE(process.exitStatus(), QProcess::NormalExit);
-    QCOMPARE(process.exitCode(), 130);
+    NT_TRY_VERIFY_WITH_TIMEOUT(nt::fileExists(readyMarker), 15000);
+    NT_VERIFY(process.sendSignal(SIGTERM));
+    NT_VERIFY2(process.waitForFinished(15000), process.startError());
+    const std::string stdoutBytes = process.readAllStandardOutput();
+    const std::string stderrBytes = process.readAllStandardError();
+    NT_VERIFY(process.exitedNormally());
+    NT_COMPARE(process.exitCode(), 130);
 
-    QJsonObject result;
-    if (output == QLatin1String("--progress=jsonl")) {
-        const QList<QByteArray> lines = stdoutBytes.trimmed().split('\n');
-        QVERIFY2(!lines.isEmpty(), qPrintable(QString::fromUtf8(stderrBytes)));
-        const QJsonObject terminal = parseJsonObject(lines.last());
-        QCOMPARE(terminal.value(QStringLiteral("protocol_version")).toInt(), 1);
-        QCOMPARE(terminal.value(QStringLiteral("event")).toString(), QStringLiteral("result"));
-        result = terminal.value(QStringLiteral("result")).toObject();
+    Json result;
+    if (output == "--progress=jsonl") {
+        const std::string_view trimmed = muzaiten::native::trim(stdoutBytes);
+        const auto lines = muzaiten::native::split(trimmed, '\n', true);
+        NT_VERIFY2(!lines.empty(), stderrBytes);
+        const Json terminal = parseJsonObjectChecked(lines.back());
+        NT_COMPARE(muzaiten::native::getInt(terminal, "protocol_version"), 1);
+        NT_COMPARE(muzaiten::native::getString(terminal, "event"), std::string("result"));
+        result = muzaiten::native::getObjectOrEmpty(terminal, "result");
     } else {
-        result = parseJsonObject(stdoutBytes);
+        result = parseJsonObjectChecked(stdoutBytes);
     }
-    QVERIFY2(result.value(QStringLiteral("canceled")).toBool(), stdoutBytes.constData());
-    const QJsonObject semantic = result.value(QStringLiteral("semantic")).toObject();
-    QCOMPARE(semantic.value(QStringLiteral("state")).toString(), QStringLiteral("canceled"));
-    if (stage == QLatin1String("neighbors")) {
-        QCOMPARE(semantic.value(QStringLiteral("scan")).toObject().value(QStringLiteral("embedded")).toInt(), 1);
+    NT_VERIFY2(muzaiten::native::getBool(result, "canceled"), stdoutBytes);
+    const Json semantic = muzaiten::native::getObjectOrEmpty(result, "semantic");
+    NT_COMPARE(muzaiten::native::getString(semantic, "state"), std::string("canceled"));
+    if (stage == "neighbors") {
+        NT_COMPARE(muzaiten::native::getInt(muzaiten::native::getObjectOrEmpty(semantic, "scan"), "embedded"), 1);
     }
 }
 
 void IndexerScanTest::semanticProviderCancelWithPinnedWalReaderFinishesUnderDeadline()
 {
-    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
+    NT_VERIFY(nt::fileExists(muzaitenIndexPath()));
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
-    const QString state = dir.filePath(QStringLiteral("state.sqlite"));
-    const QString pinnedMarker = dir.filePath(QStringLiteral("reader-pinned"));
-    const QString committedMarker = dir.filePath(QStringLiteral("provider-committed"));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
+    const std::string state = dir.filePathString("state.sqlite");
+    const std::string pinnedMarker = dir.filePathString("reader-pinned");
+    const std::string committedMarker = dir.filePathString("provider-committed");
     createLibrary(library, {});
 
     // Seed the features DB once so a reader can open a WAL snapshot before the
     // semantic provider writes to it.
     runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features, QStringLiteral("--state"), state,
-        QStringLiteral("--jobs"), QStringLiteral("1"), QStringLiteral("--json"),
+        "refresh", "--library", library,
+        "--features", features, "--state", state,
+        "--jobs", "1", "--json",
     });
 
-    const QString provider = dir.filePath(QStringLiteral("wal-writer-provider"));
-    QFile script(provider);
-    QVERIFY(script.open(QIODevice::WriteOnly | QIODevice::Truncate));
-    script.write(R"PY(#!/usr/bin/env python3
+    const std::string provider = dir.filePathString("wal-writer-provider");
+    NT_VERIFY(nt::writeFile(provider, R"PY(#!/usr/bin/env python3
 import json, os, pathlib, signal, sqlite3, sys, time
 
 stop = False
@@ -2486,15 +2451,14 @@ if op == "scan":
     sys.exit(130)
 
 sys.exit(2)
-)PY");
-    script.close();
-    QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+)PY"));
+    NT_COMPARE(::chmod(provider.c_str(), 0700), 0);
 
     // Hold an open read transaction on features.sqlite so any blocking TRUNCATE
     // checkpoint would stall for the full SQLite busy timeout (5000 ms).
     auto readerDb = openReadOnly(features);
-    QVERIFY(readerDb.has_value());
-    const auto closeReader = qScopeGuard([&] {
+    NT_VERIFY(readerDb.has_value());
+    const auto closeReader = nt::makeScopeGuard([&] {
         if (readerDb && readerDb->isOpen()) {
             (void)readerDb->exec("ROLLBACK");
             readerDb->close();
@@ -2502,64 +2466,60 @@ sys.exit(2)
     });
     {
         auto b = readerDb->exec("BEGIN");
-        QVERIFY2(b.has_value(), b.error().c_str());
+        NT_VERIFY2(b.has_value(), b ? "" : b.error());
         auto pin = readerDb->prepare("SELECT COUNT(*) FROM meta");
-        QVERIFY2(pin.has_value(), pin.error().c_str());
+        NT_VERIFY2(pin.has_value(), pin ? "" : pin.error());
         auto r = pin->step();
-        QVERIFY2(r.has_value() && *r, r ? "no row" : r.error().c_str());
+        NT_VERIFY2(r.has_value() && *r, r ? "no row" : r.error());
     }
 
-    QProcess process;
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    env.insert(QStringLiteral("MUZAITEN_TEST_PINNED_MARKER"), pinnedMarker);
-    env.insert(QStringLiteral("MUZAITEN_TEST_COMMITTED_MARKER"), committedMarker);
-    process.setProcessEnvironment(env);
-    process.start(muzaitenIndexPath(), {
-            QStringLiteral("features"),
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features, QStringLiteral("--state"), state,
-        QStringLiteral("--semantic"), QStringLiteral("--provider"), provider,
-        QStringLiteral("--jobs"), QStringLiteral("1"), QStringLiteral("--progress=jsonl"),
-    });
-    QVERIFY2(process.waitForStarted(5000), qPrintable(process.errorString()));
+    nt::AsyncProcess process;
+    NT_VERIFY2(process.start(muzaitenIndexPath(), {
+        "features",
+        "refresh", "--library", library,
+        "--features", features, "--state", state,
+        "--semantic", "--provider", provider,
+        "--jobs", "1", "--progress=jsonl",
+    }, {
+        {"MUZAITEN_TEST_PINNED_MARKER", pinnedMarker},
+        {"MUZAITEN_TEST_COMMITTED_MARKER", committedMarker},
+    }), process.startError());
+    NT_VERIFY2(process.waitForStarted(5000), process.startError());
 
-    {
-        QFile marker(pinnedMarker);
-        QVERIFY(marker.open(QIODevice::WriteOnly | QIODevice::Truncate));
-        marker.write("pinned");
-    }
-    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(committedMarker), 15000);
-    const QFileInfo walInfo(features + QStringLiteral("-wal"));
-    QVERIFY2(walInfo.exists() && walInfo.size() > 0, "Expected non-empty WAL behind pinned reader");
+    NT_VERIFY(nt::writeFile(pinnedMarker, "pinned"));
+    NT_TRY_VERIFY_WITH_TIMEOUT(nt::fileExists(committedMarker), 15000);
+    const std::string walPath = features + "-wal";
+    const auto walSize = nt::fileSize(walPath);
+    NT_VERIFY2(walSize.has_value() && *walSize > 0, "Expected non-empty WAL behind pinned reader");
 
     // AnalysisService::cancel enforces a 3000 ms kill deadline for semantic phases.
-    QElapsedTimer cancelTimer;
-    cancelTimer.start();
-    process.terminate();
-    QVERIFY2(process.waitForFinished(2500),
-             qPrintable(QStringLiteral("Canceled indexer stalled behind pinned WAL reader (%1 ms)")
-                            .arg(cancelTimer.elapsed())));
-    QCOMPARE(process.exitStatus(), QProcess::NormalExit);
-    QCOMPARE(process.exitCode(), 130);
+    const auto cancelStart = std::chrono::steady_clock::now();
+    NT_VERIFY(process.sendSignal(SIGTERM));
+    const bool canceledInTime = process.waitForFinished(2500);
+    const auto cancelElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - cancelStart).count();
+    NT_VERIFY2(canceledInTime,
+               "Canceled indexer stalled behind pinned WAL reader (" + std::to_string(cancelElapsedMs) + " ms)");
+    NT_VERIFY(process.exitedNormally());
+    NT_COMPARE(process.exitCode(), 130);
 
-    const QByteArray stdoutBytes = process.readAllStandardOutput();
-    const QList<QByteArray> lines = stdoutBytes.trimmed().split('\n');
-    QVERIFY(!lines.isEmpty());
-    const QJsonObject terminal = parseJsonObject(lines.last());
-    QCOMPARE(terminal.value(QStringLiteral("protocol_version")).toInt(), 1);
-    QCOMPARE(terminal.value(QStringLiteral("event")).toString(), QStringLiteral("result"));
-    const QJsonObject result = terminal.value(QStringLiteral("result")).toObject();
-    QVERIFY2(result.value(QStringLiteral("canceled")).toBool(), stdoutBytes.constData());
-    QCOMPARE(result.value(QStringLiteral("semantic")).toObject().value(QStringLiteral("state")).toString(),
-             QStringLiteral("canceled"));
+    const std::string stdoutBytes = process.readAllStandardOutput();
+    const std::string_view trimmed = muzaiten::native::trim(stdoutBytes);
+    const auto lines = muzaiten::native::split(trimmed, '\n', true);
+    NT_VERIFY(!lines.empty());
+    const Json terminal = parseJsonObjectChecked(lines.back());
+    NT_COMPARE(muzaiten::native::getInt(terminal, "protocol_version"), 1);
+    NT_COMPARE(muzaiten::native::getString(terminal, "event"), std::string("result"));
+    const Json result = muzaiten::native::getObjectOrEmpty(terminal, "result");
+    NT_VERIFY2(muzaiten::native::getBool(result, "canceled"), stdoutBytes);
+    NT_COMPARE(muzaiten::native::getString(muzaiten::native::getObjectOrEmpty(result, "semantic"), "state"),
+               std::string("canceled"));
 
     // Also verify the normal post-provider completion checkpoint does not stall
     // behind a pinned WAL reader (so final exit and late cancellation both stay
     // well under the desktop cancel deadline).
-    const QString fastProvider = dir.filePath(QStringLiteral("wal-fast-complete-provider"));
-    QFile fastScript(fastProvider);
-    QVERIFY(fastScript.open(QIODevice::WriteOnly | QIODevice::Truncate));
-    fastScript.write(R"PY(#!/usr/bin/env python3
+    const std::string fastProvider = dir.filePathString("wal-fast-complete-provider");
+    NT_VERIFY(nt::writeFile(fastProvider, R"PY(#!/usr/bin/env python3
 import json, sqlite3, sys
 
 request = json.load(sys.stdin)
@@ -2580,34 +2540,38 @@ if op == "scan":
                       "result": {"embedded": 0}}), flush=True)
     sys.exit(0)
 sys.exit(2)
-)PY");
-    fastScript.close();
-    QVERIFY(fastScript.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+)PY"));
+    NT_COMPARE(::chmod(fastProvider.c_str(), 0700), 0);
 
-    QProcess completeProcess;
-    QElapsedTimer completeTimer;
-    completeTimer.start();
-    completeProcess.start(muzaitenIndexPath(), {
-            QStringLiteral("features"),
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features, QStringLiteral("--state"), state,
-        QStringLiteral("--semantic"), QStringLiteral("--provider"), fastProvider,
-        QStringLiteral("--jobs"), QStringLiteral("1"), QStringLiteral("--progress=jsonl"),
-    });
-    QVERIFY2(completeProcess.waitForStarted(5000), qPrintable(completeProcess.errorString()));
-    QVERIFY2(completeProcess.waitForFinished(2500),
-             qPrintable(QStringLiteral("Post-semantic completion checkpoint stalled behind pinned WAL reader (%1 ms)")
-                            .arg(completeTimer.elapsed())));
-    QCOMPARE(completeProcess.exitStatus(), QProcess::NormalExit);
-    QCOMPARE(completeProcess.exitCode(), 0);
-    const QList<QByteArray> completeLines = completeProcess.readAllStandardOutput().trimmed().split('\n');
-    QVERIFY(!completeLines.isEmpty());
-    const QJsonObject completeTerminal = parseJsonObject(completeLines.last());
-    QCOMPARE(completeTerminal.value(QStringLiteral("event")).toString(), QStringLiteral("result"));
-    QCOMPARE(completeTerminal.value(QStringLiteral("result")).toObject()
-                 .value(QStringLiteral("semantic")).toObject()
-                 .value(QStringLiteral("state")).toString(),
-             QStringLiteral("ready"));
+    nt::AsyncProcess completeProcess;
+    const auto completeStart = std::chrono::steady_clock::now();
+    NT_VERIFY2(completeProcess.start(muzaitenIndexPath(), {
+        "features",
+        "refresh", "--library", library,
+        "--features", features, "--state", state,
+        "--semantic", "--provider", fastProvider,
+        "--jobs", "1", "--progress=jsonl",
+    }), completeProcess.startError());
+    NT_VERIFY2(completeProcess.waitForStarted(5000), completeProcess.startError());
+    const bool completedInTime = completeProcess.waitForFinished(2500);
+    const auto completeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - completeStart).count();
+    NT_VERIFY2(completedInTime,
+               "Post-semantic completion checkpoint stalled behind pinned WAL reader ("
+                   + std::to_string(completeElapsedMs) + " ms)");
+    NT_VERIFY(completeProcess.exitedNormally());
+    NT_COMPARE(completeProcess.exitCode(), 0);
+    const std::string completeStdout = completeProcess.readAllStandardOutput();
+    const std::string_view completeTrimmed = muzaiten::native::trim(completeStdout);
+    const auto completeLines = muzaiten::native::split(completeTrimmed, '\n', true);
+    NT_VERIFY(!completeLines.empty());
+    const Json completeTerminal = parseJsonObjectChecked(completeLines.back());
+    NT_COMPARE(muzaiten::native::getString(completeTerminal, "event"), std::string("result"));
+    NT_COMPARE(muzaiten::native::getString(
+                   muzaiten::native::getObjectOrEmpty(
+                       muzaiten::native::getObjectOrEmpty(completeTerminal, "result"), "semantic"),
+                   "state"),
+               std::string("ready"));
 }
 
 // Claim: the decoded-memory budget bounds what admitted tracks reserve
@@ -2617,104 +2581,103 @@ sys.exit(2)
 // budget and admission that changes results.
 void IndexerScanTest::decodeBudgetBoundsReservationsWithoutChangingResults()
 {
-    requireTool(QStringLiteral("ffmpeg"));
+    requireTool("ffmpeg");
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
-    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
-    QStringList files;
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
+    std::vector<std::string> files;
     for (int index = 0; index < 4; ++index) {
-        const QString file = audioDir.filePath(QStringLiteral("budget-%1.wav").arg(index));
-        ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-                QStringLiteral("anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100:seed=%1")
-                    .arg(20 + index),
+        const std::string file = (audioDir / ("budget-" + std::to_string(index) + ".wav")).string();
+        ffmpeg({"-f", "lavfi", "-i",
+                "anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100:seed="
+                    + std::to_string(20 + index),
                 file});
-        files << file;
+        files.push_back(file);
     }
     // A failed decode in the middle: under an exclusive budget a reservation
     // it kept would stall every later track.
-    const QString broken = audioDir.filePath(QStringLiteral("budget-1-broken.wav"));
-    {
-        QFile file(broken);
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        file.write(QByteArray(4096, 'x'));
-    }
-    files << broken;
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
+    const std::string broken = (audioDir / "budget-1-broken.wav").string();
+    NT_VERIFY(nt::writeFile(broken, std::string(4096, 'x')));
+    files.push_back(broken);
+    const std::string library = dir.filePathString("library.sqlite");
     createLibrary(library, files);
 
-    const auto run = [&](const QString &name, const QString &jobs, const QString &budget) {
+    const auto run = [&](const std::string &name, const std::string &jobs, const std::string &budget) {
         return runIndexer({
-            QStringLiteral("refresh"), QStringLiteral("--library"), library,
-            QStringLiteral("--features"), dir.filePath(name + QStringLiteral(".sqlite")),
-            QStringLiteral("--jobs"), jobs, QStringLiteral("--decode-budget"), budget, QStringLiteral("--json"),
+            "refresh", "--library", library,
+            "--features", dir.filePathString(name + ".sqlite"),
+            "--jobs", jobs, "--decode-budget", budget, "--json",
         });
     };
-    const auto peak = [](const QJsonObject &result) {
-        return static_cast<qint64>(
-            result.value(QStringLiteral("decode_budget")).toObject().value(QStringLiteral("peak_reserved_bytes")).toDouble());
+    const auto peak = [](const Json &result) {
+        return static_cast<std::int64_t>(
+            muzaiten::native::getDouble(muzaiten::native::getObjectOrEmpty(result, "decode_budget"),
+                                        "peak_reserved_bytes"));
     };
-    const auto exclusive = [](const QJsonObject &result) {
-        return result.value(QStringLiteral("decode_budget")).toObject().value(QStringLiteral("exclusive_admissions")).toInt();
+    const auto exclusive = [](const Json &result) {
+        return muzaiten::native::getInt(muzaiten::native::getObjectOrEmpty(result, "decode_budget"),
+                                        "exclusive_admissions");
     };
 
     // One worker, no budget: the peak is the largest single reservation.
-    const QJsonObject serial = run(QStringLiteral("serial"), QStringLiteral("1"), QStringLiteral("0"));
-    const qint64 oneTrack = peak(serial);
-    QVERIFY(oneTrack > 0);
-    const QJsonObject unbudgeted = run(QStringLiteral("unbudgeted"), QStringLiteral("4"), QStringLiteral("0"));
-    QCOMPARE(unbudgeted.value(QStringLiteral("failed")).toInt(), 1);
+    const Json serial = run("serial", "1", "0");
+    const std::int64_t oneTrack = peak(serial);
+    NT_VERIFY(oneTrack > 0);
+    const Json unbudgeted = run("unbudgeted", "4", "0");
+    NT_COMPARE(muzaiten::native::getInt(unbudgeted, "failed"), 1);
 
     // Room for one and a half tracks: two never run together.
-    const qint64 budget = oneTrack * 3 / 2;
-    const QJsonObject bounded = run(QStringLiteral("bounded"), QStringLiteral("4"), QString::number(budget));
-    QVERIFY2(peak(bounded) <= budget, qPrintable(QStringLiteral("peak %1 > budget %2").arg(peak(bounded)).arg(budget)));
-    QCOMPARE(exclusive(bounded), 0);
+    const std::int64_t budget = oneTrack * 3 / 2;
+    const Json bounded = run("bounded", "4", std::to_string(budget));
+    NT_VERIFY2(peak(bounded) <= budget,
+               "peak " + std::to_string(peak(bounded)) + " > budget " + std::to_string(budget));
+    NT_COMPARE(exclusive(bounded), 0);
 
     // Every track larger than the budget: each runs alone.
-    const QJsonObject exclusiveRun = run(QStringLiteral("exclusive"), QStringLiteral("4"), QStringLiteral("1"));
-    QVERIFY2(peak(exclusiveRun) <= oneTrack,
-             qPrintable(QStringLiteral("peak %1 > one track %2").arg(peak(exclusiveRun)).arg(oneTrack)));
-    QCOMPARE(exclusive(exclusiveRun), files.size());
-    QCOMPARE(exclusiveRun.value(QStringLiteral("scanned")).toInt(), files.size());
-    QCOMPARE(exclusiveRun.value(QStringLiteral("failed")).toInt(), 1);
+    const Json exclusiveRun = run("exclusive", "4", "1");
+    NT_VERIFY2(peak(exclusiveRun) <= oneTrack,
+               "peak " + std::to_string(peak(exclusiveRun)) + " > one track " + std::to_string(oneTrack));
+    NT_COMPARE(exclusive(exclusiveRun), static_cast<int>(files.size()));
+    NT_COMPARE(muzaiten::native::getInt(exclusiveRun, "scanned"), static_cast<int>(files.size()));
+    NT_COMPARE(muzaiten::native::getInt(exclusiveRun, "failed"), 1);
 
-    const QStringList expected = storeSnapshot(dir.filePath(QStringLiteral("unbudgeted.sqlite")));
-    QCOMPARE(expected.size(), 2 * 4 + 1);
-    QCOMPARE(storeSnapshot(dir.filePath(QStringLiteral("serial.sqlite"))), expected);
-    QCOMPARE(storeSnapshot(dir.filePath(QStringLiteral("bounded.sqlite"))), expected);
-    QCOMPARE(storeSnapshot(dir.filePath(QStringLiteral("exclusive.sqlite"))), expected);
+    const std::vector<std::string> expected = storeSnapshot(dir.filePathString("unbudgeted.sqlite"));
+    NT_COMPARE(expected.size(), std::size_t(2 * 4 + 1));
+    NT_COMPARE(storeSnapshot(dir.filePathString("serial.sqlite")), expected);
+    NT_COMPARE(storeSnapshot(dir.filePathString("bounded.sqlite")), expected);
+    NT_COMPARE(storeSnapshot(dir.filePathString("exclusive.sqlite")), expected);
 }
 
 void IndexerScanTest::refreshCheckpointsWalToZero()
 {
-    requireTool(QStringLiteral("ffmpeg"));
+    requireTool("ffmpeg");
 
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
-    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
-    const QString clip = audioDir.filePath(QStringLiteral("wal-check.wav"));
-    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-            QStringLiteral("anoisesrc=color=pink:duration=3:amplitude=0.2:sample_rate=44100:seed=9"), clip});
-    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    NT_VERIFY(dir.mkpath("audio"));
+    const std::filesystem::path audioDir = dir.filePath("audio");
+    const std::string clip = (audioDir / "wal-check.wav").string();
+    ffmpeg({"-f", "lavfi", "-i",
+            "anoisesrc=color=pink:duration=3:amplitude=0.2:sample_rate=44100:seed=9", clip});
+    const std::string library = dir.filePathString("library.sqlite");
+    const std::string features = dir.filePathString("features.sqlite");
     createLibrary(library, {clip});
 
-    const QJsonObject result = runIndexer({
-        QStringLiteral("refresh"), QStringLiteral("--library"), library,
-        QStringLiteral("--features"), features, QStringLiteral("--jobs"), QStringLiteral("1"),
-        QStringLiteral("--json"),
+    const Json result = runIndexer({
+        "refresh", "--library", library,
+        "--features", features, "--jobs", "1",
+        "--json",
     });
-    QCOMPARE(result.value(QStringLiteral("scanned")).toInt(), 1);
-    QCOMPARE(result.value(QStringLiteral("failed")).toInt(), 0);
-    QVERIFY(QFileInfo::exists(features));
+    NT_COMPARE(muzaiten::native::getInt(result, "scanned"), 1);
+    NT_COMPARE(muzaiten::native::getInt(result, "failed"), 0);
+    NT_VERIFY(nt::fileExists(features));
 
-    const QFileInfo walInfo(features + QStringLiteral("-wal"));
-    QVERIFY2(!walInfo.exists() || walInfo.size() == 0,
-             qPrintable(QStringLiteral("Expected checkpointed WAL, got %1 bytes").arg(walInfo.size())));
+    const std::string walPath = features + "-wal";
+    const auto walSize = nt::fileSize(walPath);
+    NT_VERIFY2(!walSize.has_value() || *walSize == 0,
+               "Expected checkpointed WAL, got " + std::to_string(walSize.value_or(0)) + " bytes");
 }
 
-QTEST_MAIN(IndexerScanTest)
-#include "test_features_refresh.moc"
+NT_MAIN(IndexerScanTest)

@@ -1,32 +1,35 @@
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
-#include "../TestSqlUtilQt.h"
 #include "domain/ProcessCoordinator.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
+#include "native/EventLoop.h"
+#include "native/SqliteDb.h"
 #include "scanner/FileTagCapture.h"
 #include "scanner/FileTagObservation.h"
 #include "scanner/ScanPipeline.h"
-
-#include <QCoreApplication>
-#include <QDir>
-#include <QElapsedTimer>
-#include <QFileInfo>
-#include <QTimer>
 
 #include <taglib/fileref.h>
 #include <taglib/tpropertymap.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <map>
+#include <optional>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace muzaiten::musicdata;
 using namespace muzaiten::scanner;
 using namespace muzaiten::domain;
-using namespace Qt::StringLiterals;
 
 namespace {
 
@@ -48,89 +51,94 @@ T take(CoreResult<T> result)
 template<class T, class Start>
 T await(Start start)
 {
-    QEventLoop loop;
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
     std::optional<T> answer;
-    start([&](T result) { answer.emplace(std::move(result)); loop.quit(); });
-    if (!answer) {
-        QTimer::singleShot(10000, &loop, &QEventLoop::quit);
-        loop.exec();
+    start([&](T result) { answer.emplace(std::move(result)); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!answer && std::chrono::steady_clock::now() < deadline) {
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        const int slice = static_cast<int>(std::min<long long>(std::max<long long>(1, rem), 20));
+        loop.runOnce(slice);
     }
     require(answer.has_value(), "Coordinator callback did not arrive");
     return std::move(*answer);
 }
 
-void tag(const QString &path, const QMap<QString, QStringList> &tags)
+using TagMap = std::map<std::string, std::vector<std::string>>;
+
+void tag(const std::filesystem::path &path, const TagMap &tags)
 {
-    TagLib::FileRef file(path.toUtf8().constData(), false);
+    TagLib::FileRef file(path.c_str(), false);
     require(!file.isNull(), "Fixture file could not be opened for tagging");
     TagLib::PropertyMap properties;
-    for (auto it = tags.cbegin(); it != tags.cend(); ++it) {
+    for (const auto &[key, values] : tags) {
         TagLib::StringList list;
-        for (const auto &text : it.value())
-            list.append(TagLib::String(text.toStdString(), TagLib::String::UTF8));
-        properties.insert(TagLib::String(it.key().toStdString(), TagLib::String::UTF8), list);
+        for (const auto &text : values)
+            list.append(TagLib::String(text, TagLib::String::UTF8));
+        properties.insert(TagLib::String(key, TagLib::String::UTF8), list);
     }
     require(file.file()->setProperties(properties).isEmpty() && file.file()->save(), "Fixture tags could not be written");
 }
 
-void writeFixtureTags(const QDir &music)
+void writeFixtureTags(const std::filesystem::path &music)
 {
-    const auto recording = u"00000000-0000-4000-8000-000000000020"_s;
-    const auto performer = u"00000000-0000-4000-8000-000000000021"_s;
-    const auto albumArtist = u"00000000-0000-4000-8000-000000000022"_s;
-    const auto releaseTrack = u"00000000-0000-4000-8000-000000000023"_s;
-    const QMap<QString, QStringList> h0{
-        {u"TITLE"_s, {u"Credits witness"_s}}, {u"ARTIST"_s, {u"Fixture Performer"_s}},
-        {u"ALBUMARTIST"_s, {u"Fixture Album Artist"_s}}, {u"ALBUM"_s, {u"Fixture Edition"_s}},
-        {u"MUSICBRAINZ_TRACKID"_s, {recording}}, {u"MUSICBRAINZ_ARTISTID"_s, {performer}},
-        {u"MUSICBRAINZ_ALBUMARTISTID"_s, {albumArtist}},
+    const std::string recording = "00000000-0000-4000-8000-000000000020";
+    const std::string performer = "00000000-0000-4000-8000-000000000021";
+    const std::string albumArtist = "00000000-0000-4000-8000-000000000022";
+    const std::string releaseTrack = "00000000-0000-4000-8000-000000000023";
+    const TagMap h0{
+        {"TITLE", {"Credits witness"}}, {"ARTIST", {"Fixture Performer"}},
+        {"ALBUMARTIST", {"Fixture Album Artist"}}, {"ALBUM", {"Fixture Edition"}},
+        {"MUSICBRAINZ_TRACKID", {recording}}, {"MUSICBRAINZ_ARTISTID", {performer}},
+        {"MUSICBRAINZ_ALBUMARTISTID", {albumArtist}},
     };
-    tag(music.filePath(u"H0.wav"_s), h0);
+    tag(music / "H0.wav", h0);
 
     auto b0 = h0;
-    b0.insert(u"TITLE"_s, {u"Fixture Track"_s});
-    b0.insert(u"TRACKNUMBER"_s, {u"3/11"_s});
-    b0.insert(u"DISCNUMBER"_s, {u"2/3"_s});
-    b0.insert(u"DATE"_s, {u"2024-02-29"_s});
-    b0.insert(u"ORIGINALDATE"_s, {u"2023-02-29"_s});
-    b0.insert(u"GENRE"_s, {u"Pop"_s, u"Jazz"_s, u"Pop"_s});
-    b0.insert(u"LABEL"_s, {u"Fixture Label"_s});
-    b0.insert(u"MUSICBRAINZ_RELEASETRACKID"_s, {releaseTrack});
-    b0.insert(u"RATING"_s, {u"87"_s});
-    b0.insert(u"MYSTERY_TAG"_s, {u"raw-only fixture"_s});
-    tag(music.filePath(u"B0.mp3"_s), b0);
-    b0.insert(u"RATING"_s, {u"85"_s, u"bad"_s, u"87"_s});
-    b0.insert(u"FMPS_RATING"_s, {u"0.850001"_s});
+    b0["TITLE"] = {"Fixture Track"};
+    b0["TRACKNUMBER"] = {"3/11"};
+    b0["DISCNUMBER"] = {"2/3"};
+    b0["DATE"] = {"2024-02-29"};
+    b0["ORIGINALDATE"] = {"2023-02-29"};
+    b0["GENRE"] = {"Pop", "Jazz", "Pop"};
+    b0["LABEL"] = {"Fixture Label"};
+    b0["MUSICBRAINZ_RELEASETRACKID"] = {releaseTrack};
+    b0["RATING"] = {"87"};
+    b0["MYSTERY_TAG"] = {"raw-only fixture"};
+    tag(music / "B0.mp3", b0);
+    b0["RATING"] = {"85", "bad", "87"};
+    b0["FMPS_RATING"] = {"0.850001"};
     auto opus = b0;
-    opus.insert(u"ISWC"_s, {u"T-034.524.680-1"_s});
-    tag(music.filePath(u"B0.opus"_s), opus);
+    opus["ISWC"] = {"T-034.524.680-1"};
+    tag(music / "B0.opus", opus);
 
-    b0.insert(u"ARTIST"_s, {u"First feat. Second & First"_s});
-    b0.insert(u"ARTISTS"_s, {u"First"_s, u"Second"_s, u"First"_s});
-    b0.insert(u"MUSICBRAINZ_ARTISTID"_s, {performer, albumArtist});
-    b0.insert(u"MUSICBRAINZ_RELEASEID"_s, {u"00000000-0000-4000-8000-000000000024"_s});
-    b0.insert(u"MUSICBRAINZ_RELEASEGROUPID"_s, {u"00000000-0000-4000-8000-00000000002A"_s});
-    b0.insert(u"ISRC"_s, {u"US-ABC-24-00001"_s, u"USABC2400002"_s, u"usabc2400001"_s, u"malformed"_s});
-    b0.insert(u"BARCODE"_s, {u"036000291452"_s});
-    b0.insert(u"REPLAYGAIN_TRACK_GAIN"_s, {u"+2.50 dB"_s});
-    b0.insert(u"REPLAYGAIN_TRACK_PEAK"_s, {u"0.89"_s});
-    b0.insert(u"REPLAYGAIN_ALBUM_GAIN"_s, {u"-3.125 dB"_s});
-    b0.insert(u"REPLAYGAIN_ALBUM_PEAK"_s, {u"1.02"_s});
-    b0.insert(u"WORK"_s, {u"Fixture Work"_s});
-    b0.insert(u"COMPOSER"_s, {u"Name A"_s, u"Name B"_s});
-    b0.insert(u"PERFORMER"_s, {u"Guest (viola)"_s, u"Guest (keys)"_s});
-    b0.insert(u"MEDIA"_s, {u"Digital Media"_s});
-    b0.insert(u"MYSTERY_TAG"_s, {u"raw-only fixture"_s, u"second"_s, u"raw-only fixture"_s});
-    tag(music.filePath(u"B0.flac"_s), b0);
-    b0.insert(u"MYSTERY_TAG"_s, {QString(96 * 1024, u'x')});
-    tag(music.filePath(u"large.flac"_s), b0);
+    b0["ARTIST"] = {"First feat. Second & First"};
+    b0["ARTISTS"] = {"First", "Second", "First"};
+    b0["MUSICBRAINZ_ARTISTID"] = {performer, albumArtist};
+    b0["MUSICBRAINZ_RELEASEID"] = {"00000000-0000-4000-8000-000000000024"};
+    b0["MUSICBRAINZ_RELEASEGROUPID"] = {"00000000-0000-4000-8000-00000000002A"};
+    b0["ISRC"] = {"US-ABC-24-00001", "USABC2400002", "usabc2400001", "malformed"};
+    b0["BARCODE"] = {"036000291452"};
+    b0["REPLAYGAIN_TRACK_GAIN"] = {"+2.50 dB"};
+    b0["REPLAYGAIN_TRACK_PEAK"] = {"0.89"};
+    b0["REPLAYGAIN_ALBUM_GAIN"] = {"-3.125 dB"};
+    b0["REPLAYGAIN_ALBUM_PEAK"] = {"1.02"};
+    b0["WORK"] = {"Fixture Work"};
+    b0["COMPOSER"] = {"Name A", "Name B"};
+    b0["PERFORMER"] = {"Guest (viola)", "Guest (keys)"};
+    b0["MEDIA"] = {"Digital Media"};
+    b0["MYSTERY_TAG"] = {"raw-only fixture", "second", "raw-only fixture"};
+    tag(music / "B0.flac", b0);
+    b0["MYSTERY_TAG"] = {std::string(96 * 1024, 'x')};
+    tag(music / "large.flac", b0);
 
-    tag(music.filePath(u"ambiguous.flac"_s), {
-        {u"ALBUM"_s, {u"Anchor"_s}}, {u"TITLE"_s, {u"Version A"_s, u"Version B"_s}},
-        {u"TRACKNUMBER"_s, {u"9/2"_s}}, {u"DISCNUMBER"_s, {u"1"_s}}, {u"DISC"_s, {u"2"_s}},
-        {u"MUSICBRAINZ_RELEASETRACKID"_s, {releaseTrack}}, {u"MUSICBRAINZ_ARTISTID"_s, {performer}},
-        {u"ISWC"_s, {u"T-034.524.680-1"_s, u"T0000000010"_s}},
-        {u"RATING"_s, {u"unrated"_s}},
+    tag(music / "ambiguous.flac", {
+        {"ALBUM", {"Anchor"}}, {"TITLE", {"Version A", "Version B"}},
+        {"TRACKNUMBER", {"9/2"}}, {"DISCNUMBER", {"1"}}, {"DISC", {"2"}},
+        {"MUSICBRAINZ_RELEASETRACKID", {releaseTrack}}, {"MUSICBRAINZ_ARTISTID", {performer}},
+        {"ISWC", {"T-034.524.680-1", "T0000000010"}},
+        {"RATING", {"unrated"}},
     });
 }
 
@@ -263,7 +271,7 @@ void controls(const ::Track &completed, const std::string &origin)
     require(!oversized && oversized.error().code == FileObservationError::TooLarge, "Oversized archive was admitted");
 }
 
-void coverageGrid(const ::Track &completed, const QDir &out, const std::string &origin)
+void coverageGrid(const ::Track &completed, const std::filesystem::path &out, const std::string &origin)
 {
     auto local = MetadataBlob::decode(
         std::span<const std::uint8_t>(completed.fullMetadataBlob.data(), completed.fullMetadataBlob.size()),
@@ -272,7 +280,7 @@ void coverageGrid(const ::Track &completed, const QDir &out, const std::string &
         && local.tags.at("GENRE") == std::vector<std::string>{"Pop", "Jazz", "Pop"}
         && local.tags.contains("MUSICBRAINZ_TRACKID")
         && local.tags.at("MUSICBRAINZ_TRACKID").size() == 1, "Local TagLib archive was narrowed");
-    const auto emitGrid = [&](QStringView name) {
+    const auto emitGrid = [&](std::string_view name) {
         auto track = completed;
         const auto encoded = MetadataBlob::encode(local);
         track.fullMetadataBlob = encoded.data;
@@ -282,7 +290,7 @@ void coverageGrid(const ::Track &completed, const QDir &out, const std::string &
         const auto ids = fixtureIds(*prepared, origin);
         const auto batch = prepared->materialize(ids);
         require(batch.has_value(), "Could not materialize coverage fixture");
-        document(*batch, ids, out.filePath(name.toString() + u".mzt"_s).toStdString());
+        document(*batch, ids, out / (std::string(name) + ".mzt"));
     };
 
     local.tags = {
@@ -305,7 +313,7 @@ void coverageGrid(const ::Track &completed, const QDir &out, const std::string &
         {"PRODUCER", {"Producer"}}, {"ENGINEER", {"Engineer"}},
         {"MIXER", {"Mixer"}}, {"MASTERING", {"Mastering"}}, {"REMIXER", {"Remixer"}},
     };
-    emitGrid(u"covered");
+    emitGrid("covered");
 
     local.tags["VERSION"] = {};
     local.tags["LANGUAGE"] = {"bad-length"};
@@ -331,23 +339,24 @@ void coverageGrid(const ::Track &completed, const QDir &out, const std::string &
     local.tags["ALBUMARTIST"] = {"Album artist"};
     local.tags["ALBUM ARTIST"] = {"Different display"};
     local.tags["MUSICBRAINZ_ALBUMARTISTID"] = {"00000000-0000-4000-8000-000000000022"};
-    emitGrid(u"residual");
+    emitGrid("residual");
 }
 
 void measure(const ::Track &track, const FileObservationIds &ids, int repeats)
 {
-    qint64 prepareNs = 0;
-    qint64 materializeNs = 0;
+    std::int64_t prepareNs = 0;
+    std::int64_t materializeNs = 0;
     std::size_t bytes = 0;
     for (int i = 0; i < repeats; ++i) {
-        QElapsedTimer timer;
-        timer.start();
+        auto start = std::chrono::steady_clock::now();
         auto prepared = prepareFileObservation(fileTagCaptureFromTrack(track));
-        prepareNs += timer.nsecsElapsed();
+        prepareNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
         require(prepared.has_value(), "Measurement prepare failed");
-        timer.start();
+        start = std::chrono::steady_clock::now();
         const auto batch = prepared->materialize(ids);
-        materializeNs += timer.nsecsElapsed();
+        materializeNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
         require(batch.has_value(), "Measurement materialize failed");
         bytes = 0;
         for (const auto &record : batch->records)
@@ -359,11 +368,25 @@ void measure(const ::Track &track, const FileObservationIds &ids, int repeats)
               << " materialize-us " << static_cast<double>(materializeNs) / repeats / 1000.0 << '\n';
 }
 
-void scan(const QDir &music, const QDir &out, bool benchmark)
+std::size_t countRegularFiles(const std::filesystem::path &dir)
 {
-    const auto root = QFileInfo(out.filePath(u"profile"_s)).absoluteFilePath();
-    require(QDir().mkpath(root), "Create isolated profile");
-    qputenv("MUZAITEN_STATE_ROOT", root.toUtf8());
+    std::size_t count = 0;
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file(ec)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void scan(const std::filesystem::path &music, const std::filesystem::path &out, bool benchmark)
+{
+    std::error_code ec;
+    const auto root = std::filesystem::absolute(out / "profile", ec);
+    require(!ec && (std::filesystem::create_directories(root, ec) || std::filesystem::is_directory(root)),
+            "Create isolated profile");
+    require(::setenv("MUZAITEN_STATE_ROOT", root.c_str(), 1) == 0, "Set MUZAITEN_STATE_ROOT");
     const auto generation = GenerationId::mint();
     const auto path = take(HistoryPath::checked(AppPaths::resolveProfile(), generation));
     muzaiten::test::ProcessCoordinator owner;
@@ -375,13 +398,13 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
 
     const std::string connection = "file-observations-legacy";
     Database legacy(connection);
-    require(legacy.open(out.filePath(u"legacy.sqlite"_s).toStdString()), "Open isolated legacy library");
+    require(legacy.open((out / "legacy.sqlite").string()), "Open isolated legacy library");
     ScanPipeline::Options options;
     options.lowPriority = false;
     options.walkerThreads = options.tagThreads = 1;
     options.guessPlaceholders = true;
-    const auto paths = static_cast<std::size_t>(music.entryList(QDir::Files).size());
-    const std::string musicPathStd = music.path().toStdString();
+    const auto paths = countRegularFiles(music);
+    const std::string musicPathStd = music.string();
     ScanPipeline first(musicPathStd, 0, legacy.trackFingerprints().value(), options);
     first.enumeratedReady.connect([&](const std::vector<::Track> &rows) {
         for (const auto &track : rows) {
@@ -429,23 +452,22 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
             throw std::runtime_error("Could not materialize " + track.filename + " (error "
                 + std::to_string(batch.error().code) + " " + std::string(batch.error().coordinate) + ")");
         const auto &filename = track.filename;
-        const QString filenameQ = QString::fromStdString(filename);
-        document(*batch, ids, out.filePath(filenameQ + u".mzt"_s).toStdString());
+        document(*batch, ids, out / (filename + ".mzt"));
         std::cout << filename << " legacy-rating " << track.rating0To100 << '\n';
         if (benchmark && (filename.starts_with("B0.") || filename == "large.flac"))
             measure(track, ids, filename == "large.flac" ? 40 : 200);
 
-        const auto rematerialize = [&](const FileObservationIds &bindings, QStringView variant) {
+        const auto rematerialize = [&](const FileObservationIds &bindings, std::string_view variant) {
             const auto candidate = prepared->materialize(bindings);
             require(candidate.has_value(), "Rebinding the same prepared capture failed");
-            document(*candidate, bindings, out.filePath(filenameQ + variant.toString() + u".mzt"_s).toStdString());
+            document(*candidate, bindings, out / (filename + std::string(variant) + ".mzt"));
         };
         if (filename == "H0.wav") {
             auto bindings = ids;
             bindings.albumArtists.clear();
-            rematerialize(bindings, u".performer");
+            rematerialize(bindings, ".performer");
             bindings.performers.clear();
-            rematerialize(bindings, u".unbound");
+            rematerialize(bindings, ".unbound");
         }
         if (filename == "B0.flac") {
             require(prepared->releasePosition() && prepared->releasePosition()->medium == 2
@@ -461,7 +483,7 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
             expectFailure(*prepared, reused, FileObservationError::ReusedEvidence);
             auto unresolved = ids;
             unresolved.performers[1].reset();
-            rematerialize(unresolved, u".partial");
+            rematerialize(unresolved, ".partial");
 
             const auto outcome = take(await<CoreResult<CoreCommandOutcome>>([&](auto reply) {
                 take(owner->submit({}, CoreCommand{"synthetic-file-observation", std::move(*batch), {}},
@@ -474,19 +496,20 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
     }
 }
 
-}
+} // namespace
 
 int main(int argc, char **argv)
 {
-    QCoreApplication app(argc, argv);
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     try {
         require(argc >= 3, "Expected tag MUSIC or scan MUSIC OUT [--measure]");
         const auto mode = std::string_view(argv[1]);
-        const QDir music(QString::fromLocal8Bit(argv[2]));
+        const std::filesystem::path music(argv[2]);
         if (mode == "tag" && argc == 3)
             writeFixtureTags(music);
         else if (mode == "scan" && (argc == 4 || (argc == 5 && std::string_view(argv[4]) == "--measure")))
-            scan(music, QDir(QString::fromLocal8Bit(argv[3])), argc == 5);
+            scan(music, std::filesystem::path(argv[3]), argc == 5);
         else
             throw std::runtime_error("Invalid fixture mode");
     } catch (const std::exception &error) {

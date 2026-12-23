@@ -1,60 +1,60 @@
-#include "ExportPublicationFixture.h"
-#include "TestSqlUtilQt.h"
+#include "NativeExportPublicationFixture.h"
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
 #include "fs/FilePublish.h"
 #include "indexer/DspVersion.h"
 #include "indexer/FeaturesPack.h"
 #include "native/Json.h"
+#include "native/SqliteDb.h"
 
-#include <QDir>
-#include <QFileInfo>
-#include <QString>
-#include <QStringList>
-#include <QTemporaryDir>
-#include <QtTest>
+#include <algorithm>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
 
-using namespace ExportPublicationFixture;
+using namespace nt::ExportPublicationFixture;
 
 namespace {
 
-const QString packRefusal = QStringLiteral("Export needs a regular file destination and --replace to overwrite it.");
+const std::string kPackRefusal = "Export needs a regular file destination and --replace to overwrite it.";
 
 struct ExportResult {
     bool published = false;
     int code = 0;
-    QString message;
+    std::string message;
 };
 
 // Creates the smallest schema-5 store the export reads: one analysed recording.
-bool createStore(const QString &path)
+bool createStore(const std::filesystem::path &path)
 {
-    auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
+    auto db = muzaiten::native::SqliteDb::open(path);
     if (!db) return false;
-    const QStringList statements{
-        QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"),
-        QStringLiteral("INSERT INTO meta VALUES('schema_version', '5')"),
-        QStringLiteral("CREATE TABLE files(path TEXT PRIMARY KEY, status TEXT, content_group_id INTEGER, "
-                       "decode_hash TEXT)"),
-        QStringLiteral("CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, version TEXT)"),
-        QStringLiteral("CREATE TABLE file_features(path TEXT PRIMARY KEY, extractor TEXT, version TEXT, "
-                       "tempo_bpm REAL, loudness_lufs REAL, loudness_std_db REAL, "
-                       "spectral_centroid_mean_hz REAL, spectral_centroid_std_hz REAL, "
-                       "spectral_flatness_mean REAL, zero_crossing_rate REAL, onset_rate_hz REAL, energy REAL)"),
-        QStringLiteral("INSERT INTO files VALUES('/synthetic/one.flac', 'ok', 1, '%1')")
-            .arg(QString(64, QLatin1Char('a'))),
-        QStringLiteral("INSERT INTO features VALUES(1, '%1')").arg(QLatin1String(Dsp::kDspVersion)),
-        QStringLiteral("INSERT INTO file_features VALUES('/synthetic/one.flac', 'muzaiten-dsp', '%1', "
-                       "120, -14, 3, 2000, 500, 0.2, 0.05, 2, 0.5)")
-            .arg(QLatin1String(Dsp::kDspVersion)),
+    const std::string hash(64, 'a');
+    const std::string dspVer(Dsp::kDspVersion);
+    const std::vector<std::string> statements{
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)",
+        "INSERT INTO meta VALUES('schema_version', '5')",
+        "CREATE TABLE files(path TEXT PRIMARY KEY, status TEXT, content_group_id INTEGER, decode_hash TEXT)",
+        "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, version TEXT)",
+        "CREATE TABLE file_features(path TEXT PRIMARY KEY, extractor TEXT, version TEXT, "
+        "tempo_bpm REAL, loudness_lufs REAL, loudness_std_db REAL, "
+        "spectral_centroid_mean_hz REAL, spectral_centroid_std_hz REAL, "
+        "spectral_flatness_mean REAL, zero_crossing_rate REAL, onset_rate_hz REAL, energy REAL)",
+        "INSERT INTO files VALUES('/synthetic/one.flac', 'ok', 1, '" + hash + "')",
+        "INSERT INTO features VALUES(1, '" + dspVer + "')",
+        "INSERT INTO file_features VALUES('/synthetic/one.flac', 'muzaiten-dsp', '" + dspVer + "', "
+        "120, -14, 3, 2000, 500, 0.2, 0.05, 2, 0.5)",
     };
-    for (const QString &statement : statements) {
-        if (!db->exec(SqlUtil::toUtf8(statement))) return false;
+    for (const std::string &statement : statements) {
+        if (!db->exec(statement)) return false;
     }
     return true;
 }
 
-ExportResult exportPack(const QString &path, const QString &store, bool replace)
+ExportResult exportPack(const std::filesystem::path &path, const std::filesystem::path &store, bool replace)
 {
-    std::vector<std::string> arguments{"export", path.toStdString(), "--features", store.toStdString(), "--json"};
+    std::vector<std::string> arguments{"export", path.string(), "--features", store.string(), "--json"};
     if (replace) {
         arguments.emplace_back("--replace");
     }
@@ -62,148 +62,146 @@ ExportResult exportPack(const QString &path, const QString &store, bool replace)
         FeaturesPack::run(arguments);
         return {true, 0, {}};
     } catch (const FeaturesPack::Error &error) {
-        return {false, error.code(), QString::fromStdString(error.what())};
+        return {false, error.code(), error.what()};
     }
 }
 
 } // namespace
 
-class FeaturesPackPublishTest final : public QObject {
-    Q_OBJECT
+class FeaturesPackPublishTest final {
+public:
+    NT_SUITE(FeaturesPackPublishTest)
+        NT_CASE(exportPublishesCompletePack)
+        NT_CASE(exportRefusesExistingFile)
+        NT_CASE(exportRefusesExistingSymlink)
+        NT_CASE(exportRefusesDestinationAppearingBeforePublication)
+        NT_CASE(exportRefusesSymlinkAppearingBeforePublication)
+        NT_CASE(exportRefusesDestinationWithoutHardLinks)
+        NT_CASE(exportReplaceIsExplicitAfterDestinationAppeared)
+    NT_END_SUITE()
 
-private slots:
-    void init();
-    void exportPublishesCompletePack();
-    void exportRefusesExistingFile();
-    void exportRefusesExistingSymlink();
-    void exportRefusesDestinationAppearingBeforePublication();
-    void exportRefusesSymlinkAppearingBeforePublication();
-    void exportRefusesDestinationWithoutHardLinks();
-    void exportReplaceIsExplicitAfterDestinationAppeared();
+    void init()
+    {
+        NT_VERIFY(m_temp.isValid());
+        m_store = m_temp.filePath("features.sqlite");
+        std::error_code ec;
+        std::filesystem::remove(m_store, ec);
+        NT_VERIFY(createStore(m_store));
+    }
+
+    void exportPublishesCompletePack()
+    {
+        const auto directory = freshDirectory("publish");
+        const auto path = directory / "scalars.ndjson";
+        const ExportResult result = exportPack(path, m_store, false);
+        NT_VERIFY2(result.published, result.message);
+        const std::string bytes = contents(path);
+        NT_COMPARE(std::count(bytes.begin(), bytes.end(), '\n'), std::ptrdiff_t{2});
+        NT_VERIFY(bytes.find(std::string(64, 'a')) != std::string::npos);
+        NT_COMPARE(permissionBits(path), referencePermissionBits(freshDirectory("reference")));
+        NT_COMPARE(entries(directory), (std::vector<std::string>{"scalars.ndjson"}));
+    }
+
+    void exportRefusesExistingFile()
+    {
+        const auto directory = freshDirectory("existing");
+        const auto path = directory / "scalars.ndjson";
+        NT_VERIFY(writeFile(path, foreignContent));
+        const ExportResult result = exportPack(path, m_store, false);
+        NT_VERIFY(!result.published);
+        NT_COMPARE(result.code, 2);
+        NT_COMPARE(result.message, kPackRefusal);
+        NT_COMPARE(contents(path), std::string(foreignContent));
+    }
+
+    void exportRefusesExistingSymlink()
+    {
+        const auto directory = freshDirectory("symlink");
+        const auto path = directory / "scalars.ndjson";
+        const auto target = directory / "target.ndjson";
+        NT_VERIFY(writeFile(target, foreignContent));
+        NT_VERIFY(makeSymlink(target, path));
+        const ExportResult result = exportPack(path, m_store, false);
+        NT_VERIFY(!result.published);
+        NT_COMPARE(result.code, 2);
+        NT_COMPARE(result.message, kPackRefusal);
+        std::error_code ec;
+        NT_VERIFY(std::filesystem::is_symlink(path, ec));
+        NT_COMPARE(contents(target), std::string(foreignContent));
+    }
+
+    void exportRefusesDestinationAppearingBeforePublication()
+    {
+        const auto directory = freshDirectory("late-file");
+        const auto path = directory / "scalars.ndjson";
+        SeamReset reset;
+        FilePublish::setBeforePublishHookForTesting([path] { (void)writeFile(path, foreignContent); });
+        const ExportResult result = exportPack(path, m_store, false);
+        NT_VERIFY(!result.published);
+        NT_COMPARE(result.code, 2);
+        NT_COMPARE(result.message, kPackRefusal);
+        NT_COMPARE(contents(path), std::string(foreignContent));
+        NT_COMPARE(entries(directory), (std::vector<std::string>{"scalars.ndjson"}));
+    }
+
+    void exportRefusesSymlinkAppearingBeforePublication()
+    {
+        const auto directory = freshDirectory("late-symlink");
+        const auto path = directory / "scalars.ndjson";
+        const auto target = directory / "target.ndjson";
+        NT_VERIFY(writeFile(target, foreignContent));
+        SeamReset reset;
+        FilePublish::setBeforePublishHookForTesting([path, target] { NT_VERIFY(makeSymlink(target, path)); });
+        const ExportResult result = exportPack(path, m_store, false);
+        NT_VERIFY(!result.published);
+        NT_COMPARE(result.code, 2);
+        NT_COMPARE(result.message, kPackRefusal);
+        std::error_code ec;
+        NT_VERIFY(std::filesystem::is_symlink(path, ec));
+        NT_COMPARE(contents(target), std::string(foreignContent));
+        NT_COMPARE(entries(directory), (std::vector<std::string>{"scalars.ndjson", "target.ndjson"}));
+    }
+
+    void exportRefusesDestinationWithoutHardLinks()
+    {
+        const auto directory = freshDirectory("late-fallback");
+        const auto path = directory / "scalars.ndjson";
+        SeamReset reset;
+        FilePublish::setLinkFunctionForTesting(linkWithoutHardLinks);
+        FilePublish::setBeforePublishHookForTesting([path] { (void)writeFile(path, foreignContent); });
+        const ExportResult result = exportPack(path, m_store, false);
+        NT_VERIFY(!result.published);
+        NT_COMPARE(result.code, 2);
+        NT_COMPARE(result.message, kPackRefusal);
+        NT_COMPARE(contents(path), std::string(foreignContent));
+        NT_COMPARE(entries(directory), (std::vector<std::string>{"scalars.ndjson"}));
+    }
+
+    void exportReplaceIsExplicitAfterDestinationAppeared()
+    {
+        const auto referenceDirectory = freshDirectory("reference-export");
+        const auto referencePath = referenceDirectory / "scalars.ndjson";
+        NT_VERIFY(exportPack(referencePath, m_store, false).published);
+
+        const auto directory = freshDirectory("late-replace");
+        const auto path = directory / "scalars.ndjson";
+        SeamReset reset;
+        FilePublish::setBeforePublishHookForTesting([path] { (void)writeFile(path, foreignContent); });
+        const ExportResult result = exportPack(path, m_store, true);
+        NT_VERIFY2(result.published, result.message);
+        NT_COMPARE(contents(path), contents(referencePath));
+        NT_COMPARE(entries(directory), (std::vector<std::string>{"scalars.ndjson"}));
+    }
 
 private:
-    QString freshDirectory(const QString &name) const;
+    std::filesystem::path freshDirectory(std::string_view name) const
+    {
+        NT_VERIFY(m_temp.mkpath(name));
+        return m_temp.filePath(name);
+    }
 
-    QTemporaryDir m_temp;
-    QString m_store;
+    nt::TempDir m_temp{"features-pack-publish-"};
+    std::filesystem::path m_store;
 };
 
-void FeaturesPackPublishTest::init()
-{
-    QVERIFY(m_temp.isValid());
-    m_store = m_temp.filePath(QStringLiteral("features.sqlite"));
-    QFile::remove(m_store);
-    QVERIFY(createStore(m_store));
-}
-
-QString FeaturesPackPublishTest::freshDirectory(const QString &name) const
-{
-    const QString path = m_temp.filePath(name);
-    QDir().mkpath(path);
-    return path;
-}
-
-void FeaturesPackPublishTest::exportPublishesCompletePack()
-{
-    const QString directory = freshDirectory(QStringLiteral("publish"));
-    const QString path = QDir(directory).filePath(QStringLiteral("scalars.ndjson"));
-    const ExportResult result = exportPack(path, m_store, false);
-    QVERIFY2(result.published, qPrintable(result.message));
-    const QByteArray bytes = contents(path);
-    QCOMPARE(bytes.count('\n'), qsizetype{2});
-    QVERIFY(bytes.contains(QByteArray(64, 'a')));
-    QCOMPARE(permissionBits(path), referencePermissionBits(freshDirectory(QStringLiteral("reference"))));
-    QCOMPARE(entries(directory), QStringList{QStringLiteral("scalars.ndjson")});
-}
-
-void FeaturesPackPublishTest::exportRefusesExistingFile()
-{
-    const QString directory = freshDirectory(QStringLiteral("existing"));
-    const QString path = QDir(directory).filePath(QStringLiteral("scalars.ndjson"));
-    writeFile(path, foreignContent);
-    const ExportResult result = exportPack(path, m_store, false);
-    QVERIFY(!result.published);
-    QCOMPARE(result.code, 2);
-    QCOMPARE(result.message, packRefusal);
-    QCOMPARE(contents(path), foreignContent);
-}
-
-void FeaturesPackPublishTest::exportRefusesExistingSymlink()
-{
-    const QString directory = freshDirectory(QStringLiteral("symlink"));
-    const QString path = QDir(directory).filePath(QStringLiteral("scalars.ndjson"));
-    const QString target = QDir(directory).filePath(QStringLiteral("target.ndjson"));
-    writeFile(target, foreignContent);
-    QVERIFY(makeSymlink(target, path));
-    const ExportResult result = exportPack(path, m_store, false);
-    QVERIFY(!result.published);
-    QCOMPARE(result.code, 2);
-    QCOMPARE(result.message, packRefusal);
-    QVERIFY(QFileInfo(path).isSymLink());
-    QCOMPARE(contents(target), foreignContent);
-}
-
-void FeaturesPackPublishTest::exportRefusesDestinationAppearingBeforePublication()
-{
-    const QString directory = freshDirectory(QStringLiteral("late-file"));
-    const QString path = QDir(directory).filePath(QStringLiteral("scalars.ndjson"));
-    SeamReset reset;
-    FilePublish::setBeforePublishHookForTesting([path] { writeFile(path, foreignContent); });
-    const ExportResult result = exportPack(path, m_store, false);
-    QVERIFY(!result.published);
-    QCOMPARE(result.code, 2);
-    QCOMPARE(result.message, packRefusal);
-    QCOMPARE(contents(path), foreignContent);
-    QCOMPARE(entries(directory), QStringList{QStringLiteral("scalars.ndjson")});
-}
-
-void FeaturesPackPublishTest::exportRefusesSymlinkAppearingBeforePublication()
-{
-    const QString directory = freshDirectory(QStringLiteral("late-symlink"));
-    const QString path = QDir(directory).filePath(QStringLiteral("scalars.ndjson"));
-    const QString target = QDir(directory).filePath(QStringLiteral("target.ndjson"));
-    writeFile(target, foreignContent);
-    SeamReset reset;
-    FilePublish::setBeforePublishHookForTesting([path, target] { QVERIFY(makeSymlink(target, path)); });
-    const ExportResult result = exportPack(path, m_store, false);
-    QVERIFY(!result.published);
-    QCOMPARE(result.code, 2);
-    QCOMPARE(result.message, packRefusal);
-    QVERIFY(QFileInfo(path).isSymLink());
-    QCOMPARE(contents(target), foreignContent);
-    QCOMPARE(entries(directory), (QStringList{QStringLiteral("scalars.ndjson"), QStringLiteral("target.ndjson")}));
-}
-
-void FeaturesPackPublishTest::exportRefusesDestinationWithoutHardLinks()
-{
-    const QString directory = freshDirectory(QStringLiteral("late-fallback"));
-    const QString path = QDir(directory).filePath(QStringLiteral("scalars.ndjson"));
-    SeamReset reset;
-    FilePublish::setLinkFunctionForTesting(linkWithoutHardLinks);
-    FilePublish::setBeforePublishHookForTesting([path] { writeFile(path, foreignContent); });
-    const ExportResult result = exportPack(path, m_store, false);
-    QVERIFY(!result.published);
-    QCOMPARE(result.code, 2);
-    QCOMPARE(result.message, packRefusal);
-    QCOMPARE(contents(path), foreignContent);
-    QCOMPARE(entries(directory), QStringList{QStringLiteral("scalars.ndjson")});
-}
-
-void FeaturesPackPublishTest::exportReplaceIsExplicitAfterDestinationAppeared()
-{
-    const QString referenceDirectory = freshDirectory(QStringLiteral("reference-export"));
-    const QString referencePath = QDir(referenceDirectory).filePath(QStringLiteral("scalars.ndjson"));
-    QVERIFY(exportPack(referencePath, m_store, false).published);
-
-    const QString directory = freshDirectory(QStringLiteral("late-replace"));
-    const QString path = QDir(directory).filePath(QStringLiteral("scalars.ndjson"));
-    SeamReset reset;
-    FilePublish::setBeforePublishHookForTesting([path] { writeFile(path, foreignContent); });
-    const ExportResult result = exportPack(path, m_store, true);
-    QVERIFY2(result.published, qPrintable(result.message));
-    QCOMPARE(contents(path), contents(referencePath));
-    QCOMPARE(entries(directory), QStringList{QStringLiteral("scalars.ndjson")});
-}
-
-QTEST_MAIN(FeaturesPackPublishTest)
-#include "test_features_pack_publish.moc"
+NT_MAIN(FeaturesPackPublishTest)

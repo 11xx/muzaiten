@@ -1,21 +1,10 @@
+#include "NativeTest.h"
 #include "scanner/TagRating.h"
-
-#include <QTest>
 
 #include <taglib/tstring.h>
 #include <taglib/tstringlist.h>
 
-class TagRatingTest final : public QObject {
-    Q_OBJECT
-
-private slots:
-    void ratingReadsAsInteger();
-    void ratingNormalizesToNearestTen();
-    void fmpsRatingNormalizes();
-    void ratingWinsOverFmpsRating();
-    void invalidRatingFallsBackToFmpsRating();
-    void setMusicBeeRatingWritesRatingProperty();
-};
+#include <string>
 
 namespace {
 
@@ -27,59 +16,70 @@ void putProperty(TagLib::PropertyMap &properties, const char *key, const char *v
 
 } // namespace
 
-void TagRatingTest::ratingReadsAsInteger()
-{
-    TagLib::PropertyMap properties;
-    putProperty(properties, "RATING", "80");
-    const TagRatingReadResult rating = readRating(properties);
-    QCOMPARE(rating.rating0To100, 80);
-    QCOMPARE(rating.source, Rating::Source::MusicBeeCompatible);
-}
+class TagRatingTest final {
+public:
+    NT_SUITE(TagRatingTest)
+        NT_CASE(ratingReadsAsInteger)
+        NT_CASE(ratingNormalizesToNearestTen)
+        NT_CASE(fmpsRatingNormalizes)
+        NT_CASE(ratingWinsOverFmpsRating)
+        NT_CASE(invalidRatingFallsBackToFmpsRating)
+        NT_CASE(setMusicBeeRatingWritesRatingProperty)
+    NT_END_SUITE()
 
-void TagRatingTest::ratingNormalizesToNearestTen()
-{
-    TagLib::PropertyMap properties;
-    putProperty(properties, "RATING", "87");
-    QCOMPARE(readRating(properties).rating0To100, 90);
-}
+    void ratingReadsAsInteger()
+    {
+        TagLib::PropertyMap properties;
+        putProperty(properties, "RATING", "80");
+        const TagRatingReadResult rating = readRating(properties);
+        NT_COMPARE(rating.rating0To100, 80);
+        NT_COMPARE(rating.source, Rating::Source::MusicBeeCompatible);
+    }
 
-void TagRatingTest::fmpsRatingNormalizes()
-{
-    TagLib::PropertyMap properties;
-    putProperty(properties, "FMPS_RATING", "0.75");
-    const TagRatingReadResult rating = readRating(properties);
-    QCOMPARE(rating.rating0To100, 80);
-    QCOMPARE(rating.source, Rating::Source::VorbisRating);
-}
+    void ratingNormalizesToNearestTen()
+    {
+        TagLib::PropertyMap properties;
+        putProperty(properties, "RATING", "87");
+        NT_COMPARE(readRating(properties).rating0To100, 90);
+    }
 
-void TagRatingTest::ratingWinsOverFmpsRating()
-{
-    TagLib::PropertyMap properties;
-    putProperty(properties, "RATING", "60");
-    putProperty(properties, "FMPS_RATING", "0.90");
-    const TagRatingReadResult rating = readRating(properties);
-    QCOMPARE(rating.rating0To100, 60);
-    QCOMPARE(rating.source, Rating::Source::MusicBeeCompatible);
-}
+    void fmpsRatingNormalizes()
+    {
+        TagLib::PropertyMap properties;
+        putProperty(properties, "FMPS_RATING", "0.75");
+        const TagRatingReadResult rating = readRating(properties);
+        NT_COMPARE(rating.rating0To100, 80);
+        NT_COMPARE(rating.source, Rating::Source::VorbisRating);
+    }
 
-void TagRatingTest::invalidRatingFallsBackToFmpsRating()
-{
-    TagLib::PropertyMap properties;
-    putProperty(properties, "RATING", "not-a-rating");
-    putProperty(properties, "FMPS_RATING", "0.90");
-    const TagRatingReadResult rating = readRating(properties);
-    QCOMPARE(rating.rating0To100, 90);
-    QCOMPARE(rating.source, Rating::Source::VorbisRating);
-}
+    void ratingWinsOverFmpsRating()
+    {
+        TagLib::PropertyMap properties;
+        putProperty(properties, "RATING", "60");
+        putProperty(properties, "FMPS_RATING", "0.90");
+        const TagRatingReadResult rating = readRating(properties);
+        NT_COMPARE(rating.rating0To100, 60);
+        NT_COMPARE(rating.source, Rating::Source::MusicBeeCompatible);
+    }
 
-void TagRatingTest::setMusicBeeRatingWritesRatingProperty()
-{
-    TagLib::PropertyMap properties;
-    setMusicBeeRating(properties, 70);
-    const TagLib::StringList values = properties[TagLib::String("RATING", TagLib::String::UTF8)];
-    QVERIFY(!values.isEmpty());
-    QCOMPARE(QString::fromStdString(values.front().to8Bit(true)), QStringLiteral("70"));
-}
+    void invalidRatingFallsBackToFmpsRating()
+    {
+        TagLib::PropertyMap properties;
+        putProperty(properties, "RATING", "not-a-rating");
+        putProperty(properties, "FMPS_RATING", "0.90");
+        const TagRatingReadResult rating = readRating(properties);
+        NT_COMPARE(rating.rating0To100, 90);
+        NT_COMPARE(rating.source, Rating::Source::VorbisRating);
+    }
 
-QTEST_MAIN(TagRatingTest)
-#include "test_tag_rating.moc"
+    void setMusicBeeRatingWritesRatingProperty()
+    {
+        TagLib::PropertyMap properties;
+        setMusicBeeRating(properties, 70);
+        const TagLib::StringList values = properties[TagLib::String("RATING", TagLib::String::UTF8)];
+        NT_VERIFY(!values.isEmpty());
+        NT_COMPARE(values.front().to8Bit(true), std::string("70"));
+    }
+};
+
+NT_MAIN(TagRatingTest)

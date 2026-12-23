@@ -1,23 +1,24 @@
 #include "core/ScanReadWitness.h"
+#include "native/EventLoop.h"
+#include "native/Json.h"
 #include "scanner/FileRatingMirror.h"
 #include "scanner/TagReader.h"
 
-#include <QCoreApplication>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-
 #include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+
 #include <sys/resource.h>
 
 using namespace muzaiten;
 using namespace muzaiten::scanner;
 using Code = FileRatingMirrorFailure::Code;
 using Clock = std::chrono::steady_clock;
-using namespace Qt::StringLiterals;
+using muzaiten::native::Json;
 
 namespace {
 
@@ -26,56 +27,60 @@ void require(bool condition, const char *message)
     if (!condition) throw std::runtime_error(message);
 }
 
-QJsonObject fields(const FileRatingFields &raw)
+Json fields(const FileRatingFields &raw)
 {
-    const auto value = [](const auto &list) {
-        if (!list) return QJsonValue(QJsonValue::Null);
-        QJsonArray arr;
-        for (const auto &item : *list) arr.append(QString::fromStdString(item));
-        return QJsonValue(arr);
+    const auto value = [](const auto &list) -> Json {
+        if (!list) return Json(nullptr);
+        Json arr = Json::array();
+        for (const auto &item : *list) arr.push_back(item);
+        return arr;
     };
-    return {{u"rating"_s, value(raw.rating)}, {u"fmps"_s, value(raw.fmps)}};
+    return Json::object({{"rating", value(raw.rating)}, {"fmps", value(raw.fmps)}});
 }
 
-QJsonObject error(const FileRatingMirrorFailure &failure)
+Json error(const FileRatingMirrorFailure &failure)
 {
-    QString code;
+    std::string code;
     switch (failure.code) {
-    case Code::InvalidEdit: code = u"invalid-edit"_s; break;
-    case Code::StaleSource: code = u"stale-source"_s; break;
-    case Code::UnsupportedLayout: code = u"unsupported"_s; break;
-    case Code::MalformedContainer: code = u"malformed"_s; break;
-    case Code::ResourceLimit: code = u"resource-limit"_s; break;
-    case Code::Io: code = u"io"_s; break;
-    case Code::StageUnavailable: code = u"stage-unavailable"_s; break;
-    case Code::WrongOutput: code = u"wrong-output"_s; break;
-    case Code::RatingMismatch: code = u"rating-mismatch"_s; break;
-    case Code::PreservationMismatch: code = u"preservation-mismatch"_s; break;
+    case Code::InvalidEdit: code = "invalid-edit"; break;
+    case Code::StaleSource: code = "stale-source"; break;
+    case Code::UnsupportedLayout: code = "unsupported"; break;
+    case Code::MalformedContainer: code = "malformed"; break;
+    case Code::ResourceLimit: code = "resource-limit"; break;
+    case Code::Io: code = "io"; break;
+    case Code::StageUnavailable: code = "stage-unavailable"; break;
+    case Code::WrongOutput: code = "wrong-output"; break;
+    case Code::RatingMismatch: code = "rating-mismatch"; break;
+    case Code::PreservationMismatch: code = "preservation-mismatch"; break;
     }
-    auto result = QJsonObject{{u"status"_s, code}};
-    if (failure.realized) result.insert(u"fields"_s, fields(*failure.realized));
+    Json result = Json::object({{"status", code}});
+    if (failure.realized) result["fields"] = fields(*failure.realized);
     return result;
 }
 
-void write(const QJsonObject &result)
+void write(const Json &result)
 {
-    std::cout << QJsonDocument(result).toJson(QJsonDocument::Compact).constData() << '\n';
+    std::cout << muzaiten::native::dumpJson(result, -1) << '\n';
 }
 
-QJsonObject rating(const FileRatingObservation &observed, int legacy)
+Json rating(const FileRatingObservation &observed, int legacy)
 {
-    QString state;
+    std::string state;
     switch (observed.state) {
-    case FileRatingObservation::State::Missing: state = u"missing"_s; break;
-    case FileRatingObservation::State::Exact: state = u"exact"_s; break;
-    case FileRatingObservation::State::Invalid: state = u"invalid"_s; break;
-    case FileRatingObservation::State::Unsupported: state = u"unsupported"_s; break;
-    case FileRatingObservation::State::Ambiguous: state = u"ambiguous"_s; break;
-    case FileRatingObservation::State::Scoped: state = u"stream-scoped"_s; break;
+    case FileRatingObservation::State::Missing: state = "missing"; break;
+    case FileRatingObservation::State::Exact: state = "exact"; break;
+    case FileRatingObservation::State::Invalid: state = "invalid"; break;
+    case FileRatingObservation::State::Unsupported: state = "unsupported"; break;
+    case FileRatingObservation::State::Ambiguous: state = "ambiguous"; break;
+    case FileRatingObservation::State::Scoped: state = "stream-scoped"; break;
     }
-    return {{u"status"_s, state}, {u"stream"_s, observed.stream ? QJsonValue(qint64(*observed.stream)) : QJsonValue(QJsonValue::Null)}, {u"fields"_s, fields(observed.fields)},
-        {u"exact"_s, observed.value ? QJsonValue(*observed.value) : QJsonValue(QJsonValue::Null)},
-        {u"legacy"_s, legacy}};
+    return Json::object({
+        {"status", state},
+        {"stream", observed.stream ? Json(static_cast<std::int64_t>(*observed.stream)) : Json(nullptr)},
+        {"fields", fields(observed.fields)},
+        {"exact", observed.value ? Json(*observed.value) : Json(nullptr)},
+        {"legacy", legacy},
+    });
 }
 
 struct Cost {
@@ -94,13 +99,17 @@ struct Cost {
         }
     }
 
-    QJsonObject since(const Cost &before) const
+    Json since(const Cost &before) const
     {
         rusage usage{};
         require(getrusage(RUSAGE_SELF, &usage) == 0, "Missing caller resources");
-        return {{u"read"_s, read - before.read}, {u"written"_s, wrote - before.wrote},
-            {u"readCalls"_s, readCalls - before.readCalls}, {u"peakKiB"_s, static_cast<qint64>(usage.ru_maxrss)},
-            {u"ms"_s, std::chrono::duration<double, std::milli>(start - before.start).count()}};
+        return Json::object({
+            {"read", static_cast<std::int64_t>(read - before.read)},
+            {"written", static_cast<std::int64_t>(wrote - before.wrote)},
+            {"readCalls", static_cast<std::int64_t>(readCalls - before.readCalls)},
+            {"peakKiB", static_cast<std::int64_t>(usage.ru_maxrss)},
+            {"ms", std::chrono::duration<double, std::milli>(start - before.start).count()},
+        });
     }
 };
 
@@ -108,13 +117,13 @@ int check(int argc, char **argv)
 {
     require(argc >= 3, "Expected observe, prepare, verify or stale");
     const std::string_view mode(argv[1]);
-    const std::string native(argv[2]);
-    const auto witness = scanPathWitness(native);
+    const std::string nativePath(argv[2]);
+    const auto witness = scanPathWitness(nativePath);
     require(witness.has_value(), "Expected a native source file");
     Track track;
     MetadataBlob::FullMetadata archive;
     if (mode == "legacy-archive") {
-        track = TagReader().read(native, &archive);
+        track = TagReader().read(nativePath, &archive);
         require(track.scanError.empty(), "The legacy reader refused the rating fixture");
         const auto archiveBytes = MetadataBlob::encode(archive);
         const auto reopened = MetadataBlob::decodeChecked(archiveBytes.data, archiveBytes.rawSize, 256 * 1024);
@@ -123,16 +132,19 @@ int check(int argc, char **argv)
         return 0;
     }
     const Cost beforeScan;
-    const auto observedWitness = TagReader().readObserved(native, witness->signature, track, archive);
+    const auto observedWitness = TagReader().readObserved(nativePath, witness->signature, track, archive);
     const Cost afterScan;
     if (mode == "probe") {
         if (observedWitness != witness) {
-            write({{u"status"_s, u"refused"_s}, {u"error"_s, QString::fromStdString(track.scanError)},
-                {u"scan"_s, afterScan.since(beforeScan)}});
+            write(Json::object({
+                {"status", "refused"},
+                {"error", track.scanError},
+                {"scan", afterScan.since(beforeScan)},
+            }));
             return 0;
         }
-        auto result = rating(observeFileRating(archive), track.rating0To100);
-        result.insert(u"scan"_s, afterScan.since(beforeScan));
+        Json result = rating(observeFileRating(archive), track.rating0To100);
+        result["scan"] = afterScan.since(beforeScan);
         write(result);
         return 0;
     }
@@ -149,8 +161,8 @@ int check(int argc, char **argv)
     }
     const auto observed = observeFileRating(archive);
     if (mode == "observe") {
-        auto result = rating(observed, track.rating0To100);
-        result.insert(u"scan"_s, afterScan.since(beforeScan));
+        Json result = rating(observed, track.rating0To100);
+        result["scan"] = afterScan.since(beforeScan);
         write(result);
         return 0;
     }
@@ -160,12 +172,12 @@ int check(int argc, char **argv)
     const std::string stage(argv[4]);
     if (mode == "stale") {
         archive.tags["TITLE"] = {"Different selected archive"};
-        const auto stale = captureRatingMirrorSource(native, *witness, archive);
+        const auto stale = captureRatingMirrorSource(nativePath, *witness, archive);
         require(!stale && stale.error().code == Code::StaleSource, "Accepted an incomplete precondition");
         write(error(stale.error()));
         return 0;
     }
-    const auto source = captureRatingMirrorSource(native, *witness, archive);
+    const auto source = captureRatingMirrorSource(nativePath, *witness, archive);
     const Cost afterCapture;
     if (!source) {
         write(error(source.error()));
@@ -175,7 +187,7 @@ int check(int argc, char **argv)
         const auto actual = scanPathWitness(stage);
         require(actual.has_value(), "Expected a named output file");
         const auto result = verifyRatingMirrorOutput(*source, edit, stage, *actual);
-        write(result ? QJsonObject{{u"status"_s, u"verified"_s}} : error(result.error()));
+        write(result ? Json::object({{"status", "verified"}}) : error(result.error()));
         return 0;
     }
     require(mode == "prepare", "Unknown operation");
@@ -190,18 +202,24 @@ int check(int argc, char **argv)
     const Cost afterReuse;
     require(replay && replay->bytes.whole == file.bytes.whole, "Reopened evidence changed");
     const bool staged = result->status == PreparedRatingMirror::Status::VerifiedStage;
-    write({{u"status"_s, staged ? u"staged"_s : u"already-matching"_s},
-        {u"fields"_s, fields(file.fields)}, {u"intended"_s, fields(result->intended)},
-        {u"scan"_s, afterScan.since(beforeScan)}, {u"capture"_s, afterCapture.since(afterScan)},
-        {u"prepare"_s, afterPrepare.since(afterCapture)}, {u"verify"_s, afterReuse.since(afterPrepare)}});
+    write(Json::object({
+        {"status", staged ? "staged" : "already-matching"},
+        {"fields", fields(file.fields)},
+        {"intended", fields(result->intended)},
+        {"scan", afterScan.since(beforeScan)},
+        {"capture", afterCapture.since(afterScan)},
+        {"prepare", afterPrepare.since(afterCapture)},
+        {"verify", afterReuse.since(afterPrepare)},
+    }));
     return 0;
 }
 
-}
+} // namespace
 
 int main(int argc, char **argv)
 {
-    QCoreApplication app(argc, argv);
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     try {
         return check(argc, argv);
     } catch (const std::exception &error) {

@@ -1,38 +1,39 @@
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
 #include "db/Database.h"
 #include "db/SettingsMirror.h"
-#include "TestSqlUtilQt.h"
 #include "extensions/ExtensionSecrets.h"
+#include "native/SqliteDb.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "scrobble/ScrobbleSessions.h"
 
-#include <QDir>
-#include <QFile>
-#include <QTemporaryDir>
-#include <QTest>
-#include <QUuid>
-
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <memory>
 #include <optional>
-#include <sys/stat.h>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 
-using namespace Qt::StringLiterals;
+#include <sys/stat.h>
 
 namespace {
 
 using Backend = ExtensionSecretBackend;
 using Result = ScrobbleSessions::Result;
+namespace native = muzaiten::native;
 
 // Holds a SQLite write transaction on `path` until `holdMs` elapses, signaling
 // `locked` once BEGIN IMMEDIATE has acquired the write lock.
-std::jthread holdWriteLock(const QString &path, int holdMs, std::atomic_bool &locked, std::atomic_bool &ok)
+std::jthread holdWriteLock(const std::filesystem::path &path, int holdMs, std::atomic_bool &locked, std::atomic_bool &ok)
 {
     return std::jthread([path, holdMs, &locked, &ok] {
         bool acquired = false;
-        muzaiten::native::SqliteOpenOptions opts;
+        native::SqliteOpenOptions opts;
         opts.busyTimeoutMs = 5000;
-        if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
+        if (auto db = native::SqliteDb::open(path, opts)) {
             if (db->exec("BEGIN IMMEDIATE")
                 && db->exec("INSERT INTO app_settings(key, value, updated_at) "
                             "VALUES('lock.probe', '1', datetime('now')) "
@@ -48,46 +49,46 @@ std::jthread holdWriteLock(const QString &path, int holdMs, std::atomic_bool &lo
     });
 }
 
-QString persistedBackend(const QString &path, const std::string &id)
+std::string persistedBackend(const std::filesystem::path &path, const std::string &id)
 {
-    QString backend;
-    muzaiten::native::SqliteOpenOptions opts;
+    std::string backend;
+    native::SqliteOpenOptions opts;
     opts.readOnly = true;
     opts.createIfMissing = false;
     opts.walMode = false;
     opts.busyTimeoutMs = 5000;
-    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
+    if (auto db = native::SqliteDb::open(path, opts)) {
         if (auto query = db->prepare("SELECT backend FROM scrobbler_session_routes WHERE id = ?")) {
-            query->bind(1, id);
-            if (auto r = query->step(); r && *r) backend = QString::fromStdString(SqlUtil::columnString(*query, 0));
+            (void)query->bind(1, id);
+            if (auto r = query->step(); r && *r) backend = query->columnText(0);
         }
     }
     return backend;
 }
 
-bool execSqlOn(const QString &dbPath, const QString &sql)
+bool execSqlOn(const std::filesystem::path &dbPath, std::string_view sql)
 {
-    auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
-    return db.has_value() && db->exec(SqlUtil::toUtf8(sql)).has_value();
+    auto db = native::SqliteDb::open(dbPath);
+    return db.has_value() && db->exec(sql).has_value();
 }
 
-int tableCountOn(const QString &dbPath, const QString &table)
+int tableCountOn(const std::filesystem::path &dbPath, std::string_view table)
 {
     int count = -1;
-    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath))) {
-        if (auto q = db->prepare(SqlUtil::toUtf8(u"SELECT COUNT(*) FROM "_s + table))) {
+    if (auto db = native::SqliteDb::open(dbPath)) {
+        if (auto q = db->prepare("SELECT COUNT(*) FROM " + std::string(table))) {
             if (auto r = q->step(); r && *r) count = q->columnInt(0);
         }
     }
     return count;
 }
 
-std::optional<std::string> sqlLegacyValueOn(const QString &dbPath, const std::string &key)
+std::optional<std::string> sqlLegacyValueOn(const std::filesystem::path &dbPath, const std::string &key)
 {
     std::optional<std::string> found;
-    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath))) {
+    if (auto db = native::SqliteDb::open(dbPath)) {
         if (auto q = db->prepare("SELECT value FROM app_settings WHERE key = ?")) {
-            q->bind(1, key);
+            (void)q->bind(1, key);
             if (auto r = q->step(); r && *r) found = q->columnText(0);
         }
     }
@@ -96,25 +97,39 @@ std::optional<std::string> sqlLegacyValueOn(const QString &dbPath, const std::st
 
 } // namespace
 
-class ScrobbleSessionsTest final : public QObject {
-    Q_OBJECT
+class ScrobbleSessionsTest final {
+public:
+    NT_SUITE(ScrobbleSessionsTest)
+        NT_CASE(openWaitsForConcurrentWriteLock)
+        NT_CASE(publishWaitsForConcurrentWriteLock)
+        NT_CASE(emptyPathStaysUnavailable)
+        NT_CASE(disconnectTimeoutPreservesSurvivingRouteAndCredential)
+        NT_CASE(disconnectRecoversAcrossInterruptedTransitions)
+        NT_CASE(ordinaryDisconnectRecoveryRemovesAndFlushesLegacySetting)
+        NT_CASE(bridgedDisconnectRecoveryPreservesRetainedLegacySetting)
+        NT_CASE(legacyThreeColumnPendingDisconnectUpgradeInfersAuthority)
+        NT_CASE(environmentOnlyStatusReflectsAuthorityAndSuppression)
+        NT_CASE(publishedDisconnectedPendingRowHonorsExplicitClearLegacyFlag)
+        NT_CASE(storeBeforeFirstReadReconcilesIndeterminatePendingDisconnect)
+        NT_CASE(storeAndReadRefuseToRetireLegacyCleanupWhenDeleteTriggerIgnores)
+        NT_CASE(routeAndDisconnectWriteVerificationRejectsRaiseIgnoreTriggers)
+    NT_END_SUITE()
 
-private slots:
     void openWaitsForConcurrentWriteLock()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString dbPath = dir.filePath(u"library.sqlite"_s);
-        const std::string dbPathStd = dbPath.toStdString();
-        Database db(("sessions-open-test-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString()));
-        QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
-        ExtensionSecrets secrets({dir.path().toStdString()}, dir.filePath(u"state"_s).toStdString(), Backend::SessionMemory);
+        nt::TempDir dir("scrobble-sessions-open-");
+        NT_VERIFY(dir.isValid());
+        const auto dbPath = dir.filePath("library.sqlite");
+        const std::string dbPathStd = dbPath.string();
+        Database db("sessions-open-test-" + nt::randomUuid());
+        NT_VERIFY2(db.open(dbPathStd), db.lastError());
+        ExtensionSecrets secrets({dir.pathString()}, dir.filePathString("state"), Backend::SessionMemory);
 
         std::atomic_bool locked{false};
         std::atomic_bool lockOk{false};
         auto holder = holdWriteLock(dbPath, 200, locked, lockOk);
-        QTRY_VERIFY(locked.load());
-        QVERIFY(lockOk.load());
+        NT_TRY_VERIFY(locked.load());
+        NT_VERIFY(lockOk.load());
 
         // ScrobbleSessions creates scrobbler_session_routes on first open; it
         // must wait through the brief concurrent write lock instead of failing
@@ -123,139 +138,139 @@ private slots:
         holder.join();
 
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
-        QCOMPARE(sessions.status(id).result, Result::Missing);
+        NT_COMPARE(sessions.status(id).result, Result::Missing);
 
         const auto stored = std::make_shared<std::optional<Result>>();
         sessions.store(id, Backend::SessionMemory, ScrobbleSessions::secret("synthetic-token"),
                        [stored](Result r) { *stored = r; });
-        QTRY_VERIFY(stored->has_value());
-        QCOMPARE(**stored, Result::Ok);
-        QCOMPARE(persistedBackend(dbPath, id), u"session-memory"_s);
+        NT_TRY_VERIFY(stored->has_value());
+        NT_COMPARE(**stored, Result::Ok);
+        NT_COMPARE(persistedBackend(dbPath, id), std::string("session-memory"));
     }
 
     void publishWaitsForConcurrentWriteLock()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString dbPath = dir.filePath(u"library.sqlite"_s);
-        const std::string dbPathStd = dbPath.toStdString();
-        Database db("sessions-publish-test-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-        QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
-        ExtensionSecrets secrets({dir.path().toStdString()}, dir.filePath(u"state"_s).toStdString(), Backend::SessionMemory);
+        nt::TempDir dir("scrobble-sessions-publish-");
+        NT_VERIFY(dir.isValid());
+        const auto dbPath = dir.filePath("library.sqlite");
+        const std::string dbPathStd = dbPath.string();
+        Database db("sessions-publish-test-" + nt::randomUuid());
+        NT_VERIFY2(db.open(dbPathStd), db.lastError());
+        ExtensionSecrets secrets({dir.pathString()}, dir.filePathString("state"), Backend::SessionMemory);
         ScrobbleSessions sessions(db, secrets, dbPathStd);
 
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
-        QCOMPARE(sessions.status(id).result, Result::Missing);
+        NT_COMPARE(sessions.status(id).result, Result::Missing);
 
         {
             std::atomic_bool locked{false};
             std::atomic_bool lockOk{false};
             auto holder = holdWriteLock(dbPath, 200, locked, lockOk);
-            QTRY_VERIFY(locked.load());
-            QVERIFY(lockOk.load());
+            NT_TRY_VERIFY(locked.load());
+            NT_VERIFY(lockOk.load());
 
             const auto stored = std::make_shared<std::optional<Result>>();
             sessions.store(id, Backend::SessionMemory, ScrobbleSessions::secret("synthetic-token-1"),
                            [stored](Result r) { *stored = r; });
-            QTRY_VERIFY(stored->has_value());
+            NT_TRY_VERIFY(stored->has_value());
             holder.join();
-            QCOMPARE(**stored, Result::Ok);
-            QCOMPARE(persistedBackend(dbPath, id), u"session-memory"_s);
+            NT_COMPARE(**stored, Result::Ok);
+            NT_COMPARE(persistedBackend(dbPath, id), std::string("session-memory"));
         }
 
         {
             std::atomic_bool locked{false};
             std::atomic_bool lockOk{false};
             auto holder = holdWriteLock(dbPath, 200, locked, lockOk);
-            QTRY_VERIFY(locked.load());
-            QVERIFY(lockOk.load());
+            NT_TRY_VERIFY(locked.load());
+            NT_VERIFY(lockOk.load());
 
             const auto disconnected = std::make_shared<std::optional<Result>>();
             sessions.disconnect(id, [disconnected](Result r) { *disconnected = r; });
-            QTRY_VERIFY(disconnected->has_value());
+            NT_TRY_VERIFY(disconnected->has_value());
             holder.join();
-            QCOMPARE(**disconnected, Result::Ok);
-            QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
+            NT_COMPARE(**disconnected, Result::Ok);
+            NT_COMPARE(persistedBackend(dbPath, id), std::string("disconnected"));
         }
     }
 
     void emptyPathStaysUnavailable()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        Database db("sessions-empty-path-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-        QVERIFY2(db.open(dir.filePath(u"library.sqlite"_s).toStdString()), db.lastError().c_str());
-        ExtensionSecrets secrets({dir.path().toStdString()}, dir.filePath(u"state"_s).toStdString(), Backend::SessionMemory);
+        nt::TempDir dir("scrobble-sessions-empty-");
+        NT_VERIFY(dir.isValid());
+        Database db("sessions-empty-path-" + nt::randomUuid());
+        NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError());
+        ExtensionSecrets secrets({dir.pathString()}, dir.filePathString("state"), Backend::SessionMemory);
         ScrobbleSessions sessions(db, secrets, std::string());
 
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
-        QCOMPARE(sessions.status(id).result, Result::Unavailable);
+        NT_COMPARE(sessions.status(id).result, Result::Unavailable);
     }
 
     void disconnectTimeoutPreservesSurvivingRouteAndCredential()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString dbPath = dir.filePath(u"library.sqlite"_s);
-        const std::string dbPathStd = dbPath.toStdString();
-        Database db("sessions-timeout-test-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-        QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
-        ExtensionSecrets secrets({dir.path().toStdString()}, dir.filePath(u"state"_s).toStdString(), Backend::SessionMemory);
+        nt::TempDir dir("scrobble-sessions-timeout-");
+        NT_VERIFY(dir.isValid());
+        const auto dbPath = dir.filePath("library.sqlite");
+        const std::string dbPathStd = dbPath.string();
+        Database db("sessions-timeout-test-" + nt::randomUuid());
+        NT_VERIFY2(db.open(dbPathStd), db.lastError());
+        ExtensionSecrets secrets({dir.pathString()}, dir.filePathString("state"), Backend::SessionMemory);
         ScrobbleSessions sessions(db, secrets, dbPathStd);
 
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
         const auto stored = std::make_shared<std::optional<Result>>();
         sessions.store(id, Backend::SessionMemory, ScrobbleSessions::secret("surviving-session-token"),
                        [stored](Result r) { *stored = r; });
-        QTRY_VERIFY(stored->has_value());
-        QCOMPARE(**stored, Result::Ok);
+        NT_TRY_VERIFY(stored->has_value());
+        NT_COMPARE(**stored, Result::Ok);
 
         const auto readBefore = std::make_shared<std::optional<std::pair<Result, std::string>>>();
         sessions.read(id, [readBefore](Result r, std::string_view bytes) {
             *readBefore = {r, std::string(bytes)};
         });
-        QTRY_VERIFY(readBefore->has_value());
-        QCOMPARE((*readBefore)->first, Result::Ok);
-        QCOMPARE((*readBefore)->second, std::string("surviving-session-token"));
+        NT_TRY_VERIFY(readBefore->has_value());
+        NT_COMPARE((*readBefore)->first, Result::Ok);
+        NT_COMPARE((*readBefore)->second, std::string("surviving-session-token"));
 
         // Hold BEGIN IMMEDIATE past the 5000 ms busy timeout so disconnect
         // aborts during Phase 1 before touching the secret backend.
         std::atomic_bool locked{false};
         std::atomic_bool lockOk{false};
         auto holder = holdWriteLock(dbPath, 5500, locked, lockOk);
-        QTRY_VERIFY(locked.load());
-        QVERIFY(lockOk.load());
+        NT_TRY_VERIFY(locked.load());
+        NT_VERIFY(lockOk.load());
 
         const auto disconnected = std::make_shared<std::optional<Result>>();
         sessions.disconnect(id, [disconnected](Result r) { *disconnected = r; });
-        QTRY_VERIFY_WITH_TIMEOUT(disconnected->has_value(), 10000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(disconnected->has_value(), 10000);
         holder.join();
-        QCOMPARE(**disconnected, Result::Unavailable);
+        NT_COMPARE(**disconnected, Result::Unavailable);
 
         // Surviving route and secret must both stay intact and readable.
-        QCOMPARE(persistedBackend(dbPath, id), u"session-memory"_s);
+        NT_COMPARE(persistedBackend(dbPath, id), std::string("session-memory"));
         const auto readAfter = std::make_shared<std::optional<std::pair<Result, std::string>>>();
         sessions.read(id, [readAfter](Result r, std::string_view bytes) {
             *readAfter = {r, std::string(bytes)};
         });
-        QTRY_VERIFY(readAfter->has_value());
-        QCOMPARE((*readAfter)->first, Result::Ok);
-        QCOMPARE((*readAfter)->second, std::string("surviving-session-token"));
+        NT_TRY_VERIFY(readAfter->has_value());
+        NT_COMPARE((*readAfter)->first, Result::Ok);
+        NT_COMPARE((*readAfter)->second, std::string("surviving-session-token"));
     }
 
     void disconnectRecoversAcrossInterruptedTransitions()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString dbPath = dir.filePath(u"library.sqlite"_s);
-        const std::string dbPathStd = dbPath.toStdString();
-        Database db("sessions-recover-test-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-        QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
-        ExtensionSecrets secrets({dir.path().toStdString()}, dir.filePath(u"state"_s).toStdString(), Backend::SessionMemory);
+        nt::TempDir dir("scrobble-sessions-recover-");
+        NT_VERIFY(dir.isValid());
+        const auto dbPath = dir.filePath("library.sqlite");
+        const std::string dbPathStd = dbPath.string();
+        Database db("sessions-recover-test-" + nt::randomUuid());
+        NT_VERIFY2(db.open(dbPathStd), db.lastError());
+        ExtensionSecrets secrets({dir.pathString()}, dir.filePathString("state"), Backend::SessionMemory);
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
 
         auto pendingDisconnectCount = [&] {
-            return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s);
+            return tableCountOn(dbPath, "scrobbler_session_disconnects");
         };
 
         // 1. Backend delete succeeds, then final route publication fails.
@@ -264,19 +279,19 @@ private slots:
             const auto stored = std::make_shared<std::optional<Result>>();
             sessions.store(id, Backend::SessionMemory, ScrobbleSessions::secret("token-phase3-fail"),
                            [stored](Result r) { *stored = r; });
-            QTRY_VERIFY(stored->has_value());
-            QCOMPARE(**stored, Result::Ok);
+            NT_TRY_VERIFY(stored->has_value());
+            NT_COMPARE(**stored, Result::Ok);
 
-            QVERIFY(execSqlOn(dbPath, u"CREATE TRIGGER reject_route_update BEFORE UPDATE ON scrobbler_session_routes "
-                                      "BEGIN SELECT RAISE(ABORT, 'blocked'); END"_s));
+            NT_VERIFY(execSqlOn(dbPath, "CREATE TRIGGER reject_route_update BEFORE UPDATE ON scrobbler_session_routes "
+                                        "BEGIN SELECT RAISE(ABORT, 'blocked'); END"));
 
             const auto disconnected = std::make_shared<std::optional<Result>>();
             sessions.disconnect(id, [disconnected](Result r) { *disconnected = r; });
-            QTRY_VERIFY(disconnected->has_value());
-            QCOMPARE(**disconnected, Result::Unavailable);
-            QCOMPARE(pendingDisconnectCount(), 1);
+            NT_TRY_VERIFY(disconnected->has_value());
+            NT_COMPARE(**disconnected, Result::Unavailable);
+            NT_COMPARE(pendingDisconnectCount(), 1);
 
-            QVERIFY(execSqlOn(dbPath, u"DROP TRIGGER reject_route_update"_s));
+            NT_VERIFY(execSqlOn(dbPath, "DROP TRIGGER reject_route_update"));
         }
 
         // Reopening reconciles the pending disconnect against the missing secret
@@ -285,10 +300,10 @@ private slots:
             ScrobbleSessions reopened(db, secrets, dbPathStd);
             const auto readReconciled = std::make_shared<std::optional<Result>>();
             reopened.read(id, [readReconciled](Result r, std::string_view) { *readReconciled = r; });
-            QTRY_VERIFY(readReconciled->has_value());
-            QCOMPARE(**readReconciled, Result::Missing);
-            QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
-            QCOMPARE(pendingDisconnectCount(), 0);
+            NT_TRY_VERIFY(readReconciled->has_value());
+            NT_COMPARE(**readReconciled, Result::Missing);
+            NT_COMPARE(persistedBackend(dbPath, id), std::string("disconnected"));
+            NT_COMPARE(pendingDisconnectCount(), 0);
         }
 
         // 2. Crash after recording intent, before backend delete ran: the secret
@@ -298,16 +313,16 @@ private slots:
             const auto stored = std::make_shared<std::optional<Result>>();
             sessions.store(id, Backend::SessionMemory, ScrobbleSessions::secret("token-pre-delete-crash"),
                            [stored](Result r) { *stored = r; });
-            QTRY_VERIFY(stored->has_value());
-            QCOMPARE(**stored, Result::Ok);
+            NT_TRY_VERIFY(stored->has_value());
+            NT_COMPARE(**stored, Result::Ok);
 
-            auto sdb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
-            QVERIFY(sdb.has_value());
+            auto sdb = native::SqliteDb::open(dbPath);
+            NT_VERIFY(sdb.has_value());
             auto q = sdb->prepare("INSERT INTO scrobbler_session_disconnects(id, backend, slot) "
                                   "SELECT id, backend, slot FROM scrobbler_session_routes WHERE id = ?");
-            QVERIFY(q.has_value());
-            q->bind(1, id);
-            QVERIFY(q->exec().has_value());
+            NT_VERIFY(q.has_value());
+            (void)q->bind(1, id);
+            NT_VERIFY(q->exec().has_value());
         }
         {
             ScrobbleSessions reopened(db, secrets, dbPathStd);
@@ -315,156 +330,156 @@ private slots:
             reopened.read(id, [readRecovered](Result r, std::string_view bytes) {
                 *readRecovered = {r, std::string(bytes)};
             });
-            QTRY_VERIFY(readRecovered->has_value());
-            QCOMPARE((*readRecovered)->first, Result::Ok);
-            QCOMPARE((*readRecovered)->second, std::string("token-pre-delete-crash"));
-            QCOMPARE(persistedBackend(dbPath, id), u"session-memory"_s);
-            QCOMPARE(pendingDisconnectCount(), 0);
+            NT_TRY_VERIFY(readRecovered->has_value());
+            NT_COMPARE((*readRecovered)->first, Result::Ok);
+            NT_COMPARE((*readRecovered)->second, std::string("token-pre-delete-crash"));
+            NT_COMPARE(persistedBackend(dbPath, id), std::string("session-memory"));
+            NT_COMPARE(pendingDisconnectCount(), 0);
         }
     }
 
     void ordinaryDisconnectRecoveryRemovesAndFlushesLegacySetting()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString dbPath = dir.filePath(u"library.sqlite"_s);
-        const std::string dbPathStd = dbPath.toStdString();
-        const QString stateDir = dir.filePath(u"state"_s);
-        QVERIFY(QDir().mkpath(stateDir));
-        QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+        nt::TempDir dir("scrobble-sessions-ord-");
+        NT_VERIFY(dir.isValid());
+        const auto dbPath = dir.filePath("library.sqlite");
+        const std::string dbPathStd = dbPath.string();
+        const auto stateDir = dir.filePath("state");
+        NT_VERIFY(dir.mkpath("state"));
+        NT_COMPARE(::chmod(stateDir.c_str(), 0700), 0);
 
-        Database db("sessions-ordinary-recover-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-        QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
+        Database db("sessions-ordinary-recover-" + nt::randomUuid());
+        NT_VERIFY2(db.open(dbPathStd), db.lastError());
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
         const std::string key = ScrobbleSessions::legacyKey(id);
-        QVERIFY(db.setSetting(key, "ordinary-legacy-secret-token"));
+        NT_VERIFY(db.setSetting(key, "ordinary-legacy-secret-token"));
         {
             const auto flushed = std::make_shared<std::optional<bool>>();
             db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
-            QTRY_VERIFY(flushed->has_value() && **flushed);
+            NT_TRY_VERIFY(flushed->has_value() && **flushed);
         }
 
         const auto sqlLegacyValue = [&]() { return sqlLegacyValueOn(dbPath, key); };
-        const auto pendingCount = [&]() { return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s); };
-        const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
+        const auto pendingCount = [&]() { return tableCountOn(dbPath, "scrobbler_session_disconnects"); };
+        const auto execSql = [&](std::string_view sql) { return execSqlOn(dbPath, sql); };
 
-        ExtensionSecrets secrets({dir.path().toStdString()}, stateDir.toStdString(), Backend::Passphrase);
+        ExtensionSecrets secrets({dir.pathString()}, stateDir.string(), Backend::Passphrase);
         secrets.openVault(true, ExtensionSecrets::passphrase("ordinary-test-passphrase"));
-        QTRY_VERIFY(secrets.vaultState().unlocked);
+        NT_TRY_VERIFY(secrets.vaultState().unlocked);
 
         {
             ScrobbleSessions sessions(db, secrets, dbPathStd);
             const auto adopted = std::make_shared<std::optional<Result>>();
             sessions.adopt(id, Backend::Passphrase, [adopted](Result r) { *adopted = r; });
-            QTRY_VERIFY(adopted->has_value());
-            QCOMPARE(**adopted, Result::Ok);
+            NT_TRY_VERIFY(adopted->has_value());
+            NT_COMPARE(**adopted, Result::Ok);
 
-            QVERIFY(execSql(u"CREATE TRIGGER reject_ord_route_update BEFORE UPDATE ON scrobbler_session_routes "
-                            "BEGIN SELECT RAISE(ABORT, 'route update blocked'); END"_s));
+            NT_VERIFY(execSql("CREATE TRIGGER reject_ord_route_update BEFORE UPDATE ON scrobbler_session_routes "
+                              "BEGIN SELECT RAISE(ABORT, 'route update blocked'); END"));
             const auto disconnected = std::make_shared<std::optional<Result>>();
             sessions.disconnect(id, [disconnected](Result r) { *disconnected = r; });
-            QTRY_VERIFY(disconnected->has_value());
-            QCOMPARE(**disconnected, Result::Unavailable);
-            QCOMPARE(pendingCount(), 1);
-            QCOMPARE(sqlLegacyValue(), std::optional<std::string>("ordinary-legacy-secret-token"));
-            QVERIFY(execSql(u"DROP TRIGGER reject_ord_route_update"_s));
+            NT_TRY_VERIFY(disconnected->has_value());
+            NT_COMPARE(**disconnected, Result::Unavailable);
+            NT_COMPARE(pendingCount(), 1);
+            NT_COMPARE(sqlLegacyValue(), std::optional<std::string>("ordinary-legacy-secret-token"));
+            NT_VERIFY(execSql("DROP TRIGGER reject_ord_route_update"));
         }
 
         // Block app_settings deletion temporarily to verify the pending intent
         // stays alive until the writable legacy row is actually removed and flushed.
-        QVERIFY(execSql(u"CREATE TRIGGER reject_ord_legacy_delete BEFORE DELETE ON app_settings "
-                        "BEGIN SELECT RAISE(ABORT, 'legacy delete blocked'); END"_s));
+        NT_VERIFY(execSql("CREATE TRIGGER reject_ord_legacy_delete BEFORE DELETE ON app_settings "
+                          "BEGIN SELECT RAISE(ABORT, 'legacy delete blocked'); END"));
         {
             ScrobbleSessions reopened(db, secrets, dbPathStd);
             const auto failedRecover = std::make_shared<std::optional<Result>>();
             reopened.read(id, [failedRecover](Result r, std::string_view) { *failedRecover = r; });
-            QTRY_VERIFY(failedRecover->has_value());
-            QCOMPARE(**failedRecover, Result::Unavailable);
-            QCOMPARE(pendingCount(), 1);
-            QCOMPARE(sqlLegacyValue(), std::optional<std::string>("ordinary-legacy-secret-token"));
+            NT_TRY_VERIFY(failedRecover->has_value());
+            NT_COMPARE(**failedRecover, Result::Unavailable);
+            NT_COMPARE(pendingCount(), 1);
+            NT_COMPARE(sqlLegacyValue(), std::optional<std::string>("ordinary-legacy-secret-token"));
 
-            QVERIFY(execSql(u"DROP TRIGGER reject_ord_legacy_delete"_s));
+            NT_VERIFY(execSql("DROP TRIGGER reject_ord_legacy_delete"));
 
             const auto recovered = std::make_shared<std::optional<Result>>();
             reopened.read(id, [recovered](Result r, std::string_view) { *recovered = r; });
-            QTRY_VERIFY(recovered->has_value());
-            QCOMPARE(**recovered, Result::Missing);
-            QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
-            QCOMPARE(pendingCount(), 0);
-            QVERIFY(!sqlLegacyValue().has_value());
+            NT_TRY_VERIFY(recovered->has_value());
+            NT_COMPARE(**recovered, Result::Missing);
+            NT_COMPARE(persistedBackend(dbPath, id), std::string("disconnected"));
+            NT_COMPARE(pendingCount(), 0);
+            NT_VERIFY(!sqlLegacyValue().has_value());
 
             const auto view = reopened.status(id);
-            QVERIFY(!view.backend.has_value());
-            QVERIFY(!view.legacy);
-            QVERIFY(!view.legacyActive);
-            QVERIFY(!view.legacyRetained);
+            NT_VERIFY(!view.backend.has_value());
+            NT_VERIFY(!view.legacy);
+            NT_VERIFY(!view.legacyActive);
+            NT_VERIFY(!view.legacyRetained);
         }
     }
 
     void bridgedDisconnectRecoveryPreservesRetainedLegacySetting()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString dbPath = dir.filePath(u"library.sqlite"_s);
-        const std::string dbPathStd = dbPath.toStdString();
-        const QString stateDir = dir.filePath(u"state"_s);
-        QVERIFY(QDir().mkpath(stateDir));
-        QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+        nt::TempDir dir("scrobble-sessions-bridged-");
+        NT_VERIFY(dir.isValid());
+        const auto dbPath = dir.filePath("library.sqlite");
+        const std::string dbPathStd = dbPath.string();
+        const auto stateDir = dir.filePath("state");
+        NT_VERIFY(dir.mkpath("state"));
+        NT_COMPARE(::chmod(stateDir.c_str(), 0700), 0);
 
-        Database db("sessions-bridged-recover-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-        QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
+        Database db("sessions-bridged-recover-" + nt::randomUuid());
+        NT_VERIFY2(db.open(dbPathStd), db.lastError());
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
         const std::string key = ScrobbleSessions::legacyKey(id);
-        QVERIFY(db.setSetting(key, "retained-source-token"));
+        NT_VERIFY(db.setSetting(key, "retained-source-token"));
         {
             const auto flushed = std::make_shared<std::optional<bool>>();
             db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
-            QTRY_VERIFY(flushed->has_value() && **flushed);
+            NT_TRY_VERIFY(flushed->has_value() && **flushed);
         }
 
         const auto retainedReader = [key](const std::string &k) {
             return k == key ? std::string("retained-source-token") : std::string();
         };
-        const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
+        const auto execSql = [&](std::string_view sql) { return execSqlOn(dbPath, sql); };
 
-        ExtensionSecrets secrets({dir.path().toStdString()}, stateDir.toStdString(), Backend::Passphrase);
+        ExtensionSecrets secrets({dir.pathString()}, stateDir.string(), Backend::Passphrase);
         secrets.openVault(true, ExtensionSecrets::passphrase("bridged-test-passphrase"));
-        QTRY_VERIFY(secrets.vaultState().unlocked);
+        NT_TRY_VERIFY(secrets.vaultState().unlocked);
 
         {
             ScrobbleSessions sessions(db, secrets, dbPathStd, retainedReader);
             const auto adopted = std::make_shared<std::optional<Result>>();
             sessions.adopt(id, Backend::Passphrase, [adopted](Result r) { *adopted = r; });
-            QTRY_VERIFY(adopted->has_value());
-            QCOMPARE(**adopted, Result::Ok);
+            NT_TRY_VERIFY(adopted->has_value());
+            NT_COMPARE(**adopted, Result::Ok);
 
-            QVERIFY(execSql(u"CREATE TRIGGER reject_br_route_update BEFORE UPDATE ON scrobbler_session_routes "
-                            "BEGIN SELECT RAISE(ABORT, 'route update blocked'); END"_s));
+            NT_VERIFY(execSql("CREATE TRIGGER reject_br_route_update BEFORE UPDATE ON scrobbler_session_routes "
+                              "BEGIN SELECT RAISE(ABORT, 'route update blocked'); END"));
             const auto disconnected = std::make_shared<std::optional<Result>>();
             sessions.disconnect(id, [disconnected](Result r) { *disconnected = r; });
-            QTRY_VERIFY(disconnected->has_value());
-            QCOMPARE(**disconnected, Result::Unavailable);
-            QVERIFY(execSql(u"DROP TRIGGER reject_br_route_update"_s));
+            NT_TRY_VERIFY(disconnected->has_value());
+            NT_COMPARE(**disconnected, Result::Unavailable);
+            NT_VERIFY(execSql("DROP TRIGGER reject_br_route_update"));
         }
 
         {
             ScrobbleSessions reopened(db, secrets, dbPathStd, retainedReader);
             const auto recovered = std::make_shared<std::optional<Result>>();
             reopened.read(id, [recovered](Result r, std::string_view) { *recovered = r; });
-            QTRY_VERIFY(recovered->has_value());
-            QCOMPARE(**recovered, Result::Missing);
-            QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
+            NT_TRY_VERIFY(recovered->has_value());
+            NT_COMPARE(**recovered, Result::Missing);
+            NT_COMPARE(persistedBackend(dbPath, id), std::string("disconnected"));
             const auto view = reopened.status(id);
-            QVERIFY(!view.backend.has_value());
-            QVERIFY(view.legacy);
-            QVERIFY(!view.legacyActive);
-            QVERIFY(view.legacyRetained);
+            NT_VERIFY(!view.backend.has_value());
+            NT_VERIFY(view.legacy);
+            NT_VERIFY(!view.legacyActive);
+            NT_VERIFY(view.legacyRetained);
         }
 
         // The bridged source setting in SQLite must remain untouched.
         const auto persisted = sqlLegacyValueOn(dbPath, key);
-        QVERIFY(persisted.has_value());
-        QCOMPARE(*persisted, std::string("retained-source-token"));
+        NT_VERIFY(persisted.has_value());
+        NT_COMPARE(*persisted, std::string("retained-source-token"));
     }
 
     void legacyThreeColumnPendingDisconnectUpgradeInfersAuthority()
@@ -473,70 +488,70 @@ private slots:
         const std::string key = ScrobbleSessions::legacyKey(id);
 
         const auto runCase = [&](bool bridged) {
-            QTemporaryDir dir;
-            QVERIFY(dir.isValid());
-            const QString dbPath = dir.filePath(u"library.sqlite"_s);
-            const std::string dbPathStd = dbPath.toStdString();
-            const QString stateDir = dir.filePath(u"state"_s);
-            QVERIFY(QDir().mkpath(stateDir));
-            QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+            nt::TempDir dir("scrobble-sessions-upg-");
+            NT_VERIFY(dir.isValid());
+            const auto dbPath = dir.filePath("library.sqlite");
+            const std::string dbPathStd = dbPath.string();
+            const auto stateDir = dir.filePath("state");
+            NT_VERIFY(dir.mkpath("state"));
+            NT_COMPARE(::chmod(stateDir.c_str(), 0700), 0);
 
-            Database db("sessions-legacy-upgrade-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-            QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
+            Database db("sessions-legacy-upgrade-" + nt::randomUuid());
+            NT_VERIFY2(db.open(dbPathStd), db.lastError());
             const std::string initialToken = bridged ? "retained-upgrade-token" : "ordinary-upgrade-token";
-            QVERIFY(db.setSetting(key, initialToken));
+            NT_VERIFY(db.setSetting(key, initialToken));
             {
                 const auto flushed = std::make_shared<std::optional<bool>>();
                 db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
-                QTRY_VERIFY(flushed->has_value() && **flushed);
+                NT_TRY_VERIFY(flushed->has_value() && **flushed);
             }
 
-            const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
+            const auto execSql = [&](std::string_view sql) { return execSqlOn(dbPath, sql); };
             const auto sqlLegacyValue = [&]() { return sqlLegacyValueOn(dbPath, key); };
-            const auto pendingCount = [&]() { return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s); };
+            const auto pendingCount = [&]() { return tableCountOn(dbPath, "scrobbler_session_disconnects"); };
 
             ScrobbleSessions::RetainedSettings retained;
             if (bridged) {
                 retained = [key, initialToken](const std::string &k) { return k == key ? initialToken : std::string(); };
             }
 
-            ExtensionSecrets secrets({dir.path().toStdString()}, stateDir.toStdString(), Backend::Passphrase);
+            ExtensionSecrets secrets({dir.pathString()}, stateDir.string(), Backend::Passphrase);
             secrets.openVault(true, ExtensionSecrets::passphrase("upgrade-test-passphrase"));
-            QTRY_VERIFY(secrets.vaultState().unlocked);
+            NT_TRY_VERIFY(secrets.vaultState().unlocked);
 
             {
                 ScrobbleSessions sessions(db, secrets, dbPathStd, retained);
                 const auto adopted = std::make_shared<std::optional<Result>>();
                 sessions.adopt(id, Backend::Passphrase, [adopted](Result r) { *adopted = r; });
-                QTRY_VERIFY(adopted->has_value());
-                QCOMPARE(**adopted, Result::Ok);
+                NT_TRY_VERIFY(adopted->has_value());
+                NT_COMPARE(**adopted, Result::Ok);
 
-                QVERIFY(execSql(u"CREATE TRIGGER reject_upg_route_update BEFORE UPDATE ON scrobbler_session_routes "
-                                "BEGIN SELECT RAISE(ABORT, 'route update blocked'); END"_s));
+                NT_VERIFY(execSql("CREATE TRIGGER reject_upg_route_update BEFORE UPDATE ON scrobbler_session_routes "
+                                  "BEGIN SELECT RAISE(ABORT, 'route update blocked'); END"));
                 const auto disconnected = std::make_shared<std::optional<Result>>();
                 sessions.disconnect(id, [disconnected](Result r) { *disconnected = r; });
-                QTRY_VERIFY(disconnected->has_value());
-                QCOMPARE(**disconnected, Result::Unavailable);
-                QCOMPARE(pendingCount(), 1);
-                QVERIFY(execSql(u"DROP TRIGGER reject_upg_route_update"_s));
+                NT_TRY_VERIFY(disconnected->has_value());
+                NT_COMPARE(**disconnected, Result::Unavailable);
+                NT_COMPARE(pendingCount(), 1);
+                NT_VERIFY(execSql("DROP TRIGGER reject_upg_route_update"));
             }
 
             // Downgrade pending disconnect table to the 3-column schema to
             // exercise upgrading an interrupted disconnect.
-            QVERIFY(execSql(u"ALTER TABLE scrobbler_session_disconnects DROP COLUMN clear_legacy"_s));
+            NT_VERIFY(execSql("ALTER TABLE scrobbler_session_disconnects DROP COLUMN clear_legacy"));
 
             {
                 ScrobbleSessions reopened(db, secrets, dbPathStd, retained);
                 const auto recovered = std::make_shared<std::optional<Result>>();
                 reopened.read(id, [recovered](Result r, std::string_view) { *recovered = r; });
-                QTRY_VERIFY(recovered->has_value());
-                QCOMPARE(**recovered, Result::Missing);
-                QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
-                QCOMPARE(pendingCount(), 0);
+                NT_TRY_VERIFY(recovered->has_value());
+                NT_COMPARE(**recovered, Result::Missing);
+                NT_COMPARE(persistedBackend(dbPath, id), std::string("disconnected"));
+                NT_COMPARE(pendingCount(), 0);
                 if (bridged) {
-                    QCOMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
+                    NT_COMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
                 } else {
-                    QVERIFY(!sqlLegacyValue().has_value());
+                    NT_VERIFY(!sqlLegacyValue().has_value());
                 }
             }
         };
@@ -547,33 +562,28 @@ private slots:
 
     void environmentOnlyStatusReflectsAuthorityAndSuppression()
     {
-        const QByteArray savedEnv = qgetenv("LISTENBRAINZ_TOKEN");
-        const auto restoreEnv = qScopeGuard([&] {
-            if (savedEnv.isNull()) qunsetenv("LISTENBRAINZ_TOKEN");
-            else qputenv("LISTENBRAINZ_TOKEN", savedEnv);
-        });
-        qputenv("LISTENBRAINZ_TOKEN", "synthetic-env-session-status");
+        nt::ScopedEnv tokenEnv("LISTENBRAINZ_TOKEN", "synthetic-env-session-status");
 
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString dbPath = dir.filePath(u"library.sqlite"_s);
-        const std::string dbPathStd = dbPath.toStdString();
-        const QString stateDir = dir.filePath(u"state"_s);
-        QVERIFY(QDir().mkpath(stateDir));
-        QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+        nt::TempDir dir("scrobble-sessions-env-");
+        NT_VERIFY(dir.isValid());
+        const auto dbPath = dir.filePath("library.sqlite");
+        const std::string dbPathStd = dbPath.string();
+        const auto stateDir = dir.filePath("state");
+        NT_VERIFY(dir.mkpath("state"));
+        NT_COMPARE(::chmod(stateDir.c_str(), 0700), 0);
 
-        Database db("sessions-env-status-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-        QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
-        ExtensionSecrets secrets({dir.path().toStdString()}, stateDir.toStdString(), Backend::Passphrase);
+        Database db("sessions-env-status-" + nt::randomUuid());
+        NT_VERIFY2(db.open(dbPathStd), db.lastError());
+        ExtensionSecrets secrets({dir.pathString()}, stateDir.string(), Backend::Passphrase);
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
 
         // Bridged profiles never advertise an active environment fallback.
         {
             ScrobbleSessions bridged(db, secrets, dbPathStd, [](const std::string &) { return std::string(); });
             const auto view = bridged.status(id);
-            QVERIFY(!view.environmentActive);
-            QVERIFY(!view.legacyActive);
-            QVERIFY(!view.backend.has_value());
+            NT_VERIFY(!view.environmentActive);
+            NT_VERIFY(!view.legacyActive);
+            NT_VERIFY(!view.backend.has_value());
         }
 
         // Ordinary profile with LISTENBRAINZ_TOKEN active: non-secret status
@@ -581,87 +591,86 @@ private slots:
         {
             ScrobbleSessions ordinary(db, secrets, dbPathStd);
             const auto before = ordinary.status(id);
-            QVERIFY(before.environmentActive);
-            QVERIFY(!before.legacyActive);
-            QVERIFY(!before.backend.has_value());
+            NT_VERIFY(before.environmentActive);
+            NT_VERIFY(!before.legacyActive);
+            NT_VERIFY(!before.backend.has_value());
 
             const auto disconnected = std::make_shared<std::optional<Result>>();
             ordinary.disconnect(id, [disconnected](Result r) { *disconnected = r; });
-            QTRY_VERIFY(disconnected->has_value());
-            QCOMPARE(**disconnected, Result::Ok);
+            NT_TRY_VERIFY(disconnected->has_value());
+            NT_COMPARE(**disconnected, Result::Ok);
 
             const auto after = ordinary.status(id);
-            QVERIFY(!after.environmentActive);
-            QVERIFY(!after.legacyActive);
-            QVERIFY(!after.backend.has_value());
+            NT_VERIFY(!after.environmentActive);
+            NT_VERIFY(!after.legacyActive);
+            NT_VERIFY(!after.backend.has_value());
 
             std::optional<Result> uploadRead;
             ordinary.read(id, [&](Result r, std::string_view) { uploadRead = r; }, /*upload=*/true);
-            QCOMPARE(uploadRead, std::optional<Result>(Result::Missing));
+            NT_COMPARE(uploadRead, std::optional<Result>(Result::Missing));
         }
     }
 
     void publishedDisconnectedPendingRowHonorsExplicitClearLegacyFlag()
     {
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
-        const QString idQ = QString::fromStdString(id);
         const std::string key = ScrobbleSessions::legacyKey(id);
 
         for (const bool viaStore : {false, true}) {
             for (const int clearLegacyFlag : {0, 1}) {
-                QTemporaryDir dir;
-                QVERIFY(dir.isValid());
-                const QString dbPath = dir.filePath(u"library.sqlite"_s);
-                const std::string dbPathStd = dbPath.toStdString();
-                const QString stateDir = dir.filePath(u"state"_s);
-                QVERIFY(QDir().mkpath(stateDir));
-                QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+                nt::TempDir dir("scrobble-sessions-flag-");
+                NT_VERIFY(dir.isValid());
+                const auto dbPath = dir.filePath("library.sqlite");
+                const std::string dbPathStd = dbPath.string();
+                const auto stateDir = dir.filePath("state");
+                NT_VERIFY(dir.mkpath("state"));
+                NT_COMPARE(::chmod(stateDir.c_str(), 0700), 0);
 
-                Database db("sessions-published-flag-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-                QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
-                QVERIFY(db.setSetting(key, "ordinary-legacy-token"));
+                Database db("sessions-published-flag-" + nt::randomUuid());
+                NT_VERIFY2(db.open(dbPathStd), db.lastError());
+                NT_VERIFY(db.setSetting(key, "ordinary-legacy-token"));
                 {
                     const auto flushed = std::make_shared<std::optional<bool>>();
                     db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
-                    QTRY_VERIFY(flushed->has_value() && **flushed);
+                    NT_TRY_VERIFY(flushed->has_value() && **flushed);
                 }
 
-                ExtensionSecrets secrets({dir.path().toStdString()}, stateDir.toStdString(), Backend::SessionMemory);
+                ExtensionSecrets secrets({dir.pathString()}, stateDir.string(), Backend::SessionMemory);
                 {
                     ScrobbleSessions init(db, secrets, dbPathStd);
-                    QCOMPARE(init.status(id).result, Result::Missing);
+                    NT_COMPARE(init.status(id).result, Result::Missing);
                 }
 
-                const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
+                const auto execSql = [&](std::string_view sql) { return execSqlOn(dbPath, sql); };
                 const auto sqlLegacyValue = [&]() { return sqlLegacyValueOn(dbPath, key); };
-                const auto pendingCount = [&]() { return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s); };
+                const auto pendingCount = [&]() { return tableCountOn(dbPath, "scrobbler_session_disconnects"); };
 
-                QVERIFY(execSql(QStringLiteral(
+                NT_VERIFY(execSql(
                     "INSERT INTO scrobbler_session_routes(id, backend, slot, account) "
-                    "VALUES('%1', 'disconnected', 'initial', '')").arg(idQ)));
-                QVERIFY(execSql(QStringLiteral(
+                    "VALUES('" + id + "', 'disconnected', 'initial', '')"));
+                NT_VERIFY(execSql(
                     "INSERT INTO scrobbler_session_disconnects(id, backend, slot, clear_legacy) "
-                    "VALUES('%1', 'disconnected', 'initial', %2)").arg(idQ).arg(clearLegacyFlag)));
+                    "VALUES('" + id + "', 'disconnected', 'initial', " + std::to_string(clearLegacyFlag) + ")"));
 
                 ScrobbleSessions reopened(db, secrets, dbPathStd);
                 if (!viaStore) {
                     const auto recovered = std::make_shared<std::optional<Result>>();
                     reopened.read(id, [recovered](Result r, std::string_view) { *recovered = r; });
-                    QTRY_VERIFY(recovered->has_value());
-                    QCOMPARE(**recovered, Result::Missing);
+                    NT_TRY_VERIFY(recovered->has_value());
+                    NT_COMPARE(**recovered, Result::Missing);
                 } else {
                     const auto stored = std::make_shared<std::optional<Result>>();
                     reopened.store(id, Backend::SessionMemory, ScrobbleSessions::secret("fresh-session"),
                                    [stored](Result r) { *stored = r; });
-                    QTRY_VERIFY(stored->has_value());
-                    QCOMPARE(**stored, Result::Ok);
+                    NT_TRY_VERIFY(stored->has_value());
+                    NT_COMPARE(**stored, Result::Ok);
                 }
 
-                QCOMPARE(pendingCount(), 0);
+                NT_COMPARE(pendingCount(), 0);
                 if (clearLegacyFlag == 0) {
-                    QCOMPARE(sqlLegacyValue(), std::optional<std::string>("ordinary-legacy-token"));
+                    NT_COMPARE(sqlLegacyValue(), std::optional<std::string>("ordinary-legacy-token"));
                 } else {
-                    QVERIFY(!sqlLegacyValue().has_value());
+                    NT_VERIFY(!sqlLegacyValue().has_value());
                 }
             }
         }
@@ -670,7 +679,6 @@ private slots:
     void storeBeforeFirstReadReconcilesIndeterminatePendingDisconnect()
     {
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
-        const QString idQ = QString::fromStdString(id);
         const std::string key = ScrobbleSessions::legacyKey(id);
 
         enum class CaseKind {
@@ -694,27 +702,27 @@ private slots:
                  CaseKind::PreDeleteInterruptedDifferentBackend,
                  CaseKind::PreDeleteInterruptedSameBackend,
              }) {
-            QTemporaryDir dir;
-            QVERIFY(dir.isValid());
-            const QString dbPath = dir.filePath(u"library.sqlite"_s);
-            const std::string dbPathStd = dbPath.toStdString();
-            const QString stateDir = dir.filePath(u"state"_s);
-            QVERIFY(QDir().mkpath(stateDir));
-            QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+            nt::TempDir dir("scrobble-sessions-reconcile-");
+            NT_VERIFY(dir.isValid());
+            const auto dbPath = dir.filePath("library.sqlite");
+            const std::string dbPathStd = dbPath.string();
+            const auto stateDir = dir.filePath("state");
+            NT_VERIFY(dir.mkpath("state"));
+            NT_COMPARE(::chmod(stateDir.c_str(), 0700), 0);
 
-            Database db("sessions-store-reconcile-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-            QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
+            Database db("sessions-store-reconcile-" + nt::randomUuid());
+            NT_VERIFY2(db.open(dbPathStd), db.lastError());
             const std::string initialToken = "original-plaintext-token";
-            QVERIFY(db.setSetting(key, initialToken));
+            NT_VERIFY(db.setSetting(key, initialToken));
             {
                 const auto flushed = std::make_shared<std::optional<bool>>();
                 db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
-                QTRY_VERIFY(flushed->has_value() && **flushed);
+                NT_TRY_VERIFY(flushed->has_value() && **flushed);
             }
 
-            const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
+            const auto execSql = [&](std::string_view sql) { return execSqlOn(dbPath, sql); };
             const auto sqlLegacyValue = [&]() { return sqlLegacyValueOn(dbPath, key); };
-            const auto pendingCount = [&]() { return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s); };
+            const auto pendingCount = [&]() { return tableCountOn(dbPath, "scrobbler_session_disconnects"); };
 
             const bool retainedProfile = kind == CaseKind::RetainedExplicitClear0
                 || kind == CaseKind::RetainedUpgradedNull;
@@ -725,40 +733,40 @@ private slots:
                 retained = [key, initialToken](const std::string &k) { return k == key ? initialToken : std::string(); };
             }
 
-            ExtensionSecrets secrets({dir.path().toStdString()}, stateDir.toStdString(), Backend::Passphrase);
+            ExtensionSecrets secrets({dir.pathString()}, stateDir.string(), Backend::Passphrase);
             secrets.openVault(true, ExtensionSecrets::passphrase("store-reconcile-passphrase"));
-            QTRY_VERIFY(secrets.vaultState().unlocked);
+            NT_TRY_VERIFY(secrets.vaultState().unlocked);
 
             {
                 ScrobbleSessions sessions(db, secrets, dbPathStd, retained);
                 const auto adopted = std::make_shared<std::optional<Result>>();
                 sessions.adopt(id, Backend::Passphrase, [adopted](Result r) { *adopted = r; });
-                QTRY_VERIFY(adopted->has_value());
-                QCOMPARE(**adopted, Result::Ok);
+                NT_TRY_VERIFY(adopted->has_value());
+                NT_COMPARE(**adopted, Result::Ok);
 
                 if (preDelete) {
                     // Simulate a crash after persisting the disconnect intent
                     // and before the backend secret delete executed.
-                    QVERIFY(execSql(QStringLiteral(
+                    NT_VERIFY(execSql(
                         "INSERT INTO scrobbler_session_disconnects(id, backend, slot, clear_legacy) "
-                        "SELECT id, backend, slot, 1 FROM scrobbler_session_routes WHERE id = '%1'").arg(idQ)));
+                        "SELECT id, backend, slot, 1 FROM scrobbler_session_routes WHERE id = '" + id + "'"));
                 } else {
-                    QVERIFY(execSql(u"CREATE TRIGGER reject_sr_route_update BEFORE UPDATE ON scrobbler_session_routes "
-                                    "BEGIN SELECT RAISE(ABORT, 'route update blocked'); END"_s));
+                    NT_VERIFY(execSql("CREATE TRIGGER reject_sr_route_update BEFORE UPDATE ON scrobbler_session_routes "
+                                      "BEGIN SELECT RAISE(ABORT, 'route update blocked'); END"));
                     const auto disconnected = std::make_shared<std::optional<Result>>();
                     sessions.disconnect(id, [disconnected](Result r) { *disconnected = r; });
-                    QTRY_VERIFY(disconnected->has_value());
-                    QCOMPARE(**disconnected, Result::Unavailable);
-                    QVERIFY(execSql(u"DROP TRIGGER reject_sr_route_update"_s));
+                    NT_TRY_VERIFY(disconnected->has_value());
+                    NT_COMPARE(**disconnected, Result::Unavailable);
+                    NT_VERIFY(execSql("DROP TRIGGER reject_sr_route_update"));
                 }
-                QCOMPARE(pendingCount(), 1);
+                NT_COMPARE(pendingCount(), 1);
             }
 
             if (kind == CaseKind::OrdinaryExplicitClear0) {
-                QVERIFY(execSql(QStringLiteral(
-                    "UPDATE scrobbler_session_disconnects SET clear_legacy = 0 WHERE id = '%1'").arg(idQ)));
+                NT_VERIFY(execSql(
+                    "UPDATE scrobbler_session_disconnects SET clear_legacy = 0 WHERE id = '" + id + "'"));
             } else if (kind == CaseKind::OrdinaryUpgradedNull || kind == CaseKind::RetainedUpgradedNull) {
-                QVERIFY(execSql(u"ALTER TABLE scrobbler_session_disconnects DROP COLUMN clear_legacy"_s));
+                NT_VERIFY(execSql("ALTER TABLE scrobbler_session_disconnects DROP COLUMN clear_legacy"));
             }
 
             // Reopen and call store() BEFORE any read().
@@ -770,41 +778,41 @@ private slots:
                 const auto stored = std::make_shared<std::optional<Result>>();
                 reopened.store(id, targetBackend, ScrobbleSessions::secret("fresh-replacement-token"),
                                [stored](Result r) { *stored = r; });
-                QTRY_VERIFY(stored->has_value());
+                NT_TRY_VERIFY(stored->has_value());
 
                 if (kind == CaseKind::PreDeleteInterruptedDifferentBackend) {
-                    QCOMPARE(**stored, Result::Conflict);
-                    QCOMPARE(pendingCount(), 0);
-                    QCOMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
+                    NT_COMPARE(**stored, Result::Conflict);
+                    NT_COMPARE(pendingCount(), 0);
+                    NT_COMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
                     const auto readBack = std::make_shared<std::optional<std::pair<Result, std::string>>>();
                     reopened.read(id, [readBack](Result r, std::string_view bytes) {
                         *readBack = {r, std::string(bytes)};
                     });
-                    QTRY_VERIFY(readBack->has_value());
-                    QCOMPARE((*readBack)->first, Result::Ok);
-                    QCOMPARE((*readBack)->second, initialToken);
+                    NT_TRY_VERIFY(readBack->has_value());
+                    NT_COMPARE((*readBack)->first, Result::Ok);
+                    NT_COMPARE((*readBack)->second, initialToken);
                     continue;
                 }
 
-                QCOMPARE(**stored, Result::Ok);
-                QCOMPARE(pendingCount(), 0);
+                NT_COMPARE(**stored, Result::Ok);
+                NT_COMPARE(pendingCount(), 0);
 
                 const bool expectLegacyCleared = kind == CaseKind::OrdinaryExplicitClear1
                     || kind == CaseKind::OrdinaryUpgradedNull
                     || kind == CaseKind::OrdinaryConfirmedDeleteDifferentBackend;
                 if (expectLegacyCleared) {
-                    QVERIFY(!sqlLegacyValue().has_value());
+                    NT_VERIFY(!sqlLegacyValue().has_value());
                 } else {
-                    QCOMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
+                    NT_COMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
                 }
 
                 const auto readBack = std::make_shared<std::optional<std::pair<Result, std::string>>>();
                 reopened.read(id, [readBack](Result r, std::string_view bytes) {
                     *readBack = {r, std::string(bytes)};
                 });
-                QTRY_VERIFY(readBack->has_value());
-                QCOMPARE((*readBack)->first, Result::Ok);
-                QCOMPARE((*readBack)->second, std::string("fresh-replacement-token"));
+                NT_TRY_VERIFY(readBack->has_value());
+                NT_COMPARE((*readBack)->first, Result::Ok);
+                NT_COMPARE((*readBack)->second, std::string("fresh-replacement-token"));
             }
         }
     }
@@ -816,53 +824,53 @@ private slots:
         const std::string initialToken = "plaintext-cleanup-token";
 
         for (const bool storeFirst : {true, false}) {
-            QTemporaryDir dir;
-            QVERIFY(dir.isValid());
-            const QString dbPath = dir.filePath(u"library.sqlite"_s);
-            const std::string dbPathStd = dbPath.toStdString();
-            const QString stateDir = dir.filePath(u"state"_s);
-            QVERIFY(QDir().mkpath(stateDir));
-            QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+            nt::TempDir dir("scrobble-sessions-ign-");
+            NT_VERIFY(dir.isValid());
+            const auto dbPath = dir.filePath("library.sqlite");
+            const std::string dbPathStd = dbPath.string();
+            const auto stateDir = dir.filePath("state");
+            NT_VERIFY(dir.mkpath("state"));
+            NT_COMPARE(::chmod(stateDir.c_str(), 0700), 0);
 
-            Database db("sessions-ignore-del-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-            QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
-            QVERIFY(db.setSetting(key, initialToken));
+            Database db("sessions-ignore-del-" + nt::randomUuid());
+            NT_VERIFY2(db.open(dbPathStd), db.lastError());
+            NT_VERIFY(db.setSetting(key, initialToken));
             {
                 const auto flushed = std::make_shared<std::optional<bool>>();
                 db.settingsMirror()->flush({}, [flushed](bool ok) { *flushed = ok; });
-                QTRY_VERIFY(flushed->has_value() && **flushed);
+                NT_TRY_VERIFY(flushed->has_value() && **flushed);
             }
 
-            const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
+            const auto execSql = [&](std::string_view sql) { return execSqlOn(dbPath, sql); };
             const auto sqlLegacyValue = [&]() { return sqlLegacyValueOn(dbPath, key); };
-            const auto pendingCount = [&]() { return tableCountOn(dbPath, u"scrobbler_session_disconnects"_s); };
+            const auto pendingCount = [&]() { return tableCountOn(dbPath, "scrobbler_session_disconnects"); };
 
-            ExtensionSecrets secrets({dir.path().toStdString()}, stateDir.toStdString(), Backend::Passphrase);
+            ExtensionSecrets secrets({dir.pathString()}, stateDir.string(), Backend::Passphrase);
             secrets.openVault(true, ExtensionSecrets::passphrase("ignore-del-passphrase"));
-            QTRY_VERIFY(secrets.vaultState().unlocked);
+            NT_TRY_VERIFY(secrets.vaultState().unlocked);
 
             // Adopt into Passphrase, complete backend Delete, and interrupt route publication.
             {
                 ScrobbleSessions sessions(db, secrets, dbPathStd);
                 const auto adopted = std::make_shared<std::optional<Result>>();
                 sessions.adopt(id, Backend::Passphrase, [adopted](Result r) { *adopted = r; });
-                QTRY_VERIFY(adopted->has_value());
-                QCOMPARE(**adopted, Result::Ok);
+                NT_TRY_VERIFY(adopted->has_value());
+                NT_COMPARE(**adopted, Result::Ok);
 
-                QVERIFY(execSql(u"CREATE TRIGGER reject_ign_route_update BEFORE UPDATE ON scrobbler_session_routes "
-                                "BEGIN SELECT RAISE(ABORT, 'route update blocked'); END"_s));
+                NT_VERIFY(execSql("CREATE TRIGGER reject_ign_route_update BEFORE UPDATE ON scrobbler_session_routes "
+                                  "BEGIN SELECT RAISE(ABORT, 'route update blocked'); END"));
                 const auto disconnected = std::make_shared<std::optional<Result>>();
                 sessions.disconnect(id, [disconnected](Result r) { *disconnected = r; });
-                QTRY_VERIFY(disconnected->has_value());
-                QCOMPARE(**disconnected, Result::Unavailable);
-                QVERIFY(execSql(u"DROP TRIGGER reject_ign_route_update"_s));
-                QCOMPARE(pendingCount(), 1);
-                QCOMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
+                NT_TRY_VERIFY(disconnected->has_value());
+                NT_COMPARE(**disconnected, Result::Unavailable);
+                NT_VERIFY(execSql("DROP TRIGGER reject_ign_route_update"));
+                NT_COMPARE(pendingCount(), 1);
+                NT_COMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
             }
 
             // Suppress only app_settings DELETE silently via RAISE(IGNORE).
-            QVERIFY(execSql(u"CREATE TRIGGER skip_app_settings_delete BEFORE DELETE ON app_settings "
-                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            NT_VERIFY(execSql("CREATE TRIGGER skip_app_settings_delete BEFORE DELETE ON app_settings "
+                              "BEGIN SELECT RAISE(IGNORE); END"));
 
             {
                 ScrobbleSessions reopened(db, secrets, dbPathStd);
@@ -870,66 +878,66 @@ private slots:
                     const auto stored = std::make_shared<std::optional<Result>>();
                     reopened.store(id, Backend::Passphrase, ScrobbleSessions::secret("replacement-token"),
                                    [stored](Result r) { *stored = r; });
-                    QTRY_VERIFY(stored->has_value());
-                    QCOMPARE(**stored, Result::Unavailable);
-                    QCOMPARE(pendingCount(), 1);
-                    QCOMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
-                    QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
+                    NT_TRY_VERIFY(stored->has_value());
+                    NT_COMPARE(**stored, Result::Unavailable);
+                    NT_COMPARE(pendingCount(), 1);
+                    NT_COMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
+                    NT_COMPARE(persistedBackend(dbPath, id), std::string("disconnected"));
 
                     // read() must also refuse while the plaintext row persists on disk.
                     const auto readAttempt = std::make_shared<std::optional<Result>>();
                     reopened.read(id, [readAttempt](Result r, std::string_view) { *readAttempt = r; });
-                    QTRY_VERIFY(readAttempt->has_value());
-                    QCOMPARE(**readAttempt, Result::Unavailable);
-                    QCOMPARE(pendingCount(), 1);
-                    QCOMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
+                    NT_TRY_VERIFY(readAttempt->has_value());
+                    NT_COMPARE(**readAttempt, Result::Unavailable);
+                    NT_COMPARE(pendingCount(), 1);
+                    NT_COMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
                 } else {
                     const auto readAttempt = std::make_shared<std::optional<Result>>();
                     reopened.read(id, [readAttempt](Result r, std::string_view) { *readAttempt = r; });
-                    QTRY_VERIFY(readAttempt->has_value());
-                    QCOMPARE(**readAttempt, Result::Unavailable);
-                    QCOMPARE(pendingCount(), 1);
-                    QCOMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
-                    QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
+                    NT_TRY_VERIFY(readAttempt->has_value());
+                    NT_COMPARE(**readAttempt, Result::Unavailable);
+                    NT_COMPARE(pendingCount(), 1);
+                    NT_COMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
+                    NT_COMPARE(persistedBackend(dbPath, id), std::string("disconnected"));
 
                     // store() must also refuse while the plaintext row persists on disk.
                     const auto stored = std::make_shared<std::optional<Result>>();
                     reopened.store(id, Backend::Passphrase, ScrobbleSessions::secret("replacement-token"),
                                    [stored](Result r) { *stored = r; });
-                    QTRY_VERIFY(stored->has_value());
-                    QCOMPARE(**stored, Result::Unavailable);
-                    QCOMPARE(pendingCount(), 1);
-                    QCOMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
+                    NT_TRY_VERIFY(stored->has_value());
+                    NT_COMPARE(**stored, Result::Unavailable);
+                    NT_COMPARE(pendingCount(), 1);
+                    NT_COMPARE(sqlLegacyValue(), std::optional<std::string>(initialToken));
                 }
 
                 // Lifting the trigger completes cleanup, retires the intent, and allows recovery.
-                QVERIFY(execSql(u"DROP TRIGGER skip_app_settings_delete"_s));
+                NT_VERIFY(execSql("DROP TRIGGER skip_app_settings_delete"));
 
                 if (storeFirst) {
                     const auto stored = std::make_shared<std::optional<Result>>();
                     reopened.store(id, Backend::Passphrase, ScrobbleSessions::secret("replacement-token"),
                                    [stored](Result r) { *stored = r; });
-                    QTRY_VERIFY(stored->has_value());
-                    QCOMPARE(**stored, Result::Ok);
-                    QCOMPARE(pendingCount(), 0);
-                    QVERIFY(!sqlLegacyValue().has_value());
-                    QCOMPARE(persistedBackend(dbPath, id), u"passphrase"_s);
+                    NT_TRY_VERIFY(stored->has_value());
+                    NT_COMPARE(**stored, Result::Ok);
+                    NT_COMPARE(pendingCount(), 0);
+                    NT_VERIFY(!sqlLegacyValue().has_value());
+                    NT_COMPARE(persistedBackend(dbPath, id), std::string("passphrase"));
 
                     const auto readBack = std::make_shared<std::optional<std::pair<Result, std::string>>>();
                     reopened.read(id, [readBack](Result r, std::string_view bytes) {
                         *readBack = {r, std::string(bytes)};
                     });
-                    QTRY_VERIFY(readBack->has_value());
-                    QCOMPARE((*readBack)->first, Result::Ok);
-                    QCOMPARE((*readBack)->second, std::string("replacement-token"));
+                    NT_TRY_VERIFY(readBack->has_value());
+                    NT_COMPARE((*readBack)->first, Result::Ok);
+                    NT_COMPARE((*readBack)->second, std::string("replacement-token"));
                 } else {
                     const auto recovered = std::make_shared<std::optional<Result>>();
                     reopened.read(id, [recovered](Result r, std::string_view) { *recovered = r; });
-                    QTRY_VERIFY(recovered->has_value());
-                    QCOMPARE(**recovered, Result::Missing);
-                    QCOMPARE(pendingCount(), 0);
-                    QVERIFY(!sqlLegacyValue().has_value());
-                    QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
+                    NT_TRY_VERIFY(recovered->has_value());
+                    NT_COMPARE(**recovered, Result::Missing);
+                    NT_COMPARE(pendingCount(), 0);
+                    NT_VERIFY(!sqlLegacyValue().has_value());
+                    NT_COMPARE(persistedBackend(dbPath, id), std::string("disconnected"));
                 }
             }
         }
@@ -937,49 +945,43 @@ private slots:
 
     void routeAndDisconnectWriteVerificationRejectsRaiseIgnoreTriggers()
     {
-        const QByteArray savedEnv = qgetenv("LISTENBRAINZ_TOKEN");
-        const auto restoreEnv = qScopeGuard([&] {
-            if (savedEnv.isNull()) qunsetenv("LISTENBRAINZ_TOKEN");
-            else qputenv("LISTENBRAINZ_TOKEN", savedEnv);
-        });
-        qputenv("LISTENBRAINZ_TOKEN", "synthetic-env-raise-ignore-token");
+        nt::ScopedEnv tokenEnv("LISTENBRAINZ_TOKEN", "synthetic-env-raise-ignore-token");
 
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString dbPath = dir.filePath(u"library.sqlite"_s);
-        const std::string dbPathStd = dbPath.toStdString();
-        const QString stateDir = dir.filePath(u"state"_s);
-        QVERIFY(QDir().mkpath(stateDir));
-        QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+        nt::TempDir dir("scrobble-sessions-ri-");
+        NT_VERIFY(dir.isValid());
+        const auto dbPath = dir.filePath("library.sqlite");
+        const std::string dbPathStd = dbPath.string();
+        const auto stateDir = dir.filePath("state");
+        NT_VERIFY(dir.mkpath("state"));
+        NT_COMPARE(::chmod(stateDir.c_str(), 0700), 0);
 
-        Database db("sessions-raise-ignore-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
-        QVERIFY2(db.open(dbPathStd), db.lastError().c_str());
-        ExtensionSecrets secrets({dir.path().toStdString()}, stateDir.toStdString(), Backend::Passphrase);
+        Database db("sessions-raise-ignore-" + nt::randomUuid());
+        NT_VERIFY2(db.open(dbPathStd), db.lastError());
+        ExtensionSecrets secrets({dir.pathString()}, stateDir.string(), Backend::Passphrase);
         secrets.openVault(true, ExtensionSecrets::passphrase("raise-ignore-passphrase"));
-        QTRY_VERIFY(secrets.vaultState().unlocked);
+        NT_TRY_VERIFY(secrets.vaultState().unlocked);
 
         const auto id = ScrobbleDestinationConfig::listenBrainzId();
-        const QString idQ = QString::fromStdString(id);
-        const auto execSql = [&](const QString &sql) { return execSqlOn(dbPath, sql); };
-        const auto tableCount = [&](const QString &table) { return tableCountOn(dbPath, table); };
+        const auto execSql = [&](std::string_view sql) { return execSqlOn(dbPath, sql); };
+        const auto tableCount = [&](std::string_view table) { return tableCountOn(dbPath, table); };
 
         // 1. Ordinary profile using only LISTENBRAINZ_TOKEN: BEFORE INSERT RAISE(IGNORE)
         // on scrobbler_session_routes or scrobbler_session_disconnects must make
         // disconnect() fail atomically instead of claiming success and losing suppression.
         {
             ScrobbleSessions sessions(db, secrets, dbPathStd);
-            QVERIFY(sessions.status(id).environmentActive);
+            NT_VERIFY(sessions.status(id).environmentActive);
 
-            QVERIFY(execSql(u"CREATE TRIGGER skip_route_ins BEFORE INSERT ON scrobbler_session_routes "
-                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            NT_VERIFY(execSql("CREATE TRIGGER skip_route_ins BEFORE INSERT ON scrobbler_session_routes "
+                              "BEGIN SELECT RAISE(IGNORE); END"));
             const auto discRouteSkip = std::make_shared<std::optional<Result>>();
             sessions.disconnect(id, [discRouteSkip](Result r) { *discRouteSkip = r; });
-            QTRY_VERIFY(discRouteSkip->has_value());
-            QCOMPARE(**discRouteSkip, Result::Unavailable);
-            QVERIFY(sessions.status(id).environmentActive);
-            QCOMPARE(tableCount(u"scrobbler_session_routes"_s), 0);
-            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
-            QVERIFY(execSql(u"DROP TRIGGER skip_route_ins"_s));
+            NT_TRY_VERIFY(discRouteSkip->has_value());
+            NT_COMPARE(**discRouteSkip, Result::Unavailable);
+            NT_VERIFY(sessions.status(id).environmentActive);
+            NT_COMPARE(tableCount("scrobbler_session_routes"), 0);
+            NT_COMPARE(tableCount("scrobbler_session_disconnects"), 0);
+            NT_VERIFY(execSql("DROP TRIGGER skip_route_ins"));
 
             // Reopening still reflects the environment token because disconnect did not commit.
             {
@@ -988,110 +990,110 @@ private slots:
                 reopened.read(id, [readEnv](Result r, std::string_view bytes) {
                     *readEnv = {r, std::string(bytes)};
                 }, /*upload=*/true);
-                QTRY_VERIFY(readEnv->has_value());
-                QCOMPARE((*readEnv)->first, Result::Ok);
-                QCOMPARE((*readEnv)->second, std::string("synthetic-env-raise-ignore-token"));
+                NT_TRY_VERIFY(readEnv->has_value());
+                NT_COMPARE((*readEnv)->first, Result::Ok);
+                NT_COMPARE((*readEnv)->second, std::string("synthetic-env-raise-ignore-token"));
             }
 
             // Suppressing scrobbler_session_disconnects INSERT inside publish() must roll back
             // the entire publication transaction so no route row leaks without its pending marker.
-            QVERIFY(execSql(u"CREATE TRIGGER skip_disc_ins BEFORE INSERT ON scrobbler_session_disconnects "
-                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            NT_VERIFY(execSql("CREATE TRIGGER skip_disc_ins BEFORE INSERT ON scrobbler_session_disconnects "
+                              "BEGIN SELECT RAISE(IGNORE); END"));
             const auto discMarkerSkip = std::make_shared<std::optional<Result>>();
             sessions.disconnect(id, [discMarkerSkip](Result r) { *discMarkerSkip = r; });
-            QTRY_VERIFY(discMarkerSkip->has_value());
-            QCOMPARE(**discMarkerSkip, Result::Unavailable);
-            QVERIFY(sessions.status(id).environmentActive);
-            QCOMPARE(tableCount(u"scrobbler_session_routes"_s), 0);
-            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
-            QVERIFY(execSql(u"DROP TRIGGER skip_disc_ins"_s));
+            NT_TRY_VERIFY(discMarkerSkip->has_value());
+            NT_COMPARE(**discMarkerSkip, Result::Unavailable);
+            NT_VERIFY(sessions.status(id).environmentActive);
+            NT_COMPARE(tableCount("scrobbler_session_routes"), 0);
+            NT_COMPARE(tableCount("scrobbler_session_disconnects"), 0);
+            NT_VERIFY(execSql("DROP TRIGGER skip_disc_ins"));
 
             // Control: with no triggers, disconnect persists disconnected and suppresses env on restart.
             const auto discOk = std::make_shared<std::optional<Result>>();
             sessions.disconnect(id, [discOk](Result r) { *discOk = r; });
-            QTRY_VERIFY(discOk->has_value());
-            QCOMPARE(**discOk, Result::Ok);
-            QVERIFY(!sessions.status(id).environmentActive);
-            QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
-            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
+            NT_TRY_VERIFY(discOk->has_value());
+            NT_COMPARE(**discOk, Result::Ok);
+            NT_VERIFY(!sessions.status(id).environmentActive);
+            NT_COMPARE(persistedBackend(dbPath, id), std::string("disconnected"));
+            NT_COMPARE(tableCount("scrobbler_session_disconnects"), 0);
 
             ScrobbleSessions reopened(db, secrets, dbPathStd);
             const auto readAfter = std::make_shared<std::optional<Result>>();
             reopened.read(id, [readAfter](Result r, std::string_view) { *readAfter = r; }, /*upload=*/true);
-            QTRY_VERIFY(readAfter->has_value());
-            QCOMPARE(**readAfter, Result::Missing);
+            NT_TRY_VERIFY(readAfter->has_value());
+            NT_COMPARE(**readAfter, Result::Missing);
         }
 
         // 2. store() must reject BEFORE INSERT and BEFORE UPDATE RAISE(IGNORE) on
         // scrobbler_session_routes and preserve the prior active route on rotation failure.
-        QVERIFY(execSql(u"DELETE FROM scrobbler_session_routes"_s));
+        NT_VERIFY(execSql("DELETE FROM scrobbler_session_routes"));
         {
             ScrobbleSessions sessions(db, secrets, dbPathStd);
-            QVERIFY(execSql(u"CREATE TRIGGER skip_store_route_ins BEFORE INSERT ON scrobbler_session_routes "
-                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            NT_VERIFY(execSql("CREATE TRIGGER skip_store_route_ins BEFORE INSERT ON scrobbler_session_routes "
+                              "BEGIN SELECT RAISE(IGNORE); END"));
             const auto storeInsFail = std::make_shared<std::optional<Result>>();
             sessions.store(id, Backend::Passphrase, ScrobbleSessions::secret("token-v1"),
                            [storeInsFail](Result r) { *storeInsFail = r; });
-            QTRY_VERIFY(storeInsFail->has_value());
-            QCOMPARE(**storeInsFail, Result::Unavailable);
-            QCOMPARE(tableCount(u"scrobbler_session_routes"_s), 0);
-            QVERIFY(execSql(u"DROP TRIGGER skip_store_route_ins"_s));
+            NT_TRY_VERIFY(storeInsFail->has_value());
+            NT_COMPARE(**storeInsFail, Result::Unavailable);
+            NT_COMPARE(tableCount("scrobbler_session_routes"), 0);
+            NT_VERIFY(execSql("DROP TRIGGER skip_store_route_ins"));
 
             const auto storeV1 = std::make_shared<std::optional<Result>>();
             sessions.store(id, Backend::Passphrase, ScrobbleSessions::secret("token-v1"),
                            [storeV1](Result r) { *storeV1 = r; });
-            QTRY_VERIFY(storeV1->has_value());
-            QCOMPARE(**storeV1, Result::Ok);
-            QCOMPARE(persistedBackend(dbPath, id), u"passphrase"_s);
+            NT_TRY_VERIFY(storeV1->has_value());
+            NT_COMPARE(**storeV1, Result::Ok);
+            NT_COMPARE(persistedBackend(dbPath, id), std::string("passphrase"));
 
-            QVERIFY(execSql(u"CREATE TRIGGER skip_store_route_upd BEFORE UPDATE ON scrobbler_session_routes "
-                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            NT_VERIFY(execSql("CREATE TRIGGER skip_store_route_upd BEFORE UPDATE ON scrobbler_session_routes "
+                              "BEGIN SELECT RAISE(IGNORE); END"));
             const auto rotateFail = std::make_shared<std::optional<Result>>();
             sessions.store(id, Backend::Passphrase, ScrobbleSessions::secret("token-v2"),
                            [rotateFail](Result r) { *rotateFail = r; });
-            QTRY_VERIFY(rotateFail->has_value());
-            QCOMPARE(**rotateFail, Result::Unavailable);
-            QVERIFY(execSql(u"DROP TRIGGER skip_store_route_upd"_s));
+            NT_TRY_VERIFY(rotateFail->has_value());
+            NT_COMPARE(**rotateFail, Result::Unavailable);
+            NT_VERIFY(execSql("DROP TRIGGER skip_store_route_upd"));
 
             // Original slot and token must stay intact after skipped rotation update.
             const auto readV1 = std::make_shared<std::optional<std::pair<Result, std::string>>>();
             sessions.read(id, [readV1](Result r, std::string_view bytes) {
                 *readV1 = {r, std::string(bytes)};
             });
-            QTRY_VERIFY(readV1->has_value());
-            QCOMPARE((*readV1)->first, Result::Ok);
-            QCOMPARE((*readV1)->second, std::string("token-v1"));
+            NT_TRY_VERIFY(readV1->has_value());
+            NT_COMPARE((*readV1)->first, Result::Ok);
+            NT_COMPARE((*readV1)->second, std::string("token-v1"));
 
             // 3. disconnect() on an active backend must refuse BEFORE INSERT RAISE(IGNORE)
             // on scrobbler_session_disconnects before deleting the secret.
-            QVERIFY(execSql(u"CREATE TRIGGER skip_mark_disc_ins BEFORE INSERT ON scrobbler_session_disconnects "
-                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            NT_VERIFY(execSql("CREATE TRIGGER skip_mark_disc_ins BEFORE INSERT ON scrobbler_session_disconnects "
+                              "BEGIN SELECT RAISE(IGNORE); END"));
             const auto discMarkSkip = std::make_shared<std::optional<Result>>();
             sessions.disconnect(id, [discMarkSkip](Result r) { *discMarkSkip = r; });
-            QTRY_VERIFY(discMarkSkip->has_value());
-            QCOMPARE(**discMarkSkip, Result::Unavailable);
-            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
-            QVERIFY(execSql(u"DROP TRIGGER skip_mark_disc_ins"_s));
+            NT_TRY_VERIFY(discMarkSkip->has_value());
+            NT_COMPARE(**discMarkSkip, Result::Unavailable);
+            NT_COMPARE(tableCount("scrobbler_session_disconnects"), 0);
+            NT_VERIFY(execSql("DROP TRIGGER skip_mark_disc_ins"));
 
             const auto readStillV1 = std::make_shared<std::optional<std::pair<Result, std::string>>>();
             sessions.read(id, [readStillV1](Result r, std::string_view bytes) {
                 *readStillV1 = {r, std::string(bytes)};
             });
-            QTRY_VERIFY(readStillV1->has_value());
-            QCOMPARE((*readStillV1)->first, Result::Ok);
-            QCOMPARE((*readStillV1)->second, std::string("token-v1"));
+            NT_TRY_VERIFY(readStillV1->has_value());
+            NT_COMPARE((*readStillV1)->first, Result::Ok);
+            NT_COMPARE((*readStillV1)->second, std::string("token-v1"));
 
             // 4. disconnect() after backend delete must refuse BEFORE UPDATE RAISE(IGNORE)
             // on scrobbler_session_routes and keep the pending disconnect durable across
             // both read() and store() recovery until the trigger is lifted.
-            QVERIFY(execSql(u"CREATE TRIGGER skip_disc_route_upd BEFORE UPDATE ON scrobbler_session_routes "
-                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            NT_VERIFY(execSql("CREATE TRIGGER skip_disc_route_upd BEFORE UPDATE ON scrobbler_session_routes "
+                              "BEGIN SELECT RAISE(IGNORE); END"));
             const auto discRouteUpdSkip = std::make_shared<std::optional<Result>>();
             sessions.disconnect(id, [discRouteUpdSkip](Result r) { *discRouteUpdSkip = r; });
-            QTRY_VERIFY(discRouteUpdSkip->has_value());
-            QCOMPARE(**discRouteUpdSkip, Result::Unavailable);
-            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 1);
-            QCOMPARE(persistedBackend(dbPath, id), u"passphrase"_s);
+            NT_TRY_VERIFY(discRouteUpdSkip->has_value());
+            NT_COMPARE(**discRouteUpdSkip, Result::Unavailable);
+            NT_COMPARE(tableCount("scrobbler_session_disconnects"), 1);
+            NT_COMPARE(persistedBackend(dbPath, id), std::string("passphrase"));
         }
 
         // Reopen with skip_disc_route_upd still installed: both read() and store() must fail.
@@ -1099,74 +1101,73 @@ private slots:
             ScrobbleSessions reopened(db, secrets, dbPathStd);
             const auto readBlocked = std::make_shared<std::optional<Result>>();
             reopened.read(id, [readBlocked](Result r, std::string_view) { *readBlocked = r; });
-            QTRY_VERIFY(readBlocked->has_value());
-            QCOMPARE(**readBlocked, Result::Unavailable);
-            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 1);
+            NT_TRY_VERIFY(readBlocked->has_value());
+            NT_COMPARE(**readBlocked, Result::Unavailable);
+            NT_COMPARE(tableCount("scrobbler_session_disconnects"), 1);
 
             const auto storeBlocked = std::make_shared<std::optional<Result>>();
             reopened.store(id, Backend::Passphrase, ScrobbleSessions::secret("token-v3"),
                            [storeBlocked](Result r) { *storeBlocked = r; });
-            QTRY_VERIFY(storeBlocked->has_value());
-            QCOMPARE(**storeBlocked, Result::Unavailable);
-            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 1);
+            NT_TRY_VERIFY(storeBlocked->has_value());
+            NT_COMPARE(**storeBlocked, Result::Unavailable);
+            NT_COMPARE(tableCount("scrobbler_session_disconnects"), 1);
         }
-        QVERIFY(execSql(u"DROP TRIGGER skip_disc_route_upd"_s));
+        NT_VERIFY(execSql("DROP TRIGGER skip_disc_route_upd"));
 
         // 5. BEFORE DELETE RAISE(IGNORE) on scrobbler_session_disconnects must prevent
         // retiring pending disconnect markers during both read() recovery and pre-delete recovery.
-        QVERIFY(execSql(u"CREATE TRIGGER skip_disc_del BEFORE DELETE ON scrobbler_session_disconnects "
-                        "BEGIN SELECT RAISE(IGNORE); END"_s));
+        NT_VERIFY(execSql("CREATE TRIGGER skip_disc_del BEFORE DELETE ON scrobbler_session_disconnects "
+                          "BEGIN SELECT RAISE(IGNORE); END"));
         {
             ScrobbleSessions reopened(db, secrets, dbPathStd);
             const auto readDelSkip = std::make_shared<std::optional<Result>>();
             reopened.read(id, [readDelSkip](Result r, std::string_view) { *readDelSkip = r; });
-            QTRY_VERIFY(readDelSkip->has_value());
-            QCOMPARE(**readDelSkip, Result::Unavailable);
-            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 1);
-            QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
+            NT_TRY_VERIFY(readDelSkip->has_value());
+            NT_COMPARE(**readDelSkip, Result::Unavailable);
+            NT_COMPARE(tableCount("scrobbler_session_disconnects"), 1);
+            NT_COMPARE(persistedBackend(dbPath, id), std::string("disconnected"));
         }
-        QVERIFY(execSql(u"DROP TRIGGER skip_disc_del"_s));
+        NT_VERIFY(execSql("DROP TRIGGER skip_disc_del"));
 
         {
             ScrobbleSessions reopened(db, secrets, dbPathStd);
             const auto readRecovered = std::make_shared<std::optional<Result>>();
             reopened.read(id, [readRecovered](Result r, std::string_view) { *readRecovered = r; });
-            QTRY_VERIFY(readRecovered->has_value());
-            QCOMPARE(**readRecovered, Result::Missing);
-            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
+            NT_TRY_VERIFY(readRecovered->has_value());
+            NT_COMPARE(**readRecovered, Result::Missing);
+            NT_COMPARE(tableCount("scrobbler_session_disconnects"), 0);
 
             // Pre-delete crash recovery via read() must also fail when pending disconnect deletion is skipped.
             const auto storeV3 = std::make_shared<std::optional<Result>>();
             reopened.store(id, Backend::Passphrase, ScrobbleSessions::secret("token-v3"),
                            [storeV3](Result r) { *storeV3 = r; });
-            QTRY_VERIFY(storeV3->has_value());
-            QCOMPARE(**storeV3, Result::Ok);
+            NT_TRY_VERIFY(storeV3->has_value());
+            NT_COMPARE(**storeV3, Result::Ok);
         }
-        QVERIFY(execSql(QStringLiteral(
+        NT_VERIFY(execSql(
             "INSERT INTO scrobbler_session_disconnects(id, backend, slot, clear_legacy) "
-            "SELECT id, backend, slot, 1 FROM scrobbler_session_routes WHERE id = '%1'").arg(idQ)));
-        QVERIFY(execSql(u"CREATE TRIGGER skip_predelete_del BEFORE DELETE ON scrobbler_session_disconnects "
-                        "BEGIN SELECT RAISE(IGNORE); END"_s));
+            "SELECT id, backend, slot, 1 FROM scrobbler_session_routes WHERE id = '" + id + "'"));
+        NT_VERIFY(execSql("CREATE TRIGGER skip_predelete_del BEFORE DELETE ON scrobbler_session_disconnects "
+                          "BEGIN SELECT RAISE(IGNORE); END"));
         {
             ScrobbleSessions reopened(db, secrets, dbPathStd);
             const auto readPreDelFail = std::make_shared<std::optional<Result>>();
             reopened.read(id, [readPreDelFail](Result r, std::string_view) { *readPreDelFail = r; });
-            QTRY_VERIFY(readPreDelFail->has_value());
-            QCOMPARE(**readPreDelFail, Result::Unavailable);
-            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 1);
+            NT_TRY_VERIFY(readPreDelFail->has_value());
+            NT_COMPARE(**readPreDelFail, Result::Unavailable);
+            NT_COMPARE(tableCount("scrobbler_session_disconnects"), 1);
 
-            QVERIFY(execSql(u"DROP TRIGGER skip_predelete_del"_s));
+            NT_VERIFY(execSql("DROP TRIGGER skip_predelete_del"));
             const auto readPreDelOk = std::make_shared<std::optional<std::pair<Result, std::string>>>();
             reopened.read(id, [readPreDelOk](Result r, std::string_view bytes) {
                 *readPreDelOk = {r, std::string(bytes)};
             });
-            QTRY_VERIFY(readPreDelOk->has_value());
-            QCOMPARE((*readPreDelOk)->first, Result::Ok);
-            QCOMPARE((*readPreDelOk)->second, std::string("token-v3"));
-            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
+            NT_TRY_VERIFY(readPreDelOk->has_value());
+            NT_COMPARE((*readPreDelOk)->first, Result::Ok);
+            NT_COMPARE((*readPreDelOk)->second, std::string("token-v3"));
+            NT_COMPARE(tableCount("scrobbler_session_disconnects"), 0);
         }
     }
 };
 
-QTEST_GUILESS_MAIN(ScrobbleSessionsTest)
-#include "test_scrobble_sessions.moc"
+NT_MAIN(ScrobbleSessionsTest)
