@@ -2,11 +2,8 @@
 
 #include "app/AppPaths.h"
 #include "core/FileRatingObservation.h"
-#include "domain/CatalogueObservationInterface.h"
 #include "domain/CoreViews.h"
 #include "domain/GenreSettings.h"
-#include "domain/IdentityConversion.h"
-#include "domain/SourceIndex.h"
 #include "domain/FilePlacements.h"
 #include "domain/RatingIntents.h"
 #include "musicdata/RecordShape.h"
@@ -70,6 +67,9 @@ struct CoreCommand;
 struct ApplyFileBindings;
 struct RatingPublicationRead;
 struct CoreCommandOutcome;
+struct ObservationIdentity;
+struct ExtensionConversionManifest;
+struct ExtensionConversionReport;
 
 enum class CoreErrorCode {
     Unopened, UnsafePath, Busy, WrongApplication, UnknownSchema, Rejected, Cancelled, Storage,

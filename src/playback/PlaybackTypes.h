@@ -2,6 +2,54 @@
 
 #include <string>
 
+// A shared playback endpoint as the sound server names it: `name` is the stable
+// identity (PipeWire node.name / PulseAudio sink name), `label` its description.
+struct OutputEndpoint {
+    std::string name;
+    std::string label;
+};
+
+// Where output is going, for display. `currentEndpoint` is where the stream
+// is linked right now, when the transport can tell; it may differ from the
+// preference while a fallback is active.
+struct OutputStatus {
+    enum class Route {
+        System,      // the session manager chooses
+        Preferred,   // the preferred endpoint is present and requested
+        Waiting,     // the preferred output is missing; playback waits for it
+        Fallback,    // the preferred endpoint is missing; the system route plays
+        Direct,      // exclusive ALSA output
+        Unsupported  // a destination is configured that this transport cannot honor
+    };
+    Route route = Route::System;
+    std::string transport;      // what renders shared audio, e.g. "PulseAudio"
+    std::string transportNote;  // why that transport, when it is not the one asked for
+    std::string preferredEndpoint;
+    std::string preferredLabel;
+    bool preferredAvailable = false;
+    std::string currentEndpoint;
+    std::string currentLabel;
+
+    bool operator==(const OutputStatus &) const = default;
+};
+
+enum class PlaybackState {
+    Stopped,
+    Playing,
+    Paused,
+    Buffering,
+    Error
+};
+
+// What DSD playback the backend can actually do given the installed plugins.
+// Independent flags: a system may decode DSD->PCM, pass DSD through natively,
+// both, or neither. Lets the orchestration warn precisely about what's
+// missing instead of silently failing on a DSD track.
+struct PlaybackDsdSupport {
+    bool nativePassthrough = false;
+    bool pcmDecode = false;
+};
+
 struct PlaybackProfile {
     std::string id = "shared-default";
     std::string name = "Shared output";

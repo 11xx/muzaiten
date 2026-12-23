@@ -1,6 +1,9 @@
 #pragma once
 
+#include "app/AppCore.h"
 #include "core/ScanRoot.h"
+#include "playback/PlaybackBackend.h"
+#include "player/PlayerCore.h"
 #include "runtime/CoreCommands.h"
 #include "runtime/ScanService.h"
 #include "runtime/ImportService.h"

@@ -9,6 +9,7 @@
 #include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
 #include "player/PlaybackSourceBreaker.h"
+#include "player/PlayerTypes.h"
 
 #include <chrono>
 #include <cstddef>
@@ -25,22 +26,6 @@
 
 class PlaybackBackend;
 class PlaybackSessionTracker;
-
-// Auto-advance behaviour when a track ends or the queue runs out.
-enum class RepeatMode {
-    Off,   // stop at end of queue
-    All,   // wrap to the first track at the end of the queue
-    One    // replay the current track
-};
-
-// How the next track is chosen on auto-advance / Next.
-enum class ShuffleMode {
-    Off,      // linear queue order
-    Queue,    // random order within the current queue
-    Library,  // queue shuffle, but with a tunable chance to pull a fresh track
-              // from the whole library instead
-    Radio     // queue shuffle, but library pulls come from the radio provider
-};
 
 // Window-free playback/queue state machine: owns the playback backend, the
 // canonical queue triple (tracks, current index, play-next boundary), the
@@ -77,19 +62,11 @@ public:
         std::string device;
         std::string reason;
     };
-    struct DsdTakeoverRequest {
-        Track track;
-        std::string device;
-        std::int64_t resumePositionMs = 0;
-    };
+    using DsdTakeoverRequest = PlayerDsdTakeoverRequest;
     using PlaybackStartPlanner = std::function<PlaybackStartPlan(const Track &)>;
 
-    enum class StopAfterMode { None, Deadline, NaturalCompletions };
-
-    enum class QueueResetIntent {
-        IntentionalReplace,
-        DerivedEdit,
-    };
+    using StopAfterMode = PlayerStopAfterMode;
+    using QueueResetIntent = PlayerQueueResetIntent;
 
     enum class UndoStatus {
         Applied,
@@ -97,10 +74,7 @@ public:
         Conflict,
     };
 
-    enum class UndoPolicy {
-        PreserveActiveAround,
-        RefuseIfWouldRemoveActive,
-    };
+    using UndoPolicy = PlayerUndoPolicy;
 
     struct UndoOutcome {
         UndoStatus status = UndoStatus::Empty;
@@ -116,11 +90,7 @@ public:
         std::vector<std::string> occurrenceIds;
     };
 
-    struct StopAfterStatus {
-        StopAfterMode mode = StopAfterMode::None;
-        std::int64_t remainingMs = 0;
-        int remainingCompletions = 0;
-    };
+    using StopAfterStatus = PlayerStopAfterStatus;
 
     // Takes ownership of the (required) backend; tests inject a fake.
     explicit PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *loop = nullptr);

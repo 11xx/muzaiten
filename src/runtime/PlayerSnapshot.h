@@ -3,9 +3,10 @@
 #include "core/AsyncResult.h"
 #include "core/RuntimeIdentity.h"
 #include "extensions/ExtensionArtwork.h"
-#include "app/AppCore.h"
-#include "playback/PlaybackBackend.h"
-#include "player/PlayerCore.h"
+#include "playback/PlaybackTypes.h"
+#include "player/MediaResolver.h"
+#include "player/PlayerTypes.h"
+#include "scrobble/BackfillStatus.h"
 
 #include <cstdint>
 #include <memory>
@@ -93,11 +94,11 @@ struct PlayerSnapshot {
     bool mpdImportRunning = false;
     bool ratingSyncRunning = false;
     bool featureIndexMaintenanceRunning = false;
-    AppCore::BackfillStatus backfill;
+    BackfillStatus backfill;
     bool scrobbleOffline = false;
-    PlayerCore::StopAfterStatus stopAfter;
-    std::optional<PlayerCore::DsdTakeoverRequest> pendingDsdTakeover;
-    PlaybackBackend::State state = PlaybackBackend::State::Stopped;
+    PlayerStopAfterStatus stopAfter;
+    std::optional<PlayerDsdTakeoverRequest> pendingDsdTakeover;
+    PlaybackState state = PlaybackState::Stopped;
     bool hasSource = false;
     std::int64_t positionMs = 0;
     std::int64_t durationMs = 0;
@@ -110,7 +111,7 @@ struct PlayerSnapshot {
     std::string technicalInfo;
     OutputStatus output;
     PlaybackProfile playbackProfile;
-    PlaybackBackend::DsdSupport dsdSupport;
+    PlaybackDsdSupport dsdSupport;
     bool supportsSharedEndpoint = false;
     bool canReleaseOutputDevice = false;
     bool canTakeOverOutputDevice = false;

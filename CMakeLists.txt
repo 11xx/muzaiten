@@ -37,10 +37,18 @@ add_compile_options(
 include(CheckCCompilerFlag)
 include(CheckCXXCompilerFlag)
 option(MUZAITEN_FULL_DEBUG_INFO "Emit full DWARF debug info in RelWithDebInfo builds" OFF)
+option(MUZAITEN_PCH "Enable shared C++26 precompiled header for production targets" ON)
+option(MUZAITEN_UNITY_BUILD "Enable curated Unity builds on homogeneous C++ libraries" OFF)
+option(MUZAITEN_FAST_DEV "Use -O1 -g1 for C++ RelWithDebInfo dev builds while keeping hot DSP, search, and render targets optimized" OFF)
 if(NOT MUZAITEN_FULL_DEBUG_INFO)
     add_compile_options(
         $<$<AND:$<CONFIG:RelWithDebInfo>,$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:GNU,Clang>>:-g1>
         $<$<AND:$<CONFIG:RelWithDebInfo>,$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-g1>
+    )
+endif()
+if(MUZAITEN_FAST_DEV)
+    add_compile_options(
+        $<$<AND:$<CONFIG:RelWithDebInfo>,$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-O1>
     )
 endif()
 foreach(codec zstd zlib)
@@ -220,7 +228,7 @@ target_include_directories(muzaiten_musicdata PUBLIC src)
 target_include_directories(muzaiten_musicdata PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/musicdata")
 target_compile_features(muzaiten_musicdata PUBLIC cxx_std_26)
 target_compile_options(muzaiten_musicdata PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
 )
 target_link_libraries(muzaiten_musicdata PRIVATE PkgConfig::ZSTD PkgConfig::GLIB)
 
@@ -246,7 +254,7 @@ add_library(muzaiten_musicdata_adapter STATIC
 )
 set_target_properties(muzaiten_musicdata_adapter PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_compile_options(muzaiten_musicdata_adapter PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
 )
 target_link_libraries(muzaiten_musicdata_adapter PUBLIC muzaiten_musicdata PRIVATE ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 
@@ -606,7 +614,7 @@ function(muzaiten_configure_library target)
     )
     target_compile_features(${target} PUBLIC cxx_std_26)
     target_compile_options(${target} PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
     )
 endfunction()
 
@@ -617,8 +625,64 @@ function(muzaiten_configure_executable target)
     )
     target_compile_features(${target} PRIVATE cxx_std_26)
     target_compile_options(${target} PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
     )
+endfunction()
+
+# Shared C++26 precompiled header anchor covering the top transitive standard
+# headers across production C++ translation units. An OBJECT library keeps it
+# out of TestLibraries.cmake's STATIC_LIBRARY archive collection.
+set(MUZAITEN_PCH_HEADERS
+    <algorithm>
+    <atomic>
+    <chrono>
+    <cmath>
+    <cstdint>
+    <cstring>
+    <deque>
+    <expected>
+    <filesystem>
+    <format>
+    <functional>
+    <map>
+    <memory>
+    <mutex>
+    <optional>
+    <queue>
+    <ranges>
+    <set>
+    <shared_mutex>
+    <string>
+    <string_view>
+    <unordered_map>
+    <unordered_set>
+    <variant>
+    <vector>
+)
+if(MUZAITEN_PCH)
+    set(MUZAITEN_PCH_ANCHOR "${CMAKE_CURRENT_BINARY_DIR}/generated/MuzaitenPchAnchor.cpp")
+    if(NOT EXISTS "${MUZAITEN_PCH_ANCHOR}")
+        file(WRITE "${MUZAITEN_PCH_ANCHOR}" "// Anchor TU for shared C++26 precompiled header.\n")
+    endif()
+    add_library(muzaiten_pch_base OBJECT "${MUZAITEN_PCH_ANCHOR}")
+    set_target_properties(muzaiten_pch_base PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    target_compile_features(muzaiten_pch_base PUBLIC cxx_std_26)
+    target_compile_options(muzaiten_pch_base PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    )
+    target_precompile_headers(muzaiten_pch_base PRIVATE ${MUZAITEN_PCH_HEADERS})
+endif()
+
+function(muzaiten_enable_pch target)
+    if(NOT MUZAITEN_PCH)
+        return()
+    endif()
+    cmake_parse_arguments(_PCH "STANDALONE" "" "" ${ARGN})
+    if(_PCH_STANDALONE)
+        target_precompile_headers(${target} PRIVATE ${MUZAITEN_PCH_HEADERS})
+    else()
+        target_precompile_headers(${target} REUSE_FROM muzaiten_pch_base)
+    endif()
 endfunction()
 
 add_library(muzaiten_version STATIC "${CMAKE_CURRENT_BINARY_DIR}/generated/Version.cpp")
@@ -869,6 +933,11 @@ set_source_files_properties(src/search/fold/FoldData.cpp PROPERTIES OBJECT_DEPEN
 add_library(muzaiten_search STATIC ${MUZAITEN_SEARCH_SOURCES} ${MUZAITEN_FOLD_GENERATED})
 set_target_properties(muzaiten_search PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_search)
+if(MUZAITEN_FAST_DEV)
+    target_compile_options(muzaiten_search PRIVATE
+        $<$<AND:$<CONFIG:RelWithDebInfo>,$<CXX_COMPILER_ID:GNU,Clang>>:-O2>
+    )
+endif()
 target_link_libraries(muzaiten_search PUBLIC muzaiten_core muzaiten_native)
 muzaiten_require_qt_free(muzaiten_search "")
 
@@ -1377,6 +1446,253 @@ if(FONTCONFIG_FOUND)
     target_compile_definitions(muzaiten-umber PRIVATE MUZAITEN_HAVE_FONTCONFIG=1)
 endif()
 muzaiten_require_qt_free(muzaiten-umber "")
+
+# Shared C++26 PCH wiring for compatible production targets. Excludes C11
+# targets, vendored libraries, credentials (muzaiten_lastfm_credentials),
+# deterministic DSP (muzaiten_dsp), generated sources, release-fixture sources,
+# hidden-visibility modules, and all test targets.
+if(MUZAITEN_PCH)
+    set_source_files_properties(
+        "${MUZAITEN_RELEASE_WORKER_EMBED}"
+        src/extensions/ExtensionReleaseStore.cpp
+        src/extensions/ExtensionActivationCheck.cpp
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON
+    )
+    foreach(_pch_target IN ITEMS
+        muzaiten_musicdata
+        muzaiten_musicdata_adapter
+        muzaiten_core_native
+        muzaiten_fs
+        muzaiten_store_paths
+        muzaiten_domain
+        muzaiten_helper_paths
+        muzaiten_native
+        muzaiten_core
+        muzaiten_sql
+        muzaiten_db
+        muzaiten_features
+        muzaiten_audio_fingerprint
+        muzaiten_authority
+        muzaiten_reco
+        muzaiten_scrobble
+        muzaiten_playlist
+        muzaiten_player
+        muzaiten_playback
+        muzaiten_scanner
+        muzaiten_ipc
+        muzaiten_mpd_client
+        muzaiten_mpd
+        muzaiten_mpris
+        muzaiten_catalogue_search
+        muzaiten_artwork_engine
+        muzaiten_artwork
+        muzaiten_runtime
+        muzaiten_cli
+    )
+        muzaiten_enable_pch(${_pch_target})
+    endforeach()
+    if(MUZAITEN_FAST_DEV)
+        # muzaiten_search stays at -O2 while muzaiten_pch_base compiles at -O1.
+        muzaiten_enable_pch(muzaiten_search STANDALONE)
+    else()
+        muzaiten_enable_pch(muzaiten_search)
+    endif()
+    # Executables compile with -fPIE and cannot reuse a -fPIC PCH.
+    muzaiten_enable_pch(muzaiten STANDALONE)
+endif()
+
+# Opt-in curated Unity builds using explicit UNITY_BUILD_MODE GROUP batches on
+# homogeneous C++ targets. Every group has disjoint anonymous-namespace and
+# file-scope symbols, avoids merging large standalone translation units, and
+# excludes C11, vendored, generated, credential, DSP, and release-fixture files.
+if(MUZAITEN_UNITY_BUILD)
+    function(muzaiten_unity_group group_name)
+        set_source_files_properties(${ARGN} PROPERTIES UNITY_GROUP "${group_name}")
+    endfunction()
+
+    # GCC treats #include'd .cpp files inside CMake-generated Unity sources as
+    # headers when checking -Wsubobject-linkage on anonymous-namespace members.
+    function(muzaiten_enable_unity_target target)
+        set_target_properties(${target} PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
+        target_compile_options(${target} PRIVATE
+            $<$<CXX_COMPILER_ID:GNU>:-Wno-subobject-linkage>
+        )
+    endfunction()
+
+    set_source_files_properties(
+        "${MUZAITEN_RELEASE_WORKER_EMBED}"
+        src/extensions/ExtensionReleaseStore.cpp
+        src/extensions/ExtensionActivationCheck.cpp
+        src/search/fold/FoldData.cpp
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+    )
+
+    muzaiten_enable_unity_target(muzaiten)
+    muzaiten_unity_group(muzaiten_g1 src/cli/StorageCheck.cpp src/indexer/FeaturesPack.cpp)
+    muzaiten_unity_group(muzaiten_g2 src/cli/CheckpointSurvivorCli.cpp src/cli/PortableCli.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_artwork)
+    muzaiten_unity_group(muzaiten_artwork_g1 src/scanner/ArtworkCache.cpp src/scanner/ArtworkCodec.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_core)
+    muzaiten_unity_group(muzaiten_core_g1
+        src/app/ShutdownSignalGuard.cpp src/core/AsyncResult.cpp src/core/HumanQuantity.cpp
+        src/core/MediaRef.cpp src/core/MusicSort.cpp src/core/QueuePlaylistDiff.cpp
+        src/core/TrackDisplay.cpp src/core/TrackJson.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_core_native)
+    muzaiten_unity_group(muzaiten_core_native_g1
+        src/core/AllocatorTuning.cpp src/core/FileRatingObservation.cpp src/core/GenreTags.cpp
+        src/core/MetadataBlob.cpp src/core/SecretRedactor.cpp src/core/StreamRepresentation.cpp
+        src/core/TimingHistory.cpp src/projections/MappedProjection.cpp)
+    muzaiten_unity_group(muzaiten_core_native_g2 src/core/Rating.cpp src/core/ThreadGuard.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_db)
+    muzaiten_unity_group(muzaiten_db_g1
+        src/db/PlaylistDatabase.cpp src/db/SearchRevision.cpp src/db/SettingsMirror.cpp src/db/SettingsStore.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_domain)
+    muzaiten_unity_group(muzaiten_domain_g1
+        src/domain/DomainCoordinator.cpp src/domain/HistoryCounts.cpp
+        src/domain/PortableReadBarrier.cpp src/domain/RatingPublicationProof.cpp)
+    muzaiten_unity_group(muzaiten_domain_g2 src/domain/Checkpoint.cpp src/domain/PortableMatch.cpp)
+    muzaiten_unity_group(muzaiten_domain_g3
+        src/domain/CheckpointGenreSettings.cpp src/domain/CoreCatalogueViews.cpp
+        src/domain/FileCaptures.cpp src/domain/RatingIntents.cpp)
+    muzaiten_unity_group(muzaiten_domain_g4
+        src/domain/CoreViewIndexes.cpp src/domain/CoreViews.cpp src/domain/HistoryCountGraph.cpp
+        src/domain/PairProtocol.cpp src/domain/PublicListingIdentity.cpp)
+    muzaiten_unity_group(muzaiten_domain_g5
+        src/domain/AudioVerifyLoader.cpp src/domain/CheckpointSurvivorJson.cpp src/domain/CoreAliases.cpp
+        src/domain/FilePlacements.cpp src/domain/GenerationLease.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_features)
+    muzaiten_unity_group(muzaiten_features_g1
+        src/features/ArtworkSignatures.cpp src/features/FeatureStore.cpp src/features/FeatureStoreLock.cpp
+        src/features/FeatureStoreProvenance.cpp src/features/ProviderClient.cpp src/features/QualityRank.cpp
+        src/features/Sha256Stream.cpp src/projections/FeaturesProjection.cpp)
+    muzaiten_unity_group(muzaiten_features_g2
+        src/features/AnalysisSource.cpp src/features/ArtworkPdq.cpp src/features/QueryEmbedding.cpp
+        src/features/QueryVectorCache.cpp src/features/SongIdentity.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_fs)
+    muzaiten_unity_group(muzaiten_fs_g1 src/fs/FilePublish.cpp src/fs/MediaProbe.cpp src/fs/PathResolver.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_ipc)
+    muzaiten_unity_group(muzaiten_ipc_g1
+        src/ipc/IpcPolicy.cpp src/ipc/IpcServer.cpp src/ipc/IpcSocket.cpp src/ipc/RuntimeIpcClient.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_mpd_client)
+    muzaiten_unity_group(muzaiten_mpd_client_g1 src/mpd/MpdClient.cpp src/mpd/MpdConfig.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_musicdata)
+    muzaiten_unity_group(muzaiten_musicdata_g1
+        src/musicdata/Cbor.cpp src/musicdata/PortableInput.cpp src/musicdata/RecordMerge.cpp
+        src/musicdata/SharingProjection.cpp src/musicdata/TransformIO.cpp
+        src/musicdata/Twin.cpp src/musicdata/TypeId.cpp)
+    muzaiten_unity_group(muzaiten_musicdata_g2
+        src/musicdata/ClaimGraph.cpp src/musicdata/DocumentTransform.cpp
+        src/musicdata/Framing.cpp src/musicdata/PlaylistHistory.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_musicdata_adapter)
+    muzaiten_unity_group(muzaiten_musicdata_adapter_g1
+        src/musicdata/AdapterDatabase.cpp src/musicdata/AdapterIndex.cpp
+        src/musicdata/AdapterRequest.cpp src/musicdata/AdapterViewGraph.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_native)
+    muzaiten_unity_group(muzaiten_native_g1
+        src/native/EventLoop.cpp src/native/HttpClient.cpp src/native/Json.cpp src/native/Process.cpp
+        src/native/Sockets.cpp src/native/SqliteDb.cpp src/native/ThreadPool.cpp src/native/Utf8.cpp)
+    muzaiten_unity_group(muzaiten_native_g2
+        src/native/BackgroundHttpClient.cpp src/native/Crypto.cpp src/native/Fs.cpp
+        src/native/Log.cpp src/native/NetAddr.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_playback)
+    muzaiten_unity_group(muzaiten_playback_g1
+        src/playback/AudioDeviceControl.cpp src/playback/GStreamerInit.cpp src/playback/GstPlaybackAnalysis.cpp
+        src/playback/GstPlaybackTiming.cpp src/playback/HostStreamFetcher.cpp src/playback/OutputEndpointMonitor.cpp
+        src/playback/PipeWireStreamWatch.cpp src/playback/StreamWatermarks.cpp)
+    muzaiten_unity_group(muzaiten_playback_g2
+        src/playback/DirectDeviceResolver.cpp src/playback/PlaybackProfileJson.cpp src/playback/StreamByteBuffer.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_player)
+    muzaiten_unity_group(muzaiten_player_g1
+        src/extensions/ServiceRouting.cpp src/player/LocalMediaResolver.cpp
+        src/player/PlaybackSessionTracker.cpp src/player/PlaybackSourceBreaker.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_playlist)
+    muzaiten_unity_group(muzaiten_playlist_g1
+        src/playlist/PlaylistDropImportWorker.cpp src/playlist/PlaylistExport.cpp src/playlist/PlaylistImport.cpp
+        src/playlist/PlaylistImportWorker.cpp src/playlist/PlaylistMatchIndex.cpp src/playlist/PlaylistMatcher.cpp
+        src/playlist/PlaylistParseWorker.cpp src/playlist/import/YouTubeImport.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_reco)
+    muzaiten_unity_group(muzaiten_reco_g1
+        src/features/AudioAnalysisData.cpp src/reco/AffinityPool.cpp src/reco/GenreCuration.cpp
+        src/reco/RadioSession.cpp src/reco/ReasonText.cpp src/reco/TasteProfileData.cpp
+        src/reco/TrackScorer.cpp src/reco/WeightLearner.cpp)
+    muzaiten_unity_group(muzaiten_reco_g2
+        src/reco/ArtistRadio.cpp src/reco/RadioFilters.cpp src/reco/RadioMix.cpp src/reco/TasteProfile.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_runtime)
+    muzaiten_unity_group(muzaiten_runtime_g1
+        src/runtime/ImportService.cpp src/runtime/ArtworkTelemetry.cpp src/runtime/RuntimeIpcV2_Scrobble.cpp)
+    muzaiten_unity_group(muzaiten_runtime_g2
+        src/app/RadioPreparation.cpp src/extensions/ExtensionProcess.cpp src/extensions/ExtensionSecretVault.cpp)
+    muzaiten_unity_group(muzaiten_runtime_g3
+        src/app/LegacySource.cpp src/extensions/ExtensionCatalogueWire.cpp src/runtime/ObservedPlaylists.cpp)
+    muzaiten_unity_group(muzaiten_runtime_g4
+        src/app/StartupStorage.cpp src/extensions/ExtensionHost_Playlists.cpp
+        src/extensions/ExtensionOutbox.cpp src/runtime/ObservedDraft.cpp)
+    muzaiten_unity_group(muzaiten_runtime_g5
+        src/extensions/ExtensionSecrets.cpp src/extensions/ObservationLookup.cpp
+        src/runtime/OutputController.cpp src/runtime/RatingSyncService.cpp)
+    muzaiten_unity_group(muzaiten_runtime_g6
+        src/extensions/ExtensionArtworkWorker.cpp src/extensions/ExtensionManifest.cpp
+        src/extensions/ExtensionMediaResolver.cpp src/runtime/RemotePlaylist.cpp
+        src/runtime/ScanService.cpp src/scrobble/ScrobbleSessions.cpp)
+    muzaiten_unity_group(muzaiten_runtime_g7
+        src/app/DesktopControl.cpp src/app/SelectedHistory.cpp src/extensions/ExtensionSettings.cpp
+        src/extensions/ExtensionTypes.cpp src/runtime/AnalysisService.cpp src/runtime/LibraryWriter.cpp
+        src/runtime/PlaybackStateKeeper.cpp src/runtime/SnapshotPublisher.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_scanner)
+    muzaiten_unity_group(muzaiten_scanner_g1
+        src/domain/binding/LocalFileBinding.cpp src/scanner/FileRatingContainer.cpp src/scanner/PathMetadataGuesser.cpp
+        src/scanner/RatingFilePublication.cpp src/scanner/RatingTagSyncWorker.cpp src/scanner/ScanDelivery.cpp
+        src/scanner/ScanPipeline.cpp src/scanner/TagReader.cpp)
+    muzaiten_unity_group(muzaiten_scanner_g2
+        src/scanner/DirectoryExclusion.cpp src/scanner/DirectoryWalker.cpp src/scanner/FileRatingMirror.cpp
+        src/scanner/LegacyScanStore.cpp src/scanner/ScanIngestService.cpp src/scanner/ScanStore.cpp
+        src/scanner/TagRating.cpp src/scanner/TagRatingWriter.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_scrobble)
+    muzaiten_unity_group(muzaiten_scrobble_g1
+        src/scrobble/BackfillParse.cpp src/scrobble/HistoryWriter.cpp src/scrobble/LastFmApi.cpp
+        src/scrobble/LastFmScrobbler.cpp src/scrobble/ListenBrainzHub.cpp src/scrobble/ListenBrainzUrl.cpp
+        src/scrobble/ScrobbleDeliveryStore.cpp src/scrobble/ScrobbleDestination.cpp)
+    muzaiten_unity_group(muzaiten_scrobble_g2
+        src/scrobble/ListenBrainzScrobbler.cpp src/scrobble/PlayEventRecorder.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_search)
+    muzaiten_unity_group(muzaiten_search_g1
+        src/projections/CatalogueSnapshot.cpp src/search/IndexCache.cpp src/search/NarrowingCache.cpp
+        src/search/SearchMatcher.cpp src/search/SearchQuery.cpp
+        src/search/fold/FoldJapanese.cpp src/search/fold/FoldThai.cpp)
+    muzaiten_unity_group(muzaiten_search_g2
+        src/search/Exclusion.cpp src/search/RankConfig.cpp src/search/ResultRanker.cpp
+        src/search/SearchIndex.cpp src/search/fold/FoldAbjad.cpp src/search/fold/FoldAlphabets.cpp
+        src/search/fold/FoldKorean.cpp src/search/fold/FoldTibetan.cpp)
+    muzaiten_unity_group(muzaiten_search_g3
+        src/search/FuzzyMatch.cpp src/search/SearchRecord.cpp src/search/fold/FoldBrahmic.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_sql)
+    muzaiten_unity_group(muzaiten_sql_g1 src/db/SqlUtil.cpp src/db/WalCheckpointer.cpp)
+
+    muzaiten_enable_unity_target(muzaiten_store_paths)
+    muzaiten_unity_group(muzaiten_store_paths_g1
+        src/app/StoreGeneration.cpp src/app/StorePathChecks.cpp src/domain/CorePath.cpp)
+endif()
 
 # Installation (freedesktop integration). Lets distro packaging and `make dev`
 # alike drop the binary plus a desktop entry, icon, and AppStream metadata into

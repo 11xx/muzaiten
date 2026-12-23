@@ -4,6 +4,7 @@
 #include "app/StoreFile.h"
 #include "domain/DomainCommands.h"
 #include "extensions/ExtensionArtwork.h"
+#include "extensions/ExtensionCatalogue.h"
 #include "extensions/ServiceRouting.h"
 #include "native/EventLoop.h"
 #include "native/Signal.h"
@@ -13,6 +14,8 @@
 #include "runtime/RatingSyncService.h"
 #include "runtime/ScanService.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
+#include "scrobble/ScrobbleDestination.h"
+#include "scrobble/ScrobbleSessions.h"
 
 #include <chrono>
 #include <cstdint>

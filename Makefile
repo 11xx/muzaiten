@@ -74,6 +74,9 @@ help:
 		'  CMAKE_GENERATOR=Ninja' \
 		'  CMAKE_BUILD_TYPE=Release' \
 		'  PREFIX=/usr            (install prefix; default ~/.local, no sudo)' \
+		'  MUZAITEN_PCH=ON|OFF    (shared C++26 precompiled header; default ON)' \
+		'  MUZAITEN_UNITY_BUILD=ON|OFF  (curated Unity build for fast cold builds; default OFF)' \
+		'  MUZAITEN_FAST_DEV=ON|OFF     (RelWithDebInfo -O1 -g1 dev preset; default OFF)' \
 		'  MUZAITEN_LASTFM_API_KEY=...     (set in .env or environment; passed via env, not CMake cache)' \
 		'  MUZAITEN_LASTFM_SHARED_SECRET=...'
 
@@ -93,6 +96,9 @@ configure:
 		$(if $(NINJA),-DCMAKE_MAKE_PROGRAM="$(NINJA)") \
 		$(if $(CMAKE_BUILD_TYPE),-DCMAKE_BUILD_TYPE="$(CMAKE_BUILD_TYPE)") \
 		$(if $(LINKER_TYPE),-DCMAKE_LINKER_TYPE="$(LINKER_TYPE)") \
+		$(if $(MUZAITEN_PCH),-DMUZAITEN_PCH="$(MUZAITEN_PCH)") \
+		$(if $(MUZAITEN_UNITY_BUILD),-DMUZAITEN_UNITY_BUILD="$(MUZAITEN_UNITY_BUILD)") \
+		$(if $(MUZAITEN_FAST_DEV),-DMUZAITEN_FAST_DEV="$(MUZAITEN_FAST_DEV)") \
 		-DCMAKE_C_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);$(cache_options))" \
 		-DCMAKE_CXX_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);$(cache_options))"
 

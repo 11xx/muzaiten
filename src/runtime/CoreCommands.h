@@ -64,10 +64,10 @@ struct CoreCommand {
     bool startPaused = false;
     bool explicitJump = false;
     bool userInitiated = true;
-    PlayerCore::QueueResetIntent resetIntent = PlayerCore::QueueResetIntent::IntentionalReplace;
+    PlayerQueueResetIntent resetIntent = PlayerQueueResetIntent::IntentionalReplace;
     std::optional<Async::Revision> expectedQueueRevision{};
     std::optional<Async::Revision> expectedPlaylistRevision{};
-    PlayerCore::UndoPolicy undoPolicy = PlayerCore::UndoPolicy::PreserveActiveAround;
+    PlayerUndoPolicy undoPolicy = PlayerUndoPolicy::PreserveActiveAround;
     bool recordUndo = true;
     PlaybackProfile profile{};
 };

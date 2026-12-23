@@ -13,46 +13,9 @@
 #include <string_view>
 #include <vector>
 
-// A shared playback endpoint as the sound server names it: `name` is the stable
-// identity (PipeWire node.name / PulseAudio sink name), `label` its description.
-struct OutputEndpoint {
-    std::string name;
-    std::string label;
-};
-
-// Where output is going, for display. `currentEndpoint` is where the stream
-// is linked right now, when the transport can tell; it may differ from the
-// preference while a fallback is active.
-struct OutputStatus {
-    enum class Route {
-        System,      // the session manager chooses
-        Preferred,   // the preferred endpoint is present and requested
-        Waiting,     // the preferred output is missing; playback waits for it
-        Fallback,    // the preferred endpoint is missing; the system route plays
-        Direct,      // exclusive ALSA output
-        Unsupported  // a destination is configured that this transport cannot honor
-    };
-    Route route = Route::System;
-    std::string transport;      // what renders shared audio, e.g. "PulseAudio"
-    std::string transportNote;  // why that transport, when it is not the one asked for
-    std::string preferredEndpoint;
-    std::string preferredLabel;
-    bool preferredAvailable = false;
-    std::string currentEndpoint;
-    std::string currentLabel;
-
-    bool operator==(const OutputStatus &) const = default;
-};
-
 class PlaybackBackend {
 public:
-    enum class State {
-        Stopped,
-        Playing,
-        Paused,
-        Buffering,
-        Error
-    };
+    using State = PlaybackState;
 
     // How the next play()/loadPaused() renders audio. NativeDsd builds a
     // dedicated DSD-passthrough pipeline straight to the DAC (bit-perfect);
@@ -60,14 +23,7 @@ public:
     // changed via setOutputMode().
     enum class OutputMode { Normal, NativeDsd };
 
-    // What DSD playback the backend can actually do given the installed plugins.
-    // Independent flags: a system may decode DSD->PCM, pass DSD through natively,
-    // both, or neither. Lets the orchestration warn precisely about what's
-    // missing instead of silently failing on a DSD track.
-    struct DsdSupport {
-        bool nativePassthrough = false;
-        bool pcmDecode = false;
-    };
+    using DsdSupport = PlaybackDsdSupport;
 
     PlaybackBackend() = default;
     virtual ~PlaybackBackend() = default;

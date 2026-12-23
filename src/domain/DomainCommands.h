@@ -5,6 +5,7 @@
 #include "domain/AuthorityTypes.h"
 #include "domain/CatalogueObservationInterface.h"
 #include "domain/HistoryStore.h"
+#include "domain/IdentityConversion.h"
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/PlacementWalk.h"
 
