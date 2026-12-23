@@ -224,6 +224,7 @@ class CoreChromaprintEvidenceTest final : public QObject {
     Q_OBJECT
 
 private slots:
+    void lazyChromaprintParityAndMissingLibraryDiagnostics();
     void acoustIdTagExtractionAndLink();
     void admitChromaprintIdempotentStaleAndFeaturesImport();
     void cliIdentityFingerprintAndMdmConformExport();
@@ -231,6 +232,172 @@ private slots:
     void draft6ArtworkIndexBatchAndResolution();
     void artworkDraft5LegacyMigrationAndCheckpointRoundTrip();
 };
+
+void CoreChromaprintEvidenceTest::lazyChromaprintParityAndMissingLibraryDiagnostics()
+{
+    const auto previousLib = qgetenv("MUZAITEN_CHROMAPRINT_LIB");
+    const QScopeGuard restoreLib([previousLib] {
+        if (previousLib.isEmpty()) qunsetenv("MUZAITEN_CHROMAPRINT_LIB");
+        else qputenv("MUZAITEN_CHROMAPRINT_LIB", previousLib);
+    });
+    qunsetenv("MUZAITEN_CHROMAPRINT_LIB");
+
+    std::string availErr = "stale";
+    QVERIFY2(features::AudioFingerprint::preload(&availErr), availErr.c_str());
+    QVERIFY(availErr.empty());
+    QVERIFY2(features::AudioFingerprint::isAvailable(&availErr), availErr.c_str());
+    QVERIFY(availErr.empty());
+
+    // Build deterministic 8s multi-chord mono PCM at 22,050 Hz and verify raw +
+    // AcoustID encoded parity across int16, float, and StreamingChromaprint.
+    constexpr int kRate = features::kChromaprintDecodeSampleRateHz;
+    constexpr int kSeconds = 8;
+    constexpr std::size_t kSamples = static_cast<std::size_t>(kRate) * kSeconds;
+    std::vector<std::int16_t> pcm16(kSamples);
+    std::vector<float> pcmFloat(kSamples);
+    constexpr double kTwoPi = 6.28318530717958647692;
+    for (std::size_t i = 0; i < kSamples; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(kRate);
+        const double v = 0.35 * std::sin(kTwoPi * 261.63 * t)
+            + 0.25 * std::sin(kTwoPi * 329.63 * t + 0.5 * std::sin(kTwoPi * 2.0 * t))
+            + 0.20 * std::sin(kTwoPi * 392.00 * t + std::sin(kTwoPi * 0.5 * t));
+        pcmFloat[i] = static_cast<float>(v);
+        pcm16[i] = static_cast<std::int16_t>(std::lrint(std::clamp(v, -1.0, 1.0) * 32767.0));
+    }
+
+    const auto int16Fp = features::fingerprintFromInt16Pcm(pcm16, kRate);
+    QVERIFY2(int16Fp.has_value(), int16Fp.has_value() ? "" : int16Fp.error().c_str());
+    QVERIFY(!int16Fp->rawFingerprint.empty());
+    QCOMPARE(int16Fp->rawFingerprint.size() % 4, std::size_t{0});
+
+    const auto floatFp = features::fingerprintFromFloatPcm(pcmFloat, kRate);
+    QVERIFY2(floatFp.has_value(), floatFp.has_value() ? "" : floatFp.error().c_str());
+    QCOMPARE(floatFp->rawFingerprint, int16Fp->rawFingerprint);
+
+    features::StreamingChromaprint streaming;
+    QVERIFY(!streaming.active());
+    QVERIFY(streaming.start(kRate));
+    QVERIFY(streaming.active());
+    constexpr std::size_t kFeedStep = 4096;
+    for (std::size_t off = 0; off < pcm16.size(); off += kFeedStep) {
+        const std::size_t count = std::min(kFeedStep, pcm16.size() - off);
+        streaming.feedMonoInt16(std::span<const std::int16_t>(pcm16.data() + off, count));
+    }
+    const auto streamFp = streaming.finish();
+    QVERIFY2(streamFp.has_value(), streamFp.has_value() ? "" : streamFp.error().c_str());
+    QCOMPARE(streamFp->rawFingerprint, int16Fp->rawFingerprint);
+
+    const auto encodedBatch = features::encodeForAcoustId(int16Fp->rawFingerprint, int16Fp->algorithm);
+    const auto encodedStream = features::encodeForAcoustId(streamFp->rawFingerprint, streamFp->algorithm);
+    QVERIFY2(encodedBatch.has_value(), encodedBatch.has_value() ? "" : encodedBatch.error().c_str());
+    QVERIFY2(encodedStream.has_value(), encodedStream.has_value() ? "" : encodedStream.error().c_str());
+    QVERIFY(!encodedBatch->empty());
+    QCOMPARE(*encodedStream, *encodedBatch);
+
+    QTemporaryDir media;
+    QVERIFY(media.isValid());
+    const QString flac = media.filePath(u"chord.flac"_s);
+    QVERIFY(writeChordFlac(flac, u"Chord"_s, u"Artist"_s, u"Album"_s));
+
+    // Deterministic missing-library path: every entrypoint must fail with a
+    // clear diagnostic instead of silently producing empty fingerprints.
+    const QByteArray missingLib = "/nonexistent/libchromaprint.so.1";
+    qputenv("MUZAITEN_CHROMAPRINT_LIB", missingLib);
+
+    std::string missingErr;
+    QVERIFY(!features::AudioFingerprint::isAvailable(&missingErr));
+    QVERIFY2(missingErr.find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos
+        && missingErr.find("/nonexistent/libchromaprint.so.1") != std::string::npos,
+        missingErr.c_str());
+
+    const auto missingInt16 = features::fingerprintFromInt16Pcm(pcm16, kRate);
+    QVERIFY(!missingInt16.has_value());
+    QVERIFY2(missingInt16.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
+        missingInt16.error().c_str());
+
+    const auto missingFloat = features::fingerprintFromFloatPcm(pcmFloat, kRate);
+    QVERIFY(!missingFloat.has_value());
+    QVERIFY2(missingFloat.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
+        missingFloat.error().c_str());
+
+    const auto missingEncode = features::encodeForAcoustId(int16Fp->rawFingerprint, int16Fp->algorithm);
+    QVERIFY(!missingEncode.has_value());
+    QVERIFY2(missingEncode.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
+        missingEncode.error().c_str());
+
+    const auto missingFile = features::decodeAndFingerprintFile(QFile::encodeName(flac).toStdString());
+    QVERIFY(!missingFile.has_value());
+    QVERIFY2(missingFile.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
+        missingFile.error().c_str());
+
+    features::StreamingChromaprint unavailableStream;
+    QVERIFY(!unavailableStream.start(kRate));
+    QVERIFY(!unavailableStream.active());
+
+    // Offline features CLI must also fail explicitly with a diagnostic when
+    // Chromaprint cannot be loaded.
+    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITEN_BINARY"));
+    if (!ctlBin.isEmpty() && QFileInfo::exists(ctlBin)) {
+        const QString libDbPath = media.filePath(u"library.sqlite"_s);
+        const QString featDbPath = media.filePath(u"features.sqlite"_s);
+        {
+            sqlite3 *db = nullptr;
+            QCOMPARE(sqlite3_open(QFile::encodeName(libDbPath).constData(), &db), SQLITE_OK);
+            const QScopeGuard closeDb([&] { sqlite3_close(db); });
+            QCOMPARE(sqlite3_exec(db,
+                "CREATE TABLE tracks("
+                " path TEXT PRIMARY KEY,"
+                " file_mtime INTEGER NOT NULL,"
+                " file_size INTEGER NOT NULL,"
+                " duration_ms INTEGER,"
+                " scan_error TEXT,"
+                " missing INTEGER NOT NULL DEFAULT 0)",
+                nullptr, nullptr, nullptr), SQLITE_OK);
+            struct stat st{};
+            QCOMPARE(::stat(QFile::encodeName(flac).constData(), &st), 0);
+            sqlite3_stmt *stmt = nullptr;
+            QCOMPARE(sqlite3_prepare_v2(db,
+                "INSERT INTO tracks(path, file_mtime, file_size, duration_ms, missing) VALUES(?1, ?2, ?3, 8000, 0)",
+                -1, &stmt, nullptr), SQLITE_OK);
+            const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+            const QByteArray utf8 = flac.toUtf8();
+            sqlite3_bind_text(stmt, 1, utf8.constData(), utf8.size(), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(st.st_mtime));
+            sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(st.st_size));
+            QCOMPARE(sqlite3_step(stmt), SQLITE_DONE);
+        }
+
+        QProcess proc;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.remove(u"MUZAITEN_STORE_GENERATION"_s);
+        env.insert(u"MUZAITEN_STATE_ROOT"_s, media.filePath(u"state"_s));
+        env.insert(u"MUZAITEN_CHROMAPRINT_LIB"_s, QString::fromLatin1(missingLib));
+        proc.setProcessEnvironment(env);
+        proc.start(ctlBin, {
+            u"features"_s, u"refresh"_s,
+            u"--library"_s, libDbPath,
+            u"--features"_s, featDbPath,
+            u"--stage"_s, u"identity"_s,
+            u"--jobs"_s, u"1"_s,
+        });
+        QVERIFY(proc.waitForFinished(30000));
+        const QString stderrText = QString::fromUtf8(proc.readAllStandardError());
+        QVERIFY2(proc.exitCode() != 0,
+            qPrintable(u"Expected non-zero exit when Chromaprint is missing, stderr: "_s + stderrText));
+        QVERIFY2(stderrText.contains(u"Chromaprint"_s, Qt::CaseInsensitive)
+            && stderrText.contains(u"/nonexistent/libchromaprint.so.1"_s),
+            qPrintable(u"Expected missing-Chromaprint diagnostic, got: "_s + stderrText));
+        if (QFileInfo::exists(featDbPath)) {
+            QCOMPARE(sqlInt(featDbPath, "SELECT count(*) FROM files"), 0);
+        }
+    }
+
+    // Clearing the override restores normal fingerprinting in the same process.
+    qunsetenv("MUZAITEN_CHROMAPRINT_LIB");
+    const auto restoredFp = features::fingerprintFromInt16Pcm(pcm16, kRate);
+    QVERIFY2(restoredFp.has_value(), restoredFp.has_value() ? "" : restoredFp.error().c_str());
+    QCOMPARE(restoredFp->rawFingerprint, int16Fp->rawFingerprint);
+}
 
 void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
 {

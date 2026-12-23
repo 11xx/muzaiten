@@ -2716,6 +2716,12 @@ void AppCore::armPlaybackFingerprintIfNeeded(const Track &track,
             }
         }
     }
+    // Preload Chromaprint on the runtime thread before arming the backend so
+    // the GStreamer sink caps pad probe never performs first-use dlopen().
+    if (!muzaiten::features::AudioFingerprint::preload()) {
+        disarm();
+        return;
+    }
     const std::string targetUri = ref->toUri();
     m_armedFingerprintUri = targetUri;
     m_armedFingerprintTrack = track;

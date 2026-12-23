@@ -36,6 +36,12 @@ struct AudioAlignment {
     int offsetFrames = 0;
 };
 
+struct AudioFingerprint {
+    // Load and validate the Chromaprint shared library ahead of audio-thread use.
+    static bool preload(std::string *errorOut = nullptr);
+    static bool isAvailable(std::string *errorOut = nullptr);
+};
+
 std::vector<std::uint8_t> packRawFingerprint(std::span<const std::uint32_t> frames);
 std::vector<std::uint32_t> unpackRawFingerprint(std::span<const std::uint8_t> raw);
 

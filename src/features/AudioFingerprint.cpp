@@ -1,30 +1,197 @@
 #include "features/AudioFingerprint.h"
 
+#include "native/Log.h"
 #include "native/Process.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 
-#include <chromaprint.h>
 #include <sqlite3.h>
 
 namespace muzaiten::features {
 namespace {
 
 constexpr int kDecodeTimeoutMs = 120'000;
+// Matches CHROMAPRINT_ALGORITHM_DEFAULT (CHROMAPRINT_ALGORITHM_TEST2) from <chromaprint.h>.
+constexpr int kChromaprintAlgorithmDefault = 1;
+constexpr const char *kChromaprintEnvVar = "MUZAITEN_CHROMAPRINT_LIB";
+
+struct ChromaprintContext;
+
+struct ChromaprintApi {
+    void *handle = nullptr;
+    ChromaprintContext *(*create)(int algorithm) = nullptr;
+    void (*destroy)(ChromaprintContext *ctx) = nullptr;
+    int (*start)(ChromaprintContext *ctx, int sampleRate, int numChannels) = nullptr;
+    int (*feed)(ChromaprintContext *ctx, const std::int16_t *data, int size) = nullptr;
+    int (*finish)(ChromaprintContext *ctx) = nullptr;
+    int (*getRawFingerprint)(ChromaprintContext *ctx, std::uint32_t **fingerprint, int *size) = nullptr;
+    int (*encodeFingerprint)(const std::uint32_t *fp, int size, int algorithm,
+                             char **encodedFp, int *encodedSize, int base64) = nullptr;
+    void (*dealloc)(void *ptr) = nullptr;
+};
+
+struct LoaderState {
+    std::mutex mutex;
+    std::atomic<const ChromaprintApi *> defaultApi{nullptr};
+    bool defaultLoadFailed = false;
+    std::string defaultError;
+    // Loaded handles stay open for process lifetime so libchromaprint and its
+    // transitive runtime state remain valid across concurrent callers.
+    std::unique_ptr<ChromaprintApi> ownedDefault;
+    std::unordered_map<std::string, std::unique_ptr<ChromaprintApi>> loadedByOverride;
+};
+
+LoaderState &loaderState()
+{
+    static LoaderState state;
+    return state;
+}
+
+template <typename Fn>
+bool bindSymbol(void *handle, const char *name, Fn &slot, std::string &errorOut)
+{
+    (void)::dlerror();
+    void *sym = ::dlsym(handle, name);
+    const char *err = ::dlerror();
+    if (sym == nullptr || err != nullptr) {
+        errorOut = std::string("missing symbol '") + name + "'";
+        if (err != nullptr && err[0] != '\0') {
+            errorOut += ": ";
+            errorOut += err;
+        }
+        return false;
+    }
+    std::memcpy(&slot, &sym, sizeof(slot));
+    return true;
+}
+
+std::unique_ptr<ChromaprintApi> loadLibraryFromCandidate(const std::string &candidate, std::string &errorOut)
+{
+    (void)::dlerror();
+    void *handle = ::dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (handle == nullptr) {
+        const char *err = ::dlerror();
+        errorOut = err != nullptr && err[0] != '\0' ? std::string(err) : std::string("unknown dlopen error");
+        return nullptr;
+    }
+
+    auto api = std::make_unique<ChromaprintApi>();
+    api->handle = handle;
+    std::string symErr;
+    const bool ok =
+        bindSymbol(handle, "chromaprint_new", api->create, symErr) &&
+        bindSymbol(handle, "chromaprint_free", api->destroy, symErr) &&
+        bindSymbol(handle, "chromaprint_start", api->start, symErr) &&
+        bindSymbol(handle, "chromaprint_feed", api->feed, symErr) &&
+        bindSymbol(handle, "chromaprint_finish", api->finish, symErr) &&
+        bindSymbol(handle, "chromaprint_get_raw_fingerprint", api->getRawFingerprint, symErr) &&
+        bindSymbol(handle, "chromaprint_encode_fingerprint", api->encodeFingerprint, symErr) &&
+        bindSymbol(handle, "chromaprint_dealloc", api->dealloc, symErr);
+    if (!ok) {
+        ::dlclose(handle);
+        errorOut = "incompatible Chromaprint library '" + candidate + "' (" + symErr + ")";
+        return nullptr;
+    }
+    return api;
+}
+
+std::vector<std::string> defaultLibraryCandidates()
+{
+    std::vector<std::string> candidates;
+    const auto pushUnique = [&](std::string_view name) {
+        if (name.empty()) return;
+        for (const auto &existing : candidates) {
+            if (existing == name) return;
+        }
+        candidates.emplace_back(name);
+    };
+#ifdef MUZAITEN_CHROMAPRINT_SONAME
+    pushUnique(MUZAITEN_CHROMAPRINT_SONAME);
+#endif
+    pushUnique("libchromaprint.so.1");
+    pushUnique("libchromaprint.so");
+    return candidates;
+}
+
+const ChromaprintApi *resolveChromaprintApi(std::string &errorOut)
+{
+    LoaderState &state = loaderState();
+
+    if (const char *envOverride = std::getenv(kChromaprintEnvVar);
+        envOverride != nullptr && envOverride[0] != '\0') {
+        const std::string overridePath(envOverride);
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (const auto it = state.loadedByOverride.find(overridePath);
+            it != state.loadedByOverride.end()) {
+            return it->second.get();
+        }
+        std::string loadErr;
+        auto loaded = loadLibraryFromCandidate(overridePath, loadErr);
+        if (!loaded) {
+            errorOut = std::string("Failed to load Chromaprint from ") + kChromaprintEnvVar
+                + "='" + overridePath + "': " + loadErr;
+            return nullptr;
+        }
+        const ChromaprintApi *raw = loaded.get();
+        state.loadedByOverride.emplace(overridePath, std::move(loaded));
+        return raw;
+    }
+
+    if (const ChromaprintApi *cached = state.defaultApi.load(std::memory_order_acquire)) {
+        return cached;
+    }
+
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (const ChromaprintApi *cached = state.defaultApi.load(std::memory_order_relaxed)) {
+        return cached;
+    }
+    if (state.defaultLoadFailed) {
+        errorOut = state.defaultError;
+        return nullptr;
+    }
+
+    const auto candidates = defaultLibraryCandidates();
+    std::string tried;
+    std::string lastErr;
+    for (const auto &candidate : candidates) {
+        if (!tried.empty()) tried += ", ";
+        tried += candidate;
+        auto loaded = loadLibraryFromCandidate(candidate, lastErr);
+        if (loaded) {
+            const ChromaprintApi *raw = loaded.get();
+            state.ownedDefault = std::move(loaded);
+            state.defaultApi.store(raw, std::memory_order_release);
+            return raw;
+        }
+    }
+
+    state.defaultError = "Chromaprint library unavailable (tried " + tried + "): " + lastErr;
+    state.defaultLoadFailed = true;
+    errorOut = state.defaultError;
+    native::logWarn("muzaiten.audio.fingerprint", state.defaultError);
+    return nullptr;
+}
 
 struct ChromaprintDeleter {
+    void (*destroy)(ChromaprintContext *) = nullptr;
+
     void operator()(ChromaprintContext *ctx) const noexcept
     {
-        if (ctx != nullptr) {
-            chromaprint_free(ctx);
+        if (ctx != nullptr && destroy != nullptr) {
+            destroy(ctx);
         }
     }
 };
@@ -78,6 +245,26 @@ std::string compactProcessStderr(std::string_view stderrBytes)
 
 } // namespace
 
+bool AudioFingerprint::preload(std::string *errorOut)
+{
+    std::string err;
+    if (resolveChromaprintApi(err) != nullptr) {
+        if (errorOut != nullptr) {
+            errorOut->clear();
+        }
+        return true;
+    }
+    if (errorOut != nullptr) {
+        *errorOut = std::move(err);
+    }
+    return false;
+}
+
+bool AudioFingerprint::isAvailable(std::string *errorOut)
+{
+    return preload(errorOut);
+}
+
 std::vector<std::uint8_t> packRawFingerprint(std::span<const std::uint32_t> frames)
 {
     std::vector<std::uint8_t> out(frames.size() * sizeof(std::uint32_t));
@@ -116,34 +303,40 @@ std::expected<ChromaprintResult, std::string> fingerprintFromInt16Pcm(
         samples.size(),
         static_cast<std::size_t>(sampleRate) * static_cast<std::size_t>(maxSeconds));
 
-    ChromaprintPtr ctx(chromaprint_new(CHROMAPRINT_ALGORITHM_DEFAULT));
+    std::string loadError;
+    const ChromaprintApi *api = resolveChromaprintApi(loadError);
+    if (api == nullptr) {
+        return std::unexpected(std::move(loadError));
+    }
+
+    ChromaprintPtr ctx(api->create(kChromaprintAlgorithmDefault), ChromaprintDeleter{api->destroy});
     if (!ctx) {
         return std::unexpected(std::string("Failed to create chromaprint context"));
     }
-    if (!chromaprint_start(ctx.get(), sampleRate, 1)) {
+    if (!api->start(ctx.get(), sampleRate, 1)) {
         return std::unexpected(std::string("Failed to start chromaprint context"));
     }
     constexpr std::size_t kFeedChunk = 1 << 16;
     for (std::size_t offset = 0; offset < capped; offset += kFeedChunk) {
         const std::size_t count = std::min(kFeedChunk, capped - offset);
-        if (!chromaprint_feed(ctx.get(), samples.data() + offset, static_cast<int>(count))) {
+        if (!api->feed(ctx.get(), samples.data() + offset, static_cast<int>(count))) {
             return std::unexpected(std::string("Failed to feed PCM to chromaprint"));
         }
     }
-    if (!chromaprint_finish(ctx.get())) {
+    if (!api->finish(ctx.get())) {
         return std::unexpected(std::string("Failed to finalize chromaprint"));
     }
 
-    uint32_t *raw = nullptr;
+    std::uint32_t *raw = nullptr;
     int size = 0;
-    if (!chromaprint_get_raw_fingerprint(ctx.get(), &raw, &size) || raw == nullptr || size <= 0) {
+    if (!api->getRawFingerprint(ctx.get(), &raw, &size) || raw == nullptr || size <= 0) {
         if (raw != nullptr) {
-            chromaprint_dealloc(raw);
+            api->dealloc(raw);
         }
         return std::unexpected(std::string("Chromaprint returned an empty fingerprint"));
     }
     const auto packed = packRawFingerprint(std::span<const std::uint32_t>(raw, static_cast<std::size_t>(size)));
-    chromaprint_dealloc(raw);
+    api->dealloc(raw);
     if (packed.size() > kMaxChromaprintBytes) {
         return std::unexpected(std::string("Chromaprint fingerprint exceeds size limit"));
     }
@@ -165,6 +358,13 @@ std::expected<ChromaprintResult, std::string> fingerprintFromFloatPcm(
 {
     if (sampleRate <= 0 || maxSeconds <= 0) {
         return std::unexpected(std::string("Invalid chromaprint sample rate or window"));
+    }
+    if (samples.empty()) {
+        return std::unexpected(std::string("Empty PCM input for chromaprint"));
+    }
+    std::string loadError;
+    if (!AudioFingerprint::preload(&loadError)) {
+        return std::unexpected(std::move(loadError));
     }
     const std::size_t capped = std::min<std::size_t>(
         samples.size(),
@@ -192,6 +392,10 @@ std::expected<ChromaprintResult, std::string> decodeAndFingerprintFile(
     }
     if (maxSeconds <= 0) {
         return std::unexpected(std::string("Invalid chromaprint window"));
+    }
+    std::string loadError;
+    if (!AudioFingerprint::preload(&loadError)) {
+        return std::unexpected(std::move(loadError));
     }
 
     native::ProcessSpec spec;
@@ -321,18 +525,23 @@ std::expected<std::string, std::string> encodeForAcoustId(
     if (algorithm < 1 || algorithm > 5) {
         return std::unexpected("Unsupported chromaprint algorithm: " + std::to_string(algorithm));
     }
+    std::string loadError;
+    const ChromaprintApi *api = resolveChromaprintApi(loadError);
+    if (api == nullptr) {
+        return std::unexpected(std::move(loadError));
+    }
     const int cAlgorithm = static_cast<int>(algorithm) - 1;
     char *encoded = nullptr;
     int encodedSize = 0;
-    if (!chromaprint_encode_fingerprint(frames.data(), static_cast<int>(frames.size()),
+    if (!api->encodeFingerprint(frames.data(), static_cast<int>(frames.size()),
             cAlgorithm, &encoded, &encodedSize, 1) || encoded == nullptr || encodedSize <= 0) {
         if (encoded != nullptr) {
-            chromaprint_dealloc(encoded);
+            api->dealloc(encoded);
         }
         return std::unexpected(std::string("Failed to encode chromaprint fingerprint for AcoustID"));
     }
     std::string result(encoded, static_cast<std::size_t>(encodedSize));
-    chromaprint_dealloc(encoded);
+    api->dealloc(encoded);
     return result;
 }
 
@@ -388,6 +597,7 @@ AudioAlignment alignFingerprints(
 }
 
 struct StreamingChromaprint::Impl {
+    const ChromaprintApi *api = nullptr;
     ChromaprintPtr ctx;
     int sampleRate = 0;
     std::size_t maxSamples = 0;
@@ -409,8 +619,12 @@ bool StreamingChromaprint::start(int sampleRate, int maxSeconds)
 {
     reset();
     if (sampleRate <= 0 || maxSeconds <= 0) return false;
-    ChromaprintPtr ctx(chromaprint_new(CHROMAPRINT_ALGORITHM_DEFAULT));
-    if (!ctx || !chromaprint_start(ctx.get(), sampleRate, 1)) return false;
+    std::string loadError;
+    const ChromaprintApi *api = resolveChromaprintApi(loadError);
+    if (api == nullptr) return false;
+    ChromaprintPtr ctx(api->create(kChromaprintAlgorithmDefault), ChromaprintDeleter{api->destroy});
+    if (!ctx || !api->start(ctx.get(), sampleRate, 1)) return false;
+    m_impl->api = api;
     m_impl->ctx = std::move(ctx);
     m_impl->sampleRate = sampleRate;
     m_impl->maxSamples = static_cast<std::size_t>(sampleRate) * static_cast<std::size_t>(maxSeconds);
@@ -421,14 +635,14 @@ bool StreamingChromaprint::start(int sampleRate, int maxSeconds)
 
 void StreamingChromaprint::feedMonoInt16(std::span<const std::int16_t> samples)
 {
-    if (!m_impl || !m_impl->ctx || m_impl->failed || samples.empty()) return;
+    if (!m_impl || !m_impl->api || !m_impl->ctx || m_impl->failed || samples.empty()) return;
     if (m_impl->fedSamples >= m_impl->maxSamples) return;
     const std::size_t remaining = m_impl->maxSamples - m_impl->fedSamples;
     const std::size_t count = std::min(samples.size(), remaining);
     constexpr std::size_t kChunk = 1 << 15;
     for (std::size_t off = 0; off < count; off += kChunk) {
         const std::size_t n = std::min(kChunk, count - off);
-        if (!chromaprint_feed(m_impl->ctx.get(), samples.data() + off, static_cast<int>(n))) {
+        if (!m_impl->api->feed(m_impl->ctx.get(), samples.data() + off, static_cast<int>(n))) {
             m_impl->failed = true;
             return;
         }
@@ -440,6 +654,7 @@ void StreamingChromaprint::reset()
 {
     if (!m_impl) return;
     m_impl->ctx.reset();
+    m_impl->api = nullptr;
     m_impl->sampleRate = 0;
     m_impl->maxSamples = 0;
     m_impl->fedSamples = 0;
@@ -448,7 +663,7 @@ void StreamingChromaprint::reset()
 
 bool StreamingChromaprint::active() const noexcept
 {
-    return m_impl && m_impl->ctx && !m_impl->failed;
+    return m_impl && m_impl->api && m_impl->ctx && !m_impl->failed;
 }
 
 bool StreamingChromaprint::exhausted() const noexcept
@@ -464,26 +679,27 @@ double StreamingChromaprint::capturedSeconds() const noexcept
 
 std::expected<ChromaprintResult, std::string> StreamingChromaprint::finish(std::uint64_t fullDurationMs)
 {
-    if (!m_impl || !m_impl->ctx || m_impl->failed || m_impl->fedSamples == 0 || m_impl->sampleRate <= 0) {
+    if (!m_impl || !m_impl->api || !m_impl->ctx || m_impl->failed || m_impl->fedSamples == 0 || m_impl->sampleRate <= 0) {
         reset();
         return std::unexpected(std::string("Streaming chromaprint is not active"));
     }
+    const ChromaprintApi *api = m_impl->api;
     auto ctx = std::move(m_impl->ctx);
     const int rate = m_impl->sampleRate;
     const std::size_t fed = m_impl->fedSamples;
     reset();
 
-    if (!chromaprint_finish(ctx.get())) {
+    if (!api->finish(ctx.get())) {
         return std::unexpected(std::string("Failed to finalize streaming chromaprint"));
     }
-    uint32_t *raw = nullptr;
+    std::uint32_t *raw = nullptr;
     int size = 0;
-    if (!chromaprint_get_raw_fingerprint(ctx.get(), &raw, &size) || raw == nullptr || size <= 0) {
-        if (raw != nullptr) chromaprint_dealloc(raw);
+    if (!api->getRawFingerprint(ctx.get(), &raw, &size) || raw == nullptr || size <= 0) {
+        if (raw != nullptr) api->dealloc(raw);
         return std::unexpected(std::string("Streaming chromaprint returned an empty fingerprint"));
     }
     const auto packed = packRawFingerprint(std::span<const std::uint32_t>(raw, static_cast<std::size_t>(size)));
-    chromaprint_dealloc(raw);
+    api->dealloc(raw);
     if (packed.size() > kMaxChromaprintBytes) {
         return std::unexpected(std::string("Streaming chromaprint exceeds size limit"));
     }

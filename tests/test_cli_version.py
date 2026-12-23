@@ -81,7 +81,8 @@ class CliVersionTest(unittest.TestCase):
 
     def test_installed_binaries_exclude_widget_dependencies(self):
         checks = (
-            (self.bin / "muzaiten", r"(libQt[0-9]+(Gui|Widgets|Multimedia|Test)|libavformat|libavcodec|libicudata)"),
+            (self.bin / "muzaiten",
+             r"(libQt[0-9]*|libavformat|libavcodec|libavutil|libchromaprint|libicudata)"),
             (self.libexec / "muzaiten-umber", r"(libQt|libvulkan)"),
             (self.libexec / "muzaiten-artwork-signer", r"libQt"),
             (self.libexec / "libmuzaiten-audio-verify.so", r"libQt"),
@@ -91,6 +92,15 @@ class CliVersionTest(unittest.TestCase):
             libraries = re.findall(r"\(NEEDED\).*?\[(.*?)\]", info)
             self.assertTrue(libraries, path.name)
             self.assertFalse([lib for lib in libraries if re.match(forbidden, lib)], path.name)
+
+        # Also assert the full transitive ldd closure of bin/muzaiten carries
+        # no Qt, FFmpeg (libav*), Chromaprint, or ICU data libraries.
+        ldd_out = subprocess.check_output(["ldd", str(self.bin / "muzaiten")], text=True, env=self.env)
+        ldd_libs = [line.strip().split()[0] for line in ldd_out.splitlines() if line.strip()]
+        self.assertTrue(ldd_libs, "muzaiten ldd")
+        forbidden_transitive = r"(libQt|libavformat|libavcodec|libavutil|libchromaprint|libicudata)"
+        self.assertFalse([lib for lib in ldd_libs if re.match(forbidden_transitive, lib)],
+                         f"unexpected transitive dependencies in muzaiten: {ldd_libs}")
 
     def test_version_is_local_and_matches_application(self):
         before = self.entries()

@@ -65,7 +65,6 @@
 #include <thread>
 #include <vector>
 
-#include <chromaprint.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 
@@ -1714,6 +1713,10 @@ void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate 
 {
     if (pending.empty()) {
         return;
+    }
+    std::string chromaprintErr;
+    if (!muzaiten::features::AudioFingerprint::preload(&chromaprintErr)) {
+        fail(chromaprintErr);
     }
     const std::size_t workerCount = jobs > 0 ? static_cast<std::size_t>(jobs) : std::thread::hardware_concurrency();
     const std::size_t boundedWorkers = std::max<std::size_t>(1, workerCount);

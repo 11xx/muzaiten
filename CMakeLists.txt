@@ -141,6 +141,7 @@ pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 pkg_check_modules(UTF8PROC REQUIRED IMPORTED_TARGET libutf8proc)
 find_package(nlohmann_json REQUIRED)
 pkg_check_modules(Chromaprint REQUIRED IMPORTED_TARGET libchromaprint)
+muzaiten_detect_soname(MUZAITEN_CHROMAPRINT_SONAME "${Chromaprint_LIBDIR}" "libchromaprint" "${Chromaprint_VERSION}")
 # Optional: lets the native PipeWire transport follow its stream's links, so
 # a mixer move is kept for the next stream. Without it, Auto prefers the
 # PulseAudio transport, which reports moves itself.
@@ -892,7 +893,10 @@ muzaiten_require_qt_free(muzaiten_features "")
 add_library(muzaiten_audio_fingerprint STATIC src/features/AudioFingerprint.cpp)
 set_target_properties(muzaiten_audio_fingerprint PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_audio_fingerprint)
-target_link_libraries(muzaiten_audio_fingerprint PRIVATE muzaiten_native PkgConfig::Chromaprint ${MUZAITEN_SQLITE_TARGET})
+target_compile_definitions(muzaiten_audio_fingerprint PRIVATE
+    MUZAITEN_CHROMAPRINT_SONAME="${MUZAITEN_CHROMAPRINT_SONAME}"
+)
+target_link_libraries(muzaiten_audio_fingerprint PRIVATE muzaiten_native ${MUZAITEN_SQLITE_TARGET} ${CMAKE_DL_LIBS})
 muzaiten_require_qt_free(muzaiten_audio_fingerprint "")
 
 add_library(muzaiten_authority STATIC src/authority/AuthorityClient.cpp)
@@ -1147,8 +1151,6 @@ target_link_libraries(muzaiten PRIVATE
     muzaiten_reco
     muzaiten_scrobble
     muzaiten_core
-
-    PkgConfig::Chromaprint
 )
 muzaiten_require_qt_free(muzaiten "")
 
