@@ -657,6 +657,7 @@ private slots:
 
 void ExtensionLeasesReportingTest::initTestCase()
 {
+    qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
     QVERIFY2(QFileInfo(e1bFixturePath()).isExecutable(), qPrintable(e1bFixturePath()));
     QVERIFY2(QFileInfo(v1FixturePath()).isExecutable(), qPrintable(v1FixturePath()));
 }

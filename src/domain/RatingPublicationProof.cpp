@@ -1937,7 +1937,7 @@ bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
             parentDevice, parentInode, before, output, nestedMountsObserved, nestedMounts, statNode);
     }
     if (anchored == AnchoredMatch::Parent) {
-        const std::string_view fileName = relPath.substr(relParent.size() + 1);
+        const std::string_view fileName = std::string_view(relPath).substr(relParent.size() + 1);
         return leafReachableFromAnchoredParent(anchoredParentFd, relPath, fileName,
             before, output, nestedMountsObserved, nestedMounts, statNode);
     }

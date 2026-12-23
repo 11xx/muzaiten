@@ -7583,7 +7583,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 pipeline->finished.connect(ctxTok,
                     [&, ownerLoop, ctxTok](std::int64_t, std::int64_t, std::int64_t, bool canceled) {
                         muzaiten::native::postGuarded(*ownerLoop, ctxTok, [&, canceled]() {
-                            store.whenCommitted([&] {
+                            store.whenCommitted([&, canceled] {
                                 const bool stopped = canceled || delivery->state().closed;
                                 auto availability = ScanRootAvailability::Unobserved;
                                 if (!stopped && scanFailure.isEmpty()) {

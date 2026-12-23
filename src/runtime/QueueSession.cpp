@@ -750,7 +750,7 @@ bool trackUsesServiceRouting(const Track &track)
 bool effectiveSnapshotRoutingEqual(const ServiceRoutingTable &a, const ServiceRoutingTable &b)
 {
     if (&a == &b || a == b) return true;
-    return a.empty() && b.empty()
+    return a.isEmpty() && b.isEmpty()
         && a.observationOwnersReady() == b.observationOwnersReady()
         && a.preferredRoutes() == b.preferredRoutes();
 }

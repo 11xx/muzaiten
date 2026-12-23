@@ -5,7 +5,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path.cwd() / "tests"))
-from check_desktop_control import EXT, LegacyCutover, ctl, desktop, quit_and_verify
+from check_desktop_control import EXT, LegacyCutover, ctl, desktop, quit_and_verify, wait_runtime_ready
 
 case = LegacyCutover()
 try:
@@ -22,7 +22,7 @@ try:
         executable="helper", version="1", capabilities=[])))
     env = dict(case.selected(), MUZAITEN_EXTENSIONS_PATH=str(local))
     with tempfile.TemporaryDirectory() as root, desktop(env, Path(root) / "desktop.log") as host:
-        ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
+        wait_runtime_ready(env, host)
         ext = ctl(env, "extensions", "status", EXT)["extensions"][0]
         assert ext["source"] == "local"
         assert ext.get("auto_update") is False, "Local extension must expose its disabled auto-update policy"

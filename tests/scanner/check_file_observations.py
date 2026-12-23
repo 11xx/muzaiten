@@ -174,7 +174,7 @@ def inspect(out, music):
         file_ids.add(file["id"])
         assert file["locator"] == str(source) and file["size"] == source.stat().st_size
         assert file["format"]["org.muzaiten.scanner-audio"]["sample_rate_hz"] > 0
-        assert select(rows, "header")[0]["draft"] == 4
+        assert select(rows, "header")[0]["draft"] == 6
         for e in select(rows, "evidence"):
             assert e["id"] not in evidence_ids
             evidence_ids.add(e["id"])
@@ -301,7 +301,7 @@ def inspect(out, music):
                     rejected(lambda: rating(faulty, ["85", "bad", "87"]), "exact raw rating values")
     inspect_bindings(out, h0_rows, flac_rows)
     inspect_grid(out)
-    print("Verified native private draft-4 and sharing, lazy fill, residual frames across bindings and isolated admission.")
+    print("Verified native private draft-6 and sharing, lazy fill, residual frames across bindings and isolated admission.")
 
 
 def rejected(operation, reason):

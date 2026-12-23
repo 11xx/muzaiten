@@ -1267,8 +1267,10 @@ void testUtf8()
     const std::string nfc = "caf\xC3\xA9";
     CHECK(normalizeNfc(nfd) == nfc);
 
-    // Case folding: accented Latin, German sharp s, Cyrillic, CJK.
+    // Case folding: accented Latin, NFD preservation, German sharp s, Cyrillic, CJK.
     CHECK(caseFold("CAF\xC3\x89") == "caf\xC3\xA9");
+    CHECK(caseFold("cafe\xCC\x81 jazz") == "cafe\xCC\x81 jazz");
+    CHECK(caseFold("CAFE\xCC\x81 jazz") == "cafe\xCC\x81 jazz");
     CHECK(caseFold("Stra\xC3\x9F" "e") == "strasse");
     CHECK(caseFold("\xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2") == "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82");
     CHECK(caseFold("\xE9\x9F\xB3\xE6\xA5\xBD") == "\xE9\x9F\xB3\xE6\xA5\xBD");

@@ -969,6 +969,12 @@ private slots:
                 "DROP TRIGGER ops_file_summary_pending_summary_upd;"
                 "DROP TRIGGER ops_file_summary_pending_summary_del;"
                 "DROP TABLE ops_file_summary_pending;"
+                "DROP TABLE IF EXISTS ops_retired_listing_owner;"
+                "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
+                "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
+                "DROP INDEX IF EXISTS idx_ops_artwork_sha256;"
+                "DROP INDEX IF EXISTS idx_ops_artwork_artwork;"
+                "DROP TABLE IF EXISTS ops_artwork_index;"
                 "DELETE FROM ops_file_summary WHERE file_rid=(SELECT file_rid FROM ops_file_summary ORDER BY file_rid LIMIT 1);"
                 "PRAGMA user_version=30;"
                 "PRAGMA wal_checkpoint(TRUNCATE);",

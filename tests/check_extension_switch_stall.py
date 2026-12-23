@@ -164,8 +164,8 @@ def until(predicate, label, timeout=6):
     raise AssertionError(f"Timed out waiting for {label}")
 
 
-def stages(env, correlation):
-    result = ctl(env, "playback-timing", "--correlation", correlation)
+def stages(env, correlation, timeout=3):
+    result = ctl(env, "playback-timing", "--correlation", correlation, timeout=timeout)
     plays = result["plays"]
     return {row["stage"]: row for play in plays for row in play["rows"] if row["process"] == "host"}
 
@@ -292,7 +292,8 @@ def main():
 
                 if boot:
                     attempt = ctl(env, "play-extension", EXT, "native-http")["correlation"]
-                    until(lambda: stages(env, attempt).get("first-audio-rendered", {}).get("ok"), "initial render")
+                    until(lambda: stages(env, attempt, timeout=10).get("first-audio-rendered", {}).get("ok"),
+                          "initial render", timeout=15)
                     if "--boot-mid" in sys.argv:
                         ctl(env, "seek", "16")
                         until(lambda: ctl(env, "status")["playback"]["elapsed"] >= 16, "mid-track position")

@@ -80,6 +80,17 @@ class QueueAutoplayTest final : public QObject {
         return toQObj(runtime->core().m_runtimeIpcV2->dispatch("queue-load-more", fromQObj(args), "test", 1).value());
     }
 
+    QString extensionMediaUri(const QString &extensionId)
+    {
+        const QString mediaDir = root->filePath(u"data/extensions-data/"_s + extensionId);
+        if (!QDir().mkpath(mediaDir)) return {};
+        const QString mediaPath = QDir(mediaDir).filePath(u"track-0.flac"_s);
+        QFile mediaFile(mediaPath);
+        if (!mediaFile.open(QIODevice::WriteOnly)) return {};
+        mediaFile.close();
+        return QUrl::fromLocalFile(mediaPath).toString();
+    }
+
 private slots:
     void init()
     {
@@ -416,7 +427,8 @@ for line in sys.stdin:
         QVERIFY(QDir().mkpath(dir));
         const QString gatePath = root->filePath(u"gate.go"_s);
         const QString logPath = root->filePath(u"finite-timing.log"_s);
-        const QString mediaUri = QUrl::fromLocalFile(root->filePath(u"track-0.flac"_s)).toString();
+        const QString mediaUri = extensionMediaUri(id);
+        QVERIFY(!mediaUri.isEmpty());
         QFile script(root->filePath(u"finite_timing.py"_s));
         QVERIFY(script.open(QIODevice::WriteOnly));
         script.write(R"PY(#!/usr/bin/python3
@@ -574,7 +586,8 @@ for line in sys.stdin:
         const auto service = u"test-music"_s;
         const auto dir = root->filePath(u"data/extensions"_s);
         QVERIFY(QDir().mkpath(dir));
-        const QString mediaUri = QUrl::fromLocalFile(root->filePath(u"track-0.flac"_s)).toString();
+        const QString mediaUri = extensionMediaUri(id);
+        QVERIFY(!mediaUri.isEmpty());
         QFile script(root->filePath(u"finite_edits.py"_s));
         QVERIFY(script.open(QIODevice::WriteOnly));
         script.write(R"PY(#!/usr/bin/python3
@@ -776,7 +789,8 @@ for line in sys.stdin:
         QVERIFY(QDir().mkpath(dir));
         const QString gatePath = root->filePath(u"recovery-gate.go"_s);
         const QString logPath = root->filePath(u"finite-recovery.log"_s);
-        const QString mediaUri = QUrl::fromLocalFile(root->filePath(u"track-0.flac"_s)).toString();
+        const QString mediaUri = extensionMediaUri(id);
+        QVERIFY(!mediaUri.isEmpty());
         QFile script(root->filePath(u"finite_recovery.py"_s));
         QVERIFY(script.open(QIODevice::WriteOnly));
         script.write(R"PY(#!/usr/bin/python3

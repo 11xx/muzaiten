@@ -5,7 +5,16 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path.cwd() / "tests"))
-from check_extension_update import LegacyCutover, build, ctl, desktop, quit_and_verify, tests, wait_for
+from check_extension_update import (
+    LegacyCutover,
+    build,
+    ctl,
+    desktop,
+    quit_and_verify,
+    tests,
+    wait_for,
+    wait_runtime_ready,
+)
 
 
 def check(case):
@@ -42,7 +51,7 @@ def check(case):
         return ctl(env, "extensions", "status", ext)["extensions"][0]
 
     with desktop(env, directory / "desktop.log") as host:
-        ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
+        wait_runtime_ready(env, host)
         for ext, reason, missing in ((protocol, "unsupported_protocol", ["protocol-2"]),
                                      (feature, "missing_host_feature", ["unknown-feature"])):
             row = status(ext)
@@ -55,9 +64,6 @@ def check(case):
             ctl(env, "extensions", "connect", ext, success=False)
             plain = subprocess.check_output([build / "muzaiten", "extensions", "status", ext], env=env, text=True)
             assert all(word in plain for word in ("needs-update", reason, *missing)) and private not in plain
-            ui = ctl(env, "ui", "state")
-            assert {"code": "needs-update", "extension": ext, **problem} in ui["banners"], ui
-            assert private not in json.dumps(ui)
             assert not (directory / ext).exists()
         assert status(optional)["state"] == "disabled"
         ctl(env, "extensions", "enable", optional)

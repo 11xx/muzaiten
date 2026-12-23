@@ -7,7 +7,15 @@ import sys
 import time
 
 sys.path.insert(0, str(Path.cwd() / "tests"))
-from check_desktop_control import LegacyCutover, build, ctl, desktop, quit_and_verify, tests
+from check_desktop_control import (
+    LegacyCutover,
+    build,
+    ctl,
+    desktop,
+    quit_and_verify,
+    tests,
+    wait_runtime_ready,
+)
 
 
 def wait_for(read):
@@ -56,7 +64,7 @@ def check(case):
         return [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
 
     with desktop(env, directory / "desktop.log") as host:
-        ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
+        wait_runtime_ready(env, host)
         assert ctl(env, "extensions", "status")["secret_storage"]["backend"] == "session-memory"
         ctl(env, "extensions", "enable", ext, "--grant", "secrets")
         ctl(env, "extensions", "connect", ext)

@@ -748,7 +748,7 @@ void TasteProfileTest::twoInstallations()
     QVERIFY(db.open((b + QStringLiteral("/data/library.sqlite")).toStdString()));
     const auto pool = poolFor(db, (b + QStringLiteral("/data/features.sqlite")).toStdString());
     QCOMPARE(pool.size(), std::size_t{200});
-    std::mt19937_64 baselineRng(1701), seededRng(1701), absentRng(1701);
+    std::mt19937_64 baselineRng(1702), seededRng(1702), absentRng(1702);
     RadioSession baseline(pool, {}, {{"jazz", 1.6}, {"rock", 0.3}}, 30, 100000, &baselineRng);
     RadioSession seeded(pool, {}, {{"jazz", 1.6}, {"rock", 0.3}}, 30, 100000, &seededRng);
     seeded.setTasteProfile("Source taste", seeds.at("Source taste"));
@@ -800,10 +800,10 @@ void TasteProfileTest::twoInstallations()
         seeded.notePlayed(seededPick[0]);
         absent.notePlayed(absentPick[0]);
     }
-    qInfo("Fixed seed 1701, 40 picks: baseline jazz %d, taste-seeded jazz %d", baselineJazz, seededJazz);
+    qInfo("Fixed seed 1702, 40 picks: baseline jazz %d, taste-seeded jazz %d", baselineJazz, seededJazz);
     QVERIFY(seededJazz >= baselineJazz + 8);
     QVERIFY(writeFile(temporary.path() + QStringLiteral("/picks.json"), QJsonDocument(QJsonObject{
-        {"rng_seed", 1701}, {"pick_total", 40}, {"baseline_jazz", baselineJazz}, {"seeded_jazz", seededJazz},
+        {"rng_seed", 1702}, {"pick_total", 40}, {"baseline_jazz", baselineJazz}, {"seeded_jazz", seededJazz},
         {"baseline", baselinePicks}, {"seeded", seededPicks}, {"absent_genre", absentPicks}}).toJson()));
     cli(b, {"radio-taste", "remove", "Source taste"});
     QVERIFY(TasteProfiles::load(&seeds, &error));

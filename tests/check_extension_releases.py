@@ -20,7 +20,15 @@ channels = automatic or "--channels" in sys.argv
 shipping = "--shipping" in sys.argv
 sys.argv = [arg for arg in sys.argv if arg not in ("--channels", "--shipping", "--automatic")]
 sys.path.insert(0, str(Path.cwd() / "tests"))
-from check_desktop_control import LegacyCutover, build, ctl, desktop, quit_and_verify, tests
+from check_desktop_control import (
+    LegacyCutover,
+    build,
+    ctl,
+    desktop,
+    quit_and_verify,
+    tests,
+    wait_runtime_ready,
+)
 from check_extension_update import wait_for
 
 
@@ -283,7 +291,7 @@ def check(case, root):
 
         quit_and_verify(env, host)
         with desktop(env, root / "rollback-restart.log") as restarted:
-            ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
+            wait_runtime_ready(env, restarted)
             wait_for(checked)
             assert status()["auto_update"] and status()["failed_version"] == "12" and status()["version"] == "11"
             assert sum(path.endswith(".tar") for path, _ in requests) == downloads_at_v12
@@ -311,7 +319,7 @@ def check(case, root):
             restarted.kill()
             restarted.wait(5)
         with desktop(env, root / "interrupted-launch.log") as recovered:
-            ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
+            wait_runtime_ready(env, recovered)
             wait_for(lambda: status()["failed_version"] == "13" and connection())
             assert status()["rollback_reason"] == "launch_interrupted" and status()["approved_version"] == "11"
             assert connection()["connection"] == first["connection"] and status()["granted"] == before["granted"]
@@ -451,7 +459,7 @@ def check(case, root):
             blocked_enable = ctl(env, "extensions", "enable", adopt_id, success=False)
             assert "Managed files changed" in blocked_enable["error"], blocked_enable
         with desktop(env, root / "desktop.log") as host:
-            ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
+            wait_runtime_ready(env, host)
             assert ctl(env, "extensions", "status")["online_checks"] is False
             assert not requests
             target, meta, sig = package("1", "first-party", signer)
@@ -597,7 +605,7 @@ def check(case, root):
             quit_and_verify(env, host)
         before_restart = len(requests)
         with desktop(env, root / "restart.log") as host:
-            ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
+            wait_runtime_ready(env, host)
             assert status()["publisher_fingerprint"] == (other.fp if channels else signer.fp)
             assert status()["version"] == ("4" if channels else "2")
             record_path = case.data / "managed-extensions" / ext / "active.json"

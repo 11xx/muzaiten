@@ -150,7 +150,7 @@ std::string caseFold(std::string_view text)
 {
     return mapUtf8(
         text,
-        static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE | UTF8PROC_CASEFOLD));
+        static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_CASEFOLD));
 }
 
 size_t decodeUtf8(std::string_view text, size_t offset, char32_t &cp) noexcept
@@ -629,8 +629,12 @@ bool containsCaseInsensitive(std::string_view haystack, std::string_view needle)
         return false;
     }
 
-    const std::string foldedHaystack = caseFold(haystack);
-    const std::string foldedNeedle = caseFold(needle);
+    const std::string foldedHaystack = mapUtf8(
+        haystack,
+        static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE | UTF8PROC_CASEFOLD));
+    const std::string foldedNeedle = mapUtf8(
+        needle,
+        static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE | UTF8PROC_CASEFOLD));
     return foldedHaystack.find(foldedNeedle) != std::string::npos;
 }
 
