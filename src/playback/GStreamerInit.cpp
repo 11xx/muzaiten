@@ -1,22 +1,93 @@
 #include "playback/GStreamerInit.h"
 
 #include "core/StartupTiming.h"
+#include "native/Fs.h"
 
 #include <gst/gst.h>
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include <pthread.h>
+#include <sys/utsname.h>
 
 namespace GStreamerInit {
 namespace {
+
+// Restrict GStreamer's plugin scan to core, standard audio/streaming packages,
+// PipeWire, and audio/delivery plugins from gst-plugins-bad and gst-plugins-rs.
+// Skipping unrelated scanners (such as LV2/LADSPA studio suites, Vulkan, and
+// video/camera plugins) keeps cold registry builds fast while preserving full
+// audio format, DSD, ReplayGain, HTTP, and adaptive-rejection coverage.
+constexpr const char *kAudioPluginWhitelist =
+    "gstreamer:gst-plugins-base:gst-plugins-good:gst-plugins-ugly:gst-libav:"
+    "pipewire:"
+    "adpcmdec:aiff:audiobuffersplit:audiomixmatrix:bs2b:curl:dash:dtsdec:"
+    "faad:fdkaac:fluidsynthmidi:gme:gsm:hls:id3tag:lc3:midi:modplug:"
+    "mpegpsdemux:mpegtsdemux:musepack:openmpt:opusparse:sbc:smoothstreaming:"
+    "sndfile:wildmidi:"
+    "claxon:lewton";
+
+std::filesystem::path privateRegistryDirectory()
+{
+    if (const char *stateRoot = std::getenv("MUZAITEN_STATE_ROOT");
+        stateRoot != nullptr && stateRoot[0] != '\0') {
+        return std::filesystem::path(stateRoot) / "cache" / "gstreamer-1.0";
+    }
+    if (const char *devState = std::getenv("MUZAITEN_DEV_STATE");
+        devState != nullptr && devState[0] != '\0' && std::strcmp(devState, "0") != 0) {
+        std::error_code ec;
+        const auto cwd = std::filesystem::current_path(ec);
+        if (!ec && !cwd.empty()) {
+            return cwd / "dev-state" / "cache" / "gstreamer-1.0";
+        }
+    }
+    const auto cacheHome = muzaiten::native::xdgCacheHome();
+    if (cacheHome.empty()) {
+        return {};
+    }
+    return cacheHome / "muzaiten" / "gstreamer-1.0";
+}
+
+void configurePluginEnvironment()
+{
+    // Respect any caller-provided whitelist (including an explicit empty value
+    // that disables filtering).
+    if (std::getenv("GST_PLUGIN_LOADING_WHITELIST") != nullptr) {
+        return;
+    }
+
+    // Store the filtered registry in a muzaiten-private cache file so it never
+    // overwrites the user's shared ~/.cache/gstreamer-1.0 registry.
+    const char *existingRegistry = std::getenv("GST_REGISTRY_1_0");
+    const char *legacyRegistry = std::getenv("GST_REGISTRY");
+    if ((existingRegistry == nullptr || existingRegistry[0] == '\0')
+        && (legacyRegistry == nullptr || legacyRegistry[0] == '\0')) {
+        const auto registryDir = privateRegistryDirectory();
+        if (!registryDir.empty()) {
+            (void)muzaiten::native::ensureDir(registryDir, 0700);
+            std::string filename = "registry.bin";
+            struct utsname uts{};
+            if (::uname(&uts) == 0 && uts.machine[0] != '\0') {
+                filename = std::string("registry.") + uts.machine + ".bin";
+            }
+            const auto registryPath = registryDir / filename;
+            ::setenv("GST_REGISTRY_1_0", registryPath.c_str(), 0);
+        }
+    }
+
+    ::setenv("GST_PLUGIN_LOADING_WHITELIST", kAudioPluginWhitelist, 0);
+}
 
 struct Waiter {
     muzaiten::native::EventLoop *loop = nullptr;
@@ -65,6 +136,7 @@ void begin()
 {
     auto &s = state();
     std::call_once(s.once, [&s] {
+        configurePluginEnvironment();
         StartupTiming::mark("gst_init_thread_start");
         try {
             std::thread([&s] {
@@ -83,7 +155,10 @@ void ensureInitialized()
     if (s.ready.load(std::memory_order_acquire)) {
         return;
     }
-    std::call_once(s.once, [&s] { initialize(s); });
+    std::call_once(s.once, [&s] {
+        configurePluginEnvironment();
+        initialize(s);
+    });
     if (!s.ready.load(std::memory_order_acquire)) {
         std::unique_lock lock(s.mutex);
         s.cv.wait(lock, [&s] { return s.ready.load(std::memory_order_acquire); });

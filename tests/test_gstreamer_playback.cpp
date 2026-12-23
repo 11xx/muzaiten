@@ -7,6 +7,7 @@
 #include "core/MediaRef.h"
 #include "core/PlaybackTiming.h"
 #include "core/TimingHistory.h"
+#include "playback/GStreamerInit.h"
 #include "playback/OutputEndpointMonitor.h"
 #include "player/PlayerCore.h"
 #include "TestJsonQt.h"
@@ -2584,6 +2585,36 @@ private slots:
                                  5000);
         QCOMPARE(errors.count(), 0);
         backend.stop();
+    }
+
+    void gstreamerInitUsesPrivateAudioPluginRegistry()
+    {
+        GStreamerInit::ensureInitialized();
+        QVERIFY(GStreamerInit::isReady());
+
+        // Core audio playback factories must always resolve under the scoped
+        // plugin scan.
+        for (const char *name : {"playbin", "fakesink", "filesrc", "appsrc", "wavparse"}) {
+            GstElementFactory *factory = gst_element_factory_find(name);
+            QVERIFY2(factory != nullptr, name);
+            gst_object_unref(factory);
+        }
+
+        // When GStreamerInit applies its own audio whitelist, it isolates the
+        // filtered registry file from the shared desktop GStreamer cache.
+        const QByteArray whitelist = qgetenv("GST_PLUGIN_LOADING_WHITELIST");
+        if (!whitelist.isEmpty()) {
+            const QString registry = QString::fromLocal8Bit(qgetenv("GST_REGISTRY_1_0"));
+            QVERIFY(!registry.isEmpty());
+            const QString stateRoot = QString::fromLocal8Bit(qgetenv("MUZAITEN_STATE_ROOT"));
+            if (!stateRoot.isEmpty()) {
+                QVERIFY2(registry.startsWith(stateRoot + QStringLiteral("/cache/gstreamer-1.0/")),
+                         qPrintable(registry));
+            } else {
+                QVERIFY2(registry.contains(QStringLiteral("/muzaiten/gstreamer-1.0/")),
+                         qPrintable(registry));
+            }
+        }
     }
 };
 
