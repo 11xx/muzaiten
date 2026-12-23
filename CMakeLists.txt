@@ -253,19 +253,19 @@ add_executable(mdm-conform src/musicdata/AdapterCommand.cpp src/musicdata/Confor
 set_target_properties(mdm-conform PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_link_libraries(mdm-conform PRIVATE muzaiten_musicdata_adapter)
 
-# Object files carry the ABI of the compiler and the Qt headers they saw, but a
-# build tool decides what to recompile by comparing timestamps, and a package
-# manager restores headers with their upstream build time. Upgrade Qt or the
-# compiler and the new headers can be *older* than the objects built from the
-# previous ones, so nothing recompiles, the stale objects link against the new
-# libraries, and the result crashes inside untouched code. Recording the
-# toolchain each configure turns that into a detectable fact: the marker file
-# tells the build wrapper to recompile from scratch, and CMake reruns here
-# whenever it reconfigures. The packaged dependencies are part of the identity
-# because their headers carry the same timestamp hazard. Full version strings
-# are deliberate: a spurious from-scratch build costs minutes, a stale-object
-# crash costs a debugging session. A multi-module pkg-config lookup exposes each
-# module's version as <PREFIX>_<module>_VERSION.
+# Object files carry the ABI of the compiler and packaged library headers they
+# saw, but a build tool decides what to recompile by comparing timestamps, and
+# a package manager restores headers with their upstream build time. Upgrade
+# the compiler or a library and the new headers can be *older* than the objects
+# built from the previous ones, so nothing recompiles, the stale objects link
+# against the new libraries, and the result crashes inside untouched code.
+# Recording the toolchain each configure turns that into a detectable fact: the
+# marker file tells the build wrapper to recompile from scratch, and CMake
+# reruns here whenever it reconfigures. The packaged dependencies are part of
+# the identity because their headers carry the same timestamp hazard. Full
+# version strings are deliberate: a spurious from-scratch build costs minutes,
+# a stale-object crash costs a debugging session. A multi-module pkg-config
+# lookup exposes each module's version as <PREFIX>_<module>_VERSION.
 string(CONCAT MUZAITEN_TOOLCHAIN_ID
     "${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}"
     "-TagLib${TAGLIB_VERSION}"
@@ -285,9 +285,6 @@ string(CONCAT MUZAITEN_TOOLCHAIN_ID
     "-GLib${GSTREAMER_glib-2.0_VERSION}"
     "-GObject${GSTREAMER_gobject-2.0_VERSION}"
     "-Allocator${MUZAITEN_ACTIVE_ALLOCATOR}")
-if(Qt6_FOUND)
-    string(APPEND MUZAITEN_TOOLCHAIN_ID "-Qt${Qt6_VERSION}")
-endif()
 if(PNG_VERSION_STRING)
     string(APPEND MUZAITEN_TOOLCHAIN_ID "-PNG${PNG_VERSION_STRING}")
 endif()
@@ -721,10 +718,14 @@ target_link_libraries(muzaiten_domain
 )
 
 function(muzaiten_require_headless target visited)
-    if(target IN_LIST visited)
+    if(visited STREQUAL "")
+        set_property(GLOBAL PROPERTY _MUZAITEN_HEADLESS_SEEN "")
+    endif()
+    get_property(_seen GLOBAL PROPERTY _MUZAITEN_HEADLESS_SEEN)
+    if(target IN_LIST _seen)
         return()
     endif()
-    list(APPEND visited "${target}")
+    set_property(GLOBAL APPEND PROPERTY _MUZAITEN_HEADLESS_SEEN "${target}")
     foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
         get_target_property(dependencies "${target}" "${property}")
         if(NOT dependencies)
@@ -736,17 +737,21 @@ function(muzaiten_require_headless target visited)
             endif()
             string(REGEX REPLACE "^\\$<LINK_ONLY:([^>]+)>$" "\\1" dependency "${dependency}")
             if(TARGET "${dependency}")
-                muzaiten_require_headless("${dependency}" "${visited}")
+                muzaiten_require_headless("${dependency}" "recurse")
             endif()
         endforeach()
     endforeach()
 endfunction()
 
 function(muzaiten_require_qt_free target visited)
-    if(target IN_LIST visited)
+    if(visited STREQUAL "")
+        set_property(GLOBAL PROPERTY _MUZAITEN_QT_FREE_SEEN "")
+    endif()
+    get_property(_seen GLOBAL PROPERTY _MUZAITEN_QT_FREE_SEEN)
+    if(target IN_LIST _seen)
         return()
     endif()
-    list(APPEND visited "${target}")
+    set_property(GLOBAL APPEND PROPERTY _MUZAITEN_QT_FREE_SEEN "${target}")
     foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
         get_target_property(dependencies "${target}" "${property}")
         if(NOT dependencies)
@@ -758,7 +763,7 @@ function(muzaiten_require_qt_free target visited)
             endif()
             string(REGEX REPLACE "^\\$<LINK_ONLY:([^>]+)>$" "\\1" dependency "${dependency}")
             if(TARGET "${dependency}")
-                muzaiten_require_qt_free("${dependency}" "${visited}")
+                muzaiten_require_qt_free("${dependency}" "recurse")
             endif()
         endforeach()
     endforeach()
