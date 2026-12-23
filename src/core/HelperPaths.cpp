@@ -55,6 +55,14 @@ std::string acceptCandidate(const std::filesystem::path &candidate)
     return normalized.string();
 }
 
+std::string acceptModuleCandidate(const std::filesystem::path &candidate)
+{
+    const std::filesystem::path normalized = normalizePreservingLeafSymlink(candidate);
+    if (normalized.empty() || !normalized.is_absolute()) return {};
+    if (!isReadableRegularFile(normalized)) return {};
+    return normalized.string();
+}
+
 } // namespace
 
 bool isExecutableRegularFile(const std::filesystem::path &path) noexcept
@@ -64,6 +72,15 @@ bool isExecutableRegularFile(const std::filesystem::path &path) noexcept
     if (::stat(path.c_str(), &st) != 0) return false;
     if (!S_ISREG(st.st_mode)) return false;
     return ::access(path.c_str(), X_OK) == 0;
+}
+
+bool isReadableRegularFile(const std::filesystem::path &path) noexcept
+{
+    if (path.empty()) return false;
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return false;
+    if (!S_ISREG(st.st_mode)) return false;
+    return ::access(path.c_str(), R_OK) == 0;
 }
 
 std::string resolveHelperExecutable(std::string_view helperName, const ResolveOptions &options)
@@ -144,6 +161,93 @@ std::string resolveHelperExecutable(std::string_view helperName, const ResolveOp
                 if (sep == std::string_view::npos) break;
                 remaining.remove_prefix(sep + 1);
             }
+        }
+    }
+
+    return {};
+}
+
+std::string resolveHelperModule(std::string_view moduleFileName, const ResolveOptions &options)
+{
+    if (moduleFileName.empty()
+        || moduleFileName == "."
+        || moduleFileName == ".."
+        || moduleFileName.find('/') != std::string_view::npos) {
+        return {};
+    }
+
+    // 1a. Caller-supplied explicit path override (fails closed without fallback).
+    if (!options.explicitOverride.empty()) {
+        if (options.explicitOverride.find('/') == std::string_view::npos) {
+            return {};
+        }
+        return acceptModuleCandidate(std::filesystem::path(options.explicitOverride));
+    }
+
+    // 1b. Explicit environment override (fails closed without fallback; never searches PATH).
+    if (options.envVar != nullptr && options.envVar[0] != '\0') {
+        if (const char *envMod = std::getenv(options.envVar); envMod != nullptr && envMod[0] != '\0') {
+            const std::string_view envView(envMod);
+            if (envView.find('/') == std::string_view::npos) {
+                return {};
+            }
+            return acceptModuleCandidate(std::filesystem::path(envView));
+        }
+    }
+
+    const std::filesystem::path exeDir = currentExecutableDir(options.selfExecutableOverride);
+    if (!exeDir.empty()) {
+        // 2. Same directory as current executable (build/ trees and libexec/muzaiten/ siblings).
+        if (const std::string match = acceptModuleCandidate(exeDir / moduleFileName); !match.empty()) {
+            return match;
+        }
+
+        // 3. Build-tree ancestor check (up to 2 levels up for tests/<subdir>/ binaries).
+        // Only inspect ancestors carrying a CMake build-tree marker so installed
+        // binaries under bin/ never search /usr, /, or $HOME.
+        std::filesystem::path ancestor = exeDir;
+        for (int depth = 0; depth < 2; ++depth) {
+            const std::filesystem::path parent = ancestor.parent_path();
+            if (parent.empty() || parent == ancestor || parent == parent.root_path()) {
+                break;
+            }
+            ancestor = parent;
+            const bool isBuildRoot = isReadableRegularFile(ancestor / "CMakeCache.txt");
+            const bool isBuildSubdir = isBuildRoot || isReadableRegularFile(ancestor / "CTestTestfile.cmake");
+            if (isBuildSubdir) {
+                if (const std::string match = acceptModuleCandidate(ancestor / moduleFileName); !match.empty()) {
+                    return match;
+                }
+            }
+            if (isBuildRoot) {
+                break;
+            }
+        }
+
+        // 4. Sibling libexec/muzaiten relative to bin/ (also honors custom CMAKE_INSTALL_LIBEXECDIR).
+        const std::filesystem::path relLibexec(MUZAITEN_INSTALL_LIBEXEC_REL);
+        if (!relLibexec.empty()) {
+            if (const std::string match = acceptModuleCandidate(exeDir / ".." / relLibexec / moduleFileName);
+                !match.empty()) {
+                return match;
+            }
+        }
+        const std::filesystem::path defaultRelLibexec("libexec/muzaiten");
+        if (relLibexec != defaultRelLibexec) {
+            if (const std::string match = acceptModuleCandidate(exeDir / ".." / defaultRelLibexec / moduleFileName);
+                !match.empty()) {
+                return match;
+            }
+        }
+    }
+
+    // 5. Configured install MUZAITEN_INSTALL_LIBEXECDIR fallback (never searches PATH).
+    const std::filesystem::path installDir = !options.installLibexecDirOverride.empty()
+        ? options.installLibexecDirOverride
+        : std::filesystem::path(MUZAITEN_INSTALL_LIBEXECDIR);
+    if (!installDir.empty()) {
+        if (const std::string match = acceptModuleCandidate(installDir / moduleFileName); !match.empty()) {
+            return match;
         }
     }
 

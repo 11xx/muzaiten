@@ -27,7 +27,12 @@ class CliVersionTest(unittest.TestCase):
         cls.libexec = prefix / "libexec" / "muzaiten"
         expected_bins = ["muzaiten", "muzaiten-import"]
         assert sorted(path.name for path in cls.bin.iterdir()) == sorted(expected_bins)
-        expected_helpers = ["muzaiten-artwork-signer", "muzaiten-runtime", "muzaiten-umber"]
+        expected_helpers = [
+            "libmuzaiten-audio-verify.so",
+            "muzaiten-artwork-signer",
+            "muzaiten-runtime",
+            "muzaiten-umber",
+        ]
         assert sorted(path.name for path in cls.libexec.iterdir()) == sorted(expected_helpers)
         runtime_link = cls.libexec / "muzaiten-runtime"
         assert runtime_link.is_symlink(), f"Expected symlink: {runtime_link}"
@@ -76,9 +81,10 @@ class CliVersionTest(unittest.TestCase):
 
     def test_installed_binaries_exclude_widget_dependencies(self):
         checks = (
-            (self.bin / "muzaiten", r"libQt[0-9]+(Gui|Widgets|Multimedia|Test)"),
+            (self.bin / "muzaiten", r"(libQt[0-9]+(Gui|Widgets|Multimedia|Test)|libavformat|libavcodec|libicudata)"),
             (self.libexec / "muzaiten-umber", r"(libQt|libvulkan)"),
             (self.libexec / "muzaiten-artwork-signer", r"libQt"),
+            (self.libexec / "libmuzaiten-audio-verify.so", r"libQt"),
         )
         for path, forbidden in checks:
             info = subprocess.check_output(["readelf", "-d", path], text=True, env=self.env)

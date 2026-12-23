@@ -51,6 +51,7 @@ struct RatingPublicationProof {
     static bool verifyAnchoredParent(
         std::string_view rootPath, std::string_view sourcePath,
         std::uint64_t expectedParentDevice = 0, std::uint64_t expectedParentInode = 0);
+    static bool verifyAudioModuleAvailable(std::string *errorOut = nullptr);
     static AudioFrameProbeResult probeDecodableAudioFrame(int fd, const char *filenameHint = nullptr,
         std::uint64_t maxBytesRead = 128ull * 1024 * 1024, int maxAudioPackets = 1024);
     static bool hasDecodableAudioFrame(int fd, const char *filenameHint = nullptr);

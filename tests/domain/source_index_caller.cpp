@@ -27,6 +27,7 @@
 
 #include "scanner/CoreRatingMirror.h"
 #include "scanner/FileTagCapture.h"
+#include "domain/AudioVerifyLoader.h"
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalBindingRestore.h"
 
@@ -9512,6 +9513,89 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         require(d::RatingPublicationProof::probeDecodableAudioFrame(zfd, "zero-frame.flac")
                             == d::RatingPublicationProof::AudioFrameProbeResult::NoDecodableAudio,
                             "True-EOF 42-byte zero-frame FLAC was not rejected as NoDecodableAudio");
+                    }
+
+                    // Lazy audio-verify module contract: preflight, missing-module fail-closed,
+                    // invalid-module fail-closed, and TagReader inconclusive classification.
+                    {
+                        const char *prevEnv = std::getenv("MUZAITEN_AUDIO_VERIFY_MODULE");
+                        const bool hadPrevEnv = prevEnv != nullptr;
+                        const std::string savedEnv = hadPrevEnv ? std::string(prevEnv) : std::string{};
+                        const auto restoreEnv = qScopeGuard([&] {
+                            if (hadPrevEnv)
+                                ::setenv("MUZAITEN_AUDIO_VERIFY_MODULE", savedEnv.c_str(), 1);
+                            else
+                                ::unsetenv("MUZAITEN_AUDIO_VERIFY_MODULE");
+                        });
+
+                        const int validFd = ::open(QFile::encodeName(opusPath).constData(), O_RDONLY | O_CLOEXEC);
+                        require(validFd >= 0, "Could not open valid Opus for audio-verify module checks");
+                        const auto closeValidFd = qScopeGuard([&] { close(validFd); });
+
+                        // 1. Default module preflight succeeds and returns empty error.
+                        ::unsetenv("MUZAITEN_AUDIO_VERIFY_MODULE");
+                        std::string modErr = "stale";
+                        require(d::RatingPublicationProof::verifyAudioModuleAvailable(&modErr) && modErr.empty(),
+                            "Default audio-verify module preflight failed: " + modErr);
+
+                        // 2. Missing module override fails closed as Inconclusive (never NoDecodableAudio).
+                        ::setenv("MUZAITEN_AUDIO_VERIFY_MODULE", "/nonexistent/libmuzaiten-audio-verify.so", 1);
+                        modErr.clear();
+                        require(!d::RatingPublicationProof::verifyAudioModuleAvailable(&modErr) && !modErr.empty(),
+                            "Missing MUZAITEN_AUDIO_VERIFY_MODULE did not fail preflight with diagnostic");
+                        const auto missingOutcome = d::probeAudioFdWithModule(
+                            validFd, "preskip.opus", 128ull * 1024 * 1024, 1024);
+                        require(missingOutcome.result == d::RatingPublicationProof::AudioFrameProbeResult::Inconclusive
+                            && missingOutcome.moduleUnavailable && !missingOutcome.error.empty(),
+                            "Missing audio-verify module did not return Inconclusive + moduleUnavailable");
+                        require(!d::RatingPublicationProof::hasDecodableAudioFrame(validFd, "preskip.opus"),
+                            "hasDecodableAudioFrame must fail closed when audio-verify module is missing");
+
+                        // TagReader::readObserved must classify missing module as inconclusive, never invalid audio.
+                        {
+                            const std::string opusNative = opusPath.toStdString();
+                            const auto sig = scanPathWitness(opusNative);
+                            require(sig.has_value(), "Could not stat Opus fixture for missing-module TagReader check");
+                            TagReader reader;
+                            Track observedTrack;
+                            MetadataBlob::FullMetadata observedMeta;
+                            bool readInconclusive = false;
+                            const auto observed = reader.readObserved(
+                                opusNative, sig->signature, observedTrack, observedMeta, true, &readInconclusive);
+                            require(!observed.has_value() && readInconclusive,
+                                "TagReader::readObserved did not mark missing audio-verify module as inconclusive");
+                        }
+
+                        // 3. Invalid plain-text module fails dlopen and fails closed as Inconclusive.
+                        const auto badModPath = area + u"/not-a-shared-module.txt"_s;
+                        const auto cleanBadMod = qScopeGuard([&] { QFile::remove(badModPath); });
+                        {
+                            QFile badFile(badModPath);
+                            require(badFile.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                                && badFile.write("plain text, not an ELF shared object\n") > 0,
+                                "Could not write invalid audio-verify module fixture");
+                        }
+                        ::setenv("MUZAITEN_AUDIO_VERIFY_MODULE",
+                            QFile::encodeName(badModPath).constData(), 1);
+                        modErr.clear();
+                        require(!d::RatingPublicationProof::verifyAudioModuleAvailable(&modErr) && !modErr.empty(),
+                            "Plain-text audio-verify module did not fail preflight with dlopen diagnostic");
+                        const auto badOutcome = d::probeAudioFdWithModule(
+                            validFd, "preskip.opus", 128ull * 1024 * 1024, 1024);
+                        require(badOutcome.result == d::RatingPublicationProof::AudioFrameProbeResult::Inconclusive
+                            && badOutcome.moduleUnavailable && !badOutcome.error.empty(),
+                            "Plain-text audio-verify module did not fail closed as Inconclusive");
+                        require(!d::RatingPublicationProof::hasDecodableAudioFrame(validFd, "preskip.opus"),
+                            "hasDecodableAudioFrame must fail closed for plain-text audio-verify module");
+
+                        // 4. Restoring default env resumes normal decodable verification.
+                        ::unsetenv("MUZAITEN_AUDIO_VERIFY_MODULE");
+                        modErr.clear();
+                        require(d::RatingPublicationProof::verifyAudioModuleAvailable(&modErr) && modErr.empty(),
+                            "Audio-verify module did not recover after unsetting override: " + modErr);
+                        require(d::RatingPublicationProof::probeDecodableAudioFrame(validFd, "preskip.opus")
+                            == d::RatingPublicationProof::AudioFrameProbeResult::Decodable,
+                            "probeDecodableAudioFrame did not return Decodable after restoring default module");
                     }
 
                     {

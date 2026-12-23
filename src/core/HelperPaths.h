@@ -24,9 +24,19 @@ struct ResolveOptions {
 // Returns true when path refers to an existing executable regular file (following symlinks).
 bool isExecutableRegularFile(const std::filesystem::path &path) noexcept;
 
+// Returns true when path refers to an existing readable regular file (following symlinks).
+bool isReadableRegularFile(const std::filesystem::path &path) noexcept;
+
 // Resolves a helper executable by basename without dereferencing a final helper symlink,
 // preserving multicall argv[0] names such as muzaiten-runtime -> ../../bin/muzaiten.
 // Returns an empty string if no executable match is found.
 std::string resolveHelperExecutable(std::string_view helperName, const ResolveOptions &options = {});
+
+// Resolves a loadable helper shared module (e.g. libmuzaiten-audio-verify.so) by filename.
+// Checks explicit/env overrides (failing closed without fallback when set), then the
+// executable directory and marked CMake build-tree ancestors (so build-tree binaries and
+// tests win over installed copies without escaping into untrusted directories), then
+// sibling and configured libexec/muzaiten directories. Never searches PATH.
+std::string resolveHelperModule(std::string_view moduleFileName, const ResolveOptions &options = {});
 
 } // namespace muzaiten::helper_paths

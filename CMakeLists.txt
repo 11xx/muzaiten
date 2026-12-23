@@ -677,6 +677,7 @@ add_library(muzaiten_domain STATIC
     src/domain/CheckpointGenreSettings.cpp
     src/domain/CorePlaylists.cpp
     src/domain/RatingIntents.cpp
+    src/domain/AudioVerifyLoader.cpp
     src/domain/RatingPublicationProof.cpp
     src/domain/FilePlacements.cpp
     src/domain/FileCaptures.cpp
@@ -715,8 +716,33 @@ set_target_properties(muzaiten_domain PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC
 muzaiten_configure_library(muzaiten_domain)
 target_link_libraries(muzaiten_domain
     PUBLIC muzaiten_musicdata muzaiten_store_paths muzaiten_native muzaiten_core_native
-    PRIVATE ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB PkgConfig::FFMPEG
+    PRIVATE ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB muzaiten_helper_paths ${CMAKE_DL_LIBS}
 )
+
+# On-demand FFmpeg audio frame verification module loaded lazily via dlopen so
+# muzaiten and muzaiten-runtime avoid eager libavformat/libavcodec/libicudata
+# startup linkage while keeping per-file scan verification in-process.
+add_library(muzaiten-audio-verify MODULE
+    src/domain/AudioVerifyModule.cpp
+)
+set_target_properties(muzaiten-audio-verify PROPERTIES
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+    PREFIX "lib"
+    OUTPUT_NAME "muzaiten-audio-verify"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+target_include_directories(muzaiten-audio-verify PRIVATE src)
+target_compile_features(muzaiten-audio-verify PRIVATE cxx_std_26)
+target_compile_options(muzaiten-audio-verify PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+target_link_libraries(muzaiten-audio-verify PRIVATE PkgConfig::FFMPEG)
+add_dependencies(muzaiten_domain muzaiten-audio-verify)
 
 function(muzaiten_require_headless target visited)
     if(visited STREQUAL "")
@@ -812,6 +838,7 @@ muzaiten_require_qt_free(muzaiten_core_native "")
 muzaiten_require_qt_free(muzaiten_fs "")
 muzaiten_require_qt_free(muzaiten_store_paths "")
 muzaiten_require_qt_free(muzaiten_domain "")
+muzaiten_require_qt_free(muzaiten-audio-verify "")
 
 add_library(muzaiten_core STATIC ${MUZAITEN_CORE_SOURCES})
 set_target_properties(muzaiten_core PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -1162,6 +1189,7 @@ muzaiten_require_qt_free(muzaiten_dsp "")
 
 target_link_libraries(muzaiten PRIVATE muzaiten_dsp)
 target_link_libraries(muzaiten_playback PRIVATE muzaiten_dsp)
+add_dependencies(muzaiten muzaiten-audio-verify)
 muzaiten_require_headless(muzaiten "")
 
 add_library(muzaiten_p6 STATIC
@@ -1360,6 +1388,9 @@ install(TARGETS muzaiten
 install(TARGETS muzaiten-artwork-signer muzaiten-umber
     RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
 )
+install(TARGETS muzaiten-audio-verify
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
+)
 file(RELATIVE_PATH MUZAITEN_RUNTIME_INSTALL_REL
     "/${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
     "/${CMAKE_INSTALL_BINDIR}/muzaiten"
@@ -1437,4 +1468,8 @@ if(BUILD_TESTING)
     add_subdirectory(tests/domain)
     add_subdirectory(tests/bridge)
     include(tests/landing.cmake)
+    add_dependencies(landing-inputs muzaiten-audio-verify)
+    if(TARGET muzaiten_test_domain)
+        add_dependencies(muzaiten_test_domain muzaiten-audio-verify)
+    endif()
 endif()

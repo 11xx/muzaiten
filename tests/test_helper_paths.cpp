@@ -36,6 +36,16 @@ void writeExecutable(const fs::path &path, std::string_view body = "#!/bin/sh\ne
     ::chmod(path.c_str(), 0700);
 }
 
+void writeRegularFile(const fs::path &path, std::string_view body = "data\n")
+{
+    fs::create_directories(path.parent_path());
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << body;
+    }
+    ::chmod(path.c_str(), 0644);
+}
+
 struct ScopedEnv {
     std::string name;
     bool hadPrev = false;
@@ -207,6 +217,150 @@ void testSignerRejectsPathPoisoning(const fs::path &root)
     }
 }
 
+void testHelperModuleResolution(const fs::path &root)
+{
+    ScopedEnv pathGuard("PATH");
+    ScopedEnv modEnvGuard("MUZAITEN_AUDIO_VERIFY_MODULE");
+    modEnvGuard.unset();
+
+    constexpr std::string_view kModule = "libmuzaiten-audio-verify.so";
+
+    // 1. Non-executable readable regular file is accepted by resolveHelperModule
+    //    and rejected by resolveHelperExecutable.
+    {
+        const fs::path dir = root / "mod-readable";
+        const fs::path selfBin = dir / "muzaiten";
+        const fs::path modFile = dir / kModule;
+        writeExecutable(selfBin);
+        writeRegularFile(modFile, "not-exec-module");
+
+        check(isReadableRegularFile(modFile), "0644 module is a readable regular file");
+        check(!isExecutableRegularFile(modFile), "0644 module is not executable");
+
+        ResolveOptions opts;
+        opts.selfExecutableOverride = selfBin;
+        opts.installLibexecDirOverride = root / "nonexistent-install";
+        check(resolveHelperModule(kModule, opts) == modFile.string(),
+              "resolveHelperModule accepts non-executable 0644 sibling module");
+        check(resolveHelperExecutable(kModule, opts).empty(),
+              "resolveHelperExecutable rejects non-executable 0644 file");
+    }
+
+    // 2. Build-tree test executables 1 and 2 directories below build/ resolve
+    //    build/libmuzaiten-audio-verify.so ahead of any installed libexec copy.
+    {
+        const fs::path buildDir = root / "fake-build";
+        const fs::path buildMod = buildDir / kModule;
+        const fs::path installDir = root / "fake-installed-libexec";
+        const fs::path installMod = installDir / kModule;
+        const fs::path testDepth1 = buildDir / "tests" / "test_scan_pipeline";
+        const fs::path testDepth2 = buildDir / "tests" / "domain" / "test_domain_source_index";
+
+        writeRegularFile(buildDir / "CMakeCache.txt", "# fake cache\n");
+        writeRegularFile(buildDir / "tests" / "CTestTestfile.cmake", "# fake ctest\n");
+        writeRegularFile(buildMod, "build-module");
+        writeRegularFile(installMod, "installed-module");
+        writeExecutable(testDepth1);
+        writeExecutable(testDepth2);
+
+        ResolveOptions depth1Opts;
+        depth1Opts.selfExecutableOverride = testDepth1;
+        depth1Opts.installLibexecDirOverride = installDir;
+        check(resolveHelperModule(kModule, depth1Opts) == buildMod.string(),
+              "depth-1 build test resolves build-tree module over installed copy");
+
+        ResolveOptions depth2Opts;
+        depth2Opts.selfExecutableOverride = testDepth2;
+        depth2Opts.installLibexecDirOverride = installDir;
+        check(resolveHelperModule(kModule, depth2Opts) == buildMod.string(),
+              "depth-2 build test resolves build-tree module over installed copy");
+    }
+
+    // 3. Installed bin/muzaiten resolves ../libexec/muzaiten/<module> and NEVER
+    //    escapes upward into unmarked parent directories.
+    {
+        const fs::path prefix = root / "installed-prefix";
+        const fs::path selfBin = prefix / "bin" / "muzaiten";
+        const fs::path decoyParentMod = prefix / kModule;
+        const fs::path libexecMod = prefix / "libexec" / "muzaiten" / kModule;
+        writeExecutable(selfBin);
+        writeRegularFile(decoyParentMod, "unmarked-parent-decoy");
+        writeRegularFile(libexecMod, "installed-libexec-module");
+
+        ResolveOptions opts;
+        opts.selfExecutableOverride = selfBin;
+        opts.installLibexecDirOverride = root / "nonexistent-install";
+        const std::string resolved = resolveHelperModule(kModule, opts);
+        check(resolved == libexecMod.string(),
+              "installed bin/muzaiten ignores unmarked parent decoy and uses ../libexec/muzaiten/: got=" + resolved);
+
+        // Installed libexec/muzaiten/muzaiten-runtime resolves sibling module in libexec/muzaiten/.
+        ResolveOptions fromLibexec;
+        fromLibexec.selfExecutableOverride = prefix / "libexec" / "muzaiten" / "muzaiten-runtime";
+        fromLibexec.installLibexecDirOverride = root / "nonexistent-install";
+        check(resolveHelperModule(kModule, fromLibexec) == libexecMod.string(),
+              "installed libexec/muzaiten/muzaiten-runtime resolves sibling module");
+    }
+
+    // 4. Explicit env override fails closed without falling back to build tree,
+    //    installed libexec, or PATH.
+    {
+        const fs::path buildDir = root / "env-override-build";
+        const fs::path selfBin = buildDir / "muzaiten";
+        const fs::path buildMod = buildDir / kModule;
+        const fs::path poisonDir = root / "mod-poison-path";
+        writeExecutable(selfBin);
+        writeRegularFile(buildMod, "real-build-module");
+        writeRegularFile(poisonDir / kModule, "poison-path-module");
+        pathGuard.set(poisonDir.string() + ":/usr/bin:/bin");
+
+        ResolveOptions opts;
+        opts.envVar = "MUZAITEN_AUDIO_VERIFY_MODULE";
+        opts.selfExecutableOverride = selfBin;
+        opts.installLibexecDirOverride = root / "nonexistent-install";
+        opts.allowPathFallback = true; // must be ignored for shared modules
+
+        modEnvGuard.set((root / "nonexistent" / kModule).string());
+        check(resolveHelperModule(kModule, opts).empty(),
+              "missing MUZAITEN_AUDIO_VERIFY_MODULE fails closed without fallback");
+
+        modEnvGuard.set(std::string(kModule));
+        check(resolveHelperModule(kModule, opts).empty(),
+              "bare MUZAITEN_AUDIO_VERIFY_MODULE name fails closed without PATH fallback");
+
+        const fs::path customMod = root / "custom-dir" / "custom-verify.so";
+        writeRegularFile(customMod, "custom-module");
+        modEnvGuard.set(customMod.string());
+        check(resolveHelperModule(kModule, opts) == customMod.string(),
+              "valid MUZAITEN_AUDIO_VERIFY_MODULE override resolves explicitly");
+        modEnvGuard.unset();
+
+        // When no module exists locally or in install dir, PATH is still ignored.
+        const fs::path emptySelf = root / "empty-mod-prefix" / "bin" / "muzaiten";
+        writeExecutable(emptySelf);
+        ResolveOptions noModOpts;
+        noModOpts.selfExecutableOverride = emptySelf;
+        noModOpts.installLibexecDirOverride = root / "nonexistent-install";
+        noModOpts.allowPathFallback = true;
+        check(resolveHelperModule(kModule, noModOpts).empty(),
+              "resolveHelperModule never searches PATH even when allowPathFallback=true");
+    }
+
+    // 5. Directories with the module filename are rejected.
+    {
+        const fs::path dirTrap = root / "mod-dir-trap";
+        const fs::path selfBin = dirTrap / "muzaiten";
+        writeExecutable(selfBin);
+        fs::create_directories(dirTrap / kModule);
+
+        ResolveOptions opts;
+        opts.selfExecutableOverride = selfBin;
+        opts.installLibexecDirOverride = root / "nonexistent-install";
+        check(resolveHelperModule(kModule, opts).empty(),
+              "directory named like helper module is rejected");
+    }
+}
+
 } // namespace
 
 int main()
@@ -219,6 +373,7 @@ int main()
 
     testSiblingAndLibexecResolution(root);
     testSignerRejectsPathPoisoning(root);
+    testHelperModuleResolution(root);
 
     fs::remove_all(root, ec);
 
