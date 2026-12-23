@@ -241,21 +241,21 @@ int runResolve(std::vector<std::string> arguments, bool json)
             auto runBindingsStep = std::make_shared<std::function<void()>>();
             *runBindingsStep = [&, runBindingsStep]() {
                 if (!applyBindings || !shouldApplyBindings || bindingPasses >= 16) {
-                    *runBindingsStep = {};
+                    const auto finished = std::move(*runBindingsStep);
                     owner.close([&] { loop.quit(); });
                     return;
                 }
                 ++bindingPasses;
                 const auto store = CoreStore::open(selected->corePath());
                 if (!store) {
-                    *runBindingsStep = {};
+                    const auto finished = std::move(*runBindingsStep);
                     owner.close([&] { loop.quit(); });
                     return;
                 }
                 const auto install = store->installation();
                 const auto stamp = store->committedWriteStamp();
                 if (!install || !stamp) {
-                    *runBindingsStep = {};
+                    const auto finished = std::move(*runBindingsStep);
                     owner.close([&] { loop.quit(); });
                     return;
                 }
@@ -281,11 +281,11 @@ int runResolve(std::vector<std::string> arguments, bool json)
                                 return;
                             }
                         }
-                        *runBindingsStep = {};
+                        const auto finished = std::move(*runBindingsStep);
                         owner.close([&] { loop.quit(); });
                     });
                 if (!req) {
-                    *runBindingsStep = {};
+                    const auto finished = std::move(*runBindingsStep);
                     owner.close([&] { loop.quit(); });
                 }
             };
@@ -350,7 +350,7 @@ int runResolve(std::vector<std::string> arguments, bool json)
                     });
                 }
                 auto nextStep = runBindingsStep;
-                *submitNext = {};
+                const auto finished = std::move(*submitNext);
                 (*nextStep)();
             };
             (*submitNext)();
@@ -565,7 +565,7 @@ int runLookupAcoustId(std::vector<std::string> arguments, bool json)
                         {"error", req.error().detail},
                     });
                 }
-                *submitNext = {};
+                const auto finished = std::move(*submitNext);
                 owner.close([&] { loop.quit(); });
             };
             (*submitNext)();

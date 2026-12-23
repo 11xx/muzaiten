@@ -649,7 +649,7 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
         rows.tracks.push_back(std::move(track));
     }}, cancelled, &excluded));
     const auto directoryLess = [](const std::string &a, const std::string &b) {
-        const auto order = ::strcoll(a.c_str(), b.c_str());
+        const int order = muzaiten::native::compareCollate(a, b);
         return order == 0 ? a < b : order < 0;
     };
     const auto sortDirectories = [&] {
@@ -1015,7 +1015,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             });
         } else {
             std::stable_sort(result.artists.begin(), result.artists.end(), [](const Artist &a, const Artist &b) {
-                const int order = ::strcoll(a.name.c_str(), b.name.c_str());
+                const int order = muzaiten::native::compareCollate(a.name, b.name);
                 return order != 0 ? order < 0 : a.browseId < b.browseId;
             });
         }

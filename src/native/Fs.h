@@ -74,9 +74,11 @@ namespace muzaiten::native {
 [[nodiscard]] std::optional<std::string> localPathFromFileUrl(std::string_view url);
 
 // Wire-compatible replacement for QLockFile on Linux (O_CREAT|O_EXCL + flock +
-// PID/app/hostname record). When staleLockTimeMs == 0, time-based expiry is
-// disabled and only a complete same-host record whose PID is dead and whose
-// flock is unheld is treated as stale.
+// PID/app/hostname/machine-id/boot-id record). On the same host, an unheld lock
+// whose boot ID differs or whose PID is dead, zombie, owned by another user, or
+// reused by a different executable is treated as stale immediately. When
+// staleLockTimeMs == 0, time-based expiry for incomplete or foreign-host locks
+// is disabled.
 class LockFile {
 public:
     explicit LockFile(std::filesystem::path path);

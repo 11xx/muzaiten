@@ -213,7 +213,8 @@ bool isHex64CaseInsensitive(const std::string &value)
 
 std::int64_t parseInt64OrZero(std::string_view s)
 {
-    s = muzaiten::native::trimUnicode(s);
+    const std::string owned = muzaiten::native::trimUnicode(s);
+    s = owned;
     if (s.empty()) return 0;
     std::int64_t out = 0;
     const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), out, 10);
@@ -222,7 +223,8 @@ std::int64_t parseInt64OrZero(std::string_view s)
 
 double parseDoubleOrZero(std::string_view s)
 {
-    s = muzaiten::native::trimUnicode(s);
+    const std::string owned = muzaiten::native::trimUnicode(s);
+    s = owned;
     if (s.empty()) return 0.0;
     double out = 0.0;
     const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), out);

@@ -1340,6 +1340,13 @@ muzaiten_require_qt_free(test_native_foundation "")
 add_test(NAME test_native_foundation COMMAND test_native_foundation)
 set_tests_properties(test_native_foundation PROPERTIES TIMEOUT 60)
 
+muzaiten_add_native_test(
+    TARGET test_audit_repairs
+    SOURCES test_audit_repairs.cpp
+    LIBS testlib::catalogue_search testlib::core muzaiten_native
+    TIMEOUT 60
+)
+
 add_subdirectory(p4)
 
 set_tests_properties(test_version test_cli_version test_fold_han_notice test_arch_provider_gate

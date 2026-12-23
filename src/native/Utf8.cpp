@@ -4,6 +4,9 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <locale.h>
+#include <utility>
 
 namespace muzaiten::native {
 
@@ -640,88 +643,282 @@ bool containsCaseInsensitive(std::string_view haystack, std::string_view needle)
 
 namespace {
 
+class CollationLocaleHandle {
+public:
+    CollationLocaleHandle() noexcept = default;
+    explicit CollationLocaleHandle(const char *name) noexcept
+        : handle_(name != nullptr ? ::newlocale(LC_COLLATE_MASK, name, static_cast<locale_t>(0)) : static_cast<locale_t>(0))
+    {
+    }
+    ~CollationLocaleHandle() noexcept
+    {
+        if (handle_ != static_cast<locale_t>(0)) {
+            ::freelocale(handle_);
+        }
+    }
+
+    CollationLocaleHandle(const CollationLocaleHandle &) = delete;
+    CollationLocaleHandle &operator=(const CollationLocaleHandle &) = delete;
+    CollationLocaleHandle(CollationLocaleHandle &&other) noexcept
+        : handle_(std::exchange(other.handle_, static_cast<locale_t>(0)))
+    {
+    }
+    CollationLocaleHandle &operator=(CollationLocaleHandle &&other) noexcept
+    {
+        if (this != &other) {
+            if (handle_ != static_cast<locale_t>(0)) {
+                ::freelocale(handle_);
+            }
+            handle_ = std::exchange(other.handle_, static_cast<locale_t>(0));
+        }
+        return *this;
+    }
+
+    [[nodiscard]] locale_t get() const noexcept { return handle_; }
+
+private:
+    locale_t handle_ = static_cast<locale_t>(0);
+};
+
+locale_t defaultCollationLocale() noexcept
+{
+    static const CollationLocaleHandle cached = []() {
+        if (CollationLocaleHandle env(""); env.get() != static_cast<locale_t>(0)) {
+            return env;
+        }
+        if (CollationLocaleHandle cUtf8("C.UTF-8"); cUtf8.get() != static_cast<locale_t>(0)) {
+            return cUtf8;
+        }
+        return CollationLocaleHandle("C.utf8");
+    }();
+    return cached.get();
+}
+
+locale_t resolveCollationLocale(const char *localeName)
+{
+    if (localeName == nullptr || localeName[0] == '\0') {
+        return defaultCollationLocale();
+    }
+    struct ThreadCache {
+        std::string name;
+        CollationLocaleHandle handle;
+        bool initialized = false;
+    };
+    thread_local ThreadCache cache;
+    if (!cache.initialized || cache.name != localeName) {
+        cache.name = localeName;
+        cache.handle = CollationLocaleHandle(localeName);
+        cache.initialized = true;
+    }
+    return cache.handle.get() != static_cast<locale_t>(0)
+        ? cache.handle.get()
+        : defaultCollationLocale();
+}
+
+int strcollSegment(std::string_view a, std::string_view b, locale_t loc)
+{
+    constexpr size_t kStackCap = 256;
+    char stackA[kStackCap];
+    char stackB[kStackCap];
+    std::string heapA;
+    std::string heapB;
+
+    const char *ptrA = nullptr;
+    if (a.size() < kStackCap) {
+        if (!a.empty()) {
+            std::memcpy(stackA, a.data(), a.size());
+        }
+        stackA[a.size()] = '\0';
+        ptrA = stackA;
+    } else {
+        heapA.assign(a);
+        ptrA = heapA.c_str();
+    }
+
+    const char *ptrB = nullptr;
+    if (b.size() < kStackCap) {
+        if (!b.empty()) {
+            std::memcpy(stackB, b.data(), b.size());
+        }
+        stackB[b.size()] = '\0';
+        ptrB = stackB;
+    } else {
+        heapB.assign(b);
+        ptrB = heapB.c_str();
+    }
+
+    const int cmp = ::strcoll_l(ptrA, ptrB, loc);
+    return cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+}
+
+int collateWithLocale(std::string_view a, std::string_view b, locale_t loc)
+{
+    if (a == b) {
+        return 0;
+    }
+    if (loc != static_cast<locale_t>(0)) {
+        const bool hasNulA = a.find('\0') != std::string_view::npos;
+        const bool hasNulB = b.find('\0') != std::string_view::npos;
+        if (!hasNulA && !hasNulB) {
+            return strcollSegment(a, b, loc);
+        }
+        size_t posA = 0;
+        size_t posB = 0;
+        for (;;) {
+            const size_t nulA = a.find('\0', posA);
+            const size_t nulB = b.find('\0', posB);
+            const std::string_view segA = nulA == std::string_view::npos
+                ? a.substr(posA)
+                : a.substr(posA, nulA - posA);
+            const std::string_view segB = nulB == std::string_view::npos
+                ? b.substr(posB)
+                : b.substr(posB, nulB - posB);
+            if (segA != segB) {
+                const int cmp = strcollSegment(segA, segB, loc);
+                if (cmp != 0) {
+                    return cmp;
+                }
+            }
+            const bool moreA = nulA != std::string_view::npos;
+            const bool moreB = nulB != std::string_view::npos;
+            if (!moreA && !moreB) {
+                return 0;
+            }
+            if (!moreA) {
+                return -1;
+            }
+            if (!moreB) {
+                return 1;
+            }
+            posA = nulA + 1;
+            posB = nulB + 1;
+        }
+    }
+
+    const std::string fa = isPureAscii(a) ? toLowerAscii(a) : caseFold(a);
+    const std::string fb = isPureAscii(b) ? toLowerAscii(b) : caseFold(b);
+    if (fa != fb) {
+        return fa < fb ? -1 : 1;
+    }
+    return a < b ? -1 : 1;
+}
+
 bool isAsciiDigit(char ch) noexcept
 {
     return ch >= '0' && ch <= '9';
 }
 
-int compareNaturalRaw(std::string_view a, std::string_view b, bool foldAsciiCase) noexcept
-{
-    size_t ia = 0;
-    size_t ib = 0;
-    int zeroRunTiebreak = 0;
-
-    while (ia < a.size() && ib < b.size()) {
-        if (isAsciiDigit(a[ia]) && isAsciiDigit(b[ib])) {
-            const size_t startA = ia;
-            const size_t startB = ib;
-            while (ia < a.size() && a[ia] == '0') {
-                ++ia;
-            }
-            while (ib < b.size() && b[ib] == '0') {
-                ++ib;
-            }
-            const size_t sigA = ia;
-            const size_t sigB = ib;
-            while (ia < a.size() && isAsciiDigit(a[ia])) {
-                ++ia;
-            }
-            while (ib < b.size() && isAsciiDigit(b[ib])) {
-                ++ib;
-            }
-            const size_t lenA = ia - sigA;
-            const size_t lenB = ib - sigB;
-            if (lenA != lenB) {
-                return lenA < lenB ? -1 : 1;
-            }
-            for (size_t k = 0; k < lenA; ++k) {
-                if (a[sigA + k] != b[sigB + k]) {
-                    return a[sigA + k] < b[sigB + k] ? -1 : 1;
-                }
-            }
-            if (zeroRunTiebreak == 0) {
-                const size_t totalA = ia - startA;
-                const size_t totalB = ib - startB;
-                if (totalA != totalB) {
-                    zeroRunTiebreak = totalA < totalB ? -1 : 1;
-                }
-            }
-            continue;
-        }
-
-        const unsigned char ca = static_cast<unsigned char>(
-            foldAsciiCase ? lowerAsciiChar(a[ia]) : a[ia]);
-        const unsigned char cb = static_cast<unsigned char>(
-            foldAsciiCase ? lowerAsciiChar(b[ib]) : b[ib]);
-        if (ca != cb) {
-            return ca < cb ? -1 : 1;
-        }
-        ++ia;
-        ++ib;
-    }
-
-    if (ia < a.size()) {
-        return 1;
-    }
-    if (ib < b.size()) {
-        return -1;
-    }
-    return zeroRunTiebreak;
-}
-
-} // namespace
-
-int compareNaturalCaseInsensitive(std::string_view a, std::string_view b)
+int compareNaturalWithLocale(std::string_view a, std::string_view b, locale_t loc)
 {
     if (a == b) {
         return 0;
     }
-    if (isPureAscii(a) && isPureAscii(b)) {
-        return compareNaturalRaw(a, b, true);
+    const std::string fa = isPureAscii(a) ? toLowerAscii(a) : caseFold(a);
+    const std::string fb = isPureAscii(b) ? toLowerAscii(b) : caseFold(b);
+    if (fa == fb) {
+        return 0;
     }
-    const std::string foldedA = caseFold(a);
-    const std::string foldedB = caseFold(b);
-    return compareNaturalRaw(foldedA, foldedB, false);
+
+    size_t ia = 0;
+    size_t ib = 0;
+    int zeroRunTiebreak = 0;
+
+    for (;;) {
+        const size_t textStartA = ia;
+        while (ia < fa.size() && !isAsciiDigit(fa[ia])) {
+            ++ia;
+        }
+        const size_t textStartB = ib;
+        while (ib < fb.size() && !isAsciiDigit(fb[ib])) {
+            ++ib;
+        }
+        const std::string_view segA(fa.data() + textStartA, ia - textStartA);
+        const std::string_view segB(fb.data() + textStartB, ib - textStartB);
+        if (segA != segB) {
+            const int cmp = collateWithLocale(segA, segB, loc);
+            if (cmp != 0) {
+                return cmp;
+            }
+        }
+
+        if (ia == fa.size() && ib == fb.size()) {
+            return zeroRunTiebreak;
+        }
+        if (ia == fa.size()) {
+            return -1;
+        }
+        if (ib == fb.size()) {
+            return 1;
+        }
+
+        const size_t startA = ia;
+        const size_t startB = ib;
+        while (ia < fa.size() && fa[ia] == '0') {
+            ++ia;
+        }
+        while (ib < fb.size() && fb[ib] == '0') {
+            ++ib;
+        }
+        const size_t sigA = ia;
+        const size_t sigB = ib;
+        while (ia < fa.size() && isAsciiDigit(fa[ia])) {
+            ++ia;
+        }
+        while (ib < fb.size() && isAsciiDigit(fb[ib])) {
+            ++ib;
+        }
+        const size_t lenA = ia - sigA;
+        const size_t lenB = ib - sigB;
+        if (lenA != lenB) {
+            return lenA < lenB ? -1 : 1;
+        }
+        for (size_t k = 0; k < lenA; ++k) {
+            if (fa[sigA + k] != fb[sigB + k]) {
+                return fa[sigA + k] < fb[sigB + k] ? -1 : 1;
+            }
+        }
+        if (zeroRunTiebreak == 0) {
+            const size_t totalA = ia - startA;
+            const size_t totalB = ib - startB;
+            if (totalA != totalB) {
+                zeroRunTiebreak = totalA < totalB ? -1 : 1;
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool isCollationLocaleAvailable(const char *localeName) noexcept
+{
+    if (localeName == nullptr) {
+        return false;
+    }
+    const CollationLocaleHandle probe(localeName);
+    return probe.get() != static_cast<locale_t>(0);
+}
+
+int compareCollate(std::string_view a, std::string_view b)
+{
+    return collateWithLocale(a, b, defaultCollationLocale());
+}
+
+int compareCollate(std::string_view a, std::string_view b, const char *localeName)
+{
+    return collateWithLocale(a, b, resolveCollationLocale(localeName));
+}
+
+int compareNaturalCaseInsensitive(std::string_view a, std::string_view b)
+{
+    return compareNaturalWithLocale(a, b, defaultCollationLocale());
+}
+
+int compareNaturalCaseInsensitive(
+    std::string_view a,
+    std::string_view b,
+    const char *localeName)
+{
+    return compareNaturalWithLocale(a, b, resolveCollationLocale(localeName));
 }
 
 std::optional<std::u16string> utf8ToUtf16Strict(std::string_view text)

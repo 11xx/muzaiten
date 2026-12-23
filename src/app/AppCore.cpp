@@ -1034,12 +1034,17 @@ AppCore::~AppCore()
     m_playback = nullptr;
     delete m_player;
     m_player = nullptr;
-    if (m_lastFmWorker) m_lastFmWorker.reset();
+    for (auto *worker : {m_lastFmWorker.get(), m_scrobbleBackfillWorker.get()}) {
+        if (!worker) continue;
+        worker->quit();
+        if (worker->thread.joinable()) worker->thread.join();
+    }
     delete m_lastFmScrobbler;
     m_lastFmScrobbler = nullptr;
-    if (m_scrobbleBackfillWorker) m_scrobbleBackfillWorker.reset();
+    m_lastFmWorker.reset();
     delete m_scrobbleBackfill;
     m_scrobbleBackfill = nullptr;
+    m_scrobbleBackfillWorker.reset();
     delete m_listenBrainzHub;
     m_listenBrainzHub = nullptr;
     delete m_listenTracker;
@@ -3033,11 +3038,11 @@ void AppCore::pumpRatingContextRecords()
     const auto selfAlive = m_alive.token();
     *submitBatch = [self = this, selfAlive, batch, submitBatch]() {
         if (!selfAlive) {
-            *submitBatch = {};
+            const auto finished = std::move(*submitBatch);
             return;
         }
         if (!self->m_catalogueOwner) {
-            *submitBatch = {};
+            const auto finished = std::move(*submitBatch);
             self->m_ratingContextInFlight = false;
             self->m_pendingRatingContextRecords.clear();
             self->historyFailed("Generation owner is unavailable");
@@ -3059,20 +3064,20 @@ void AppCore::pumpRatingContextRecords()
                 ++batch->busyRetries;
                 self->m_loop->scheduleAfter(std::chrono::milliseconds(10), [selfAlive, submitBatch] {
                     if (!selfAlive) {
-                        *submitBatch = {};
+                        const auto finished = std::move(*submitBatch);
                         return;
                     }
                     if (*submitBatch) (*submitBatch)();
                 });
                 return;
             }
-            *submitBatch = {};
+            const auto finished = std::move(*submitBatch);
             self->m_ratingContextInFlight = false;
             self->historyFailed(sent.error().detail);
             self->pumpRatingContextRecords();
             return;
         }
-        *submitBatch = {};
+        const auto finished = std::move(*submitBatch);
     };
     (*submitBatch)();
 }

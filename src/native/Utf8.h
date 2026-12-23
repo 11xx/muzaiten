@@ -89,9 +89,27 @@ void appendUtf8(std::string &out, char32_t cp);
 // fallback when non-ASCII bytes are present).
 [[nodiscard]] bool containsCaseInsensitive(std::string_view haystack, std::string_view needle);
 
+// Returns true when POSIX newlocale(LC_COLLATE_MASK, localeName, 0) succeeds.
+[[nodiscard]] bool isCollationLocaleAvailable(const char *localeName) noexcept;
+
+// Thread-safe locale-aware UTF-8 collation using POSIX strcoll_l against the
+// process environment locale (LC_ALL / LC_COLLATE / LANG), falling back to
+// C.UTF-8 and then case-folded comparison if unavailable. Returns -1, 0, or 1.
+[[nodiscard]] int compareCollate(std::string_view a, std::string_view b);
+
+// Explicit-locale overload of compareCollate. Passing nullptr or "" uses the
+// environment locale. Falls back cleanly if localeName is unavailable.
+[[nodiscard]] int compareCollate(std::string_view a, std::string_view b, const char *localeName);
+
 // Case-insensitive natural UTF-8 comparison where embedded ASCII digit runs
-// compare numerically (for example, "Track 2" sorts before "Track 11").
-// Uses a zero-allocation ASCII fast path and libutf8proc caseFold otherwise.
+// compare numerically (for example, "Track 2" sorts before "Track 11") and
+// non-digit segments use locale-aware collation.
 [[nodiscard]] int compareNaturalCaseInsensitive(std::string_view a, std::string_view b);
+
+// Explicit-locale overload of compareNaturalCaseInsensitive.
+[[nodiscard]] int compareNaturalCaseInsensitive(
+    std::string_view a,
+    std::string_view b,
+    const char *localeName);
 
 } // namespace muzaiten::native

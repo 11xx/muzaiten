@@ -291,7 +291,7 @@ int runFingerprint(std::vector<std::string> arguments, bool json)
                         {"error", req.error().detail},
                     });
                 }
-                *submitNext = {};
+                const auto finished = std::move(*submitNext);
                 owner.close([&] { loop.quit(); });
             };
             (*submitNext)();
@@ -490,7 +490,7 @@ int runMatch(std::vector<std::string> arguments, bool json)
                         {"error", req.error().detail},
                     });
                 }
-                *submitNext = {};
+                const auto finished = std::move(*submitNext);
                 owner.close([&] { loop.quit(); });
             };
             (*submitNext)();

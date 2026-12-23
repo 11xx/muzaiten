@@ -1534,7 +1534,9 @@ Json RuntimeIpcV2::handleQueuePlaylistRemote(const Json &args)
                                                "playlist_edit_uncertain");
                     if (!bound()) return (*send)(uncertain);
                     if (!applied.ok() || !applied.value) {
-                        if (!applied.error.code.empty() && applied.error.code != "timeout")
+                        if (!applied.error.code.empty()
+                            && applied.error.code != "timeout"
+                            && applied.error.code != "extension_exited")
                             return (*send)(makeError(applied.error.message.empty()
                                 ? "Could not create the playlist on the service." : applied.error.message,
                                 applied.error.code));
@@ -3251,7 +3253,7 @@ void RuntimeIpcV2::resolveCorePlaylistInputs(
         *stepCat = [this, state, extEntries, queuePtr, cursor, stepCat,
                     finishFallbackAdmit = std::move(finishFallbackAdmit)]() mutable {
             if (*cursor >= static_cast<std::ptrdiff_t>(queuePtr->size())) {
-                *stepCat = nullptr;
+                const auto finished = std::move(*stepCat);
                 finishFallbackAdmit();
                 return;
             }

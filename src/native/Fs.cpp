@@ -3,6 +3,7 @@
 #include "native/Crypto.h"
 
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -446,6 +447,188 @@ std::string currentAppName()
     return "muzaiten";
 }
 
+std::string readSingleLineTrimmed(const char *path)
+{
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return {};
+    }
+    char buf[256]{};
+    const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    ::close(fd);
+    if (n <= 0) {
+        return {};
+    }
+    std::string value(buf, static_cast<size_t>(n));
+    const size_t nl = value.find_first_of("\r\n");
+    if (nl != std::string::npos) {
+        value.resize(nl);
+    }
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+        value.pop_back();
+    }
+    return value;
+}
+
+std::string currentMachineId()
+{
+    std::string id = readSingleLineTrimmed("/etc/machine-id");
+    if (id.empty()) {
+        id = readSingleLineTrimmed("/var/lib/dbus/machine-id");
+    }
+    return id;
+}
+
+std::string currentBootId()
+{
+    return readSingleLineTrimmed("/proc/sys/kernel/random/boot_id");
+}
+
+std::string readRawSymlinkPath(const std::string &path)
+{
+    std::vector<char> buf(256);
+    for (;;) {
+        const ssize_t n = ::readlink(path.c_str(), buf.data(), buf.size());
+        if (n < 0) {
+            return {};
+        }
+        if (static_cast<size_t>(n) < buf.size()) {
+            return std::string(buf.data(), static_cast<size_t>(n));
+        }
+        if (buf.size() >= 65536) {
+            return {};
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+bool isProcZombieOrDead(pid_t pid)
+{
+    const std::string statPath = "/proc/" + std::to_string(static_cast<long>(pid)) + "/stat";
+    const int fd = ::open(statPath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    char buf[512]{};
+    const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    ::close(fd);
+    if (n <= 0) {
+        return false;
+    }
+    const std::string_view sv(buf, static_cast<size_t>(n));
+    const size_t paren = sv.rfind(')');
+    if (paren == std::string_view::npos || paren + 2 >= sv.size()) {
+        return false;
+    }
+    const char state = sv[paren + 2];
+    return state == 'Z' || state == 'X' || state == 'x';
+}
+
+bool isProcessAliveWithName(pid_t pid, std::string_view expectedName)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    if (::kill(pid, 0) != 0 && errno == ESRCH) {
+        return false;
+    }
+    const std::string procDir = "/proc/" + std::to_string(static_cast<long>(pid));
+    struct stat procSt{};
+    if (::stat(procDir.c_str(), &procSt) == 0) {
+        if (procSt.st_uid != ::geteuid()) {
+            return false;
+        }
+    } else if (errno == ENOENT) {
+        return false;
+    }
+    if (isProcZombieOrDead(pid)) {
+        return false;
+    }
+    if (expectedName.empty()) {
+        return true;
+    }
+
+    const std::string exePath = readRawSymlinkPath(procDir + "/exe");
+    if (!exePath.empty()) {
+        std::string_view exeView(exePath);
+        constexpr std::string_view kDeletedSuffix = " (deleted)";
+        if (exeView.ends_with(kDeletedSuffix)) {
+            exeView.remove_suffix(kDeletedSuffix.size());
+        }
+        const size_t slash = exeView.rfind('/');
+        const std::string_view base = slash != std::string_view::npos ? exeView.substr(slash + 1) : exeView;
+        if (base == expectedName) {
+            return true;
+        }
+    }
+
+    const std::string comm = readSingleLineTrimmed((procDir + "/comm").c_str());
+    if (!comm.empty()) {
+        if (comm == expectedName) {
+            return true;
+        }
+        // Linux truncates /proc/<pid>/comm to 15 bytes (TASK_COMM_LEN - 1).
+        if (comm.size() == 15 && expectedName.size() > 15 && expectedName.starts_with(comm)) {
+            return true;
+        }
+        return false;
+    }
+
+    // If /proc/<pid>/exe was readable and did not match expectedName, treat the
+    // PID as reused. Only assume alive if neither exe nor comm could be read.
+    return exePath.empty();
+}
+
+struct ParsedLockRecord {
+    long pid = 0;
+    std::string_view app;
+    std::string_view host;
+    std::string_view machineId;
+    std::string_view bootId;
+    bool complete = false;
+};
+
+ParsedLockRecord parseLockRecord(std::string_view record) noexcept
+{
+    ParsedLockRecord out;
+    std::string_view lines[5];
+    size_t count = 0;
+    size_t pos = 0;
+    while (pos < record.size() && count < 5) {
+        const size_t nl = record.find('\n', pos);
+        std::string_view line = nl == std::string_view::npos
+            ? record.substr(pos)
+            : record.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        lines[count++] = line;
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    if (count < 3 || lines[0].empty() || lines[1].empty() || lines[2].empty()) {
+        return out;
+    }
+    long pid = 0;
+    const auto [ptr, ec] = std::from_chars(lines[0].data(), lines[0].data() + lines[0].size(), pid, 10);
+    if (ec != std::errc{} || ptr != lines[0].data() + lines[0].size() || pid <= 0) {
+        return out;
+    }
+    out.pid = pid;
+    out.app = lines[1];
+    out.host = lines[2];
+    if (count >= 4) {
+        out.machineId = lines[3];
+    }
+    if (count >= 5) {
+        out.bootId = lines[4];
+    }
+    out.complete = true;
+    return out;
+}
+
 bool sameFileNode(const std::filesystem::path &path, const struct stat &expected) noexcept
 {
     struct stat current{};
@@ -602,34 +785,52 @@ bool LockFile::tryRemoveStaleLock()
 {
     const int fd = ::open(path_.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
-        return false;
+        return errno == ENOENT;
     }
     struct stat st{};
     bool removed = false;
     if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::geteuid() && st.st_nlink == 1) {
-        char record[1024]{};
-        const ssize_t n = ::read(fd, record, sizeof(record) - 1);
-        bool stale = false;
-        if (n > 0) {
-            long ownerPid = 0;
-            char ownerHost[256]{};
-            if (std::sscanf(record, "%ld\n%*[^\n]\n%255[^\n]", &ownerPid, ownerHost) == 2 && ownerPid > 0) {
-                const std::string localHost = currentHostName();
-                if (!localHost.empty() && localHost == ownerHost) {
-                    if (::kill(static_cast<pid_t>(ownerPid), 0) != 0 && errno == ESRCH) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0 && sameFileNode(path_, st)) {
+            char record[1024]{};
+            const ssize_t n = ::read(fd, record, sizeof(record) - 1);
+            bool stale = false;
+            if (n > 0) {
+                const ParsedLockRecord parsed = parseLockRecord(
+                    std::string_view(record, static_cast<size_t>(n)));
+                if (parsed.complete) {
+                    const std::string localHost = currentHostName();
+                    const std::string localMachineId = currentMachineId();
+                    const std::string localBootId = currentBootId();
+                    const bool sameMachine = (!localMachineId.empty() && !parsed.machineId.empty())
+                        ? (localMachineId == parsed.machineId)
+                        : (!localHost.empty() && localHost == parsed.host);
+                    if (sameMachine) {
+                        if (!localBootId.empty() && !parsed.bootId.empty() && localBootId != parsed.bootId) {
+                            stale = true;
+                        } else if (!isProcessAliveWithName(static_cast<pid_t>(parsed.pid), parsed.app)) {
+                            stale = true;
+                        }
+                    } else if (staleLockTimeMs_ > 0) {
+                        const double ageSec = std::difftime(std::time(nullptr), st.st_mtime);
+                        if (ageSec * 1000.0 > static_cast<double>(staleLockTimeMs_)) {
+                            stale = true;
+                        }
+                    }
+                } else if (staleLockTimeMs_ > 0) {
+                    const double ageSec = std::difftime(std::time(nullptr), st.st_mtime);
+                    if (ageSec * 1000.0 > static_cast<double>(staleLockTimeMs_)) {
                         stale = true;
                     }
                 }
+            } else if (n == 0 && staleLockTimeMs_ > 0) {
+                const double ageSec = std::difftime(std::time(nullptr), st.st_mtime);
+                if (ageSec * 1000.0 > static_cast<double>(staleLockTimeMs_)) {
+                    stale = true;
+                }
             }
-        }
-        if (!stale && staleLockTimeMs_ > 0) {
-            const double ageSec = std::difftime(std::time(nullptr), st.st_mtime);
-            if (ageSec * 1000.0 > static_cast<double>(staleLockTimeMs_)) {
-                stale = true;
+            if (stale && sameFileNode(path_, st) && ::unlink(path_.c_str()) == 0) {
+                removed = true;
             }
-        }
-        if (stale && ::flock(fd, LOCK_EX | LOCK_NB) == 0 && sameFileNode(path_, st) && ::unlink(path_.c_str()) == 0) {
-            removed = true;
         }
     }
     ::close(fd);
@@ -641,10 +842,10 @@ bool LockFile::tryLock()
     if (fd_ >= 0 || path_.empty()) {
         return fd_ >= 0;
     }
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
         const int fd = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (fd < 0) {
-            if (errno == EEXIST && attempt == 0 && tryRemoveStaleLock()) {
+            if (errno == EEXIST && attempt < 2 && tryRemoveStaleLock()) {
                 continue;
             }
             return false;
@@ -664,8 +865,13 @@ bool LockFile::tryLock()
         }
         const std::string host = currentHostName();
         const std::string app = currentAppName();
+        const std::string machineId = currentMachineId();
+        const std::string bootId = currentBootId();
         const std::string payload = std::to_string(static_cast<long>(::getpid()))
-            + "\n" + app + "\n" + host + "\n";
+            + "\n" + app
+            + "\n" + host
+            + "\n" + machineId
+            + "\n" + bootId + "\n";
         if (!writeAllFd(fd, std::span<const uint8_t>(
                 reinterpret_cast<const uint8_t *>(payload.data()), payload.size()))) {
             if (sameFileNode(path_, st)) {

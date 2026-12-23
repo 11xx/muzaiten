@@ -5328,7 +5328,7 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
         }
         if (capture) beforeCommit = [&] { verifyFileRead(db->sql, *capture, true); };
         if (const auto *adHoc = std::get_if<AdmitAdHocLocalFile>(&command.body))
-            beforeCommit = [&] { detail::verifyAdHocDiskWitness(adHoc->nativePath, adHoc->witness, true); };
+            beforeCommit = [adHoc] { detail::verifyAdHocDiskWitness(adHoc->nativePath, adHoc->witness, true); };
         if (placements && placements->enumeratedRoot)
             beforeCommit = [&] { verifyPlacementRoot(db->sql, *placements); };
         if (std::holds_alternative<ApplyFileBindings>(command.body))
@@ -5345,7 +5345,7 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
             StorePaths::checkDatabase(witnessPath.native(), bridgeState, true);
             StorePaths::checkDatabase(rootsPath.native(), bridgeData, true);
             reconcileContext = detail::LegacyReconciliationContext{witnessPath, rootsPath};
-            beforeCommit = [&] {
+            beforeCommit = [&, reconcile] {
                 rootsLock = detail::verifyLegacyIdentityProofs(db->sql, *reconcile, *reconcileContext, cancelled);
             };
         }
@@ -6875,7 +6875,8 @@ CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::str
         if (rid) {
             Query rec(db->sql, "SELECT r.body FROM entity e JOIN record r USING(rid) WHERE e.rid=?1 AND e.kind='listing'", *rid);
             if (rec.next()) {
-                const auto scope = musicdata::textMember(musicdata::decodeRecord(rec.bytes(0)), "scope");
+                const auto listingBody = musicdata::decodeRecord(rec.bytes(0));
+                const auto scope = musicdata::textMember(listingBody, "scope");
                 accountScoped = scope == "account";
                 publicScoped = scope == "public";
             }

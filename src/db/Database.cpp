@@ -3464,7 +3464,7 @@ std::vector<std::string> Database::localLibraryDirectories(const std::string &pa
     }
 
     std::sort(directories.begin(), directories.end(), [](const std::string &left, const std::string &right) {
-        const int c = std::strcoll(left.c_str(), right.c_str());
+        const int c = muzaiten::native::compareCollate(left, right);
         return c != 0 ? c < 0 : left < right;
     });
     return directories;

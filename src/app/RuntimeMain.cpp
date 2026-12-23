@@ -85,7 +85,7 @@ StartupTiming::Clock::time_point processStart(StartupTiming::Clock::time_point m
     if (!text) return {};
     const auto paren = text->rfind(')');
     if (paren == std::string::npos || paren + 2 >= text->size()) return {};
-    const auto fields = muzaiten::native::split(text->substr(paren + 2), ' ');
+    const auto fields = muzaiten::native::split(std::string_view(*text).substr(paren + 2), ' ');
     if (fields.size() <= 19) return {};
     std::int64_t ticks = 0;
     const auto &f = fields[19];

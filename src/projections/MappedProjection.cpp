@@ -788,13 +788,15 @@ std::string sqliteFileStamp(std::string_view dbPath)
                     wh.update(std::span(tail, tailLen));
                 }
             }
-            // Mix SQLite's -shm WAL-index header (mxFrame, iChange, checksums) so
-            // in-place commits reusing an untruncated WAL within one mtime tick
-            // produce a distinct stamp.
+            // Mix only the two 48-byte WalIndexHdr copies in SQLite's -shm
+            // header (mxFrame, iChange, checksums) so in-place commits reusing
+            // an untruncated WAL within one mtime tick produce a distinct
+            // stamp while concurrent readers updating WalCkptInfo read-mark
+            // slots at offset >= 96 do not invalidate the stamp.
             const std::string shmEncoded = encoded + "-shm";
             const int shmFd = ::open(shmEncoded.c_str(), O_RDONLY | O_CLOEXEC);
             if (shmFd >= 0) {
-                std::byte shmHdr[136]{};
+                std::byte shmHdr[96]{};
                 if (preadExact(shmFd, shmHdr, sizeof(shmHdr), 0)) {
                     wh.update(std::span(shmHdr, sizeof(shmHdr)));
                 }

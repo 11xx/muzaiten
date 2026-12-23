@@ -117,7 +117,8 @@ std::optional<int> exitStatus(int process, int statFd)
         }
         const auto paren = record.rfind(')');
         if (paren != std::string::npos && paren + 2 < record.size()) {
-            const auto fields = nj::split(nj::simplified(record.substr(paren + 2)), ' ');
+            const auto flat = nj::simplified(record.substr(paren + 2));
+            const auto fields = nj::split(flat, ' ');
             if (fields.size() > 49 && fields[0] == "Z") {
                 int status = 0;
                 const auto &f = fields[49];

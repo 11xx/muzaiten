@@ -2941,7 +2941,7 @@ Json RuntimeIpcV2::handleTasteProfileStatus()
                     TrackJson::publicPath(t.path.empty() ? key : t.path), score, plays});
 
                 if (!artist.empty()) {
-                    const std::string foldedArtist = muzaiten::native::toLowerAscii(artist);
+                    const std::string foldedArtist = muzaiten::native::caseFold(artist);
                     auto &agg = artistMap[foldedArtist];
                     if (agg.name.empty()) agg.name = artist;
                     agg.score += score;
@@ -2993,17 +2993,17 @@ Json RuntimeIpcV2::handleTasteProfileStatus()
             std::sort(snap.topArtists.begin(), snap.topArtists.end(), [](const ArtistAgg &a, const ArtistAgg &b) {
                 if (a.score != b.score) return a.score > b.score;
                 if (a.plays != b.plays) return a.plays > b.plays;
-                return muzaiten::native::toLowerAscii(a.name) < muzaiten::native::toLowerAscii(b.name);
+                return muzaiten::native::caseFold(a.name) < muzaiten::native::caseFold(b.name);
             });
             std::sort(snap.topGenres.begin(), snap.topGenres.end(), [](const GenreAgg &a, const GenreAgg &b) {
                 if (a.score != b.score) return a.score > b.score;
                 if (a.plays != b.plays) return a.plays > b.plays;
-                return muzaiten::native::toLowerAscii(a.name) < muzaiten::native::toLowerAscii(b.name);
+                return muzaiten::native::caseFold(a.name) < muzaiten::native::caseFold(b.name);
             });
             std::sort(snap.topTracks.begin(), snap.topTracks.end(), [](const TrackAgg &a, const TrackAgg &b) {
                 if (a.score != b.score) return a.score > b.score;
                 if (a.plays != b.plays) return a.plays > b.plays;
-                return muzaiten::native::toLowerAscii(a.title) < muzaiten::native::toLowerAscii(b.title);
+                return muzaiten::native::caseFold(a.title) < muzaiten::native::caseFold(b.title);
             });
             return snap;
         },
@@ -3228,7 +3228,7 @@ Json RuntimeIpcV2::handleTasteProfileExclude(const Json &args)
             const std::string k = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(v, "kind")));
             const std::string val = muzaiten::native::trimUnicode(nj::getString(v, "value"));
             if (k.empty() || val.empty()) continue;
-            if (k == kind && muzaiten::native::equalsIgnoreCaseAscii(val, value)) {
+            if (k == kind && muzaiten::native::caseFold(val) == muzaiten::native::caseFold(value)) {
                 exists = true;
                 if (remove) continue;
             }

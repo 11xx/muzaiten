@@ -396,7 +396,7 @@ std::vector<std::string> legacyGroupLabelsForTrack(LibraryReader::Stores &stores
         std::unordered_set<std::string> seen;
         for (const std::string &g : raw) {
             const std::string trimmed = muzaiten::native::trimUnicode(g);
-            const std::string folded = muzaiten::native::toLowerAscii(trimmed);
+            const std::string folded = muzaiten::native::caseFold(trimmed);
             if (folded.empty() || seen.contains(folded)) continue;
             seen.insert(folded);
             out.push_back(trimmed);
@@ -411,7 +411,7 @@ std::vector<std::string> legacyGroupLabelsForTrack(LibraryReader::Stores &stores
         if (const auto it = meta.tags.find("COMPOSER"); it != meta.tags.end()) {
             for (const auto &cRaw : it->second) {
                 const std::string trimmed = muzaiten::native::trimUnicode(cRaw);
-                const std::string folded = muzaiten::native::toLowerAscii(trimmed);
+                const std::string folded = muzaiten::native::caseFold(trimmed);
                 if (folded.empty() || seen.contains(folded)) continue;
                 seen.insert(folded);
                 out.push_back(trimmed);
@@ -429,8 +429,9 @@ std::vector<std::string> legacyGroupLabelsForTrack(LibraryReader::Stores &stores
 
 bool legacyLabelsMatchGroup(const std::vector<std::string> &labels, const std::string &target)
 {
+    const std::string foldedTarget = muzaiten::native::caseFold(target);
     for (const std::string &label : labels) {
-        if (muzaiten::native::equalsIgnoreCaseAscii(label, target)) {
+        if (muzaiten::native::caseFold(label) == foldedTarget) {
             return true;
         }
     }
@@ -2154,7 +2155,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
             }
             const std::string ka = a.sortName.empty() ? a.name : a.sortName;
             const std::string kb = b.sortName.empty() ? b.name : b.sortName;
-            const int cmp = ::strcoll(ka.c_str(), kb.c_str());
+            const int cmp = muzaiten::native::compareCollate(ka, kb);
             if (cmp != 0) return descending ? (cmp > 0) : (cmp < 0);
             return a.selectionKey() < b.selectionKey();
         });
@@ -2220,7 +2221,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
                 const std::string albumKey = t.albumArtistName + '\x1f'
                     + t.albumTitle;
                 for (const std::string &label : legacyGroupLabelsForTrack(stores, t, mode)) {
-                    const std::string folded = muzaiten::native::toLowerAscii(label);
+                    const std::string folded = muzaiten::native::caseFold(label);
                     if (!displayByFolded.contains(folded)) {
                         displayByFolded.insert_or_assign(folded, label);
                     }
@@ -4079,8 +4080,7 @@ Json RuntimeIpcV2::handleFilesList(const Json &args)
     auto sortTracks = [sortKey, descending](std::vector<Track> &tracks) {
         if (sortKey.empty() || sortKey == "name") {
             std::stable_sort(tracks.begin(), tracks.end(), [descending](const Track &a, const Track &b) {
-                const int cmp = ::strcoll(
-                    a.filename.c_str(), b.filename.c_str());
+                const int cmp = muzaiten::native::compareCollate(a.filename, b.filename);
                 if (cmp != 0) return descending ? (cmp > 0) : (cmp < 0);
                 return a.path < b.path;
             });

@@ -1035,7 +1035,7 @@ bool writeCatalogueProjection(const std::string &destPath,
         PackedNormMasks pm;
         pm.masks = Search::recordNormMasks(rec);
         normMasks.push_back(pm);
-        indexPathUtf8(strings.view(pt.normPath));
+        indexPathUtf8(pt.normPath.empty() ? std::string_view{} : std::string_view(rec.normPath));
         tracks.push_back(pt);
     }
 
