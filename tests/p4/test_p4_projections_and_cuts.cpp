@@ -1,3 +1,6 @@
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
+
 #include "app/AppPaths.h"
 #include "domain/DomainCoordinator.h"
 #include "harness/FaultInjectingTransport.h"
@@ -12,18 +15,19 @@
 #include "projections/ProjectionDelta.h"
 #include "search/SearchRecord.h"
 
-#include <QDir>
-#include <QEventLoop>
-#include <QFile>
-#include <QTemporaryDir>
-#include <QTimer>
-#include <QtTest>
 #include <sqlite3.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <semaphore>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -34,14 +38,15 @@ using namespace muzaiten::p4;
 
 namespace {
 
-CatalogueBuildTrack makeBuildTrack(const QString &path, const QString &title, int rating,
-                                   const QString &recId)
+CatalogueBuildTrack makeBuildTrack(const std::string &path, const std::string &title, int rating,
+                                   const std::string &recId)
 {
     CatalogueBuildTrack t;
     auto &r = t.record;
-    r.path = path.toStdString();
-    r.filename = path.section(QLatin1Char('/'), -1).toStdString();
-    r.title = title.toStdString();
+    r.path = path;
+    const auto slash = path.rfind('/');
+    r.filename = slash == std::string::npos ? path : path.substr(slash + 1);
+    r.title = title;
     r.artistName = "Artist";
     r.albumArtistName = "Artist";
     r.albumTitle = "Album";
@@ -55,13 +60,13 @@ CatalogueBuildTrack makeBuildTrack(const QString &path, const QString &title, in
     r.bitDepth = 16;
     r.source = Search::TrackSource::Local;
     LocalFileIdentity lf;
-    lf.id = "file_" + recId.toStdString();
+    lf.id = "file_" + recId;
     lf.placementVersion = 1;
     r.localFile = lf;
     LocalCatalogueIdentity lc;
-    lc.recording = recId.toStdString();
-    lc.canonicalRecording = recId.toStdString();
-    lc.observedRecording = recId.toStdString();
+    lc.recording = recId;
+    lc.canonicalRecording = recId;
+    lc.observedRecording = recId;
     lc.artistKey = "artist/1";
     lc.albumKey = "album/1";
     r.localCatalogue = lc;
@@ -103,61 +108,62 @@ ListenCommand makeListen(std::string id, std::string recording, std::uint64_t ut
 
 } // namespace
 
-class P4ProjectionsAndCutsTest final : public QObject {
-    Q_OBJECT
+class P4ProjectionsAndCutsTest final {
+public:
+    NT_SUITE(P4ProjectionsAndCutsTest)
+        NT_CASE(catalogueDeltaCowSnapshotsDoNotTear)
+        NT_CASE(deltaEmitsEntityRangeAndMembershipKeys)
+        NT_CASE(hashSlotCollisionUsesMonotonicDomainSeq)
+        NT_CASE(chunkedQueueRechunkingPreservesSemantics)
+        NT_CASE(framePinsManifestWithoutCrossDomainBarrier)
+        NT_CASE(missingOrDelayedDomainRendersPendingNeverEmpty)
+        NT_CASE(readPairPinsValidatedCutUnderConcurrentWrites)
+        NT_CASE(readPairQueuesFifoAndReturnsBusyAtCap)
+        NT_CASE(derivedCrossDomainValuesCarryOwnRevision)
+        NT_CASE(surfaceBaseInvalidatedOnBypassRecreateAndRebase)
+        NT_CASE(harnessSqliteScaleProbeAndProcessResourceProbeSanity)
+    NT_END_SUITE()
+
+    void initTestCase()
+    {
+        m_tempDir = std::make_unique<nt::TempDir>();
+        NT_VERIFY(m_tempDir->isValid());
+        m_stateRootEnv = std::make_unique<nt::ScopedEnv>("MUZAITEN_STATE_ROOT", m_tempDir->pathString());
+
+        const auto gen = GenerationId::mint();
+        const auto pair = HistoryPath::checked(AppPaths::resolveProfile(), gen);
+        NT_VERIFY2(pair.has_value(), pair ? "" : pair.error().detail);
+
+        std::optional<CoreResult<void>> opened;
+        m_coordinator = std::make_unique<DomainCoordinator>(
+            *pair, DomainOpen::InitializePair,
+            [&opened](CoreResult<void> res) {
+                opened = std::move(res);
+            });
+        NT_VERIFY(nt::waitFor([&] { return opened.has_value(); }, 10000));
+        NT_VERIFY2(opened->has_value(), *opened ? "" : opened->error().detail);
+    }
+
+    void cleanupTestCase()
+    {
+        closeCoordinator();
+        m_stateRootEnv.reset();
+        m_tempDir.reset();
+    }
 
 private:
-    std::unique_ptr<QTemporaryDir> m_tempDir;
+    std::unique_ptr<nt::TempDir> m_tempDir;
+    std::unique_ptr<nt::ScopedEnv> m_stateRootEnv;
     std::unique_ptr<DomainCoordinator> m_coordinator;
 
     void closeCoordinator()
     {
         if (!m_coordinator) return;
         bool closed = false;
-        QEventLoop loop;
-        m_coordinator->close([&closed, &loop] {
-            closed = true;
-            loop.quit();
-        });
-        if (!closed) {
-            QTimer::singleShot(10000, &loop, &QEventLoop::quit);
-            loop.exec();
-        }
+        m_coordinator->close([&closed] { closed = true; });
+        const bool ok = nt::waitFor([&closed] { return closed; }, 10000);
         m_coordinator.reset();
-        QVERIFY(closed);
-    }
-
-private slots:
-    void initTestCase()
-    {
-        m_tempDir = std::make_unique<QTemporaryDir>();
-        QVERIFY(m_tempDir->isValid());
-        qputenv("MUZAITEN_STATE_ROOT", m_tempDir->path().toUtf8());
-
-        const auto gen = GenerationId::mint();
-        const auto pair = HistoryPath::checked(AppPaths::resolveProfile(), gen);
-        QVERIFY2(pair.has_value(), pair ? "" : pair.error().detail.c_str());
-
-        std::optional<CoreResult<void>> opened;
-        QEventLoop openLoop;
-        m_coordinator = std::make_unique<DomainCoordinator>(
-            *pair, DomainOpen::InitializePair,
-            [&opened, &openLoop](CoreResult<void> res) {
-                opened = std::move(res);
-                openLoop.quit();
-            });
-        if (!opened.has_value()) {
-            QTimer::singleShot(10000, &openLoop, &QEventLoop::quit);
-            openLoop.exec();
-        }
-        QVERIFY(opened.has_value());
-        QVERIFY2(opened->has_value(), *opened ? "" : opened->error().detail.c_str());
-    }
-
-    void cleanupTestCase()
-    {
-        closeCoordinator();
-        m_tempDir.reset();
+        NT_VERIFY(ok && closed);
     }
 
     // ---- I4: Copy-on-write CatalogueDelta snapshots never tear under concurrent edits ----
@@ -168,20 +174,20 @@ private slots:
         input.foldVersion = 1;
         input.schemaVersion = 1;
         input.catalogueRevision = 1;
-        input.tracks.push_back(makeBuildTrack(QStringLiteral("/lib/a.flac"), QStringLiteral("A"), 40, QStringLiteral("rec_a")));
-        input.tracks.push_back(makeBuildTrack(QStringLiteral("/lib/b.flac"), QStringLiteral("B"), 60, QStringLiteral("rec_b")));
+        input.tracks.push_back(makeBuildTrack("/lib/a.flac", "A", 40, "rec_a"));
+        input.tracks.push_back(makeBuildTrack("/lib/b.flac", "B", 60, "rec_b"));
 
-        const std::string idxPath = m_tempDir->filePath(QStringLiteral("catalogue-cow.idx")).toStdString();
+        const std::string idxPath = m_tempDir->filePathString("catalogue-cow.idx");
         std::string err;
-        QVERIFY2(writeCatalogueProjection(idxPath, "stamp-1", input, {}, &err), err.c_str());
+        NT_VERIFY2(writeCatalogueProjection(idxPath, "stamp-1", input, {}, &err), err);
         const auto base = CatalogueSnapshot::open(idxPath, "stamp-1");
-        QVERIFY(base != nullptr);
+        NT_VERIFY(base != nullptr);
 
         CatalogueDelta delta;
         delta.setRatingByPath("/lib/a.flac", 80, true);
         delta.setFlagBySubject("rec_a", true, false, std::nullopt);
         const CatalogueDelta::Snapshot pinnedV1 = delta.snapshot();
-        QCOMPARE(pinnedV1.version(), std::uint64_t{2});
+        NT_COMPARE(pinnedV1.version(), std::uint64_t{2});
 
         // Writer commits 100 concurrent edits across rating & flag keys while reader pins v1.
         std::atomic<bool> startWrite{false};
@@ -197,65 +203,65 @@ private slots:
         startWrite.store(true, std::memory_order_release);
         for (int iter = 0; iter < 200; ++iter) {
             const Track tA = base->materializeTrack(0, pinnedV1);
-            QCOMPARE(tA.effectiveRating0To100, 80);
-            QVERIFY(tA.hasUserRating);
+            NT_COMPARE(tA.effectiveRating0To100, 80);
+            NT_VERIFY(tA.hasUserRating);
             bool neverRadio = false, noLearn = false, contentPin = false;
             base->resolveCanonicalRadioFlags(0, pinnedV1, neverRadio, noLearn, contentPin);
-            QVERIFY(neverRadio);
-            QVERIFY(!noLearn);
+            NT_VERIFY(neverRadio);
+            NT_VERIFY(!noLearn);
         }
         writer.join();
 
-        QCOMPARE(pinnedV1.version(), std::uint64_t{2});
-        QCOMPARE(delta.version(), std::uint64_t{302});
+        NT_COMPARE(pinnedV1.version(), std::uint64_t{2});
+        NT_COMPARE(delta.version(), std::uint64_t{302});
         // Latest snapshot reflects the final committed edits.
         const CatalogueDelta::Snapshot latest = delta.snapshot();
-        QCOMPARE(latest.version(), std::uint64_t{302});
+        NT_COMPARE(latest.version(), std::uint64_t{302});
         const Track latestA = base->materializeTrack(0, latest);
-        QCOMPARE(latestA.effectiveRating0To100, (99 % 5) * 20);
+        NT_COMPARE(latestA.effectiveRating0To100, (99 % 5) * 20);
     }
 
     // ---- I4: Keyed deltas emit entity, range, membership, absence, alias & trust keys ----
     void deltaEmitsEntityRangeAndMembershipKeys()
     {
         LogicalCatalogueDeltaTracker tracker(/*topN=*/2);
-        QVERIFY(tracker.queryByGenre("jazz").empty());
+        NT_VERIFY(tracker.queryByGenre("jazz").empty());
 
         // 1. Insert into an empty filter -> emits Entity + Membership + Absence keys.
         const KeyedDeltaRecord d1 = tracker.upsertItem({"rec-1", "jazz", 70, "local"});
-        QVERIFY(containsKey(d1, DeltaKeyKind::Entity, "rec:rec-1"));
-        QVERIFY(containsKey(d1, DeltaKeyKind::Membership, "genre:jazz"));
-        QVERIFY(containsKey(d1, DeltaKeyKind::Absence, "genre:jazz"));
-        QCOMPARE(tracker.queryByGenre("jazz"), (std::vector<std::string>{"rec-1"}));
+        NT_VERIFY(containsKey(d1, DeltaKeyKind::Entity, "rec:rec-1"));
+        NT_VERIFY(containsKey(d1, DeltaKeyKind::Membership, "genre:jazz"));
+        NT_VERIFY(containsKey(d1, DeltaKeyKind::Absence, "genre:jazz"));
+        NT_COMPARE(tracker.queryByGenre("jazz"), (std::vector<std::string>{"rec-1"}));
 
         // 2. Round-trip serialize/deserialize stays compact O(changed keys).
         const auto bytes = d1.serialize();
-        QVERIFY(bytes.size() < 256);
+        NT_VERIFY(bytes.size() < 256);
         const auto decoded = KeyedDeltaRecord::deserialize(bytes);
-        QVERIFY(decoded.has_value());
-        QCOMPARE(decoded->domainSeq, d1.domainSeq);
-        QCOMPARE(decoded->keys, d1.keys);
+        NT_VERIFY(decoded.has_value());
+        NT_COMPARE(decoded->domainSeq, d1.domainSeq);
+        NT_COMPARE(decoded->keys, d1.keys);
 
         // 3. Shifting top-N sorted order emits Range key alongside Entity key.
         (void)tracker.upsertItem({"rec-2", "rock", 80, "local"});
         const KeyedDeltaRecord d3 = tracker.upsertItem({"rec-3", "rock", 95, "local"});
-        QVERIFY(containsKey(d3, DeltaKeyKind::Entity, "rec:rec-3"));
-        QVERIFY(containsKey(d3, DeltaKeyKind::Range, "topN:rating_desc"));
-        QCOMPARE(tracker.queryTopRated(), (std::vector<std::string>{"rec-3", "rec-2"}));
+        NT_VERIFY(containsKey(d3, DeltaKeyKind::Entity, "rec:rec-3"));
+        NT_VERIFY(containsKey(d3, DeltaKeyKind::Range, "topN:rating_desc"));
+        NT_COMPARE(tracker.queryTopRated(), (std::vector<std::string>{"rec-3", "rec-2"}));
 
         // 4. Changing genre alias without changing rec_id emits AliasContext + Membership + Absence.
         const KeyedDeltaRecord dAlias = tracker.updateGenreAlias("jazz", "improvised");
-        QVERIFY(containsKey(dAlias, DeltaKeyKind::AliasContext, "alias:jazz"));
-        QVERIFY(containsKey(dAlias, DeltaKeyKind::Membership, "genre:jazz"));
-        QVERIFY(containsKey(dAlias, DeltaKeyKind::Membership, "genre:improvised"));
-        QVERIFY(containsKey(dAlias, DeltaKeyKind::Absence, "genre:improvised"));
-        QCOMPARE(tracker.queryByGenre("improvised"), (std::vector<std::string>{"rec-1"}));
+        NT_VERIFY(containsKey(dAlias, DeltaKeyKind::AliasContext, "alias:jazz"));
+        NT_VERIFY(containsKey(dAlias, DeltaKeyKind::Membership, "genre:jazz"));
+        NT_VERIFY(containsKey(dAlias, DeltaKeyKind::Membership, "genre:improvised"));
+        NT_VERIFY(containsKey(dAlias, DeltaKeyKind::Absence, "genre:improvised"));
+        NT_COMPARE(tracker.queryByGenre("improvised"), (std::vector<std::string>{"rec-1"}));
 
         // 5. Changing principal trust context without changing rec_id emits TrustContext + Range.
         const KeyedDeltaRecord dTrust = tracker.updatePrincipalTrust("local", false);
-        QVERIFY(containsKey(dTrust, DeltaKeyKind::TrustContext, "principal:local"));
-        QVERIFY(containsKey(dTrust, DeltaKeyKind::Range, "topN:rating_desc"));
-        QVERIFY(tracker.queryTopRated().empty());
+        NT_VERIFY(containsKey(dTrust, DeltaKeyKind::TrustContext, "principal:local"));
+        NT_VERIFY(containsKey(dTrust, DeltaKeyKind::Range, "topN:rating_desc"));
+        NT_VERIFY(tracker.queryTopRated().empty());
     }
 
     // ---- I4: Hash-slot collision stores monotonic domain seq and never under-invalidates ----
@@ -265,24 +271,24 @@ private slots:
         HashSlotVersionTable table(16, [](const DeltaKey &) -> std::uint64_t { return 3; });
         const DeltaKey keyA{DeltaKeyKind::Entity, "catalogue", "rec:alpha"};
         const DeltaKey keyB{DeltaKeyKind::Entity, "catalogue", "rec:beta"};
-        QCOMPARE(table.slotOf(keyA), table.slotOf(keyB));
+        NT_COMPARE(table.slotOf(keyA), table.slotOf(keyB));
 
         table.recordChange(10, keyA);
-        QCOMPARE(table.slotVersion(3), std::uint64_t{10});
-        QVERIFY(table.needsInvalidation(keyA, 9));
-        QVERIFY(!table.needsInvalidation(keyA, 10));
+        NT_COMPARE(table.slotVersion(3), std::uint64_t{10});
+        NT_VERIFY(table.needsInvalidation(keyA, 9));
+        NT_VERIFY(!table.needsInvalidation(keyA, 10));
 
         // Older sequence arriving out-of-order MUST NOT regress the monotonic slot seq.
         table.recordChange(7, keyB);
-        QCOMPARE(table.slotVersion(3), std::uint64_t{10});
+        NT_COMPARE(table.slotVersion(3), std::uint64_t{10});
 
         // Newer change on colliding keyB advances slot to max(10, 15) = 15:
         // conservative over-invalidation for keyA, NEVER under-invalidation for either key!
         table.recordChange(15, keyB);
-        QCOMPARE(table.slotVersion(3), std::uint64_t{15});
-        QVERIFY(table.needsInvalidation(keyB, 14));
-        QVERIFY(table.needsInvalidation(keyA, 10));
-        QVERIFY(!table.needsInvalidation(keyB, 15));
+        NT_COMPARE(table.slotVersion(3), std::uint64_t{15});
+        NT_VERIFY(table.needsInvalidation(keyB, 14));
+        NT_VERIFY(table.needsInvalidation(keyA, 10));
+        NT_VERIFY(!table.needsInvalidation(keyB, 15));
     }
 
     // ---- I4: Chunked queue projection rechunking preserves logical order without drift ----
@@ -299,64 +305,74 @@ private slots:
         }
 
         const auto proj256 = ChunkedQueueProjection::fromTracks(rows, 256);
-        QCOMPARE(proj256.size(), std::size_t{600});
-        QCOMPARE(proj256.chunkCount(), std::size_t{3});
+        NT_COMPARE(proj256.size(), std::size_t{600});
+        NT_COMPARE(proj256.chunkCount(), std::size_t{3});
 
         const auto proj64 = proj256.rechunk(64);
-        QCOMPARE(proj64.size(), std::size_t{600});
-        QCOMPARE(proj64.chunkCount(), std::size_t{10});
-        QCOMPARE(proj64.occurrenceIds(), proj256.occurrenceIds());
+        NT_COMPARE(proj64.size(), std::size_t{600});
+        NT_COMPARE(proj64.chunkCount(), std::size_t{10});
+        NT_COMPARE(proj64.occurrenceIds(), proj256.occurrenceIds());
 
         const auto sliceA = proj256.slice(240, 32);
         const auto sliceB = proj64.slice(240, 32);
-        QCOMPARE(sliceA.size(), 32);
-        QCOMPARE(sliceB.size(), 32);
-        for (int i = 0; i < 32; ++i) {
-            QCOMPARE(sliceA.at(i).queueOccurrenceId, sliceB.at(i).queueOccurrenceId);
-            QCOMPARE(sliceA.at(i).path, sliceB.at(i).path);
+        NT_COMPARE(sliceA.size(), std::size_t{32});
+        NT_COMPARE(sliceB.size(), std::size_t{32});
+        for (std::size_t i = 0; i < 32; ++i) {
+            NT_COMPARE(sliceA.at(i).queueOccurrenceId, sliceB.at(i).queueOccurrenceId);
+            NT_COMPARE(sliceA.at(i).path, sliceB.at(i).path);
         }
     }
 
     // ---- I5: Frame pins manifest without blocking on stalled domains ----
     void framePinsManifestWithoutCrossDomainBarrier()
     {
-        FaultInjectingTransport transport(QStringLiteral("gen-1"));
-        transport.publishDomain(QStringLiteral("catalogue"), 1, 10);
-        transport.publishDomain(QStringLiteral("source_index"), 1, 5);
-        transport.publishDomain(QStringLiteral("transport"), 1, 1);
+        FaultInjectingTransport transport("gen-1");
+        transport.publishDomain("catalogue", 1, 10);
+        transport.publishDomain("source_index", 1, 5);
+        transport.publishDomain("transport", 1, 1);
 
         // Stall catalogue compaction and delay source_index: transport manifest MUST still advance!
-        transport.setDomainStalled(QStringLiteral("catalogue"), true);
-        transport.publishDomain(QStringLiteral("transport"), 1, 2);
+        transport.setDomainStalled("catalogue", true);
+        transport.publishDomain("transport", 1, 2);
 
         const auto pinned = transport.pinManifest();
-        QVERIFY(pinned != nullptr);
-        QCOMPARE(pinned->domain("transport")->sequence, quint64{2});
-        QVERIFY(pinned->domain("catalogue")->stalled);
+        NT_VERIFY(pinned != nullptr);
+        const auto pinnedTransport = pinned->domain("transport");
+        const auto pinnedCatalogue = pinned->domain("catalogue");
+        NT_VERIFY(pinnedTransport.has_value() && pinnedCatalogue.has_value());
+        NT_COMPARE(pinnedTransport->sequence, std::uint64_t{2});
+        NT_VERIFY(pinnedCatalogue->stalled);
 
         // Concurrent later publications + reversed domain acks do not mutate the pinned frame manifest.
-        transport.enqueueDomainAck(QStringLiteral("transport"), 1, 3);
-        transport.enqueueDomainAck(QStringLiteral("transport"), 1, 5);
+        transport.enqueueDomainAck("transport", 1, 3);
+        transport.enqueueDomainAck("transport", 1, 5);
         transport.flushDomainAcksReversed();
 
-        QCOMPARE(pinned->domain("transport")->sequence, quint64{2});
+        const auto pinnedTransportAfter = pinned->domain("transport");
+        NT_VERIFY(pinnedTransportAfter.has_value());
+        NT_COMPARE(pinnedTransportAfter->sequence, std::uint64_t{2});
         const auto newer = transport.pinManifest();
-        QCOMPARE(newer->domain("transport")->sequence, quint64{5});
+        const auto newerTransport = newer->domain("transport");
+        NT_VERIFY(newerTransport.has_value());
+        NT_COMPARE(newerTransport->sequence, std::uint64_t{5});
 
         // Delta drop triggers explicit compaction rebase requirement.
         transport.setDropNextDeltas(1);
-        QVERIFY(!transport.deliverDelta(QStringLiteral("catalogue"), 11));
-        QVERIFY(transport.needsRebase(QStringLiteral("catalogue")));
-        transport.triggerCompactionRebase(QStringLiteral("catalogue"), 2);
-        transport.acknowledgeRebase(QStringLiteral("catalogue"));
-        QVERIFY(!transport.needsRebase(QStringLiteral("catalogue")));
-        QCOMPARE(transport.pinManifest()->domain("catalogue")->baseGeneration, quint64{2});
+        NT_VERIFY(!transport.deliverDelta("catalogue", 11));
+        NT_VERIFY(transport.needsRebase("catalogue"));
+        transport.triggerCompactionRebase("catalogue", 2);
+        transport.acknowledgeRebase("catalogue");
+        NT_VERIFY(!transport.needsRebase("catalogue"));
+        const auto rebasedManifest = transport.pinManifest();
+        const auto rebasedCatalogue = rebasedManifest->domain("catalogue");
+        NT_VERIFY(rebasedCatalogue.has_value());
+        NT_COMPARE(rebasedCatalogue->baseGeneration, std::uint64_t{2});
     }
 
     // ---- I5: Delayed or unarrived remote/async domain rows render Pending, never Empty ----
     void missingOrDelayedDomainRendersPendingNeverEmpty()
     {
-        FaultInjectingTransport transport(QStringLiteral("gen-1"));
+        FaultInjectingTransport transport("gen-1");
         Track t1;
         t1.path = "/music/r1.flac";
         t1.title = "Row 1";
@@ -367,34 +383,34 @@ private slots:
         t2.title = "Row 2";
         t2.queueOccurrenceId = "occ-2";
 
-        transport.seedRow(QStringLiteral("occ-1"), t1);
+        transport.seedRow("occ-1", t1);
         transport.setRowPageLatencyEnabled(true);
-        transport.seedRow(QStringLiteral("occ-2"), t2);
+        transport.seedRow("occ-2", t2);
 
         // Ready row returns exact Track; delayed row returns explicit RowState::Pending with ticket.
-        const RowSlot slot1 = transport.fetchRow(QStringLiteral("occ-1"));
-        QCOMPARE(slot1.state, RowState::Ready);
-        QVERIFY(slot1.track.has_value());
-        QCOMPARE(slot1.track->queueOccurrenceId, std::string("occ-1"));
+        const RowSlot slot1 = transport.fetchRow("occ-1");
+        NT_COMPARE(slot1.state, RowState::Ready);
+        NT_VERIFY(slot1.track.has_value());
+        NT_COMPARE(slot1.track->queueOccurrenceId, std::string("occ-1"));
 
-        const RowSlot slot2Pending = transport.fetchRow(QStringLiteral("occ-2"));
-        QCOMPARE(slot2Pending.state, RowState::Pending);
-        QVERIFY(slot2Pending.ticket > 0);
-        QCOMPARE(slot2Pending.occurrenceId, QStringLiteral("occ-2"));
-        QVERIFY(!slot2Pending.track.has_value());
+        const RowSlot slot2Pending = transport.fetchRow("occ-2");
+        NT_COMPARE(slot2Pending.state, RowState::Pending);
+        NT_VERIFY(slot2Pending.ticket > 0);
+        NT_COMPARE(slot2Pending.occurrenceId, std::string("occ-2"));
+        NT_VERIFY(!slot2Pending.track.has_value());
 
         // Unarrived remote row under latency also surfaces Pending (never misattributed to occ-1).
-        const RowSlot slotRemote = transport.fetchRow(QStringLiteral("occ-remote"));
-        QCOMPARE(slotRemote.state, RowState::Pending);
-        QCOMPARE(slotRemote.occurrenceId, QStringLiteral("occ-remote"));
+        const RowSlot slotRemote = transport.fetchRow("occ-remote");
+        NT_COMPARE(slotRemote.state, RowState::Pending);
+        NT_COMPARE(slotRemote.occurrenceId, std::string("occ-remote"));
 
         // Completing occ-2's ticket transitions Pending -> Ready with exact occurrence attribution.
-        QVERIFY(transport.completeTicket(slot2Pending.ticket));
-        const RowSlot slot2Ready = transport.fetchRow(QStringLiteral("occ-2"));
-        QCOMPARE(slot2Ready.state, RowState::Ready);
-        QVERIFY(slot2Ready.track.has_value());
-        QCOMPARE(slot2Ready.track->queueOccurrenceId, std::string("occ-2"));
-        QCOMPARE(slot2Ready.track->title, std::string("Row 2"));
+        NT_VERIFY(transport.completeTicket(slot2Pending.ticket));
+        const RowSlot slot2Ready = transport.fetchRow("occ-2");
+        NT_COMPARE(slot2Ready.state, RowState::Ready);
+        NT_VERIFY(slot2Ready.track.has_value());
+        NT_COMPARE(slot2Ready.track->queueOccurrenceId, std::string("occ-2"));
+        NT_COMPARE(slot2Ready.track->title, std::string("Row 2"));
     }
 
     // ---- I6: DomainCoordinator::readPair pins validated Core+History cut under concurrent writes ----
@@ -405,39 +421,27 @@ private slots:
         const std::string listenId = TypeId::mint("listen").format();
         const std::string cmdId = TypeId::mint("edit").format();
 
-        bool coreDone = false;
-        QEventLoop coreLoop;
+        std::optional<CoreResult<CoreCommandOutcome>> coreRes;
         const auto coreAdmit = m_coordinator->submit(
             m_coordinator->aliveToken(),
             muzaiten::domain::CoreCommand{cmdId, oneRecording(recId), {}},
-            [&coreDone, &coreLoop](CoreResult<CoreCommandOutcome> res) {
-                QVERIFY2(res.has_value(), res ? "" : res.error().detail.c_str());
-                coreDone = true;
-                coreLoop.quit();
+            [&coreRes](CoreResult<CoreCommandOutcome> res) {
+                coreRes = std::move(res);
             });
-        QVERIFY(coreAdmit.has_value());
-        if (!coreDone) {
-            QTimer::singleShot(5000, &coreLoop, &QEventLoop::quit);
-            coreLoop.exec();
-        }
-        QVERIFY(coreDone);
+        NT_VERIFY(coreAdmit.has_value());
+        NT_VERIFY(nt::waitFor([&] { return coreRes.has_value(); }, 5000));
+        NT_VERIFY2(coreRes->has_value(), *coreRes ? "" : coreRes->error().detail);
 
-        bool histDone = false;
-        QEventLoop histLoop;
+        std::optional<CoreResult<NativeListenOutcome>> histRes;
         const auto histAdmit = m_coordinator->submit(
             m_coordinator->aliveToken(),
             makeListen(listenId, recId, 1700000001000ULL),
-            [&histDone, &histLoop](CoreResult<NativeListenOutcome> res) {
-                QVERIFY2(res.has_value(), res ? "" : res.error().detail.c_str());
-                histDone = true;
-                histLoop.quit();
+            [&histRes](CoreResult<NativeListenOutcome> res) {
+                histRes = std::move(res);
             });
-        QVERIFY(histAdmit.has_value());
-        if (!histDone) {
-            QTimer::singleShot(5000, &histLoop, &QEventLoop::quit);
-            histLoop.exec();
-        }
-        QVERIFY(histDone);
+        NT_VERIFY(histAdmit.has_value());
+        NT_VERIFY(nt::waitFor([&] { return histRes.has_value(); }, 5000));
+        NT_VERIFY2(histRes->has_value(), *histRes ? "" : histRes->error().detail);
 
         // Pin a validated paired cut, hold the scan briefly while submitting concurrent Core+History writes,
         // and verify the pinned cut sees exact mutually consistent frontiers and pre-concurrent-write state!
@@ -445,7 +449,6 @@ private slots:
         std::binary_semaphore releaseScan{0};
         std::optional<PairedCut> observedInScan;
         std::optional<CoreResult<PairedCut>> readOutcome;
-        QEventLoop readLoop;
         bool sawInitialRec = false;
         bool sawConcurrentRec = false;
 
@@ -464,43 +467,32 @@ private slots:
             },
             [&](CoreResult<PairedCut> cut) {
                 readOutcome = std::move(cut);
-                readLoop.quit();
             });
-        QVERIFY(readReq.has_value());
+        NT_VERIFY(readReq.has_value());
 
         // Wait until the paired read has pinned both snapshots and resumed writers.
-        QVERIFY(scanEntered.try_acquire_for(std::chrono::seconds(5)));
+        NT_VERIFY(scanEntered.try_acquire_for(std::chrono::seconds(5)));
 
         // Submit concurrent write while readPair scan is still active (must not deadlock writers!).
-        bool write2Done = false;
-        QEventLoop write2Loop;
+        std::optional<CoreResult<CoreCommandOutcome>> write2Res;
         const auto w2 = m_coordinator->submit(
             m_coordinator->aliveToken(),
             muzaiten::domain::CoreCommand{TypeId::mint("edit").format(), oneRecording(rec2Id), {}},
-            [&write2Done, &write2Loop](CoreResult<CoreCommandOutcome> res) {
-                QVERIFY2(res.has_value(), res ? "" : res.error().detail.c_str());
-                write2Done = true;
-                write2Loop.quit();
+            [&write2Res](CoreResult<CoreCommandOutcome> res) {
+                write2Res = std::move(res);
             });
-        QVERIFY(w2.has_value());
-        if (!write2Done) {
-            QTimer::singleShot(5000, &write2Loop, &QEventLoop::quit);
-            write2Loop.exec();
-        }
-        QVERIFY(write2Done);
+        NT_VERIFY(w2.has_value());
+        NT_VERIFY(nt::waitFor([&] { return write2Res.has_value(); }, 5000));
+        NT_VERIFY2(write2Res->has_value(), *write2Res ? "" : write2Res->error().detail);
 
         releaseScan.release();
-        if (!readOutcome.has_value()) {
-            QTimer::singleShot(5000, &readLoop, &QEventLoop::quit);
-            readLoop.exec();
-        }
-        QVERIFY(readOutcome.has_value());
-        QVERIFY(readOutcome->has_value());
-        QVERIFY(observedInScan.has_value());
-        QVERIFY(sawInitialRec);
-        QVERIFY(!sawConcurrentRec); // Snapshot pinned BEFORE concurrent write committed!
-        QVERIFY(observedInScan->applied <= observedInScan->coreFrontier);
-        QVERIFY(m_coordinator->currentCut().has_value());
+        NT_VERIFY(nt::waitFor([&] { return readOutcome.has_value(); }, 5000));
+        NT_VERIFY(readOutcome->has_value());
+        NT_VERIFY(observedInScan.has_value());
+        NT_VERIFY(sawInitialRec);
+        NT_VERIFY(!sawConcurrentRec); // Snapshot pinned BEFORE concurrent write committed!
+        NT_VERIFY(observedInScan->applied <= observedInScan->coreFrontier);
+        NT_VERIFY(m_coordinator->currentCut().has_value());
     }
 
     // ---- I6: readPair queues FIFO up to maxPending=16 and returns CoreErrorCode::Busy on 17th ----
@@ -508,8 +500,7 @@ private slots:
     {
         std::binary_semaphore firstEntered{0};
         std::binary_semaphore releaseFirst{0};
-        QVector<int> completionOrder;
-        QEventLoop fifoLoop;
+        std::vector<int> completionOrder;
 
         // 1 active read pinned on reader lane.
         const auto r0 = m_coordinator->readPair(
@@ -519,39 +510,34 @@ private slots:
                 releaseFirst.acquire();
                 return {};
             },
-            [&completionOrder, &fifoLoop](CoreResult<PairedCut> cut) {
+            [&completionOrder](CoreResult<PairedCut> cut) {
                 if (cut) completionOrder.push_back(0);
-                if (completionOrder.size() == 17) fifoLoop.quit();
             });
-        QVERIFY(r0.has_value());
-        QVERIFY(firstEntered.try_acquire_for(std::chrono::seconds(5)));
+        NT_VERIFY(r0.has_value());
+        NT_VERIFY(firstEntered.try_acquire_for(std::chrono::seconds(5)));
 
         // Enqueue 16 pending reads (exact maxPending capacity).
         for (int i = 1; i <= 16; ++i) {
             const auto req = m_coordinator->readPair(
                 m_coordinator->aliveToken(),
                 {},
-                [i, &completionOrder, &fifoLoop](CoreResult<PairedCut> cut) {
+                [i, &completionOrder](CoreResult<PairedCut> cut) {
                     if (cut) completionOrder.push_back(i);
-                    if (completionOrder.size() == 17) fifoLoop.quit();
                 });
-            QVERIFY2(req.has_value(), qPrintable(QStringLiteral("Pending read %1 refused early").arg(i)));
+            NT_VERIFY2(req.has_value(), "Pending read " + std::to_string(i) + " refused early");
         }
 
         // 17th queued read MUST synchronously refuse with CoreErrorCode::Busy!
         const auto overflow = m_coordinator->readPair(m_coordinator->aliveToken(), {}, [](CoreResult<PairedCut>) {});
-        QVERIFY(!overflow.has_value());
-        QCOMPARE(overflow.error().code, CoreErrorCode::Busy);
+        NT_VERIFY(!overflow.has_value());
+        NT_COMPARE(overflow.error().code, CoreErrorCode::Busy);
 
         // Release first read -> all 17 (0..16) complete in strict FIFO order!
         releaseFirst.release();
-        if (completionOrder.size() < 17) {
-            QTimer::singleShot(10000, &fifoLoop, &QEventLoop::quit);
-            fifoLoop.exec();
-        }
-        QCOMPARE(completionOrder.size(), 17);
+        NT_VERIFY(nt::waitFor([&] { return completionOrder.size() == 17; }, 10000));
+        NT_COMPARE(completionOrder.size(), std::size_t{17});
         for (int i = 0; i < 17; ++i) {
-            QCOMPARE(completionOrder.at(i), i);
+            NT_COMPARE(completionOrder.at(static_cast<std::size_t>(i)), i);
         }
     }
 
@@ -559,32 +545,32 @@ private slots:
     void derivedCrossDomainValuesCarryOwnRevision()
     {
         struct RatingListenAggregate {
-            QString recordingId;
+            std::string recordingId;
             int effectiveRating = 0;
             int listenCount = 0;
-            quint64 coreSeq = 0;
-            quint64 historySeq = 0;
+            std::uint64_t coreSeq = 0;
+            std::uint64_t historySeq = 0;
         };
 
         DerivedCrossDomainPublisher<RatingListenAggregate> publisher;
-        const auto rev1 = publisher.publish({1, 1}, {QStringLiteral("rec-1"), 60, 4, 1, 1});
-        QCOMPARE(rev1, Async::Revision{1});
+        const auto rev1 = publisher.publish({1, 1}, {"rec-1", 60, 4, 1, 1});
+        NT_COMPARE(rev1, Async::Revision{1});
         const auto pinned1 = publisher.pin();
 
         // Publish updated cross-domain aggregate atomically (new rating + new listen count together).
-        const auto rev2 = publisher.publish({2, 2}, {QStringLiteral("rec-1"), 100, 5, 2, 2});
-        QCOMPARE(rev2, Async::Revision{2});
+        const auto rev2 = publisher.publish({2, 2}, {"rec-1", 100, 5, 2, 2});
+        NT_COMPARE(rev2, Async::Revision{2});
         const auto pinned2 = publisher.pin();
 
         // Earlier pinned reader never sees torn mix of rating=100 with listenCount=4.
-        QCOMPARE(pinned1->revision, Async::Revision{1});
-        QCOMPARE(pinned1->value.effectiveRating, 60);
-        QCOMPARE(pinned1->value.listenCount, 4);
+        NT_COMPARE(pinned1->revision, Async::Revision{1});
+        NT_COMPARE(pinned1->value.effectiveRating, 60);
+        NT_COMPARE(pinned1->value.listenCount, 4);
 
-        QCOMPARE(pinned2->revision, Async::Revision{2});
-        QCOMPARE(pinned2->value.effectiveRating, 100);
-        QCOMPARE(pinned2->value.listenCount, 5);
-        QCOMPARE(pinned2->inputTokens, (std::vector<Async::Revision>{2, 2}));
+        NT_COMPARE(pinned2->revision, Async::Revision{2});
+        NT_COMPARE(pinned2->value.effectiveRating, 100);
+        NT_COMPARE(pinned2->value.listenCount, 5);
+        NT_COMPARE(pinned2->inputTokens, (std::vector<Async::Revision>{2, 2}));
     }
 
     // ---- I16 (non-pixel contract stub pending Umber P9): surface base invalidation rules ----
@@ -594,44 +580,44 @@ private slots:
         SurfaceRepairTracker tracker;
 
         // Fresh surface has unknown base -> must require full repair.
-        QVERIFY(tracker.requireFullRepair());
-        QVERIFY(!tracker.submittedBaseEpoch().has_value());
-        QVERIFY(tracker.planFrame(1, /*incrementalDamageProvided=*/true).fullRepairRequired);
+        NT_VERIFY(tracker.requireFullRepair());
+        NT_VERIFY(!tracker.submittedBaseEpoch().has_value());
+        NT_VERIFY(tracker.planFrame(1, /*incrementalDamageProvided=*/true).fullRepairRequired);
 
         // Ordinary incremental commit retains submitted base epoch.
         tracker.commitSubmittedFrame(1);
-        QVERIFY(!tracker.requireFullRepair());
-        QCOMPARE(tracker.submittedBaseEpoch(), std::optional<quint64>{1});
+        NT_VERIFY(!tracker.requireFullRepair());
+        NT_COMPARE(tracker.submittedBaseEpoch(), std::optional<std::uint64_t>{1});
         const auto incPlan = tracker.planFrame(2, /*incrementalDamageProvided=*/true);
-        QVERIFY(!incPlan.fullRepairRequired);
-        QCOMPARE(incPlan.submittedBaseEpoch, std::optional<quint64>{1});
+        NT_VERIFY(!incPlan.fullRepairRequired);
+        NT_COMPARE(incPlan.submittedBaseEpoch, std::optional<std::uint64_t>{1});
 
         // Direct-path bypass invalidates base -> full repair required.
         tracker.noteDirectPathBypass();
-        QVERIFY(tracker.requireFullRepair());
-        QVERIFY(!tracker.submittedBaseEpoch().has_value());
-        QVERIFY(tracker.planFrame(3, true).fullRepairRequired);
+        NT_VERIFY(tracker.requireFullRepair());
+        NT_VERIFY(!tracker.submittedBaseEpoch().has_value());
+        NT_VERIFY(tracker.planFrame(3, true).fullRepairRequired);
 
         // Resize/recreate invalidates base.
         tracker.commitSubmittedFrame(3);
-        QVERIFY(!tracker.requireFullRepair());
+        NT_VERIFY(!tracker.requireFullRepair());
         tracker.noteSurfaceResizeOrRecreate();
-        QVERIFY(tracker.requireFullRepair());
+        NT_VERIFY(tracker.requireFullRepair());
 
         // Device loss invalidates base.
         tracker.commitSubmittedFrame(4);
         tracker.noteDeviceLoss();
-        QVERIFY(tracker.requireFullRepair());
+        NT_VERIFY(tracker.requireFullRepair());
 
         // Skipped/unsubmitted frame invalidates base.
         tracker.commitSubmittedFrame(5);
         tracker.noteSkippedUnsubmittedFrame();
-        QVERIFY(tracker.requireFullRepair());
+        NT_VERIFY(tracker.requireFullRepair());
 
         // Manifest rebase invalidates base.
         tracker.commitSubmittedFrame(6);
         tracker.noteManifestRebase(10);
-        QVERIFY(tracker.requireFullRepair());
+        NT_VERIFY(tracker.requireFullRepair());
     }
 
     // ---- Harness smoke check: SqliteScaleProbe & ProcessResourceProbe ----
@@ -640,52 +626,49 @@ private slots:
         {
             SqliteScaleProbe::Scope scope;
             sqlite3 *db = nullptr;
-            QCOMPARE(sqlite3_open(":memory:", &db), SQLITE_OK);
-            QVERIFY(db != nullptr);
-            const auto closeDb = qScopeGuard([db] { sqlite3_close(db); });
+            NT_COMPARE(sqlite3_open(":memory:", &db), SQLITE_OK);
+            NT_VERIFY(db != nullptr);
+            const auto closeDb = nt::makeScopeGuard([db] { sqlite3_close(db); });
 
-            QCOMPARE(sqlite3_exec(db, "CREATE TABLE occurrence(id INTEGER PRIMARY KEY, val TEXT);", nullptr, nullptr, nullptr), SQLITE_OK);
-            QCOMPARE(sqlite3_exec(db, "INSERT INTO occurrence VALUES (1, 'alpha'), (2, 'beta');", nullptr, nullptr, nullptr), SQLITE_OK);
+            NT_COMPARE(sqlite3_exec(db, "CREATE TABLE occurrence(id INTEGER PRIMARY KEY, val TEXT);", nullptr, nullptr, nullptr), SQLITE_OK);
+            NT_COMPARE(sqlite3_exec(db, "INSERT INTO occurrence VALUES (1, 'alpha'), (2, 'beta');", nullptr, nullptr, nullptr), SQLITE_OK);
 
             // Indexed lookup -> 0 fullscan steps, 1 row emitted, >0 decoded bytes.
             sqlite3_stmt *stmt = nullptr;
-            QCOMPARE(sqlite3_prepare_v2(db, "SELECT val FROM occurrence WHERE id = 1;", -1, &stmt, nullptr), SQLITE_OK);
-            QCOMPARE(sqlite3_step(stmt), SQLITE_ROW);
+            NT_COMPARE(sqlite3_prepare_v2(db, "SELECT val FROM occurrence WHERE id = 1;", -1, &stmt, nullptr), SQLITE_OK);
+            NT_COMPARE(sqlite3_step(stmt), SQLITE_ROW);
             sqlite3_finalize(stmt);
 
             const auto indexedSummary = SqliteScaleProbe::summary();
-            QCOMPARE(indexedSummary.nonAllowlistedFullscanSteps, std::uint64_t{0});
-            QVERIFY(indexedSummary.totalRowsEmitted >= 1);
-            QVERIFY(indexedSummary.totalDecodedColumnBytes >= 5);
+            NT_COMPARE(indexedSummary.nonAllowlistedFullscanSteps, std::uint64_t{0});
+            NT_VERIFY(indexedSummary.totalRowsEmitted >= 1);
+            NT_VERIFY(indexedSummary.totalDecodedColumnBytes >= 5);
 
             // Deliberate full scan on forbidden table `occurrence` -> detected loudly!
             SqliteScaleProbe::reset();
-            QCOMPARE(sqlite3_prepare_v2(db, "SELECT val FROM occurrence WHERE val = 'beta';", -1, &stmt, nullptr), SQLITE_OK);
+            NT_COMPARE(sqlite3_prepare_v2(db, "SELECT val FROM occurrence WHERE val = 'beta';", -1, &stmt, nullptr), SQLITE_OK);
             while (sqlite3_step(stmt) == SQLITE_ROW) {}
             sqlite3_finalize(stmt);
             const auto scanSummary = SqliteScaleProbe::summary();
-            QVERIFY(scanSummary.nonAllowlistedFullscanSteps > 0);
+            NT_VERIFY(scanSummary.nonAllowlistedFullscanSteps > 0);
         }
 
         // ProcessResourceProbe reports separate PSS & USS plus unlinked-inode bytes.
         const auto before = ProcessResourceProbe::sampleSelf();
-        QVERIFY(before.openFdCount > 0);
+        NT_VERIFY(before.openFdCount > 0);
 
-        const QString unlinkedPath = m_tempDir->filePath(QStringLiteral("unlinked-probe.bin"));
-        QFile f(unlinkedPath);
-        QVERIFY(f.open(QIODevice::ReadWrite));
-        QByteArray payload(16384, 'Z');
-        QCOMPARE(f.write(payload), payload.size());
-        QVERIFY(f.flush());
-        QVERIFY(QFile::remove(unlinkedPath)); // unlink while fd remains open!
+        const std::filesystem::path unlinkedPath = m_tempDir->filePath("unlinked-probe.bin");
+        const int fd = ::open(unlinkedPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        NT_VERIFY(fd >= 0);
+        const auto closeFd = nt::makeScopeGuard([fd] { ::close(fd); });
+        const std::string payload(16384, 'Z');
+        NT_COMPARE(::write(fd, payload.data(), payload.size()), static_cast<ssize_t>(payload.size()));
+        NT_COMPARE(::unlink(unlinkedPath.c_str()), 0); // unlink while fd remains open!
 
         const auto held = ProcessResourceProbe::sampleSelf();
-        QVERIFY(held.unlinkedInodeCount >= 1);
-        QVERIFY(held.unlinkedInodeBytes >= 4096);
-
-        f.close();
+        NT_VERIFY(held.unlinkedInodeCount >= 1);
+        NT_VERIFY(held.unlinkedInodeBytes >= 4096);
     }
 };
 
-QTEST_MAIN(P4ProjectionsAndCutsTest)
-#include "test_p4_projections_and_cuts.moc"
+NT_MAIN(P4ProjectionsAndCutsTest)

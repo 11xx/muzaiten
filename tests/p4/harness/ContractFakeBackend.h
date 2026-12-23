@@ -2,11 +2,11 @@
 
 #include "playback/PlaybackBackend.h"
 
-#include <QPair>
-#include <QString>
-#include <QVector>
-
+#include <cstdint>
 #include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace muzaiten::p4 {
 
@@ -45,7 +45,7 @@ public:
     void setOutputMode(OutputMode mode, const std::string &dsdDevice = {}) override;
 
     State state() const override { return m_state; }
-    bool hasSource() const override { return !m_source.isEmpty(); }
+    bool hasSource() const override { return !m_source.empty(); }
     bool sourceStartPending() const override;
     std::int64_t position() const override { return m_positionMs; }
     std::int64_t duration() const override { return m_durationMs; }
@@ -55,9 +55,9 @@ public:
     // Test-driving controls
     void emitFirstAudio();
     void setBuffering(bool buffering);
-    void setPosition(qint64 posMs);
-    void advancePosition(qint64 deltaMs);
-    void setDuration(qint64 durMs);
+    void setPosition(std::int64_t posMs);
+    void advancePosition(std::int64_t deltaMs);
+    void setDuration(std::int64_t durMs);
     void emitContinuationStalled(bool terminal);
     void triggerPreparedTrackStarted();
     void triggerFinished();
@@ -65,7 +65,7 @@ public:
     void clearSourceStartPendingOverride();
     void resetCallCounters();
 
-    QString currentSource() const { return m_source; }
+    const std::string &currentSource() const { return m_source; }
 
     // Configuration flags
     bool autoEmitFirstAudio = true;
@@ -88,32 +88,32 @@ public:
     int withdrawHandoffCalls = 0;
 
     bool handoffArmed = false;
-    quint64 armedHandoffGeneration = 0;
-    quint64 armedHandoffAttempt = 0;
+    std::uint64_t armedHandoffGeneration = 0;
+    std::uint64_t armedHandoffAttempt = 0;
 
-    QVector<QString> playedUrls;
-    QVector<QString> loadedPausedUrls;
-    QVector<QString> preparedUrls;
-    QVector<qint64> seekPositions;
-    QVector<QPair<QString, QString>> sourceIdentities;
-    QVector<OutputMode> outputModes;
-    QVector<QString> outputDevices;
+    std::vector<std::string> playedUrls;
+    std::vector<std::string> loadedPausedUrls;
+    std::vector<std::string> preparedUrls;
+    std::vector<std::int64_t> seekPositions;
+    std::vector<std::pair<std::string, std::string>> sourceIdentities;
+    std::vector<OutputMode> outputModes;
+    std::vector<std::string> outputDevices;
     double lastVolume = -1.0;
-    qint64 lastSeekMs = -1;
+    std::int64_t lastSeekMs = -1;
     bool gaplessStopPending = false;
-    QVector<bool> gaplessStopPendingHistory;
-    QString preparedOpeningUrl;
-    QString preparedOpeningKey;
+    std::vector<bool> gaplessStopPendingHistory;
+    std::string preparedOpeningUrl;
+    std::string preparedOpeningKey;
     PlaybackProfile lastProfile{};
-    struct PurgeCall { QString extensionId; QString connectionId; QString leaseId; };
-    QVector<PurgeCall> purgedOpenings;
+    struct PurgeCall { std::string extensionId; std::string connectionId; std::string leaseId; };
+    std::vector<PurgeCall> purgedOpenings;
 
 private:
-    QString m_source;
+    std::string m_source;
     State m_state = State::Stopped;
-    qint64 m_positionMs = 0;
-    qint64 m_durationMs = 180000;
-    quint64 m_timingAttempt = 0;
+    std::int64_t m_positionMs = 0;
+    std::int64_t m_durationMs = 180000;
+    std::uint64_t m_timingAttempt = 0;
     std::optional<bool> m_sourceStartPendingOverride;
 };
 

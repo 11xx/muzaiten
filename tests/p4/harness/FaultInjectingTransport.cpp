@@ -1,32 +1,34 @@
 #include "harness/FaultInjectingTransport.h"
 
+#include <vector>
+
 namespace muzaiten::p4 {
 
-FaultInjectingTransport::FaultInjectingTransport(QString storeGeneration)
+FaultInjectingTransport::FaultInjectingTransport(std::string storeGeneration)
     : m_storeGeneration(std::move(storeGeneration))
 {
     rebuildManifest();
 }
 
-void FaultInjectingTransport::setStoreGeneration(QString storeGeneration)
+void FaultInjectingTransport::setStoreGeneration(std::string storeGeneration)
 {
     m_storeGeneration = std::move(storeGeneration);
     rebuildManifest();
 }
 
-void FaultInjectingTransport::publishDomain(const QString &domain, quint64 baseGeneration, quint64 sequence)
+void FaultInjectingTransport::publishDomain(const std::string &domain, std::uint64_t baseGeneration, std::uint64_t sequence)
 {
     auto &entry = m_domains[domain];
-    entry.domain = domain.toStdString();
+    entry.domain = domain;
     entry.baseGeneration = baseGeneration;
     entry.sequence = sequence;
     rebuildManifest();
 }
 
-void FaultInjectingTransport::setDomainStalled(const QString &domain, bool stalled)
+void FaultInjectingTransport::setDomainStalled(const std::string &domain, bool stalled)
 {
     auto &entry = m_domains[domain];
-    entry.domain = domain.toStdString();
+    entry.domain = domain;
     entry.stalled = stalled;
     rebuildManifest();
 }
@@ -36,7 +38,7 @@ std::shared_ptr<const muzaiten::projections::PresentationManifest> FaultInjectin
     return m_currentManifest;
 }
 
-void FaultInjectingTransport::enqueueDomainAck(const QString &domain, quint64 baseGeneration, quint64 sequence)
+void FaultInjectingTransport::enqueueDomainAck(const std::string &domain, std::uint64_t baseGeneration, std::uint64_t sequence)
 {
     m_queuedAcks.push_back({domain, baseGeneration, sequence});
 }
@@ -47,7 +49,7 @@ void FaultInjectingTransport::flushDomainAcksReversed()
         const auto ack = m_queuedAcks.back();
         m_queuedAcks.pop_back();
         auto &entry = m_domains[ack.domain];
-        entry.domain = ack.domain.toStdString();
+        entry.domain = ack.domain;
         // Monotonic merge so out-of-order late acks never regress a newer sequence.
         if (ack.baseGeneration > entry.baseGeneration
             || (ack.baseGeneration == entry.baseGeneration && ack.sequence > entry.sequence)) {
@@ -67,67 +69,73 @@ void FaultInjectingTransport::flushDomainAcksFifo()
     }
 }
 
-void FaultInjectingTransport::seedRow(const QString &occurrenceId, const Track &track)
+void FaultInjectingTransport::seedRow(const std::string &occurrenceId, const Track &track)
 {
-    m_rows.insert(occurrenceId, track);
+    m_rows[occurrenceId] = track;
     if (!m_delayRows) {
         m_readyRows.insert(occurrenceId);
     }
 }
 
-void FaultInjectingTransport::removeRow(const QString &occurrenceId)
+void FaultInjectingTransport::removeRow(const std::string &occurrenceId)
 {
-    m_rows.remove(occurrenceId);
-    m_readyRows.remove(occurrenceId);
+    m_rows.erase(occurrenceId);
+    m_readyRows.erase(occurrenceId);
     if (const auto it = m_ticketByOccurrence.find(occurrenceId); it != m_ticketByOccurrence.end()) {
-        m_pendingTickets.remove(it.value());
+        m_pendingTickets.erase(it->second);
         m_ticketByOccurrence.erase(it);
     }
 }
 
-muzaiten::projections::RowSlot FaultInjectingTransport::fetchRow(const QString &occurrenceId)
+muzaiten::projections::RowSlot FaultInjectingTransport::fetchRow(const std::string &occurrenceId)
 {
     using muzaiten::projections::RowSlot;
     using muzaiten::projections::RowState;
 
-    const auto it = m_rows.constFind(occurrenceId);
-    if (it == m_rows.cend()) {
+    const auto it = m_rows.find(occurrenceId);
+    if (it == m_rows.end()) {
         // Delayed/unarrived remote or cross-domain entry must surface Pending
         // when latency fault mode is active rather than empty/misattributed data.
         if (m_delayRows) {
-            quint64 ticket = m_ticketByOccurrence.value(occurrenceId, 0);
+            std::uint64_t ticket = 0;
+            if (const auto tit = m_ticketByOccurrence.find(occurrenceId); tit != m_ticketByOccurrence.end()) {
+                ticket = tit->second;
+            }
             if (ticket == 0) {
                 ticket = ++m_nextTicket;
-                m_pendingTickets.insert(ticket, occurrenceId);
-                m_ticketByOccurrence.insert(occurrenceId, ticket);
+                m_pendingTickets[ticket] = occurrenceId;
+                m_ticketByOccurrence[occurrenceId] = ticket;
             }
-            return {RowState::Pending, ticket, occurrenceId.toStdString(), std::nullopt};
+            return {RowState::Pending, ticket, occurrenceId, std::nullopt};
         }
-        return {RowState::Missing, 0, occurrenceId.toStdString(), std::nullopt};
+        return {RowState::Missing, 0, occurrenceId, std::nullopt};
     }
 
     if (!m_delayRows || m_readyRows.contains(occurrenceId)) {
-        return {RowState::Ready, 0, occurrenceId.toStdString(), it.value()};
+        return {RowState::Ready, 0, occurrenceId, it->second};
     }
 
-    quint64 ticket = m_ticketByOccurrence.value(occurrenceId, 0);
+    std::uint64_t ticket = 0;
+    if (const auto tit = m_ticketByOccurrence.find(occurrenceId); tit != m_ticketByOccurrence.end()) {
+        ticket = tit->second;
+    }
     if (ticket == 0) {
         ticket = ++m_nextTicket;
-        m_pendingTickets.insert(ticket, occurrenceId);
-        m_ticketByOccurrence.insert(occurrenceId, ticket);
+        m_pendingTickets[ticket] = occurrenceId;
+        m_ticketByOccurrence[occurrenceId] = ticket;
     }
-    return {RowState::Pending, ticket, occurrenceId.toStdString(), std::nullopt};
+    return {RowState::Pending, ticket, occurrenceId, std::nullopt};
 }
 
-bool FaultInjectingTransport::completeTicket(quint64 ticket)
+bool FaultInjectingTransport::completeTicket(std::uint64_t ticket)
 {
     const auto it = m_pendingTickets.find(ticket);
     if (it == m_pendingTickets.end()) {
         return false;
     }
-    const QString occId = it.value();
+    const std::string occId = it->second;
     m_pendingTickets.erase(it);
-    m_ticketByOccurrence.remove(occId);
+    m_ticketByOccurrence.erase(occId);
     if (m_rows.contains(occId)) {
         m_readyRows.insert(occId);
     }
@@ -136,55 +144,60 @@ bool FaultInjectingTransport::completeTicket(quint64 ticket)
 
 void FaultInjectingTransport::completeAllPendingTickets()
 {
-    const auto keys = m_pendingTickets.keys();
-    for (quint64 ticket : keys) {
+    std::vector<std::uint64_t> keys;
+    keys.reserve(m_pendingTickets.size());
+    for (const auto &[ticket, _] : m_pendingTickets) {
+        keys.push_back(ticket);
+    }
+    for (std::uint64_t ticket : keys) {
         completeTicket(ticket);
     }
 }
 
-bool FaultInjectingTransport::deliverDelta(const QString &domain, quint64 expectedNextSeq)
+bool FaultInjectingTransport::deliverDelta(const std::string &domain, std::uint64_t expectedNextSeq)
 {
     if (m_dropNextDeltas > 0) {
         --m_dropNextDeltas;
         m_rebaseRequired.insert(domain);
         return false;
     }
-    const quint64 last = m_lastDeliveredSeq.value(domain, 0);
+    const auto lastIt = m_lastDeliveredSeq.find(domain);
+    const std::uint64_t last = lastIt != m_lastDeliveredSeq.end() ? lastIt->second : 0;
     if (expectedNextSeq > last + 1) {
         m_rebaseRequired.insert(domain);
         return false;
     }
-    m_lastDeliveredSeq.insert(domain, expectedNextSeq);
+    m_lastDeliveredSeq[domain] = expectedNextSeq;
     auto &entry = m_domains[domain];
-    entry.domain = domain.toStdString();
+    entry.domain = domain;
     entry.sequence = expectedNextSeq;
     rebuildManifest();
     return true;
 }
 
-void FaultInjectingTransport::triggerCompactionRebase(const QString &domain, quint64 newBaseGeneration)
+void FaultInjectingTransport::triggerCompactionRebase(const std::string &domain, std::uint64_t newBaseGeneration)
 {
     m_rebaseRequired.insert(domain);
     auto &entry = m_domains[domain];
-    entry.domain = domain.toStdString();
+    entry.domain = domain;
     entry.baseGeneration = newBaseGeneration;
     entry.sequence = 0;
-    m_lastDeliveredSeq.insert(domain, 0);
+    m_lastDeliveredSeq[domain] = 0;
     rebuildManifest();
 }
 
-void FaultInjectingTransport::acknowledgeRebase(const QString &domain)
+void FaultInjectingTransport::acknowledgeRebase(const std::string &domain)
 {
-    m_rebaseRequired.remove(domain);
+    m_rebaseRequired.erase(domain);
 }
 
-CoreCommand FaultInjectingTransport::withReplay(CoreCommand base, const QString &actorId,
-                                                const QString &storeGeneration, quint64 incarnation,
-                                                quint64 commandId)
+CoreCommand FaultInjectingTransport::withReplay(CoreCommand base, const std::string &actorId,
+                                                const std::string &storeGeneration, std::uint64_t incarnation,
+                                                std::uint64_t commandId)
 {
-    base.storeGeneration = storeGeneration.toStdString();
-    base.envelope.actorId = actorId.toStdString();
-    base.envelope.storeGeneration = storeGeneration.toStdString();
+    base.storeGeneration = storeGeneration;
+    base.envelope.actorId = actorId;
+    base.envelope.storeGeneration = storeGeneration;
     base.envelope.incarnation = incarnation;
     base.envelope.commandId = commandId;
     return base;
@@ -195,13 +208,13 @@ CoreCommand FaultInjectingTransport::withMutatedPayload(CoreCommand original, do
     if (original.kind == CoreCommand::Kind::SetVolume) {
         original.real = newVolumeOrNumber;
     } else {
-        original.number = static_cast<qint64>(newVolumeOrNumber);
+        original.number = static_cast<std::int64_t>(newVolumeOrNumber);
     }
     original.envelope.payloadHash.clear();
     return original;
 }
 
-CoreCommand FaultInjectingTransport::withSkewedNotAfter(CoreCommand base, qint64 nowMs, qint64 skewMs)
+CoreCommand FaultInjectingTransport::withSkewedNotAfter(CoreCommand base, std::int64_t nowMs, std::int64_t skewMs)
 {
     base.envelope.notAfterMs = nowMs + skewMs;
     return base;
@@ -211,9 +224,9 @@ void FaultInjectingTransport::rebuildManifest()
 {
     auto next = std::make_shared<muzaiten::projections::PresentationManifest>();
     next->manifestId = ++m_manifestId;
-    next->storeGeneration = m_storeGeneration.toStdString();
-    for (auto it = m_domains.cbegin(); it != m_domains.cend(); ++it) {
-        next->domains[it.key().toStdString()] = it.value();
+    next->storeGeneration = m_storeGeneration;
+    for (const auto &[k, v] : m_domains) {
+        next->domains[k] = v;
     }
     m_currentManifest = std::move(next);
 }

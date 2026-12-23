@@ -5,8 +5,8 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/Twin.h"
 
-#include <QByteArray>
 #include <sqlite3.h>
+#include <cstdlib>
 
 #include <chrono>
 #include <iostream>

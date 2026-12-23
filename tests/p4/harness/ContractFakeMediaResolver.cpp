@@ -56,7 +56,7 @@ Async::RequestId ContractFakeMediaResolver::checkLease(const MediaLease &lease, 
 
 void ContractFakeMediaResolver::releaseLease(const MediaLease &lease)
 {
-    activeLeases.remove(QString::fromStdString(lease.leaseId));
+    activeLeases.erase(lease.leaseId);
     releasedLeases.push_back(lease);
 }
 
@@ -69,7 +69,7 @@ std::optional<std::uint64_t> ContractFakeMediaResolver::beginRead(const Playable
 
 void ContractFakeMediaResolver::endRead(const std::string &, std::uint64_t reservation)
 {
-    activeReadReservations.remove(reservation);
+    activeReadReservations.erase(reservation);
 }
 
 void ContractFakeMediaResolver::setLeaseInvalidatedCallback(LeaseInvalidated callback)
@@ -80,8 +80,8 @@ void ContractFakeMediaResolver::setLeaseInvalidatedCallback(LeaseInvalidated cal
 std::optional<ServiceRouteResult> ContractFakeMediaResolver::trackRoute(
     const Track &track, ServiceRoutingTable::TrackUse) const
 {
-    if (const auto it = m_routesByPath.constFind(QString::fromStdString(track.path)); it != m_routesByPath.cend()) {
-        return it.value();
+    if (const auto it = m_routesByPath.find(track.path); it != m_routesByPath.end()) {
+        return it->second;
     }
     if (const auto ref = MediaRef::fromUri(track.path)) {
         ServiceRouteResult routed;
@@ -97,25 +97,27 @@ std::optional<ServiceRouteResult> ContractFakeMediaResolver::trackRoute(
 
 std::string ContractFakeMediaResolver::playbackWaitReason(const Track &track, const ServiceRouteResult &) const
 {
-    return m_waitReasonsByPath.value(QString::fromStdString(track.path)).toStdString();
+    if (const auto it = m_waitReasonsByPath.find(track.path); it != m_waitReasonsByPath.end()) {
+        return it->second;
+    }
+    return {};
 }
 
-PlayableSource ContractFakeMediaResolver::makeSourceFor(const Track &track, qint64 expiresAtMs,
-                                                        const QString &extensionId,
-                                                        const QString &connectionId)
+PlayableSource ContractFakeMediaResolver::makeSourceFor(const Track &track, std::int64_t expiresAtMs,
+                                                        const std::string &extensionId,
+                                                        const std::string &connectionId)
 {
     const std::uint64_t leaseNum = ++m_nextLeaseNumber;
-    std::string ext = extensionId.toStdString();
+    std::string ext = extensionId;
     if (const auto ref = MediaRef::fromUri(track.path)) {
         ext = ref->extensionId;
     }
-    const std::string connStd = connectionId.toStdString();
     PlayableSource src;
     src.url = "https://example.invalid/stream/" + std::to_string(leaseNum);
     src.expiresAtMs = expiresAtMs;
     src.local = false;
     src.extensionId = ext;
-    src.connectionId = connStd;
+    src.connectionId = connectionId;
     src.connectionGeneration = 1;
     src.processGeneration = 1;
     src.mediaPath = track.path;
@@ -124,7 +126,7 @@ PlayableSource ContractFakeMediaResolver::makeSourceFor(const Track &track, qint
         ext,
         "lease-" + std::to_string(leaseNum),
         track.queueOccurrenceId,
-        connStd,
+        connectionId,
         1,
         1,
         expiresAtMs,
@@ -135,7 +137,7 @@ PlayableSource ContractFakeMediaResolver::makeSourceFor(const Track &track, qint
 
 bool ContractFakeMediaResolver::completeResolve(Async::RequestId id,
                                                 std::optional<PlayableSource> source,
-                                                qint64 expiresAtMs)
+                                                std::int64_t expiresAtMs)
 {
     for (auto &req : resolveRequests) {
         if (req.id != id || req.completed) continue;
@@ -143,7 +145,7 @@ bool ContractFakeMediaResolver::completeResolve(Async::RequestId id,
         PlayableSource resolved = source ? std::move(*source) : makeSourceFor(req.track, expiresAtMs);
         resolved.requestedRendition = req.policy.requested;
         if (resolved.lease.valid()) {
-            activeLeases.insert(QString::fromStdString(resolved.lease.leaseId), resolved.lease);
+            activeLeases[resolved.lease.leaseId] = resolved.lease;
         }
         Async::Result<PlayableSource> res;
         res.request = id;
@@ -172,18 +174,20 @@ bool ContractFakeMediaResolver::failResolve(Async::RequestId id, const Async::Er
     return false;
 }
 
-bool ContractFakeMediaResolver::completeAdmission(int index, bool ok, const QString &error)
+bool ContractFakeMediaResolver::completeAdmission(int index, bool ok, const std::string &error)
 {
-    if (index < 0 || index >= admissionRequests.size() || admissionRequests[index].completed) {
+    if (index < 0 || static_cast<std::size_t>(index) >= admissionRequests.size()
+        || admissionRequests[static_cast<std::size_t>(index)].completed) {
         return false;
     }
-    admissionRequests[index].completed = true;
-    auto done = std::move(admissionRequests[index].done);
-    if (done) done(ok, error.toStdString());
+    auto &entry = admissionRequests[static_cast<std::size_t>(index)];
+    entry.completed = true;
+    auto done = std::move(entry.done);
+    if (done) done(ok, error);
     return true;
 }
 
-bool ContractFakeMediaResolver::completeLeaseCheck(Async::RequestId id, bool ok, qint64 expiresAtMs)
+bool ContractFakeMediaResolver::completeLeaseCheck(Async::RequestId id, bool ok, std::int64_t expiresAtMs)
 {
     for (auto &req : leaseCheckRequests) {
         if (req.id != id || req.completed) continue;
@@ -203,31 +207,30 @@ bool ContractFakeMediaResolver::completeLeaseCheck(Async::RequestId id, bool ok,
     return false;
 }
 
-void ContractFakeMediaResolver::fireLeaseInvalidated(const QString &extensionId, const QString &connectionId,
-                                                     const QString &leaseId, const QString &reason)
+void ContractFakeMediaResolver::fireLeaseInvalidated(const std::string &extensionId, const std::string &connectionId,
+                                                     const std::string &leaseId, const std::string &reason)
 {
     if (m_leaseInvalidated) {
-        m_leaseInvalidated(extensionId.toStdString(), connectionId.toStdString(),
-                           leaseId.toStdString(), reason.toStdString());
+        m_leaseInvalidated(extensionId, connectionId, leaseId, reason);
     }
 }
 
-void ContractFakeMediaResolver::setRouteResult(const QString &path, ServiceRouteResult route)
+void ContractFakeMediaResolver::setRouteResult(const std::string &path, ServiceRouteResult route)
 {
-    m_routesByPath.insert(path, std::move(route));
+    m_routesByPath[path] = std::move(route);
 }
 
-void ContractFakeMediaResolver::clearRouteResult(const QString &path)
+void ContractFakeMediaResolver::clearRouteResult(const std::string &path)
 {
-    m_routesByPath.remove(path);
+    m_routesByPath.erase(path);
 }
 
-void ContractFakeMediaResolver::setPlaybackWaitReason(const QString &path, const QString &reason)
+void ContractFakeMediaResolver::setPlaybackWaitReason(const std::string &path, const std::string &reason)
 {
-    if (reason.isEmpty()) {
-        m_waitReasonsByPath.remove(path);
+    if (reason.empty()) {
+        m_waitReasonsByPath.erase(path);
     } else {
-        m_waitReasonsByPath.insert(path, reason);
+        m_waitReasonsByPath[path] = reason;
     }
 }
 

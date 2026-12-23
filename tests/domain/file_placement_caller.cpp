@@ -2,30 +2,32 @@
 #include "domain/binding/LocalFileBinding.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
+#include "native/EventLoop.h"
+#include "native/Fs.h"
+#include "native/Json.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
 
-#include <QCoreApplication>
-#include <QElapsedTimer>
-#include <QFile>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QPointer>
-#include <QTimer>
-#include <QUrl>
 #include <sqlite3.h>
 
+#include <algorithm>
+#include <chrono>
 #include <csignal>
+#include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <sys/resource.h>
 
 namespace d = muzaiten::domain;
 namespace binding = d::binding;
 namespace md = muzaiten::musicdata;
+using muzaiten::native::Json;
 
 namespace {
 
@@ -44,14 +46,17 @@ T take(d::CoreResult<T> result)
 template<class T>
 T await(auto start)
 {
-    QEventLoop loop;
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
     auto reply = std::make_shared<std::optional<T>>();
-    start([reply, finished = QPointer(&loop)](T value) {
+    start([reply](T value) {
         reply->emplace(std::move(value));
-        if (finished) finished->quit();
     });
-    QTimer::singleShot(20000, &loop, &QEventLoop::quit);
-    if (!*reply) loop.exec();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20000);
+    while (!*reply && std::chrono::steady_clock::now() < deadline) {
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        loop.runOnce(static_cast<int>(std::max<long long>(1, std::min<long long>(rem, 50))));
+    }
     require(reply->has_value(), "Timed out waiting for file placement");
     return std::move(**reply);
 }
@@ -109,46 +114,61 @@ d::CoreCommandOutcome submit(d::DomainCoordinator &owner, d::CoreCommand command
     }));
 }
 
-QJsonArray handle(const d::FilePlacementHandle &value)
+Json handle(const d::FilePlacementHandle &value)
 {
-    return {QString::fromStdString(value.file), qint64(value.version)};
+    return Json::array({value.file, static_cast<std::int64_t>(value.version)});
 }
 
-QJsonArray signature(const ScanFileSignature &value)
+Json signature(const ScanFileSignature &value)
 {
-    return {qint64(value.size), qint64(value.mtimeSeconds),
-        value.mtimeNanoseconds ? QJsonValue(*value.mtimeNanoseconds) : QJsonValue(QJsonValue::Null)};
+    return Json::array({
+        static_cast<std::int64_t>(value.size),
+        static_cast<std::int64_t>(value.mtimeSeconds),
+        value.mtimeNanoseconds ? Json(*value.mtimeNanoseconds) : Json(nullptr),
+    });
 }
 
-void print(const QJsonValue &value)
+void print(const Json &value)
 {
-    const auto json = value.isArray() ? QJsonDocument(value.toArray()) : QJsonDocument(value.toObject());
-    std::cout << json.toJson(QJsonDocument::Compact).constData() << '\n';
+    std::cout << value.dump() << '\n';
 }
 
 void printOutcome(const d::CoreCommandOutcome &outcome)
 {
-    QJsonArray files;
-    for (const auto &file : outcome.filePlacements) files.append(handle(file));
-    QJsonObject body{{"frontier", qint64(*outcome.acceptedFrontier)}, {"changed", outcome.changed},
-        {"replayed", outcome.replayed}, {"files", files}};
-    if (outcome.fileScan) body.insert("scan", QJsonArray{qint64(outcome.fileScan->root), qint64(outcome.fileScan->epoch)});
+    Json files = Json::array();
+    for (const auto &file : outcome.filePlacements) files.push_back(handle(file));
+    Json body = Json::object({
+        {"frontier", static_cast<std::int64_t>(*outcome.acceptedFrontier)},
+        {"changed", outcome.changed},
+        {"replayed", outcome.replayed},
+        {"files", std::move(files)},
+    });
+    if (outcome.fileScan) {
+        body["scan"] = Json::array({
+            static_cast<std::int64_t>(outcome.fileScan->root),
+            static_cast<std::int64_t>(outcome.fileScan->epoch),
+        });
+    }
     print(body);
 }
 
 ScanFileChanges input()
 {
-    QFile in;
-    require(in.open(stdin, QIODevice::ReadOnly), "Cannot open change input");
+    const std::string raw((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+    const auto parsed = muzaiten::native::parseJsonArray(raw);
+    require(parsed.has_value(), "Cannot parse change input");
     ScanFileChanges changes;
-    for (const auto &item : QJsonDocument::fromJson(in.readAll()).array()) {
-        const auto row = item.toArray();
-        const auto witness = row.at(2).toArray();
-        ScanFileChange file{QFile::encodeName(row.at(0).toString()).toStdString(), {}, {}};
-        if (!row.at(1).isNull()) file.expectedVersion = row.at(1).toInteger();
-        if (!witness.isEmpty()) {
-            file.signature = ScanFileSignature{witness.at(0).toInteger(), witness.at(1).toInteger(), {}};
-            if (!witness.at(2).isNull()) file.signature->mtimeNanoseconds = witness.at(2).toInt();
+    for (const auto &row : parsed->asArray()) {
+        const auto &witness = row.at(2);
+        ScanFileChange file{muzaiten::native::getStringOr(row.at(0)), {}, {}};
+        if (!row.at(1).is_null()) file.expectedVersion = muzaiten::native::getInt64Or(row.at(1));
+        if (witness.is_array() && !witness.empty()) {
+            file.signature = ScanFileSignature{
+                muzaiten::native::getInt64Or(witness.at(0)),
+                muzaiten::native::getInt64Or(witness.at(1)),
+                {},
+            };
+            if (!witness.at(2).is_null()) file.signature->mtimeNanoseconds = muzaiten::native::getIntOr(witness.at(2));
         }
         changes.push_back(std::move(file));
     }
@@ -176,7 +196,7 @@ ScanPipeline::PlacementMap loadPlacements(const d::CorePath &core, const std::st
 struct ScanResult {
     std::optional<binding::PlacementWalk> walk;
     std::uint64_t frontier;
-    qint64 found = 0;
+    std::int64_t found = 0;
     bool incomplete = false, canceled = false;
 };
 
@@ -184,8 +204,7 @@ ScanResult scan(d::DomainCoordinator &owner, const d::CorePath &core, const std:
     const std::string &id, bool cancel, bool quiet = false)
 {
     auto sourceSnapshot = owner.sourceIndex();
-    QElapsedTimer timer;
-    timer.start();
+    const auto timerStart = std::chrono::steady_clock::now();
     const auto opened = submit(owner, {id, d::BeginFileScan{root}, {}});
     const auto token = *opened.fileScan;
     ScanResult scanResult{{}, *opened.acceptedFrontier};
@@ -205,14 +224,14 @@ ScanResult scan(d::DomainCoordinator &owner, const d::CorePath &core, const std:
     };
 
     ScanPipeline pipeline(root, 0, {}, options);
-    QEventLoop loop;
-    QObject context;
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
+    muzaiten::native::AliveGuard contextGuard;
     bool incomplete = false, finished = false, canceled = false, tags = false, validDelivery = true;
-    qint64 found = 0, skipped = 0;
+    std::int64_t found = 0, skipped = 0;
     unsigned chunks = 0, positives = 0, missing = 0;
     std::string error;
     pipeline.filePlacementsReady.connect([&](ScanFileChanges files) {
-        QMetaObject::invokeMethod(&context, [&, files = std::move(files)]() mutable {
+        muzaiten::native::postGuarded(loop, contextGuard.token(), [&, files = std::move(files)]() mutable {
             const auto deliveryState = delivery->state();
             validDelivery &= deliveryState.inFlight && deliveryState.emitted == int(chunks + 1)
                 && deliveryState.released == int(chunks) && !files.empty() && files.size() <= maxScanFileChanges;
@@ -234,36 +253,40 @@ ScanResult scan(d::DomainCoordinator &owner, const d::CorePath &core, const std:
                 error = request.error().detail;
                 delivery->close(true);
             }
-        }, Qt::QueuedConnection);
+        });
     });
     pipeline.batchReady.connect([&](const std::vector<::Track> &) {
-        QMetaObject::invokeMethod(&context, [&] { tags = true; }, Qt::QueuedConnection);
+        muzaiten::native::postGuarded(loop, contextGuard.token(), [&] { tags = true; });
     });
     pipeline.enumeratedReady.connect([&](const std::vector<::Track> &) {
-        QMetaObject::invokeMethod(&context, [&] { tags = true; }, Qt::QueuedConnection);
+        muzaiten::native::postGuarded(loop, contextGuard.token(), [&] { tags = true; });
     });
     pipeline.fingerprintsUnavailable.connect([&](const std::string &reason) {
-        QMetaObject::invokeMethod(&context, [&, reason] { error = reason; }, Qt::QueuedConnection);
+        muzaiten::native::postGuarded(loop, contextGuard.token(), [&, reason] { error = reason; });
     });
     pipeline.enumerationIncomplete.connect([&](const std::string &, bool) {
-        QMetaObject::invokeMethod(&context, [&] { incomplete = true; }, Qt::QueuedConnection);
+        muzaiten::native::postGuarded(loop, contextGuard.token(), [&] { incomplete = true; });
     });
-    pipeline.finished.connect([&](qint64 enumerated, qint64 indexed, qint64 unchanged, bool stopped) {
-        QMetaObject::invokeMethod(&context, [&, enumerated, indexed, unchanged, stopped] {
+    pipeline.finished.connect([&](std::int64_t enumerated, std::int64_t indexed, std::int64_t unchanged, bool stopped) {
+        muzaiten::native::postGuarded(loop, contextGuard.token(), [&, enumerated, indexed, unchanged, stopped] {
             found = enumerated;
             skipped = unchanged;
             canceled = stopped;
             tags |= indexed != 0;
             finished = true;
-            loop.quit();
-        }, Qt::QueuedConnection);
+        });
     });
-    QTimer::singleShot(20000, &loop, [&] {
-        pipeline.cancel();
-        loop.quit();
-    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20000);
     std::thread producer([&] { pipeline.run(); });
-    loop.exec();
+    while (!finished) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            pipeline.cancel();
+            break;
+        }
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        loop.runOnce(static_cast<int>(std::min<long long>(std::max<long long>(1, rem), 50)));
+    }
     producer.join();
     require(error.empty(), error);
     require(finished && validDelivery && !tags, "Placement enumeration crossed the delivery or tag boundary");
@@ -276,18 +299,32 @@ ScanResult scan(d::DomainCoordinator &owner, const d::CorePath &core, const std:
     if (quiet) return scanResult;
     struct rusage usage {};
     getrusage(RUSAGE_SELF, &usage);
-    print(QJsonObject{{"peakRssKiB", qint64(usage.ru_maxrss)}, {"root", qint64(token.root)}, {"epoch", qint64(token.epoch)}, {"found", found}, {"skipped", skipped},
-        {"incomplete", incomplete}, {"canceled", canceled}, {"chunks", qint64(chunks)},
-        {"positives", qint64(positives)}, {"missing", qint64(missing)}, {"reads", reads.load()},
-        {"writes", writes.load()}, {"receipts", receipts.load()}, {"sourceWrites", sourceWrites.load()},
-        {"us", timer.nsecsElapsed() / 1000}});
+    const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - timerStart).count();
+    print(Json::object({
+        {"peakRssKiB", static_cast<std::int64_t>(usage.ru_maxrss)},
+        {"root", static_cast<std::int64_t>(token.root)},
+        {"epoch", static_cast<std::int64_t>(token.epoch)},
+        {"found", found},
+        {"skipped", skipped},
+        {"incomplete", incomplete},
+        {"canceled", canceled},
+        {"chunks", static_cast<std::int64_t>(chunks)},
+        {"positives", static_cast<std::int64_t>(positives)},
+        {"missing", static_cast<std::int64_t>(missing)},
+        {"reads", reads.load()},
+        {"writes", writes.load()},
+        {"receipts", receipts.load()},
+        {"sourceWrites", sourceWrites.load()},
+        {"us", static_cast<std::int64_t>(elapsedUs)},
+    }));
     return scanResult;
 }
 
-QJsonArray row(const d::FilePlacement &file)
+Json row(const d::FilePlacement &file)
 {
-    return {QFile::decodeName(file.relativePath.c_str()), handle(file.handle), signature(file.signature),
-        file.present, file.pending};
+    return Json::array({file.relativePath, handle(file.handle), signature(file.signature),
+        file.present, file.pending});
 }
 
 const char *statusName(binding::LocalBindingStatus status)
@@ -313,33 +350,44 @@ const char *statusName(binding::LocalBindingStatus status)
     throw std::runtime_error("Unknown local binding status");
 }
 
-QJsonObject preview(const binding::LocalBindingPreview &plan)
+Json preview(const binding::LocalBindingPreview &plan)
 {
-    QJsonArray candidates, heads, fields;
+    Json candidates = Json::array();
+    Json heads = Json::array();
+    Json fields = Json::array();
     for (const auto &candidate : plan.candidates) {
-        candidates.append(QJsonObject{{"root", QString::fromStdString(candidate.root)},
-            {"epoch", qint64(candidate.scan.epoch)}, {"placement", row(candidate.placement)}});
+        candidates.push_back(Json::object({
+            {"root", candidate.root},
+            {"epoch", static_cast<std::int64_t>(candidate.scan.epoch)},
+            {"placement", row(candidate.placement)},
+        }));
     }
-    for (const auto &head : plan.sourceHeads) heads.append(QString::fromStdString(head));
-    for (auto field : plan.corroboratedFields)
-        fields.append(QString::fromUtf8(field.data(), static_cast<qsizetype>(field.size())));
-    QJsonObject value{{"status", statusName(plan.status)}, {"rule", QString::fromUtf8(plan.rule.data(), static_cast<qsizetype>(plan.rule.size()))},
-        {"from", QString::fromStdString(plan.formerFile)}, {"frontier", qint64(plan.frontier)},
-        {"candidates", candidates}, {"heads", heads}, {"fields", fields}, {"bytes", qint64(plan.bytesRead)}};
+    for (const auto &head : plan.sourceHeads) heads.push_back(head);
+    for (auto field : plan.corroboratedFields) fields.push_back(field);
+    Json value = Json::object({
+        {"status", statusName(plan.status)},
+        {"rule", plan.rule},
+        {"from", plan.formerFile},
+        {"frontier", static_cast<std::int64_t>(plan.frontier)},
+        {"candidates", std::move(candidates)},
+        {"heads", std::move(heads)},
+        {"fields", std::move(fields)},
+        {"bytes", static_cast<std::int64_t>(plan.bytesRead)},
+    });
     if (plan.target) {
-        value.insert("target", QString::fromStdString(plan.target->subject));
-        value.insert("recording", QString::fromStdString(plan.target->recording));
-        if (plan.target->edition) value.insert("edition", QString::fromStdString(*plan.target->edition));
+        value["target"] = plan.target->subject;
+        value["recording"] = plan.target->recording;
+        if (plan.target->edition) value["edition"] = *plan.target->edition;
     }
-    if (plan.addition) value.insert("add", QString::fromStdString(plan.addition->from));
+    if (plan.addition) value["add"] = plan.addition->from;
     if (plan.witness) {
         const char *basisName = "wave-stereo-pcm16le-sha256/1";
         if (plan.witness->basis == binding::ContentBasis::WholeFileSha256) basisName = "whole-file-sha256/1";
         else if (plan.witness->basis == binding::ContentBasis::FlacStreamInfoMd5) basisName = "flac-streaminfo-md5/1";
-        value.insert("basis", basisName);
-        value.insert("sha256", QString::fromStdString(plan.witness->sha256));
-        value.insert("rate", int(plan.witness->sampleRate));
-        value.insert("frames", qint64(plan.witness->frames));
+        value["basis"] = basisName;
+        value["sha256"] = plan.witness->sha256;
+        value["rate"] = static_cast<int>(plan.witness->sampleRate);
+        value["frames"] = static_cast<std::int64_t>(plan.witness->frames);
     }
     return value;
 }
@@ -349,15 +397,15 @@ std::string mint(std::string_view prefix)
     return md::TypeId::mint(prefix).format();
 }
 
-void append(d::AdmitCatalogue &batch, md::RecordKind kind, QJsonObject fields)
+void append(d::AdmitCatalogue &batch, md::RecordKind kind, Json fields)
 {
-    const std::string twin = QJsonDocument(std::move(fields)).toJson(QJsonDocument::Compact).toStdString() + '\n';
+    const std::string twin = fields.dump() + '\n';
     batch.records.push_back({kind, md::buildTwinRecord(twin)});
 }
 
-QString localUri(const std::string &filename)
+std::string localUri(const std::string &filename)
 {
-    return QUrl::fromLocalFile(QFile::decodeName(filename.c_str())).toString(QUrl::FullyEncoded);
+    return muzaiten::native::fileUrlFromLocalPath(filename);
 }
 
 std::string admitBinding(d::DomainCoordinator &owner, const d::CorePath &core, const d::FilePlacement &file,
@@ -365,25 +413,38 @@ std::string admitBinding(d::DomainCoordinator &owner, const d::CorePath &core, c
     const std::string &edition = {})
 {
     const auto verified = take(d::CoreStore::open(core));
-    const auto origin = QString::fromStdString(take(verified.installation()).writerOrigin);
+    const auto origin = take(verified.installation()).writerOrigin;
     d::AdmitCatalogue batch;
-    const auto q = [](const std::string &text) { return QString::fromStdString(text); };
     if (!take(verified.find(recording)))
-        append(batch, md::RecordKind::Recording, {{"id", q(recording)}, {"title", "Fixture"}, {"duration_ms", 1000}});
+        append(batch, md::RecordKind::Recording, Json::object({{"id", recording}, {"title", "Fixture"}, {"duration_ms", 1000}}));
     if (!edition.empty()) {
-        append(batch, md::RecordKind::Release, {{"id", q(edition)}, {"title", "Fixture Edition"},
-            {"media", QJsonArray{QJsonObject{{"position", 1},
-                {"tracks", QJsonArray{QJsonObject{{"id", q(target)}, {"position", 1}, {"title", "Fixture"}}}}}}}});
-        append(batch, md::RecordKind::Link, {{"id", q(mint("link"))}, {"from", q(target)},
-            {"relation", "plays-recording"}, {"to", q(recording)}, {"state", "accepted"}, {"origin", origin}, {"at", 0}, {"supersedes", QJsonArray{}}});
+        append(batch, md::RecordKind::Release, Json::object({
+            {"id", edition},
+            {"title", "Fixture Edition"},
+            {"media", Json::array({Json::object({
+                {"position", 1},
+                {"tracks", Json::array({Json::object({{"id", target}, {"position", 1}, {"title", "Fixture"}})})},
+            })})},
+        }));
+        append(batch, md::RecordKind::Link, Json::object({
+            {"id", mint("link")}, {"from", target},
+            {"relation", "plays-recording"}, {"to", recording}, {"state", "accepted"},
+            {"origin", origin}, {"at", 0}, {"supersedes", Json::array()},
+        }));
     }
     if (!take(verified.find(file.handle.file)))
-        append(batch, md::RecordKind::File, {{"id", q(file.handle.file)}, {"locator", localUri(filename)},
-            {"size", qint64(file.signature.size)}, {"mtime", qint64(file.signature.mtimeSeconds)}});
+        append(batch, md::RecordKind::File, Json::object({
+            {"id", file.handle.file}, {"locator", localUri(filename)},
+            {"size", static_cast<std::int64_t>(file.signature.size)},
+            {"mtime", static_cast<std::int64_t>(file.signature.mtimeSeconds)},
+        }));
     const auto revision = mint("link");
     if (bind)
-        append(batch, md::RecordKind::Link, {{"id", q(revision)}, {"from", q(file.handle.file)},
-            {"relation", "file-of"}, {"to", q(target)}, {"state", "accepted"}, {"origin", origin}, {"at", 0}, {"supersedes", QJsonArray{}}});
+        append(batch, md::RecordKind::Link, Json::object({
+            {"id", revision}, {"from", file.handle.file},
+            {"relation", "file-of"}, {"to", target}, {"state", "accepted"},
+            {"origin", origin}, {"at", 0}, {"supersedes", Json::array()},
+        }));
     submit(owner, {"admit-" + revision, std::move(batch), {}});
     return revision;
 }
@@ -433,10 +494,10 @@ void bindingScenario(d::DomainCoordinator &owner, const d::HistoryPath &historyP
 
     const auto listened = mint("listen");
     take(await<d::CoreResult<d::NativeListenOutcome>>([&](auto reply) {
-        const auto source = QJsonDocument(QJsonObject{{"file", QString::fromStdString(original.handle.file)}});
+        const Json source = Json::object({{"file", original.handle.file}});
         take(owner.submit({}, d::ListenCommand{listened, recording,
             md::buildTwinRecord("{\"utc\":1234,\"precision\":\"millisecond\",\"anchor\":\"start\"}\n"),
-            md::buildTwinRecord(source.toJson(QJsonDocument::Compact).toStdString() + '\n'), {}}, std::move(reply)));
+            md::buildTwinRecord(source.dump() + '\n'), {}}, std::move(reply)));
     }));
     const auto beforeHistory = take(d::HistoryStore::open(historyPath));
     const auto listen = take(beforeHistory.find(listened));
@@ -475,14 +536,17 @@ void bindingScenario(d::DomainCoordinator &owner, const d::HistoryPath &historyP
         const auto retained = take(snapshot.linkHeads({kept.handle.file, "file-of", d::EntityTarget{unrelated}}));
         require(retained.state == d::LinkState::Accepted && retained.heads.ids == std::vector{otherHead},
             "Restore preview changed an independent acceptance");
-        print(QJsonObject{{"restore", preview(restore)}, {"after", preview(after)}});
+        print(Json::object({{"restore", preview(restore)}, {"after", preview(after)}}));
         return;
     }
 
     if (scenario == "unchanged") {
         require(heldScan.walk && heldScan.walk->changes().empty(), "Unchanged pass emitted placement changes");
-        print(QJsonObject{{"move", preview(take(binding::LocalBindingReader::move(core, heldCut, held, {true, 1})))},
-            {"restore", preview(restore)}, {"walkChanges", qint64(heldScan.walk->changes().size())}});
+        print(Json::object({
+            {"move", preview(take(binding::LocalBindingReader::move(core, heldCut, held, {true, 1})))},
+            {"restore", preview(restore)},
+            {"walkChanges", static_cast<std::int64_t>(heldScan.walk->changes().size())},
+        }));
         return;
     }
 
@@ -507,12 +571,12 @@ void bindingScenario(d::DomainCoordinator &owner, const d::HistoryPath &historyP
     std::optional<ScanResult> toRun;
     if (targetRoot != origin) toRun.emplace(scan(owner, core, targetRoot, "destination", false, true));
     const auto cut = seal(core, fromRun, toRun ? &*toRun : nullptr);
-    QElapsedTimer time;
-    time.start();
+    const auto timeStart = std::chrono::steady_clock::now();
     const auto previousReads = reads.load();
     const auto previousSteps = narrowSteps.load();
     const auto plan = take(binding::LocalBindingReader::move(core, cut, held, {true, 1}));
-    const auto elapsed = time.nsecsElapsed() / 1000;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - timeStart).count();
     const auto placementReads = reads.load() - previousReads;
     const auto placementSteps = narrowSteps.load() - previousSteps;
     const auto disabled = take(binding::LocalBindingReader::move(core, cut, held, {false, 1}));
@@ -520,23 +584,27 @@ void bindingScenario(d::DomainCoordinator &owner, const d::HistoryPath &historyP
     unsigned checkpoints = 0;
     const auto cancelled = take(binding::LocalBindingReader::move(core, cut, held, {true, 1},
         [&] { return ++checkpoints == 4; }));
-    const QJsonObject walkOutcome{{"complete", fromRun.walk.has_value()}, {"incomplete", fromRun.incomplete},
-        {"canceled", fromRun.canceled}, {"found", fromRun.found}};
-    QJsonObject more;
+    const Json walkOutcome = Json::object({
+        {"complete", fromRun.walk.has_value()},
+        {"incomplete", fromRun.incomplete},
+        {"canceled", fromRun.canceled},
+        {"found", fromRun.found},
+    });
+    Json more = Json::object();
     if (scenario == "unavailable") {
         fs::rename(area / "detached", origin);
         fromRun = scan(owner, core, origin, "recovered", false, true);
         const auto recovered = seal(core, *toRun, &fromRun);
-        more.insert("recovered", preview(take(binding::LocalBindingReader::move(core, recovered, held, {true, 1}))));
+        more["recovered"] = preview(take(binding::LocalBindingReader::move(core, recovered, held, {true, 1})));
     }
     if (scenario == "rename") {
         fs::copy_file(newPath, oldPath);
-        more.insert("reappeared", preview(take(binding::LocalBindingReader::move(core, cut, held, {true, 1}))));
+        more["reappeared"] = preview(take(binding::LocalBindingReader::move(core, cut, held, {true, 1})));
         fs::remove(oldPath);
         auto latest = take(d::CoreStore::open(core));
         const auto stamp = take(latest.committedWriteStamp());
         scan(owner, core, origin, "advanced-unchanged", false, true);
-        more.insert("staleEpoch", preview(take(binding::LocalBindingReader::move(core, cut, held, {true, 1}))));
+        more["staleEpoch"] = preview(take(binding::LocalBindingReader::move(core, cut, held, {true, 1})));
         const auto mtime = fs::last_write_time(newPath);
         fs::last_write_time(newPath, mtime + std::chrono::nanoseconds(1));
         scan(owner, core, origin, "advanced", false, true);
@@ -544,9 +612,9 @@ void bindingScenario(d::DomainCoordinator &owner, const d::HistoryPath &historyP
         auto advanced = take(d::CoreStore::open(core));
         require(take(advanced.installation()).frontier == cut.frontier()
             && take(advanced.committedWriteStamp()) != stamp, "Stale control did not advance the private write cut");
-        more.insert("stale", preview(take(binding::LocalBindingReader::move(core, cut, held, {true, 1}))));
-        more.insert("staleRestore", preview(take(binding::LocalBindingReader::restore(core, cut, former,
-            target, &held, {true, 1}))));
+        more["stale"] = preview(take(binding::LocalBindingReader::move(core, cut, held, {true, 1})));
+        more["staleRestore"] = preview(take(binding::LocalBindingReader::restore(core, cut, former,
+            target, &held, {true, 1})));
     }
     if (scenario == "relinked") {
         auto current = take(d::CoreStore::open(core));
@@ -555,7 +623,7 @@ void bindingScenario(d::DomainCoordinator &owner, const d::HistoryPath &historyP
         const auto selected = take(d::CoreStore::open(core));
         const auto refreshed = take(binding::LocalBindingCut::seal(selected,
             take(selected.installation()).frontier, {*fromRun.walk}));
-        more.insert("relinked", preview(take(binding::LocalBindingReader::move(core, refreshed, held, {true, 1}))));
+        more["relinked"] = preview(take(binding::LocalBindingReader::move(core, refreshed, held, {true, 1})));
     }
     const auto after = take(d::CoreStore::open(core));
     const auto old = take(after.filePlacement(start.walk->scan().root, "old.wav"));
@@ -570,11 +638,21 @@ void bindingScenario(d::DomainCoordinator &owner, const d::HistoryPath &historyP
     require(take(afterHistory.find(listened))->body == listen->body, "Listen history changed during preview");
     struct rusage usage {};
     getrusage(RUSAGE_SELF, &usage);
-    print(QJsonObject{{"move", preview(plan)}, {"restore", preview(restore)}, {"extra", more},
-        {"disabled", preview(disabled)}, {"limit", preview(changeLimit)}, {"cancelled", preview(cancelled)},
-        {"walk", walkOutcome}, {"old", row(*old)}, {"oldBefore", row(original)},
-        {"placementReads", placementReads}, {"placementSteps", placementSteps}, {"microseconds", elapsed},
-        {"peakRssKiB", qint64(usage.ru_maxrss)}});
+    print(Json::object({
+        {"move", preview(plan)},
+        {"restore", preview(restore)},
+        {"extra", std::move(more)},
+        {"disabled", preview(disabled)},
+        {"limit", preview(changeLimit)},
+        {"cancelled", preview(cancelled)},
+        {"walk", walkOutcome},
+        {"old", row(*old)},
+        {"oldBefore", row(original)},
+        {"placementReads", placementReads},
+        {"placementSteps", placementSteps},
+        {"microseconds", static_cast<std::int64_t>(elapsed)},
+        {"peakRssKiB", static_cast<std::int64_t>(usage.ru_maxrss)},
+    }));
 }
 
 void restoredScenario(d::DomainCoordinator &owner, const d::CorePath &core, const std::string &root,
@@ -599,7 +677,7 @@ void bindingBudgetScenario(d::DomainCoordinator &owner, const d::CorePath &core,
     int argc, char **argv)
 {
     namespace fs = std::filesystem;
-    QJsonObject results;
+    Json results = Json::object();
     for (int i = 5; i < argc; ++i) {
         const std::string name(argv[i]);
         const auto caseArea = area / name;
@@ -640,7 +718,7 @@ void bindingBudgetScenario(d::DomainCoordinator &owner, const d::CorePath &core,
         const auto movedScan = scan(owner, core, root.native(), name + "-moved", false, true);
         const auto cut = seal(core, movedScan);
         const auto plan = take(binding::LocalBindingReader::move(core, cut, held, {true, 1}));
-        results.insert(QString::fromStdString(name), preview(plan));
+        results[name] = preview(plan);
     }
     print(results);
 }
@@ -656,33 +734,37 @@ int run(int argc, char **argv)
         return 0;
     }
     require(argc >= 4, "Expected profile, generation and operation");
-    qputenv("MUZAITEN_STATE_ROOT", argv[1]);
+    ::setenv("MUZAITEN_STATE_ROOT", argv[1], 1);
     const auto generation = take(d::GenerationId::parse(argv[2]));
     const auto profile = AppPaths::resolveProfile();
     const auto path = take(d::HistoryPath::checked(profile, generation));
     const auto core = take(d::CorePath::checked(profile, generation));
     const std::string_view operation(argv[3]);
-    if (qEnvironmentVariableIsSet("MZT_TEST_DENY_PLACEMENT_MIGRATION")) fault = Fault::Migration;
+    if (std::getenv("MZT_TEST_DENY_PLACEMENT_MIGRATION") != nullptr) fault = Fault::Migration;
     require(sqlite3_auto_extension(reinterpret_cast<void (*)()>(instrument)) == SQLITE_OK, "Install SQLite probe");
     if (operation == "snapshot" || operation == "pending" || operation == "find") {
         require(argc >= 5, "Expected absolute scan root");
         const auto snapshot = take(d::CoreStore::open(core));
         const auto token = take(snapshot.fileRoot(argv[4]));
         require(token.has_value(), "Scan root is unregistered");
-        QJsonArray result;
+        Json result = Json::array();
         if (operation == "find") {
             require(argc == 6, "Expected relative file path");
-            if (const auto file = take(snapshot.filePlacement(token->root, argv[5]))) result.append(row(*file));
+            if (const auto file = take(snapshot.filePlacement(token->root, argv[5]))) result.push_back(row(*file));
         } else {
             const auto filter = operation == "pending" ? d::FilePlacementFilter::Pending : d::FilePlacementFilter::All;
             const auto limit = argc > 6 ? std::stoul(argv[6]) : d::maxFilePlacementPage;
             require(limit <= std::numeric_limits<unsigned>::max(), "Page limit exceeds the argument range");
             const auto files = take(snapshot.filePlacements(token->root,
                 argc > 5 ? argv[5] : "", static_cast<unsigned>(limit), filter));
-            for (const auto &file : files) result.append(row(file));
+            for (const auto &file : files) result.push_back(row(file));
         }
-        print(QJsonObject{{"scan", QJsonArray{qint64(token->root), qint64(token->epoch)}}, {"rows", result},
-            {"steps", narrowSteps.load()}, {"reads", reads.load()}});
+        print(Json::object({
+            {"scan", Json::array({static_cast<std::int64_t>(token->root), static_cast<std::int64_t>(token->epoch)})},
+            {"rows", std::move(result)},
+            {"steps", narrowSteps.load()},
+            {"reads", reads.load()},
+        }));
         return 0;
     }
 
@@ -725,7 +807,8 @@ int run(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    QCoreApplication app(argc, argv);
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     try {
         return run(argc, argv);
     } catch (const std::exception &error) {

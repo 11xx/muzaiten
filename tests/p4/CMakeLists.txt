@@ -15,7 +15,12 @@ add_library(muzaiten_p4_harness STATIC
     harness/ProcessResourceProbe.h
     harness/ProcessResourceProbe.cpp
 )
-set_target_properties(muzaiten_p4_harness PROPERTIES AUTOMOC ON)
+set_target_properties(muzaiten_p4_harness PROPERTIES
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+    MUZAITEN_QT_FREE TRUE
+)
 target_include_directories(muzaiten_p4_harness PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${PROJECT_SOURCE_DIR}/src"
@@ -27,91 +32,59 @@ target_link_libraries(muzaiten_p4_harness PUBLIC
     testlib::playback
     testlib::runtime
     testlib::domain
-    Qt6::Core
-    Qt6::Test
     ${MUZAITEN_SQLITE_TARGET}
 )
+muzaiten_require_qt_free(muzaiten_p4_harness "")
 
 # Pure in-process core, identity, undo, preconditions & prepared-advance stability
-add_executable(test_p4_core_undo test_p4_core_undo.cpp)
-target_link_libraries(test_p4_core_undo PRIVATE
-    muzaiten_p4_harness
-    muzaiten_test_offscreen
-    Qt6::Test
+muzaiten_add_native_test(
+    TARGET test_p4_core_undo
+    SOURCES test_p4_core_undo.cpp
+    LIBS muzaiten_p4_harness
+    LABELS p4-contract
+    TIMEOUT 30
 )
-target_compile_features(test_p4_core_undo PRIVATE cxx_std_26)
-add_test(NAME test_p4_core_undo COMMAND test_p4_core_undo)
 
 # COW projections, keyed deltas, hash-slot monotonic seq, manifests, readPair cuts & surface-base stub
-add_executable(test_p4_projections_and_cuts test_p4_projections_and_cuts.cpp)
-target_link_libraries(test_p4_projections_and_cuts PRIVATE
-    muzaiten_p4_harness
-    testlib::catalogue_search
-    testlib::musicdata
-    muzaiten_test_offscreen
-    Qt6::Test
+muzaiten_add_native_test(
+    TARGET test_p4_projections_and_cuts
+    SOURCES test_p4_projections_and_cuts.cpp
+    LIBS muzaiten_p4_harness testlib::catalogue_search testlib::musicdata
+    LABELS p4-contract
+    TIMEOUT 30
 )
-target_compile_features(test_p4_projections_and_cuts PRIVATE cxx_std_26)
-add_test(NAME test_p4_projections_and_cuts COMMAND test_p4_projections_and_cuts)
 
 # Stage 2: Playback admission, play_instance lifecycle, gapless, milestones & prompts
-add_executable(test_p4_playback_instance test_p4_playback_instance.cpp)
-target_link_libraries(test_p4_playback_instance PRIVATE
-    muzaiten_p4_harness
-    muzaiten_test_offscreen
-    Qt6::Test
+muzaiten_add_native_test(
+    TARGET test_p4_playback_instance
+    SOURCES test_p4_playback_instance.cpp
+    LIBS muzaiten_p4_harness
+    LABELS p4-contract
+    TIMEOUT 30
 )
-target_compile_features(test_p4_playback_instance PRIVATE cxx_std_26)
-add_test(NAME test_p4_playback_instance COMMAND test_p4_playback_instance)
 
 # I17 honest scale witness: FULLSCAN_STEP==0, O(1) summary probe, lazy QueueSession startup, PSS/USS/unlinked bytes
-add_executable(test_p4_scale_witness test_p4_scale_witness.cpp)
-target_link_libraries(test_p4_scale_witness PRIVATE
-    muzaiten_p4_harness
-    testlib::catalogue_search
-    testlib::musicdata
-    muzaiten_test_offscreen
-    Qt6::Test
+muzaiten_add_native_test(
+    TARGET test_p4_scale_witness
+    SOURCES test_p4_scale_witness.cpp
+    LIBS muzaiten_p4_harness testlib::catalogue_search testlib::musicdata
+    LABELS p4-contract
+    TIMEOUT 30
 )
-target_compile_features(test_p4_scale_witness PRIVATE cxx_std_26)
-add_test(NAME test_p4_scale_witness COMMAND test_p4_scale_witness)
 
 # Stage 4: Multi-client IPC boundary, access tiers, secret redaction & bounded offering
-add_executable(test_p4_ipc_boundary test_p4_ipc_boundary.cpp)
-target_link_libraries(test_p4_ipc_boundary PRIVATE
-    muzaiten_p4_harness
-    testlib::ipc
-    muzaiten_test_offscreen
-    Qt6::Test
+muzaiten_add_native_test(
+    TARGET test_p4_ipc_boundary
+    SOURCES test_p4_ipc_boundary.cpp
+    LIBS muzaiten_p4_harness testlib::ipc
+    LABELS p4-contract
+    TIMEOUT 30
 )
-target_compile_features(test_p4_ipc_boundary PRIVATE cxx_std_26)
-add_test(NAME test_p4_ipc_boundary COMMAND test_p4_ipc_boundary)
 
 add_test(NAME test_p4_ipc_multiclient
     COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_ipc_multiclient.py"
         "${PROJECT_BINARY_DIR}"
-)
-
-set_target_properties(
-    test_p4_core_undo
-    test_p4_projections_and_cuts
-    test_p4_playback_instance
-    test_p4_scale_witness
-    test_p4_ipc_boundary
-    PROPERTIES AUTOMOC ON
-)
-
-set_tests_properties(
-    test_p4_core_undo
-    test_p4_projections_and_cuts
-    test_p4_playback_instance
-    test_p4_scale_witness
-    test_p4_ipc_boundary
-    PROPERTIES
-        LABELS p4-contract
-        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME="
-        TIMEOUT 30
 )
 set_tests_properties(
     test_p4_ipc_multiclient

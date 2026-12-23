@@ -3,10 +3,12 @@
 #include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
 
-#include <QHash>
-#include <QSet>
-#include <QString>
-#include <QVector>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace muzaiten::p4 {
 
@@ -19,7 +21,7 @@ public:
         Track track;
         ResolvePurpose purpose = ResolvePurpose::Play;
         QualityPolicy policy;
-        quint64 timingAttempt = 0;
+        std::uint64_t timingAttempt = 0;
         Done done;
         bool completed = false;
     };
@@ -56,25 +58,25 @@ public:
     std::string playbackWaitReason(const Track &track, const ServiceRouteResult &route) const override;
 
     // Test controls
-    PlayableSource makeSourceFor(const Track &track, qint64 expiresAtMs = 0,
-                                 const QString &extensionId = QStringLiteral("example.provider"),
-                                 const QString &connectionId = QStringLiteral("conn-1"));
+    PlayableSource makeSourceFor(const Track &track, std::int64_t expiresAtMs = 0,
+                                 const std::string &extensionId = "example.provider",
+                                 const std::string &connectionId = "conn-1");
     bool completeResolve(Async::RequestId id, std::optional<PlayableSource> source = std::nullopt,
-                         qint64 expiresAtMs = 0);
+                         std::int64_t expiresAtMs = 0);
     bool failResolve(Async::RequestId id, const Async::Error &error);
-    bool completeAdmission(int index, bool ok, const QString &error = {});
-    bool completeLeaseCheck(Async::RequestId id, bool ok, qint64 expiresAtMs = 0);
-    void fireLeaseInvalidated(const QString &extensionId, const QString &connectionId,
-                              const QString &leaseId, const QString &reason);
+    bool completeAdmission(int index, bool ok, const std::string &error = {});
+    bool completeLeaseCheck(Async::RequestId id, bool ok, std::int64_t expiresAtMs = 0);
+    void fireLeaseInvalidated(const std::string &extensionId, const std::string &connectionId,
+                              const std::string &leaseId, const std::string &reason);
     void setSourceCurrent(bool current) { m_sourceCurrent = current; }
-    void setRouteResult(const QString &path, ServiceRouteResult route);
-    void clearRouteResult(const QString &path);
-    void setPlaybackWaitReason(const QString &path, const QString &reason);
+    void setRouteResult(const std::string &path, ServiceRouteResult route);
+    void clearRouteResult(const std::string &path);
+    void setPlaybackWaitReason(const std::string &path, const std::string &reason);
 
     // Leak and call assertions
     int resolveCountByPurpose(ResolvePurpose purpose) const;
-    bool hasLeakedLeases() const { return !activeLeases.isEmpty(); }
-    bool hasLeakedReadReservations() const { return !activeReadReservations.isEmpty(); }
+    bool hasLeakedLeases() const { return !activeLeases.empty(); }
+    bool hasLeakedReadReservations() const { return !activeReadReservations.empty(); }
 
     // Modes
     bool autoResolve = false;
@@ -83,21 +85,21 @@ public:
     bool holdLeaseChecks = false;
 
     // Recorded history
-    QVector<ResolveRequest> resolveRequests;
-    QSet<Async::RequestId> cancelledRequests;
-    QVector<AdmissionRequest> admissionRequests;
-    QVector<LeaseCheckRequest> leaseCheckRequests;
-    QHash<QString, MediaLease> activeLeases;
-    QVector<MediaLease> releasedLeases;
-    QSet<quint64> activeReadReservations;
+    std::vector<ResolveRequest> resolveRequests;
+    std::unordered_set<Async::RequestId> cancelledRequests;
+    std::vector<AdmissionRequest> admissionRequests;
+    std::vector<LeaseCheckRequest> leaseCheckRequests;
+    std::unordered_map<std::string, MediaLease> activeLeases;
+    std::vector<MediaLease> releasedLeases;
+    std::unordered_set<std::uint64_t> activeReadReservations;
 
 private:
     Async::RequestId m_nextRequestId = 0;
-    quint64 m_nextLeaseNumber = 0;
-    quint64 m_nextReservation = 0;
+    std::uint64_t m_nextLeaseNumber = 0;
+    std::uint64_t m_nextReservation = 0;
     bool m_sourceCurrent = true;
-    QHash<QString, ServiceRouteResult> m_routesByPath;
-    QHash<QString, QString> m_waitReasonsByPath;
+    std::unordered_map<std::string, ServiceRouteResult> m_routesByPath;
+    std::unordered_map<std::string, std::string> m_waitReasonsByPath;
     LeaseInvalidated m_leaseInvalidated;
 };
 

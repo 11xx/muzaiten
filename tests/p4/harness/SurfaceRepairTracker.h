@@ -1,7 +1,6 @@
 #pragma once
 
-#include <QtTypes>
-
+#include <cstdint>
 #include <optional>
 
 namespace muzaiten::p4 {
@@ -17,20 +16,20 @@ public:
 
     struct FramePlan {
         bool fullRepairRequired = true;
-        std::optional<quint64> submittedBaseEpoch;
+        std::optional<std::uint64_t> submittedBaseEpoch;
     };
 
-    std::optional<quint64> submittedBaseEpoch() const noexcept { return m_submittedBaseEpoch; }
+    std::optional<std::uint64_t> submittedBaseEpoch() const noexcept { return m_submittedBaseEpoch; }
     bool requireFullRepair() const noexcept { return m_requireFullRepair || !m_submittedBaseEpoch.has_value(); }
 
-    FramePlan planFrame(quint64 nextEpoch, bool incrementalDamageProvided) const noexcept
+    FramePlan planFrame(std::uint64_t nextEpoch, bool incrementalDamageProvided) const noexcept
     {
-        Q_UNUSED(nextEpoch);
+        (void)nextEpoch;
         const bool full = requireFullRepair() || !incrementalDamageProvided;
         return {full, m_submittedBaseEpoch};
     }
 
-    void commitSubmittedFrame(quint64 epoch) noexcept
+    void commitSubmittedFrame(std::uint64_t epoch) noexcept
     {
         m_submittedBaseEpoch = epoch;
         m_requireFullRepair = false;
@@ -40,7 +39,7 @@ public:
     void noteSurfaceResizeOrRecreate() noexcept { invalidateBase(); }
     void noteDeviceLoss() noexcept { invalidateBase(); }
     void noteSkippedUnsubmittedFrame() noexcept { invalidateBase(); }
-    void noteManifestRebase(quint64 /*newBaseEpoch*/) noexcept { invalidateBase(); }
+    void noteManifestRebase(std::uint64_t /*newBaseEpoch*/) noexcept { invalidateBase(); }
 
 private:
     void invalidateBase() noexcept
@@ -49,7 +48,7 @@ private:
         m_requireFullRepair = true;
     }
 
-    std::optional<quint64> m_submittedBaseEpoch;
+    std::optional<std::uint64_t> m_submittedBaseEpoch;
     bool m_requireFullRepair = true;
 };
 

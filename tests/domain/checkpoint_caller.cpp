@@ -9,17 +9,17 @@
 #include "musicdata/TypeId.h"
 #include "musicdata/Twin.h"
 
-#include <QCoreApplication>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QSemaphore>
-#include <QTimer>
+#include "native/EventLoop.h"
+#include "native/Json.h"
 
 #include <algorithm>
+#include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <semaphore>
+#include <span>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -49,14 +49,58 @@ T take(CoreResult<T> value)
     if constexpr (!std::is_void_v<T>) return std::move(*value);
 }
 
+std::string toHex(std::span<const std::uint8_t> bytes)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const std::uint8_t b : bytes) {
+        out.push_back(kHex[(b >> 4) & 0x0F]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> fromHex(std::string_view hex)
+{
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    std::vector<std::uint8_t> out;
+    out.reserve(hex.size() / 2);
+    int high = -1;
+    for (const char c : hex) {
+        const int v = nibble(c);
+        if (v < 0) continue;
+        if (high < 0) {
+            high = v;
+        } else {
+            out.push_back(static_cast<std::uint8_t>((high << 4) | v));
+            high = -1;
+        }
+    }
+    return out;
+}
+
 template<class T, class Start>
 CoreResult<T> await(Start start)
 {
-    QEventLoop loop;
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
     std::optional<CoreResult<T>> result;
-    start([&](CoreResult<T> value) { result.emplace(std::move(value)); loop.quit(); });
-    QTimer::singleShot(180'000, &loop, &QEventLoop::quit);
-    if (!result) loop.exec();
+    start([&](CoreResult<T> value) {
+        result.emplace(std::move(value));
+        loop.wakeup();
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(180'000);
+    while (!result) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        loop.runOnce(static_cast<int>(std::min<long long>(remaining, 50)));
+    }
     require(result.has_value(), "Checkpoint fixture timed out");
     return std::move(*result);
 }
@@ -225,7 +269,8 @@ void mutate(DomainCoordinator &owner, std::string_view playlist)
 CheckpointOutcome concurrent(DomainCoordinator &owner, const std::filesystem::path &directory,
     std::string_view mode)
 {
-    QSemaphore resume;
+    auto &mainLoop = muzaiten::native::EventLoop::requireCurrent();
+    std::binary_semaphore resume{0};
     std::chrono::steady_clock::time_point start;
     int acknowledgements = 0;
     std::optional<CoreError> writerError;
@@ -256,7 +301,7 @@ CheckpointOutcome concurrent(DomainCoordinator &owner, const std::filesystem::pa
                     require(::setrlimit(RLIMIT_FSIZE, &fileLimit) == 0, "Cannot inject a full destination");
                 }
                 if (phase != CheckpointPhase::Pinned || (mode != "race" && mode != "wal-limit" && mode != "cancel")) return;
-                QMetaObject::invokeMethod(QCoreApplication::instance(), [&] {
+                mainLoop.post([&] {
                     start = std::chrono::steady_clock::now();
                     if (mode == "cancel") {
                         request->cancel();
@@ -283,8 +328,8 @@ CheckpointOutcome concurrent(DomainCoordinator &owner, const std::filesystem::pa
                     const auto command = mode == "wal-limit" ? "concurrent-wal-grow" : "concurrent-append";
                     take(owner.submit(owner.aliveToken(), admit(command, std::move(rows)), acknowledged));
                     take(owner.submit(owner.aliveToken(), listen(20), acknowledged));
-                }, Qt::QueuedConnection);
-                require(resume.tryAcquire(1, 15'000), "Paired writer did not complete while snapshots were pinned");
+                });
+                require(resume.try_acquire_for(std::chrono::seconds(15)), "Paired writer did not complete while snapshots were pinned");
             }));
     });
     if (writerError) throw *writerError;
@@ -339,10 +384,11 @@ void bench(DomainCoordinator &owner, const std::filesystem::path &directory, uns
     std::uint64_t sequence = 1'000'000;
     std::vector<CheckpointOutcome> completed;
     bool measure = false, pending = false;
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
     muzaiten::native::AliveGuard requester;
-    QTimer timer;
+    muzaiten::native::NativeTimer timer(loop);
     timer.setInterval(5);
-    QObject::connect(&timer, &QTimer::timeout, [&] {
+    timer.onTimeout([&] {
         if (pending) return;
         const auto start = Clock::now();
         pending = true;
@@ -352,10 +398,14 @@ void bench(DomainCoordinator &owner, const std::filesystem::path &directory, uns
             if (measure) samples.push_back(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
         }));
     });
-    const auto wait = [](int ms) {
-        QEventLoop loop;
-        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
-        loop.exec();
+    const auto wait = [&loop](int ms) {
+        const auto deadline = Clock::now() + std::chrono::milliseconds(ms);
+        while (true) {
+            const auto now = Clock::now();
+            if (now >= deadline) break;
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            loop.runOnce(static_cast<int>(std::min<long long>(remaining, 50)));
+        }
     };
     const auto print = [&](std::string_view name) {
         require(!samples.empty(), "No writer acknowledgements");
@@ -398,10 +448,10 @@ void bench(DomainCoordinator &owner, const std::filesystem::path &directory, uns
 void restoreControl(int argc, char **argv)
 {
     require(argc == 11, "Expected source, destination, control, lineage, point and listener");
-    const auto digest = QByteArray::fromHex(argv[9]);
+    const auto digest = fromHex(argv[9]);
     RestoreCheckpoint request{argv[1], argv[2], {argv[5], argv[6], argv[7]}, {argv[8], {}},
         "restore-control", argv[10]};
-    require(digest.size() == std::ssize(request.point.digest), "Expected a checkpoint digest");
+    require(digest.size() == request.point.digest.size(), "Expected a checkpoint digest");
     std::ranges::copy(digest, request.point.digest.begin());
     CheckpointLimits limits;
     const bool cancel = std::string_view(argv[4]) == "cancel";
@@ -507,9 +557,7 @@ void stripListener(const std::filesystem::path &srcNamespace, const std::filesys
     require(manifestOut.good(), "Failed writing stripped manifest");
     require(::chmod(dstManifest.c_str(), 0600) == 0, "Cannot set manifest permissions");
 
-    const QByteArray hex = QByteArray(reinterpret_cast<const char *>(visitor.digest.data()),
-        static_cast<qsizetype>(visitor.digest.size())).toHex();
-    std::cout << hex.constData() << '\n';
+    std::cout << toHex(visitor.digest) << '\n';
 }
 
 int activatePhase(int argc, char **argv)
@@ -538,12 +586,12 @@ int activatePhase(int argc, char **argv)
     else if (recName == "keep-separate") reconciliation = ListenerReconciliation::KeepSeparate;
     else throw std::runtime_error("Unknown reconciliation mode");
 
-    const auto digest = QByteArray::fromHex(argv[9]);
+    const auto digest = fromHex(argv[9]);
     ActivateCheckpointRestore request;
     request.source = argv[4];
     request.lineage = {argv[5], argv[6], argv[7]};
     request.point.generation = argv[8];
-    require(digest.size() == std::ssize(request.point.digest), "Expected a checkpoint digest");
+    require(digest.size() == request.point.digest.size(), "Expected a checkpoint digest");
     std::ranges::copy(digest, request.point.digest.begin());
     request.destination = argv[10];
     request.priorGeneration = argv[11];
@@ -574,17 +622,17 @@ int activatePhase(int argc, char **argv)
         if (result.error().code == CoreErrorCode::Cancelled) return 130;
         return result.error().code == CoreErrorCode::Busy ? 4 : 1;
     }
-    const QJsonObject out{
-        {"operation", QString::fromStdString(result->operation)},
-        {"prior_generation", QString::fromStdString(result->priorGeneration)},
-        {"installed", QJsonObject{
-            {"installation", QString::fromStdString(result->installed.installation)},
-            {"core_origin", QString::fromStdString(result->installed.coreOrigin)},
-            {"history_origin", QString::fromStdString(result->installed.historyOrigin)},
+    const muzaiten::native::Json out = {
+        {"operation", result->operation},
+        {"prior_generation", result->priorGeneration},
+        {"installed", {
+            {"installation", result->installed.installation},
+            {"core_origin", result->installed.coreOrigin},
+            {"history_origin", result->installed.historyOrigin},
         }},
         {"replayed", result->replayed},
     };
-    std::cout << QJsonDocument(out).toJson(QJsonDocument::Compact).constData() << '\n';
+    std::cout << out.dump() << '\n';
     return 0;
 }
 
@@ -603,12 +651,12 @@ int freshRestorePhase(int argc, char **argv)
     else if (phaseName == "after-reclaim-first-unlink") targetPhase = FreshRestorePhase::AfterReclaimFirstUnlink;
     else throw std::runtime_error("Unknown fresh restore phase");
 
-    const auto digest = QByteArray::fromHex(argv[9]);
+    const auto digest = fromHex(argv[9]);
     RestoreCheckpoint request;
     request.source = argv[4];
     request.lineage = {argv[5], argv[6], argv[7]};
     request.point.generation = argv[8];
-    require(digest.size() == std::ssize(request.point.digest), "Expected a checkpoint digest");
+    require(digest.size() == request.point.digest.size(), "Expected a checkpoint digest");
     std::ranges::copy(digest, request.point.digest.begin());
     request.destination = argv[10];
     request.operation = argv[11];
@@ -624,16 +672,16 @@ int freshRestorePhase(int argc, char **argv)
         std::cerr << result.error().detail << '\n';
         return result.error().code == CoreErrorCode::Busy ? 4 : 1;
     }
-    const QJsonObject out{
-        {"operation", QString::fromStdString(result->operation)},
-        {"installed", QJsonObject{
-            {"installation", QString::fromStdString(result->installed.installation)},
-            {"core_origin", QString::fromStdString(result->installed.coreOrigin)},
-            {"history_origin", QString::fromStdString(result->installed.historyOrigin)},
+    const muzaiten::native::Json out = {
+        {"operation", result->operation},
+        {"installed", {
+            {"installation", result->installed.installation},
+            {"core_origin", result->installed.coreOrigin},
+            {"history_origin", result->installed.historyOrigin},
         }},
         {"replayed", result->replayed},
     };
-    std::cout << QJsonDocument(out).toJson(QJsonDocument::Compact).constData() << '\n';
+    std::cout << out.dump() << '\n';
     return 0;
 }
 
@@ -653,7 +701,7 @@ void encodeDocument(const std::filesystem::path &outputPath, Carrier carrier)
     const auto digest = writer.finish();
     output.flush();
     require(bool(output), "Failed writing document output file");
-    std::cout << QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size())).toHex().constData() << '\n';
+    std::cout << toHex(digest) << '\n';
 }
 
 int run(int argc, char **argv)
@@ -680,7 +728,7 @@ int run(int argc, char **argv)
         restoreControl(argc, argv);
         return 0;
     }
-    qputenv("MUZAITEN_STATE_ROOT", argv[1]);
+    ::setenv("MUZAITEN_STATE_ROOT", argv[1], 1);
     const auto path = take(HistoryPath::checked(AppPaths::resolveProfile(), take(GenerationId::parse(argv[2]))));
     const std::string_view command(argv[3]);
     muzaiten::test::ProcessCoordinator owner;
@@ -734,29 +782,34 @@ int run(int argc, char **argv)
         const auto core = take(CoreStore::open(path.corePath()));
         const auto history = take(HistoryStore::open(path));
         const auto current = take(core.currentQueue());
-        QJsonObject report{{"listens", qint64(take(history.listenCount()))},
-            {"saved", qint64(take(core.savedQueues()).size())},
+        muzaiten::native::Json report = {
+            {"listens", static_cast<std::int64_t>(take(history.listenCount()))},
+            {"saved", static_cast<std::int64_t>(take(core.savedQueues()).size())},
             {"outside", bool(take(core.find(secondRecording)))},
-            {"sources", qint64(take(core.recordingSources(recordingId)).size())},
-            {"pending", bool(take(history.nextNativeListenAssociation(take(history.installation()).frontier)))}};
+            {"sources", static_cast<std::int64_t>(take(core.recordingSources(recordingId)).size())},
+            {"pending", bool(take(history.nextNativeListenAssociation(take(history.installation()).frontier)))},
+        };
         if (current) {
-            QJsonArray places;
+            muzaiten::native::Json places = muzaiten::native::Json::array();
             const auto page = take(core.currentQueuePage(0, 16));
             require(page.has_value(), "Restored current queue did not reopen");
             for (const auto &place : *page)
-                places.append(QString::fromStdString(std::string(textMember(place.body, "id"))));
-            report.insert("current", QJsonObject{{"index", qint64(current->metadata.currentIndex)},
-                {"next", qint64(current->metadata.playNextIndex)}, {"places", places}});
+                places.push_back(std::string(textMember(place.body, "id")));
+            report["current"] = {
+                {"index", static_cast<std::int64_t>(current->metadata.currentIndex)},
+                {"next", static_cast<std::int64_t>(current->metadata.playNextIndex)},
+                {"places", std::move(places)},
+            };
         }
         if (argc == 5) {
             if (std::string_view(argv[4]).starts_with("occurrence_")) {
-                report.insert("held_place", take(core.holdsOccurrence(argv[4])));
+                report["held_place"] = take(core.holdsOccurrence(argv[4]));
             } else {
                 const auto place = take(history.listenOccurrence(argv[4]));
-                report.insert("occurrence", place ? QJsonValue(QString::fromStdString(*place)) : QJsonValue::Null);
+                report["occurrence"] = place ? muzaiten::native::Json(*place) : muzaiten::native::Json(nullptr);
             }
         }
-        std::cout << QJsonDocument(report).toJson(QJsonDocument::Compact).constData() << '\n';
+        std::cout << report.dump() << '\n';
     } else if (command == "edit-restored-rating") {
         const auto state = take(take(CoreStore::open(path.corePath())).installation());
         edit(*owner, TypeId::mint("edit").format(), EditAnnotation{state.listener, recordingId, 100'000, RatingEdit{87}});
@@ -807,7 +860,8 @@ int run(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    QCoreApplication app(argc, argv);
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     try {
         return run(argc, argv);
     } catch (const CoreError &error) {

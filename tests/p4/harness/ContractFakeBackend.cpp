@@ -20,10 +20,9 @@ void ContractFakeBackend::play(const std::string &url)
 {
     noteTransportRequest();
     ++playCalls;
-    const QString qUrl = QString::fromStdString(url);
-    m_source = qUrl;
+    m_source = url;
     m_state = State::Playing;
-    playedUrls.push_back(qUrl);
+    playedUrls.push_back(url);
     stateChanged(m_state);
     if (autoEmitFirstAudio) {
         emitFirstAudio();
@@ -34,28 +33,27 @@ void ContractFakeBackend::loadPaused(const std::string &url)
 {
     noteTransportRequest();
     ++loadPausedCalls;
-    const QString qUrl = QString::fromStdString(url);
-    m_source = qUrl;
+    m_source = url;
     m_state = loadPausedLeavesStopped ? State::Stopped : State::Paused;
     m_positionMs = 0;
-    loadedPausedUrls.push_back(qUrl);
+    loadedPausedUrls.push_back(url);
     stateChanged(m_state);
 }
 
 void ContractFakeBackend::prepareNext(const std::string &url)
 {
     ++prepareNextCalls;
-    preparedUrls.push_back(QString::fromStdString(url));
+    preparedUrls.push_back(url);
 }
 
 void ContractFakeBackend::setSourceIdentity(const std::string &stableMediaUri, const std::string &resolvedUrl)
 {
-    sourceIdentities.push_back({QString::fromStdString(stableMediaUri), QString::fromStdString(resolvedUrl)});
+    sourceIdentities.emplace_back(stableMediaUri, resolvedUrl);
 }
 
 void ContractFakeBackend::setServiceStreamInfo(const std::string &resolvedUrl, const ServiceStreamInfo &info)
 {
-    Q_UNUSED(resolvedUrl);
+    (void)resolvedUrl;
     if (info.readFinished) {
         info.readFinished();
     }
@@ -88,10 +86,10 @@ void ContractFakeBackend::withdrawServiceHandoff()
 
 void ContractFakeBackend::prepareServiceOpening(const std::string &url, const ServiceStreamInfo &info, bool preload)
 {
-    Q_UNUSED(preload);
+    (void)preload;
     if (simulateOpenings) {
-        preparedOpeningUrl = QString::fromStdString(url);
-        preparedOpeningKey = QString::fromStdString(info.openingKey);
+        preparedOpeningUrl = url;
+        preparedOpeningKey = info.openingKey;
     }
     if (info.readFinished) {
         info.readFinished();
@@ -103,8 +101,8 @@ void ContractFakeBackend::prepareServiceOpening(const std::string &url, const Se
 
 bool ContractFakeBackend::preparedServiceOpeningUsable(const std::string &url, const std::string &openingKey) const
 {
-    return simulateOpenings && QString::fromStdString(url) == preparedOpeningUrl
-        && (openingKey.empty() || QString::fromStdString(openingKey) == preparedOpeningKey);
+    return simulateOpenings && url == preparedOpeningUrl
+        && (openingKey.empty() || openingKey == preparedOpeningKey);
 }
 
 void ContractFakeBackend::discardPreparedServiceOpening()
@@ -126,9 +124,7 @@ void ContractFakeBackend::fetchSpeculativeOpening(const std::string &, const Ser
 void ContractFakeBackend::purgeServiceOpenings(const std::string &extensionId, const std::string &connectionId,
                                                const std::string &leaseId)
 {
-    purgedOpenings.push_back({QString::fromStdString(extensionId),
-                              QString::fromStdString(connectionId),
-                              QString::fromStdString(leaseId)});
+    purgedOpenings.push_back({extensionId, connectionId, leaseId});
     discardPreparedServiceOpening();
 }
 
@@ -146,14 +142,14 @@ void ContractFakeBackend::pause()
 {
     ++pauseCalls;
     m_state = State::Paused;
-    emit stateChanged(m_state);
+    stateChanged(m_state);
 }
 
 void ContractFakeBackend::resume()
 {
     ++resumeCalls;
     m_state = State::Playing;
-    emit stateChanged(m_state);
+    stateChanged(m_state);
 }
 
 void ContractFakeBackend::stop()
@@ -162,7 +158,7 @@ void ContractFakeBackend::stop()
     ++stopCalls;
     m_source.clear();
     m_state = State::Stopped;
-    emit stateChanged(m_state);
+    stateChanged(m_state);
 }
 
 void ContractFakeBackend::seek(std::int64_t positionMs)
@@ -183,7 +179,7 @@ void ContractFakeBackend::setVolume(double volume0To1)
 void ContractFakeBackend::setOutputMode(OutputMode mode, const std::string &dsdDevice)
 {
     outputModes.push_back(mode);
-    outputDevices.push_back(QString::fromStdString(dsdDevice));
+    outputDevices.push_back(dsdDevice);
 }
 
 bool ContractFakeBackend::sourceStartPending() const
@@ -205,9 +201,9 @@ void ContractFakeBackend::stabilizeGaplessHandoff()
 
 void ContractFakeBackend::onGaplessTrackAdvanced()
 {
-    if (!preparedUrls.isEmpty() && !preparedUrls.last().isEmpty()) {
-        m_source = preparedUrls.last();
-    } else if (!preparedOpeningUrl.isEmpty()) {
+    if (!preparedUrls.empty() && !preparedUrls.back().empty()) {
+        m_source = preparedUrls.back();
+    } else if (!preparedOpeningUrl.empty()) {
         m_source = preparedOpeningUrl;
     }
     handoffArmed = false;
@@ -215,46 +211,46 @@ void ContractFakeBackend::onGaplessTrackAdvanced()
 
 void ContractFakeBackend::emitFirstAudio()
 {
-    emit firstAudioRendered(std::exchange(m_timingAttempt, 0));
+    firstAudioRendered(std::exchange(m_timingAttempt, 0));
 }
 
 void ContractFakeBackend::setBuffering(bool buffering)
 {
     m_state = buffering ? State::Buffering : (hasSource() ? State::Playing : State::Stopped);
-    emit stateChanged(m_state);
+    stateChanged(m_state);
 }
 
-void ContractFakeBackend::setPosition(qint64 posMs)
+void ContractFakeBackend::setPosition(std::int64_t posMs)
 {
     m_positionMs = posMs;
-    emit positionChanged(m_positionMs);
+    positionChanged(m_positionMs);
 }
 
-void ContractFakeBackend::advancePosition(qint64 deltaMs)
+void ContractFakeBackend::advancePosition(std::int64_t deltaMs)
 {
     m_positionMs += deltaMs;
-    emit positionChanged(m_positionMs);
+    positionChanged(m_positionMs);
 }
 
-void ContractFakeBackend::setDuration(qint64 durMs)
+void ContractFakeBackend::setDuration(std::int64_t durMs)
 {
     m_durationMs = durMs;
-    emit durationChanged(m_durationMs);
+    durationChanged(m_durationMs);
 }
 
 void ContractFakeBackend::emitContinuationStalled(bool terminal)
 {
-    emit serviceContinuationStalled(terminal);
+    serviceContinuationStalled(terminal);
 }
 
 void ContractFakeBackend::triggerPreparedTrackStarted()
 {
-    emit preparedTrackStarted();
+    preparedTrackStarted();
 }
 
 void ContractFakeBackend::triggerFinished()
 {
-    emit finished();
+    finished();
 }
 
 void ContractFakeBackend::setSourceStartPending(bool pending)

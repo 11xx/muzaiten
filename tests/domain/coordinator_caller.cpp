@@ -2,13 +2,12 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
+#include "native/EventLoop.h"
 
-#include <QCoreApplication>
-#include <QEventLoop>
-#include <QTimer>
 #include <sqlite3.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <mutex>
 #include <semaphore>
@@ -38,12 +37,14 @@ void require(bool test, const char *message)
 template<class T, class Start>
 T await(Start start)
 {
-    QEventLoop loop;
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
     std::optional<T> value;
-    start([&](T reply) { value.emplace(std::move(reply)); loop.quit(); });
-    if (!value) {
-        QTimer::singleShot(8000, &loop, &QEventLoop::quit);
-        loop.exec();
+    start([&](T reply) { value.emplace(std::move(reply)); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8000);
+    while (!value && std::chrono::steady_clock::now() < deadline) {
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        loop.runOnce(static_cast<int>(std::max<long long>(1, std::min<long long>(rem, 50))));
     }
     require(value.has_value(), "Coordinator callback did not arrive");
     return std::move(*value);
@@ -221,10 +222,10 @@ void lifecycle(DomainCoordinator &owner, const CorePath &corePath, const History
             ++completed;
         }));
 
-    QTimer stall;
+    muzaiten::native::NativeTimer stall;
     stall.setInterval(5);
     int ticks = 0;
-    QObject::connect(&stall, &QTimer::timeout, [&] {
+    stall.onTimeout([&] {
         if (!entered) return;
         tickedWhileBlocked = true;
         if (++ticks == 1) {
@@ -316,10 +317,10 @@ void transientObservers(DomainCoordinator &owner, const CorePath &corePath, cons
     owner.observePlaylistChanges(owner.aliveToken(), [&] { ++playlistNotices; });
 
     const auto waitAndUnblock = [&] {
-        QTimer waiter;
+        muzaiten::native::NativeTimer waiter;
         waiter.setInterval(5);
         int ticks = 0;
-        QObject::connect(&waiter, &QTimer::timeout, [&] {
+        waiter.onTimeout([&] {
             if (!entered && ++ticks < 200) return;
             waiter.stop();
             resume.release();
@@ -463,7 +464,7 @@ void transientObservers(DomainCoordinator &owner, const CorePath &corePath, cons
 int run(int argc, char **argv)
 {
     require(argc >= 4, "Expected root, generation, operation");
-    qputenv("MUZAITEN_STATE_ROOT", argv[1]);
+    ::setenv("MUZAITEN_STATE_ROOT", argv[1], 1);
     const auto generation = take(GenerationId::parse(argv[2]));
     const auto profile = AppPaths::resolveProfile();
     const auto path = take(HistoryPath::checked(profile, generation));
@@ -544,7 +545,7 @@ int run(int argc, char **argv)
             throw std::runtime_error("Unknown coordinator probe");
         }
         active = false;
-        if (qEnvironmentVariableIsSet("I56_MEASURE")) {
+        if (std::getenv("I56_MEASURE") != nullptr) {
             std::cout << "us " << std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - start).count()
                 << " reads " << reads << " writes " << writes << " steps " << steps << " scans " << scans << '\n';
@@ -557,7 +558,8 @@ int run(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    QCoreApplication app(argc, argv);
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     try {
         return run(argc, argv);
     } catch (const CoreError &error) {

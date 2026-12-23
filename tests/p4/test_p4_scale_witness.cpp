@@ -1,7 +1,9 @@
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
+
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
-#include "../TestJsonQt.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
@@ -16,6 +18,8 @@
 #include "harness/SqliteScaleProbe.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "native/EventLoop.h"
+#include "native/Json.h"
 #include "player/PlayerCore.h"
 #include "projections/CatalogueSnapshot.h"
 #include "runtime/CoreClient.h"
@@ -23,26 +27,17 @@
 #include "runtime/RuntimeHost.h"
 #include "search/SearchRecord.h"
 
-#include <QCryptographicHash>
-#include <QDir>
-#include <QElapsedTimer>
-#include <QEventLoop>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QScopeGuard>
-#include <QTemporaryDir>
-#include <QTimer>
-#include <QtTest>
 #include <sqlite3.h>
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -54,8 +49,29 @@ using namespace muzaiten::domain;
 using namespace muzaiten::musicdata;
 using namespace muzaiten::projections;
 using namespace muzaiten::p4;
+using muzaiten::native::Json;
 
 namespace {
+
+std::string envValue(const char *name, std::string_view fallback = {})
+{
+    const char *v = std::getenv(name);
+    return (v != nullptr && v[0] != '\0') ? std::string(v) : std::string(fallback);
+}
+
+bool envIsSet(const char *name) noexcept
+{
+    return std::getenv(name) != nullptr;
+}
+
+int envIntValue(const char *name) noexcept
+{
+    const char *v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') {
+        return 0;
+    }
+    return std::atoi(v);
+}
 
 // Deterministic canonical UUIDv7 TypeID for fast reproducible scale fixtures.
 std::string makeDeterministicTypeId(std::string_view prefix, std::uint64_t seed)
@@ -151,10 +167,10 @@ std::vector<QueueOccurrenceInput> makeQueueInputs(int startIndex, int count,
 }
 
 struct ScaleFixtureInfo {
-    QString rootPath;
-    QString generationText;
-    QString coreFile;
-    QString catalogueIdxPath;
+    std::string rootPath;
+    std::string generationText;
+    std::string coreFile;
+    std::string catalogueIdxPath;
     int trackCount = 0;
     int currentQueueSize = 0;
     int savedQueueCount = 0;
@@ -165,22 +181,16 @@ struct ScaleFixtureInfo {
 
 bool openCloseCoordinator(const HistoryPath &pair, DomainOpen mode,
                           std::function<bool(DomainCoordinator &)> onReady = {},
-                          QString *errorOut = nullptr)
+                          std::string *errorOut = nullptr)
 {
     std::optional<CoreResult<void>> opened;
-    QEventLoop openLoop;
     DomainCoordinator owner(pair, mode, [&](CoreResult<void> res) {
         opened = std::move(res);
-        openLoop.quit();
     });
-    if (!opened.has_value()) {
-        QTimer::singleShot(120000, &openLoop, &QEventLoop::quit);
-        openLoop.exec();
-    }
+    (void)nt::waitFor([&] { return opened.has_value(); }, 120000);
     if (!opened || !*opened) {
         if (errorOut) {
-            *errorOut = opened ? QString::fromStdString(opened->error().detail)
-                               : QStringLiteral("DomainCoordinator open timed out");
+            *errorOut = opened ? opened->error().detail : "DomainCoordinator open timed out";
         }
         return false;
     }
@@ -189,54 +199,43 @@ bool openCloseCoordinator(const HistoryPath &pair, DomainOpen mode,
         workOk = onReady(owner);
     }
     bool closed = false;
-    QEventLoop closeLoop;
-    owner.close([&] {
-        closed = true;
-        closeLoop.quit();
-    });
-    if (!closed) {
-        QTimer::singleShot(30000, &closeLoop, &QEventLoop::quit);
-        closeLoop.exec();
-    }
+    owner.close([&] { closed = true; });
+    (void)nt::waitFor([&] { return closed; }, 30000);
     if (!closed && errorOut) {
-        *errorOut = QStringLiteral("DomainCoordinator close timed out");
+        *errorOut = "DomainCoordinator close timed out";
     }
     return workOk && closed;
 }
 
-bool submitCoreCommandSync(DomainCoordinator &owner, domain::CoreCommand cmd, QString *errorOut = nullptr)
+bool submitCoreCommandSync(DomainCoordinator &owner, domain::CoreCommand cmd, std::string *errorOut = nullptr)
 {
     std::optional<CoreResult<CoreCommandOutcome>> out;
-    QEventLoop loop;
     const auto admitted = owner.submit(owner.aliveToken(), std::move(cmd), [&](CoreResult<CoreCommandOutcome> res) {
         out = std::move(res);
-        loop.quit();
     });
     if (!admitted) {
-        if (errorOut) *errorOut = QString::fromStdString(admitted.error().detail);
+        if (errorOut) *errorOut = admitted.error().detail;
         return false;
     }
-    if (!out.has_value()) {
-        QTimer::singleShot(30000, &loop, &QEventLoop::quit);
-        loop.exec();
-    }
+    (void)nt::waitFor([&] { return out.has_value(); }, 30000);
     if (!out || !*out) {
-        if (errorOut) *errorOut = out ? QString::fromStdString(out->error().detail) : QStringLiteral("Core submit timed out");
+        if (errorOut) *errorOut = out ? out->error().detail : "Core submit timed out";
         return false;
     }
     return true;
 }
 
-bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo &info, QString *errorOut)
+bool seedScaleFixture(const std::string &rootPath, int trackCount, ScaleFixtureInfo &info, std::string *errorOut)
 {
-    QDir().mkpath(rootPath);
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(rootPath));
+    std::error_code ec;
+    std::filesystem::create_directories(rootPath, ec);
+    ::setenv("MUZAITEN_STATE_ROOT", rootPath.c_str(), 1);
 
     const auto profile = AppPaths::resolveProfile();
     const auto gen = GenerationId::mint();
     const auto pair = HistoryPath::checked(profile, gen);
     if (!pair) {
-        if (errorOut) *errorOut = QString::fromStdString(pair.error().detail);
+        if (errorOut) *errorOut = pair.error().detail;
         return false;
     }
 
@@ -250,18 +249,18 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
     {
         const auto ro = CoreStore::open(pair->corePath());
         if (!ro) {
-            if (errorOut) *errorOut = QString::fromStdString(ro.error().detail);
+            if (errorOut) *errorOut = ro.error().detail;
             return false;
         }
         const auto inst = ro->installation();
         if (!inst) {
-            if (errorOut) *errorOut = QString::fromStdString(inst.error().detail);
+            if (errorOut) *errorOut = inst.error().detail;
             return false;
         }
         listenerId = inst->listener;
     }
 
-    const QString coreFile = QString::fromStdString(pair->corePath().filePath());
+    const std::string coreFile = pair->corePath().filePath();
 
     // Pre-encode a small pool of genuine zstd-compressed MetadataBlobs so backfill decoding is real.
     constexpr int kArchivePoolSize = 64;
@@ -299,18 +298,18 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
     // 2. Bulk seed N tracks directly into core.sqlite inside one transaction.
     {
         sqlite3 *raw = nullptr;
-        if (sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &raw, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
-            if (errorOut) *errorOut = QStringLiteral("Failed to open core.sqlite for seeding");
+        if (sqlite3_open_v2(coreFile.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+            if (errorOut) *errorOut = "Failed to open core.sqlite for seeding";
             if (raw) sqlite3_close(raw);
             return false;
         }
-        const auto closeRaw = qScopeGuard([raw] { sqlite3_close(raw); });
+        const auto closeRaw = nt::makeScopeGuard([raw] { sqlite3_close(raw); });
 
         auto execSql = [&](const char *sql) -> bool {
             char *errMsg = nullptr;
             const int rc = sqlite3_exec(raw, sql, nullptr, nullptr, &errMsg);
             if (rc != SQLITE_OK) {
-                if (errorOut) *errorOut = QString::fromUtf8(errMsg ? errMsg : sqlite3_errmsg(raw));
+                if (errorOut) *errorOut = errMsg ? errMsg : sqlite3_errmsg(raw);
                 if (errMsg) sqlite3_free(errMsg);
                 return false;
             }
@@ -333,12 +332,12 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
 
         auto prep = [&](const char *sql, sqlite3_stmt **out) -> bool {
             if (sqlite3_prepare_v2(raw, sql, -1, out, nullptr) != SQLITE_OK) {
-                if (errorOut) *errorOut = QString::fromUtf8(sqlite3_errmsg(raw));
+                if (errorOut) *errorOut = sqlite3_errmsg(raw);
                 return false;
             }
             return true;
         };
-        const auto finalizeAll = qScopeGuard([&] {
+        const auto finalizeAll = nt::makeScopeGuard([&] {
             sqlite3_finalize(insIdentity);
             sqlite3_finalize(insPlacement);
             sqlite3_finalize(insCapture);
@@ -375,7 +374,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             sqlite3_bind_text(insIdentity, 2, evId.c_str(), static_cast<int>(evId.size()), SQLITE_TRANSIENT);
             sqlite3_bind_text(insIdentity, 3, "evidence", 8, SQLITE_STATIC);
             if (sqlite3_step(insIdentity) != SQLITE_DONE) {
-                if (errorOut) *errorOut = QString::fromUtf8(sqlite3_errmsg(raw));
+                if (errorOut) *errorOut = sqlite3_errmsg(raw);
                 return false;
             }
             sqlite3_reset(insIdentity);
@@ -398,7 +397,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             sqlite3_bind_text(insIdentity, 2, fileId.c_str(), static_cast<int>(fileId.size()), SQLITE_TRANSIENT);
             sqlite3_bind_text(insIdentity, 3, "file", 4, SQLITE_STATIC);
             if (sqlite3_step(insIdentity) != SQLITE_DONE) {
-                if (errorOut) *errorOut = QString::fromUtf8(sqlite3_errmsg(raw));
+                if (errorOut) *errorOut = sqlite3_errmsg(raw);
                 return false;
             }
             sqlite3_reset(insIdentity);
@@ -408,7 +407,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             sqlite3_bind_text(insIdentity, 2, recId.c_str(), static_cast<int>(recId.size()), SQLITE_TRANSIENT);
             sqlite3_bind_text(insIdentity, 3, "recording", 9, SQLITE_STATIC);
             if (sqlite3_step(insIdentity) != SQLITE_DONE) {
-                if (errorOut) *errorOut = QString::fromUtf8(sqlite3_errmsg(raw));
+                if (errorOut) *errorOut = sqlite3_errmsg(raw);
                 return false;
             }
             sqlite3_reset(insIdentity);
@@ -426,7 +425,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             sqlite3_bind_text(insPlacement, 1, relPath, relLen, SQLITE_TRANSIENT);
             sqlite3_bind_int64(insPlacement, 2, fileRid);
             if (sqlite3_step(insPlacement) != SQLITE_DONE) {
-                if (errorOut) *errorOut = QString::fromUtf8(sqlite3_errmsg(raw));
+                if (errorOut) *errorOut = sqlite3_errmsg(raw);
                 return false;
             }
             sqlite3_reset(insPlacement);
@@ -443,7 +442,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             sqlite3_bind_blob(insCapture, 7, comparableBytes.data(), static_cast<int>(comparableBytes.size()), SQLITE_STATIC);
             sqlite3_bind_blob(insCapture, 8, emptyMapBytes.data(), static_cast<int>(emptyMapBytes.size()), SQLITE_STATIC);
             if (sqlite3_step(insCapture) != SQLITE_DONE) {
-                if (errorOut) *errorOut = QString::fromUtf8(sqlite3_errmsg(raw));
+                if (errorOut) *errorOut = sqlite3_errmsg(raw);
                 return false;
             }
             sqlite3_reset(insCapture);
@@ -455,7 +454,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             sqlite3_bind_int64(insContent, 2, static_cast<sqlite3_int64>(i + 1));
             sqlite3_bind_text(insContent, 3, inodeBuf, inodeLen, SQLITE_TRANSIENT);
             if (sqlite3_step(insContent) != SQLITE_DONE) {
-                if (errorOut) *errorOut = QString::fromUtf8(sqlite3_errmsg(raw));
+                if (errorOut) *errorOut = sqlite3_errmsg(raw);
                 return false;
             }
             sqlite3_reset(insContent);
@@ -474,7 +473,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             sqlite3_bind_int(insSummary, 5, trackNum);
             sqlite3_bind_int(insSummary, 6, 20 + (i % 5) * 20);
             if (sqlite3_step(insSummary) != SQLITE_DONE) {
-                if (errorOut) *errorOut = QString::fromUtf8(sqlite3_errmsg(raw));
+                if (errorOut) *errorOut = sqlite3_errmsg(raw);
                 return false;
             }
             sqlite3_reset(insSummary);
@@ -484,7 +483,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             sqlite3_bind_text(insSourceGroup, 1, recId.c_str(), static_cast<int>(recId.size()), SQLITE_TRANSIENT);
             sqlite3_bind_blob(insSourceGroup, 2, groupBlob.data(), static_cast<int>(groupBlob.size()), SQLITE_TRANSIENT);
             if (sqlite3_step(insSourceGroup) != SQLITE_DONE) {
-                if (errorOut) *errorOut = QString::fromUtf8(sqlite3_errmsg(raw));
+                if (errorOut) *errorOut = sqlite3_errmsg(raw);
                 return false;
             }
             sqlite3_reset(insSourceGroup);
@@ -500,13 +499,13 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
         // Verify foreign keys and empty ops_file_summary_pending.
         sqlite3_stmt *checkStmt = nullptr;
         if (sqlite3_prepare_v2(raw, "PRAGMA foreign_key_check", -1, &checkStmt, nullptr) != SQLITE_OK) {
-            if (errorOut) *errorOut = QStringLiteral("foreign_key_check prepare failed");
+            if (errorOut) *errorOut = "foreign_key_check prepare failed";
             return false;
         }
         const bool hasFkViolations = (sqlite3_step(checkStmt) == SQLITE_ROW);
         sqlite3_finalize(checkStmt);
         if (hasFkViolations) {
-            if (errorOut) *errorOut = QStringLiteral("Seeded fixture has foreign key violations");
+            if (errorOut) *errorOut = "Seeded fixture has foreign key violations";
             return false;
         }
     }
@@ -587,7 +586,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
         const auto stores = StoreGeneration::select();
         Database libDb("scale-seed-lib");
         if (!libDb.open(stores.library(true).path())) {
-            if (errorOut) *errorOut = QStringLiteral("Failed to open library.sqlite for seeding");
+            if (errorOut) *errorOut = "Failed to open library.sqlite for seeding";
             return false;
         }
         ScanRoot root;
@@ -609,52 +608,38 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             return new ContractFakeBackend();
         });
         CoreClient primeClient(primeHost, "p4-scale-prime");
-        QString primeErr;
-        QEventLoop primeLoop;
+        std::string primeErr;
         auto failConn = primeHost.startupFailed.connectScoped([&](const StartupStorage::Report &r) {
-            primeErr = QString::fromStdString(r.summary());
-            primeLoop.quit();
+            primeErr = r.summary();
         });
-        auto readyConn = primeClient.ready.connectScoped([&] { primeLoop.quit(); });
         primeHost.start(StoreGeneration::select(), gen);
-        if (!primeClient.isReady() && primeErr.isEmpty()) {
-            QTimer::singleShot(30000, &primeLoop, &QEventLoop::quit);
-            primeLoop.exec();
-        }
+        (void)nt::waitFor([&] { return primeClient.isReady() || !primeErr.empty(); }, 30000);
         if (!primeClient.isReady()) {
-            if (errorOut) *errorOut = primeErr.isEmpty() ? QStringLiteral("Prime runtime start failed") : primeErr;
+            if (errorOut) *errorOut = primeErr.empty() ? "Prime runtime start failed" : primeErr;
             return false;
         }
         auto *primeCore = primeHost.inlineRuntime();
         if (primeCore && primeCore->extensionHost()) {
-            QElapsedTimer t;
-            t.start();
-            while (t.elapsed() < 5000
-                   && !muzaiten::jsonqt::boolField(
-                       primeCore->extensionHost()->handleIpc("extensions-status", muzaiten::native::Json::object()),
-                       "storage_ready")) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
-            }
+            (void)nt::waitFor([&] {
+                return muzaiten::native::getBool(
+                    primeCore->extensionHost()->handleIpc("extensions-status", Json::object()),
+                    "storage_ready");
+            }, 5000);
         }
         bool stopped = false;
-        QEventLoop stopLoop;
         auto stopConn = primeHost.stopped.connectScoped([&](bool) {
             stopped = true;
-            stopLoop.quit();
         });
         primeHost.shutdown(std::chrono::milliseconds(10000));
+        (void)nt::waitFor([&] { return stopped; }, 11000);
         if (!stopped) {
-            QTimer::singleShot(11000, &stopLoop, &QEventLoop::quit);
-            stopLoop.exec();
-        }
-        if (!stopped) {
-            if (errorOut) *errorOut = QStringLiteral("Prime runtime shutdown timed out");
+            if (errorOut) *errorOut = "Prime runtime shutdown timed out";
             return false;
         }
     }
 
     // 6. Write a CatalogueSnapshot mapped projection (.idx) matching the scale (capped at 100K entries if 1M to keep fixture disk modest, or full N).
-    const QString catalogueIdxPath = QDir(QString::fromStdString(AppPaths::cacheDir(profile, true))).filePath(QStringLiteral("scale-catalogue.idx"));
+    const std::string catalogueIdxPath = (std::filesystem::path(AppPaths::cacheDir(profile, true)) / "scale-catalogue.idx").string();
     {
         CatalogueBuildInput input;
         input.searchCacheFormatVersion = 1;
@@ -662,15 +647,17 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
         input.schemaVersion = 1;
         input.catalogueRevision = 1;
         const int idxCount = std::min(trackCount, 100000);
-        input.tracks.reserve(idxCount);
+        input.tracks.reserve(static_cast<std::size_t>(idxCount));
         for (int i = 0; i < idxCount; ++i) {
             CatalogueBuildTrack bt;
             auto &r = bt.record;
             const int albumNum = i / 10;
-            r.path = QStringLiteral("/synthetic-scale-lib/a%1/t%2.flac")
-                         .arg(albumNum, 6, 10, QLatin1Char('0'))
-                         .arg(i, 7, 10, QLatin1Char('0')).toStdString();
-            r.filename = QStringLiteral("t%1.flac").arg(i, 7, 10, QLatin1Char('0')).toStdString();
+            char pathBuf[96];
+            char fnameBuf[32];
+            std::snprintf(pathBuf, sizeof(pathBuf), "/synthetic-scale-lib/a%06d/t%07d.flac", albumNum, i);
+            std::snprintf(fnameBuf, sizeof(fnameBuf), "t%07d.flac", i);
+            r.path = pathBuf;
+            r.filename = fnameBuf;
             r.title = "Scale Track " + std::to_string(i);
             r.artistName = "Scale Artist " + std::to_string(albumNum % 500);
             r.albumArtistName = r.artistName;
@@ -699,14 +686,14 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             input.tracks.push_back(std::move(bt));
         }
         std::string err;
-        if (!writeCatalogueProjection(catalogueIdxPath.toStdString(), "scale-stamp-1", input, {}, &err)) {
-            if (errorOut) *errorOut = QString::fromStdString(err);
+        if (!writeCatalogueProjection(catalogueIdxPath, "scale-stamp-1", input, {}, &err)) {
+            if (errorOut) *errorOut = err;
             return false;
         }
     }
 
     info.rootPath = rootPath;
-    info.generationText = QString::fromStdString(gen.text());
+    info.generationText = gen.text();
     info.coreFile = coreFile;
     info.catalogueIdxPath = catalogueIdxPath;
     info.trackCount = trackCount;
@@ -717,143 +704,144 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
     info.sampleFiles.assign(sampleFiles.begin(), sampleFiles.begin() + std::min<std::size_t>(50, sampleFiles.size()));
 
     // Save fixture metadata manifest for check_scale.py reuse across cold/warm child processes.
-    QJsonArray sampleRecArr, sampleFileArr;
-    for (const auto &s : info.sampleRecordings) sampleRecArr.append(QString::fromStdString(s));
-    for (const auto &s : info.sampleFiles) sampleFileArr.append(QString::fromStdString(s));
-    const QJsonObject meta{
-        {QStringLiteral("generation"), info.generationText},
-        {QStringLiteral("tracks"), trackCount},
-        {QStringLiteral("current_queue_size"), currentQueueSize},
-        {QStringLiteral("saved_queue_count"), savedQueueCount},
-        {QStringLiteral("saved_queue_size"), savedQueueSize},
-        {QStringLiteral("catalogue_idx_rel"), QStringLiteral("cache/scale-catalogue.idx")},
-        {QStringLiteral("sample_recordings"), sampleRecArr},
-        {QStringLiteral("sample_files"), sampleFileArr},
-    };
-    QFile metaFile(QDir(rootPath).filePath(QStringLiteral("fixture_meta.json")));
-    if (!metaFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errorOut) *errorOut = QStringLiteral("Failed to write fixture_meta.json");
+    const Json meta = Json::object({
+        {"generation", info.generationText},
+        {"tracks", trackCount},
+        {"current_queue_size", currentQueueSize},
+        {"saved_queue_count", savedQueueCount},
+        {"saved_queue_size", savedQueueSize},
+        {"catalogue_idx_rel", "cache/scale-catalogue.idx"},
+        {"sample_recordings", muzaiten::native::toJsonStringArray(info.sampleRecordings)},
+        {"sample_files", muzaiten::native::toJsonStringArray(info.sampleFiles)},
+    });
+    if (!nt::writeFile(std::filesystem::path(rootPath) / "fixture_meta.json", meta.dump())) {
+        if (errorOut) *errorOut = "Failed to write fixture_meta.json";
         return false;
     }
-    metaFile.write(QJsonDocument(meta).toJson(QJsonDocument::Compact));
-    metaFile.close();
     return true;
 }
 
-bool loadScaleFixtureInfo(const QString &rootPath, ScaleFixtureInfo &info, QString *errorOut)
+bool loadScaleFixtureInfo(const std::string &rootPath, ScaleFixtureInfo &info, std::string *errorOut)
 {
-    QFile metaFile(QDir(rootPath).filePath(QStringLiteral("fixture_meta.json")));
-    if (!metaFile.open(QIODevice::ReadOnly)) {
-        if (errorOut) *errorOut = QStringLiteral("Missing fixture_meta.json in ") + rootPath;
+    const auto raw = nt::readFile(std::filesystem::path(rootPath) / "fixture_meta.json");
+    if (!raw.has_value()) {
+        if (errorOut) *errorOut = "Missing fixture_meta.json in " + rootPath;
         return false;
     }
-    const auto obj = QJsonDocument::fromJson(metaFile.readAll()).object();
+    const auto parsed = muzaiten::native::parseJsonObject(*raw);
+    if (!parsed.has_value()) {
+        if (errorOut) *errorOut = "Invalid fixture_meta.json: " + parsed.error();
+        return false;
+    }
+    const Json &obj = *parsed;
     info.rootPath = rootPath;
-    info.generationText = obj.value(QStringLiteral("generation")).toString();
-    info.trackCount = obj.value(QStringLiteral("tracks")).toInt();
-    info.currentQueueSize = obj.value(QStringLiteral("current_queue_size")).toInt();
-    info.savedQueueCount = obj.value(QStringLiteral("saved_queue_count")).toInt();
-    info.savedQueueSize = obj.value(QStringLiteral("saved_queue_size")).toInt();
-    info.catalogueIdxPath = QDir(rootPath).filePath(obj.value(QStringLiteral("catalogue_idx_rel")).toString());
-    info.sampleRecordings.clear();
-    info.sampleFiles.clear();
-    for (const auto &v : obj.value(QStringLiteral("sample_recordings")).toArray())
-        info.sampleRecordings.push_back(v.toString().toStdString());
-    for (const auto &v : obj.value(QStringLiteral("sample_files")).toArray())
-        info.sampleFiles.push_back(v.toString().toStdString());
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(rootPath));
-    const auto gen = GenerationId::parse(info.generationText.toStdString());
+    info.generationText = muzaiten::native::getString(obj, "generation");
+    info.trackCount = muzaiten::native::getInt(obj, "tracks");
+    info.currentQueueSize = muzaiten::native::getInt(obj, "current_queue_size");
+    info.savedQueueCount = muzaiten::native::getInt(obj, "saved_queue_count");
+    info.savedQueueSize = muzaiten::native::getInt(obj, "saved_queue_size");
+    info.catalogueIdxPath = (std::filesystem::path(rootPath) / muzaiten::native::getString(obj, "catalogue_idx_rel")).string();
+    info.sampleRecordings = muzaiten::native::getStringList(obj, "sample_recordings");
+    info.sampleFiles = muzaiten::native::getStringList(obj, "sample_files");
+    ::setenv("MUZAITEN_STATE_ROOT", rootPath.c_str(), 1);
+    const auto gen = GenerationId::parse(info.generationText);
     if (!gen) {
-        if (errorOut) *errorOut = QStringLiteral("Invalid generation in fixture_meta.json");
+        if (errorOut) *errorOut = "Invalid generation in fixture_meta.json";
         return false;
     }
     const auto corePath = CorePath::checked(AppPaths::resolveProfile(), *gen);
     if (!corePath) {
-        if (errorOut) *errorOut = QString::fromStdString(corePath.error().detail);
+        if (errorOut) *errorOut = corePath.error().detail;
         return false;
     }
-    info.coreFile = QString::fromStdString(corePath->filePath());
+    info.coreFile = corePath->filePath();
     return true;
 }
 
-QJsonObject sqlSummaryToJson(const SqliteScaleProbe::Summary &s)
+Json sqlSummaryToJson(const SqliteScaleProbe::Summary &s)
 {
-    return QJsonObject{
-        {QStringLiteral("query_count"), static_cast<qint64>(s.queryCount)},
-        {QStringLiteral("total_fullscan_steps"), static_cast<qint64>(s.totalFullscanSteps)},
-        {QStringLiteral("non_allowlisted_fullscan_steps"), static_cast<qint64>(s.nonAllowlistedFullscanSteps)},
-        {QStringLiteral("total_vm_steps"), static_cast<qint64>(s.totalVmSteps)},
-        {QStringLiteral("total_sort_steps"), static_cast<qint64>(s.totalSortSteps)},
-        {QStringLiteral("total_rows_emitted"), static_cast<qint64>(s.totalRowsEmitted)},
-        {QStringLiteral("total_decoded_column_bytes"), static_cast<qint64>(s.totalDecodedColumnBytes)},
-    };
+    return Json::object({
+        {"query_count", static_cast<std::int64_t>(s.queryCount)},
+        {"total_fullscan_steps", static_cast<std::int64_t>(s.totalFullscanSteps)},
+        {"non_allowlisted_fullscan_steps", static_cast<std::int64_t>(s.nonAllowlistedFullscanSteps)},
+        {"total_vm_steps", static_cast<std::int64_t>(s.totalVmSteps)},
+        {"total_sort_steps", static_cast<std::int64_t>(s.totalSortSteps)},
+        {"total_rows_emitted", static_cast<std::int64_t>(s.totalRowsEmitted)},
+        {"total_decoded_column_bytes", static_cast<std::int64_t>(s.totalDecodedColumnBytes)},
+    });
 }
 
-QString formatNonAllowlistedFullscans(const std::vector<SqliteScaleProbe::StatementRecord> &stmts)
+std::string formatNonAllowlistedFullscans(const std::vector<SqliteScaleProbe::StatementRecord> &stmts)
 {
-    QStringList lines;
+    std::string out;
     for (const auto &rec : stmts) {
         if (!rec.allowlisted && rec.fullscanSteps > 0) {
-            lines.append(QStringLiteral("FULLSCAN=%1 VM=%2 ROWS=%3 SQL=%4")
-                             .arg(rec.fullscanSteps)
-                             .arg(rec.vmSteps)
-                             .arg(rec.rowsEmitted)
-                             .arg(QString::fromStdString(rec.normalizedSql)));
+            if (!out.empty()) out.push_back('\n');
+            out += "FULLSCAN=" + std::to_string(rec.fullscanSteps)
+                + " VM=" + std::to_string(rec.vmSteps)
+                + " ROWS=" + std::to_string(rec.rowsEmitted)
+                + " SQL=" + rec.normalizedSql;
         }
     }
-    return lines.join(QLatin1Char('\n'));
+    return out;
 }
 
 } // namespace
 
-class P4ScaleWitnessTest final : public QObject {
-    Q_OBJECT
+class P4ScaleWitnessTest final {
+public:
+    NT_SUITE(P4ScaleWitnessTest)
+        NT_CASE(fileSummaryBackfillSoundnessAndZeroFullscan)
+        NT_CASE(queueSessionRoutingDiffAndLazyHydration)
+        NT_CASE(honestScaleWitnessStartupReadsAndResources)
+    NT_END_SUITE()
 
-private slots:
+private:
     // ---- I17 + CoreStore: hasUnbackfilledFileSummaries() soundness & O(1) FULLSCAN_STEP==0 ----
     void fileSummaryBackfillSoundnessAndZeroFullscan()
     {
-        if (qEnvironmentVariableIsSet("MUZAITEN_P4_SCALE_ONLY_BENCH")) {
-            QSKIP("Running benchmark-only mode");
+        if (envIsSet("MUZAITEN_P4_SCALE_ONLY_BENCH")) {
+            NT_SKIP("Running benchmark-only mode");
         }
 
-        QTemporaryDir tempDir;
-        QVERIFY(tempDir.isValid());
+        const auto preserveEnv = nt::ScopedEnv::preserve("MUZAITEN_STATE_ROOT");
+        nt::TempDir tempDir;
+        NT_VERIFY(tempDir.isValid());
 
         ScaleFixtureInfo fixture;
-        QString err;
-        QVERIFY2(seedScaleFixture(tempDir.path(), 1000, fixture, &err), qPrintable(err));
+        std::string err;
+        NT_VERIFY2(seedScaleFixture(tempDir.pathString(), 1000, fixture, &err), err);
 
-        const auto gen = GenerationId::parse(fixture.generationText.toStdString());
-        QVERIFY(gen.has_value());
+        const auto gen = GenerationId::parse(fixture.generationText);
+        NT_VERIFY(gen.has_value());
         const auto pair = HistoryPath::checked(AppPaths::resolveProfile(), *gen);
-        QVERIFY(pair.has_value());
+        NT_VERIFY(pair.has_value());
 
         // 1. Healthy backfilled v31 store -> false with FULLSCAN_STEP == 0.
         {
             SqliteScaleProbe::Scope probe;
             const auto ro = CoreStore::open(pair->corePath());
-            QVERIFY(ro.has_value());
+            NT_VERIFY(ro.has_value());
             SqliteScaleProbe::reset();
             const auto unbackfilled = DomainStoreFixture::hasUnbackfilledFileSummaries(*ro);
-            QVERIFY(unbackfilled.has_value());
-            QCOMPARE(*unbackfilled, false);
+            NT_VERIFY(unbackfilled.has_value());
+            NT_COMPARE(*unbackfilled, false);
             const auto summary = SqliteScaleProbe::summary();
-            QVERIFY2(summary.nonAllowlistedFullscanSteps == 0,
-                     qPrintable(formatNonAllowlistedFullscans(SqliteScaleProbe::statements())));
-            QCOMPARE(summary.totalFullscanSteps, std::uint64_t{0});
-            QCOMPARE(summary.queryCount, std::uint64_t{1});
-            QCOMPARE(summary.totalRowsEmitted, std::uint64_t{0});
+            NT_VERIFY2(summary.nonAllowlistedFullscanSteps == 0,
+                       formatNonAllowlistedFullscans(SqliteScaleProbe::statements()));
+            NT_COMPARE(summary.totalFullscanSteps, std::uint64_t{0});
+            NT_COMPARE(summary.queryCount, std::uint64_t{1});
+            NT_COMPARE(summary.totalRowsEmitted, std::uint64_t{0});
         }
 
         // 2. Delete 5 rows directly via raw SQL -> trigger populates ops_file_summary_pending -> true with FULLSCAN_STEP == 0.
         {
             sqlite3 *raw = nullptr;
-            QCOMPARE(sqlite3_open_v2(QFile::encodeName(fixture.coreFile).constData(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
-            const auto closeRaw = qScopeGuard([raw] { sqlite3_close(raw); });
+            NT_COMPARE(sqlite3_open_v2(fixture.coreFile.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+            const auto closeRaw = nt::makeScopeGuard([raw] { sqlite3_close(raw); });
             int persist = 1;
-            QCOMPARE(sqlite3_file_control(raw, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK);
-            QCOMPARE(sqlite3_exec(raw,
+            NT_COMPARE(sqlite3_file_control(raw, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK);
+            NT_COMPARE(sqlite3_exec(raw,
                 "DELETE FROM ops_file_summary WHERE file_rid IN (SELECT file_rid FROM ops_file_summary ORDER BY file_rid LIMIT 5);"
                 "PRAGMA wal_checkpoint(TRUNCATE);",
                 nullptr, nullptr, nullptr), SQLITE_OK);
@@ -861,29 +849,24 @@ private slots:
         {
             SqliteScaleProbe::Scope probe;
             const auto ro = CoreStore::open(pair->corePath());
-            QVERIFY(ro.has_value());
+            NT_VERIFY(ro.has_value());
             SqliteScaleProbe::reset();
             const auto unbackfilled = DomainStoreFixture::hasUnbackfilledFileSummaries(*ro);
-            QVERIFY(unbackfilled.has_value());
-            QCOMPARE(*unbackfilled, true);
+            NT_VERIFY(unbackfilled.has_value());
+            NT_COMPARE(*unbackfilled, true);
             const auto summary = SqliteScaleProbe::summary();
-            QCOMPARE(summary.nonAllowlistedFullscanSteps, std::uint64_t{0});
-            QCOMPARE(summary.totalFullscanSteps, std::uint64_t{0});
+            NT_COMPARE(summary.nonAllowlistedFullscanSteps, std::uint64_t{0});
+            NT_COMPARE(summary.totalFullscanSteps, std::uint64_t{0});
         }
 
         // 3. Partial backfill (2 of 5) -> still true; remaining 3 -> false with FULLSCAN_STEP == 0.
-        QVERIFY2(openCloseCoordinator(*pair, DomainOpen::ExistingPair, [&](DomainCoordinator &owner) {
+        NT_VERIFY2(openCloseCoordinator(*pair, DomainOpen::ExistingPair, [&](DomainCoordinator &owner) {
             auto pump = [&](unsigned limit) -> std::optional<std::size_t> {
                 std::optional<CoreResult<std::size_t>> out;
-                QEventLoop loop;
                 owner.backfillFileSummaries(owner.aliveToken(), limit, [&](CoreResult<std::size_t> res) {
                     out = std::move(res);
-                    loop.quit();
                 });
-                if (!out.has_value()) {
-                    QTimer::singleShot(10000, &loop, &QEventLoop::quit);
-                    loop.exec();
-                }
+                (void)nt::waitFor([&] { return out.has_value(); }, 10000);
                 return (out && *out) ? std::optional<std::size_t>(**out) : std::nullopt;
             };
             if (pump(2) != std::optional<std::size_t>(2)) return false;
@@ -899,28 +882,28 @@ private slots:
             if (pump(10) != std::optional<std::size_t>(3)) return false;
             if (pump(10) != std::optional<std::size_t>(0)) return false;
             return true;
-        }, &err), qPrintable(err));
+        }, &err), err);
 
         {
             SqliteScaleProbe::Scope probe;
             const auto ro = CoreStore::open(pair->corePath());
-            QVERIFY(ro.has_value());
+            NT_VERIFY(ro.has_value());
             SqliteScaleProbe::reset();
             const auto unbackfilled = DomainStoreFixture::hasUnbackfilledFileSummaries(*ro);
-            QVERIFY(unbackfilled.has_value());
-            QCOMPARE(*unbackfilled, false);
-            QCOMPARE(SqliteScaleProbe::summary().nonAllowlistedFullscanSteps, std::uint64_t{0});
-            QCOMPARE(SqliteScaleProbe::summary().totalFullscanSteps, std::uint64_t{0});
+            NT_VERIFY(unbackfilled.has_value());
+            NT_COMPARE(*unbackfilled, false);
+            NT_COMPARE(SqliteScaleProbe::summary().nonAllowlistedFullscanSteps, std::uint64_t{0});
+            NT_COMPARE(SqliteScaleProbe::summary().totalFullscanSteps, std::uint64_t{0});
         }
 
         // 4. Version mismatch on 1 summary row -> trigger detects -> true -> backfill repairs -> false.
         {
             sqlite3 *raw = nullptr;
-            QCOMPARE(sqlite3_open_v2(QFile::encodeName(fixture.coreFile).constData(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
-            const auto closeRaw = qScopeGuard([raw] { sqlite3_close(raw); });
+            NT_COMPARE(sqlite3_open_v2(fixture.coreFile.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+            const auto closeRaw = nt::makeScopeGuard([raw] { sqlite3_close(raw); });
             int persist = 1;
-            QCOMPARE(sqlite3_file_control(raw, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK);
-            QCOMPARE(sqlite3_exec(raw,
+            NT_COMPARE(sqlite3_file_control(raw, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK);
+            NT_COMPARE(sqlite3_exec(raw,
                 "UPDATE ops_file_summary SET version=99 WHERE file_rid=(SELECT file_rid FROM ops_file_summary ORDER BY file_rid LIMIT 1);"
                 "PRAGMA wal_checkpoint(TRUNCATE);",
                 nullptr, nullptr, nullptr), SQLITE_OK);
@@ -928,40 +911,35 @@ private slots:
         {
             SqliteScaleProbe::Scope probe;
             const auto ro = CoreStore::open(pair->corePath());
-            QVERIFY(ro.has_value());
+            NT_VERIFY(ro.has_value());
             SqliteScaleProbe::reset();
             const auto unbackfilled = DomainStoreFixture::hasUnbackfilledFileSummaries(*ro);
-            QVERIFY(unbackfilled.has_value());
-            QCOMPARE(*unbackfilled, true);
-            QCOMPARE(SqliteScaleProbe::summary().nonAllowlistedFullscanSteps, std::uint64_t{0});
+            NT_VERIFY(unbackfilled.has_value());
+            NT_COMPARE(*unbackfilled, true);
+            NT_COMPARE(SqliteScaleProbe::summary().nonAllowlistedFullscanSteps, std::uint64_t{0});
         }
-        QVERIFY2(openCloseCoordinator(*pair, DomainOpen::ExistingPair, [&](DomainCoordinator &owner) {
+        NT_VERIFY2(openCloseCoordinator(*pair, DomainOpen::ExistingPair, [&](DomainCoordinator &owner) {
             std::optional<CoreResult<std::size_t>> out;
-            QEventLoop loop;
             owner.backfillFileSummaries(owner.aliveToken(), 10, [&](CoreResult<std::size_t> res) {
                 out = std::move(res);
-                loop.quit();
             });
-            if (!out.has_value()) {
-                QTimer::singleShot(10000, &loop, &QEventLoop::quit);
-                loop.exec();
-            }
+            (void)nt::waitFor([&] { return out.has_value(); }, 10000);
             return out && *out && **out == 1;
-        }, &err), qPrintable(err));
+        }, &err), err);
         {
             const auto ro = CoreStore::open(pair->corePath());
-            QVERIFY(ro.has_value());
-            QCOMPARE(DomainStoreFixture::hasUnbackfilledFileSummaries(*ro).value_or(true), false);
+            NT_VERIFY(ro.has_value());
+            NT_COMPARE(DomainStoreFixture::hasUnbackfilledFileSummaries(*ro).value_or(true), false);
         }
 
         // 5. Pre-existing v30 store opened read-only WITHOUT migration stays 100% sound and read-only.
         {
             sqlite3 *raw = nullptr;
-            QCOMPARE(sqlite3_open_v2(QFile::encodeName(fixture.coreFile).constData(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
-            const auto closeRaw = qScopeGuard([raw] { sqlite3_close(raw); });
+            NT_COMPARE(sqlite3_open_v2(fixture.coreFile.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+            const auto closeRaw = nt::makeScopeGuard([raw] { sqlite3_close(raw); });
             int persist = 1;
-            QCOMPARE(sqlite3_file_control(raw, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK);
-            QCOMPARE(sqlite3_exec(raw,
+            NT_COMPARE(sqlite3_file_control(raw, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK);
+            NT_COMPARE(sqlite3_exec(raw,
                 "DROP TRIGGER ops_file_summary_pending_capture_ins;"
                 "DROP TRIGGER ops_file_summary_pending_capture_upd;"
                 "DROP TRIGGER ops_file_summary_pending_capture_del;"
@@ -981,107 +959,96 @@ private slots:
                 nullptr, nullptr, nullptr), SQLITE_OK);
         }
         {
-            QFile beforeFile(fixture.coreFile);
-            QVERIFY(beforeFile.open(QIODevice::ReadOnly));
-            const QByteArray hashBefore = QCryptographicHash::hash(beforeFile.readAll(), QCryptographicHash::Sha256);
-            beforeFile.close();
+            const auto beforeBytes = nt::readFile(fixture.coreFile);
+            NT_VERIFY(beforeBytes.has_value());
+            const std::string hashBefore = nt::sha256Hex(*beforeBytes);
 
             const auto roV30 = CoreStore::open(pair->corePath());
-            QVERIFY2(roV30.has_value(), roV30 ? "" : roV30.error().detail.c_str());
+            NT_VERIFY2(roV30.has_value(), roV30 ? "" : roV30.error().detail);
             const auto needsV30 = DomainStoreFixture::hasUnbackfilledFileSummaries(*roV30);
-            QVERIFY(needsV30.has_value());
-            QCOMPARE(*needsV30, true);
+            NT_VERIFY(needsV30.has_value());
+            NT_COMPARE(*needsV30, true);
 
-            QFile afterFile(fixture.coreFile);
-            QVERIFY(afterFile.open(QIODevice::ReadOnly));
-            const QByteArray hashAfter = QCryptographicHash::hash(afterFile.readAll(), QCryptographicHash::Sha256);
-            QCOMPARE(hashAfter, hashBefore);
+            const auto afterBytes = nt::readFile(fixture.coreFile);
+            NT_VERIFY(afterBytes.has_value());
+            NT_COMPARE(nt::sha256Hex(*afterBytes), hashBefore);
         }
 
         // Writable open upgrades v30 -> v31, seeds ops_file_summary_pending, and completes backfill.
-        QVERIFY2(openCloseCoordinator(*pair, DomainOpen::ExistingPair, [&](DomainCoordinator &owner) {
+        NT_VERIFY2(openCloseCoordinator(*pair, DomainOpen::ExistingPair, [&](DomainCoordinator &owner) {
             std::optional<CoreResult<std::size_t>> out;
-            QEventLoop loop;
             owner.backfillFileSummaries(owner.aliveToken(), 10, [&](CoreResult<std::size_t> res) {
                 out = std::move(res);
-                loop.quit();
             });
-            if (!out.has_value()) {
-                QTimer::singleShot(10000, &loop, &QEventLoop::quit);
-                loop.exec();
-            }
+            (void)nt::waitFor([&] { return out.has_value(); }, 10000);
             return out && *out && **out == 1;
-        }, &err), qPrintable(err));
+        }, &err), err);
         {
             SqliteScaleProbe::Scope probe;
             const auto roV31 = CoreStore::open(pair->corePath());
-            QVERIFY(roV31.has_value());
+            NT_VERIFY(roV31.has_value());
             SqliteScaleProbe::reset();
-            QCOMPARE(DomainStoreFixture::hasUnbackfilledFileSummaries(*roV31).value_or(true), false);
-            QCOMPARE(SqliteScaleProbe::summary().nonAllowlistedFullscanSteps, std::uint64_t{0});
-            QCOMPARE(SqliteScaleProbe::summary().totalFullscanSteps, std::uint64_t{0});
+            NT_COMPARE(DomainStoreFixture::hasUnbackfilledFileSummaries(*roV31).value_or(true), false);
+            NT_COMPARE(SqliteScaleProbe::summary().nonAllowlistedFullscanSteps, std::uint64_t{0});
+            NT_COMPARE(SqliteScaleProbe::summary().totalFullscanSteps, std::uint64_t{0});
         }
     }
 
     // ---- QueueSession: startup zero eager hydration + unchanged serviceRoutingChanged no-op + real routing change refreshes ----
     void queueSessionRoutingDiffAndLazyHydration()
     {
-        if (qEnvironmentVariableIsSet("MUZAITEN_P4_SCALE_ONLY_BENCH")) {
-            QSKIP("Running benchmark-only mode");
+        if (envIsSet("MUZAITEN_P4_SCALE_ONLY_BENCH")) {
+            NT_SKIP("Running benchmark-only mode");
         }
 
-        QTemporaryDir tempDir;
-        QVERIFY(tempDir.isValid());
+        const auto preserveEnv = nt::ScopedEnv::preserve("MUZAITEN_STATE_ROOT");
+        nt::TempDir tempDir;
+        NT_VERIFY(tempDir.isValid());
 
         ScaleFixtureInfo fixture;
-        QString err;
-        QVERIFY2(seedScaleFixture(tempDir.path(), 1000, fixture, &err), qPrintable(err));
+        std::string err;
+        NT_VERIFY2(seedScaleFixture(tempDir.pathString(), 1000, fixture, &err), err);
 
-        const auto gen = GenerationId::parse(fixture.generationText.toStdString());
-        QVERIFY(gen.has_value());
+        const auto gen = GenerationId::parse(fixture.generationText);
+        NT_VERIFY(gen.has_value());
 
         RuntimeHost host(RuntimeHost::Mode::Inline, []() -> PlaybackBackend * {
             return new ContractFakeBackend();
         });
         CoreClient client(host, "p4-scale-client");
 
-        QString startupErr;
-        QEventLoop startLoop;
+        std::string startupErr;
         auto failConn = host.startupFailed.connectScoped([&](const StartupStorage::Report &r) {
-            startupErr = QString::fromStdString(r.summary());
-            startLoop.quit();
+            startupErr = r.summary();
         });
-        auto readyConn = client.ready.connectScoped([&] { startLoop.quit(); });
         host.start(StoreGeneration::select(), *gen);
-        if (!client.isReady() && startupErr.isEmpty()) {
-            QTimer::singleShot(15000, &startLoop, &QEventLoop::quit);
-            startLoop.exec();
-        }
-        QVERIFY2(client.isReady(), qPrintable(startupErr));
+        (void)nt::waitFor([&] { return client.isReady() || !startupErr.empty(); }, 15000);
+        NT_VERIFY2(client.isReady(), startupErr);
 
         auto *core = host.inlineRuntime();
-        QVERIFY(core != nullptr);
+        NT_VERIFY(core != nullptr);
         auto *session = core->queueSession();
-        QVERIFY(session != nullptr);
+        NT_VERIFY(session != nullptr);
 
         // Wait for ExtensionHost startup beginApprovalChecks() -> storage_ready + serviceRoutingChanged!
-        QVERIFY(QTest::qWaitFor([&] {
-            return muzaiten::jsonqt::boolField(
-                core->extensionHost()->handleIpc("extensions-status", muzaiten::native::Json::object()),
+        NT_VERIFY(nt::waitFor([&] {
+            return muzaiten::native::getBool(
+                core->extensionHost()->handleIpc("extensions-status", Json::object()),
                 "storage_ready");
         }, 5000));
-        QCoreApplication::processEvents();
+        NT_WAIT(0);
 
         // Startup MUST NOT eagerly hydrate saved queues and startup serviceRoutingChanged MUST NOT trigger refreshCoreSnapshots().
-        QCOMPARE(session->coreSnapshotsLoaded(), false);
-        QCOMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{0});
+        NT_COMPARE(session->coreSnapshotsLoaded(), false);
+        NT_COMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{0});
 
         // Explicit request lazily hydrates once and delivers all 3 saved queues to CoreClient.
         client.requestQueueSnapshots();
-        QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(muzaiten::jsonqt::fieldArray(client.queueSnapshots(), "saved").size()),
-                                  fixture.savedQueueCount, 5000);
-        QCOMPARE(session->coreSnapshotsLoaded(), true);
-        QCOMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{1});
+        NT_TRY_COMPARE_WITH_TIMEOUT(
+            static_cast<int>(muzaiten::native::getArrayOrEmpty(client.queueSnapshots(), "saved").size()),
+            fixture.savedQueueCount, 5000);
+        NT_COMPARE(session->coreSnapshotsLoaded(), true);
+        NT_COMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{1});
 
         // Repeated unchanged serviceRoutingChanged() (both Loading -> Loaded with 0 extensions and identical table)
         // MUST NOT clear caches or schedule another refreshCoreSnapshots().
@@ -1091,13 +1058,13 @@ private slots:
         session->setServiceRoutingProvider([&] { return currentTable; });
 
         session->serviceRoutingChanged();
-        QCoreApplication::processEvents();
-        QCOMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{1});
+        NT_WAIT(0);
+        NT_COMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{1});
 
         currentTable = emptyLoaded;
         session->serviceRoutingChanged();
-        QCoreApplication::processEvents();
-        QCOMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{1});
+        NT_WAIT(0);
+        NT_COMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{1});
 
         // Now save a queue containing an extension service track hydrated under {[], Loading} and verify:
         // (a) zero-extension transition {[], Loading} -> {[], Loaded} DOES refresh (observationOwnersReady changed!)
@@ -1112,28 +1079,29 @@ private slots:
         extTrack.durationMs = 200000;
         core->player()->resetQueue({extTrack}, 0, 1);
         session->saveCurrentQueueAs("Extension Saved Queue");
-        QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(muzaiten::jsonqt::fieldArray(client.queueSnapshots(), "saved").size()),
-                                  fixture.savedQueueCount + 1, 5000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(
+            static_cast<int>(muzaiten::native::getArrayOrEmpty(client.queueSnapshots(), "saved").size()),
+            fixture.savedQueueCount + 1, 5000);
         const auto countAfterExtSave = session->coreSnapshotRefreshCount();
 
         // Transition {[], Loading} -> {[], Loaded} MUST refresh because observationOwnersReady() changed false -> true.
         currentTable = emptyLoaded;
         session->serviceRoutingChanged();
-        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterExtSave + 1, 5000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterExtSave + 1, 5000);
 
         // Identical {[], Loaded} -> {[], Loaded} MUST NOT refresh again.
         currentTable = ServiceRoutingTable::build({}, {}, ServiceRoutingTable::ConnectionStorage::Loaded, false);
         session->serviceRoutingChanged();
-        QCoreApplication::processEvents();
-        QCOMPARE(session->coreSnapshotRefreshCount(), countAfterExtSave + 1);
+        NT_WAIT(0);
+        NT_COMPARE(session->coreSnapshotRefreshCount(), countAfterExtSave + 1);
 
         // {[], Loaded, checkingFingerprints=true} -> {[], Loaded, checkingFingerprints=false} transitions readiness too.
         currentTable = ServiceRoutingTable::build({}, {}, ServiceRoutingTable::ConnectionStorage::Loaded, true);
         session->serviceRoutingChanged();
-        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterExtSave + 2, 5000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterExtSave + 2, 5000);
         currentTable = emptyLoaded;
         session->serviceRoutingChanged();
-        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterExtSave + 3, 5000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterExtSave + 3, 5000);
 
         const auto countAfterReadiness = session->coreSnapshotRefreshCount();
 
@@ -1152,77 +1120,73 @@ private slots:
         // First transition from empty -> disabledExt is a real routing change -> refreshes once.
         currentTable = ServiceRoutingTable::build({disabledExt}, {}, ServiceRoutingTable::ConnectionStorage::Loaded, false);
         session->serviceRoutingChanged();
-        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterReadiness + 1, 5000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterReadiness + 1, 5000);
 
         // Identical ServiceRoutingTable copy -> NO refresh!
         currentTable = ServiceRoutingTable::build({disabledExt}, {}, ServiceRoutingTable::ConnectionStorage::Loaded, false);
         session->serviceRoutingChanged();
-        QCoreApplication::processEvents();
-        QCOMPARE(session->coreSnapshotRefreshCount(), countAfterReadiness + 1);
+        NT_WAIT(0);
+        NT_COMPARE(session->coreSnapshotRefreshCount(), countAfterReadiness + 1);
 
         // Enabling the extension -> genuine effective routing change -> refreshes once!
         currentTable = ServiceRoutingTable::build({enabledExt}, {}, ServiceRoutingTable::ConnectionStorage::Loaded, false);
         session->serviceRoutingChanged();
-        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterReadiness + 2, 5000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterReadiness + 2, 5000);
 
         // Restore real routing provider before shutdown.
         session->setServiceRoutingProvider([ext = core->extensionHost()] { return ext->serviceRouting(); });
 
         bool stopped = false;
-        QEventLoop stopLoop;
         auto stopConn = host.stopped.connectScoped([&](bool) {
             stopped = true;
-            stopLoop.quit();
         });
         host.shutdown(std::chrono::milliseconds(5000));
-        if (!stopped) {
-            QTimer::singleShot(6000, &stopLoop, &QEventLoop::quit);
-            stopLoop.exec();
-        }
-        QVERIFY(stopped);
+        (void)nt::waitFor([&] { return stopped; }, 6000);
+        NT_VERIFY(stopped);
     }
 
     // ---- I17 Honest Scale Witness: startup all_stores_ready, cmd_1, FULLSCAN_STEP==0, resources ----
     void honestScaleWitnessStartupReadsAndResources()
     {
-        std::unique_ptr<QTemporaryDir> tempDir;
+        const auto preserveEnv = nt::ScopedEnv::preserve("MUZAITEN_STATE_ROOT");
+        std::unique_ptr<nt::TempDir> tempDir;
         ScaleFixtureInfo fixture;
-        QString err;
+        std::string err;
 
-        const QString externalRoot = qEnvironmentVariable("MUZAITEN_P4_SCALE_FIXTURE_ROOT");
-        const QString cacheState = qEnvironmentVariable("MUZAITEN_P4_SCALE_CACHE_STATE", QStringLiteral("hermetic"));
-        const int requestedTracks = qEnvironmentVariableIntValue("MUZAITEN_P4_SCALE_TRACKS");
+        const std::string externalRoot = envValue("MUZAITEN_P4_SCALE_FIXTURE_ROOT");
+        const std::string cacheState = envValue("MUZAITEN_P4_SCALE_CACHE_STATE", "hermetic");
+        const int requestedTracks = envIntValue("MUZAITEN_P4_SCALE_TRACKS");
 
-        if (qEnvironmentVariableIsSet("MUZAITEN_P4_SCALE_SEED_ONLY")) {
-            QVERIFY2(!externalRoot.isEmpty(), "MUZAITEN_P4_SCALE_FIXTURE_ROOT must be set for seed-only mode");
+        if (envIsSet("MUZAITEN_P4_SCALE_SEED_ONLY")) {
+            NT_VERIFY2(!externalRoot.empty(), "MUZAITEN_P4_SCALE_FIXTURE_ROOT must be set for seed-only mode");
             const int count = requestedTracks > 0 ? requestedTracks : 1000;
-            QVERIFY2(seedScaleFixture(externalRoot, count, fixture, &err), qPrintable(err));
-            std::printf("P4_SCALE_SEEDED:%s:%d\n", qPrintable(fixture.generationText), count);
+            NT_VERIFY2(seedScaleFixture(externalRoot, count, fixture, &err), err);
+            std::printf("P4_SCALE_SEEDED:%s:%d\n", fixture.generationText.c_str(), count);
             std::fflush(stdout);
             return;
         }
 
-        if (!externalRoot.isEmpty()) {
-            QVERIFY2(loadScaleFixtureInfo(externalRoot, fixture, &err), qPrintable(err));
-            if (qEnvironmentVariableIsSet("MUZAITEN_P4_SCALE_WARM_PROJECTION")) {
-                const auto warmGen = GenerationId::parse(fixture.generationText.toStdString());
-                QVERIFY(warmGen.has_value());
+        if (!externalRoot.empty()) {
+            NT_VERIFY2(loadScaleFixtureInfo(externalRoot, fixture, &err), err);
+            if (envIsSet("MUZAITEN_P4_SCALE_WARM_PROJECTION")) {
+                const auto warmGen = GenerationId::parse(fixture.generationText);
+                NT_VERIFY(warmGen.has_value());
                 const auto warmPair = HistoryPath::checked(AppPaths::resolveProfile(), *warmGen);
-                QVERIFY(warmPair.has_value());
-                QVERIFY2(openCloseCoordinator(*warmPair, DomainOpen::ExistingPair, {}, &err), qPrintable(err));
+                NT_VERIFY(warmPair.has_value());
+                NT_VERIFY2(openCloseCoordinator(*warmPair, DomainOpen::ExistingPair, {}, &err), err);
                 return;
             }
         } else {
-            tempDir = std::make_unique<QTemporaryDir>();
-            QVERIFY(tempDir->isValid());
+            tempDir = std::make_unique<nt::TempDir>();
+            NT_VERIFY(tempDir->isValid());
             const int count = requestedTracks > 0 ? requestedTracks : 1000;
-            QVERIFY2(seedScaleFixture(tempDir->path(), count, fixture, &err), qPrintable(err));
+            NT_VERIFY2(seedScaleFixture(tempDir->pathString(), count, fixture, &err), err);
         }
 
-        const auto gen = GenerationId::parse(fixture.generationText.toStdString());
-        QVERIFY(gen.has_value());
+        const auto gen = GenerationId::parse(fixture.generationText);
+        NT_VERIFY(gen.has_value());
         const auto pair = HistoryPath::checked(AppPaths::resolveProfile(), *gen);
-        QVERIFY(pair.has_value());
+        NT_VERIFY(pair.has_value());
 
         const auto resBefore = ProcessResourceProbe::sampleSelf();
 
@@ -1243,46 +1207,35 @@ private slots:
             });
             CoreClient client(host, "p4-scale-bench");
 
-            QString startupErr;
-            QEventLoop startLoop;
+            std::string startupErr;
             auto failConn = host.startupFailed.connectScoped([&](const StartupStorage::Report &r) {
-                startupErr = QString::fromStdString(r.summary());
-                startLoop.quit();
+                startupErr = r.summary();
             });
-            auto readyConn = client.ready.connectScoped([&] { startLoop.quit(); });
 
             const auto tStart = std::chrono::steady_clock::now();
             host.start(StoreGeneration::select(), *gen);
-            if (!client.isReady() && startupErr.isEmpty()) {
-                QTimer::singleShot(30000, &startLoop, &QEventLoop::quit);
-                startLoop.exec();
-            }
+            (void)nt::waitFor([&] { return client.isReady() || !startupErr.empty(); }, 30000);
             const auto tReady = std::chrono::steady_clock::now();
-            QVERIFY2(client.isReady(), qPrintable(startupErr));
+            NT_VERIFY2(client.isReady(), startupErr);
             allStoresReadyMs = std::chrono::duration<double, std::milli>(tReady - tStart).count();
 
             auto postTimedCommand = [&](int volumePercent) -> double {
                 std::optional<CommandReply> reply;
-                QEventLoop cmdLoop;
                 const auto t0 = std::chrono::steady_clock::now();
                 const Async::RequestId reqId = client.post(::CoreCommand{
                     .kind = ::CoreCommand::Kind::SetVolume,
                     .number = volumePercent,
                 });
                 auto conn = client.commandFinished.connectScoped(
-                    [reqId, &reply, &cmdLoop](const CommandReply &r) {
+                    [reqId, &reply](const CommandReply &r) {
                         if (r.request == reqId) {
                             reply = r;
-                            cmdLoop.quit();
                         }
                     });
-                if (!reply.has_value()) {
-                    QTimer::singleShot(10000, &cmdLoop, &QEventLoop::quit);
-                    cmdLoop.exec();
-                }
+                (void)nt::waitFor([&] { return reply.has_value(); }, 10000);
                 const auto t1 = std::chrono::steady_clock::now();
                 conn.disconnect();
-                Q_ASSERT(reply.has_value() && reply->status == Async::Status::Ok);
+                assert(reply.has_value() && reply->status == Async::Status::Ok);
                 return std::chrono::duration<double, std::milli>(t1 - t0).count();
             };
 
@@ -1292,56 +1245,52 @@ private slots:
             // Wait for ExtensionHost startup approval/connection load to settle on runtime thread,
             // then inspect QueueSession::coreSnapshotRefreshCount() and trigger an unchanged serviceRoutingChanged().
             bool settled = false;
-            QEventLoop settleLoop;
+            bool inFlight = false;
             muzaiten::native::AliveGuard settleGuard;
-            QTimer poll;
+            muzaiten::native::NativeTimer poll;
             poll.setInterval(5);
-            connect(&poll, &QTimer::timeout, this, [&] {
+            poll.onTimeout([&] {
+                if (settled || inFlight) return;
+                inFlight = true;
                 client.query(settleGuard.token(), [](AppCore &c) {
-                    const bool storageReady = muzaiten::jsonqt::boolField(
-                        c.extensionHost()->handleIpc("extensions-status", muzaiten::native::Json::object()),
+                    const bool storageReady = muzaiten::native::getBool(
+                        c.extensionHost()->handleIpc("extensions-status", Json::object()),
                         "storage_ready");
-                    return muzaiten::native::Json{
+                    return Json::object({
                         {"storage_ready", storageReady},
-                        {"refresh_count", static_cast<int64_t>(c.queueSession()->coreSnapshotRefreshCount())},
+                        {"refresh_count", static_cast<std::int64_t>(c.queueSession()->coreSnapshotRefreshCount())},
                         {"loaded", c.queueSession()->coreSnapshotsLoaded()},
-                    };
-                }, [&](Async::Result<muzaiten::native::Json> r) {
-                    if (r.ok() && r.value && muzaiten::jsonqt::boolField(*r.value, "storage_ready")) {
+                    });
+                }, [&](Async::Result<Json> r) {
+                    inFlight = false;
+                    if (r.ok() && r.value && muzaiten::native::getBool(*r.value, "storage_ready")) {
                         settled = true;
                         poll.stop();
-                        settleLoop.quit();
                     }
                 });
             });
             poll.start();
-            QTimer::singleShot(5000, &settleLoop, &QEventLoop::quit);
-            settleLoop.exec();
+            (void)nt::waitFor([&] { return settled; }, 5000);
             poll.stop();
-            QVERIFY(settled);
+            NT_VERIFY(settled);
 
             // Trigger unchanged serviceRoutingChanged() and read final startup refresh count.
-            std::optional<muzaiten::native::Json> routingCheck;
-            QEventLoop checkLoop;
+            std::optional<Json> routingCheck;
             muzaiten::native::AliveGuard checkGuard;
             client.query(checkGuard.token(), [](AppCore &c) {
                 c.queueSession()->serviceRoutingChanged();
-                QCoreApplication::processEvents();
-                return muzaiten::native::Json{
-                    {"refresh_count", static_cast<int64_t>(c.queueSession()->coreSnapshotRefreshCount())},
+                NT_WAIT(0);
+                return Json::object({
+                    {"refresh_count", static_cast<std::int64_t>(c.queueSession()->coreSnapshotRefreshCount())},
                     {"loaded", c.queueSession()->coreSnapshotsLoaded()},
-                };
-            }, [&](Async::Result<muzaiten::native::Json> r) {
+                });
+            }, [&](Async::Result<Json> r) {
                 if (r.ok() && r.value) routingCheck.emplace(*r.value);
-                checkLoop.quit();
             });
-            if (!routingCheck.has_value()) {
-                QTimer::singleShot(5000, &checkLoop, &QEventLoop::quit);
-                checkLoop.exec();
-            }
-            QVERIFY(routingCheck.has_value());
-            startupRefreshCount = static_cast<std::uint64_t>(muzaiten::jsonqt::int64Field(*routingCheck, "refresh_count", -1));
-            QCOMPARE(muzaiten::jsonqt::boolField(*routingCheck, "loaded", true), false);
+            (void)nt::waitFor([&] { return routingCheck.has_value(); }, 5000);
+            NT_VERIFY(routingCheck.has_value());
+            startupRefreshCount = static_cast<std::uint64_t>(muzaiten::native::getInt64(*routingCheck, "refresh_count", -1));
+            NT_COMPARE(muzaiten::native::getBool(*routingCheck, "loaded", true), false);
 
             startupSql = SqliteScaleProbe::summary();
             startupStmts = SqliteScaleProbe::statements();
@@ -1349,24 +1298,20 @@ private slots:
             // Verify lazy saved-queue hydration still works on demand after startup probe finishes.
             SqliteScaleProbe::setActive(false);
             client.requestQueueSnapshots();
-            QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(muzaiten::jsonqt::fieldArray(client.queueSnapshots(), "saved").size()),
-                                      fixture.savedQueueCount, 10000);
-            QCOMPARE(static_cast<int>(muzaiten::jsonqt::fieldArray(
-                         muzaiten::jsonqt::fieldArray(client.queueSnapshots(), "saved").at(0), "tracks").size()),
-                     fixture.savedQueueSize);
+            NT_TRY_COMPARE_WITH_TIMEOUT(
+                static_cast<int>(muzaiten::native::getArrayOrEmpty(client.queueSnapshots(), "saved").size()),
+                fixture.savedQueueCount, 10000);
+            const Json savedArr = muzaiten::native::getArrayOrEmpty(client.queueSnapshots(), "saved");
+            NT_COMPARE(static_cast<int>(muzaiten::native::getArrayOrEmpty(savedArr.at(0), "tracks").size()),
+                       fixture.savedQueueSize);
 
             bool stopped = false;
-            QEventLoop stopLoop;
             auto stopConn = host.stopped.connectScoped([&](bool) {
                 stopped = true;
-                stopLoop.quit();
             });
             host.shutdown(std::chrono::milliseconds(10000));
-            if (!stopped) {
-                QTimer::singleShot(11000, &stopLoop, &QEventLoop::quit);
-                stopLoop.exec();
-            }
-            QVERIFY(stopped);
+            (void)nt::waitFor([&] { return stopped; }, 11000);
+            NT_VERIFY(stopped);
         }
 
         // Phase B: Isolated hasUnbackfilledFileSummaries() probe on the scale fixture.
@@ -1386,15 +1331,15 @@ private slots:
         {
             SqliteScaleProbe::Scope probe;
             const auto ro = CoreStore::open(pair->corePath());
-            QVERIFY2(ro.has_value(), ro ? "" : ro.error().detail.c_str());
+            NT_VERIFY2(ro.has_value(), ro ? "" : ro.error().detail);
             const auto inst = ro->installation();
-            QVERIFY(inst.has_value());
+            NT_VERIFY(inst.has_value());
             listenerId = inst->listener;
 
             // Phase B
             SqliteScaleProbe::reset();
             const auto needsBackfill = DomainStoreFixture::hasUnbackfilledFileSummaries(*ro);
-            QVERIFY(needsBackfill.has_value());
+            NT_VERIFY(needsBackfill.has_value());
             hasUnbackfilled = *needsBackfill;
             unbackfilledSql = SqliteScaleProbe::summary();
             unbackfilledStmts = SqliteScaleProbe::statements();
@@ -1404,11 +1349,11 @@ private slots:
             const auto rStart = std::chrono::steady_clock::now();
 
             const auto currentQ = ro->currentQueue();
-            QVERIFY(currentQ.has_value() && currentQ->has_value());
+            NT_VERIFY(currentQ.has_value() && currentQ->has_value());
             currentQueueReadCount = static_cast<int>((*currentQ)->occurrences.size());
 
             const auto ratings = ro->activeRatings(listenerId, fixture.sampleRecordings);
-            QVERIFY(ratings.has_value());
+            NT_VERIFY(ratings.has_value());
             ratingsReadCount = static_cast<int>(ratings->size());
 
             std::vector<FilePlacementHandle> fileHandles;
@@ -1420,10 +1365,10 @@ private slots:
                 fileHandles,
                 [&](std::size_t, int) { ++resolvedRecordingsCount; },
                 [&](std::size_t, ByteView, std::int64_t) {});
-            QVERIFY(ratingsVisited.has_value());
+            NT_VERIFY(ratingsVisited.has_value());
 
-            const auto catSnap = CatalogueSnapshot::open(fixture.catalogueIdxPath.toStdString(), "scale-stamp-1");
-            QVERIFY(catSnap != nullptr);
+            const auto catSnap = CatalogueSnapshot::open(fixture.catalogueIdxPath, "scale-stamp-1");
+            NT_VERIFY(catSnap != nullptr);
             CatalogueDelta delta;
             const auto pinnedDelta = delta.snapshot();
             const int windowSize = std::min<int>(50, static_cast<int>(catSnap->trackCount()));
@@ -1440,84 +1385,78 @@ private slots:
 
         const auto resAfter = ProcessResourceProbe::sampleSelf();
 
-        const QJsonObject report{
-            {QStringLiteral("scale_tracks"), fixture.trackCount},
-            {QStringLiteral("cache_state"), cacheState},
-            {QStringLiteral("all_stores_ready_ms"), allStoresReadyMs},
-            {QStringLiteral("cmd_1_ms"), cmd1Ms},
-            {QStringLiteral("cmd_settled_ms"), cmdSettledMs},
-            {QStringLiteral("targeted_reads_ms"), targetedReadsMs},
-            {QStringLiteral("startup_refresh_core_snapshots_count"), static_cast<qint64>(startupRefreshCount)},
-            {QStringLiteral("has_unbackfilled"), hasUnbackfilled},
-            {QStringLiteral("current_queue_rows"), currentQueueReadCount},
-            {QStringLiteral("ratings_read"), ratingsReadCount},
-            {QStringLiteral("recordings_resolved"), resolvedRecordingsCount},
-            {QStringLiteral("catalogue_window_materialized"), catalogueMaterializedCount},
-            {QStringLiteral("startup_sql"), sqlSummaryToJson(startupSql)},
-            {QStringLiteral("has_unbackfilled_sql"), sqlSummaryToJson(unbackfilledSql)},
-            {QStringLiteral("targeted_reads_sql"), sqlSummaryToJson(readsSql)},
-            {QStringLiteral("resources"), QJsonObject{
-                {QStringLiteral("minor_page_faults_delta"), static_cast<qint64>(resAfter.minorPageFaults - resBefore.minorPageFaults)},
-                {QStringLiteral("major_page_faults_delta"), static_cast<qint64>(resAfter.majorPageFaults - resBefore.majorPageFaults)},
-                {QStringLiteral("pss_bytes"), static_cast<qint64>(resAfter.pssBytes)},
-                {QStringLiteral("uss_bytes"), static_cast<qint64>(resAfter.ussBytes)},
-                {QStringLiteral("shared_clean_bytes"), static_cast<qint64>(resAfter.sharedCleanBytes)},
-                {QStringLiteral("shared_dirty_bytes"), static_cast<qint64>(resAfter.sharedDirtyBytes)},
-                {QStringLiteral("max_rss_bytes"), static_cast<qint64>(resAfter.maxRssBytes)},
-                {QStringLiteral("io_rchar_bytes_delta"), static_cast<qint64>(resAfter.ioRcharBytes >= resBefore.ioRcharBytes ? resAfter.ioRcharBytes - resBefore.ioRcharBytes : 0)},
-                {QStringLiteral("io_read_bytes_delta"), static_cast<qint64>(resAfter.ioReadBytes >= resBefore.ioReadBytes ? resAfter.ioReadBytes - resBefore.ioReadBytes : 0)},
-                {QStringLiteral("open_fd_count"), static_cast<qint64>(resAfter.openFdCount)},
-                {QStringLiteral("unlinked_inode_count"), static_cast<qint64>(resAfter.unlinkedInodeCount)},
-                {QStringLiteral("unlinked_inode_bytes"), static_cast<qint64>(resAfter.unlinkedInodeBytes)},
-            }},
-        };
+        const Json report = Json::object({
+            {"scale_tracks", fixture.trackCount},
+            {"cache_state", cacheState},
+            {"all_stores_ready_ms", allStoresReadyMs},
+            {"cmd_1_ms", cmd1Ms},
+            {"cmd_settled_ms", cmdSettledMs},
+            {"targeted_reads_ms", targetedReadsMs},
+            {"startup_refresh_core_snapshots_count", static_cast<std::int64_t>(startupRefreshCount)},
+            {"has_unbackfilled", hasUnbackfilled},
+            {"current_queue_rows", currentQueueReadCount},
+            {"ratings_read", ratingsReadCount},
+            {"recordings_resolved", resolvedRecordingsCount},
+            {"catalogue_window_materialized", catalogueMaterializedCount},
+            {"startup_sql", sqlSummaryToJson(startupSql)},
+            {"has_unbackfilled_sql", sqlSummaryToJson(unbackfilledSql)},
+            {"targeted_reads_sql", sqlSummaryToJson(readsSql)},
+            {"resources", Json::object({
+                {"minor_page_faults_delta", static_cast<std::int64_t>(resAfter.minorPageFaults - resBefore.minorPageFaults)},
+                {"major_page_faults_delta", static_cast<std::int64_t>(resAfter.majorPageFaults - resBefore.majorPageFaults)},
+                {"pss_bytes", static_cast<std::int64_t>(resAfter.pssBytes)},
+                {"uss_bytes", static_cast<std::int64_t>(resAfter.ussBytes)},
+                {"shared_clean_bytes", static_cast<std::int64_t>(resAfter.sharedCleanBytes)},
+                {"shared_dirty_bytes", static_cast<std::int64_t>(resAfter.sharedDirtyBytes)},
+                {"max_rss_bytes", static_cast<std::int64_t>(resAfter.maxRssBytes)},
+                {"io_rchar_bytes_delta", static_cast<std::int64_t>(resAfter.ioRcharBytes >= resBefore.ioRcharBytes ? resAfter.ioRcharBytes - resBefore.ioRcharBytes : 0)},
+                {"io_read_bytes_delta", static_cast<std::int64_t>(resAfter.ioReadBytes >= resBefore.ioReadBytes ? resAfter.ioReadBytes - resBefore.ioReadBytes : 0)},
+                {"open_fd_count", static_cast<std::int64_t>(resAfter.openFdCount)},
+                {"unlinked_inode_count", static_cast<std::int64_t>(resAfter.unlinkedInodeCount)},
+                {"unlinked_inode_bytes", static_cast<std::int64_t>(resAfter.unlinkedInodeBytes)},
+            })},
+        });
 
-        const QByteArray jsonBytes = QJsonDocument(report).toJson(QJsonDocument::Compact);
-        std::printf("P4_SCALE_JSON:%s\n", jsonBytes.constData());
+        const std::string jsonBytes = report.dump();
+        std::printf("P4_SCALE_JSON:%s\n", jsonBytes.c_str());
         std::fflush(stdout);
 
-        const QString jsonOutPath = qEnvironmentVariable("MUZAITEN_P4_SCALE_JSON_OUT");
-        if (!jsonOutPath.isEmpty()) {
-            QFile outFile(jsonOutPath);
-            if (outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                outFile.write(jsonBytes);
-                outFile.write("\n");
-            }
+        const std::string jsonOutPath = envValue("MUZAITEN_P4_SCALE_JSON_OUT");
+        if (!jsonOutPath.empty()) {
+            (void)nt::writeFile(jsonOutPath, jsonBytes + "\n");
         }
 
         // Core I17 assertions
-        QCOMPARE(hasUnbackfilled, false);
-        QCOMPARE(startupRefreshCount, std::uint64_t{0});
-        QCOMPARE(currentQueueReadCount, fixture.currentQueueSize);
-        QCOMPARE(ratingsReadCount, static_cast<int>(fixture.sampleRecordings.size()));
-        QCOMPARE(resolvedRecordingsCount, static_cast<int>(fixture.sampleRecordings.size()));
-        QCOMPARE(catalogueMaterializedCount, 50);
+        NT_COMPARE(hasUnbackfilled, false);
+        NT_COMPARE(startupRefreshCount, std::uint64_t{0});
+        NT_COMPARE(currentQueueReadCount, fixture.currentQueueSize);
+        NT_COMPARE(ratingsReadCount, static_cast<int>(fixture.sampleRecordings.size()));
+        NT_COMPARE(resolvedRecordingsCount, static_cast<int>(fixture.sampleRecordings.size()));
+        NT_COMPARE(catalogueMaterializedCount, 50);
 
-        QVERIFY2(unbackfilledSql.nonAllowlistedFullscanSteps == 0,
-                 qPrintable(formatNonAllowlistedFullscans(unbackfilledStmts)));
-        QCOMPARE(unbackfilledSql.totalFullscanSteps, std::uint64_t{0});
+        NT_VERIFY2(unbackfilledSql.nonAllowlistedFullscanSteps == 0,
+                   formatNonAllowlistedFullscans(unbackfilledStmts));
+        NT_COMPARE(unbackfilledSql.totalFullscanSteps, std::uint64_t{0});
 
-        QVERIFY2(startupSql.nonAllowlistedFullscanSteps == 0,
-                 qPrintable(QStringLiteral("Startup non-allowlisted fullscans:\n")
-                            + formatNonAllowlistedFullscans(startupStmts)));
-        QVERIFY2(readsSql.nonAllowlistedFullscanSteps == 0,
-                 qPrintable(QStringLiteral("Targeted reads non-allowlisted fullscans:\n")
-                            + formatNonAllowlistedFullscans(readsStmts)));
+        NT_VERIFY2(startupSql.nonAllowlistedFullscanSteps == 0,
+                   "Startup non-allowlisted fullscans:\n" + formatNonAllowlistedFullscans(startupStmts));
+        NT_VERIFY2(readsSql.nonAllowlistedFullscanSteps == 0,
+                   "Targeted reads non-allowlisted fullscans:\n" + formatNonAllowlistedFullscans(readsStmts));
 
         // I17 budget: all_stores_ready <= 150 ms for healthy local stores with valid projections
         // (cold cache is reported separately per I17).
-        if (cacheState != QStringLiteral("cold")) {
-            QVERIFY2(allStoresReadyMs <= 150.0,
-                     qPrintable(QStringLiteral("all_stores_ready_ms=%1 exceeded 150 ms budget (tracks=%2, state=%3)")
-                                    .arg(allStoresReadyMs, 0, 'f', 2)
-                                    .arg(fixture.trackCount)
-                                    .arg(cacheState)));
-            QVERIFY2(cmd1Ms < 25.0,
-                     qPrintable(QStringLiteral("cmd_1_ms=%1 exceeded 25 ms post-ready admission ceiling")
-                                    .arg(cmd1Ms, 0, 'f', 2)));
+        if (cacheState != "cold") {
+            char msgBuf[192];
+            std::snprintf(msgBuf, sizeof(msgBuf),
+                          "all_stores_ready_ms=%.2f exceeded 150 ms budget (tracks=%d, state=%s)",
+                          allStoresReadyMs, fixture.trackCount, cacheState.c_str());
+            NT_VERIFY2(allStoresReadyMs <= 150.0, msgBuf);
+            std::snprintf(msgBuf, sizeof(msgBuf),
+                          "cmd_1_ms=%.2f exceeded 25 ms post-ready admission ceiling",
+                          cmd1Ms);
+            NT_VERIFY2(cmd1Ms < 25.0, msgBuf);
         }
     }
 };
 
-QTEST_MAIN(P4ScaleWitnessTest)
-#include "test_p4_scale_witness.moc"
+NT_MAIN(P4ScaleWitnessTest)

@@ -1798,16 +1798,12 @@ endif()
 if(BUILD_TESTING)
     set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
     include(cmake/TestLibraries.cmake)
-    add_executable(test_local_file_errors tests/test_local_file_errors.cpp)
-    set_target_properties(test_local_file_errors PROPERTIES AUTOMOC ON)
-    target_include_directories(test_local_file_errors PRIVATE src)
-    target_link_libraries(test_local_file_errors PRIVATE testlib::runtime Qt6::Core Qt6::Test)
-    target_compile_features(test_local_file_errors PRIVATE cxx_std_26)
-    target_compile_options(test_local_file_errors PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
-    )
-    add_test(NAME test_local_file_errors COMMAND test_local_file_errors)
     add_subdirectory(tests)
+    muzaiten_add_native_test(
+        TARGET test_local_file_errors
+        SOURCES tests/test_local_file_errors.cpp
+        LIBS testlib::runtime
+    )
     add_subdirectory(tests/musicdata)
     add_subdirectory(tests/domain)
     add_subdirectory(tests/bridge)

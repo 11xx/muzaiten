@@ -1,8 +1,7 @@
 #pragma once
 
-#include <QtTypes>
-
 #include <atomic>
+#include <cstdint>
 #include <functional>
 
 namespace muzaiten::p4 {
@@ -11,37 +10,37 @@ namespace muzaiten::p4 {
 // Eliminates real-time sleeps for deadlines, pause thresholds, and dedup windows.
 class ManualClock final {
 public:
-    explicit ManualClock(qint64 initialMonotonicMs = 1000, qint64 initialWallMs = 1700000000000LL)
+    explicit ManualClock(std::int64_t initialMonotonicMs = 1000, std::int64_t initialWallMs = 1700000000000LL)
         : m_monotonicMs(initialMonotonicMs)
         , m_wallMs(initialWallMs)
     {
     }
 
-    qint64 nowMs() const noexcept { return m_monotonicMs.load(std::memory_order_acquire); }
-    qint64 wallMs() const noexcept { return m_wallMs.load(std::memory_order_acquire); }
+    std::int64_t nowMs() const noexcept { return m_monotonicMs.load(std::memory_order_acquire); }
+    std::int64_t wallMs() const noexcept { return m_wallMs.load(std::memory_order_acquire); }
 
-    void setNowMs(qint64 ms) noexcept { m_monotonicMs.store(ms, std::memory_order_release); }
-    void setWallMs(qint64 ms) noexcept { m_wallMs.store(ms, std::memory_order_release); }
+    void setNowMs(std::int64_t ms) noexcept { m_monotonicMs.store(ms, std::memory_order_release); }
+    void setWallMs(std::int64_t ms) noexcept { m_wallMs.store(ms, std::memory_order_release); }
 
-    void advanceMs(qint64 deltaMs) noexcept
+    void advanceMs(std::int64_t deltaMs) noexcept
     {
         m_monotonicMs.fetch_add(deltaMs, std::memory_order_acq_rel);
         m_wallMs.fetch_add(deltaMs, std::memory_order_acq_rel);
     }
 
-    std::function<qint64()> monotonicProvider() const
+    std::function<std::int64_t()> monotonicProvider() const
     {
         return [this] { return nowMs(); };
     }
 
-    std::function<qint64()> wallProvider() const
+    std::function<std::int64_t()> wallProvider() const
     {
         return [this] { return wallMs(); };
     }
 
 private:
-    std::atomic<qint64> m_monotonicMs{0};
-    std::atomic<qint64> m_wallMs{0};
+    std::atomic<std::int64_t> m_monotonicMs{0};
+    std::atomic<std::int64_t> m_wallMs{0};
 };
 
 } // namespace muzaiten::p4

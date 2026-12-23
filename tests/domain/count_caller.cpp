@@ -1,13 +1,18 @@
 #include "count_caller.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
+#include "native/Json.h"
 
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
 
 using namespace muzaiten::domain;
+using muzaiten::native::Json;
 
 namespace {
 
@@ -18,119 +23,124 @@ T result(CoreResult<T> answer)
     return std::move(*answer);
 }
 
-QString q(std::string_view text)
+Json ids(const std::vector<std::string> &values)
 {
-    return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size()));
+    return muzaiten::native::toJsonStringArray(values);
 }
 
-QJsonArray ids(const std::vector<std::string> &values)
-{
-    QJsonArray array;
-    for (const auto &value : values) array.append(q(value));
-    return array;
-}
-
-QJsonObject binding(const RecordingBinding &entry)
+Json binding(const RecordingBinding &entry)
 {
     constexpr const char *states[]{"unbound", "bound", "ambiguous"};
-    return {{"state", states[static_cast<int>(entry.state)]},
-        {"recording", entry.recording ? QJsonValue(q(*entry.recording)) : QJsonValue()},
-        {"targets", ids(entry.targets)}};
+    return Json::object({
+        {"state", states[static_cast<int>(entry.state)]},
+        {"recording", entry.recording ? Json(*entry.recording) : Json(nullptr)},
+        {"targets", ids(entry.targets)},
+    });
 }
 
-QJsonObject output(const ListenBinding &view)
+Json output(const ListenBinding &view)
 {
     constexpr const char *basis[]{"witness", "link"};
     constexpr const char *reason[]{"no-claim", "witness-withheld", "witness-rejected", "conflicted-link"};
-    auto entry = binding(view.entry);
-    entry.insert("basis", view.basis ? QJsonValue(basis[static_cast<int>(*view.basis)]) : QJsonValue());
-    entry.insert("reason", view.reason ? QJsonValue(reason[static_cast<int>(*view.reason)]) : QJsonValue());
-    auto component = binding(view.component);
-    component.insert("members", ids(view.members));
-    return {{"entry", entry}, {"component", component}};
+    Json entry = binding(view.entry);
+    entry["basis"] = view.basis ? Json(basis[static_cast<int>(*view.basis)]) : Json(nullptr);
+    entry["reason"] = view.reason ? Json(reason[static_cast<int>(*view.reason)]) : Json(nullptr);
+    Json component = binding(view.component);
+    component["members"] = ids(view.members);
+    return Json::object({{"entry", std::move(entry)}, {"component", std::move(component)}});
 }
 
-QJsonObject buckets(const RecordingBuckets &bucket)
+Json buckets(const RecordingBuckets &bucket)
 {
-    return {{"counted", qint64(bucket.counted)}, {"merged", qint64(bucket.merged)},
-        {"ambiguous_binding", qint64(bucket.ambiguousBinding)}, {"unqualified", qint64(bucket.unqualified)},
-        {"unknown_qualification", qint64(bucket.unknownQualification)}};
+    return Json::object({
+        {"counted", static_cast<std::int64_t>(bucket.counted)},
+        {"merged", static_cast<std::int64_t>(bucket.merged)},
+        {"ambiguous_binding", static_cast<std::int64_t>(bucket.ambiguousBinding)},
+        {"unqualified", static_cast<std::int64_t>(bucket.unqualified)},
+        {"unknown_qualification", static_cast<std::int64_t>(bucket.unknownQualification)},
+    });
 }
 
-QJsonObject output(const ListenCount &view)
+Json output(const ListenCount &view)
 {
-    auto values = buckets(view.buckets);
-    values.insert("out_of_scope", qint64(view.buckets.outOfScope));
-    values.insert("exclusion_conflict", qint64(view.buckets.exclusionConflict));
-    values.insert("excluded", qint64(view.buckets.excluded));
-    values.insert("bound_elsewhere", qint64(view.buckets.boundElsewhere));
-    values.insert("unbound", qint64(view.buckets.unbound));
-    QJsonObject rules;
-    for (const auto &[rule, size] : view.mergedByRule) rules.insert(q(rule), qint64(size));
-    QJsonArray inert;
+    Json values = buckets(view.buckets);
+    values["out_of_scope"] = static_cast<std::int64_t>(view.buckets.outOfScope);
+    values["exclusion_conflict"] = static_cast<std::int64_t>(view.buckets.exclusionConflict);
+    values["excluded"] = static_cast<std::int64_t>(view.buckets.excluded);
+    values["bound_elsewhere"] = static_cast<std::int64_t>(view.buckets.boundElsewhere);
+    values["unbound"] = static_cast<std::int64_t>(view.buckets.unbound);
+    Json rules = Json::object();
+    for (const auto &[rule, size] : view.mergedByRule) {
+        rules[rule] = static_cast<std::int64_t>(size);
+    }
+    Json inert = Json::array();
     constexpr const char *reasons[]{"negative", "conflicted", "unknown-scope", "cross-listener", "contradicted"};
     for (const auto &[key, reason] : view.inertLinks) {
-        inert.append(QJsonObject{{"key", QJsonArray{q(key.from), q(key.relation), q(std::get<EntityTarget>(key.to).id)}},
-            {"reason", reasons[static_cast<int>(reason)]}});
+        inert.push_back(Json::object({
+            {"key", Json::array({key.from, key.relation, std::get<EntityTarget>(key.to).id})},
+            {"reason", reasons[static_cast<int>(reason)]},
+        }));
     }
-    return {{"universe", qint64(view.universe)}, {"buckets", values}, {"merged_by_rule", rules},
-        {"candidate_edges", qint64(view.candidateEdges)}, {"candidate_components", qint64(view.candidateComponents)},
-        {"inert_links", inert}, {"ignored_histories", ids(view.ignoredHistories)}};
+    return Json::object({
+        {"universe", static_cast<std::int64_t>(view.universe)},
+        {"buckets", std::move(values)},
+        {"merged_by_rule", std::move(rules)},
+        {"candidate_edges", static_cast<std::int64_t>(view.candidateEdges)},
+        {"candidate_components", static_cast<std::int64_t>(view.candidateComponents)},
+        {"inert_links", std::move(inert)},
+        {"ignored_histories", ids(view.ignoredHistories)},
+    });
 }
 
-QJsonObject output(const RecordingCounts &view)
+Json output(const RecordingCounts &view)
 {
-    QJsonArray recordings;
+    Json recordings = Json::array();
     for (const auto &row : view.recordings) {
-        auto values = buckets(row.buckets);
-        values.insert("recording", q(row.recording));
-        recordings.append(values);
+        Json values = buckets(row.buckets);
+        values["recording"] = row.recording;
+        recordings.push_back(std::move(values));
     }
-    return {{"universe", qint64(view.universe)}, {"recordings", recordings}};
+    return Json::object({
+        {"universe", static_cast<std::int64_t>(view.universe)},
+        {"recordings", std::move(recordings)},
+    });
 }
 
-std::vector<std::string> strings(const QJsonArray &rows)
-{
-    std::vector<std::string> result;
-    for (const auto &value : rows) result.push_back(value.toString().toStdString());
-    return result;
-}
-
-QJsonObject execute(const PairedRead &pair, const QJsonObject &query, const std::function<bool()> &stop)
+Json execute(const PairedRead &pair, const Json &query, const std::function<bool()> &stop)
 {
     AssertionTrust trust;
-    const auto inputTrust = query.value("trust").toObject();
-    const auto origins = strings(inputTrust.value("origins").toArray());
-    if (inputTrust.value("all").toBool()) trust.scope = AssertionTrust::Scope::All;
+    const Json inputTrust = muzaiten::native::getObjectOrEmpty(query, "trust");
+    const auto origins = muzaiten::native::getStringList(inputTrust, "origins");
+    if (muzaiten::native::getBool(inputTrust, "all")) trust.scope = AssertionTrust::Scope::All;
     if (inputTrust.contains("origins")) trust = {AssertionTrust::Scope::Selected, origins};
-    const auto name = query.value("view").toString();
+    const std::string name = muzaiten::native::getString(query, "view");
     if (name == "binding")
-        return output(result(pair.binding(query.value("listen").toString().toStdString(), {trust, stop})));
+        return output(result(pair.binding(muzaiten::native::getString(query, "listen"), {trust, stop})));
 
-    const auto listener = query.value("listener").toString().toStdString();
-    const auto histories = strings(query.value("histories").toArray());
-    const auto policy = query.value("policy").toString().toStdString();
+    const std::string listener = muzaiten::native::getString(query, "listener");
+    const auto histories = muzaiten::native::getStringList(query, "histories");
+    const std::string policy = muzaiten::native::getString(query, "policy");
     CountSelection selection{listener, std::nullopt, policy, trust};
-    if (query.value("histories").isArray()) selection.histories = histories;
+    if (muzaiten::native::getArray(query, "histories") != nullptr) selection.histories = histories;
     if (name == "count")
-        return output(result(pair.count(selection, query.value("recording").toString().toStdString(), stop)));
+        return output(result(pair.count(selection, muzaiten::native::getString(query, "recording"), stop)));
     if (name == "recording-counts")
         return output(result(pair.recordingCounts(selection, stop)));
     throw std::runtime_error("Invalid count caller view");
 }
 
-}
+} // namespace
 
 void countViews(const PairedRead &pair, const std::function<bool()> &stop)
 {
     for (std::string line; std::getline(std::cin, line);) {
-        const auto request = QJsonDocument::fromJson(QByteArray::fromStdString(line));
-        if (!request.isObject()) throw std::runtime_error("Count caller expects a JSON object");
+        const auto request = muzaiten::native::parseJsonObject(line);
+        if (!request.has_value()) throw std::runtime_error("Count caller expects a JSON object");
         const auto start = std::chrono::steady_clock::now();
-        const auto answer = execute(pair, request.object(), stop);
-        if (qEnvironmentVariableIsSet("MZT_COUNT_COST"))
+        const auto answer = execute(pair, *request, stop);
+        if (std::getenv("MZT_COUNT_COST") != nullptr)
             std::cerr << "view-us " << std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - start).count() << '\n';
-        std::cout << QJsonDocument(answer).toJson(QJsonDocument::Compact).constData() << '\n';
+        std::cout << answer.dump() << '\n';
     }
 }

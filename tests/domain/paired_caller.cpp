@@ -3,17 +3,14 @@
 #include "domain/SourceIndex.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
+#include "native/EventLoop.h"
 
-#include <QThread>
-#include <QElapsedTimer>
-#include <QCoreApplication>
-#include <QEventLoop>
-#include <QFile>
-#include <QTimer>
 #include <sqlite3.h>
 
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <semaphore>
 #include <poll.h>
@@ -41,11 +38,15 @@ void require(bool ok, const char *message)
 template<class T>
 T await(auto start)
 {
-    QEventLoop loop;
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
     std::optional<T> value;
-    start([&](T reply) { value.emplace(std::move(reply)); loop.quit(); });
-    QTimer::singleShot(8000, &loop, &QEventLoop::quit);
-    if (!value) loop.exec();
+    start([&](T reply) { value.emplace(std::move(reply)); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8000);
+    while (!value && std::chrono::steady_clock::now() < deadline) {
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        loop.runOnce(static_cast<int>(std::max<long long>(1, std::min<long long>(rem, 50))));
+    }
     require(value.has_value(), "Expected coordinator reply");
     return std::move(*value);
 }
@@ -205,7 +206,8 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
         return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
     };
 
-    QTimer timer;
+    auto &mainLoop = muzaiten::native::EventLoop::requireCurrent();
+    muzaiten::native::NativeTimer timer;
     timer.setInterval(1);
     bool submitted = false, pinReleased = false, escaped = false;
     unsigned committed = 0;
@@ -226,7 +228,7 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
                 << micros(std::chrono::steady_clock::now() - submittedAt) << std::endl;
         }
     };
-    QObject::connect(&timer, &QTimer::timeout, [&] {
+    timer.onTimeout([&] {
         if (!submitted && atSecondPin) {
             submitted = true;
             submittedAt = std::chrono::steady_clock::now();
@@ -250,7 +252,7 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
     constexpr int maxQueuedReads = 16;
     const auto cut = take(await<CoreResult<PairedCut>>([&](auto done) {
         take(owner.readPair({}, [&](const PairedRead &pair, const auto &stop) -> CoreResult<void> {
-            QMetaObject::invokeMethod(QCoreApplication::instance(), [&] {
+            mainLoop.post([&] {
                 for (int i = 0; i < maxQueuedReads; ++i) {
                     auto req = owner.readPair({},
                         [&, i](const PairedRead &queuedPair, const auto &) -> CoreResult<void> {
@@ -270,7 +272,7 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
                 const auto overflow = owner.readPair({}, {}, {});
                 require(!overflow && overflow.error().code == CoreErrorCode::Busy,
                     "Concurrent full scan beyond pending limit should be bounded");
-            }, Qt::QueuedConnection);
+            });
             const auto listener = take(pair.history.installation()).listener;
             const CountSelection selection{listener, std::nullopt, "none", {}};
             const auto initial = pair.count(selection, oldRecording, stop);
@@ -287,11 +289,10 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
         }, std::move(done)));
     }));
     await<bool>([&](auto done) {
-        auto *wait = new QTimer(QCoreApplication::instance());
-        QObject::connect(wait, &QTimer::timeout, [&, wait, done] {
+        auto wait = std::make_shared<muzaiten::native::NativeTimer>();
+        wait->onTimeout([&, wait, done] {
             if (queuedCompleted < maxQueuedReads) return;
             wait->stop();
-            wait->deleteLater();
             done(true);
         });
         wait->start(1);
@@ -309,16 +310,15 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
 void cancelCross(DomainCoordinator &owner, std::string mode, MixedObservation body)
 {
     auto requester = std::make_unique<muzaiten::native::AliveGuard>();
+    muzaiten::native::NativeTimer timer;
     const auto result = await<bool>([&](auto done) {
         auto request = take(owner.submit(requester->token(), CrossStoreCommand{"observation", std::move(body)}, [&, done](auto reply) {
             if (mode == "early") done(!reply && reply.error().code == CoreErrorCode::Cancelled);
             else done(reply.has_value() && !reply->quarantine);
         }));
-        auto *timer = new QTimer(QCoreApplication::instance());
-        QObject::connect(timer, &QTimer::timeout, [&, timer, request, done] {
+        timer.onTimeout([&, request, done] {
             if (!atIntent) return;
-            timer->stop();
-            timer->deleteLater();
+            timer.stop();
             request.cancel();
             if (mode == "lost") {
                 requester.reset();
@@ -326,7 +326,7 @@ void cancelCross(DomainCoordinator &owner, std::string mode, MixedObservation bo
             }
             continueIntent.release();
         });
-        timer->start(1);
+        timer.start(1);
     });
     require(result, "Cancellation crossed the durable-intent boundary incorrectly");
 }
@@ -334,13 +334,14 @@ void cancelCross(DomainCoordinator &owner, std::string mode, MixedObservation bo
 void countOverlap(DomainCoordinator &owner, const std::string &id, std::string_view recording,
     std::string_view listener, MixedObservation body)
 {
+    auto &mainLoop = muzaiten::native::EventLoop::requireCurrent();
     const CountSelection selection{listener, std::nullopt, "none", {}};
     auto written = std::make_shared<std::binary_semaphore>(0);
     auto accepted = std::make_shared<std::optional<CoreResult<CrossStoreOutcome>>>();
     std::uint64_t first = 0, pinned = 0, latest = 0;
     const auto old = read(owner, [&](const PairedRead &pair, const auto &stop) -> CoreResult<void> {
         first = take(pair.count(selection, recording, stop)).buckets.counted;
-        QMetaObject::invokeMethod(QCoreApplication::instance(), [&owner, id, body = std::move(body), written, accepted]() mutable {
+        mainLoop.post([&owner, id, body = std::move(body), written, accepted]() mutable {
             auto submitted = owner.submit({}, CrossStoreCommand{id, std::move(body)}, [written, accepted](auto result) {
                 *accepted = std::move(result);
                 written->release();
@@ -349,7 +350,7 @@ void countOverlap(DomainCoordinator &owner, const std::string &id, std::string_v
                 *accepted = std::unexpected(submitted.error());
                 written->release();
             }
-        }, Qt::QueuedConnection);
+        });
         if (!written->try_acquire_for(5s))
             return std::unexpected(CoreError{CoreErrorCode::Cancelled, "Timed out waiting for mixed override"});
         pinned = take(pair.count(selection, recording, stop)).buckets.counted;
@@ -370,10 +371,10 @@ void cancelDerived(DomainCoordinator &owner, std::string listen, std::string rec
     const auto outcome = submit<NativeListenOutcome>(owner, ListenCommand{listen, recording, at, {}, {}});
     require(!outcome.replayed, "Derived cancellation requires a new native listen");
     pauseDerived = true;
-    QTimer timer;
+    muzaiten::native::NativeTimer timer;
     const auto cancelled = await<CoreResult<PairedCut>>([&](auto done) {
         const auto request = take(owner.readPair({}, {}, std::move(done)));
-        QObject::connect(&timer, &QTimer::timeout, [&, request] {
+        timer.onTimeout([&, request] {
             if (!atDerived) return;
             timer.stop();
             request.cancel();
@@ -401,7 +402,7 @@ void closeWhileScanning(DomainCoordinator &owner)
 {
     std::atomic_bool entered = false;
     bool sawCancellation = false;
-    QTimer timer;
+    muzaiten::native::NativeTimer timer;
     await<bool>([&](auto done) {
         take(owner.readPair({}, [&](const PairedRead &, const auto &stop) -> CoreResult<void> {
             entered = true;
@@ -409,7 +410,7 @@ void closeWhileScanning(DomainCoordinator &owner)
             sawCancellation = true;
             return {};
         }, {}));
-        QObject::connect(&timer, &QTimer::timeout, [&, done] {
+        timer.onTimeout([&, done] {
             if (!entered) return;
             timer.stop();
             owner.close([done] { done(true); });
@@ -469,9 +470,9 @@ void blockedWitness(DomainCoordinator &owner, const HistoryPath &path, const std
     const std::filesystem::path witness(file.native() + ".accepted");
     const auto saved = witness.native() + ".saved";
     const auto witnessBytes = [&] {
-        QFile input(QFile::decodeName(witness.c_str()));
-        require(input.open(QIODevice::ReadOnly), "Could not read the synthetic witness");
-        return input.readAll();
+        std::ifstream input(witness, std::ios::binary);
+        require(input.good(), "Could not read the synthetic witness");
+        return std::string(std::istreambuf_iterator<char>(input), {});
     };
     const auto prior = witnessBytes();
     std::filesystem::rename(witness, saved);
@@ -523,12 +524,12 @@ void blockedWitness(DomainCoordinator &owner, const HistoryPath &path, const std
 int run(int argc, char **argv)
 {
     require(argc >= 4, "Expected profile, generation and operation");
-    qputenv("MUZAITEN_STATE_ROOT", argv[1]);
+    ::setenv("MUZAITEN_STATE_ROOT", argv[1], 1);
     const auto generation = take(GenerationId::parse(argv[2]));
     const auto path = take(HistoryPath::checked(AppPaths::resolveProfile(), generation));
     const std::string_view op(argv[3]);
-    countCost = qEnvironmentVariableIsSet("MZT_COUNT_COST");
-    fault = qEnvironmentVariable("MZT_PAIR_FAULT").toStdString();
+    countCost = std::getenv("MZT_COUNT_COST") != nullptr;
+    if (const char *f = std::getenv("MZT_PAIR_FAULT")) fault = f;
     refusePropagation = op == "transient";
     if (op == "early-cancel") pauseIntent = "early";
     if (op == "late-cancel" || op == "lost-interest") pauseIntent = "late";
@@ -555,9 +556,9 @@ int run(int argc, char **argv)
         std::optional<CoreResult<PortableImportOutcome>> outcome;
         auto pending = take(owner->submit({}, ImportPortable{argv[4], {}},
             [&](auto result) { outcome = std::move(result); }));
-        QTimer resume;
+        muzaiten::native::NativeTimer resume;
         resume.setInterval(2);
-        QObject::connect(&resume, &QTimer::timeout, [&] {
+        resume.onTimeout([&] {
             if (!atPortableStage) return;
             resume.stop();
             try {
@@ -572,11 +573,10 @@ int run(int argc, char **argv)
             continuePortableStage.release();
         });
         resume.start();
-        QElapsedTimer deadline;
-        deadline.start();
-        while (!outcome && deadline.elapsed() < 7000) {
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
-            QThread::msleep(1);
+        auto &loop = muzaiten::native::EventLoop::requireCurrent();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(7000);
+        while (!outcome && std::chrono::steady_clock::now() < deadline) {
+            loop.runOnce(10);
         }
         if (resume.isActive()) {
             pending.cancel();
@@ -721,7 +721,8 @@ int run(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    QCoreApplication app(argc, argv);
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     int result = 1;
     try {
         result = run(argc, argv);

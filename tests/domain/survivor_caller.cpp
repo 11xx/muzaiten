@@ -8,15 +8,12 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
+#include "native/EventLoop.h"
+#include "native/Json.h"
 
-#include <QByteArray>
-#include <QCoreApplication>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QTimer>
-
+#include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sqlite3.h>
@@ -28,6 +25,7 @@
 
 using namespace muzaiten::domain;
 using namespace muzaiten::musicdata;
+using muzaiten::native::Json;
 using enum RecordKind;
 
 namespace {
@@ -55,14 +53,17 @@ T take(CoreResult<T> value)
 template<class T, class Start>
 CoreResult<T> await(Start start)
 {
-    QEventLoop loop;
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
     std::optional<CoreResult<T>> result;
     start([&](CoreResult<T> value) {
         result.emplace(std::move(value));
-        loop.quit();
     });
-    QTimer::singleShot(120'000, &loop, &QEventLoop::quit);
-    if (!result) loop.exec();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(120'000);
+    while (!result && std::chrono::steady_clock::now() < deadline) {
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        loop.runOnce(static_cast<int>(std::max<long long>(1, std::min<long long>(rem, 50))));
+    }
     require(result.has_value(), "Survivor caller timed out");
     return std::move(*result);
 }
@@ -152,16 +153,31 @@ ListenCommand makeListen(std::uint64_t utc, std::string id = {}, std::string occ
 
 std::string hexDigest(const Digest &digest)
 {
-    return QByteArray(reinterpret_cast<const char *>(digest.data()),
-        static_cast<qsizetype>(digest.size())).toHex().toStdString();
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(digest.size() * 2);
+    for (const auto byte : digest) {
+        out.push_back(kHex[(byte >> 4) & 0x0Fu]);
+        out.push_back(kHex[byte & 0x0Fu]);
+    }
+    return out;
 }
 
 Digest parseDigest(std::string_view hex)
 {
-    const auto raw = QByteArray::fromHex(QByteArray::fromRawData(hex.data(), static_cast<qsizetype>(hex.size())));
-    require(raw.size() == 32 && raw.toHex().toStdString() == hex, "Invalid SHA-256 digest hex");
-    Digest out {};
-    std::ranges::copy(raw, out.begin());
+    require(hex.size() == 64, "Invalid SHA-256 digest hex");
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        return -1;
+    };
+    Digest out{};
+    for (std::size_t i = 0; i < 32; ++i) {
+        const int hi = nibble(hex[i * 2]);
+        const int lo = nibble(hex[i * 2 + 1]);
+        require(hi >= 0 && lo >= 0, "Invalid SHA-256 digest hex");
+        out[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    }
     return out;
 }
 
@@ -188,35 +204,37 @@ const char *errorName(CoreErrorCode code)
     return "unknown";
 }
 
-QJsonObject manifestJson(const CheckpointManifest &m)
+Json manifestJson(const CheckpointManifest &m)
 {
-    QJsonArray segments;
+    Json segments = Json::array();
     for (const auto &seg : m.segments) {
-        segments.append(QJsonObject{{"generation", QString::fromStdString(seg.generation)},
-            {"sha256", QString::fromStdString(hexDigest(seg.digest))}});
+        segments.push_back(Json::object({
+            {"generation", seg.generation},
+            {"sha256", hexDigest(seg.digest)},
+        }));
     }
-    return QJsonObject{
-        {"installation", QString::fromStdString(m.lineage.installation)},
-        {"core_origin", QString::fromStdString(m.lineage.coreOrigin)},
-        {"history_origin", QString::fromStdString(m.lineage.historyOrigin)},
-        {"local_listener", m.localListener.empty() ? QJsonValue(QJsonValue::Null)
-            : QJsonValue(QString::fromStdString(m.localListener))},
-        {"core_frontier", QString::number(m.cut.coreFrontier)},
-        {"history_frontier", QString::number(m.cut.historyFrontier)},
-        {"pair_frontier", QString::number(m.cut.applied)},
-        {"segments", segments},
-        {"tip", segments.last()},
-    };
+    Json tip = segments.back();
+    return Json::object({
+        {"installation", m.lineage.installation},
+        {"core_origin", m.lineage.coreOrigin},
+        {"history_origin", m.lineage.historyOrigin},
+        {"local_listener", m.localListener.empty() ? Json(nullptr) : Json(m.localListener)},
+        {"core_frontier", std::to_string(m.cut.coreFrontier)},
+        {"history_frontier", std::to_string(m.cut.historyFrontier)},
+        {"pair_frontier", std::to_string(m.cut.applied)},
+        {"segments", std::move(segments)},
+        {"tip", std::move(tip)},
+    });
 }
 
-void printJson(const QJsonObject &obj)
+void printJson(const Json &obj)
 {
-    std::cout << QJsonDocument(obj).toJson(QJsonDocument::Compact).constData() << '\n';
+    std::cout << obj.dump() << '\n';
 }
 
 muzaiten::test::ProcessCoordinator openPair(const char *rootPath, const char *genText, DomainOpen mode)
 {
-    qputenv("MUZAITEN_STATE_ROOT", rootPath);
+    ::setenv("MUZAITEN_STATE_ROOT", rootPath, 1);
     const auto path = take(HistoryPath::checked(AppPaths::resolveProfile(), take(GenerationId::parse(genText))));
     muzaiten::test::ProcessCoordinator owner;
     take(await<void>([&](auto ready) {
@@ -260,14 +278,14 @@ int run(int argc, char **argv)
         auto owner = openPair(argv[2], argv[3], DomainOpen::ExistingPair);
         auto play = makeListen(101, {}, argv[4]);
         const auto res = submit<NativeListenOutcome>(*owner, std::move(play));
-        printJson(QJsonObject{{"id", QString::fromStdString(res.id)}});
+        printJson(Json::object({{"id", res.id}}));
         return 0;
     }
 
     if (cmd == "init") {
         require(argc == 4, "Usage: init <profile> <generation>");
         auto owner = openPair(argv[2], argv[3], DomainOpen::InitializePair);
-        printJson(QJsonObject{{"ok", true}});
+        printJson(Json::object({{"ok", true}}));
         return 0;
     }
 
@@ -320,24 +338,24 @@ int run(int argc, char **argv)
                 {Annotation, encodeRecord(excl)},
             }}});
         require(cross.historyChanged && !cross.quarantine, "Failed to seed edited excluded/1 listen");
-        printJson(QJsonObject{{"ok", true}, {"listen", QString::fromStdString(listen1)}});
+        printJson(Json::object({{"ok", true}, {"listen", listen1}}));
         return 0;
     }
 
     if (cmd == "open-history-writer") {
         require(argc == 4, "Usage: open-history-writer <profile> <generation>");
-        qputenv("MUZAITEN_STATE_ROOT", argv[2]);
+        ::setenv("MUZAITEN_STATE_ROOT", argv[2], 1);
         const auto path = take(HistoryPath::checked(AppPaths::resolveProfile(), take(GenerationId::parse(argv[3]))));
         auto store = take(DomainStoreFixture::open(path, HistoryOpen::WriteExisting));
         (void)take(store.installation());
-        printJson(QJsonObject{{"ok", true}});
+        printJson(Json::object({{"ok", true}}));
         return 0;
     }
 
     if (cmd == "refresh-pair") {
         require(argc == 4, "Usage: refresh-pair <profile> <generation>");
         auto owner = openPair(argv[2], argv[3], DomainOpen::ExistingPair);
-        printJson(QJsonObject{{"ok", true}});
+        printJson(Json::object({{"ok", true}}));
         return 0;
     }
 
@@ -355,7 +373,7 @@ int run(int argc, char **argv)
         setMember(val, "opaque", stringValue("preserved-foreign-passage"));
         setMember(ext, "value", std::move(val));
         submit<CoreCommandOutcome>(*owner, admit("admit-opaque-ext", {{Ext, encodeRecord(ext)}}));
-        printJson(QJsonObject{{"ok", true}});
+        printJson(Json::object({{"ok", true}}));
         return 0;
     }
 
@@ -408,17 +426,17 @@ int run(int argc, char **argv)
         submit<void>(*owner, HistoryRuntimeRecord{"seed-play-event", "play-event/1",
             std::string(R"({"started_at":100,"track":{"title":"Seeded"}})")});
 
-        printJson(QJsonObject{
-            {"active_playlist", QString::fromStdString(*active.playlistId)},
-            {"active_occ_0", QString::fromStdString(active.occurrenceIds.at(0))},
-            {"active_occ_1", QString::fromStdString(active.occurrenceIds.at(1))},
-            {"retiring_playlist", QString::fromStdString(*retiring.playlistId)},
-            {"retiring_occ", QString::fromStdString(retiring.occurrenceIds.at(0))},
-            {"current_queue", QString::fromStdString(*currentQ.playlistId)},
-            {"first_listen", QString::fromStdString(firstListen.id)},
-            {"ext_history", QString::fromStdString(extHistory)},
-            {"withheld_listen", QString::fromLatin1(withheldListenId)},
-        });
+        printJson(Json::object({
+            {"active_playlist", *active.playlistId},
+            {"active_occ_0", active.occurrenceIds.at(0)},
+            {"active_occ_1", active.occurrenceIds.at(1)},
+            {"retiring_playlist", *retiring.playlistId},
+            {"retiring_occ", retiring.occurrenceIds.at(0)},
+            {"current_queue", *currentQ.playlistId},
+            {"first_listen", firstListen.id},
+            {"ext_history", extHistory},
+            {"withheld_listen", withheldListenId},
+        }));
         return 0;
     }
 
@@ -429,8 +447,8 @@ int run(int argc, char **argv)
         const auto outcome = take(await<CheckpointOutcome>([&](auto done) {
             take(checkpoint(*owner, owner->aliveToken(), argv[4], mode, std::move(done)));
         }));
-        auto obj = manifestJson(outcome.manifest);
-        obj.insert("published", outcome.published);
+        Json obj = manifestJson(outcome.manifest);
+        obj["published"] = outcome.published;
         printJson(obj);
         return 0;
     }
@@ -452,7 +470,7 @@ int run(int argc, char **argv)
         edit(*owner, "move-cursor", QueueCommand{UpdateQueueCursor{"queue:current", 1, 2}});
         // 5) Grant user trust
         edit(*owner, "grant-actor", SetOriginTrust{actorOrigin, UserTrust::Grant});
-        printJson(QJsonObject{{"ok", true}});
+        printJson(Json::object({{"ok", true}}));
         return 0;
     }
 
@@ -460,7 +478,7 @@ int run(int argc, char **argv)
         require(argc == 4, "Usage: revoke-trust <profile> <generation>");
         auto owner = openPair(argv[2], argv[3], DomainOpen::ExistingPair);
         edit(*owner, "revoke-actor", SetOriginTrust{actorOrigin, UserTrust::Revoke});
-        printJson(QJsonObject{{"ok", true}});
+        printJson(Json::object({{"ok", true}}));
         return 0;
     }
 
@@ -470,7 +488,7 @@ int run(int argc, char **argv)
         submit<CoreCommandOutcome>(*owner, admit("fork-rec", {
             recordingItem("recording_00000000000000000000000099", "Forked recording"),
         }));
-        printJson(QJsonObject{{"ok", true}});
+        printJson(Json::object({{"ok", true}}));
         return 0;
     }
 
@@ -479,7 +497,7 @@ int run(int argc, char **argv)
         auto owner = openPair(argv[2], argv[3], DomainOpen::ExistingPair);
         const auto added = edit(*owner, "fork-append-occ", PlaylistCommand{AppendPlaylistOccurrences{
             argv[4], {occurrenceInput("Forked slot", true)}}});
-        printJson(QJsonObject{{"occ_id", QString::fromStdString(added.occurrenceIds.front())}});
+        printJson(Json::object({{"occ_id", added.occurrenceIds.front()}}));
         return 0;
     }
 
@@ -496,8 +514,8 @@ int run(int argc, char **argv)
         const auto result = inspectSurvivor(req);
         require(!result && result.error().code == CoreErrorCode::Busy,
             "Same-process active writer was not refused with Busy");
-        printJson(QJsonObject{{"code", errorName(result.error().code)},
-            {"detail", QString::fromStdString(result.error().detail)}});
+        printJson(Json::object({{"code", errorName(result.error().code)},
+            {"detail", result.error().detail}}));
         return 0;
     }
 
@@ -532,8 +550,8 @@ int run(int argc, char **argv)
         submit<void>(*owner, HistoryRuntimeRecord{"post-cut-play-event", "play-event/1",
             std::string(R"({"started_at":250,"track":{"title":"Post-cut play"}})")});
 
-        printJson(QJsonObject{{"new_listen", QString::fromStdString(newer.id)},
-            {"applied_seq", qint64(cross.sequence)}});
+        printJson(Json::object({{"new_listen", newer.id},
+            {"applied_seq", static_cast<std::int64_t>(cross.sequence)}}));
         return 0;
     }
 
@@ -621,13 +639,13 @@ int run(int argc, char **argv)
         req.destination = argv[8];
         req.operation = argv[9];
         const auto outcome = take(restoreCheckpoint(req));
-        printJson(QJsonObject{
-            {"installation", QString::fromStdString(outcome.installed.installation)},
-            {"core_origin", QString::fromStdString(outcome.installed.coreOrigin)},
-            {"history_origin", QString::fromStdString(outcome.installed.historyOrigin)},
-            {"listener", QString::fromStdString(outcome.listener)},
+        printJson(Json::object({
+            {"installation", outcome.installed.installation},
+            {"core_origin", outcome.installed.coreOrigin},
+            {"history_origin", outcome.installed.historyOrigin},
+            {"listener", outcome.listener},
             {"replayed", outcome.replayed},
-        });
+        }));
         return 0;
     }
 
@@ -730,7 +748,8 @@ int run(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    QCoreApplication app(argc, argv);
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     try {
         return run(argc, argv);
     } catch (const CoreError &error) {

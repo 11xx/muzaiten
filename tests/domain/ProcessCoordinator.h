@@ -3,9 +3,6 @@
 #include "domain/DomainCoordinator.h"
 #include "native/EventLoop.h"
 
-#ifdef QT_CORE_LIB
-#include <QEventLoop>
-#endif
 #include <memory>
 #include <utility>
 
@@ -16,26 +13,12 @@ namespace muzaiten::test {
 struct CloseProcessCoordinator {
     void operator()(domain::DomainCoordinator *owner) const
     {
-        if (auto *nativeLoop = muzaiten::native::EventLoop::current()) {
-            bool closed = false;
-            owner->close([&closed] { closed = true; });
-            while (!closed) {
-                nativeLoop->runOnce(50);
-            }
+        auto &nativeLoop = muzaiten::native::EventLoop::requireCurrent();
+        bool closed = false;
+        owner->close([&closed] { closed = true; });
+        while (!closed) {
+            nativeLoop.runOnce(50);
         }
-#ifdef QT_CORE_LIB
-        else {
-            QEventLoop loop;
-            bool closed = false;
-            owner->close([&closed, &loop] {
-                closed = true;
-                loop.quit();
-            });
-            if (!closed) {
-                loop.exec(QEventLoop::ExcludeUserInputEvents);
-            }
-        }
-#endif
         delete owner;
     }
 };

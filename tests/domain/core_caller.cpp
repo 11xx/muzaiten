@@ -5,13 +5,16 @@
 
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
+#include "native/EventLoop.h"
 
-#include <QCoreApplication>
 #include <sqlite3.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unistd.h>
 
 using namespace muzaiten::domain;
@@ -129,11 +132,22 @@ private:
     std::vector<Bytes> bodies;
 };
 
+std::string envString(const char *name)
+{
+    const char *v = std::getenv(name);
+    return v != nullptr ? std::string(v) : std::string{};
+}
+
+bool envIsSet(const char *name) noexcept
+{
+    return std::getenv(name) != nullptr;
+}
+
 CatalogueSource fixtureSource(const std::string &origin, const std::string &generation, const std::string &playlist)
 {
-    return {qEnvironmentVariableIsSet("I47_MZT") ? Carrier::Mzt : Carrier::Mlb,
+    return {envIsSet("I47_MZT") ? Carrier::Mzt : Carrier::Mlb,
         origin, generation, playlist,
-        qEnvironmentVariableIsSet("I47_CORE_PROFILE") ? ValueProfile::Core : ValueProfile::Muzaiten};
+        envIsSet("I47_CORE_PROFILE") ? ValueProfile::Core : ValueProfile::Muzaiten};
 }
 
 std::string benchmarkId(std::int64_t n)
@@ -164,12 +178,12 @@ int run(int argc, char **argv)
         return 0;
     }
     if (argc < 4) throw std::runtime_error("Expected root, generation and test operation");
-    qputenv("MUZAITEN_STATE_ROOT", argv[1]);
+    ::setenv("MUZAITEN_STATE_ROOT", argv[1], 1);
     const auto localGeneration = take(GenerationId::parse(argv[2]));
     const std::string_view operation(argv[3]);
     if (operation.starts_with("history-")) return runHistoryFixture(localGeneration, argc, argv);
     const auto path = take(CorePath::checked(AppPaths::resolveProfile(), localGeneration,
-        qEnvironmentVariable("I47_EXPLICIT").toStdString()));
+        envString("I47_EXPLICIT")));
     if (operation == "check") return 0;
     if (operation == "view-bench") installViewBenchmark();
     if (operation == "writer-upgrade-reject")
@@ -243,9 +257,9 @@ int run(int argc, char **argv)
         std::cout << "reopen_us " << micros(opened - start) << " lookup_us " << micros(done - opened)
                   << " rows 1 body_bytes " << holding->body.size() << '\n';
     } else if (operation.starts_with("put")) {
-        const auto origin = qgetenv("I47_ORIGIN").toStdString();
-        const auto generation = qgetenv("I47_GENERATION").toStdString();
-        const auto playlist = qgetenv("I47_PLAYLIST").toStdString();
+        const auto origin = envString("I47_ORIGIN");
+        const auto generation = envString("I47_GENERATION");
+        const auto playlist = envString("I47_PLAYLIST");
         BatchInput input;
         for (std::string line; std::getline(std::cin, line);) input.add(std::move(line));
         const auto records = input.records();
@@ -272,7 +286,8 @@ int run(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    QCoreApplication application(argc, argv);
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     try {
         return run(argc, argv);
     } catch (const CoreError &error) {

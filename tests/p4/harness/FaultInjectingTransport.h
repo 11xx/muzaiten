@@ -3,13 +3,12 @@
 #include "projections/PresentationManifest.h"
 #include "runtime/CoreCommands.h"
 
-#include <QHash>
-#include <QSet>
-#include <QString>
-#include <QVector>
-
+#include <cstdint>
 #include <deque>
 #include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace muzaiten::p4 {
 
@@ -20,67 +19,67 @@ namespace muzaiten::p4 {
 class FaultInjectingTransport final {
 public:
     struct DomainAck {
-        QString domain;
-        quint64 baseGeneration = 0;
-        quint64 sequence = 0;
+        std::string domain;
+        std::uint64_t baseGeneration = 0;
+        std::uint64_t sequence = 0;
     };
 
-    explicit FaultInjectingTransport(QString storeGeneration = QStringLiteral("gen-1"));
+    explicit FaultInjectingTransport(std::string storeGeneration = "gen-1");
 
     // Domain manifest management (never blocks one domain on another's stall)
-    void setStoreGeneration(QString storeGeneration);
-    void publishDomain(const QString &domain, quint64 baseGeneration, quint64 sequence);
-    void setDomainStalled(const QString &domain, bool stalled);
+    void setStoreGeneration(std::string storeGeneration);
+    void publishDomain(const std::string &domain, std::uint64_t baseGeneration, std::uint64_t sequence);
+    void setDomainStalled(const std::string &domain, bool stalled);
     std::shared_ptr<const muzaiten::projections::PresentationManifest> pinManifest() const;
 
     // Domain ack reordering
-    void enqueueDomainAck(const QString &domain, quint64 baseGeneration, quint64 sequence);
+    void enqueueDomainAck(const std::string &domain, std::uint64_t baseGeneration, std::uint64_t sequence);
     void flushDomainAcksReversed();
     void flushDomainAcksFifo();
 
     // Row-page latency simulation (Pending -> Ready)
     void setRowPageLatencyEnabled(bool delayed) { m_delayRows = delayed; }
-    void seedRow(const QString &occurrenceId, const Track &track);
-    void removeRow(const QString &occurrenceId);
-    muzaiten::projections::RowSlot fetchRow(const QString &occurrenceId);
-    bool completeTicket(quint64 ticket);
+    void seedRow(const std::string &occurrenceId, const Track &track);
+    void removeRow(const std::string &occurrenceId);
+    muzaiten::projections::RowSlot fetchRow(const std::string &occurrenceId);
+    bool completeTicket(std::uint64_t ticket);
     void completeAllPendingTickets();
     int pendingTicketCount() const { return static_cast<int>(m_pendingTickets.size()); }
 
     // Delta drops & compaction rebase triggers
     void setDropNextDeltas(int count) { m_dropNextDeltas = count; }
-    bool deliverDelta(const QString &domain, quint64 expectedNextSeq);
-    void triggerCompactionRebase(const QString &domain, quint64 newBaseGeneration);
-    bool needsRebase(const QString &domain) const { return m_rebaseRequired.contains(domain); }
-    void acknowledgeRebase(const QString &domain);
+    bool deliverDelta(const std::string &domain, std::uint64_t expectedNextSeq);
+    void triggerCompactionRebase(const std::string &domain, std::uint64_t newBaseGeneration);
+    bool needsRebase(const std::string &domain) const { return m_rebaseRequired.contains(domain); }
+    void acknowledgeRebase(const std::string &domain);
 
     // Command envelope fault helpers
-    static CoreCommand withReplay(CoreCommand base, const QString &actorId,
-                                  const QString &storeGeneration, quint64 incarnation,
-                                  quint64 commandId);
+    static CoreCommand withReplay(CoreCommand base, const std::string &actorId,
+                                  const std::string &storeGeneration, std::uint64_t incarnation,
+                                  std::uint64_t commandId);
     static CoreCommand withMutatedPayload(CoreCommand original, double newVolumeOrNumber);
-    static CoreCommand withSkewedNotAfter(CoreCommand base, qint64 nowMs, qint64 skewMs);
+    static CoreCommand withSkewedNotAfter(CoreCommand base, std::int64_t nowMs, std::int64_t skewMs);
 
 private:
     void rebuildManifest();
 
-    QString m_storeGeneration;
-    quint64 m_manifestId = 0;
-    QHash<QString, muzaiten::projections::DomainManifestEntry> m_domains;
+    std::string m_storeGeneration;
+    std::uint64_t m_manifestId = 0;
+    std::unordered_map<std::string, muzaiten::projections::DomainManifestEntry> m_domains;
     std::shared_ptr<const muzaiten::projections::PresentationManifest> m_currentManifest;
 
     std::deque<DomainAck> m_queuedAcks;
 
     bool m_delayRows = false;
-    quint64 m_nextTicket = 0;
-    QHash<QString, Track> m_rows;
-    QSet<QString> m_readyRows;
-    QHash<quint64, QString> m_pendingTickets;
-    QHash<QString, quint64> m_ticketByOccurrence;
+    std::uint64_t m_nextTicket = 0;
+    std::unordered_map<std::string, Track> m_rows;
+    std::unordered_set<std::string> m_readyRows;
+    std::unordered_map<std::uint64_t, std::string> m_pendingTickets;
+    std::unordered_map<std::string, std::uint64_t> m_ticketByOccurrence;
 
     int m_dropNextDeltas = 0;
-    QHash<QString, quint64> m_lastDeliveredSeq;
-    QSet<QString> m_rebaseRequired;
+    std::unordered_map<std::string, std::uint64_t> m_lastDeliveredSeq;
+    std::unordered_set<std::string> m_rebaseRequired;
 };
 
 } // namespace muzaiten::p4

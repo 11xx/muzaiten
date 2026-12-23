@@ -4,11 +4,12 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TypeId.h"
+#include "native/EventLoop.h"
+#include "native_test/NativeTestSupport.h"
 
-#include <QCoreApplication>
-#include <QEventLoop>
-#include <QTemporaryDir>
-#include <QTimer>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <set>
 
@@ -33,13 +34,8 @@ template<class T, class Start>
 CoreResult<T> await(Start start)
 {
     std::optional<CoreResult<T>> result;
-    QEventLoop loop;
-    start([&](CoreResult<T> value) { result.emplace(std::move(value)); loop.quit(); });
-    if (!result) {
-        QTimer::singleShot(8000, &loop, &QEventLoop::quit);
-        loop.exec();
-    }
-    require(result.has_value(), "Core playlist callback timed out");
+    start([&](CoreResult<T> value) { result.emplace(std::move(value)); });
+    require(nt::waitFor([&] { return result.has_value(); }, 8000), "Core playlist callback timed out");
     return std::move(*result);
 }
 
@@ -95,9 +91,9 @@ void validateDocument(const CorePath &path, const CoreStore &reader, const std::
 
 void exercise()
 {
-    QTemporaryDir scratch;
+    nt::TempDir scratch;
     require(scratch.isValid(), "Private playlist test root missing");
-    qputenv("MUZAITEN_STATE_ROOT", scratch.path().toUtf8());
+    nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", scratch.pathString());
     const auto generation = GenerationId::mint();
     const auto pair = take(HistoryPath::checked(AppPaths::resolveProfile(), generation));
     const auto &path = pair.corePath();
@@ -170,7 +166,7 @@ void exercise()
             std::holds_alternative<std::monostate>(member(current[1].body, "recording")->data),
             "Missing occurrence must keep its edited display and null recording");
         require(take(reader.localCatalogueRevision()) == catalogue, "Playlist-only changes advanced the catalogue revision");
-        validateDocument(path, reader, id, recording, std::filesystem::path(scratch.path().toStdString()) / "test.mzt");
+        validateDocument(path, reader, id, recording, scratch.filePath("test.mzt"));
     }
 
     take(await<void>([&](auto ready) {
@@ -185,9 +181,9 @@ void exercise()
 void exerciseArtworkExport()
 {
     using Source = AdmitArtworkObservation::SourceKind;
-    QTemporaryDir scratch;
+    nt::TempDir scratch;
     require(scratch.isValid(), "Private artwork test root missing");
-    qputenv("MUZAITEN_STATE_ROOT", scratch.path().toUtf8());
+    nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", scratch.pathString());
     const auto pair = take(HistoryPath::checked(AppPaths::resolveProfile(), GenerationId::mint()));
     muzaiten::test::ProcessCoordinator owner;
     take(await<void>([&](auto ready) {
@@ -291,7 +287,7 @@ void exerciseArtworkExport()
     }
 
     const auto inspect = [&](const char *name, bool sharing, bool personal, bool unclassified = false) {
-        const auto path = std::filesystem::path(scratch.path().toStdString()) / name;
+        const auto path = scratch.filePath(name);
         take(await<PairedCut>([&](auto done) {
             take(owner->submit(owner->aliveToken(), ExportPortable{Carrier::Mzt, path, *created.playlistId,
                 {}, sharing, {}, personal, unclassified}, done));
@@ -392,9 +388,9 @@ void exerciseQueues()
 {
     // Queue commands own their history and frontier without invalidating
     // catalogue readers. Ring eviction, cursor writes and lookup are public.
-    QTemporaryDir scratch;
+    nt::TempDir scratch;
     require(scratch.isValid(), "Private queue test root missing");
-    qputenv("MUZAITEN_STATE_ROOT", scratch.path().toUtf8());
+    nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", scratch.pathString());
     const auto pair = take(HistoryPath::checked(AppPaths::resolveProfile(), GenerationId::mint()));
     const auto &path = pair.corePath();
     auto owner = muzaiten::test::ProcessCoordinator{};
@@ -536,7 +532,7 @@ void exerciseQueues()
 
 void seedPlaylist(const char *root, const char *generation)
 {
-    qputenv("MUZAITEN_STATE_ROOT", root);
+    ::setenv("MUZAITEN_STATE_ROOT", root, 1);
     const auto id = take(GenerationId::parse(generation));
     const auto pair = take(HistoryPath::checked(AppPaths::resolveProfile(), id));
     muzaiten::test::ProcessCoordinator owner;
@@ -550,7 +546,8 @@ void seedPlaylist(const char *root, const char *generation)
 
 int main(int argc, char **argv)
 {
-    QCoreApplication application(argc, argv);
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
     try {
         if (argc == 4 && std::string_view(argv[1]) == "--seed-playlist") seedPlaylist(argv[2], argv[3]);
         else if (argc == 2 && std::string_view(argv[1]) == "--queues") exerciseQueues();
