@@ -30,21 +30,23 @@ public:
     {
         m_previous = AudioDeviceControl::setTooling({
             [] { return true; },
-            [this]() -> std::optional<QByteArray> {
+            [this]() -> std::optional<std::string> {
                 if (readDelayMs > 0) {
                     QThread::msleep(readDelayMs);
                 }
                 ++dumps;
-                return QJsonDocument(snapshot()).toJson(QJsonDocument::Compact);
+                const QByteArray bytes = QJsonDocument(snapshot()).toJson(QJsonDocument::Compact);
+                return std::string(bytes.constData(), static_cast<std::size_t>(bytes.size()));
             },
-            [this](int pwId, int profileIndex, QString *) {
+            [this](int pwId, int profileIndex, std::string *) {
                 profileSwitches.append({pwId, profileIndex});
                 return true;
             },
-            [this](muzaiten::native::AliveToken context, std::function<void(std::optional<QByteArray>)> done) {
+            [this](muzaiten::native::AliveToken context, std::function<void(std::optional<std::string>)> done) {
                 if (readDelayMs < 0) {
                     ++dumps;
-                    done(QJsonDocument(snapshot()).toJson(QJsonDocument::Compact));
+                    const QByteArray bytes = QJsonDocument(snapshot()).toJson(QJsonDocument::Compact);
+                    done(std::string(bytes.constData(), static_cast<std::size_t>(bytes.size())));
                     return;
                 }
                 // The graph as it is when the delayed answer arrives.
@@ -53,7 +55,8 @@ public:
                     [this, context = std::move(context), done = std::move(done)]() {
                         if (context.valid() && !context.alive()) return;
                         ++dumps;
-                        done(QJsonDocument(snapshot()).toJson(QJsonDocument::Compact));
+                        const QByteArray bytes = QJsonDocument(snapshot()).toJson(QJsonDocument::Compact);
+                        done(std::string(bytes.constData(), static_cast<std::size_t>(bytes.size())));
                     });
             },
         });

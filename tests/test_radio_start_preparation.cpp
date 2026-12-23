@@ -9,7 +9,7 @@
 #include "core/GenreTags.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "ipc/IpcServer.h"
 #include "playback/PlaybackBackend.h"
@@ -46,17 +46,17 @@ namespace {
 class FakePlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QString &url) override { m_source = url; m_state = State::Playing; }
-    void prepareNext(const QString &) override {}
+    void play(const std::string &url) override { m_source = QString::fromStdString(url); m_state = State::Playing; }
+    void prepareNext(const std::string &) override {}
     void pause() override { m_state = State::Paused; }
     void resume() override { m_state = State::Playing; }
     void stop() override { m_source.clear(); m_state = State::Stopped; }
-    void seek(qint64) override {}
+    void seek(std::int64_t) override {}
     void setVolume(double) override {}
     State state() const override { return m_state; }
     bool hasSource() const override { return !m_source.isEmpty(); }
-    qint64 position() const override { return 0; }
-    qint64 duration() const override { return 180000; }
+    std::int64_t position() const override { return 0; }
+    std::int64_t duration() const override { return 180000; }
 private:
     QString m_source;
     State m_state = State::Stopped;
@@ -136,8 +136,12 @@ private slots:
         const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
         const QStringList seedGenres = sources.foldedGenresForTrack(seed.path, genreAliases, ignoredRadioGenres);
         const TrackScorer::Candidate anchor = sources.seedCandidate(seed, seedGenres, resolvedSongKeys);
+        QStringList informativeSeedGenres;
+        for (const QString &g : seedGenres) {
+            if (!GenreTags::isNonGenre(g.toStdString())) informativeSeedGenres.append(g);
+        }
         QVector<TrackScorer::Candidate> pool = sources.candidatePool(
-            GenreTags::informative(seedGenres), genreAliases, ignoredRadioGenres, resolvedSongKeys, {seed.path});
+            informativeSeedGenres, genreAliases, ignoredRadioGenres, resolvedSongKeys, {seed.path});
         QHash<qint64, QVector<float>> embeddings = sources.embeddingsForSession(pool, {anchor});
         std::mt19937_64 synchronousRng(20261019);
         RadioSession synchronous(std::move(pool), sources.affinities(resolvedSongKeys),
@@ -568,7 +572,7 @@ private slots:
         RuntimeFixture runtime([] { return new FakePlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
-        if (core.ipc() == nullptr || core.ipc()->serverPath().isEmpty()) {
+        if (core.ipc() == nullptr || core.ipc()->serverPath().empty()) {
             QSKIP("IPC server socket is unavailable in this environment");
         }
         populateLibrary(core);
@@ -625,12 +629,12 @@ private slots:
         RuntimeFixture runtime([] { return new FakePlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
-        if (core.ipc() == nullptr || core.ipc()->serverPath().isEmpty()) {
+        if (core.ipc() == nullptr || core.ipc()->serverPath().empty()) {
             QSKIP("IPC server socket is unavailable in this environment");
         }
         populateLibrary(core);
         const Track sentinel = sentinelQueue(core);
-        const QString serverPath = core.ipc()->serverPath();
+        const QString serverPath = QString::fromStdString(core.ipc()->serverPath());
         const QString cliBinary = QCoreApplication::applicationDirPath() + QStringLiteral("/../muzaiten");
         QVERIFY2(QFileInfo::exists(cliBinary), qPrintable(cliBinary));
 
@@ -1003,9 +1007,14 @@ private slots:
             t.codec = QStringLiteral("flac");
             t.durationMs = 180000;
             MetadataBlob::FullMetadata md;
-            if (!genres.isEmpty()) md.tags.insert(QStringLiteral("GENRE"), genres);
+            if (!genres.isEmpty()) {
+                std::vector<std::string> gs;
+                for (const QString &g : genres) gs.push_back(g.toStdString());
+                md.tags.emplace("GENRE", std::move(gs));
+            }
             const auto enc = MetadataBlob::encode(md);
-            t.fullMetadataBlob = enc.data;
+            t.fullMetadataBlob = QByteArray(
+                reinterpret_cast<const char *>(enc.data.data()), static_cast<qsizetype>(enc.data.size()));
             t.fullMetadataRawSize = enc.rawSize;
             QFile f(t.path);
             if (!f.open(QIODevice::WriteOnly)) return {};
@@ -1115,9 +1124,10 @@ private slots:
             t.effectiveRating0To100 = rating;
             t.hasUserRating = userRating;
             MetadataBlob::FullMetadata md;
-            md.tags.insert(QStringLiteral("GENRE"), {genre});
+            md.tags.emplace("GENRE", std::vector<std::string>{genre.toStdString()});
             const auto enc = MetadataBlob::encode(md);
-            t.fullMetadataBlob = enc.data;
+            t.fullMetadataBlob = QByteArray(
+                reinterpret_cast<const char *>(enc.data.data()), static_cast<qsizetype>(enc.data.size()));
             t.fullMetadataRawSize = enc.rawSize;
             QFile f(t.path);
             if (!f.open(QIODevice::WriteOnly)) return {};
@@ -1348,13 +1358,14 @@ private:
                 track.durationMs = 180000 + number * 1000;
                 track.codec = QStringLiteral("flac");
                 MetadataBlob::FullMetadata metadata;
-                QStringList trackGenres{genres.at(artist % genres.size())};
+                std::vector<std::string> trackGenres{genres.at(artist % genres.size()).toStdString()};
                 if (number % 3 == 0) {
-                    trackGenres.push_back(genres.at((artist + 1) % genres.size()));
+                    trackGenres.push_back(genres.at((artist + 1) % genres.size()).toStdString());
                 }
-                metadata.tags.insert(QStringLiteral("GENRE"), trackGenres);
+                metadata.tags.emplace("GENRE", std::move(trackGenres));
                 const auto encoded = MetadataBlob::encode(metadata);
-                track.fullMetadataBlob = encoded.data;
+                track.fullMetadataBlob = QByteArray(
+                    reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
                 track.fullMetadataRawSize = encoded.rawSize;
                 QFile file(track.path);
                 QVERIFY(file.open(QIODevice::WriteOnly));

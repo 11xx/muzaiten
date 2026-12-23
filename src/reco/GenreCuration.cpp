@@ -83,8 +83,8 @@ namespace GenreCuration {
 AliasValidation validateAlias(const QString &alias, const QString &canonical)
 {
     AliasValidation result;
-    result.aliasFolded = GenreTags::folded(alias);
-    result.canonicalFolded = GenreTags::folded(canonical);
+    result.aliasFolded = QString::fromStdString(GenreTags::folded(alias.toStdString()));
+    result.canonicalFolded = QString::fromStdString(GenreTags::folded(canonical.toStdString()));
     if (result.aliasFolded.isEmpty()) {
         result.error = QStringLiteral("Genre alias needs a non-empty alias");
     } else if (result.canonicalFolded.isEmpty()) {
@@ -97,24 +97,39 @@ AliasValidation validateAlias(const QString &alias, const QString &canonical)
 
 muzaiten::domain::GenreSettings legacySettings(const Database &db)
 {
-    return {db.genreAliases(), db.ignoredRadioGenres()};
+    muzaiten::domain::GenreSettings out;
+    const auto qAliases = db.genreAliases();
+    out.aliases.reserve(static_cast<std::size_t>(qAliases.size()));
+    for (auto it = qAliases.cbegin(); it != qAliases.cend(); ++it) {
+        out.aliases.emplace(it.key().toStdString(), it.value().toStdString());
+    }
+    const auto qIgnored = db.ignoredRadioGenres();
+    out.ignored.reserve(static_cast<std::size_t>(qIgnored.size()));
+    for (const auto &g : qIgnored) {
+        out.ignored.insert(g.toStdString());
+    }
+    return out;
 }
 
 QString editLegacySettings(Database &db, const muzaiten::domain::GenreSettingsEdit &edit, QString &error)
 {
     using namespace muzaiten::domain;
     if (const auto *alias = std::get_if<EditGenreAlias>(&edit)) {
-        if ((!alias->previousAlias.isEmpty() && alias->previousAlias != alias->alias
-                && !db.removeGenreAlias(alias->previousAlias))
-            || !(alias->canonical ? db.setGenreAlias(alias->alias, *alias->canonical) : db.removeGenreAlias(alias->alias))) {
+        const QString aliasQ = QString::fromStdString(alias->alias);
+        if ((!alias->previousAlias.empty() && alias->previousAlias != alias->alias
+                && !db.removeGenreAlias(QString::fromStdString(alias->previousAlias)))
+            || !(alias->canonical ? db.setGenreAlias(aliasQ, QString::fromStdString(*alias->canonical))
+                                  : db.removeGenreAlias(aliasQ))) {
             error = db.lastError();
             return {};
         }
-        return alias->alias;
+        return aliasQ;
     }
     const auto &change = std::get<EditIgnoredRadioGenre>(edit);
-    const auto folded = GenreTags::folded(change.genre);
-    const auto canonical = change.resolveAlias ? GenreTags::canonical(folded, db.genreAliases()) : folded;
+    const std::string folded = GenreTags::folded(change.genre);
+    const auto settings = legacySettings(db);
+    const std::string canonicalStd = change.resolveAlias ? GenreTags::canonical(folded, settings.aliases) : folded;
+    const QString canonical = QString::fromStdString(canonicalStd);
     if (!db.setRadioGenreIgnored(canonical, change.ignored)) {
         error = db.lastError();
         return {};
@@ -130,8 +145,9 @@ QVector<ReportRow> report(const muzaiten::domain::GenreSettings &settings, const
     const auto &[aliases, ignored] = settings;
     QHash<QString, int> canonicalDf;
     for (auto it = counts.cbegin(); it != counts.cend(); ++it) {
-        const QString canonical = GenreTags::canonical(it.key(), aliases);
-        if (canonical.isEmpty() || GenreTags::isNonGenre(canonical)) {
+        const std::string canonicalStd = GenreTags::canonical(it.key().toStdString(), aliases);
+        const QString canonical = QString::fromStdString(canonicalStd);
+        if (canonical.isEmpty() || GenreTags::isNonGenre(canonicalStd)) {
             continue;
         }
         canonicalDf[canonical] += it.value();
@@ -154,9 +170,10 @@ QVector<ReportRow> report(const muzaiten::domain::GenreSettings &settings, const
         ReportRow row;
         row.genre = it.key();
         row.df = it.value();
-        row.canonical = GenreTags::canonical(row.genre, aliases);
-        const bool stoplisted = GenreTags::isNonGenre(row.canonical);
-        if (ignored.contains(row.canonical)) {
+        const std::string canonicalStd = GenreTags::canonical(row.genre.toStdString(), aliases);
+        row.canonical = QString::fromStdString(canonicalStd);
+        const bool stoplisted = GenreTags::isNonGenre(canonicalStd);
+        if (ignored.contains(canonicalStd)) {
             row.status = QStringLiteral("ignored");
         } else if (stoplisted) {
             row.status = QStringLiteral("stoplist");

@@ -1,7 +1,7 @@
 #include "MpdLoopbackFixture.h"
 #include "StoreFixtureFile.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "mpd/MpdImportWorker.h"
 
 #include <QElapsedTimer>
@@ -164,9 +164,9 @@ void MpdImportWorkerTest::legacyEditWhileReplacementIsStaged()
     const auto other = library.upsertMediaSource(QStringLiteral("mpd"), QStringLiteral("other"), {}, {});
     QVERIFY(source > 0 && other > 0 && source != other);
     MpdTrack old;
-    old.uri = QStringLiteral("original.flac");
-    old.title = QStringLiteral("Original");
-    old.albumArtistName = QStringLiteral("Original artist");
+    old.uri = "original.flac";
+    old.title = "Original";
+    old.albumArtistName = "Original artist";
     QVERIFY(library.upsertMpdTrack(source, old));
     QVERIFY(library.upsertMpdTrack(other, old));
     const auto startRevision = library.searchContentState().revision;

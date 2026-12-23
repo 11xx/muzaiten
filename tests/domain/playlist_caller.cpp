@@ -76,7 +76,7 @@ void validateDocument(const CorePath &path, const CoreStore &reader, const std::
     append(RecordKind::Recording, std::move(reference));
     for (auto &row : take(reader.playlistOccurrences(id))) append(RecordKind::Occurrence, std::move(row.body));
 
-    const auto coreFile = std::filesystem::path(path.profilePaths().data.toStdString())
+    const auto coreFile = std::filesystem::path(path.profilePaths().data)
         / "generations" / path.generationId().text() / "core.sqlite";
     detail::Database sql(coreFile, false, true);
     detail::Query former(sql, R"(SELECT o.body FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
@@ -526,7 +526,7 @@ void exerciseQueues()
     const auto reader = take(CoreStore::open(path));
     require(take(reader.currentQueue())->id == current.playlistId && take(reader.savedQueues()).size() == 1,
         "Trim or removal touched the wrong queue");
-    const auto coreFile = std::filesystem::path(path.profilePaths().data.toStdString()) / "generations"
+    const auto coreFile = std::filesystem::path(path.profilePaths().data) / "generations"
         / path.generationId().text() / "core.sqlite";
     detail::Database sql(coreFile, false, true);
     detail::Query former(sql, R"(SELECT count(*) FROM occurrence o JOIN identity i ON i.rid=o.playlist_rid

@@ -1,10 +1,11 @@
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "domain/ProcessCoordinator.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
+#include "scanner/FileTagCaptureQt.h"
 #include "scanner/FileTagObservation.h"
 #include "scanner/ScanPipeline.h"
 
@@ -224,7 +225,7 @@ void controls(const ::Track &completed, const std::string &origin)
     auto noArchive = completed;
     noArchive.fullMetadataBlob.clear();
     noArchive.fullMetadataRawSize = 0;
-    auto prepared = prepareFileObservation(noArchive);
+    auto prepared = prepareFileObservation(fileTagCaptureFromTrack(noArchive));
     require(prepared.has_value() && !prepared->releaseFields() && prepared->performers().credits.empty(),
         "Unavailable archive used a display fallback");
     auto ids = fixtureIds(*prepared, origin);
@@ -251,28 +252,35 @@ void controls(const ::Track &completed, const std::string &origin)
 
     auto corrupt = completed;
     corrupt.fullMetadataBlob.chop(1);
-    const auto invalid = prepareFileObservation(corrupt);
+    const auto invalid = prepareFileObservation(fileTagCaptureFromTrack(corrupt));
     require(!invalid && invalid.error().code == FileObservationError::InvalidArchive, "Truncated archive was admitted");
     MetadataBlob::FullMetadata huge;
-    huge.tags.insert(u"LARGE"_s, {QString(257 * 1024, u'x')});
+    huge.tags.emplace("LARGE", std::vector<std::string>{std::string(257 * 1024, 'x')});
     const auto encoded = MetadataBlob::encode(huge);
-    corrupt.fullMetadataBlob = encoded.data;
+    corrupt.fullMetadataBlob = QByteArray(
+        reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
     corrupt.fullMetadataRawSize = 0;
-    const auto oversized = prepareFileObservation(corrupt);
+    const auto oversized = prepareFileObservation(fileTagCaptureFromTrack(corrupt));
     require(!oversized && oversized.error().code == FileObservationError::TooLarge, "Oversized archive was admitted");
 }
 
 void coverageGrid(const ::Track &completed, const QDir &out, const std::string &origin)
 {
-    auto local = MetadataBlob::decode(completed.fullMetadataBlob, completed.fullMetadataRawSize);
-    require(local.tags.value(u"GENRE"_s) == QStringList{u"Pop"_s, u"Jazz"_s, u"Pop"_s}
-        && local.tags.value(u"MUSICBRAINZ_TRACKID"_s).size() == 1, "Local TagLib archive was narrowed");
+    auto local = MetadataBlob::decode(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(completed.fullMetadataBlob.constData()),
+                                      static_cast<std::size_t>(completed.fullMetadataBlob.size())),
+        completed.fullMetadataRawSize);
+    require(local.tags.contains("GENRE")
+        && local.tags.at("GENRE") == std::vector<std::string>{"Pop", "Jazz", "Pop"}
+        && local.tags.contains("MUSICBRAINZ_TRACKID")
+        && local.tags.at("MUSICBRAINZ_TRACKID").size() == 1, "Local TagLib archive was narrowed");
     const auto emitGrid = [&](QStringView name) {
         auto track = completed;
         const auto encoded = MetadataBlob::encode(local);
-        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataBlob = QByteArray(
+            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
         track.fullMetadataRawSize = encoded.rawSize;
-        const auto prepared = prepareFileObservation(track);
+        const auto prepared = prepareFileObservation(fileTagCaptureFromTrack(track));
         require(prepared.has_value(), "Could not prepare coverage fixture");
         const auto ids = fixtureIds(*prepared, origin);
         const auto batch = prepared->materialize(ids);
@@ -281,51 +289,51 @@ void coverageGrid(const ::Track &completed, const QDir &out, const std::string &
     };
 
     local.tags = {
-        {u"TITLE"_s, {u"Track"_s}}, {u"ALBUM"_s, {u"Release"_s}},
-        {u"VERSION"_s, {u"Version"_s}}, {u"COPYRIGHT"_s, {u"Rights"_s}},
-        {u"EXPLICIT"_s, {u" TRUE "_s}}, {u"LANGUAGE"_s, {u" ENG "_s}},
-        {u"RELEASECOUNTRY"_s, {u" gb "_s}}, {u"DATE"_s, {u" 2020-02 "_s}},
-        {u"ORIGINALYEAR"_s, {u"1999"_s}}, {u"PUBLISHER"_s, {u"Imprint"_s}},
-        {u"ALBUMGENRE"_s, {u"First"_s, u"Second"_s, u"First"_s}},
-        {u"CATALOGNUMBER"_s, {u"CAT-2"_s, u"CAT-1"_s}}, {u"RELEASETYPE"_s, {u"album"_s, u"compilation"_s}},
-        {u"TITLESORT"_s, {u"Track sort"_s, u"Track sort"_s}}, {u"TITLESORTEN"_s, {u"Track alt"_s}},
-        {u"ALBUMSORT"_s, {u"Release sort"_s}}, {u"ALBUMSORTEN"_s, {u"Release alt"_s}},
-        {u"DISCNUMBER"_s, {u" 02 "_s}}, {u"TRACKNUMBER"_s, {u"03"_s}}, {u"TRACK"_s, {u"3"_s}},
-        {u"DISCTOTAL"_s, {u"3"_s}}, {u"TOTALTRACKS"_s, {u"11"_s}}, {u"MEDIA"_s, {u"CD"_s}},
-        {u"UPC"_s, {u"036000291452"_s}}, {u"EAN"_s, {u"0036000291452"_s}},
-        {u"ISRC"_s, {u"US-ABC-24-00001"_s, u"USABC2400002"_s}},
-        {u"MUSICBRAINZ_WORKID"_s, {u"00000000-0000-4000-8000-000000000025"_s}},
-        {u"LYRICIST"_s, {u"Lyricist"_s}}, {u"WRITER"_s, {u"Writer"_s}},
-        {u"CONDUCTOR"_s, {u"Conductor"_s}}, {u"ARRANGER"_s, {u"Arranger"_s}},
-        {u"PRODUCER"_s, {u"Producer"_s}}, {u"ENGINEER"_s, {u"Engineer"_s}},
-        {u"MIXER"_s, {u"Mixer"_s}}, {u"MASTERING"_s, {u"Mastering"_s}}, {u"REMIXER"_s, {u"Remixer"_s}},
+        {"TITLE", {"Track"}}, {"ALBUM", {"Release"}},
+        {"VERSION", {"Version"}}, {"COPYRIGHT", {"Rights"}},
+        {"EXPLICIT", {" TRUE "}}, {"LANGUAGE", {" ENG "}},
+        {"RELEASECOUNTRY", {" gb "}}, {"DATE", {" 2020-02 "}},
+        {"ORIGINALYEAR", {"1999"}}, {"PUBLISHER", {"Imprint"}},
+        {"ALBUMGENRE", {"First", "Second", "First"}},
+        {"CATALOGNUMBER", {"CAT-2", "CAT-1"}}, {"RELEASETYPE", {"album", "compilation"}},
+        {"TITLESORT", {"Track sort", "Track sort"}}, {"TITLESORTEN", {"Track alt"}},
+        {"ALBUMSORT", {"Release sort"}}, {"ALBUMSORTEN", {"Release alt"}},
+        {"DISCNUMBER", {" 02 "}}, {"TRACKNUMBER", {"03"}}, {"TRACK", {"3"}},
+        {"DISCTOTAL", {"3"}}, {"TOTALTRACKS", {"11"}}, {"MEDIA", {"CD"}},
+        {"UPC", {"036000291452"}}, {"EAN", {"0036000291452"}},
+        {"ISRC", {"US-ABC-24-00001", "USABC2400002"}},
+        {"MUSICBRAINZ_WORKID", {"00000000-0000-4000-8000-000000000025"}},
+        {"LYRICIST", {"Lyricist"}}, {"WRITER", {"Writer"}},
+        {"CONDUCTOR", {"Conductor"}}, {"ARRANGER", {"Arranger"}},
+        {"PRODUCER", {"Producer"}}, {"ENGINEER", {"Engineer"}},
+        {"MIXER", {"Mixer"}}, {"MASTERING", {"Mastering"}}, {"REMIXER", {"Remixer"}},
     };
     emitGrid(u"covered");
 
-    local.tags.insert(u"VERSION"_s, {});
-    local.tags.insert(u"LANGUAGE"_s, {u"bad-length"_s});
-    local.tags.insert(u"ORIGINALDATE"_s, {u"2001-06-12"_s});
-    local.tags.insert(u"LABEL"_s, {u"Label"_s});
-    local.tags.insert(u"GENRE"_s, {u"Pop"_s, u""_s, u"Pop"_s});
-    local.tags.insert(u"CATALOGNUMBER"_s, {u"CAT-2"_s, u"CAT-1"_s, u"CAT-2"_s});
-    local.tags.insert(u"RELEASETYPE"_s, {u"album"_s, u" "_s, u"album"_s});
-    local.tags.insert(u"TITLESORT"_s, {u"Track sort"_s, u""_s, u"Track sort"_s});
-    local.tags.insert(u"ISRC"_s, {u"USABC2400002"_s, u"US-ABC-24-00001"_s});
-    local.tags.insert(u"MUSICBRAINZ_TRACKID"_s, {u"00000000-0000-4000-8000-000000000020"_s});
-    local.tags.insert(u"MUSICBRAINZ_RECORDINGID"_s, {u"00000000-0000-4000-8000-000000000021"_s});
-    local.tags.insert(u"MUSICBRAINZ_RELEASEGROUPID"_s, {
-        u"00000000-0000-4000-8000-00000000002a"_s, u"00000000-0000-4000-8000-00000000002b"_s});
-    local.tags.insert(u"REPLAYGAIN_TRACK_GAIN"_s, {u"+1.0 dB"_s});
-    local.tags.insert(u"REPLAYGAIN_TRACK_PEAK"_s, {u"-0.1"_s});
-    local.tags.insert(u"DISCTOTAL"_s, {u"1"_s});
-    local.tags.insert(u"RATING"_s, {u""_s});
-    local.tags.insert(u"FMPS_RATING"_s, {});
-    local.tags.insert(u"MUSICBRAINZ_ARTISTID"_s, {});
-    local.tags.insert(u"PERFORMER"_s, {u"Guest (keys)"_s, u""_s, u"Guest (keys)"_s});
-    local.tags.insert(u"ALBUMARTISTS"_s, {u"Album artist"_s});
-    local.tags.insert(u"ALBUMARTIST"_s, {u"Album artist"_s});
-    local.tags.insert(u"ALBUM ARTIST"_s, {u"Different display"_s});
-    local.tags.insert(u"MUSICBRAINZ_ALBUMARTISTID"_s, {u"00000000-0000-4000-8000-000000000022"_s});
+    local.tags["VERSION"] = {};
+    local.tags["LANGUAGE"] = {"bad-length"};
+    local.tags["ORIGINALDATE"] = {"2001-06-12"};
+    local.tags["LABEL"] = {"Label"};
+    local.tags["GENRE"] = {"Pop", "", "Pop"};
+    local.tags["CATALOGNUMBER"] = {"CAT-2", "CAT-1", "CAT-2"};
+    local.tags["RELEASETYPE"] = {"album", " ", "album"};
+    local.tags["TITLESORT"] = {"Track sort", "", "Track sort"};
+    local.tags["ISRC"] = {"USABC2400002", "US-ABC-24-00001"};
+    local.tags["MUSICBRAINZ_TRACKID"] = {"00000000-0000-4000-8000-000000000020"};
+    local.tags["MUSICBRAINZ_RECORDINGID"] = {"00000000-0000-4000-8000-000000000021"};
+    local.tags["MUSICBRAINZ_RELEASEGROUPID"] = {
+        "00000000-0000-4000-8000-00000000002a", "00000000-0000-4000-8000-00000000002b"};
+    local.tags["REPLAYGAIN_TRACK_GAIN"] = {"+1.0 dB"};
+    local.tags["REPLAYGAIN_TRACK_PEAK"] = {"-0.1"};
+    local.tags["DISCTOTAL"] = {"1"};
+    local.tags["RATING"] = {""};
+    local.tags["FMPS_RATING"] = {};
+    local.tags["MUSICBRAINZ_ARTISTID"] = {};
+    local.tags["PERFORMER"] = {"Guest (keys)", "", "Guest (keys)"};
+    local.tags["ALBUMARTISTS"] = {"Album artist"};
+    local.tags["ALBUMARTIST"] = {"Album artist"};
+    local.tags["ALBUM ARTIST"] = {"Different display"};
+    local.tags["MUSICBRAINZ_ALBUMARTISTID"] = {"00000000-0000-4000-8000-000000000022"};
     emitGrid(u"residual");
 }
 
@@ -337,7 +345,7 @@ void measure(const ::Track &track, const FileObservationIds &ids, int repeats)
     for (int i = 0; i < repeats; ++i) {
         QElapsedTimer timer;
         timer.start();
-        auto prepared = prepareFileObservation(track);
+        auto prepared = prepareFileObservation(fileTagCaptureFromTrack(track));
         prepareNs += timer.nsecsElapsed();
         require(prepared.has_value(), "Measurement prepare failed");
         timer.start();
@@ -379,7 +387,7 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
     ScanPipeline first(music.path(), 0, legacy.trackFingerprints().value(), options);
     first.enumeratedReady.connect([&](const QVector<::Track> &rows) {
         for (const auto &track : rows) {
-            const auto result = prepareFileObservation(track);
+            const auto result = prepareFileObservation(fileTagCaptureFromTrack(track));
             require(!result && result.error().code == FileObservationError::NotCompleted, "Placeholder accepted");
         }
         legacy.insertEnumeratedPlaceholders(rows);
@@ -415,7 +423,7 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
 
     unsigned fixture = 0;
     for (const auto &track : completed) {
-        const auto prepared = prepareFileObservation(track);
+        const auto prepared = prepareFileObservation(fileTagCaptureFromTrack(track));
         require(prepared.has_value(), "Could not prepare a completed tag result");
         const auto ids = fixtureIds(*prepared, origin, ++fixture);
         auto batch = prepared->materialize(ids);

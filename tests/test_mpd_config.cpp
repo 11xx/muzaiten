@@ -13,7 +13,7 @@ private slots:
 
 void MpdConfigTest::parsesCommonPaths()
 {
-    const QString text = QStringLiteral(R"(
+    const std::string text = R"(
 music_directory        "/srv/music"
 playlist_directory      "/home/example/.local/share/mpd/playlists"
 db_file                "/home/example/.local/share/mpd/database"
@@ -24,35 +24,35 @@ audio_output {
     type "alsa"
     name "FiiO K5 Pro"
 }
-)");
+)";
 
-    const MpdConfig config = MpdConfigParser::parseText(text, QStringLiteral("/tmp/mpd.conf"));
-    QCOMPARE(config.path, QStringLiteral("/tmp/mpd.conf"));
-    QCOMPARE(config.musicDirectory, QStringLiteral("/srv/music"));
-    QCOMPARE(config.playlistDirectory, QStringLiteral("/home/example/.local/share/mpd/playlists"));
-    QCOMPARE(config.dbFile, QStringLiteral("/home/example/.local/share/mpd/database"));
-    QCOMPARE(config.stickerFile, QStringLiteral("/home/example/.local/share/mpd/sticker.sql"));
-    QCOMPARE(config.metadataToUse, QStringLiteral("artist,album,title,musicbrainz_trackid"));
+    const MpdConfig config = MpdConfigParser::parseText(text, "/tmp/mpd.conf");
+    QCOMPARE(QString::fromStdString(config.path), QStringLiteral("/tmp/mpd.conf"));
+    QCOMPARE(QString::fromStdString(config.musicDirectory), QStringLiteral("/srv/music"));
+    QCOMPARE(QString::fromStdString(config.playlistDirectory), QStringLiteral("/home/example/.local/share/mpd/playlists"));
+    QCOMPARE(QString::fromStdString(config.dbFile), QStringLiteral("/home/example/.local/share/mpd/database"));
+    QCOMPARE(QString::fromStdString(config.stickerFile), QStringLiteral("/home/example/.local/share/mpd/sticker.sql"));
+    QCOMPARE(QString::fromStdString(config.metadataToUse), QStringLiteral("artist,album,title,musicbrainz_trackid"));
 }
 
 void MpdConfigTest::ignoresCommentsOutsideQuotes()
 {
-    const QString text = QStringLiteral(R"(
+    const std::string text = R"(
 music_directory "/music/#kept" # trailing comment
 # playlist_directory "/ignored"
 playlist_directory '/playlists'
-)");
+)";
 
     const MpdConfig config = MpdConfigParser::parseText(text);
-    QCOMPARE(config.musicDirectory, QStringLiteral("/music/#kept"));
-    QCOMPARE(config.playlistDirectory, QStringLiteral("/playlists"));
+    QCOMPARE(QString::fromStdString(config.musicDirectory), QStringLiteral("/music/#kept"));
+    QCOMPARE(QString::fromStdString(config.playlistDirectory), QStringLiteral("/playlists"));
 }
 
 void MpdConfigTest::exposesDefaultCandidates()
 {
-    const QStringList candidates = MpdConfigParser::defaultConfigCandidates();
-    QVERIFY(candidates.contains(QStringLiteral("/etc/mpd.conf")));
-    QVERIFY(!candidates.isEmpty());
+    const std::vector<std::string> candidates = MpdConfigParser::defaultConfigCandidates();
+    QVERIFY(std::find(candidates.begin(), candidates.end(), "/etc/mpd.conf") != candidates.end());
+    QVERIFY(!candidates.empty());
 }
 
 QTEST_MAIN(MpdConfigTest)

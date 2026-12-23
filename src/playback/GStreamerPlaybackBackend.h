@@ -10,12 +10,13 @@
 #include "native/Signal.h"
 #include "native/ThreadPool.h"
 
-#include <QStringList>
-
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -42,29 +43,29 @@ public:
 
     AudioAnalysis audioAnalysis() override;
     void setProfile(const PlaybackProfile &profile) override;
-    void setTimingAttempt(quint64 attempt) override { m_nextTimingAttempt = attempt; }
-    void play(const QString &url) override;
-    void loadPaused(const QString &url) override;
+    void setTimingAttempt(std::uint64_t attempt) override { m_nextTimingAttempt = attempt; }
+    void play(const std::string &url) override;
+    void loadPaused(const std::string &url) override;
     bool canArmServiceHandoff() const override;
-    bool armServiceHandoff(quint64 generation, quint64 attempt) override;
+    bool armServiceHandoff(std::uint64_t generation, std::uint64_t attempt) override;
     void commitClaimedServiceHandoff() override;
     void withdrawServiceHandoff() override;
-    void prepareNext(const QString &url) override;
-    void setSourceIdentity(const QString &stableMediaUri, const QString &resolvedUrl) override;
-    void setServiceStreamInfo(const QString &resolvedUrl, const ServiceStreamInfo &info) override;
-    void prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool wholeTrack) override;
-    bool preparedServiceOpeningUsable(const QString &url, const QString &openingKey = {}) const override;
+    void prepareNext(const std::string &url) override;
+    void setSourceIdentity(const std::string &stableMediaUri, const std::string &resolvedUrl) override;
+    void setServiceStreamInfo(const std::string &resolvedUrl, const ServiceStreamInfo &info) override;
+    void prepareServiceOpening(const std::string &url, const ServiceStreamInfo &info, bool wholeTrack) override;
+    bool preparedServiceOpeningUsable(const std::string &url, const std::string &openingKey = {}) const override;
     void discardPreparedServiceOpening() override;
-    void fetchSpeculativeOpening(const QString &url, const ServiceStreamInfo &info, SpeculativeDone done) override;
+    void fetchSpeculativeOpening(const std::string &url, const ServiceStreamInfo &info, SpeculativeDone done) override;
     void cancelSpeculativeOpening() override;
-    void purgeServiceOpenings(const QString &extensionId = {}, const QString &connectionId = {},
-                              const QString &leaseId = {}) override;
-    qint64 serviceOpeningCacheBytes() const override { return m_openings.usedBytes(); }
-    qint64 serviceOpeningCacheBudgetBytes() const override { return m_openings.budgetBytes(); }
-    void setPlaybackFingerprintTarget(const QString &stableMediaUri) override;
+    void purgeServiceOpenings(const std::string &extensionId = {}, const std::string &connectionId = {},
+                              const std::string &leaseId = {}) override;
+    std::int64_t serviceOpeningCacheBytes() const override { return m_openings.usedBytes(); }
+    std::int64_t serviceOpeningCacheBudgetBytes() const override { return m_openings.budgetBytes(); }
+    void setPlaybackFingerprintTarget(const std::string &stableMediaUri) override;
 
     void setStreamFetcherModeOverride(std::optional<StreamFetcherMode> mode);
-    void setStreamBufferCapacityOverride(qint64 capacityBytes);
+    void setStreamBufferCapacityOverride(std::int64_t capacityBytes);
     void setContinuationStallTimeoutMs(int timeoutMs);
     StreamFetcherMode effectiveStreamFetcherMode() const;
     std::optional<HostStreamStats> activeHostStreamStats() const;
@@ -74,38 +75,38 @@ public:
     void pause() override;
     void resume() override;
     void stop() override;
-    void seek(qint64 positionMs) override;
+    void seek(std::int64_t positionMs) override;
     void setVolume(double volume0To1) override;
     State state() const override;
-    QString lastErrorCode() const override;
-    QString lastErrorMessage() const override;
+    std::string lastErrorCode() const override;
+    std::string lastErrorMessage() const override;
     bool hasSource() const override;
     bool sourceStartPending() const override;
-    qint64 position() const override;
-    qint64 resumePosition() const override;
-    qint64 duration() const override;
+    std::int64_t position() const override;
+    std::int64_t resumePosition() const override;
+    std::int64_t duration() const override;
     void stabilizeGaplessHandoff() override;
     void onGaplessTrackAdvanced() override;
-    void setOutputMode(OutputMode mode, const QString &dsdDevice = QString()) override;
+    void setOutputMode(OutputMode mode, const std::string &dsdDevice = {}) override;
     bool isOutputInitialized() const override { assertRuntimeEntry(); return m_gstInitialized; }
     DsdSupport dsdSupport() const override;
     bool supportsSharedEndpoint() const override { assertRuntimeEntry(); return true; }
     OutputStatus outputStatus() const override;
-    QVector<OutputEndpoint> sharedEndpoints(const QString &sinkChoice) const override;
+    std::vector<OutputEndpoint> sharedEndpoints(const std::string &sinkChoice) const override;
     void setDirectDeviceCheck(DirectDeviceCheck check) override { assertRuntimeEntry(); m_directCheck = std::move(check); }
     void retryDirectDevice() override;
 
     // The sink factory a shared transport choice ("auto", "pipewire",
     // "pulse", "alsa") resolves to with the installed plugins, or empty.
-    static QString sharedSinkFactory(const QString &sinkChoice);
+    static std::string sharedSinkFactory(std::string_view sinkChoice);
     // The property through which a shared sink factory names the endpoint
     // its stream asks for, or nullptr for sinks without one.
-    static const char *streamTargetProperty(const QString &factory);
+    static const char *streamTargetProperty(std::string_view factory);
 
 private:
     void assertRuntimeEntry() const;
     void ensureGStreamerReady();
-    bool acceptsSource(const QString &url) const;
+    bool acceptsSource(const std::string &url) const;
     static void aboutToFinishCallback(GstElement *playbin, void *userData);
     // Links avdemux_dsf's dynamically-added src pad to dsdconvert (userData).
     static void dsdPadAddedCallback(GstElement *demux, GstPad *pad, void *userData);
@@ -114,45 +115,45 @@ private:
     // dsdconvert negotiates whatever DSD layout the DAC advertises (e.g. the
     // K5 Pro's DSDU32BE), so this is true bit-perfect passthrough. Returns false
     // (and reports via errorOccurred) if a required element is unavailable.
-    bool buildDsdPipeline(const QString &filePath, QString *error);
+    bool buildDsdPipeline(const std::string &filePath, std::string *error);
     // Native-DSD analogue of play()/loadPaused(): tears down whatever pipeline is
     // live, builds the DSD passthrough graph for |url|, and drives it to target.
-    void playDsd(const QString &url, State targetState);
+    void playDsd(const std::string &url, State targetState);
 
     static void sourceSetupCallback(GstElement *playbin, GstElement *source, void *userData);
-    bool useHostFetcherFor(const QString &uri) const;
-    void startHostFetch(const QString &uri, bool restoringPosition);
+    bool useHostFetcherFor(const std::string &uri) const;
+    void startHostFetch(const std::string &uri, bool restoringPosition);
     void stopHostFetch();
     void sampleOpening(const std::shared_ptr<HostStreamSession> &session,
                        const ServiceStreamInfo &info, OpeningCache::Priority priority);
     void retireFetcher(std::unique_ptr<HostStreamFetcher> fetcher);
-    void handleHostContinuationStalled(quint64 revision, bool terminal);
-    void handleHostContinuationRejected(quint64 revision);
-    void requestServiceReResolve(qint64 positionMs, bool playing, bool useAudioSkip = false);
-    bool startAudioSkip(qint64 positionMs, bool allowLiveInPlace, bool playing);
-    void completeAudioSkip(quint64 generation, qint64 ptsMs);
+    void handleHostContinuationStalled(std::uint64_t revision, bool terminal);
+    void handleHostContinuationRejected(std::uint64_t revision);
+    void requestServiceReResolve(std::int64_t positionMs, bool playing, bool useAudioSkip = false);
+    bool startAudioSkip(std::int64_t positionMs, bool allowLiveInPlace, bool playing);
+    void completeAudioSkip(std::uint64_t generation, std::int64_t ptsMs);
     void cancelAudioSkip();
     void recordTimingFailure(const char *code);
-    void recordFailureState(const char *code, const QString &message);
+    void recordFailureState(const char *code, const std::string &message);
     void clearFailureState();
 
-    quint64 m_nextTimingAttempt = 0;
-    quint64 m_currentTimingAttempt = 0;
+    std::uint64_t m_nextTimingAttempt = 0;
+    std::uint64_t m_currentTimingAttempt = 0;
     std::unique_ptr<GstPlaybackTiming> m_timing;
     void observeOpen(GstElement *sink, bool network);
     void failPendingTimingOpen();
     void rebuildPipeline(bool resetPosition = true);
     void retirePipeline();
-    void startSource(const QString &url, State target);
-    void openPlaybin(const QString &url, State target, qint64 positionMs = 0);
-    bool waitForRetirement(const QString &url, State target, bool native);
+    void startSource(const std::string &url, State target);
+    void openPlaybin(const std::string &url, State target, std::int64_t positionMs = 0);
+    bool waitForRetirement(const std::string &url, State target, bool native);
     bool canOpenAfterRetirement(bool native) const;
     void retirementFinished(bool exclusive);
     struct WaitingStart {
-        QString url;
+        std::string url;
         State target;
         bool native;
-        qint64 seekMs = -1;
+        std::int64_t seekMs = -1;
     };
     std::optional<WaitingStart> m_waitingStart;
     muzaiten::native::ThreadPool m_retirements{2, "mzt-gst-retire"};
@@ -165,8 +166,8 @@ private:
     std::unique_ptr<HostStreamFetcher> m_drainingServiceFetcher;
     void commitServiceHandoff(std::shared_ptr<ServiceHandoff> handoff);
     void adoptPreparedFetcher();
-    HostStreamSession::RuntimeHooks makeHostRuntimeHooks(quint64 revision, quint64 attempt,
-                                                         const QString &openingKey,
+    HostStreamSession::RuntimeHooks makeHostRuntimeHooks(std::uint64_t revision, std::uint64_t attempt,
+                                                         const std::string &openingKey,
                                                          std::shared_ptr<std::atomic<bool>> continuationAllowed);
     struct GraphCallbacks;
     std::shared_ptr<GraphCallbacks> m_callbacks;
@@ -175,7 +176,7 @@ private:
     // The endpoint the next shared stream must request, or empty to leave the
     // choice to the session manager. Never derived from the sink element's own
     // memory of where its previous stream ended up.
-    QString streamTarget() const;
+    std::string streamTarget() const;
     // Write streamTarget() into the sink while it has no open stream: setting
     // the target on a live PulseAudio stream would move it instead.
     void applyStreamTarget();
@@ -196,17 +197,17 @@ private:
     // upstream discovery messages, this event sits directly in front of the
     // first audible buffer.
     void queueGaplessAdvanceFromSink();
-    void commitGaplessAdvance(quint64 generation, qint64 initialPositionMs = 0);
+    void commitGaplessAdvance(std::uint64_t generation, std::int64_t initialPositionMs = 0);
     bool commitSinkStartedGaplessAdvanceIfNeeded();
     void invalidateGaplessAdvanceLocked();
     void removeAudioSinkProbe();
-    bool loadUri(const QString &uri, State targetState, qint64 positionMs = -1,
-                 const QString &preparedNextUri = {});
-    bool authorizeSourceOpen(const QString &uri, State targetState, qint64 positionMs);
+    bool loadUri(const std::string &uri, State targetState, std::int64_t positionMs = -1,
+                 const std::string &preparedNextUri = {});
+    bool authorizeSourceOpen(const std::string &uri, State targetState, std::int64_t positionMs);
     // Issue a flushing seek and arm the in-flight bookkeeping (watchdog +
     // coalescing). Callers must have ruled out the soft-pause/handoff cases.
-    bool issueSeek(qint64 positionMs);
-    void queuePositionRestore(qint64 positionMs);
+    bool issueSeek(std::int64_t positionMs);
+    void queuePositionRestore(std::int64_t positionMs);
     void clearNativePositionRestore();
     // Terminal failure of a held-position restore (the transition deadline
     // passed, the restore seek timed out or was refused, or the pipeline
@@ -216,14 +217,14 @@ private:
     // the current track from its beginning instead (PlayerCore::playAt).
     // Publishes Error and returns; the caller must not publish the state it was
     // handling.
-    void failPositionRestore(const QString &message, const char *code = "position_restore_failed");
+    void failPositionRestore(const std::string &message, const char *code = "position_restore_failed");
     // The state a terminal restore failure leaves: soft-paused in Error. Loads,
     // resumes, stops and profile rebuilds leave it.
     bool softPausedInError() const { return m_softPaused && m_state == State::Error; }
     // Deterministic recovery: drop the pipeline to READY and reload the audible
     // uri at |positionMs|, preserving the prepared gapless next. Used when a
     // seek lands in the undefined about-to-finish window or never completes.
-    bool reloadCurrentAtPosition(qint64 positionMs, State targetState,
+    bool reloadCurrentAtPosition(std::int64_t positionMs, State targetState,
                                  bool preservePreparedNext = true);
     // One bounded attempt to survive a pipeline error (bad frame near EOS,
     // transient decode failure) by reloading the current source in place.
@@ -236,24 +237,24 @@ private:
     // Whether the profile names an endpoint this transport can request.
     bool preferredEndpointRoutable() const;
     // Present per the endpoint monitor; assumed present when nothing watches.
-    bool endpointAvailable(const QString &name) const;
+    bool endpointAvailable(std::string_view name) const;
     // The preferred endpoint is missing and the profile waits for it.
     bool mustWaitForOutput() const;
     void updateEndpointMonitor();
-    void handleEndpointAdded(const QString &name);
-    void handleEndpointRemoved(const QString &name);
+    void handleEndpointAdded(const std::string &name);
+    void handleEndpointRemoved(const std::string &name);
     // Hold the loaded source, released, until the preferred endpoint returns.
     void waitForPreferredEndpoint();
     // Where the open stream is linked right now, or empty when none is open
     // or the transport cannot tell.
-    QString currentRouteNow() const;
+    std::string currentRouteNow() const;
     // Re-read the route after the sink announced a change to its stream.
     void checkCurrentRoute();
     // Account for the route the stream was seen on. A pinned stream found
     // somewhere other than where it was asked to go was moved outside the
     // app: the following streams ask for that sink at once, and the move
     // becomes the preference once confirmExternalMove() finds it deliberate.
-    void noteObservedRoute(const QString &current);
+    void noteObservedRoute(const std::string &current);
     // Read the route of a stream about to close, so a move made just before
     // carries into the stream that replaces it.
     void observeRouteBeforeClose();
@@ -263,17 +264,17 @@ private:
     void returnToPreferred();
     // Move the open stream to |sink| without reopening it when the transport
     // allows; otherwise reopen it there at its position.
-    void moveOpenStreamTo(const QString &sink);
-    void setSinkTarget(const QByteArray &target);
+    void moveOpenStreamTo(const std::string &sink);
+    void setSinkTarget(std::string_view target);
     // m_directCheck for the profile's card; |savedDevice| is its last known
     // number. Fills in the saved label for an absent card.
-    DirectDevice checkDirectDevice(const QString &savedDevice) const;
+    DirectDevice checkDirectDevice(const std::string &savedDevice) const;
     // Re-resolve the direct card before opening it; false when it is absent.
     // A card found under another number is written into the sink, which is
     // reopened since alsasink holds its PCM from READY.
     bool prepareDirectOpen();
     // Hold a native DSD start until its device is present.
-    void deferDsdStart(const QString &url, State targetState, const QString &label);
+    void deferDsdStart(const std::string &url, State targetState, const std::string &label);
     void publishOutputStatus();
     void pauseInternal(bool release);
     void requestTransportState(State targetState);
@@ -283,11 +284,11 @@ private:
     void handleTargetTransitionTimeout();
     void publishObservedState(State observedState);
     void updateState(State state);
-    void resetTimeline(qint64 positionMs = 0, qint64 durationMs = 0);
-    QString uriForUrl(const QString &url) const;
+    void resetTimeline(std::int64_t positionMs = 0, std::int64_t durationMs = 0);
+    std::string uriForUrl(const std::string &url) const;
     // Whether two profiles differ in any field that requires tearing down and
     // rebuilding the pipeline (sink/device/mode/...).  Read-ahead is not such a
-    // field — it can change live without interrupting playback.
+    // field: it can change live without interrupting playback.
     static bool outputConfigDiffers(const PlaybackProfile &a, const PlaybackProfile &b);
 
     // Read-ahead: warm the OS page cache ahead of the playhead via
@@ -295,19 +296,19 @@ private:
     // the existing poll timer; holds a private O_RDONLY fd on the current file
     // purely to issue advice (the kernel caches per-inode, so this also benefits
     // playbin's own filesrc reads).  No file data is copied into app memory.
-    void startReadAhead(const QString &url);
-    void pumpReadAhead(qint64 positionMs);
+    void startReadAhead(const std::string &url);
+    void pumpReadAhead(std::int64_t positionMs);
     void stopReadAhead();
     // Best-effort: pull the first read-ahead window of |url| into the page cache
     // now, then drop the fd.  Used to warm the gapless-next track's head.
-    void warmFileHead(const QString &url) const;
+    void warmFileHead(const std::string &url) const;
 
     muzaiten::native::EventLoop *m_loop = nullptr;
     std::thread::id m_ownerThreadId;
     PlaybackProfile m_profile;
-    QStringList m_redactedSourceUris;
-    QString m_nextServiceUri;
-    QString m_nextServiceStreamUri;
+    std::vector<std::string> m_redactedSourceUris;
+    std::string m_nextServiceUri;
+    std::string m_nextServiceStreamUri;
     ServiceStreamInfo m_nextServiceStreamInfo;
     ServiceStreamInfo m_activeServiceStreamInfo;
     std::unique_ptr<HostStreamFetcher> m_hostFetcher;
@@ -318,7 +319,7 @@ private:
     std::shared_ptr<HostStreamSession> m_preparedSession;
     std::shared_ptr<std::atomic<bool>> m_preparedContinuationAllowed;
     ServiceStreamInfo m_preparedSessionInfo;
-    QString m_preparedSessionUrl;
+    std::string m_preparedSessionUrl;
     bool m_preparedOpeningSignaled = false;
     bool m_preparedWholeTrack = false;
     std::unique_ptr<HostStreamFetcher> m_specFetcher;
@@ -331,67 +332,67 @@ private:
     OpeningCache m_openings;
     muzaiten::native::NativeTimer m_openingTimer;
     std::optional<StreamFetcherMode> m_fetcherModeOverride;
-    qint64 m_bufferCapacityOverride = 0;
+    std::int64_t m_bufferCapacityOverride = 0;
     int m_continuationStallTimeoutMs = 2500;
     bool m_hostPolicyViolation = false;
     bool m_serviceSource = false;
-    quint64 m_sourceRevision = 0;
+    std::uint64_t m_sourceRevision = 0;
     // True once GStreamer has been initialized for this backend instance.
     bool m_gstInitialized = false;
     // The active top-level pipeline. Normally a playbin; in native-DSD mode it is
     // instead the hand-built DSD passthrough GstPipeline. Keeping the single
     // handle lets every generic operation (state, seek, bus, position) stay
-    // mode-agnostic — only the few playbin-specific property pokes are guarded by
+    // mode-agnostic; only the few playbin-specific property pokes are guarded by
     // m_dsdActive.
     GstElement *m_playbin = nullptr;
     // True while m_playbin holds the native DSD pipeline rather than a playbin.
     bool m_dsdActive = false;
     // Output mode selected for the next play()/loadPaused(), and the ALSA device
-    // to open for native DSD (empty → fall back to the profile device).
+    // to open for native DSD (empty -> fall back to the profile device).
     OutputMode m_pendingOutputMode = OutputMode::Normal;
-    QString m_dsdDevice;
+    std::string m_dsdDevice;
     muzaiten::native::NativeTimer m_pollTimer;
     mutable std::mutex m_mutex;
-    QString m_currentUri;
+    std::string m_currentUri;
     // The uri actually audible right now. Lags m_currentUri between
     // about-to-finish (which swaps m_currentUri to the queued next track) and
     // the audible switch committed in pollPosition; equal otherwise.
-    QString m_playingUri;
-    QString m_preparedUri;
+    std::string m_playingUri;
+    std::string m_preparedUri;
     State m_state = State::Stopped;
-    qint64 m_positionMs = 0;
-    qint64 m_durationMs = 0;
+    std::int64_t m_positionMs = 0;
+    std::int64_t m_durationMs = 0;
     State m_targetState = State::Stopped;
     bool m_waitingForTargetState = false;
     bool m_gaplessAdvancePending = false;
     bool m_gaplessStartQueued = false;
     bool m_gaplessStopPending = false;
-    quint64 m_gaplessGeneration = 0;
+    std::uint64_t m_gaplessGeneration = 0;
     GstPad *m_audioSinkPad = nullptr;
     unsigned long m_audioSinkProbeId = 0;
     // The playbin's audio sink (reference held) and the factory it came from.
     GstElement *m_audioSink = nullptr;
-    QString m_sinkFactory;
+    std::string m_sinkFactory;
     // streamTarget() as the streaming thread reads it; guarded by m_mutex.
-    QByteArray m_streamTargetUtf8;
+    std::string m_streamTargetUtf8;
     // Serializes this backend's writes of the sink's target, which happen on
     // the runtime thread and, for format reopens, on the streaming thread.
     std::mutex m_sinkTargetMutex;
     // A card returned from exclusive use is pinned for the first stream only:
     // it dodges a transient default while the card's sink is rebuilt, and must
     // not outlive that into a lasting choice.
-    QString m_handoffTarget;
+    std::string m_handoffTarget;
     bool m_needSharedHandoffTarget = false;
 
     std::unique_ptr<OutputEndpointMonitor> m_endpoints;
     muzaiten::native::ScopedConnection m_endpointAddedConn;
     muzaiten::native::ScopedConnection m_endpointRemovedConn;
-    QString m_monitoredFactory;
+    std::string m_monitoredFactory;
     // Follows a native PipeWire stream's links; pulsesink reports its own.
     // The node name is this backend's, kept across reconnects.
     std::unique_ptr<PipeWireStreamWatch> m_streamWatch;
     muzaiten::native::ScopedConnection m_streamWatchConn;
-    QString m_nativeNodeName;
+    std::string m_nativeNodeName;
     // Playback is held until the preferred endpoint returns, resuming then
     // only when the last transport intent was to play.
     bool m_waitingForOutput = false;
@@ -399,39 +400,39 @@ private:
     // The wait is for the direct card rather than a shared endpoint.
     bool m_waitingForDirect = false;
     DirectDeviceCheck m_directCheck;
-    QString m_directLabel;
-    QString m_deferredDsdUri;
+    std::string m_directLabel;
+    std::string m_deferredDsdUri;
     // Where the open stream is linked, as last read.
-    QString m_currentEndpoint;
+    std::string m_currentEndpoint;
     unsigned long m_currentDeviceHandler = 0;
     muzaiten::native::NativeTimer m_routeCheckTimer;
     // The sink a mixer moved a pinned stream to, requested by every stream
     // until it is adopted as the preference or found to be a fallback; and
     // the sink the stream left. A move is deliberate only if that sink is
     // still present a second later: a sink that vanished forced the move.
-    QString m_routeOverride;
-    QString m_overrideFrom;
+    std::string m_routeOverride;
+    std::string m_overrideFrom;
     muzaiten::native::NativeTimer m_externalMoveTimer;
     // The last route seen for the current pinned stream.
-    QString m_lastRoute;
+    std::string m_lastRoute;
     // Bumped whenever the sink is created or released. A route the streaming
     // thread queued for an older sink is dropped on delivery.
-    std::atomic<quint64> m_sinkRun{0};
+    std::atomic<std::uint64_t> m_sinkRun{0};
     OutputStatus m_publishedStatus;
     double m_volume = 1.0;
     muzaiten::native::NativeTimer m_transitionTimer;
     muzaiten::native::ElapsedTimer m_serviceProgress;
-    std::atomic<quint64> m_sinkBuffers{0};
-    quint64 m_observedSinkBuffers = 0;
-    quint64 m_observedSkipDroppedBuffers = 0;
-    qint64 m_observedHostBytes = 0;
+    std::atomic<std::uint64_t> m_sinkBuffers{0};
+    std::uint64_t m_observedSinkBuffers = 0;
+    std::uint64_t m_observedSkipDroppedBuffers = 0;
+    std::int64_t m_observedHostBytes = 0;
 
     // Soft-pause: the pipeline is driven to READY (releasing the audio device)
     // while we remember the position for a seamless seek on resume.
     bool m_softPaused = false;
-    qint64 m_resumePositionMs = 0;
+    std::int64_t m_resumePositionMs = 0;
     // Pending seek to apply once the pipeline prerolls after a soft-pause resume.
-    qint64 m_pendingSeekMs = -1;
+    std::int64_t m_pendingSeekMs = -1;
     // An unrecovered error abandoned a zero-position preroll. Its late bus
     // messages must neither start playback nor publish state over the Error
     // until a transport request begins a new target.
@@ -441,32 +442,32 @@ private:
     bool m_nativePositionRestore = false;
     bool m_nativeRestoreRelease = false;
 
-    // Seek coalescing: flushing seeks must not stack — a burst (slider scrub)
+    // Seek coalescing: flushing seeks must not stack; a burst (slider scrub)
     // issued into a pipeline that hasn't finished the previous flush can wedge
     // playbin around a source switch. Only one seek is in flight at a time; the
     // latest requested target waits in m_queuedSeekMs until ASYNC_DONE, and the
     // local seek watchdog can reload the source if ASYNC_DONE never arrives.
     bool m_seekInFlight = false;
     bool m_audioSkipInFlight = false;
-    qint64 m_pendingAudioSkipOnNextOpenMs = -1;
-    qint64 m_queuedSeekMs = -1;
-    qint64 m_lastSeekMs = -1;
+    std::int64_t m_pendingAudioSkipOnNextOpenMs = -1;
+    std::int64_t m_queuedSeekMs = -1;
+    std::int64_t m_lastSeekMs = -1;
     muzaiten::native::NativeTimer m_seekWatchdog;
-    QString m_lastErrorCode;
-    QString m_lastErrorMessage;
+    std::string m_lastErrorCode;
+    std::string m_lastErrorMessage;
 
     // Error-recovery budget: where the last in-place reload happened. A second
     // pipeline error near the same spot on the same uri means the file is
-    // genuinely unplayable there — publish the error instead of looping.
+    // genuinely unplayable there; publish the error instead of looping.
     // Cleared on every explicit play()/loadPaused()/stop().
-    QString m_lastRecoveryUri;
-    qint64 m_lastRecoveryPositionMs = -1;
+    std::string m_lastRecoveryUri;
+    std::int64_t m_lastRecoveryPositionMs = -1;
 
     // Read-ahead state: a private fd on the current file plus the byte size and
     // the furthest offset we've already advised (the sliding watermark).
     int m_readAheadFd = -1;
-    qint64 m_readAheadSize = 0;
-    qint64 m_readAheadAdvised = 0;
+    std::int64_t m_readAheadSize = 0;
+    std::int64_t m_readAheadAdvised = 0;
 
     // Purely in-RAM streaming Chromaprint accumulator for live extension streams.
     enum class PcmSampleFormat { Unsupported, S16LE, S24LE, S24_32LE, S32LE, F32LE, F64LE };
@@ -476,8 +477,8 @@ private:
     void handleSinkEosForFingerprint();
     std::atomic<bool> m_fpArmed{false};
     std::mutex m_fpMutex;
-    QString m_fpTargetUri;
-    quint64 m_fpGeneration = 0;
+    std::string m_fpTargetUri;
+    std::uint64_t m_fpGeneration = 0;
     PcmSampleFormat m_fpFormat = PcmSampleFormat::Unsupported;
     int m_fpSampleRate = 0;
     int m_fpChannels = 0;

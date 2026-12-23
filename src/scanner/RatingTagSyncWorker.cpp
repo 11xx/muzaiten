@@ -23,13 +23,14 @@ void RatingTagSyncWorker::run()
 {
     RatingTagSyncSummary summary;
     Database database(QStringLiteral("rating-sync-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!database.open(m_databasePath.path())) {
+    if (!database.open(QString::fromStdString(m_databasePath.path()))) {
         finished(summary, database.lastError());
         return;
     }
 
     const int total = static_cast<int>(m_request.tracks.size());
-    const PathResolver resolver(m_request.linkRoots);
+    std::vector<LinkRoot> roots(m_request.linkRoots.begin(), m_request.linkRoots.end());
+    const PathResolver resolver(std::move(roots));
     const TagRatingWriter writer;
     const TagReader reader;
 
@@ -53,16 +54,18 @@ void RatingTagSyncWorker::run()
             continue;
         }
 
-        const PathResolution writePath = resolver.resolveLocalPath(track.path, PathUse::Write);
-        if (writePath.preferredPath.isEmpty()) {
-            database.recordRatingWriteFailure(track.path, desired, QStringLiteral("blocked_no_writable_path"), writePath.failureReason);
+        const PathResolution writePath = resolver.resolveLocalPath(track.path.toStdString(), PathUse::Write);
+        if (writePath.preferredPath.empty()) {
+            database.recordRatingWriteFailure(track.path, desired, QStringLiteral("blocked_no_writable_path"),
+                                              QString::fromStdString(writePath.failureReason));
             ++summary.noWritablePath;
             continue;
         }
 
-        const TagRatingWriteResult write = writer.writeRating(writePath.preferredPath, desired);
+        const QString preferredPathQ = QString::fromStdString(writePath.preferredPath);
+        const TagRatingWriteResult write = writer.writeRating(preferredPathQ, desired);
         if (write.ok) {
-            const Track reread = reader.read(writePath.preferredPath);
+            const Track reread = reader.read(preferredPathQ);
             if (!database.updateScannedTrackRating(track.path, reread.rating0To100, reread.ratingSource, reread.fileSize, reread.fileMtime)
                 || !database.clearPendingTrackRatingWrite(track.path, desired)) {
                 ++summary.failed;

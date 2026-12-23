@@ -127,7 +127,7 @@ QByteArray makeToneWavBytes(double frequencyHz, int durationMs, quint32 sampleRa
 bool hasTimingStage(quint64 attempt, QStringView stage, std::optional<bool> expectedOk = std::nullopt)
 {
     const auto plays = muzaiten::jsonqt::fieldArray(TimingHistory::instance().playback(
-        QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false), "plays");
+        PlaybackTiming::attemptToken(attempt), false), "plays");
     if (plays.empty()) return false;
     for (const auto &row : muzaiten::jsonqt::fieldArray(plays.front(), "rows")) {
         if (muzaiten::jsonqt::qstr(row, "stage") == stage) {
@@ -243,7 +243,7 @@ private slots:
         std::shared_ptr<HostStreamSession> session;
         HostStreamFetcher fetcher;
         NetworkStreamRequest request;
-        request.url = QString(QStringLiteral("http://127.0.0.1:%1/held").arg(server.serverPort()));
+        request.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/held";
         request.readFinished = [&] { closed.store(session->readerOpen() ? 0 : 1); };
         session = fetcher.open(std::move(request));
         QTRY_VERIFY(server.hasPendingConnections());
@@ -255,33 +255,33 @@ private slots:
     void openingCacheBudgetPriorityAndPurge()
     {
         OpeningCache cache(12);
-        cache.put(u"spec"_s, QByteArray(4, 's'), u"ext"_s, u"one"_s, u"ls"_s,
+        cache.put("spec", std::string(4, 's'), "ext", "one", "ls",
                   OpeningCache::Priority::Speculative);
-        cache.put(u"prev"_s, QByteArray(4, 'p'), u"ext"_s, u"one"_s, u"lp"_s,
+        cache.put("prev", std::string(4, 'p'), "ext", "one", "lp",
                   OpeningCache::Priority::Previous);
-        cache.put(u"next"_s, QByteArray(4, 'n'), u"ext"_s, u"one"_s, u"ln"_s,
+        cache.put("next", std::string(4, 'n'), "ext", "one", "ln",
                   OpeningCache::Priority::Next);
         QCOMPARE(cache.usedBytes(), 12);
-        cache.put(u"current"_s, QByteArray(4, 'c'), u"ext"_s, u"one"_s, u"lc"_s,
+        cache.put("current", std::string(4, 'c'), "ext", "one", "lc",
                   OpeningCache::Priority::Current);
-        QVERIFY(!cache.get(u"spec"_s));
-        QVERIFY(cache.get(u"prev"_s));
-        QVERIFY(cache.get(u"next"_s));
-        QVERIFY(cache.get(u"current"_s));
+        QVERIFY(!cache.get("spec"));
+        QVERIFY(cache.get("prev"));
+        QVERIFY(cache.get("next"));
+        QVERIFY(cache.get("current"));
         cache.setBudgetBytes(8);
-        QVERIFY(!cache.get(u"prev"_s));
+        QVERIFY(!cache.get("prev"));
         QCOMPARE(cache.usedBytes(), 8);
-        cache.purge(u"ext"_s, u"one"_s, u"ln"_s);
-        QVERIFY(!cache.get(u"next"_s));
+        cache.purge("ext", "one", "ln");
+        QVERIFY(!cache.get("next"));
         QCOMPARE(cache.usedBytes(), 4);
-        cache.put(u"other"_s, QByteArray(4, 'o'), u"ext"_s, u"two"_s, u"lo"_s,
+        cache.put("other", std::string(4, 'o'), "ext", "two", "lo",
                   OpeningCache::Priority::Speculative);
-        cache.purge(u"ext"_s, u"one"_s);
+        cache.purge("ext", "one");
         QCOMPARE(cache.usedBytes(), 4);
-        QVERIFY(cache.get(u"other"_s));
-        cache.purge(u"ext"_s);
+        QVERIFY(cache.get("other"));
+        cache.purge("ext");
         QCOMPARE(cache.usedBytes(), 0);
-        QCOMPARE(cache.entryCount(), 0);
+        QCOMPARE(cache.entryCount(), std::size_t{0});
     }
 
     void preparedSequentialReaderIsAdopted()
@@ -308,13 +308,13 @@ private slots:
 
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
-        backend.setServiceSourceCheck([](const QString &) { return true; });
-        const QString url(u"http://127.0.0.1:"_s + QString::number(server.serverPort()) + u"/seq"_s);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/seq";
         PlaybackBackend::ServiceStreamInfo info;
-        info.deliveryKind = u"loopback-gateway"_s;
-        info.openingKey = u"seq-reader"_s;
-        info.extensionId = u"example.fetcher"_s;
-        info.connectionId = u"acct-1"_s;
+        info.deliveryKind = "loopback-gateway";
+        info.openingKey = "seq-reader";
+        info.extensionId = "example.fetcher";
+        info.connectionId = "acct-1";
         info.bitrateKbps = 128;
         info.durationMs = 20000;
         backend.prepareServiceOpening(url, info, false);
@@ -325,7 +325,7 @@ private slots:
 
         QElapsedTimer elapsed;
         elapsed.start();
-        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"seq"_s}.toUri(), url);
+        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"seq"_s}.toUri().toStdString(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 100, 2500);
@@ -355,17 +355,17 @@ private slots:
         });
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
-        backend.setServiceSourceCheck([](const QString &) { return true; });
-        const QString url(u"http://127.0.0.1:"_s + QString::number(server.serverPort()) + u"/seq"_s);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/seq";
         PlaybackBackend::ServiceStreamInfo info;
-        info.deliveryKind = u"loopback-gateway"_s;
-        info.openingKey = u"closed-reader"_s;
-        info.extensionId = u"example.fetcher"_s;
+        info.deliveryKind = "loopback-gateway";
+        info.openingKey = "closed-reader";
+        info.extensionId = "example.fetcher";
         info.bitrateKbps = 128;
         backend.prepareServiceOpening(url, info, false);
         QTRY_COMPARE_WITH_TIMEOUT(requests, 1, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(!backend.preparedServiceOpeningUsable(url), 3000);
-        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"seq"_s}.toUri(), url);
+        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"seq"_s}.toUri().toStdString(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
         QTRY_VERIFY_WITH_TIMEOUT(requests >= 2, 3000);
@@ -416,23 +416,23 @@ private slots:
 
             GStreamerPlaybackBackend backend;
             backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
-            backend.setServiceSourceCheck([](const QString &) { return true; });
-            const QString url(u"http://127.0.0.1:"_s + QString::number(server.serverPort()) + u"/range"_s);
+            backend.setServiceSourceCheck([](const std::string &) { return true; });
+            const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/range";
             PlaybackBackend::ServiceStreamInfo info;
-            info.deliveryKind = u"loopback-gateway"_s;
-            info.openingKey = u"ranged-validator"_s;
-            info.extensionId = u"example.fetcher"_s;
-            info.connectionId = u"acct-1"_s;
+            info.deliveryKind = "loopback-gateway";
+            info.openingKey = "ranged-validator";
+            info.extensionId = "example.fetcher";
+            info.connectionId = "acct-1";
             info.bitrateKbps = 128;
             info.durationMs = 20000;
             info.representation.mode = StreamRepresentation::Mode::Ranged;
             info.representation.contentLength = wav.size();
-            info.representation.etag = u"\"v1\""_s;
+            info.representation.etag = "\"v1\"";
             backend.prepareServiceOpening(url, info, false);
             QTRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
             backend.discardPreparedServiceOpening();
             muzaiten::test::NativeSignalSpy blocked(backend.serviceSourceOpenBlocked);
-            backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"range"_s}.toUri(), url);
+            backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"range"_s}.toUri().toStdString(), url);
             backend.setServiceStreamInfo(url, info);
             backend.play(url);
             QTRY_COMPARE_WITH_TIMEOUT(rangeRequests, 1, 3000);
@@ -486,7 +486,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!rendered.isEmpty(), 3000);
         QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 3000);
         QCOMPARE(resolver.purposes.at(1), ResolvePurpose::PrepareNext);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(resolver.currentUrl), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(resolver.currentUrl.toStdString()), 3000);
         QCOMPARE(requests, 2);
         const int priorRenderCount = rendered.size();
         QElapsedTimer elapsed;
@@ -556,7 +556,7 @@ private slots:
         player.armBootPrefetchForRestoredCurrent();
         QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 1, 3000);
         QCOMPARE(resolver.purposes.at(0), ResolvePurpose::Prefetch);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(url), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(url.toStdString()), 3000);
         const int before = requests;
         QElapsedTimer elapsed;
         elapsed.start();
@@ -615,16 +615,16 @@ private slots:
         });
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
-        const QString url(u"http://127.0.0.1:"_s + QString::number(server.serverPort()) + u"/boot"_s);
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/boot";
         PlaybackBackend::ServiceStreamInfo info;
-        info.deliveryKind = u"loopback-gateway"_s;
-        info.openingKey = u"whole-boot"_s;
-        info.extensionId = u"example.fetcher"_s;
+        info.deliveryKind = "loopback-gateway";
+        info.openingKey = "whole-boot";
+        info.extensionId = "example.fetcher";
         info.durationMs = 40000;
         info.bitrateKbps = 128;
         info.representation.mode = StreamRepresentation::Mode::Ranged;
         info.representation.contentLength = wav.size();
-        info.representation.etag = u"\"boot\""_s;
+        info.representation.etag = "\"boot\"";
         backend.prepareServiceOpening(url, info, true);
         QTRY_COMPARE_WITH_TIMEOUT(backend.serviceOpeningCacheBytes(), qint64(wav.size()), 3000);
         QCOMPARE(backend.serviceOpeningCacheBudgetBytes(), 32LL * 1024 * 1024);
@@ -664,9 +664,9 @@ private slots:
         player.resetQueue({track}, 0);
         player.presentTrack(player.queue().at(0));
         player.armBootPrefetchForRestoredCurrent();
-        QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(resolver.currentUrl), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(resolver.currentUrl.toStdString()), 3000);
         backend->discardPreparedServiceOpening();
-        QVERIFY(!backend->preparedServiceOpeningUsable(resolver.currentUrl));
+        QVERIFY(!backend->preparedServiceOpeningUsable(resolver.currentUrl.toStdString()));
         player.playAt(0);
         QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 3000);
         QCOMPARE(resolver.purposes, (QVector<ResolvePurpose>{ResolvePurpose::Prefetch, ResolvePurpose::Play}));
@@ -726,9 +726,9 @@ private slots:
         resolver.durationMs = 20000;
         resolver.representation.mode = StreamRepresentation::Mode::Ranged;
         resolver.representation.contentLength = wav.size();
-        resolver.representation.etag = u"\"v1\""_s;
+        resolver.representation.etag = "\"v1\"";
         resolver.revalidateRepresentation = resolver.representation;
-        resolver.revalidateRepresentation->etag = u"\"v2\""_s;
+        resolver.revalidateRepresentation->etag = "\"v2\"";
         auto *backend = new GStreamerPlaybackBackend;
         backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
         PlayerCore player(backend);
@@ -746,7 +746,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(freshInitial >= 1, 4000);
         QCOMPARE(oldInitial, 1);
         QCOMPARE(resolver.purposes.at(2), ResolvePurpose::Revalidate);
-        QCOMPARE(player.activeSource().representation.etag, u"\"v2\""_s);
+        QCOMPARE(player.activeSource().representation.etag, std::string("\"v2\""));
         player.stop();
         QTRY_COMPARE(resolver.activeReads, 0);
     }
@@ -766,9 +766,9 @@ private slots:
         // Same seconds of playable audio correspond to completely different
         // byte counts at 128 kbps vs 1411 kbps (never fixed byte floors).
         StreamWatermarks lossy;
-        lossy.setHandleHint(128, 0, 0, 0, QStringLiteral("mp3"), 0, 0);
+        lossy.setHandleHint(128, 0, 0, 0, "mp3", 0, 0);
         StreamWatermarks lossless;
-        lossless.setHandleHint(1411, 0, 0, 0, QStringLiteral("flac"), 0, 0);
+        lossless.setHandleHint(1411, 0, 0, 0, "flac", 0, 0);
 
         QCOMPARE(lossy.bytesPerSecond(), 16000.0);
         QCOMPARE(lossless.bytesPerSecond(), 176375.0);
@@ -812,31 +812,31 @@ private slots:
         StreamWatermarks::Config tightCfg;
         tightCfg.capacityBytes = 256 * 1024; // 256 KiB (~1.45 s at 1411 kbps)
         StreamWatermarks tight(tightCfg);
-        tight.setHandleHint(1411, 0, 0, 0, QStringLiteral("flac"), 0, 0);
+        tight.setHandleHint(1411, 0, 0, 0, "flac", 0, 0);
         QVERIFY(tight.highWatermarkSec() < tight.capacitySeconds());
         QVERIFY(tight.lowWatermarkSec() < tight.highWatermarkSec());
 
         // StreamByteBuffer strictly respects capacity, dynamic growth, eviction, and opening snapshot.
         StreamByteBuffer buf(32 * 1024);
         QCOMPARE(buf.storedBytes(), 0);
-        const QByteArray a(16 * 1024, 'A');
-        const QByteArray b(16 * 1024, 'B');
-        const QByteArray c(16 * 1024, 'C');
-        QCOMPARE(buf.append(a), a.size());
-        QCOMPARE(buf.append(b), b.size());
+        const std::string a(16 * 1024, 'A');
+        const std::string b(16 * 1024, 'B');
+        const std::string c(16 * 1024, 'C');
+        QCOMPARE(buf.append(a), static_cast<std::int64_t>(a.size()));
+        QCOMPARE(buf.append(b), static_cast<std::int64_t>(b.size()));
         // Unread bytes cannot be evicted; append returns 0 at capacity.
         QCOMPARE(buf.append(c), 0);
         QCOMPARE(buf.storedBytes(), 32 * 1024);
-        QCOMPARE(buf.snapshotOpening(8), QByteArray(8, 'A'));
+        QCOMPARE(buf.snapshotOpening(8), std::string(8, 'A'));
         // Consume 'a', making it evictable behind readOffset.
-        qint64 off = -1;
+        std::int64_t off = -1;
         QCOMPARE(buf.read(16 * 1024, &off), a);
         QCOMPARE(off, 0);
         // Seeking back to 0 still works while 'a' is retained.
         QVERIFY(buf.seekWithinBuffer(0));
         QCOMPARE(buf.read(16 * 1024, &off), a);
         // Now appending 'c' evicts 'a' behind readOffset while keeping 'b' intact.
-        QCOMPARE(buf.append(c), c.size());
+        QCOMPARE(buf.append(c), static_cast<std::int64_t>(c.size()));
         QCOMPARE(buf.storedBytes(), 32 * 1024);
         QCOMPARE(buf.windowStart(), 16 * 1024);
         QVERIFY(!buf.canSeekWithinBuffer(0));
@@ -896,12 +896,12 @@ private slots:
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
         // Tight 128 KiB buffer capacity (~8 s of 16 KB/s WAV) proves capacity bounding and high-watermark pause.
         backend.setStreamBufferCapacityOverride(128 * 1024);
-        backend.setServiceSourceCheck([](const QString &) { return true; });
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
 
-        const QString url(QStringLiteral("http://127.0.0.1:%1/drip").arg(server.serverPort()));
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/drip";
         const auto attempt = PlaybackTiming::request();
         backend.setTimingAttempt(attempt);
-        backend.setSourceIdentity(MediaRef{QStringLiteral("example.drip"), QStringLiteral("song")}.toUri(), url);
+        backend.setSourceIdentity(MediaRef{QStringLiteral("example.drip"), QStringLiteral("song")}.toUri().toStdString(), url);
 
         QElapsedTimer startTimer;
         startTimer.start();
@@ -965,15 +965,15 @@ private slots:
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
         backend.setContinuationStallTimeoutMs(450);
-        backend.setServiceSourceCheck([](const QString &) { return true; });
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
 
         muzaiten::test::NativeSignalSpy continuationStalled(backend.serviceContinuationStalled);
         muzaiten::test::NativeSignalSpy deliveryStalled(backend.serviceDeliveryStalled);
 
-        const QString url(QStringLiteral("http://127.0.0.1:%1/held").arg(server.serverPort()));
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/held";
         const auto attempt = PlaybackTiming::request();
         backend.setTimingAttempt(attempt);
-        backend.setSourceIdentity(MediaRef{QStringLiteral("example.held"), QStringLiteral("song")}.toUri(), url);
+        backend.setSourceIdentity(MediaRef{QStringLiteral("example.held"), QStringLiteral("song")}.toUri().toStdString(), url);
         backend.play(url);
 
         // Continuation stall must surface quickly WHILE the buffer is still full and audio is still playing!
@@ -1047,20 +1047,20 @@ private slots:
 
             HostStreamFetcher fetcher;
             NetworkStreamRequest req;
-            req.url = QString(QStringLiteral("http://127.0.0.1:%1/etag").arg(server.serverPort()));
-            req.deliveryKind = QStringLiteral("loopback-gateway");
+            req.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/etag";
+            req.deliveryKind = "loopback-gateway";
             req.representation.mode = StreamRepresentation::Mode::Ranged;
             req.representation.contentLength = payload.size();
-            req.representation.etag = QStringLiteral("\"exact-v1\"");
+            req.representation.etag = "\"exact-v1\"";
             auto session = fetcher.open(std::move(req));
 
             QTRY_VERIFY_WITH_TIMEOUT(session->stats().eof, 3000);
             QVERIFY(rangeRequests >= 1);
             QByteArray joined;
             while (true) {
-                const QByteArray part = session->readBytes(16384);
-                if (part.isEmpty()) break;
-                joined.append(part);
+                const std::string part = session->readBytes(16384);
+                if (part.empty()) break;
+                joined.append(part.data(), static_cast<qsizetype>(part.size()));
             }
             QCOMPARE(joined, payload);
         }
@@ -1100,20 +1100,20 @@ private slots:
 
             HostStreamFetcher fetcher;
             NetworkStreamRequest req;
-            req.url = QString(QStringLiteral("http://127.0.0.1:%1/repid").arg(server.serverPort()));
-            req.deliveryKind = QStringLiteral("loopback-gateway");
+            req.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/repid";
+            req.deliveryKind = "loopback-gateway";
             req.representation.mode = StreamRepresentation::Mode::Ranged;
             req.representation.contentLength = payload.size();
-            req.representation.identity = QStringLiteral("rep_abc.123");
+            req.representation.identity = "rep_abc.123";
             auto session = fetcher.open(std::move(req));
 
             QTRY_VERIFY_WITH_TIMEOUT(session->stats().eof, 3000);
             QVERIFY(rangeRequests >= 1);
             QByteArray joined;
             while (true) {
-                const QByteArray part = session->readBytes(16384);
-                if (part.isEmpty()) break;
-                joined.append(part);
+                const std::string part = session->readBytes(16384);
+                if (part.empty()) break;
+                joined.append(part.data(), static_cast<qsizetype>(part.size()));
             }
             QCOMPARE(joined, payload);
         }
@@ -1152,12 +1152,12 @@ private slots:
             HostStreamFetcher fetcher;
             std::atomic<bool> rejected{false};
             NetworkStreamRequest req;
-            req.url = QString(QStringLiteral("http://127.0.0.1:%1/mismatch").arg(server.serverPort()));
-            req.deliveryKind = QStringLiteral("loopback-gateway");
+            req.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/mismatch";
+            req.deliveryKind = "loopback-gateway";
             req.representation.mode = StreamRepresentation::Mode::Ranged;
             req.representation.contentLength = payload.size();
-            req.representation.etag = QStringLiteral("\"exact-v1\"");
-            req.continuationRejected = [&](const QString &) { rejected.store(true); };
+            req.representation.etag = "\"exact-v1\"";
+            req.continuationRejected = [&](const std::string &) { rejected.store(true); };
             auto session = fetcher.open(std::move(req));
 
             QTRY_VERIFY_WITH_TIMEOUT(rejected.load(), 3000);
@@ -1204,13 +1204,13 @@ private slots:
             HostStreamFetcher fetcher;
             std::atomic<bool> failed{false};
             NetworkStreamRequest req;
-            req.url = QString(QStringLiteral("http://127.0.0.1:%1/missing-init-validator").arg(server.serverPort()));
-            req.deliveryKind = QStringLiteral("loopback-gateway");
+            req.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/missing-init-validator";
+            req.deliveryKind = "loopback-gateway";
             req.representation.mode = StreamRepresentation::Mode::Ranged;
             req.representation.contentLength = payload.size();
-            if (useEtag) req.representation.etag = QStringLiteral("\"exact-v1\"");
-            else req.representation.identity = QStringLiteral("rep_abc.123");
-            req.fatalError = [&](const QString &) { failed.store(true); };
+            if (useEtag) req.representation.etag = "\"exact-v1\"";
+            else req.representation.identity = "rep_abc.123";
+            req.fatalError = [&](const std::string &) { failed.store(true); };
             auto session = fetcher.open(std::move(req));
 
             QTRY_VERIFY_WITH_TIMEOUT(failed.load(), 3000);
@@ -1268,8 +1268,8 @@ private slots:
 
         HostStreamFetcher fetcher;
         NetworkStreamRequest req;
-        req.url = QString(QStringLiteral("http://127.0.0.1:%1/seek-race").arg(server.serverPort()));
-        req.deliveryKind = QStringLiteral("loopback-gateway");
+        req.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/seek-race";
+        req.deliveryKind = "loopback-gateway";
         req.representation.mode = StreamRepresentation::Mode::Sequential;
         req.bitrateKbps = 4096;
         auto session = fetcher.open(std::move(req));
@@ -1417,11 +1417,11 @@ private slots:
             GStreamerPlaybackBackend backend;
             backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
             backend.setContinuationStallTimeoutMs(350);
-            backend.setServiceSourceCheck([](const QString &) { return true; });
+            backend.setServiceSourceCheck([](const std::string &) { return true; });
             muzaiten::test::NativeSignalSpy stalled(backend.serviceContinuationStalled);
 
-            const QString url(QStringLiteral("http://127.0.0.1:%1/backpressure").arg(server.serverPort()));
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.hwm"), QStringLiteral("bp")}.toUri(), url);
+            const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/backpressure";
+            backend.setSourceIdentity(MediaRef{QStringLiteral("example.hwm"), QStringLiteral("bp")}.toUri().toStdString(), url);
             backend.play(url);
 
             QTRY_VERIFY_WITH_TIMEOUT([&]() {
@@ -1463,13 +1463,13 @@ private slots:
             GStreamerPlaybackBackend backend;
             backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
             backend.setContinuationStallTimeoutMs(400);
-            backend.setServiceSourceCheck([](const QString &) { return true; });
+            backend.setServiceSourceCheck([](const std::string &) { return true; });
             muzaiten::test::NativeSignalSpy stalled(backend.serviceContinuationStalled);
 
-            const QString url(QStringLiteral("http://127.0.0.1:%1/hwm-hold").arg(server.serverPort()));
+            const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/hwm-hold";
             const auto attempt = PlaybackTiming::request();
             backend.setTimingAttempt(attempt);
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.hwm"), QStringLiteral("hold")}.toUri(), url);
+            backend.setSourceIdentity(MediaRef{QStringLiteral("example.hwm"), QStringLiteral("hold")}.toUri().toStdString(), url);
             backend.play(url);
 
             QTRY_VERIFY_WITH_TIMEOUT([&]() {
@@ -1509,12 +1509,12 @@ private slots:
             GStreamerPlaybackBackend backend;
             backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
             backend.setContinuationStallTimeoutMs(2500);
-            backend.setServiceSourceCheck([](const QString &) { return true; });
+            backend.setServiceSourceCheck([](const std::string &) { return true; });
             muzaiten::test::NativeSignalSpy stalled(backend.serviceContinuationStalled);
             muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
 
-            const QString url(QStringLiteral("http://127.0.0.1:%1/hwm-close").arg(server.serverPort()));
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.hwm"), QStringLiteral("close")}.toUri(), url);
+            const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/hwm-close";
+            backend.setSourceIdentity(MediaRef{QStringLiteral("example.hwm"), QStringLiteral("close")}.toUri().toStdString(), url);
             backend.play(url);
 
             QTRY_VERIFY_WITH_TIMEOUT([&]() {
@@ -1914,22 +1914,22 @@ private slots:
 
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
-        backend.setServiceSourceCheck([](const QString &) { return true; });
-        backend.errorOccurred.connect([&](const QString &msg) {
-            observedErrors.append(msg);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        backend.errorOccurred.connect([&](const std::string &msg) {
+            observedErrors.append(QString::fromStdString(msg));
         });
-        backend.technicalInfoChanged.connect([&](const QString &msg) {
-            observedTech.append(msg);
+        backend.technicalInfoChanged.connect([&](const std::string &msg) {
+            observedTech.append(QString::fromStdString(msg));
         });
 
         QList<quint64> attempts;
         for (const QString &path : {QStringLiteral("/ok"), QStringLiteral("/redir"),
                                     QStringLiteral("/hls"), QStringLiteral("/err500")}) {
-            const QString url(QStringLiteral("http://127.0.0.1:%1%2?token=%3").arg(server.serverPort()).arg(path, secretToken));
+            const std::string url = QStringLiteral("http://127.0.0.1:%1%2?token=%3").arg(server.serverPort()).arg(path, secretToken).toStdString();
             const auto attempt = PlaybackTiming::request();
             attempts.append(attempt);
             backend.setTimingAttempt(attempt);
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.secret"), path}.toUri(), url);
+            backend.setSourceIdentity(MediaRef{QStringLiteral("example.secret"), path}.toUri().toStdString(), url);
             muzaiten::test::NativeSignalSpy finished(backend.finished);
             const int errBefore = observedErrors.size();
             backend.play(url);
@@ -1957,7 +1957,7 @@ private slots:
         for (const quint64 attempt : attempts) {
             const QString json = muzaiten::jsonqt::toJsonQString(
                 TimingHistory::instance().playback(
-                    QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false));
+                    PlaybackTiming::attemptToken(attempt), false));
             checkClean(QStringLiteral("TimingHistory"), json);
         }
     }
@@ -2010,12 +2010,12 @@ private slots:
 
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
-        backend.setServiceSourceCheck([](const QString &) { return true; });
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
 
         // Loopback localhost URL bypasses proxy and succeeds.
         {
-            const QString url(QStringLiteral("http://localhost:%1/good").arg(origin.serverPort()));
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.proxy"), QStringLiteral("good")}.toUri(), url);
+            const std::string url = "http://localhost:" + std::to_string(origin.serverPort()) + "/good";
+            backend.setSourceIdentity(MediaRef{QStringLiteral("example.proxy"), QStringLiteral("good")}.toUri().toStdString(), url);
             muzaiten::test::NativeSignalSpy finished(backend.finished);
             backend.play(url);
             QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 4000);
@@ -2023,8 +2023,8 @@ private slots:
 
         // Redirect, DASH MIME, and sniffed #EXTM3U are all refused.
         for (const QString &path : {QStringLiteral("/redir"), QStringLiteral("/dash"), QStringLiteral("/sniff-hls")}) {
-            const QString url(QStringLiteral("http://127.0.0.1:%1%2").arg(origin.serverPort()).arg(path));
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.proxy"), path}.toUri(), url);
+            const std::string url = QStringLiteral("http://127.0.0.1:%1%2").arg(origin.serverPort()).arg(path).toStdString();
+            backend.setSourceIdentity(MediaRef{QStringLiteral("example.proxy"), path}.toUri().toStdString(), url);
             muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
             backend.play(url);
             QTRY_VERIFY_WITH_TIMEOUT(!errors.isEmpty(), 4000);
@@ -2038,22 +2038,22 @@ private slots:
     void profileSettingAndEnvSwitch()
     {
         PlaybackProfile p;
-        QCOMPARE(p.streamFetcher, QStringLiteral("auto"));
+        QCOMPARE(p.streamFetcher, std::string("auto"));
         QCOMPARE(p.streamBufferMb, kDefaultStreamBufferMb);
         QCOMPARE(p.openingCacheMb, 32);
         QCOMPARE(kDefaultStreamBufferMb, 16);
 
-        p.streamFetcher = QStringLiteral("host");
+        p.streamFetcher = "host";
         p.streamBufferMb = 24;
         p.openingCacheMb = 48;
         const PlaybackProfile roundTripped = playbackProfileFromJson(playbackProfileToJson(p));
-        QCOMPARE(roundTripped.streamFetcher, QStringLiteral("host"));
+        QCOMPARE(roundTripped.streamFetcher, std::string("host"));
         QCOMPARE(roundTripped.streamBufferMb, 24);
         QCOMPARE(roundTripped.openingCacheMb, 48);
 
         const PlaybackProfile clamped = playbackProfileFromJson(
-            QStringLiteral(R"({"streamFetcher":"invalid","streamBufferMb":9999,"openingCacheMb":9999})"));
-        QCOMPARE(clamped.streamFetcher, QStringLiteral("auto"));
+            R"({"streamFetcher":"invalid","streamBufferMb":9999,"openingCacheMb":9999})");
+        QCOMPARE(clamped.streamFetcher, std::string("auto"));
         QCOMPARE(clamped.streamBufferMb, 256);
         QCOMPARE(clamped.openingCacheMb, 256);
 
@@ -2068,14 +2068,14 @@ private slots:
 
         qunsetenv("MUZAITEN_STREAM_FETCHER");
         QCOMPARE(defaultStreamFetcherMode(), StreamFetcherMode::Host);
-        QCOMPARE(resolveStreamFetcherMode(QStringLiteral("host")), StreamFetcherMode::Host);
-        QCOMPARE(resolveStreamFetcherMode(QStringLiteral("gstreamer")), StreamFetcherMode::GStreamer);
-        QCOMPARE(resolveStreamFetcherMode(QStringLiteral("auto")), defaultStreamFetcherMode());
+        QCOMPARE(resolveStreamFetcherMode("host"), StreamFetcherMode::Host);
+        QCOMPARE(resolveStreamFetcherMode("gstreamer"), StreamFetcherMode::GStreamer);
+        QCOMPARE(resolveStreamFetcherMode("auto"), defaultStreamFetcherMode());
 
         qputenv("MUZAITEN_STREAM_FETCHER", "host");
-        QCOMPARE(resolveStreamFetcherMode(QStringLiteral("gstreamer")), StreamFetcherMode::Host);
+        QCOMPARE(resolveStreamFetcherMode("gstreamer"), StreamFetcherMode::Host);
         qputenv("MUZAITEN_STREAM_FETCHER", "gstreamer");
-        QCOMPARE(resolveStreamFetcherMode(QStringLiteral("host")), StreamFetcherMode::GStreamer);
+        QCOMPARE(resolveStreamFetcherMode("host"), StreamFetcherMode::GStreamer);
 
         qunsetenv("MUZAITEN_STREAM_BUFFER_MB");
         QCOMPARE(resolveStreamBufferBytes(16), qint64(16) * 1024 * 1024);
@@ -2201,12 +2201,12 @@ private slots:
             player.playAt(0, true, false, false, true, ResolvePurpose::Play, attempt);
 
             QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Error, 5000);
-            QCOMPARE(backend->lastErrorCode(), QStringLiteral("source_open_failed"));
+            QCOMPARE(backend->lastErrorCode(), std::string("source_open_failed"));
             QCOMPARE(player.playbackErrorCode(), QStringLiteral("source_open_failed"));
             QVERIFY(!player.playbackErrorMessage().isEmpty());
 
             const muzaiten::native::Json timing = TimingHistory::instance().playback(
-                QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false);
+                PlaybackTiming::attemptToken(attempt), false);
             bool sawReason = false;
             for (const auto &playVal : muzaiten::jsonqt::fieldArray(timing, "plays")) {
                 for (const auto &row : muzaiten::jsonqt::fieldArray(playVal, "rows")) {
@@ -2265,7 +2265,7 @@ private slots:
         resolver.currentUrl = QString(QStringLiteral("http://127.0.0.1:%1/dash.m4a").arg(server.serverPort()));
         resolver.representation.mode = StreamRepresentation::Mode::Ranged;
         resolver.representation.contentLength = dash.size();
-        resolver.representation.etag = u"\"dash-v1\""_s;
+        resolver.representation.etag = "\"dash-v1\"";
         resolver.durationMs = 60000;
 
         auto *backend = new GStreamerPlaybackBackend;
@@ -2344,18 +2344,18 @@ private slots:
 
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
-        backend.setServiceSourceCheck([](const QString &) { return true; });
-        const QString url(u"http://127.0.0.1:"_s + QString::number(server.serverPort()) + u"/adopt"_s);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/adopt";
         PlaybackBackend::ServiceStreamInfo info;
-        info.deliveryKind = u"loopback-gateway"_s;
-        info.openingKey = u"adopt-rebind"_s;
-        info.extensionId = u"example.fetcher"_s;
-        info.connectionId = u"acct-1"_s;
+        info.deliveryKind = "loopback-gateway";
+        info.openingKey = "adopt-rebind";
+        info.extensionId = "example.fetcher";
+        info.connectionId = "acct-1";
         info.bitrateKbps = 128;
         info.durationMs = 20000;
         info.representation.mode = StreamRepresentation::Mode::Ranged;
         info.representation.contentLength = wav.size();
-        info.representation.etag = u"\"v1\""_s;
+        info.representation.etag = "\"v1\"";
 
         backend.prepareServiceOpening(url, info, false);
         QTRY_VERIFY_WITH_TIMEOUT(backend.preparedServiceOpeningUsable(url), 3000);
@@ -2364,7 +2364,7 @@ private slots:
 
         const quint64 attempt = PlaybackTiming::request();
         backend.setTimingAttempt(attempt);
-        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"adopt"_s}.toUri(), url);
+        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"adopt"_s}.toUri().toStdString(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
         QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 100, 3000);
@@ -2375,7 +2375,7 @@ private slots:
         // Without rebindRuntimeHooks(), continuationRejected would remain unbound and never surface an error.
         firstSocket->disconnectFromHost();
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
-        QCOMPARE(backend.lastErrorCode(), u"continuation_rejected"_s);
+        QCOMPARE(backend.lastErrorCode(), std::string("continuation_rejected"));
         backend.stop();
     }
 
@@ -2473,14 +2473,14 @@ private slots:
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
         backend.setStreamBufferCapacityOverride(256 * 1024);
-        backend.setServiceSourceCheck([](const QString &) { return true; });
-        const QString url(QStringLiteral("http://127.0.0.1:%1/no-reresolve").arg(server.serverPort()));
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/no-reresolve";
         PlaybackBackend::ServiceStreamInfo info;
-        info.deliveryKind = u"loopback-gateway"_s;
-        info.extensionId = u"example.fetcher"_s;
+        info.deliveryKind = "loopback-gateway";
+        info.extensionId = "example.fetcher";
         info.durationMs = 60000;
         info.representation.mode = StreamRepresentation::Mode::Sequential;
-        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"no-reresolve"_s}.toUri(), url);
+        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"no-reresolve"_s}.toUri().toStdString(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
         QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 250, 5000);
@@ -2492,7 +2492,7 @@ private slots:
 
         backend.seek(10000);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
-        QCOMPARE(backend.lastErrorCode(), u"seek_failed"_s);
+        QCOMPARE(backend.lastErrorCode(), std::string("seek_failed"));
         backend.stop();
     }
 
@@ -2544,8 +2544,8 @@ private slots:
 
             HostStreamFetcher fetcher;
             NetworkStreamRequest req;
-            req.url = QString(QStringLiteral("http://127.0.0.1:%1/spillover").arg(server.serverPort()));
-            req.deliveryKind = u"loopback-gateway"_s;
+            req.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/spillover";
+            req.deliveryKind = "loopback-gateway";
             req.representation.mode = StreamRepresentation::Mode::Sequential;
             req.bufferCapacityBytes = 64 * 1024;
             req.bitrateKbps = 512;
@@ -2569,8 +2569,9 @@ private slots:
                         ++backwardSeeks;
                     }
                 }
-                qint64 offset = -1;
-                const QByteArray slice = session->readBytes(4096, &offset);
+                std::int64_t offset = -1;
+                const std::string sliceStr = session->readBytes(4096, &offset);
+                const QByteArray slice(sliceStr.data(), static_cast<qsizetype>(sliceStr.size()));
                 if (!slice.isEmpty()) {
                     QCOMPARE(offset, static_cast<qint64>(collected.size()));
                     const QByteArray expected = payload.mid(static_cast<qsizetype>(offset), slice.size());
@@ -2604,8 +2605,8 @@ private slots:
 
             HostStreamFetcher fetcher;
             NetworkStreamRequest req;
-            req.url = QString(QStringLiteral("http://127.0.0.1:%1/small-skip").arg(server.serverPort()));
-            req.deliveryKind = u"loopback-gateway"_s;
+            req.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/small-skip";
+            req.deliveryKind = "loopback-gateway";
             req.representation.mode = StreamRepresentation::Mode::Sequential;
             req.bufferCapacityBytes = 16 * 1024;
             req.allowSequentialForwardSkip = true;
@@ -2621,8 +2622,9 @@ private slots:
             QElapsedTimer guard;
             guard.start();
             while (tail.size() < (kTotalBytes - kSkipTarget) && guard.elapsed() < 8000) {
-                qint64 offset = -1;
-                const QByteArray slice = session->readBytes(4096, &offset);
+                std::int64_t offset = -1;
+                const std::string sliceStr = session->readBytes(4096, &offset);
+                const QByteArray slice(sliceStr.data(), static_cast<qsizetype>(sliceStr.size()));
                 if (!slice.isEmpty()) {
                     QCOMPARE(offset, kSkipTarget + static_cast<qint64>(tail.size()));
                     const QByteArray expected = payload.mid(static_cast<qsizetype>(offset), slice.size());
@@ -2674,20 +2676,20 @@ private slots:
 
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
-        backend.setServiceSourceCheck([](const QString &) { return true; });
-        const QString url(QStringLiteral("http://127.0.0.1:%1/revoke-cont").arg(server.serverPort()));
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/revoke-cont";
 
         PlaybackBackend::ServiceStreamInfo info;
-        info.deliveryKind = u"loopback-gateway"_s;
-        info.extensionId = u"example.fetcher"_s;
-        info.connectionId = u"conn-1"_s;
-        info.leaseId = u"lease-1"_s;
-        info.openingKey = u"example.fetcher:revoke-cont"_s;
+        info.deliveryKind = "loopback-gateway";
+        info.extensionId = "example.fetcher";
+        info.connectionId = "conn-1";
+        info.leaseId = "lease-1";
+        info.openingKey = "example.fetcher:revoke-cont";
         info.durationMs = 4000;
         info.representation.mode = StreamRepresentation::Mode::Ranged;
         info.representation.contentLength = wav.size();
-        info.representation.etag = u"\"rev-1\""_s;
-        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"revoke-cont"_s}.toUri(), url);
+        info.representation.etag = "\"rev-1\"";
+        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"revoke-cont"_s}.toUri().toStdString(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
 
@@ -2696,11 +2698,11 @@ private slots:
         QCOMPARE(requests, 1);
 
         // Revoking the active lease prevents any further HTTP Range continuation after disconnect.
-        backend.purgeServiceOpenings(u"example.fetcher"_s, u"conn-1"_s, u"lease-1"_s);
+        backend.purgeServiceOpenings("example.fetcher", "conn-1", "lease-1");
         firstSocket->disconnectFromHost();
 
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
-        QCOMPARE(backend.lastErrorCode(), u"continuation_rejected"_s);
+        QCOMPARE(backend.lastErrorCode(), std::string("continuation_rejected"));
         QCOMPARE(requests, 1);
         backend.stop();
     }

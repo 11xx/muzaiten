@@ -231,7 +231,8 @@ private:
         if (!m_playlists) {
             m_playlists = std::make_unique<PlaylistDatabase>(
                 QStringLiteral("scan-playlists-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-            m_playlistsOpen = m_playlists->openForScan(m_options.playlists.path(), m_databasePath.path());
+            m_playlistsOpen = m_playlists->openForScan(QString::fromStdString(m_options.playlists.path()),
+                                                       QString::fromStdString(m_databasePath.path()));
         }
         return m_playlistsOpen;
     }
@@ -304,7 +305,7 @@ private:
         }
         auto database = std::make_unique<Database>(
             QStringLiteral("scan-ingest-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-        if (!database->open(m_databasePath.path())) {
+        if (!database->open(QString::fromStdString(m_databasePath.path()))) {
             m_error = database->lastError();
             return false;
         }
@@ -331,9 +332,7 @@ private:
 
     void holdForWalBrake(const ScanDelivery &delivery)
     {
-        const QByteArray walBytes = (m_databasePath.path() + QStringLiteral("-wal")).toUtf8();
-        const std::filesystem::path walPath(
-            std::string(walBytes.constData(), static_cast<std::size_t>(walBytes.size())));
+        const std::filesystem::path walPath(m_databasePath.path() + "-wal");
         std::error_code ec;
         const auto sz = std::filesystem::file_size(walPath, ec);
         if ((ec ? 0 : static_cast<qint64>(sz)) <= m_options.walBrakeBytes) {

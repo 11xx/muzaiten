@@ -286,7 +286,7 @@ private slots:
         }
         QVERIFY2(m_client->isReady(), qPrintable(startupErr));
         QVERIFY(drain(*m_client));
-        QVERIFY2(!ipc().serverPath().isEmpty(), qPrintable(ipc().lastError()));
+        QVERIFY2(!ipc().serverPath().empty(), ipc().lastError().c_str());
 
         player().setClock(m_clock.monotonicProvider());
         player().setSessionClock(m_clock.monotonicProvider(), m_clock.wallProvider());
@@ -354,7 +354,7 @@ private slots:
     // ---- I1 + I8 + I12: multi-client reconnect undo, generation fencing, dedup, mismatch, expiry, incarnation ----
     void multiClientReconnectUndoFencingAndDedup()
     {
-        const QString sock = ipc().serverPath();
+        const QString sock = QString::fromStdString(ipc().serverPath());
         const QString gen = QStringLiteral("gen-ipc-1");
         const qint64 inc = static_cast<qint64>(core().ipcIncarnation());
 
@@ -666,7 +666,7 @@ private slots:
         const auto clearResolver = qScopeGuard([this] { player().setMediaResolver(nullptr); });
         m_backend->autoEmitFirstAudio = false;
 
-        const QString sock = ipc().serverPath();
+        const QString sock = QString::fromStdString(ipc().serverPath());
         const QString gen = QStringLiteral("gen-ipc-1");
 
         JsonLineClient subClient;
@@ -861,9 +861,9 @@ private slots:
 
         output().setFrontendAvailable(true);
         PlaybackProfile prof;
-        prof.mode = QStringLiteral("shared");
-        prof.deviceId = QStringLiteral("alsa_card.dsd");
-        prof.device = QStringLiteral("hw:3");
+        prof.mode = "shared";
+        prof.deviceId = "alsa_card.dsd";
+        prof.device = "hw:3";
         prof.allowResample = false;
         output().initializeProfile(prof);
 
@@ -884,7 +884,7 @@ private slots:
         const quint64 promptId = output().takeoverRequestId();
         QVERIFY(promptId != 0);
 
-        const QString sock = ipc().serverPath();
+        const QString sock = QString::fromStdString(ipc().serverPath());
         const QString gen = QStringLiteral("gen-ipc-1");
 
         JsonLineClient semanticAgent;
@@ -1013,7 +1013,7 @@ private slots:
             QVERIFY(ctlDir.isValid());
             DesktopControl desktopCtl(ctlDir.path(), gen);
             QVERIFY(desktopCtl.listen());
-            const QString ctlSock = IpcSocket::controlPath(ctlDir.path());
+            const QString ctlSock = QString::fromStdString(IpcSocket::controlPath(ctlDir.path().toStdString()));
 
             JsonLineClient semCtl;
             JsonLineClient diagCtl;
@@ -1095,14 +1095,14 @@ private slots:
         QTemporaryDir leakDir;
         QVERIFY(leakDir.isValid());
         IpcServer leakyServer;
-        leakyServer.setHandler([&](const QString &cmd, const muzaiten::native::Json &) -> muzaiten::native::Json {
+        leakyServer.setHandler([&](const std::string &cmd, const muzaiten::native::Json &) -> muzaiten::native::Json {
             using muzaiten::native::Json;
             namespace jsonqt = muzaiten::jsonqt;
-            if (cmd == QLatin1String("subscribe")) {
-                leakyServer.setCurrentClientSubscribed(true, {QStringLiteral("trace")}, 0);
+            if (cmd == "subscribe") {
+                leakyServer.setCurrentClientSubscribed(true, {"trace"}, 0);
                 return Json{{"subscribed", true}};
             }
-            if (cmd == QLatin1String("leak-error")) {
+            if (cmd == "leak-error") {
                 return Json{{"error", jsonqt::jstr(
                          QStringLiteral("Failed with %1 Authorization: Bearer %2 Cookie: SAPISID=%3 api_key=%4 mem=%5 vault=%6 field=%7")
                              .arg(canaryOAuth, canaryBearer, canaryCookie, canaryApiKey,
@@ -1126,7 +1126,7 @@ private slots:
             };
         });
         const QString leakSock = leakDir.filePath(QStringLiteral("leak.sock"));
-        QVERIFY(leakyServer.listen(leakSock));
+        QVERIFY(leakyServer.listen(leakSock.toStdString()));
 
         JsonLineClient leakProbe;
         QVERIFY(leakProbe.connectTo(leakSock));
@@ -1135,7 +1135,7 @@ private slots:
         QVERIFY(projReply.value(QStringLiteral("ok")).toBool());
         const QJsonObject errReply = leakProbe.requestReply({{QStringLiteral("command"), QStringLiteral("leak-error")}});
         QVERIFY(!errReply.value(QStringLiteral("ok")).toBool());
-        leakyServer.publishEvent(QStringLiteral("trace"), 1, muzaiten::native::Json{
+        leakyServer.publishEvent("trace", 1, muzaiten::native::Json{
             {"type", "trace"},
             {"cookie", muzaiten::jsonqt::jstr(canaryCookie)},
             {"msg", muzaiten::jsonqt::jstr(QStringLiteral("event %1 %2 %3").arg(canaryOAuth, canarySessionMem, canaryProtected))},
@@ -1145,7 +1145,7 @@ private slots:
         const QByteArray combinedWire = diagClient.allRawBytes()
             + nonInteractiveAdmin.allRawBytes()
             + leakProbe.allRawBytes()
-            + muzaiten::jsonqt::toJsonBytes(TimingHistory::instance().playback(QStringLiteral("attempt-canary"), false));
+            + muzaiten::jsonqt::toJsonBytes(TimingHistory::instance().playback("attempt-canary", false));
         QVERIFY(!combinedWire.isEmpty());
         for (const QString &canary : allCanaries) {
             QVERIFY2(!combinedWire.contains(canary.toUtf8()),
@@ -1165,7 +1165,7 @@ private slots:
         tight.maxDeltaBacklog = 8;
         ipc().setLimits(tight);
 
-        const QString sock = ipc().serverPath();
+        const QString sock = QString::fromStdString(ipc().serverPath());
         const QString gen = QStringLiteral("gen-ipc-1");
 
         // Start real audible playback on FakeBackend so we verify playback never blocks on a stalled client.
@@ -1177,10 +1177,10 @@ private slots:
 
         // Register an un-reclaimable external pin so diagnostic-status must report it explicitly.
         ipc().registerExternalPin({
-            QStringLiteral("pin-ext-compaction-1"),
-            QStringLiteral("external-indexer"),
-            QStringLiteral("Pinned base snapshot during external export"),
-            gen,
+            "pin-ext-compaction-1",
+            "external-indexer",
+            "Pinned base snapshot during external export",
+            gen.toStdString(),
             1048576,
             false,
         });
@@ -1323,18 +1323,18 @@ private slots:
         capServer.setLimits(capLimits);
 
         QVector<IpcServer::Reply> heldReplies;
-        capServer.setHandler([&](const QString &cmd, const muzaiten::native::Json &) -> muzaiten::native::Json {
-            if (cmd == QLatin1String("hold")) {
+        capServer.setHandler([&](const std::string &cmd, const muzaiten::native::Json &) -> muzaiten::native::Json {
+            if (cmd == "hold") {
                 heldReplies.push_back(capServer.deferReply());
                 return muzaiten::native::Json::object();
             }
-            if (cmd == QLatin1String("big")) {
+            if (cmd == "big") {
                 return muzaiten::native::Json{{"blob", std::string(3000, 'A')}};
             }
             return muzaiten::native::Json{{"pong", true}};
         });
         const QString capSock = capDir.filePath(QStringLiteral("cap.sock"));
-        QVERIFY(capServer.listen(capSock));
+        QVERIFY(capServer.listen(capSock.toStdString()));
 
         // 1. Pending deferred reply cap refuses 3rd concurrent deferral with `client-backpressure` while sibling stays healthy.
         JsonLineClient holdClient;
@@ -1407,7 +1407,7 @@ private slots:
         replyCapLimits.maxReadyReplyBytes = 256 * 1024;
         ipc().setLimits(replyCapLimits);
 
-        const QString sock = ipc().serverPath();
+        const QString sock = QString::fromStdString(ipc().serverPath());
         const QString gen = QStringLiteral("gen-ipc-1");
 
         JsonLineClient healthy;
@@ -1539,8 +1539,8 @@ private slots:
 
         int executedSideEffects = 0;
         QVector<IpcServer::Reply> held;
-        server.setHandler([&](const QString &cmd, const muzaiten::native::Json &args) -> muzaiten::native::Json {
-            if (cmd == QLatin1String("defer-mutate")) {
+        server.setHandler([&](const std::string &cmd, const muzaiten::native::Json &args) -> muzaiten::native::Json {
+            if (cmd == "defer-mutate") {
                 auto reply = server.deferReply();
                 if (!reply) {
                     return muzaiten::native::Json{{"error", "Deferred reply unavailable"}};
@@ -1553,7 +1553,7 @@ private slots:
             return muzaiten::native::Json{{"ok_ping", true}};
         });
         const QString sock = dir.filePath(QStringLiteral("defer.sock"));
-        QVERIFY(server.listen(sock));
+        QVERIFY(server.listen(sock.toStdString()));
 
         JsonLineClient client;
         QVERIFY(client.connectTo(sock));
@@ -1604,7 +1604,7 @@ private slots:
         QVERIFY(desktopCtl.listen());
 
         JsonLineClient ctlClient;
-        QVERIFY(ctlClient.connectTo(IpcSocket::controlPath(ctlDir.path())));
+        QVERIFY(ctlClient.connectTo(QString::fromStdString(IpcSocket::controlPath(ctlDir.path().toStdString()))));
         // Occupy all 32 deferred slots with short-lived `startup` wait requests.
         for (int i = 0; i < cap; ++i) {
             ctlClient.sendRaw({
@@ -1640,7 +1640,7 @@ private slots:
     // ---- Item #4 witness: global actor/byte bounds + read-only bypass + idle expiry sweep on dedup cache ----
     void dedupCacheGlobalBoundsAndReadOnlyBypass()
     {
-        const QString sock = ipc().serverPath();
+        const QString sock = QString::fromStdString(ipc().serverPath());
         const QString gen = QStringLiteral("gen-ipc-1");
         const qint64 inc = static_cast<qint64>(core().ipcIncarnation());
 
@@ -1821,7 +1821,7 @@ private slots:
         QCOMPARE(manyRedactor.registeredCount(), kSecretCount);
         const QString firstSecret = QStringLiteral("LIVE_SECRET_RETENTION_0000_CANARY");
         const QString lastSecret = QStringLiteral("LIVE_SECRET_RETENTION_1099_CANARY");
-        QCOMPARE(manyRedactor.redactString(QStringLiteral("a=%1 b=%2").arg(firstSecret, lastSecret)),
+        QCOMPARE(QString::fromStdString(manyRedactor.redactString(QStringLiteral("a=%1 b=%2").arg(firstSecret, lastSecret).toStdString())),
                  QStringLiteral("a=[redacted] b=[redacted]"));
 
         // Duplicate registration + unregistration keeps original live secret redacted.
@@ -1830,11 +1830,11 @@ private slots:
             QCOMPARE(manyRedactor.registeredCount(), kSecretCount + 1);
         }
         QCOMPARE(manyRedactor.registeredCount(), kSecretCount);
-        QCOMPARE(manyRedactor.redactString(firstSecret), QStringLiteral("[redacted]"));
+        QCOMPARE(QString::fromStdString(manyRedactor.redactString(firstSecret.toStdString())), QStringLiteral("[redacted]"));
 
         liveGuards.clear();
         QCOMPARE(manyRedactor.registeredCount(), 0);
-        QCOMPARE(manyRedactor.redactString(firstSecret), firstSecret);
+        QCOMPARE(QString::fromStdString(manyRedactor.redactString(firstSecret.toStdString())), firstSecret);
     }
 };
 

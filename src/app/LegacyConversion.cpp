@@ -432,8 +432,8 @@ private:
     static Database open(const std::filesystem::path &root, const std::filesystem::path &scratch)
     {
         const auto file = root / ".legacy-lineage.sqlite";
-        const QString name = QString::fromStdString(file.string());
-        const auto scope = StorePaths::resolvedPath(QString::fromStdString(root.string()));
+        const std::string name = file.string();
+        const auto scope = StorePaths::resolvedPath(root.string());
         StorePaths::checkDatabase(name, scope, true);
         for (const auto *suffix : {"", "-journal", "-wal", "-shm"}) {
             const auto info = StorePaths::privateFile(file.native() + suffix);
@@ -467,7 +467,7 @@ private:
 Database readLineage(const LegacyPreparation &request)
 {
     const auto file = request.workspace / ".legacy-lineage.sqlite";
-    StorePaths::checkDatabase(QString::fromStdString(file.string()), request.workspace, true);
+    StorePaths::checkDatabase(file.string(), request.workspace, true);
     const auto info = StorePaths::privateFile(file);
     if (!info || (info->st_mode & 077))
         fail(CoreErrorCode::WrongOwner, "The private lineage registry is unavailable");
@@ -519,7 +519,7 @@ public:
 private:
     static std::filesystem::path native(const Capture &source, Store store)
     {
-        return StorePaths::absolute(source.path(store));
+        return StorePaths::absolute(source.path(store).toStdString());
     }
 
     std::string id(std::string_view kind, std::string_view key) const
@@ -640,7 +640,7 @@ LegacyPreparedRecords Converter::run()
     origin = id("origin", "legacy");
     listener = id("listener", "legacy-owner");
     const auto generation = id("generation", request.sourceDigest);
-    const auto scratch = StorePaths::absolute(source.path(Store::Library)).parent_path() / "conversion.sqlite";
+    const auto scratch = StorePaths::absolute(source.path(Store::Library).toStdString()).parent_path() / "conversion.sqlite";
     const int stageFd = ::open(scratch.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (stageFd < 0 || ::fchmod(stageFd, 0600) != 0) {
         if (stageFd >= 0) ::close(stageFd);
@@ -731,14 +731,14 @@ void Converter::trackRows()
         Value::Array genres, media;
         if (!rows.null(30) && rows.integer(28) == 1) {
             const auto bytes = rows.bytes(30);
-            const auto decoded = MetadataBlob::decodeChecked(QByteArray(
-                reinterpret_cast<const char *>(bytes.data()), bytes.size()), rows.integer(29), metadataBytes);
+            const auto decoded = MetadataBlob::decodeChecked(bytes, rows.integer(29), metadataBytes);
             if (decoded) {
-                for (auto it = decoded->tags.cbegin(); it != decoded->tags.cend(); ++it) {
-                    if (it.key().compare("GENRE", Qt::CaseInsensitive) == 0)
-                        for (const auto &tag : it.value()) genres.push_back(text(tag.toStdString()));
-                    if (it.key().compare("MEDIA", Qt::CaseInsensitive) == 0)
-                        for (const auto &tag : it.value()) media.push_back(text(tag.toStdString()));
+                for (const auto &[k, vals] : decoded->tags) {
+                    const QString qk = QString::fromStdString(k);
+                    if (qk.compare("GENRE", Qt::CaseInsensitive) == 0)
+                        for (const auto &tag : vals) genres.push_back(text(tag));
+                    if (qk.compare("MEDIA", Qt::CaseInsensitive) == 0)
+                        for (const auto &tag : vals) media.push_back(text(tag));
                 }
             } else note("tag_archive_unavailable", path);
         }
@@ -925,9 +925,7 @@ void Converter::ratings()
             const auto raw = tracks.bytes(7);
             if (raw.size() > metadataBytes)
                 fail(CoreErrorCode::ResourceRefused, "Legacy tag archive exceeds its record limit");
-            auto archive = MetadataBlob::decodeChecked(
-                QByteArray(reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())),
-                tracks.integer(6), metadataBytes);
+            auto archive = MetadataBlob::decodeChecked(raw, tracks.integer(6), metadataBytes);
             if (archive) { metadata = std::move(*archive); observed = metadata.rawRatingFields; }
         }
         const auto root = std::filesystem::path(request.mediaRoot);
@@ -950,10 +948,10 @@ void Converter::ratings()
             }
         }
         const auto raw = observeFileRating(metadata);
-        const auto addRaw = [&](std::string_view key, const std::optional<QStringList> &values, Value &out) {
+        const auto addRaw = [&](std::string_view key, const std::optional<std::vector<std::string>> &values, Value &out) {
             if (!values) return;
             Value::Array items;
-            for (const auto &value : *values) items.push_back(text(value.toStdString()));
+            for (const auto &value : *values) items.push_back(text(value));
             setMember(out, key, Value{std::move(items)});
         };
         if (raw.fields.rating || raw.fields.fmps) {
@@ -1386,7 +1384,7 @@ void Converter::deliveryRows()
 
 std::unique_ptr<Database> readPlaybackWitnesses(const std::filesystem::path &path)
 {
-    StorePaths::checkDatabase(QString::fromStdString(path.string()), path.parent_path(), true);
+    StorePaths::checkDatabase(path.string(), path.parent_path(), true);
     const auto info = StorePaths::privateFile(path);
     if (!info) return {};
     if (info->st_mode & 077) fail(CoreErrorCode::UnsafePath, "Playback witness database must be private");
@@ -1637,7 +1635,7 @@ void visitPlaylistMatches(const Capture &source, const LegacyPreparation &reques
         requiredAssignment(registry, "generation", request.sourceDigest) != sourceGeneration)
         fail(CoreErrorCode::WrongOwner, "Playlist matches belong to another legacy preparation");
 
-    const Database playlists(StorePaths::absolute(source.path(Store::Playlists)), false);
+    const Database playlists(StorePaths::absolute(source.path(Store::Playlists).toStdString()), false);
     verifyClosure(playlists, options.stopped);
     Query rows(playlists, std::string("SELECT playlist_id,id,ordinal,") + playlistMatchColumns +
         " FROM playlist_items ORDER BY playlist_id,ordinal,id");
@@ -1666,8 +1664,8 @@ void verifyMedia(const LegacyPreparation &request, const QString &digest, const 
 void copyLibraryScope(const Capture &source, const QString &runtimeLibrary, bool ordinaryInstallation,
     const CaptureOptions &options)
 {
-    const Database legacy(StorePaths::absolute(source.path(Store::Library)), false);
-    const Database runtime(StorePaths::absolute(runtimeLibrary), true);
+    const Database legacy(StorePaths::absolute(source.path(Store::Library).toStdString()), false);
+    const Database runtime(StorePaths::absolute(runtimeLibrary.toStdString()), true);
     Transaction transaction(runtime);
     runtime.exec("DELETE FROM scan_roots");
     Query roots(legacy, R"(SELECT path,name,library_enabled,created_at,updated_at,scan_enabled FROM scan_roots ORDER BY id)");
@@ -1686,8 +1684,8 @@ void copyLibraryScope(const Capture &source, const QString &runtimeLibrary, bool
 
 void copyInstallationSettings(const Capture &source, const QString &runtimeState, const CaptureOptions &options)
 {
-    const Database original(StorePaths::absolute(source.path(Store::State)), false);
-    const Database destination(StorePaths::absolute(runtimeState), true);
+    const Database original(StorePaths::absolute(source.path(Store::State).toStdString()), false);
+    const Database destination(StorePaths::absolute(runtimeState.toStdString()), true);
     Transaction transaction(destination);
     Query settings(original, "SELECT key,value,updated_at FROM settings WHERE key NOT IN ('queue.state','queue.snapshots')");
     while (settings.next()) {
@@ -1704,7 +1702,7 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
 {
     const auto state = StorePaths::absolute(runtime.state);
     const auto target = state / playbackWitnessName;
-    StorePaths::checkDatabase(QString::fromStdString(target.string()), state, true);
+    StorePaths::checkDatabase(target.string(), state, true);
 
     const int parent = ::open(state.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (parent < 0) fail(CoreErrorCode::Storage, "Cannot open legacy playback witness directory");
@@ -1730,7 +1728,7 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
         fail(CoreErrorCode::StaleRevision, "Playback witnesses require the exact adopted legacy cut");
 
     const auto registryPath = request.workspace / ".legacy-lineage.sqlite";
-    StorePaths::checkDatabase(QString::fromStdString(registryPath.string()), request.workspace, true);
+    StorePaths::checkDatabase(registryPath.string(), request.workspace, true);
     const Database registry(registryPath, false);
     if (pragma(registry, "PRAGMA application_id") != 1297763394 ||
         !Query(registry, "SELECT 1 FROM legacy_source WHERE identity=?1", request.sourceIdentity).next() ||
@@ -1739,7 +1737,7 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
         fail(CoreErrorCode::WrongOwner, "Playback assignments do not belong to the adopted legacy cut");
 
     const auto staged = state / playbackWitnessStageName;
-    StorePaths::checkDatabase(QString::fromStdString(staged.string()), state, true);
+    StorePaths::checkDatabase(staged.string(), state, true);
 
     const std::string stageBase(playbackWitnessStageName);
     const std::array<std::string, 4> stageFiles{
@@ -1776,7 +1774,7 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
     }
     const std::string stageJournal = stageBase + "-journal";
 
-    const auto original = StorePaths::absolute(source.path(Store::Library));
+    const auto original = StorePaths::absolute(source.path(Store::Library).toStdString());
     const Database library(original, false);
     struct StageGuard {
         int dir;
@@ -1913,11 +1911,10 @@ void PlaybackWitnesses::ensureOpened()
     if (m_opened) return;
     m_opened = true;
     const auto &profile = m_path.profilePaths();
-    const auto anchor = StoreGeneration::legacyAdoptionAnchor(profile,
-        QString::fromStdString(m_path.generationId().text()));
-    if (anchor.isEmpty()) return;
-    const auto state = StorePaths::absolute(QString::fromStdString(
-        (std::filesystem::path(profile.data.toStdString()) / "generations" / anchor.toStdString() / "bridge-runtime" / "state").string()));
+    const auto anchor = StoreGeneration::legacyAdoptionAnchor(profile, m_path.generationId().text());
+    if (anchor.empty()) return;
+    const auto state = StorePaths::absolute(
+        (std::filesystem::path(profile.data) / "generations" / anchor / "bridge-runtime" / "state").string());
     m_witnesses = readPlaybackWitnesses(state / playbackWitnessName);
     if (m_witnesses) {
         validatePlaybackWitnessSchema(*m_witnesses);
@@ -2047,7 +2044,7 @@ std::optional<std::vector<std::string>> relinkRoots(const StoreGeneration &gener
 
     // A checkpointed WAL database may have no sidecars. Immutable mode reads
     // its main file without opening a WAL, and the stamps fence this read.
-    const std::string uri = muzaiten::native::fileUrlFromLocalPath(library.toStdString()) + "?immutable=1";
+    const std::string uri = muzaiten::native::fileUrlFromLocalPath(library) + "?immutable=1";
     sqlite3 *raw = nullptr;
     const int opened = sqlite3_open_v2(uri.c_str(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW, nullptr);
     const std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> config(raw, sqlite3_close_v2);
@@ -2317,7 +2314,7 @@ CoreResult<Json> confirmLegacyRelink(const StoreGeneration &generation, const QS
         relinkCore(generation);
         const auto lockPath = IpcSocket::lockPath(generation.profile().state);
         StorePaths::privateFile(StorePaths::absolute(lockPath));
-        muzaiten::native::LockFile lock(std::filesystem::path(lockPath.toStdString()));
+        muzaiten::native::LockFile lock{std::filesystem::path(lockPath)};
         lock.setStaleLockTimeMs(0);
         if (!lock.tryLock()) fail(CoreErrorCode::Busy, "Muzaiten or an offline owner holds the profile lock");
 
@@ -2348,11 +2345,10 @@ CoreResult<LegacyIdentityReconciliationPlan> planLegacyIdentityReconciliation(
         plan.enabledRoots.erase(dupRoots.begin(), dupRoots.end());
 
         const auto &profile = corePath.profilePaths();
-        const auto anchor = StoreGeneration::legacyAdoptionAnchor(profile,
-            QString::fromStdString(corePath.generationId().text()));
-        if (anchor.isEmpty()) return plan;
-        const auto state = StorePaths::absolute(QString::fromStdString(
-            (std::filesystem::path(profile.data.toStdString()) / "generations" / anchor.toStdString() / "bridge-runtime" / "state").string()));
+        const auto anchor = StoreGeneration::legacyAdoptionAnchor(profile, corePath.generationId().text());
+        if (anchor.empty()) return plan;
+        const auto state = StorePaths::absolute(
+            (std::filesystem::path(profile.data) / "generations" / anchor / "bridge-runtime" / "state").string());
         const auto witnesses = readPlaybackWitnesses(state / playbackWitnessName);
         if (!witnesses) return plan;
         validatePlaybackWitnessSchema(*witnesses);
@@ -2623,11 +2619,11 @@ CoreResult<LegacyIdentityReconciliationCounts> reconcileLegacyIdentities(
 void stageDeliveryContinuity(const Capture &source, const LegacyPreparation &request, const QString &runtimeLibrary,
     const StoreFile &deliveryFile, const CaptureOptions &options)
 {
-    const Database library(StorePaths::absolute(source.path(Store::Library)), false);
-    const Database history(StorePaths::absolute(source.path(Store::History)), false);
-    const Database runtime(StorePaths::absolute(runtimeLibrary), true);
+    const Database library(StorePaths::absolute(source.path(Store::Library).toStdString()), false);
+    const Database history(StorePaths::absolute(source.path(Store::History).toStdString()), false);
+    const Database runtime(StorePaths::absolute(runtimeLibrary.toStdString()), true);
     const auto registryPath = request.workspace / ".legacy-lineage.sqlite";
-    StorePaths::checkDatabase(QString::fromStdString(registryPath.string()), request.workspace, true);
+    StorePaths::checkDatabase(registryPath.string(), request.workspace, true);
     const Database registry(registryPath, false);
     if (pragma(registry, "PRAGMA application_id") != 1297763394 ||
         !Query(registry, "SELECT 1 FROM legacy_source WHERE identity=?1", request.sourceIdentity).next())

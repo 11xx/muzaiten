@@ -15,42 +15,42 @@ private slots:
 void MetadataBlobTest::roundTripsTagsAndTech()
 {
     MetadataBlob::FullMetadata original;
-    original.tags.insert(QStringLiteral("TITLE"), {QStringLiteral("Björk — Jóga")});
-    original.tags.insert(QStringLiteral("ALBUMARTIST"), {QStringLiteral("Björk")});
-    original.tags.insert(QStringLiteral("MUSICBRAINZ_TRACKID"), {QStringLiteral("abc-123")});
+    original.tags.emplace("TITLE", std::vector<std::string>{"Björk — Jóga"});
+    original.tags.emplace("ALBUMARTIST", std::vector<std::string>{"Björk"});
+    original.tags.emplace("MUSICBRAINZ_TRACKID", std::vector<std::string>{"abc-123"});
     original.bitrateKbps = 1024;
     original.sampleRateHz = 44100;
     original.channels = 2;
     original.bitDepth = 24;
-    original.codec = QStringLiteral("flac");
+    original.codec = "flac";
 
     const MetadataBlob::Encoded encoded = MetadataBlob::encode(original);
-    QVERIFY(!encoded.data.isEmpty());
+    QVERIFY(!encoded.data.empty());
     QVERIFY(encoded.rawSize > 0);
 
     const MetadataBlob::FullMetadata decoded = MetadataBlob::decode(encoded.data, encoded.rawSize);
-    QCOMPARE(decoded.tags.value(QStringLiteral("TITLE")), QStringList{QStringLiteral("Björk — Jóga")});
-    QCOMPARE(decoded.tags.value(QStringLiteral("ALBUMARTIST")), QStringList{QStringLiteral("Björk")});
-    QCOMPARE(decoded.tags.value(QStringLiteral("MUSICBRAINZ_TRACKID")), QStringList{QStringLiteral("abc-123")});
+    QCOMPARE(decoded.tags.at("TITLE"), (std::vector<std::string>{"Björk — Jóga"}));
+    QCOMPARE(decoded.tags.at("ALBUMARTIST"), (std::vector<std::string>{"Björk"}));
+    QCOMPARE(decoded.tags.at("MUSICBRAINZ_TRACKID"), (std::vector<std::string>{"abc-123"}));
     QCOMPARE(decoded.bitrateKbps, 1024);
     QCOMPARE(decoded.sampleRateHz, 44100);
     QCOMPARE(decoded.channels, 2);
     QCOMPARE(decoded.bitDepth, 24);
-    QCOMPARE(decoded.codec, QStringLiteral("flac"));
+    QCOMPARE(decoded.codec, std::string("flac"));
 }
 
 void MetadataBlobTest::preservesMultiValuedTags()
 {
     MetadataBlob::FullMetadata original;
-    original.tags.insert(QStringLiteral("ARTIST"), {QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("C")});
-    original.tags.insert(QStringLiteral("GENRE"), {QStringLiteral("Electronic"), QStringLiteral("Ambient")});
+    original.tags.emplace("ARTIST", std::vector<std::string>{"A", "B", "C"});
+    original.tags.emplace("GENRE", std::vector<std::string>{"Electronic", "Ambient"});
 
     const MetadataBlob::Encoded encoded = MetadataBlob::encode(original);
     const MetadataBlob::FullMetadata decoded = MetadataBlob::decode(encoded.data, encoded.rawSize);
 
-    QCOMPARE(decoded.tags.value(QStringLiteral("ARTIST")).size(), 3);
-    QCOMPARE(decoded.tags.value(QStringLiteral("ARTIST")).at(2), QStringLiteral("C"));
-    QCOMPARE(decoded.tags.value(QStringLiteral("GENRE")).size(), 2);
+    QCOMPARE(decoded.tags.at("ARTIST").size(), std::size_t{3});
+    QCOMPARE(decoded.tags.at("ARTIST").at(2), std::string("C"));
+    QCOMPARE(decoded.tags.at("GENRE").size(), std::size_t{2});
 }
 
 void MetadataBlobTest::emptyMetadataIsEmpty()
@@ -69,7 +69,9 @@ void MetadataBlobTest::emptyMetadataIsEmpty()
 
 void MetadataBlobTest::decodeRejectsGarbage()
 {
-    const MetadataBlob::FullMetadata decoded = MetadataBlob::decode(QByteArrayLiteral("not a zstd frame"), 100);
+    const std::string garbage = "not a zstd frame";
+    const MetadataBlob::FullMetadata decoded = MetadataBlob::decode(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(garbage.data()), garbage.size()), 100);
     QVERIFY(MetadataBlob::isEmpty(decoded));
 }
 

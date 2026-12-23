@@ -20,11 +20,11 @@ constexpr int kFftSize = FftPlan::kSize;
 constexpr int kMaxChannels = 8;
 constexpr int kFramesPerSecond = 30;
 constexpr int kBands = std::tuple_size_v<decltype(Analysis::bands)>;
-constexpr qint64 kLease = GST_SECOND;
-constexpr qint64 kMaxAge = 180 * GST_MSECOND;
+constexpr std::int64_t kLease = GST_SECOND;
+constexpr std::int64_t kMaxAge = 180 * GST_MSECOND;
 constexpr gsize kMaxBufferBytes = 4 * 1024 * 1024;
 
-qint64 nowNs()
+std::int64_t nowNs()
 {
     using namespace std::chrono;
     return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
@@ -37,15 +37,15 @@ struct GstPlaybackAnalysis::Analyzer {
     // only small aggregate frames, scheduled at their sink running times.
     struct Frame {
         Analysis value;
-        quint64 generation = 0;
-        qint64 due = 0;
+        std::uint64_t generation = 0;
+        std::int64_t due = 0;
     };
     std::array<Frame, 48> frames{};
     std::atomic<size_t> head{0};
     std::atomic<size_t> tail{0};
     Frame latest;
 
-    Analysis read(quint64 epoch, qint64 now)
+    Analysis read(std::uint64_t epoch, std::int64_t now)
     {
         auto pos = tail.load(std::memory_order_relaxed);
         const auto end = head.load(std::memory_order_acquire);
@@ -64,15 +64,15 @@ struct GstPlaybackAnalysis::Analyzer {
     }
 
     GstAudioInfo format{};
-    quint64 generation = 0;
-    quint64 sequence = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t sequence = 0;
     int stride = 0;
     int hop = 0;
     int width = 0;
     int position = 0;
     int partial = 0;
     int measured = 0;
-    qint64 lastEnd = 0;
+    std::int64_t lastEnd = 0;
     double squares = 0;
     float peak = 0;
     std::array<float, kMaxChannels> sums{};
@@ -91,7 +91,7 @@ struct GstPlaybackAnalysis::Analyzer {
         sums.fill(0);
     }
 
-    void configure(GstPad *pad, quint64 epoch)
+    void configure(GstPad *pad, std::uint64_t epoch)
     {
         generation = epoch;
         width = 0;
@@ -124,7 +124,7 @@ struct GstPlaybackAnalysis::Analyzer {
         }
     }
 
-    void publish(qint64 due)
+    void publish(std::int64_t due)
     {
         const auto pos = head.load(std::memory_order_relaxed);
         const auto next = (pos + 1) % frames.size();
@@ -163,7 +163,7 @@ struct GstPlaybackAnalysis::Analyzer {
     }
 
     template<class T>
-    void consume(const guint8 *data, int count, qint64 start)
+    void consume(const guint8 *data, int count, std::int64_t start)
     {
         // A starving stream can restart without a segment change. Its first
         // transform must not overlap the samples held before the stall.

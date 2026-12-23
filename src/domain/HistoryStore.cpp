@@ -661,8 +661,8 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
         const auto &owner = connection(true);
         auto body = nativeBody(command);
         auto actBody = nativeBody(command);
-        if (!command.snapshot.isEmpty())
-            setMember(actBody, "snapshot", stringValue(command.snapshot.toStdString()));
+        if (!command.snapshot.empty())
+            setMember(actBody, "snapshot", stringValue(command.snapshot));
         if (command.association)
             setMember(actBody, "private-association", associationBody(*command.association));
         const auto act = encodeRecord(actBody);
@@ -705,8 +705,8 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
         }
 
         recordNativeHistory(owner.sql, RecordKind::Listen, body);
-        if (!command.snapshot.isEmpty()) {
-            const ByteView snapshot(reinterpret_cast<const std::uint8_t *>(command.snapshot.constData()), command.snapshot.size());
+        if (!command.snapshot.empty()) {
+            const ByteView snapshot(reinterpret_cast<const std::uint8_t *>(command.snapshot.data()), command.snapshot.size());
             write(owner.sql, "INSERT INTO history_runtime(event_id,kind,body) VALUES(?1,'native-snapshot',?2)",
                 command.id, snapshot);
         }
@@ -786,7 +786,7 @@ CoreResult<std::vector<NativeHistoryRow>> HistoryStore::nativeListens(const std:
                 fail(CoreErrorCode::ResourceRefused, "History selection exceeds the byte limit");
             remaining -= body.size() + snapshot.size();
             found.push_back({{id, "listen", Bytes(body.begin(), body.end()), {}},
-                QByteArray(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())});
+                std::string(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())});
             row.reset();
         }
         return found;
@@ -817,7 +817,7 @@ CoreResult<std::vector<NativeHistoryRow>> HistoryStore::recentNativeListens(unsi
                 fail(CoreErrorCode::ResourceRefused, "History page exceeds the byte limit");
             remaining -= body.size() + snapshot.size();
             found.push_back({{std::string(rows.text(0)), "listen", Bytes(body.begin(), body.end()), {}},
-                QByteArray(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())});
+                std::string(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())});
         }
         return found;
     });
@@ -843,7 +843,7 @@ CoreResult<std::vector<HistoryDisplayRow>> HistoryStore::recentListens(unsigned 
                 fail(CoreErrorCode::ResourceRefused, "History page exceeds the byte limit");
             remaining -= body.size() + snapshot.size();
             found.push_back({{{std::string(rows.text(0)), "listen", Bytes(body.begin(), body.end()), {}},
-                QByteArray(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())}, rows.integer(3) != 0});
+                std::string(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())}, rows.integer(3) != 0});
         }
         return found;
     });
@@ -869,7 +869,7 @@ CoreResult<void> HistoryStore::visitRecentListens(std::uint64_t offset, std::uin
             const auto body = rows.bytes(1), snapshot = rows.bytes(2);
             HistoryDisplayRow row{
                 {{std::string(rows.text(0)), "listen", Bytes(body.begin(), body.end()), {}},
-                 QByteArray(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())},
+                 std::string(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())},
                 rows.integer(3) != 0,
             };
             if (visit && !visit(std::move(row))) {
@@ -992,7 +992,7 @@ CoreResult<void> HistoryStore::visitRadioEvidence(std::string_view kind,
 }
 
 CoreResult<void> HistoryStore::visitRuntimeRecords(std::string_view kind,
-    const std::function<void(QByteArrayView)> &visit) const
+    const std::function<void(std::string_view)> &visit) const
 {
     return storeResult([&] {
         const auto &sql = connection().sql;
@@ -1000,7 +1000,7 @@ CoreResult<void> HistoryStore::visitRuntimeRecords(std::string_view kind,
         Query rows(sql, "SELECT body FROM history_runtime WHERE kind=?1 ORDER BY sequence", kind);
         while (rows.next()) {
             const auto body = rows.bytes(0);
-            visit(QByteArrayView(reinterpret_cast<const char *>(body.data()), body.size()));
+            visit(std::string_view(reinterpret_cast<const char *>(body.data()), body.size()));
         }
     });
 }
@@ -1020,7 +1020,7 @@ CoreResult<std::vector<HistoryRuntimeRecord>> HistoryStore::recentRuntimeRecords
             if (body.size() > remaining) fail(CoreErrorCode::ResourceRefused, "History page exceeds the byte limit");
             remaining -= body.size();
             found.push_back({std::string(rows.text(0)), std::string(kind),
-                QByteArray(reinterpret_cast<const char *>(body.data()), body.size())});
+                std::string(reinterpret_cast<const char *>(body.data()), body.size())});
         }
         return found;
     });
@@ -1032,7 +1032,7 @@ CoreResult<void> HistoryStore::appendRuntime(const HistoryRuntimeRecord &event, 
         const auto &sql = connection(true).sql;
         if (event.id.empty() || !oneOf(event.kind, "play-event/1|org.muzaiten.queue-removal/1|org.muzaiten.radio-pick/1|org.muzaiten.forget-behavior/1"))
             fail(CoreErrorCode::Rejected, "Invalid History event");
-        const ByteView body(reinterpret_cast<const std::uint8_t *>(event.body.constData()), event.body.size());
+        const ByteView body(reinterpret_cast<const std::uint8_t *>(event.body.data()), event.body.size());
         Transaction tx(sql);
         Query previous(sql, "SELECT kind,body FROM history_runtime WHERE event_id=?1", event.id);
         if (previous.next()) {

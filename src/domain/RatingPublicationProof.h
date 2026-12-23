@@ -30,7 +30,7 @@ struct RatingPublicationProof {
 
     std::string sourcePath, sideName;
     ScanReadWitness before, output;
-    QByteArray beforeHash, outputHash, attributes, preservedHeader, preservedTail;
+    std::string beforeHash, outputHash, attributes, preservedHeader, preservedTail;
     FileRatingFields previousFields, intendedFields;
     std::uint64_t parentDevice = 0, parentInode = 0, sideInode = 0;
     bool retired = false;
@@ -54,8 +54,8 @@ struct RatingPublicationProof {
     static AudioFrameProbeResult probeDecodableAudioFrame(int fd, const char *filenameHint = nullptr,
         std::uint64_t maxBytesRead = 128ull * 1024 * 1024, int maxAudioPackets = 1024);
     static bool hasDecodableAudioFrame(int fd, const char *filenameHint = nullptr);
-    QByteArray manifest() const;
-    static std::expected<RatingPublicationProof, QString> restore(const QByteArray &manifest);
+    std::string manifest() const;
+    static std::expected<RatingPublicationProof, std::string> restore(std::string_view manifest);
     std::string originalBackupPath() const;
     std::string preservedOriginalPath() const;
     bool verifyAnchoredWitness(const ScanReadWitness &expected) const;

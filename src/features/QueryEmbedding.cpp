@@ -204,7 +204,7 @@ Result viaFeatures(const QString &text, const StoreFile &settings, const QString
         toStdString(text),
         "--json",
         "--state",
-        toStdString(settings.path()),
+        settings.path(),
         "--features",
         toStdString(featuresPath),
     };

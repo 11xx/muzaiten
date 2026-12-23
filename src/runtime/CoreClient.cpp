@@ -39,8 +39,10 @@ void BackendClient::setProfile(const PlaybackProfile &profile)
 Async::RequestId BackendClient::sharedEndpoints(const QString &sink, muzaiten::native::AliveToken context,
     std::function<void(Async::Result<QVector<OutputEndpoint>>)> done)
 {
-    return m_client.queryValue(std::move(context), [sink](AppCore &core) { return core.backend()->sharedEndpoints(sink); },
-                               std::move(done));
+    return m_client.queryValue(std::move(context), [sink](AppCore &core) {
+        const auto nativeEndpoints = core.backend()->sharedEndpoints(sink.toStdString());
+        return QVector<OutputEndpoint>(nativeEndpoints.begin(), nativeEndpoints.end());
+    }, std::move(done));
 }
 
 BackendClient *PlayerClient::backend() const { return m_client.backend(); }

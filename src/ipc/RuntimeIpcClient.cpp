@@ -1,10 +1,10 @@
 #include "ipc/RuntimeIpcClient.h"
 
-#include "core/JsonQt.h"
-#include "native/EventLoop.h"
 #include "ipc/IpcSocket.h"
 #include "native/Crypto.h"
+#include "native/EventLoop.h"
 #include "native/Sockets.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -14,6 +14,19 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+namespace {
+
+muzaiten::native::Json toStringArray(const std::vector<std::string> &items)
+{
+    muzaiten::native::Json arr = muzaiten::native::Json::array();
+    for (const auto &s : items) {
+        arr.push_back(s);
+    }
+    return arr;
+}
+
+} // namespace
 
 RuntimeIpcClient::RuntimeIpcClient(muzaiten::native::EventLoop *loop)
     : RuntimeIpcClient(Options{}, loop)
@@ -59,11 +72,11 @@ void RuntimeIpcClient::updateSocketWatch() noexcept
     if (!m_fdWatched || m_fd < 0 || m_loop == nullptr) {
         return;
     }
-    uint32_t events = 0;
+    std::uint32_t events = 0;
     if (m_connecting) {
         events = EPOLLOUT;
     } else if (m_connected) {
-        events = EPOLLIN | (m_watchWrite ? static_cast<uint32_t>(EPOLLOUT) : 0u);
+        events = EPOLLIN | (m_watchWrite ? static_cast<std::uint32_t>(EPOLLOUT) : 0u);
     }
     if (events != 0u) {
         m_loop->updateFd(m_fd, events);
@@ -72,36 +85,35 @@ void RuntimeIpcClient::updateSocketWatch() noexcept
 
 void RuntimeIpcClient::ensurePersistentIdentity()
 {
-    m_options.clientId = m_options.clientId.trimmed();
-    m_options.actorId = m_options.actorId.trimmed();
-    if (m_options.clientId.isEmpty()) {
-        m_options.clientId = QStringLiteral("ipc-%1")
-            .arg(QString::fromStdString(muzaiten::native::randomUuidV4()));
+    m_options.clientId = muzaiten::native::trim(m_options.clientId);
+    m_options.actorId = muzaiten::native::trim(m_options.actorId);
+    if (m_options.clientId.empty()) {
+        m_options.clientId = "ipc-" + muzaiten::native::randomUuidV4();
     }
-    if (m_options.actorId.isEmpty()) {
+    if (m_options.actorId.empty()) {
         m_options.actorId = m_options.clientId;
     }
-    m_options.maxInboundLineBytes = std::max<qsizetype>(64 * 1024, m_options.maxInboundLineBytes);
+    m_options.maxInboundLineBytes = std::max<std::size_t>(64 * 1024, m_options.maxInboundLineBytes);
 }
 
 void RuntimeIpcClient::setOptions(Options options)
 {
-    const QString prevClientId = m_options.clientId;
-    const QString prevActorId = m_options.actorId;
+    const std::string prevClientId = m_options.clientId;
+    const std::string prevActorId = m_options.actorId;
     m_options = std::move(options);
-    if (m_options.clientId.trimmed().isEmpty()) {
+    if (muzaiten::native::trim(m_options.clientId).empty()) {
         m_options.clientId = prevClientId;
     }
-    if (m_options.actorId.trimmed().isEmpty()) {
+    if (muzaiten::native::trim(m_options.actorId).empty()) {
         m_options.actorId = m_options.clientId == prevClientId ? prevActorId : m_options.clientId;
     }
     ensurePersistentIdentity();
 }
 
-void RuntimeIpcClient::setClientIdentity(const QString &clientId, const QString &actorId)
+void RuntimeIpcClient::setClientIdentity(std::string_view clientId, std::string_view actorId)
 {
-    m_options.clientId = clientId.trimmed();
-    m_options.actorId = actorId.trimmed();
+    m_options.clientId = muzaiten::native::trim(clientId);
+    m_options.actorId = muzaiten::native::trim(actorId);
     ensurePersistentIdentity();
 }
 
@@ -111,13 +123,13 @@ void RuntimeIpcClient::setAccessTier(std::optional<muzaiten::AccessTier> tier, s
     m_options.interactive = interactive;
 }
 
-void RuntimeIpcClient::setStoreGeneration(const QString &storeGeneration, bool requireGeneration)
+void RuntimeIpcClient::setStoreGeneration(std::string_view storeGeneration, bool requireGeneration)
 {
-    m_options.storeGeneration = storeGeneration.trimmed();
+    m_options.storeGeneration = muzaiten::native::trim(storeGeneration);
     m_options.requireGeneration = requireGeneration;
 }
 
-void RuntimeIpcClient::setSubscribeDomains(const QStringList &domains)
+void RuntimeIpcClient::setSubscribeDomains(const std::vector<std::string> &domains)
 {
     m_options.subscribeDomains = domains;
 }
@@ -144,14 +156,14 @@ bool RuntimeIpcClient::isConnected() const
     return m_fd >= 0 && m_connected;
 }
 
-QString RuntimeIpcClient::clientId() const
+std::string RuntimeIpcClient::clientId() const
 {
-    return !m_negotiatedClientId.isEmpty() ? m_negotiatedClientId : m_options.clientId;
+    return !m_negotiatedClientId.empty() ? m_negotiatedClientId : m_options.clientId;
 }
 
-QString RuntimeIpcClient::actorId() const
+std::string RuntimeIpcClient::actorId() const
 {
-    return !m_negotiatedActorId.isEmpty() ? m_negotiatedActorId : m_options.actorId;
+    return !m_negotiatedActorId.empty() ? m_negotiatedActorId : m_options.actorId;
 }
 
 void RuntimeIpcClient::setState(State next)
@@ -163,12 +175,12 @@ void RuntimeIpcClient::setState(State next)
     stateChanged(m_state);
 }
 
-muzaiten::native::Json RuntimeIpcClient::errorReply(const QString &code, const QString &message)
+muzaiten::native::Json RuntimeIpcClient::errorReply(std::string_view code, std::string_view message)
 {
     return {
         {"ok", false},
-        {"code", muzaiten::jsonqt::jstr(code)},
-        {"error", muzaiten::jsonqt::jstr(message)},
+        {"code", std::string(code)},
+        {"error", std::string(message)},
     };
 }
 
@@ -185,17 +197,18 @@ muzaiten::native::Json RuntimeIpcClient::buildSliceArgs(int offset, int limit, b
     return args;
 }
 
-void RuntimeIpcClient::failCommands(QQueue<PendingCommand> &queue, const QString &code, const QString &message)
+void RuntimeIpcClient::failCommands(std::deque<PendingCommand> &queue, std::string_view code, std::string_view message)
 {
-    if (queue.isEmpty()) {
+    if (queue.empty()) {
         return;
     }
-    QQueue<PendingCommand> drained;
+    std::deque<PendingCommand> drained;
     drained.swap(queue);
     const muzaiten::native::Json reply = errorReply(code, message);
     const auto guard = m_alive.token();
-    while (!drained.isEmpty()) {
-        PendingCommand pending = drained.dequeue();
+    while (!drained.empty()) {
+        PendingCommand pending = std::move(drained.front());
+        drained.pop_front();
         if (pending.callback) {
             pending.callback(reply);
             if (!guard) {
@@ -205,7 +218,7 @@ void RuntimeIpcClient::failCommands(QQueue<PendingCommand> &queue, const QString
     }
 }
 
-void RuntimeIpcClient::teardownSocket(const QString &failCode, const QString &failMessage, bool emitDisconnectedSignal)
+void RuntimeIpcClient::teardownSocket(std::string_view failCode, std::string_view failMessage, bool emitDisconnectedSignal)
 {
     const bool wasActive = m_state != State::Disconnected || m_fd >= 0;
     ++m_connectionEpoch;
@@ -219,9 +232,9 @@ void RuntimeIpcClient::teardownSocket(const QString &failCode, const QString &fa
     m_rebaseInFlight = false;
     m_rebasePendingAgain = false;
 
-    QQueue<PendingCommand> inFlight;
+    std::deque<PendingCommand> inFlight;
     inFlight.swap(m_inFlight);
-    QQueue<PendingCommand> queued;
+    std::deque<PendingCommand> queued;
     queued.swap(m_queued);
 
     setState(State::Disconnected);
@@ -240,17 +253,17 @@ void RuntimeIpcClient::teardownSocket(const QString &failCode, const QString &fa
     }
 }
 
-void RuntimeIpcClient::connectToRuntime(const QString &stateDir)
+void RuntimeIpcClient::connectToRuntime(std::string_view stateDir)
 {
     connectToSocket(IpcSocket::serverPath(stateDir));
 }
 
-void RuntimeIpcClient::attachConnectedNotifiers(quint64 epoch)
+void RuntimeIpcClient::attachConnectedNotifiers(std::uint64_t epoch)
 {
     m_watchWrite = m_writeOffset < m_writeBuffer.size();
-    const uint32_t events = EPOLLIN | (m_watchWrite ? static_cast<uint32_t>(EPOLLOUT) : 0u);
+    const std::uint32_t events = EPOLLIN | (m_watchWrite ? static_cast<std::uint32_t>(EPOLLOUT) : 0u);
     if (!m_fdWatched) {
-        m_fdWatched = m_loop->addFd(m_fd, events, [this, alive = m_alive.token(), epoch](uint32_t revents) {
+        m_fdWatched = m_loop->addFd(m_fd, events, [this, alive = m_alive.token(), epoch](std::uint32_t revents) {
             if (!alive || epoch != m_connectionEpoch) {
                 return;
             }
@@ -272,33 +285,31 @@ void RuntimeIpcClient::attachConnectedNotifiers(quint64 epoch)
     }
 }
 
-void RuntimeIpcClient::connectToSocket(const QString &socketPath)
+void RuntimeIpcClient::connectToSocket(std::string_view socketPath)
 {
     ensurePersistentIdentity();
-    const QString trimmedPath = socketPath.trimmed();
+    const std::string trimmedPath(muzaiten::native::trim(socketPath));
     if (m_fd >= 0 || m_state != State::Disconnected) {
-        teardownSocket(QStringLiteral("reconnecting"),
-                       QStringLiteral("IPC connection replaced by a new connection attempt"),
+        teardownSocket("reconnecting",
+                       "IPC connection replaced by a new connection attempt",
                        /*emitDisconnectedSignal=*/false);
     }
 
     m_socketPath = trimmedPath;
-    QString socketError;
+    std::string socketError;
     if (!IpcSocket::validateSocketPath(m_socketPath, &socketError)) {
         transportError(socketError);
         return;
     }
 
-    const quint64 epoch = ++m_connectionEpoch;
+    const std::uint64_t epoch = ++m_connectionEpoch;
     setState(State::Connecting);
 
-    const QByteArray encoded = m_socketPath.toUtf8();
-    auto res = muzaiten::native::connectUnixNonBlocking(
-        std::string_view(encoded.constData(), static_cast<size_t>(encoded.size())));
+    auto res = muzaiten::native::connectUnixNonBlocking(m_socketPath);
     if (res.fd < 0) {
-        const QString errText = !res.errorString.empty()
-            ? QString::fromStdString(res.errorString)
-            : QStringLiteral("IPC socket error");
+        const std::string errText = !res.errorString.empty()
+            ? res.errorString
+            : std::string("IPC socket error");
         onSocketError(epoch, /*isPeerClosed=*/false, errText);
         return;
     }
@@ -308,7 +319,7 @@ void RuntimeIpcClient::connectToSocket(const QString &socketPath)
         m_connecting = true;
         m_connected = false;
         m_watchWrite = true;
-        m_fdWatched = m_loop->addFd(m_fd, EPOLLOUT, [this, alive = m_alive.token(), epoch](uint32_t revents) {
+        m_fdWatched = m_loop->addFd(m_fd, EPOLLOUT, [this, alive = m_alive.token(), epoch](std::uint32_t revents) {
             if (!alive || epoch != m_connectionEpoch) {
                 return;
             }
@@ -336,18 +347,18 @@ void RuntimeIpcClient::connectToSocket(const QString &socketPath)
 
 bool RuntimeIpcClient::reconnect()
 {
-    if (m_socketPath.isEmpty()) {
+    if (m_socketPath.empty()) {
         return false;
     }
-    const QString target = m_socketPath;
+    const std::string target = m_socketPath;
     connectToSocket(target);
     return true;
 }
 
 void RuntimeIpcClient::disconnectFromRuntime()
 {
-    teardownSocket(QStringLiteral("disconnected"),
-                   QStringLiteral("Disconnected from muzaiten runtime"),
+    teardownSocket("disconnected",
+                   "Disconnected from muzaiten runtime",
                    /*emitDisconnectedSignal=*/true);
 }
 
@@ -357,11 +368,10 @@ bool RuntimeIpcClient::flushWriteBuffer()
         return false;
     }
     while (m_writeOffset < m_writeBuffer.size()) {
-        const qsizetype remaining = m_writeBuffer.size() - m_writeOffset;
-        const ssize_t n = ::send(m_fd, m_writeBuffer.constData() + m_writeOffset,
-                                 static_cast<size_t>(remaining), MSG_NOSIGNAL);
+        const std::size_t remaining = m_writeBuffer.size() - m_writeOffset;
+        const ssize_t n = ::send(m_fd, m_writeBuffer.data() + m_writeOffset, remaining, MSG_NOSIGNAL);
         if (n > 0) {
-            m_writeOffset += static_cast<qsizetype>(n);
+            m_writeOffset += static_cast<std::size_t>(n);
             continue;
         }
         if (n < 0 && errno == EINTR) {
@@ -381,7 +391,7 @@ bool RuntimeIpcClient::flushWriteBuffer()
         }
     } else {
         if (m_writeOffset >= 64 * 1024) {
-            m_writeBuffer.remove(0, m_writeOffset);
+            m_writeBuffer.erase(0, m_writeOffset);
             m_writeOffset = 0;
         }
         if (!m_watchWrite) {
@@ -392,17 +402,15 @@ bool RuntimeIpcClient::flushWriteBuffer()
     return true;
 }
 
-bool RuntimeIpcClient::writeCommandImmediate(const QString &command, const muzaiten::native::Json &args,
+bool RuntimeIpcClient::writeCommandImmediate(std::string_view command, const muzaiten::native::Json &args,
                                              ReplyCallback callback, bool internal)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
     if (!isConnected()) {
         if (callback) {
             m_loop->post([alive = m_alive.token(), cb = std::move(callback)]() {
                 if (!alive) return;
-                cb(errorReply(QStringLiteral("not-connected"),
-                              QStringLiteral("Not connected to muzaiten runtime")));
+                cb(errorReply("not-connected", "Not connected to muzaiten runtime"));
             });
         }
         return false;
@@ -410,26 +418,28 @@ bool RuntimeIpcClient::writeCommandImmediate(const QString &command, const muzai
 
     const Json safeArgs = args.is_object() ? args : Json::object();
     Json envelope{
-        {"command", jsonqt::jstr(command)},
+        {"command", std::string(command)},
         {"args", safeArgs},
     };
-    if (!m_options.storeGeneration.isEmpty() && !safeArgs.contains("store_generation")) {
-        envelope["store_generation"] = jsonqt::jstr(m_options.storeGeneration);
+    if (!m_options.storeGeneration.empty() && !safeArgs.contains("store_generation")) {
+        envelope["store_generation"] = m_options.storeGeneration;
     }
 
-    const QByteArray frame = jsonqt::toJsonBytes(envelope) + '\n';
-    m_inFlight.enqueue(PendingCommand{command, safeArgs, std::move(callback), internal});
-    const qsizetype priorSize = m_writeBuffer.size();
+    std::string frame = muzaiten::native::dumpJson(envelope);
+    frame.push_back('\n');
+    m_inFlight.push_back(PendingCommand{std::string(command), safeArgs, std::move(callback), internal});
+    const std::size_t priorSize = m_writeBuffer.size();
     m_writeBuffer.append(frame);
     if (!flushWriteBuffer()) {
         const int err = errno;
-        m_writeBuffer.truncate(priorSize);
-        PendingCommand failed = m_inFlight.takeLast();
-        const QString errText = QString::fromLocal8Bit(std::strerror(err));
+        m_writeBuffer.resize(priorSize);
+        PendingCommand failed = std::move(m_inFlight.back());
+        m_inFlight.pop_back();
+        const std::string errText = std::strerror(err);
         if (failed.callback) {
             m_loop->post([alive = m_alive.token(), cb = std::move(failed.callback), errText]() {
                 if (!alive) return;
-                cb(errorReply(QStringLiteral("write-failed"), errText));
+                cb(errorReply("write-failed", errText));
             });
         }
         return false;
@@ -439,20 +449,20 @@ bool RuntimeIpcClient::writeCommandImmediate(const QString &command, const muzai
 
 void RuntimeIpcClient::flushQueuedCommands()
 {
-    while (m_state == State::Ready && !m_queued.isEmpty()) {
-        PendingCommand next = m_queued.dequeue();
+    while (m_state == State::Ready && !m_queued.empty()) {
+        PendingCommand next = std::move(m_queued.front());
+        m_queued.pop_front();
         writeCommandImmediate(next.command, next.args, std::move(next.callback), next.internal);
     }
 }
 
-bool RuntimeIpcClient::sendCommand(const QString &command, const muzaiten::native::Json &args, ReplyCallback callback)
+bool RuntimeIpcClient::sendCommand(std::string_view command, const muzaiten::native::Json &args, ReplyCallback callback)
 {
-    if (command.trimmed().isEmpty()) {
+    if (muzaiten::native::trim(command).empty()) {
         if (callback) {
             m_loop->post([alive = m_alive.token(), cb = std::move(callback)]() {
                 if (!alive) return;
-                cb(errorReply(QStringLiteral("invalid-request"),
-                              QStringLiteral("IPC command name must not be empty")));
+                cb(errorReply("invalid-request", "IPC command name must not be empty"));
             });
         }
         return false;
@@ -462,8 +472,7 @@ bool RuntimeIpcClient::sendCommand(const QString &command, const muzaiten::nativ
         if (callback) {
             m_loop->post([alive = m_alive.token(), cb = std::move(callback)]() {
                 if (!alive) return;
-                cb(errorReply(QStringLiteral("not-connected"),
-                              QStringLiteral("Not connected to muzaiten runtime")));
+                cb(errorReply("not-connected", "Not connected to muzaiten runtime"));
             });
         }
         return false;
@@ -473,27 +482,26 @@ bool RuntimeIpcClient::sendCommand(const QString &command, const muzaiten::nativ
         return writeCommandImmediate(command, args, std::move(callback), /*internal=*/false);
     }
 
-    m_queued.enqueue(PendingCommand{command, args, std::move(callback), /*internal=*/false});
+    m_queued.push_back(PendingCommand{std::string(command), args, std::move(callback), /*internal=*/false});
     return true;
 }
 
-bool RuntimeIpcClient::subscribe(const QStringList &domains, std::optional<quint64> sinceRevision,
+bool RuntimeIpcClient::subscribe(const std::vector<std::string> &domains, std::optional<std::uint64_t> sinceRevision,
                                  ReplyCallback callback)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
-    QStringList effectiveDomains = domains.isEmpty() ? m_options.subscribeDomains : domains;
+    const auto &effectiveDomains = domains.empty() ? m_options.subscribeDomains : domains;
     Json args{
-        {"domains", jsonqt::toJsonStringArray(effectiveDomains)},
+        {"domains", toStringArray(effectiveDomains)},
     };
     if (sinceRevision.has_value()) {
-        args["since_revision"] = static_cast<qint64>(*sinceRevision);
+        args["since_revision"] = static_cast<std::int64_t>(*sinceRevision);
     }
-    const quint64 epoch = m_connectionEpoch;
-    return sendCommand(QStringLiteral("subscribe"), args,
+    const std::uint64_t epoch = m_connectionEpoch;
+    return sendCommand("subscribe", args,
                        [this, epoch, cb = std::move(callback)](const Json &reply) {
-                           if (epoch == m_connectionEpoch && jsonqt::boolField(reply, "ok", false)) {
-                               m_subscribed = jsonqt::boolField(reply, "subscribed", true);
+                           if (epoch == m_connectionEpoch && muzaiten::native::getBool(reply, "ok", false)) {
+                               m_subscribed = muzaiten::native::getBool(reply, "subscribed", true);
                            }
                            if (cb) {
                                cb(reply);
@@ -503,66 +511,65 @@ bool RuntimeIpcClient::subscribe(const QStringList &domains, std::optional<quint
 
 bool RuntimeIpcClient::requestRuntimeInfo(ReplyCallback callback)
 {
-    return sendCommand(QStringLiteral("runtime-info"), muzaiten::native::Json::object(), std::move(callback));
+    return sendCommand("runtime-info", muzaiten::native::Json::object(), std::move(callback));
 }
 
 bool RuntimeIpcClient::requestStatus(ReplyCallback callback)
 {
-    return sendCommand(QStringLiteral("status"), muzaiten::native::Json::object(), std::move(callback));
+    return sendCommand("status", muzaiten::native::Json::object(), std::move(callback));
 }
 
 bool RuntimeIpcClient::requestDiagnostics(ReplyCallback callback)
 {
-    return sendCommand(QStringLiteral("ipc-diagnostics"), muzaiten::native::Json::object(), std::move(callback));
+    return sendCommand("ipc-diagnostics", muzaiten::native::Json::object(), std::move(callback));
 }
 
 bool RuntimeIpcClient::requestQueueSlice(int offset, int limit, bool aroundCurrent, ReplyCallback callback)
 {
-    return sendCommand(QStringLiteral("queue"), buildSliceArgs(offset, limit, aroundCurrent), std::move(callback));
+    return sendCommand("queue", buildSliceArgs(offset, limit, aroundCurrent), std::move(callback));
 }
 
 bool RuntimeIpcClient::requestSyncSlice(int offset, int limit, bool aroundCurrent, ReplyCallback callback)
 {
-    return sendCommand(QStringLiteral("sync"), buildSliceArgs(offset, limit, aroundCurrent), std::move(callback));
+    return sendCommand("sync", buildSliceArgs(offset, limit, aroundCurrent), std::move(callback));
 }
 
-bool RuntimeIpcClient::setRepeatMode(const QString &mode, ReplyCallback callback)
+bool RuntimeIpcClient::setRepeatMode(std::string_view mode, ReplyCallback callback)
 {
-    return sendCommand(QStringLiteral("repeat"),
-                       muzaiten::native::Json{{"mode", muzaiten::jsonqt::jstr(mode.trimmed().toLower())}},
+    return sendCommand("repeat",
+                       muzaiten::native::Json{{"mode", muzaiten::native::toLowerAscii(muzaiten::native::trim(mode))}},
                        std::move(callback));
 }
 
-bool RuntimeIpcClient::setShuffleMode(const QString &mode, ReplyCallback callback)
+bool RuntimeIpcClient::setShuffleMode(std::string_view mode, ReplyCallback callback)
 {
-    return sendCommand(QStringLiteral("shuffle"),
-                       muzaiten::native::Json{{"mode", muzaiten::jsonqt::jstr(mode.trimmed().toLower())}},
+    return sendCommand("shuffle",
+                       muzaiten::native::Json{{"mode", muzaiten::native::toLowerAscii(muzaiten::native::trim(mode))}},
                        std::move(callback));
 }
 
-bool RuntimeIpcClient::acknowledgeRevision(quint64 revision, ReplyCallback callback)
+bool RuntimeIpcClient::acknowledgeRevision(std::uint64_t revision, ReplyCallback callback)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
-    const quint64 epoch = m_connectionEpoch;
+    const std::uint64_t epoch = m_connectionEpoch;
     const Json args{
-        {"revision", static_cast<qint64>(revision)},
+        {"revision", static_cast<std::int64_t>(revision)},
     };
-    return sendCommand(QStringLiteral("ack"), args,
+    return sendCommand("ack", args,
                        [this, epoch, revision, cb = std::move(callback)](const Json &reply) {
                            const auto guard = m_alive.token();
-                           if (epoch == m_connectionEpoch && jsonqt::boolField(reply, "ok", false)) {
-                               const qint64 acked = jsonqt::int64Field(
-                                   reply, "acknowledged_revision", static_cast<qint64>(revision));
+                           if (epoch == m_connectionEpoch && muzaiten::native::getBool(reply, "ok", false)) {
+                               const std::int64_t acked = muzaiten::native::getInt64(
+                                   reply, "acknowledged_revision", static_cast<std::int64_t>(revision));
                                if (acked >= 0) {
                                    m_lastAcknowledgedRevision = std::max(m_lastAcknowledgedRevision,
-                                                                         static_cast<quint64>(acked));
+                                                                         static_cast<std::uint64_t>(acked));
                                }
-                               if (jsonqt::boolField(reply, "rebase_required", false)) {
-                                   const quint64 currentRev = static_cast<quint64>(std::max<qint64>(
-                                       0, jsonqt::int64Field(reply, "current_revision", 0)));
-                                   const quint64 dropped = static_cast<quint64>(std::max<qint64>(
-                                       0, jsonqt::int64Field(reply, "dropped_deltas", 0)));
+                               if (muzaiten::native::getBool(reply, "rebase_required", false)) {
+                                   const std::uint64_t currentRev = static_cast<std::uint64_t>(std::max<std::int64_t>(
+                                       0, muzaiten::native::getInt64(reply, "current_revision", 0)));
+                                   const std::uint64_t dropped = static_cast<std::uint64_t>(std::max<std::int64_t>(
+                                       0, muzaiten::native::getInt64(reply, "dropped_deltas", 0)));
                                    triggerRebaseRecovery(epoch, m_lastAcknowledgedRevision, currentRev, dropped);
                                }
                            }
@@ -574,12 +581,12 @@ bool RuntimeIpcClient::acknowledgeRevision(quint64 revision, ReplyCallback callb
 
 bool RuntimeIpcClient::requestRuntimeShutdown(bool wait, ReplyCallback callback)
 {
-    return sendCommand(QStringLiteral("runtime-shutdown"),
+    return sendCommand("runtime-shutdown",
                        muzaiten::native::Json{{"wait", wait}},
                        std::move(callback));
 }
 
-void RuntimeIpcClient::onSocketConnected(quint64 epoch)
+void RuntimeIpcClient::onSocketConnected(std::uint64_t epoch)
 {
     if (epoch != m_connectionEpoch) {
         return;
@@ -588,7 +595,7 @@ void RuntimeIpcClient::onSocketConnected(quint64 epoch)
     beginHandshake();
 }
 
-void RuntimeIpcClient::onSocketWriteReady(quint64 epoch)
+void RuntimeIpcClient::onSocketWriteReady(std::uint64_t epoch)
 {
     if (epoch != m_connectionEpoch || m_fd < 0) {
         return;
@@ -597,9 +604,9 @@ void RuntimeIpcClient::onSocketWriteReady(quint64 epoch)
         auto [soErr, soMsg] = muzaiten::native::finishNonBlockingConnect(m_fd);
         m_connecting = false;
         if (soErr != muzaiten::native::SocketError::None) {
-            const QString errText = !soMsg.empty()
-                ? QString::fromStdString(soMsg)
-                : QStringLiteral("IPC socket connect error");
+            const std::string errText = !soMsg.empty()
+                ? soMsg
+                : std::string("IPC socket connect error");
             onSocketError(epoch, /*isPeerClosed=*/false, errText);
             return;
         }
@@ -614,22 +621,21 @@ void RuntimeIpcClient::onSocketWriteReady(quint64 epoch)
         if (err == EPIPE || err == ECONNRESET) {
             onSocketDisconnected(epoch);
         } else {
-            onSocketError(epoch, /*isPeerClosed=*/false, QString::fromLocal8Bit(std::strerror(err)));
+            onSocketError(epoch, /*isPeerClosed=*/false, std::strerror(err));
         }
     }
 }
 
 void RuntimeIpcClient::beginHandshake()
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
     ensurePersistentIdentity();
     Json args{
-        {"client_id", jsonqt::jstr(m_options.clientId)},
-        {"actor_id", jsonqt::jstr(m_options.actorId)},
+        {"client_id", m_options.clientId},
+        {"actor_id", m_options.actorId},
     };
     if (m_options.accessTier.has_value()) {
-        args["access_tier"] = jsonqt::jstr(muzaiten::accessTierName(*m_options.accessTier));
+        args["access_tier"] = std::string(muzaiten::accessTierName(*m_options.accessTier));
         if (m_options.interactive.has_value()) {
             args["interactive"] = *m_options.interactive;
         }
@@ -638,14 +644,14 @@ void RuntimeIpcClient::beginHandshake()
         args["require_generation"] = true;
     }
 
-    const quint64 epoch = m_connectionEpoch;
-    writeCommandImmediate(QStringLiteral("hello"), args, [this, epoch](const Json &reply) {
+    const std::uint64_t epoch = m_connectionEpoch;
+    writeCommandImmediate("hello", args, [this, epoch](const Json &reply) {
         if (epoch != m_connectionEpoch) {
             return;
         }
-        if (!jsonqt::boolField(reply, "ok", false)) {
-            const QString code = jsonqt::qstr(reply, "code", QStringLiteral("handshake-failed"));
-            const QString err = jsonqt::qstr(reply, "error", QStringLiteral("IPC hello failed"));
+        if (!muzaiten::native::getBool(reply, "ok", false)) {
+            const std::string code = muzaiten::native::getString(reply, "code", "handshake-failed");
+            const std::string err = muzaiten::native::getString(reply, "error", "IPC hello failed");
             const auto guard = m_alive.token();
             teardownSocket(code, err, /*emitDisconnectedSignal=*/false);
             if (guard) {
@@ -654,12 +660,12 @@ void RuntimeIpcClient::beginHandshake()
             }
             return;
         }
-        const QString cid = jsonqt::qstr(reply, "client_id");
-        const QString aid = jsonqt::qstr(reply, "actor_id");
-        if (!cid.isEmpty()) {
+        const std::string cid = muzaiten::native::getString(reply, "client_id");
+        const std::string aid = muzaiten::native::getString(reply, "actor_id");
+        if (!cid.empty()) {
             m_negotiatedClientId = cid;
         }
-        if (!aid.isEmpty()) {
+        if (!aid.empty()) {
             m_negotiatedActorId = aid;
         }
         if (m_options.autoSubscribe) {
@@ -672,25 +678,24 @@ void RuntimeIpcClient::beginHandshake()
 
 void RuntimeIpcClient::beginAutoSubscribe()
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
     Json args{
-        {"domains", jsonqt::toJsonStringArray(m_options.subscribeDomains)},
+        {"domains", toStringArray(m_options.subscribeDomains)},
     };
     if (m_options.sinceRevision.has_value()) {
-        args["since_revision"] = static_cast<qint64>(*m_options.sinceRevision);
+        args["since_revision"] = static_cast<std::int64_t>(*m_options.sinceRevision);
     } else if (m_lastSeenRevision > 0) {
-        args["since_revision"] = static_cast<qint64>(m_lastSeenRevision);
+        args["since_revision"] = static_cast<std::int64_t>(m_lastSeenRevision);
     }
 
-    const quint64 epoch = m_connectionEpoch;
-    writeCommandImmediate(QStringLiteral("subscribe"), args, [this, epoch](const Json &reply) {
+    const std::uint64_t epoch = m_connectionEpoch;
+    writeCommandImmediate("subscribe", args, [this, epoch](const Json &reply) {
         if (epoch != m_connectionEpoch) {
             return;
         }
-        if (!jsonqt::boolField(reply, "ok", false)) {
-            const QString code = jsonqt::qstr(reply, "code", QStringLiteral("subscribe-failed"));
-            const QString err = jsonqt::qstr(reply, "error", QStringLiteral("IPC subscribe failed"));
+        if (!muzaiten::native::getBool(reply, "ok", false)) {
+            const std::string code = muzaiten::native::getString(reply, "code", "subscribe-failed");
+            const std::string err = muzaiten::native::getString(reply, "error", "IPC subscribe failed");
             const auto guard = m_alive.token();
             teardownSocket(code, err, /*emitDisconnectedSignal=*/false);
             if (guard) {
@@ -699,10 +704,10 @@ void RuntimeIpcClient::beginAutoSubscribe()
             }
             return;
         }
-        m_subscribed = jsonqt::boolField(reply, "subscribed", true);
-        const qint64 acked = jsonqt::int64Field(reply, "acknowledged_revision", -1);
+        m_subscribed = muzaiten::native::getBool(reply, "subscribed", true);
+        const std::int64_t acked = muzaiten::native::getInt64(reply, "acknowledged_revision", -1);
         if (acked >= 0) {
-            m_lastAcknowledgedRevision = std::max(m_lastAcknowledgedRevision, static_cast<quint64>(acked));
+            m_lastAcknowledgedRevision = std::max(m_lastAcknowledgedRevision, static_cast<std::uint64_t>(acked));
         }
         finishReadyTransition();
     }, /*internal=*/true);
@@ -722,7 +727,7 @@ void RuntimeIpcClient::finishReadyTransition()
     ready();
 }
 
-void RuntimeIpcClient::onSocketReadyRead(quint64 epoch)
+void RuntimeIpcClient::onSocketReadyRead(std::uint64_t epoch)
 {
     if (epoch != m_connectionEpoch || m_fd < 0) {
         return;
@@ -734,7 +739,7 @@ void RuntimeIpcClient::onSocketReadyRead(quint64 epoch)
     for (;;) {
         const ssize_t n = ::recv(m_fd, chunk, sizeof(chunk), 0);
         if (n > 0) {
-            m_readBuffer.append(chunk, static_cast<qsizetype>(n));
+            m_readBuffer.append(chunk, static_cast<std::size_t>(n));
             continue;
         }
         if (n == 0) {
@@ -752,36 +757,36 @@ void RuntimeIpcClient::onSocketReadyRead(quint64 epoch)
     }
 
     const auto guard = m_alive.token();
-    qsizetype newline = -1;
+    std::size_t newline = std::string::npos;
     while (guard && epoch == m_connectionEpoch
-           && (newline = m_readBuffer.indexOf('\n')) >= 0) {
+           && (newline = m_readBuffer.find('\n')) != std::string::npos) {
         if (newline > m_options.maxInboundLineBytes) {
-            const QString msg = QStringLiteral("IPC message exceeded maximum inbound line size");
-            teardownSocket(QStringLiteral("protocol-error"), msg, /*emitDisconnectedSignal=*/false);
+            const std::string msg = "IPC message exceeded maximum inbound line size";
+            teardownSocket("protocol-error", msg, /*emitDisconnectedSignal=*/false);
             if (guard) {
                 protocolError(msg);
                 disconnected();
             }
             return;
         }
-        const QByteArray line = m_readBuffer.left(newline).trimmed();
-        m_readBuffer.remove(0, newline + 1);
-        if (line.isEmpty()) {
+        const std::string line(muzaiten::native::trim(std::string_view(m_readBuffer).substr(0, newline)));
+        m_readBuffer.erase(0, newline + 1);
+        if (line.empty()) {
             continue;
         }
 
-        const auto parsed = muzaiten::jsonqt::parseJsonObject(line);
-        if (!parsed) {
-            protocolError(QStringLiteral("Malformed JSON message from muzaiten runtime: %1")
-                              .arg(parsed.error()));
+        const auto parsed = muzaiten::native::parseJson(line);
+        if (!parsed || !parsed->is_object()) {
+            const std::string err = !parsed ? parsed.error() : std::string("expected JSON object");
+            protocolError("Malformed JSON message from muzaiten runtime: " + err);
             continue;
         }
         handleMessage(epoch, *parsed);
     }
 
     if (guard && epoch == m_connectionEpoch && m_readBuffer.size() > m_options.maxInboundLineBytes) {
-        const QString msg = QStringLiteral("IPC stream exceeded maximum inbound buffer size");
-        teardownSocket(QStringLiteral("protocol-error"), msg, /*emitDisconnectedSignal=*/false);
+        const std::string msg = "IPC stream exceeded maximum inbound buffer size";
+        teardownSocket("protocol-error", msg, /*emitDisconnectedSignal=*/false);
         if (guard) {
             protocolError(msg);
             disconnected();
@@ -797,23 +802,23 @@ void RuntimeIpcClient::onSocketReadyRead(quint64 epoch)
             if (isPeerClosed) {
                 onSocketDisconnected(epoch);
             } else {
-                onSocketError(epoch, /*isPeerClosed=*/false, QString::fromLocal8Bit(std::strerror(readErr)));
+                onSocketError(epoch, /*isPeerClosed=*/false, std::strerror(readErr));
             }
         }
     }
 }
 
-void RuntimeIpcClient::onSocketDisconnected(quint64 epoch)
+void RuntimeIpcClient::onSocketDisconnected(std::uint64_t epoch)
 {
     if (epoch != m_connectionEpoch) {
         return;
     }
-    teardownSocket(QStringLiteral("disconnected"),
-                   QStringLiteral("IPC server closed the connection"),
+    teardownSocket("disconnected",
+                   "IPC server closed the connection",
                    /*emitDisconnectedSignal=*/true);
 }
 
-void RuntimeIpcClient::onSocketError(quint64 epoch, bool isPeerClosed, const QString &errorString)
+void RuntimeIpcClient::onSocketError(std::uint64_t epoch, bool isPeerClosed, std::string_view errorString)
 {
     if (epoch != m_connectionEpoch) {
         return;
@@ -821,110 +826,111 @@ void RuntimeIpcClient::onSocketError(quint64 epoch, bool isPeerClosed, const QSt
     if (isPeerClosed) {
         return;
     }
+    const std::string err(errorString);
     const auto guard = m_alive.token();
-    transportError(errorString);
+    transportError(err);
     if (!guard || epoch != m_connectionEpoch) {
         return;
     }
     if (!isConnected()) {
-        teardownSocket(QStringLiteral("transport-error"), errorString, /*emitDisconnectedSignal=*/true);
+        teardownSocket("transport-error", err, /*emitDisconnectedSignal=*/true);
     }
 }
 
 void RuntimeIpcClient::updateMetadataFromPayload(const muzaiten::native::Json &payload)
 {
-    namespace jsonqt = muzaiten::jsonqt;
-    if (jsonqt::hasField(payload, "incarnation")) {
-        const qint64 inc = jsonqt::int64Field(payload, "incarnation", 0);
+    if (muzaiten::native::findField(payload, "incarnation") != nullptr) {
+        const std::int64_t inc = muzaiten::native::getInt64(payload, "incarnation", 0);
         if (inc > 0) {
-            m_incarnation = static_cast<quint64>(inc);
+            m_incarnation = static_cast<std::uint64_t>(inc);
         }
     }
-    if (jsonqt::hasField(payload, "generation")) {
-        const QString gen = jsonqt::qstr(payload, "generation");
-        if (!gen.isEmpty()) {
+    if (muzaiten::native::findField(payload, "generation") != nullptr) {
+        const std::string gen = muzaiten::native::getString(payload, "generation");
+        if (!gen.empty()) {
             m_negotiatedGeneration = gen;
         }
     }
-    if (jsonqt::hasField(payload, "effect_watermark")) {
-        const qint64 rev = jsonqt::int64Field(payload, "effect_watermark", -1);
+    if (muzaiten::native::findField(payload, "effect_watermark") != nullptr) {
+        const std::int64_t rev = muzaiten::native::getInt64(payload, "effect_watermark", -1);
         if (rev >= 0) {
-            m_lastSeenRevision = std::max(m_lastSeenRevision, static_cast<quint64>(rev));
+            m_lastSeenRevision = std::max(m_lastSeenRevision, static_cast<std::uint64_t>(rev));
         }
     }
-    if (jsonqt::hasField(payload, "current_revision")) {
-        const qint64 rev = jsonqt::int64Field(payload, "current_revision", -1);
+    if (muzaiten::native::findField(payload, "current_revision") != nullptr) {
+        const std::int64_t rev = muzaiten::native::getInt64(payload, "current_revision", -1);
         if (rev >= 0) {
-            m_lastSeenRevision = std::max(m_lastSeenRevision, static_cast<quint64>(rev));
+            m_lastSeenRevision = std::max(m_lastSeenRevision, static_cast<std::uint64_t>(rev));
         }
     }
-    if (!jsonqt::hasField(payload, "queue_revision") && jsonqt::hasField(payload, "revision")) {
-        const qint64 rev = jsonqt::int64Field(payload, "revision", -1);
+    if (muzaiten::native::findField(payload, "queue_revision") == nullptr
+        && muzaiten::native::findField(payload, "revision") != nullptr) {
+        const std::int64_t rev = muzaiten::native::getInt64(payload, "revision", -1);
         if (rev >= 0) {
-            m_lastSeenRevision = std::max(m_lastSeenRevision, static_cast<quint64>(rev));
+            m_lastSeenRevision = std::max(m_lastSeenRevision, static_cast<std::uint64_t>(rev));
         }
     }
 }
 
-void RuntimeIpcClient::handleMessage(quint64 epoch, const muzaiten::native::Json &message)
+void RuntimeIpcClient::handleMessage(std::uint64_t epoch, const muzaiten::native::Json &message)
 {
     updateMetadataFromPayload(message);
-    if (muzaiten::jsonqt::hasField(message, "ok")) {
+    if (muzaiten::native::findField(message, "ok") != nullptr) {
         handleReply(epoch, message);
     } else {
         handleEvent(epoch, message);
     }
 }
 
-void RuntimeIpcClient::handleReply(quint64 epoch, const muzaiten::native::Json &reply)
+void RuntimeIpcClient::handleReply(std::uint64_t epoch, const muzaiten::native::Json &reply)
 {
     if (epoch != m_connectionEpoch) {
         return;
     }
-    if (m_inFlight.isEmpty()) {
-        protocolError(QStringLiteral("Received unexpected IPC reply with no pending command"));
+    if (m_inFlight.empty()) {
+        protocolError("Received unexpected IPC reply with no pending command");
         return;
     }
-    PendingCommand pending = m_inFlight.dequeue();
+    PendingCommand pending = std::move(m_inFlight.front());
+    m_inFlight.pop_front();
     if (pending.callback) {
         pending.callback(reply);
     }
 }
 
-void RuntimeIpcClient::handleEvent(quint64 epoch, const muzaiten::native::Json &event)
+void RuntimeIpcClient::handleEvent(std::uint64_t epoch, const muzaiten::native::Json &event)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     if (epoch != m_connectionEpoch) {
         return;
     }
     const auto guard = m_alive.token();
-    const QString type = jsonqt::qstr(event, "type");
+    const std::string type = muzaiten::native::getString(event, "type");
     eventReceived(event);
     if (!guard || epoch != m_connectionEpoch) {
         return;
     }
 
-    if (type == QLatin1String("rebase-required") || type == QLatin1String("rebase_required")) {
-        const quint64 acked = static_cast<quint64>(std::max<qint64>(
-            0, jsonqt::int64Field(event, "acknowledged_revision", 0)));
-        const quint64 current = static_cast<quint64>(std::max<qint64>(
-            0, jsonqt::int64Field(event, "current_revision", 0)));
-        const quint64 dropped = static_cast<quint64>(std::max<qint64>(
-            0, jsonqt::int64Field(event, "dropped_deltas", 0)));
+    if (type == "rebase-required" || type == "rebase_required") {
+        const std::uint64_t acked = static_cast<std::uint64_t>(std::max<std::int64_t>(
+            0, muzaiten::native::getInt64(event, "acknowledged_revision", 0)));
+        const std::uint64_t current = static_cast<std::uint64_t>(std::max<std::int64_t>(
+            0, muzaiten::native::getInt64(event, "current_revision", 0)));
+        const std::uint64_t dropped = static_cast<std::uint64_t>(std::max<std::int64_t>(
+            0, muzaiten::native::getInt64(event, "dropped_deltas", 0)));
         triggerRebaseRecovery(epoch, acked, current, dropped);
         return;
     }
 
     if (m_options.autoAckEvents && m_state == State::Ready && !m_rebaseInFlight) {
-        const qint64 rev = jsonqt::int64Field(event, "revision", -1);
-        if (rev > 0 && static_cast<quint64>(rev) > m_lastAcknowledgedRevision) {
-            acknowledgeRevision(static_cast<quint64>(rev));
+        const std::int64_t rev = muzaiten::native::getInt64(event, "revision", -1);
+        if (rev > 0 && static_cast<std::uint64_t>(rev) > m_lastAcknowledgedRevision) {
+            acknowledgeRevision(static_cast<std::uint64_t>(rev));
         }
     }
 }
 
-void RuntimeIpcClient::triggerRebaseRecovery(quint64 epoch, quint64 acknowledgedRevision,
-                                             quint64 currentRevision, quint64 droppedDeltas)
+void RuntimeIpcClient::triggerRebaseRecovery(std::uint64_t epoch, std::uint64_t acknowledgedRevision,
+                                             std::uint64_t currentRevision, std::uint64_t droppedDeltas)
 {
     if (epoch != m_connectionEpoch) {
         return;
@@ -941,7 +947,7 @@ void RuntimeIpcClient::triggerRebaseRecovery(quint64 epoch, quint64 acknowledged
     startRebaseSync(epoch);
 }
 
-void RuntimeIpcClient::startRebaseSync(quint64 epoch)
+void RuntimeIpcClient::startRebaseSync(std::uint64_t epoch)
 {
     m_rebaseInFlight = true;
     m_rebasePendingAgain = false;
@@ -949,23 +955,22 @@ void RuntimeIpcClient::startRebaseSync(quint64 epoch)
                      m_options.rebaseSliceLimit,
                      m_options.rebaseSliceAroundCurrent,
                      [this, epoch](const muzaiten::native::Json &reply) {
-                         namespace jsonqt = muzaiten::jsonqt;
                          if (epoch != m_connectionEpoch) {
                              return;
                          }
                          const auto guard = m_alive.token();
                          m_rebaseInFlight = false;
-                         if (jsonqt::boolField(reply, "ok", false)) {
-                             const qint64 wm = jsonqt::int64Field(reply, "effect_watermark", -1);
+                         if (muzaiten::native::getBool(reply, "ok", false)) {
+                             const std::int64_t wm = muzaiten::native::getInt64(reply, "effect_watermark", -1);
                              if (wm >= 0) {
                                  m_lastAcknowledgedRevision = std::max(m_lastAcknowledgedRevision,
-                                                                       static_cast<quint64>(wm));
+                                                                       static_cast<std::uint64_t>(wm));
                              }
                              rebased(reply);
                          } else {
                              rebaseFailed(
-                                 jsonqt::qstr(reply, "code", QStringLiteral("rebase-failed")),
-                                 jsonqt::qstr(reply, "error", QStringLiteral("Sliced sync rebase failed")));
+                                 muzaiten::native::getString(reply, "code", "rebase-failed"),
+                                 muzaiten::native::getString(reply, "error", "Sliced sync rebase failed"));
                          }
                          if (guard && epoch == m_connectionEpoch
                              && m_rebasePendingAgain && m_options.autoRebaseOnRequired && m_state == State::Ready) {

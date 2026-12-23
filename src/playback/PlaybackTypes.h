@@ -1,14 +1,14 @@
 #pragma once
 
-#include <QString>
+#include <string>
 
 struct PlaybackProfile {
-    QString id = QStringLiteral("shared-default");
-    QString name = QStringLiteral("Shared output");
-    QString mode = QStringLiteral("shared");
-    QString backend = QStringLiteral("gstreamer");
-    QString sink = QStringLiteral("auto");
-    QString device;
+    std::string id = "shared-default";
+    std::string name = "Shared output";
+    std::string mode = "shared";
+    std::string backend = "gstreamer";
+    std::string sink = "auto";
+    std::string device;
     bool softwareVolume = true;
     bool replayGain = false;
     bool allowResample = false;
@@ -26,7 +26,7 @@ struct PlaybackProfile {
 
     // Network stream fetcher selector ("auto", "host", or "gstreamer"). Can be
     // overridden at launch with MUZAITEN_STREAM_FETCHER.
-    QString streamFetcher = QStringLiteral("auto");
+    std::string streamFetcher = "auto";
     // Upper capacity budget (in MiB) for the host stream fetcher's dynamic
     // in-memory buffer. Time-based watermarks stay bounded within this budget.
     int streamBufferMb = 16;
@@ -37,7 +37,7 @@ struct PlaybackProfile {
     // takeover), optionally hand it back automatically after playback goes idle
     // (pause / end of queue) for this many seconds. Off by default: a takeover
     // is deliberate, so the device stays ours until released explicitly (the
-    // Playback → Release device action) unless the user opts into auto-release.
+    // Playback -> Release device action) unless the user opts into auto-release.
     bool autoReleaseExclusiveDevice = false;
     int autoReleaseTimeoutSec = 15;
 
@@ -46,8 +46,8 @@ struct PlaybackProfile {
     // bit-perfect mode `sink` is pinned to "alsa" and the shared toggles are
     // forced, so the user's shared-mode choices would otherwise be lost on the
     // round trip. These shadow fields preserve each mode's selection across mode
-    // switches and restarts. Not consumed by the backend — purely UI memory.
-    QString sharedSink;                  // remembered shared sink; empty -> "auto"
+    // switches and restarts. Not consumed by the backend, purely UI memory.
+    std::string sharedSink;                  // remembered shared sink; empty -> "auto"
     bool sharedSoftwareVolume = true;
     bool sharedAllowResample = false;
     bool sharedReleaseSinkOnPause = true;
@@ -58,9 +58,9 @@ struct PlaybackProfile {
     // number drifts across reboots and replugs and can pass to another card.
     // Empty for an entry typed by hand or saved before ids were recorded; such
     // an entry opens its `device` string as given.
-    QString deviceId;
+    std::string deviceId;
     // The direct device's description when chosen, shown while it is absent.
-    QString deviceLabel;
+    std::string deviceLabel;
 
     // --- Shared output destination -------------------------------------------
     // Preferred shared playback endpoint: the stable name of a physical or
@@ -68,9 +68,9 @@ struct PlaybackProfile {
     // name). Empty leaves every route to the session manager. Independent of
     // `device`/`deviceId`, which identify the direct card. Kept through mode
     // switches like the other shared choices.
-    QString sharedEndpoint;
+    std::string sharedEndpoint;
     // The endpoint's description when it was chosen, shown while it is absent.
-    QString sharedEndpointLabel;
+    std::string sharedEndpointLabel;
     // While the preferred endpoint is missing: false pauses and waits for it;
     // true plays through the session manager's route until it returns.
     bool sharedEndpointFallback = false;
@@ -86,8 +86,8 @@ struct PlaybackProfile {
     PlaybackProfile toSharedMode() const
     {
         PlaybackProfile p = *this;
-        p.mode = QStringLiteral("shared");
-        p.sink = sharedSink.isEmpty() ? QStringLiteral("auto") : sharedSink;
+        p.mode = "shared";
+        p.sink = sharedSink.empty() ? std::string("auto") : sharedSink;
         p.device.clear();
         p.softwareVolume = sharedSoftwareVolume;
         p.allowResample = sharedAllowResample;
@@ -95,4 +95,3 @@ struct PlaybackProfile {
         return p;
     }
 };
-

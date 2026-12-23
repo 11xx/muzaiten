@@ -4,7 +4,11 @@
 #include "native/Signal.h"
 #include "playback/PlaybackBackend.h"
 
-#include <QHash>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 using GstDeviceProvider = struct _GstDeviceProvider;
 
@@ -24,33 +28,37 @@ public:
 
     // The device provider serving a sink factory ("pulsesink" or
     // "pipewiresink"), or empty for sinks without addressable endpoints.
-    static QString providerFor(const QString &sinkFactory);
+    static std::string providerFor(std::string_view sinkFactory);
     // One-off listing without keeping a connection to the server.
-    static QVector<OutputEndpoint> probe(const QString &sinkFactory);
+    static std::vector<OutputEndpoint> probe(std::string_view sinkFactory);
 
     // Start watching for |sinkFactory|; the endpoint list is complete when
     // this returns. Returns false when no provider serves that factory.
-    bool start(const QString &sinkFactory);
+    bool start(std::string_view sinkFactory);
     void stop();
     bool running() const { return m_provider != nullptr; }
 
-    bool contains(const QString &name) const { return m_endpoints.contains(name); }
-    QString label(const QString &name) const { return m_endpoints.value(name); }
-    QVector<OutputEndpoint> endpoints() const;
+    bool contains(std::string_view name) const { return m_endpoints.contains(std::string(name)); }
+    std::string label(std::string_view name) const
+    {
+        const auto it = m_endpoints.find(std::string(name));
+        return it != m_endpoints.end() ? it->second : std::string{};
+    }
+    std::vector<OutputEndpoint> endpoints() const;
 
-    muzaiten::native::Signal<const QString &> endpointAdded;
-    muzaiten::native::Signal<const QString &> endpointRemoved;
+    muzaiten::native::Signal<const std::string &> endpointAdded;
+    muzaiten::native::Signal<const std::string &> endpointRemoved;
 
 private:
-    void add(const QString &name, const QString &label);
-    void remove(const QString &name);
+    void add(const std::string &name, const std::string &label);
+    void remove(const std::string &name);
 
     muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::native::AliveGuard m_alive;
     GstDeviceProvider *m_provider = nullptr;
-    QHash<QString, QString> m_endpoints;
+    std::unordered_map<std::string, std::string> m_endpoints;
     // The current run, bumped by every start() and stop(). A device event
     // queued by a provider run that has since ended is dropped on delivery,
     // so it cannot change a newer run's list.
-    quint64 m_run = 0;
+    std::uint64_t m_run = 0;
 };

@@ -44,8 +44,8 @@ void PathResolverTest::localPathResolvesToItself()
     const QString path = touchFile(temp.filePath(QStringLiteral("Artist/Album/01.flac")));
     QVERIFY(!path.isEmpty());
 
-    const PathResolution resolution = PathResolver().resolveLocalPath(path, PathUse::Read);
-    QCOMPARE(resolution.preferredPath, QDir::cleanPath(path));
+    const PathResolution resolution = PathResolver().resolveLocalPath(path.toStdString(), PathUse::Read);
+    QCOMPARE(QString::fromStdString(resolution.preferredPath), QDir::cleanPath(path));
     QVERIFY(resolution.exists);
     QVERIFY(resolution.readable);
 }
@@ -59,12 +59,12 @@ void PathResolverTest::higherPriorityLinkRootWins()
     QVERIFY(!low.isEmpty());
     QVERIFY(!high.isEmpty());
 
-    QVector<LinkRoot> roots;
-    roots.push_back({0, QStringLiteral("low"), QStringLiteral("/gak/music"), temp.filePath(QStringLiteral("low")), 10, true, false, true});
-    roots.push_back({0, QStringLiteral("high"), QStringLiteral("/gak/music"), temp.filePath(QStringLiteral("high")), 100, true, false, true});
+    std::vector<LinkRoot> roots;
+    roots.push_back({0, "low", "/gak/music", temp.filePath(QStringLiteral("low")).toStdString(), 10, true, false, true});
+    roots.push_back({0, "high", "/gak/music", temp.filePath(QStringLiteral("high")).toStdString(), 100, true, false, true});
 
-    const PathResolution resolution = PathResolver(roots).resolveLocalPath(QStringLiteral("/gak/music/Artist/Album/01.flac"), PathUse::Read);
-    QCOMPARE(resolution.preferredPath, QDir::cleanPath(high));
+    const PathResolution resolution = PathResolver(roots).resolveLocalPath("/gak/music/Artist/Album/01.flac", PathUse::Read);
+    QCOMPARE(QString::fromStdString(resolution.preferredPath), QDir::cleanPath(high));
 }
 
 void PathResolverTest::mpdRelativeUriUsesMusicDirectory()
@@ -74,8 +74,8 @@ void PathResolverTest::mpdRelativeUriUsesMusicDirectory()
     const QString path = touchFile(temp.filePath(QStringLiteral("music/Artist/Album/02.flac")));
     QVERIFY(!path.isEmpty());
 
-    const PathResolution resolution = PathResolver().resolveMpdUri(QStringLiteral("Artist/Album/02.flac"), temp.filePath(QStringLiteral("music")), PathUse::Read);
-    QCOMPARE(resolution.preferredPath, QDir::cleanPath(path));
+    const PathResolution resolution = PathResolver().resolveMpdUri("Artist/Album/02.flac", temp.filePath(QStringLiteral("music")).toStdString(), PathUse::Read);
+    QCOMPARE(QString::fromStdString(resolution.preferredPath), QDir::cleanPath(path));
 }
 
 void PathResolverTest::writeResolutionPrefersWritableMirror()
@@ -89,12 +89,12 @@ void PathResolverTest::writeResolutionPrefersWritableMirror()
 
     QFile(readOnlyPath).setPermissions(QFile::ReadOwner | QFile::ReadUser | QFile::ReadGroup | QFile::ReadOther);
 
-    QVector<LinkRoot> roots;
-    roots.push_back({0, QStringLiteral("writable"), QStringLiteral("/gak/music"), temp.filePath(QStringLiteral("writable")), 100, true, true, true});
-    roots.push_back({0, QStringLiteral("readonly"), QStringLiteral("/gak/music"), temp.filePath(QStringLiteral("readonly")), 50, true, false, true});
+    std::vector<LinkRoot> roots;
+    roots.push_back({0, "writable", "/gak/music", temp.filePath(QStringLiteral("writable")).toStdString(), 100, true, true, true});
+    roots.push_back({0, "readonly", "/gak/music", temp.filePath(QStringLiteral("readonly")).toStdString(), 50, true, false, true});
 
-    const PathResolution resolution = PathResolver(roots).resolveMpdUri(QStringLiteral("Artist/Album/03.flac"), QStringLiteral("/gak/music"), PathUse::Write);
-    QCOMPARE(resolution.preferredPath, QDir::cleanPath(writablePath));
+    const PathResolution resolution = PathResolver(roots).resolveMpdUri("Artist/Album/03.flac", "/gak/music", PathUse::Write);
+    QCOMPARE(QString::fromStdString(resolution.preferredPath), QDir::cleanPath(writablePath));
     QVERIFY(resolution.writable);
 }
 
@@ -106,12 +106,12 @@ void PathResolverTest::writeResolutionFailsWithoutWritableCandidate()
     QVERIFY(!path.isEmpty());
     QFile(path).setPermissions(QFile::ReadOwner | QFile::ReadUser | QFile::ReadGroup | QFile::ReadOther);
 
-    QVector<LinkRoot> roots;
-    roots.push_back({0, QStringLiteral("readonly"), QStringLiteral("/gak/music"), temp.filePath(QStringLiteral("readonly")), 100, true, false, true});
+    std::vector<LinkRoot> roots;
+    roots.push_back({0, "readonly", "/gak/music", temp.filePath(QStringLiteral("readonly")).toStdString(), 100, true, false, true});
 
-    const PathResolution resolution = PathResolver(roots).resolveMpdUri(QStringLiteral("Artist/Album/04.flac"), QStringLiteral("/gak/music"), PathUse::Write);
-    QVERIFY(resolution.preferredPath.isEmpty());
-    QVERIFY(!resolution.failureReason.isEmpty());
+    const PathResolution resolution = PathResolver(roots).resolveMpdUri("Artist/Album/04.flac", "/gak/music", PathUse::Write);
+    QVERIFY(resolution.preferredPath.empty());
+    QVERIFY(!resolution.failureReason.empty());
 }
 
 void PathResolverTest::writeResolutionHonorsLinkRootWritableFlag()
@@ -123,14 +123,15 @@ void PathResolverTest::writeResolutionHonorsLinkRootWritableFlag()
     QVERIFY(!mirrorPath.isEmpty());
     QVERIFY(QFileInfo(mirrorPath).isWritable());
 
-    QVector<LinkRoot> roots;
-    roots.push_back({0, QStringLiteral("ro-root"), QStringLiteral("/gak/music"),
-                     temp.filePath(QStringLiteral("ro-root")), 100, true, false, true});
+    std::vector<LinkRoot> roots;
+    roots.push_back({0, "ro-root", "/gak/music",
+                     temp.filePath(QStringLiteral("ro-root")).toStdString(), 100, true, false, true});
 
     const PathResolution resolution = PathResolver(roots).resolveMpdUri(
-        QStringLiteral("Artist/Album/06.flac"), QStringLiteral("/gak/music"), PathUse::Write);
-    QVERIFY(resolution.preferredPath.isEmpty());
-    QVERIFY(!resolution.candidates.contains(QDir::cleanPath(mirrorPath)));
+        "Artist/Album/06.flac", "/gak/music", PathUse::Write);
+    QVERIFY(resolution.preferredPath.empty());
+    const std::string cleanMirror = QDir::cleanPath(mirrorPath).toStdString();
+    QVERIFY(std::find(resolution.candidates.begin(), resolution.candidates.end(), cleanMirror) == resolution.candidates.end());
 }
 
 void PathResolverTest::readResolutionHonorsLinkRootReadableFlag()
@@ -142,18 +143,19 @@ void PathResolverTest::readResolutionHonorsLinkRootReadableFlag()
     QVERIFY(!writeOnlyMirror.isEmpty());
     QVERIFY(QFileInfo(writeOnlyMirror).isReadable());
 
-    QVector<LinkRoot> roots;
-    roots.push_back({0, QStringLiteral("wo-root"), QStringLiteral("/gak/music"),
-                     temp.filePath(QStringLiteral("wo-root")), 100, false, true, true});
+    std::vector<LinkRoot> roots;
+    roots.push_back({0, "wo-root", "/gak/music",
+                     temp.filePath(QStringLiteral("wo-root")).toStdString(), 100, false, true, true});
 
     const PathResolution readRes = PathResolver(roots).resolveMpdUri(
-        QStringLiteral("Artist/Album/07.flac"), QStringLiteral("/gak/music"), PathUse::Read);
-    QVERIFY(readRes.preferredPath.isEmpty());
-    QVERIFY(!readRes.candidates.contains(QDir::cleanPath(writeOnlyMirror)));
+        "Artist/Album/07.flac", "/gak/music", PathUse::Read);
+    QVERIFY(readRes.preferredPath.empty());
+    const std::string cleanMirror = QDir::cleanPath(writeOnlyMirror).toStdString();
+    QVERIFY(std::find(readRes.candidates.begin(), readRes.candidates.end(), cleanMirror) == readRes.candidates.end());
 
     const PathResolution writeRes = PathResolver(roots).resolveMpdUri(
-        QStringLiteral("Artist/Album/07.flac"), QStringLiteral("/gak/music"), PathUse::Write);
-    QCOMPARE(writeRes.preferredPath, QDir::cleanPath(writeOnlyMirror));
+        "Artist/Album/07.flac", "/gak/music", PathUse::Write);
+    QCOMPARE(QString::fromStdString(writeRes.preferredPath), QDir::cleanPath(writeOnlyMirror));
 }
 
 void PathResolverTest::rootPrefixMatchesAndReplaces()
@@ -163,13 +165,13 @@ void PathResolverTest::rootPrefixMatchesAndReplaces()
     const QString mirror = touchFile(temp.filePath(QStringLiteral("mirror/music/song.flac")));
     QVERIFY(!mirror.isEmpty());
 
-    QVector<LinkRoot> roots;
-    roots.push_back({0, QStringLiteral("root"), QStringLiteral("/"),
-                     temp.filePath(QStringLiteral("mirror")), 100, true, false, true});
+    std::vector<LinkRoot> roots;
+    roots.push_back({0, "root", "/",
+                     temp.filePath(QStringLiteral("mirror")).toStdString(), 100, true, false, true});
 
     const PathResolution res = PathResolver(roots).resolveLocalPath(
-        QStringLiteral("/music/song.flac"), PathUse::Read);
-    QCOMPARE(res.preferredPath, QDir::cleanPath(mirror));
+        "/music/song.flac", PathUse::Read);
+    QCOMPARE(QString::fromStdString(res.preferredPath), QDir::cleanPath(mirror));
 }
 
 void PathResolverTest::mpdUriRejectsParentDirectoryTraversal()
@@ -182,9 +184,9 @@ void PathResolverTest::mpdUriRejectsParentDirectoryTraversal()
     QDir().mkpath(musicDir);
 
     const PathResolution res = PathResolver().resolveMpdUri(
-        QStringLiteral("../secret.flac"), musicDir, PathUse::Read);
-    QVERIFY(res.preferredPath.isEmpty());
-    QVERIFY(!res.failureReason.isEmpty());
+        "../secret.flac", musicDir.toStdString(), PathUse::Read);
+    QVERIFY(res.preferredPath.empty());
+    QVERIFY(!res.failureReason.empty());
 }
 
 void PathResolverTest::disabledLinkRootIsIgnored()
@@ -194,12 +196,12 @@ void PathResolverTest::disabledLinkRootIsIgnored()
     const QString disabledPath = touchFile(temp.filePath(QStringLiteral("disabled/Artist/Album/05.flac")));
     QVERIFY(!disabledPath.isEmpty());
 
-    QVector<LinkRoot> roots;
-    roots.push_back({0, QStringLiteral("disabled"), QStringLiteral("/gak/music"), temp.filePath(QStringLiteral("disabled")), 100, true, false, false});
+    std::vector<LinkRoot> roots;
+    roots.push_back({0, "disabled", "/gak/music", temp.filePath(QStringLiteral("disabled")).toStdString(), 100, true, false, false});
 
-    const PathResolution resolution = PathResolver(roots).resolveMpdUri(QStringLiteral("Artist/Album/05.flac"), QStringLiteral("/gak/music"), PathUse::Read);
-    QVERIFY(resolution.preferredPath.isEmpty());
-    QVERIFY(!resolution.failureReason.isEmpty());
+    const PathResolution resolution = PathResolver(roots).resolveMpdUri("Artist/Album/05.flac", "/gak/music", PathUse::Read);
+    QVERIFY(resolution.preferredPath.empty());
+    QVERIFY(!resolution.failureReason.empty());
 }
 
 QTEST_MAIN(PathResolverTest)

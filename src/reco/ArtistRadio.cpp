@@ -161,10 +161,16 @@ QStringList aggregateSeedGenres(const QVector<QPair<QString, int>> &genreCounts,
                                 const QSet<QString> &ignored,
                                 int cap)
 {
+    std::unordered_map<std::string, std::string> nativeAliases;
+    nativeAliases.reserve(static_cast<std::size_t>(aliases.size()));
+    for (auto it = aliases.cbegin(); it != aliases.cend(); ++it) {
+        nativeAliases.emplace(it.key().toStdString(), it.value().toStdString());
+    }
     QHash<QString, int> canonicalCounts;
     for (const auto &[genre, count] : genreCounts) {
-        const QString canonical = GenreTags::canonical(genre, aliases);
-        if (canonical.isEmpty() || GenreTags::isNonGenre(canonical) || ignored.contains(canonical) || count <= 0) {
+        const std::string canonicalStd = GenreTags::canonical(genre.toStdString(), nativeAliases);
+        const QString canonical = QString::fromStdString(canonicalStd);
+        if (canonical.isEmpty() || GenreTags::isNonGenre(canonicalStd) || ignored.contains(canonical) || count <= 0) {
             continue;
         }
         canonicalCounts[canonical] += count;

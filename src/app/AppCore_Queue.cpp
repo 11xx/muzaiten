@@ -1109,7 +1109,11 @@ AppCore::TasteRadioStart AppCore::startTasteRadio(const QString &name, RadioStar
     // accepted near the bound past it. Say so instead of reporting the seed absent.
     const auto settings = radioSources().genreSettings();
     if (!settings) return TasteRadioStart::Unavailable;
-    if (TasteProfiles::exceedsBound(TasteProfiles::withAliases(profiles[name], settings->aliases))) {
+    QHash<QString, QString> aliases;
+    for (const auto &[k, v] : settings->aliases) {
+        aliases.insert(QString::fromStdString(k), QString::fromStdString(v));
+    }
+    if (TasteProfiles::exceedsBound(TasteProfiles::withAliases(profiles[name], aliases))) {
         return TasteRadioStart::TooLarge;
     }
     return startPoolRadio(QStringLiteral("taste"), &profiles[name], name, std::move(hooks))
@@ -1332,7 +1336,11 @@ void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, muzait
         reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "The selected genre settings owner is unavailable"}));
         return;
     }
-    auto submitted = m_catalogueOwner->submit(std::move(requester), std::move(edit), reply);
+    auto submitted = m_catalogueOwner->submit(std::move(requester), std::move(edit),
+        [reply = std::move(reply)](CoreResult<std::string> res) {
+            if (res) reply(QString::fromStdString(*res));
+            else reply(std::unexpected(res.error()));
+        });
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
 
@@ -2300,7 +2308,7 @@ muzaiten::native::Json AppCore::submitQueueTracks(const QVector<Track> &tracks, 
         {"status", ipcStatus()},
         {"revision", static_cast<int64_t>(m_player->queueRevision())},
     };
-    if (attempt) receipt["correlation"] = PlaybackTiming::attemptToken(attempt).toStdString();
+    if (attempt) receipt["correlation"] = PlaybackTiming::attemptToken(attempt);
     return receipt;
 }
 

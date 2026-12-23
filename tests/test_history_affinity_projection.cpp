@@ -73,7 +73,7 @@ private:
         HistoryRuntimeRecord rec{
             md::TypeId::mint("evt").format(),
             std::move(kind),
-            QJsonDocument(body).toJson(QJsonDocument::Compact),
+            QJsonDocument(body).toJson(QJsonDocument::Compact).toStdString(),
         };
         bool done = false;
         bool ok = false;
@@ -118,15 +118,15 @@ private slots:
         });
 
         AppPaths::Profile profile;
-        profile.root = temp.path();
-        profile.data = temp.filePath(QStringLiteral("data"));
-        profile.state = temp.filePath(QStringLiteral("state"));
-        profile.cache = temp.filePath(QStringLiteral("cache"));
-        profile.config = temp.filePath(QStringLiteral("config"));
-        QDir().mkpath(profile.data);
-        QDir().mkpath(profile.state);
-        QDir().mkpath(profile.cache);
-        QDir().mkpath(profile.config);
+        profile.root = temp.path().toStdString();
+        profile.data = temp.filePath(QStringLiteral("data")).toStdString();
+        profile.state = temp.filePath(QStringLiteral("state")).toStdString();
+        profile.cache = temp.filePath(QStringLiteral("cache")).toStdString();
+        profile.config = temp.filePath(QStringLiteral("config")).toStdString();
+        QDir().mkpath(QString::fromStdString(profile.data));
+        QDir().mkpath(QString::fromStdString(profile.state));
+        QDir().mkpath(QString::fromStdString(profile.cache));
+        QDir().mkpath(QString::fromStdString(profile.config));
 
         const auto generation = GenerationId::mint();
         const auto histPathRes = HistoryPath::checked(profile, generation);
@@ -300,7 +300,7 @@ private slots:
         }));
 
         // Let the lazy History lane close history.sqlite after writes.
-        const QString canonicalHistory = QFileInfo(historyPath.filePath()).canonicalFilePath();
+        const QString canonicalHistory = QFileInfo(QString::fromStdString(historyPath.filePath())).canonicalFilePath();
         QVERIFY(QTest::qWaitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
 
         auto core = CoreStore::open(historyPath.corePath());

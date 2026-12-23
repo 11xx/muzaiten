@@ -72,7 +72,7 @@ bool PlaylistDropImportWorker::ensureIndex()
     if (m_stop->load(std::memory_order_relaxed)) return false;
     if (!m_db) {
         m_db = new Database(QStringLiteral("playlist-drop-import-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-        if (!m_db->openReadOnly(m_dbPath.path())) {
+        if (!m_db->openReadOnly(QString::fromStdString(m_dbPath.path()))) {
             const auto message = m_db->lastError(); delete m_db; m_db = nullptr;
             error(message); return false;
         }
@@ -87,7 +87,7 @@ bool PlaylistDropImportWorker::ensurePlaylists()
     if (m_playlists) return true;
     if (m_playlistDbPath.isEmpty()) return false;
     m_playlists = new PlaylistDatabase(QStringLiteral("playlist-drop-write-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (m_playlists->open(m_playlistDbPath.path())) return true;
+    if (m_playlists->open(QString::fromStdString(m_playlistDbPath.path()))) return true;
     const auto message = m_playlists->lastError(); delete m_playlists; m_playlists = nullptr;
     error(message); return false;
 }

@@ -90,10 +90,10 @@ private slots:
 
 void MpdClientTest::allowsOnlyReadOnlyCommands()
 {
-    QVERIFY(MpdClient::isReadOnlyCommand(QStringLiteral("listallinfo")));
-    QVERIFY(MpdClient::isReadOnlyCommand(QStringLiteral("find")));
-    QVERIFY(!MpdClient::isReadOnlyCommand(QStringLiteral("play")));
-    QVERIFY(!MpdClient::isReadOnlyCommand(QStringLiteral("clear")));
+    QVERIFY(MpdClient::isReadOnlyCommand("listallinfo"));
+    QVERIFY(MpdClient::isReadOnlyCommand("find"));
+    QVERIFY(!MpdClient::isReadOnlyCommand("play"));
+    QVERIFY(!MpdClient::isReadOnlyCommand("clear"));
 }
 
 void MpdClientTest::readsListAllInfo()
@@ -149,25 +149,25 @@ void MpdClientTest::readsListAllInfo()
     });
 
     MpdClient client;
-    QString error;
-    const bool connected = client.connectToServer(QStringLiteral("127.0.0.1"), port, 3000, &error);
-    QVector<MpdTrack> tracks;
+    std::string error;
+    const bool connected = client.connectToServer("127.0.0.1", port, 3000, &error);
+    std::vector<MpdTrack> tracks;
     if (connected) {
         tracks = client.listAllInfo(&error);
     }
     serverThread.join();
     ::close(serverFd);
 
-    QVERIFY2(connected, qPrintable(error));
-    QVERIFY2(error.isEmpty(), qPrintable(error));
-    QCOMPARE(tracks.size(), 1);
-    QCOMPARE(tracks.first().uri, QStringLiteral("Artist/Album/01.flac"));
-    QCOMPARE(tracks.first().title, QStringLiteral("Track One"));
-    QCOMPARE(tracks.first().albumArtistName, QStringLiteral("Album Artist"));
-    QCOMPARE(tracks.first().trackNumber, 1);
-    QCOMPARE(tracks.first().durationMs, 123500);
-    QCOMPARE(tracks.first().musicBrainz.recordingId, QStringLiteral("recording-id"));
-    QCOMPARE(client.sentCommands(), QStringList{QStringLiteral("listallinfo")});
+    QVERIFY2(connected, error.c_str());
+    QVERIFY2(error.empty(), error.c_str());
+    QCOMPARE(tracks.size(), std::size_t{1});
+    QCOMPARE(QString::fromStdString(tracks.front().uri), QStringLiteral("Artist/Album/01.flac"));
+    QCOMPARE(QString::fromStdString(tracks.front().title), QStringLiteral("Track One"));
+    QCOMPARE(QString::fromStdString(tracks.front().albumArtistName), QStringLiteral("Album Artist"));
+    QCOMPARE(tracks.front().trackNumber, 1);
+    QCOMPARE(tracks.front().durationMs, std::int64_t{123500});
+    QCOMPARE(QString::fromStdString(tracks.front().musicBrainz.recordingId), QStringLiteral("recording-id"));
+    QCOMPARE(client.sentCommands(), (std::vector<std::string>{"listallinfo"}));
     QVERIFY(served);
 }
 
@@ -181,17 +181,17 @@ void MpdClientTest::reportsAckErrorWithoutLeadingNewline()
     QVERIFY(serverFd >= 0);
 
     std::thread serverThread([serverFd]() {
-        // A single ACK line with no preceding newline — the error case that
+        // A single ACK line with no preceding newline, the error case that
         // previously matched neither terminator and blocked for 5 seconds.
         serveChunks(serverFd, {QByteArray("ACK [50@0] {listallinfo} unknown command\n")}, 0);
     });
 
     MpdClient client;
-    QString error;
-    const bool connected = client.connectToServer(QStringLiteral("127.0.0.1"), port, 3000, &error);
+    std::string error;
+    const bool connected = client.connectToServer("127.0.0.1", port, 3000, &error);
     QElapsedTimer timer;
     timer.start();
-    QVector<MpdTrack> tracks;
+    std::vector<MpdTrack> tracks;
     if (connected) {
         tracks = client.listAllInfo(&error);
     }
@@ -199,10 +199,10 @@ void MpdClientTest::reportsAckErrorWithoutLeadingNewline()
     serverThread.join();
     ::close(serverFd);
 
-    QVERIFY2(connected, qPrintable(error));
-    QVERIFY(tracks.isEmpty());
-    QVERIFY2(!error.isEmpty(), "a leading ACK error must be surfaced");
-    QVERIFY2(error.contains(QStringLiteral("ACK")), qPrintable(error));
+    QVERIFY2(connected, error.c_str());
+    QVERIFY(tracks.empty());
+    QVERIFY2(!error.empty(), "a leading ACK error must be surfaced");
+    QVERIFY2(error.find("ACK") != std::string::npos, error.c_str());
     QVERIFY2(elapsed < 2000, "leading ACK must not block on the 5s read timeout");
 }
 
@@ -233,19 +233,19 @@ void MpdClientTest::decodesUtf8SplitAcrossReads()
     });
 
     MpdClient client;
-    QString error;
-    const bool connected = client.connectToServer(QStringLiteral("127.0.0.1"), port, 3000, &error);
-    QVector<MpdTrack> tracks;
+    std::string error;
+    const bool connected = client.connectToServer("127.0.0.1", port, 3000, &error);
+    std::vector<MpdTrack> tracks;
     if (connected) {
         tracks = client.listAllInfo(&error);
     }
     serverThread.join();
     ::close(serverFd);
 
-    QVERIFY2(connected, qPrintable(error));
-    QVERIFY2(error.isEmpty(), qPrintable(error));
-    QCOMPARE(tracks.size(), 1);
-    QCOMPARE(tracks.first().title, QString::fromUtf8("Caf\xC3\xA9 Test"));
+    QVERIFY2(connected, error.c_str());
+    QVERIFY2(error.empty(), error.c_str());
+    QCOMPARE(tracks.size(), std::size_t{1});
+    QCOMPARE(QString::fromStdString(tracks.front().title), QString::fromUtf8("Caf\xC3\xA9 Test"));
 }
 
 void MpdClientTest::keepsTagsEndingInOkAcrossReads()
@@ -267,20 +267,20 @@ void MpdClientTest::keepsTagsEndingInOkAcrossReads()
     });
 
     MpdClient client;
-    QString error;
-    const bool connected = client.connectToServer(QStringLiteral("127.0.0.1"), port, 3000, &error);
-    QVector<MpdTrack> tracks;
+    std::string error;
+    const bool connected = client.connectToServer("127.0.0.1", port, 3000, &error);
+    std::vector<MpdTrack> tracks;
     if (connected) {
         tracks = client.listAllInfo(&error);
     }
     serverThread.join();
     ::close(serverFd);
 
-    QVERIFY2(connected, qPrintable(error));
-    QVERIFY2(error.isEmpty(), qPrintable(error));
-    QCOMPARE(tracks.size(), 1);
-    QCOMPARE(tracks.first().title, QStringLiteral("Title OK"));
-    QCOMPARE(tracks.first().albumTitle, QStringLiteral("Album OK"));
+    QVERIFY2(connected, error.c_str());
+    QVERIFY2(error.empty(), error.c_str());
+    QCOMPARE(tracks.size(), std::size_t{1});
+    QCOMPARE(QString::fromStdString(tracks.front().title), QStringLiteral("Title OK"));
+    QCOMPARE(QString::fromStdString(tracks.front().albumTitle), QStringLiteral("Album OK"));
 }
 
 QTEST_MAIN(MpdClientTest)

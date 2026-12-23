@@ -11,21 +11,21 @@ struct GstPlaybackTiming::Observation {
     enum Stage { Headers, FirstBuffer, Preroll, Rendered };
     static constexpr std::array names{"source-headers", "source-first-buffer", "preroll", "first-audio-rendered"};
 
-    const quint64 attempt;
+    const std::uint64_t attempt;
     GstElement *const pipeline;
     std::mutex mutex;
     std::array<bool, 4> finished{};
     bool closed = false;
     std::atomic<bool> watchSink{true};
     bool playingRequested = false;
-    std::function<void(quint64)> rendered;
+    std::function<void(std::uint64_t)> rendered;
 
-    Observation(quint64 id, GstElement *graph, bool network, std::function<void(quint64)> onRendered)
+    Observation(std::uint64_t id, GstElement *graph, bool network, std::function<void(std::uint64_t)> onRendered)
         : attempt(id), pipeline(graph), finished{!network, !network, false, false}, rendered(std::move(onRendered)) {}
 
     void mark(Stage stage, bool ok = true, const char *reason = nullptr)
     {
-        std::function<void(quint64)> onRendered;
+        std::function<void(std::uint64_t)> onRendered;
         {
             const std::lock_guard lock(mutex);
             if (closed || finished[stage] || (stage == Rendered && !playingRequested)) return;
@@ -175,8 +175,8 @@ void GstPlaybackTiming::afterRendered(GstPad *pad, std::function<void()> rendere
     gst_object_unref(peer);
 }
 
-GstPlaybackTiming::GstPlaybackTiming(quint64 attempt, GstElement *pipeline, GstElement *sink, bool network,
-                                     std::function<void(quint64)> rendered)
+GstPlaybackTiming::GstPlaybackTiming(std::uint64_t attempt, GstElement *pipeline, GstElement *sink, bool network,
+                                     std::function<void(std::uint64_t)> rendered)
     : m_observation(std::make_shared<Observation>(attempt, pipeline, network, std::move(rendered))),
       m_bus(gst_element_get_bus(pipeline))
 {

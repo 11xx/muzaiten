@@ -5,16 +5,18 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <sys/stat.h>
 
 namespace StorePaths {
 
 class Refusal final : public std::runtime_error {
 public:
-    Refusal(QString path, QString message);
-    const QString path;
+    Refusal(std::string path, std::string message);
+    const std::string path;
 };
 
 class LibraryRootsLock final {
@@ -38,17 +40,17 @@ private:
     std::unique_lock<std::recursive_mutex> m_lock;
 };
 
-std::filesystem::path absolute(const QString &path);
-std::filesystem::path resolvedPath(const QString &path);
+std::filesystem::path absolute(std::string_view path);
+std::filesystem::path resolvedPath(std::string_view path);
 bool within(const std::filesystem::path &path, const std::filesystem::path &root);
 std::filesystem::path ordinaryDataRoot(const AppPaths::Profile &profile);
 std::filesystem::path isolatedRoot(const AppPaths::Profile &profile);
-std::filesystem::path contained(const QString &path, const std::filesystem::path &root);
+std::filesystem::path contained(std::string_view path, const std::filesystem::path &root);
 std::optional<struct stat> privateFile(const std::filesystem::path &path);
 bool statUnchanged(const struct stat &before, const struct stat &after);
 bool copyStoreFileToScratch(const std::filesystem::path &source, const struct stat &expectedStat,
     const std::filesystem::path &destination);
-void checkDatabase(const QString &path, const std::filesystem::path &root, bool noAliases = false);
+void checkDatabase(std::string_view path, const std::filesystem::path &root, bool noAliases = false);
 LibraryRootsLock lockLibraryRoots(const std::filesystem::path &libraryDatabasePath);
 
 }

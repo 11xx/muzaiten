@@ -2,14 +2,11 @@
 
 #include "native/Json.h"
 
-#include <QByteArray>
-#include <QByteArrayView>
-#include <QHash>
-#include <QString>
-#include <QStringView>
-#include <QtTypes>
-
+#include <cstdint>
 #include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 
 namespace muzaiten {
 
@@ -26,7 +23,7 @@ public:
     class ScopedSecret final {
     public:
         ScopedSecret() = default;
-        ScopedSecret(SecretRedactor &redactor, QByteArrayView value);
+        ScopedSecret(SecretRedactor &redactor, std::string_view value);
         ~ScopedSecret();
 
         ScopedSecret(const ScopedSecret &) = delete;
@@ -39,7 +36,7 @@ public:
 
     private:
         SecretRedactor *m_redactor = nullptr;
-        quint64 m_handle = 0;
+        std::uint64_t m_handle = 0;
     };
 
     SecretRedactor() = default;
@@ -53,36 +50,34 @@ public:
     // Registers a live sensitive value so any subsequent output redaction scrubs
     // it verbatim as well as in percent-encoded and Base64 forms. Values shorter
     // than 6 bytes or containing only whitespace are ignored (returns 0).
-    quint64 registerProtectedValue(QByteArrayView value);
-    void unregisterProtectedValue(quint64 handle);
+    std::uint64_t registerProtectedValue(std::string_view value);
+    void unregisterProtectedValue(std::uint64_t handle);
     int registeredCount() const;
 
-    QString redactString(QString text) const;
+    std::string redactString(std::string text) const;
     native::Json redactValue(const native::Json &value, int depth = 0) const;
     native::Json redactJson(const native::Json &object, int depth = 0) const;
     native::Json redactArray(const native::Json &array, int depth = 0) const;
 
-    static bool isSensitiveKey(QStringView key);
+    static bool isSensitiveKey(std::string_view key);
 
 private:
     struct RegisteredSecret {
-        QByteArray raw;
-        QString utf8;
-        QString percentEncoded;
-        QString base64;
-        QString base64Url;
+        std::string raw;
+        std::string percentEncoded;
+        std::string base64;
+        std::string base64Url;
         int refCount = 1;
     };
 
-    static void wipeBytes(QByteArray &bytes);
-    static void wipeString(QString &text);
+    static void wipeString(std::string &text);
     static void wipeEntry(RegisteredSecret &entry);
 
     mutable std::mutex m_mutex;
-    quint64 m_nextHandle = 0;
-    quint64 m_nextEntryId = 0;
-    QHash<quint64, quint64> m_handleToEntry;
-    QHash<quint64, RegisteredSecret> m_secrets;
+    std::uint64_t m_nextHandle = 0;
+    std::uint64_t m_nextEntryId = 0;
+    std::unordered_map<std::uint64_t, std::uint64_t> m_handleToEntry;
+    std::unordered_map<std::uint64_t, RegisteredSecret> m_secrets;
 };
 
 } // namespace muzaiten

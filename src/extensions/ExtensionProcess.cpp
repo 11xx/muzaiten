@@ -714,9 +714,9 @@ void ExtensionProcess::request(Async::RequestId id, QString method, muzaiten::na
     if (speculative) m_speculativeWire.insert(wireId);
     if (timingAttempt) {
         if (PlaybackTiming::collecting)
-            TimingHistory::instance().bind(timingAttempt, m_timingRun, QByteArray::number(wireId));
-        PlaybackTiming::record(timingAttempt, PlaybackTiming::attemptToken(timingAttempt) + "/ext:" + m_manifest.status.id.toUtf8()
-                               + "/" + QByteArray::number(wireId), "resolve-link", true);
+            TimingHistory::instance().bind(timingAttempt, m_timingRun, std::to_string(wireId));
+        PlaybackTiming::record(timingAttempt, PlaybackTiming::attemptToken(timingAttempt) + "/ext:" + m_manifest.status.id.toStdString()
+                               + "/" + std::to_string(wireId), "resolve-link", true);
     }
     m_pending.insert(wireId, Pending{id, std::move(method), std::move(params), now() + timeoutMs, false, std::move(done), timingAttempt});
     dispatch();

@@ -27,7 +27,7 @@
 #include "core/GenreTags.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "native/SqliteDb.h"
 #include "features/QueryEmbedding.h"
@@ -591,7 +591,7 @@ QString searchHumanLine(const Search::SearchRecord &r)
 
 QString featuresDbPath()
 {
-    return StoreGeneration::process().features();
+    return QString::fromStdString(StoreGeneration::process().features());
 }
 
 Json featureStatusJson(const QString &path, bool found, bool open, const FeatureStore::Status &status,
@@ -628,9 +628,9 @@ QStringList mediaTagsForPath(const Database &db, const QString &path)
 {
     QStringList media;
     const MetadataBlob::FullMetadata metadata = db.fullMetadata(path);
-    for (auto it = metadata.tags.cbegin(); it != metadata.tags.cend(); ++it) {
-        if (it.key().compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
-            media.append(it.value());
+    for (const auto &[k, vals] : metadata.tags) {
+        if (QString::fromStdString(k).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
+            for (const auto &v : vals) media.append(QString::fromStdString(v));
         }
     }
     return media;
@@ -1017,7 +1017,7 @@ bool loadRadioProfiles(const StoreGeneration &generation, RadioProfileStore *pro
     }
 
     QByteArray legacyWeights;
-    const QString libraryPath = generation.library().path();
+    const QString libraryPath = QString::fromStdString(generation.library().path());
     if (pathExists(libraryPath)) {
         Database db(QStringLiteral("muzaiten-radio-profiles-%1")
                         .arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
@@ -1035,7 +1035,7 @@ bool loadRadioProfilesForExchange(const StoreGeneration &generation, RadioProfil
         return profiles->load();
     }
     QByteArray legacyWeights;
-    const QString libraryPath = generation.library().path();
+    const QString libraryPath = QString::fromStdString(generation.library().path());
     if (pathExists(libraryPath)) {
         muzaiten::native::SqliteOpenOptions opts;
         opts.readOnly = true;
@@ -1203,8 +1203,9 @@ int runRadioLearn(QStringList arguments, bool json)
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     const auto history = generation.history(!selected);
-    if (!selected && !pathExists(history.path())) {
-        return fail(QStringLiteral("history database not found at %1").arg(history.path()));
+    const QString historyPath = QString::fromStdString(history.path());
+    if (!selected && !pathExists(historyPath)) {
+        return fail(QStringLiteral("history database not found at %1").arg(historyPath));
     }
 
     RadioProfileStore profiles;
@@ -1346,7 +1347,7 @@ int runRadioTaste(QStringList arguments)
             return fail(QStringLiteral("Taste export requires explicit opt-in on every invocation: --opt-in."));
         }
         const auto generation = StoreGeneration::process();
-        if (!TasteProfiles::fromLibrary(generation.library(), generation.features(), optIn,
+        if (!TasteProfiles::fromLibrary(generation.library(), QString::fromStdString(generation.features()), optIn,
                                        decades, &profile, &error, generation.selectedCore().get())) {
             return fail(error);
         }
@@ -1413,10 +1414,10 @@ int runRadioProfileExchange(const QString &verb, QStringList arguments, bool jso
         return fail(error);
     }
     const auto generation = StoreGeneration::process();
-    const QString stateDir = AppPaths::stateDir(generation.profile(), true);
-    muzaiten::native::LockFile instanceLock(std::filesystem::path(IpcSocket::lockPath(stateDir).toStdString()));
+    const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
+    muzaiten::native::LockFile instanceLock{std::filesystem::path(IpcSocket::lockPath(stateDir))};
     if (!exporting && !dryRun) {
-        if (!muzaiten::native::ensureDir(std::filesystem::path(stateDir.toStdString()))) {
+        if (!muzaiten::native::ensureDir(std::filesystem::path(stateDir))) {
             return fail(QStringLiteral("Could not prepare the muzaiten state directory"));
         }
         if (!instanceLock.tryLock()) {
@@ -1700,8 +1701,9 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
 {
     const auto generation = StoreGeneration::process();
     const auto library = generation.library();
-    if (!pathExists(library.path())) {
-        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
+    const QString libraryPath = QString::fromStdString(library.path());
+    if (!pathExists(libraryPath)) {
+        return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
     }
     const auto shellQuote = [](const QString &value) {
         QString escaped = value;
@@ -2034,7 +2036,7 @@ int runSemanticSearch(QStringList arguments, bool json)
 
     const auto stores = StoreGeneration::process();
     const auto selected = stores.selectedCore();
-    const QString featurePath = stores.features(false);
+    const QString featurePath = QString::fromStdString(stores.features(false));
     if (!pathExists(featurePath)) {
         return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
     }
@@ -2043,11 +2045,12 @@ int runSemanticSearch(QStringList arguments, bool json)
         return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
     }
     const auto library = stores.library(false);
-    if (!pathExists(library.path())) {
-        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
+    const QString libraryPath = QString::fromStdString(library.path());
+    if (!pathExists(libraryPath)) {
+        return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
     }
     Database db(QStringLiteral("muzaiten-semantic-search-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) return fail(db.lastError());
+    if (!(selected ? db.openReadOnly(libraryPath) : db.open(libraryPath))) return fail(db.lastError());
     std::optional<CoreStore> core;
     SelectedRadioLibrary::SnapshotHandle snapHandle;
     SelectedRadioLibrary::Files files;
@@ -2168,12 +2171,13 @@ int runGenreReport(QStringList arguments, bool json)
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedCore();
     const auto library = generation.library();
-    if (!pathExists(library.path())) {
-        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
+    const QString libraryPath = QString::fromStdString(library.path());
+    if (!pathExists(libraryPath)) {
+        return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
     }
 
     Database db(QStringLiteral("muzaiten-genre-report-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
+    if (!(selected ? db.openReadOnly(libraryPath) : db.open(libraryPath))) {
         return fail(db.lastError());
     }
 
@@ -2290,11 +2294,12 @@ int runDuplicateGroups(QStringList arguments, bool json)
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedCore();
     const auto library = generation.library();
-    if (!pathExists(library.path())) {
-        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
+    const QString libraryPath = QString::fromStdString(library.path());
+    if (!pathExists(libraryPath)) {
+        return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
     }
     Database db(QStringLiteral("muzaiten-duplicate-groups-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
+    if (!(selected ? db.openReadOnly(libraryPath) : db.open(libraryPath))) {
         return fail(db.lastError());
     }
 
@@ -2376,7 +2381,7 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
     qint64 groupId, const QString &path)
 {
     Database config(QStringLiteral("muzaiten-core-pin-") + QString::fromStdString(muzaiten::native::randomUuidV4()));
-    if (!config.openReadOnly(generation.library(false).path())) return config.lastError();
+    if (!config.openReadOnly(QString::fromStdString(generation.library(false).path()))) return config.lastError();
     muzaiten::native::EventLoop loop;
     muzaiten::native::EventLoopScope loopScope(&loop);
     QString error;
@@ -2666,7 +2671,7 @@ bool parseUsedCheckpointDestination(const QString &argument, std::filesystem::pa
     }
     const auto resolved = AppPaths::resolveProfile();
     const auto ordinary = AppPaths::ordinaryProfile();
-    if (!resolved.root.isEmpty() || resolved.data != ordinary.data || resolved.state != ordinary.state
+    if (!resolved.root.empty() || resolved.data != ordinary.data || resolved.state != ordinary.state
         || resolved.cache != ordinary.cache || resolved.config != ordinary.config) {
         error = QStringLiteral("Cannot use --ordinary with isolated or overridden storage paths");
         return false;
@@ -2939,7 +2944,7 @@ int runPinCopy(QStringList arguments, bool json)
     }
     const QString path = arguments.at(1);
     const auto generation = StoreGeneration::process();
-    const QString featurePath = generation.features();
+    const QString featurePath = QString::fromStdString(generation.features());
     if (!pathExists(featurePath)) {
         return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
     }
@@ -2954,11 +2959,12 @@ int runPinCopy(QStringList arguments, bool json)
         if (!features.pathsInGroup(groupId).contains(path))
             return fail(QStringLiteral("path is not a member of content group %1").arg(groupId));
         const auto library = generation.library();
-        if (!pathExists(library.path())) {
-            return fail(QStringLiteral("library database not found at %1").arg(library.path()));
+        const QString libraryPath = QString::fromStdString(library.path());
+        if (!pathExists(libraryPath)) {
+            return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
         }
         Database db(QStringLiteral("muzaiten-pin-copy-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-        if (!db.open(library.path())) {
+        if (!db.open(libraryPath)) {
             return fail(db.lastError());
         }
         if (!db.setContentGroupPin(groupId, path)) {
@@ -2991,17 +2997,18 @@ int runUnpinCopy(QStringList arguments, bool json)
     }
     const auto generation = StoreGeneration::process();
     if (generation.selectedCore()) {
-        FeatureStore features(generation.features(false));
+        FeatureStore features(QString::fromStdString(generation.features(false)));
         if (!features.isOpen()) return fail(QStringLiteral("Analysis features are unavailable"));
         const auto error = editCoreContentPin(generation, features, groupId, {});
         if (!error.isEmpty()) return fail(error);
     } else {
         const auto library = generation.library();
-        if (!pathExists(library.path())) {
-            return fail(QStringLiteral("library database not found at %1").arg(library.path()));
+        const QString libraryPath = QString::fromStdString(library.path());
+        if (!pathExists(libraryPath)) {
+            return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
         }
         Database db(QStringLiteral("muzaiten-unpin-copy-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-        if (!db.open(library.path())) {
+        if (!db.open(libraryPath)) {
             return fail(db.lastError());
         }
         if (!db.removeContentGroupPin(groupId)) {
@@ -3026,14 +3033,15 @@ auto legacyGenreSettings(const StoreGeneration &generation, Read read)
 {
     using Result = decltype(read(std::declval<Database &>()));
     const auto library = generation.library();
-    if (!pathExists(library.path())) {
-        return Result(std::unexpected(QStringLiteral("library database not found at %1").arg(library.path())));
+    const QString libraryPath = QString::fromStdString(library.path());
+    if (!pathExists(libraryPath)) {
+        return Result(std::unexpected(QStringLiteral("library database not found at %1").arg(libraryPath)));
     }
-    if (!pathExists(IpcSocket::lockPath(generation.profile().state))) {
-        LegacySource::inspectForStartup(LegacySource::Store::Library, library.path(), generation.profile().cache);
+    if (!pathExists(QString::fromStdString(IpcSocket::lockPath(generation.profile().state)))) {
+        LegacySource::inspectForStartup(LegacySource::Store::Library, libraryPath, QString::fromStdString(generation.profile().cache));
     }
     Database db(QStringLiteral("muzaiten-genre-settings-") + QString::fromStdString(muzaiten::native::randomUuidV4()));
-    if (!db.open(library.path())) return Result(std::unexpected(db.lastError()));
+    if (!db.open(libraryPath)) return Result(std::unexpected(db.lastError()));
     return read(db);
 }
 
@@ -3064,7 +3072,7 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
         });
     }
 
-    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), false)).toStdString();
+    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), false));
     muzaiten::native::UnixClientSocket socket;
     if (socket.connect(encodedSock, connectTimeoutMs)) {
         const Json args{
@@ -3092,9 +3100,9 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
 
     muzaiten::native::EventLoop loop;
     muzaiten::native::EventLoopScope loopScope(&loop);
-    CoreResult<QString> result;
+    CoreResult<std::string> result;
     DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
-        const auto finish = [&](CoreResult<QString> saved) {
+        const auto finish = [&](CoreResult<std::string> saved) {
             result = std::move(saved);
             owner.close([&] { loop.quit(); });
         };
@@ -3104,7 +3112,7 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
     });
     loop.run();
     if (!result) return std::unexpected(QString::fromStdString(result.error().detail));
-    return std::move(*result);
+    return QString::fromStdString(*result);
 }
 
 int runRadioGenre(QStringList arguments, bool json)
@@ -3127,7 +3135,9 @@ int runRadioGenre(QStringList arguments, bool json)
     if (verb == QLatin1String("list")) {
         const auto settings = readGenreSettings(generation);
         if (!settings) return fail(settings.error());
-        QStringList ignored = settings->ignored.values();
+        QStringList ignored;
+        ignored.reserve(static_cast<qsizetype>(settings->ignored.size()));
+        for (const auto &g : settings->ignored) ignored.push_back(QString::fromStdString(g));
         ignored.sort(Qt::CaseInsensitive);
         if (json) {
             out << jsonqt::toJsonQString(jsonqt::toJsonStringArray(ignored)) << '\n';
@@ -3139,10 +3149,11 @@ int runRadioGenre(QStringList arguments, bool json)
         return 0;
     }
 
-    const auto genre = GenreTags::folded(arguments.first());
-    if (genre.isEmpty()) return fail(QStringLiteral("radio-genre %1 needs a non-empty genre").arg(verb));
+    const std::string genreStd = GenreTags::folded(arguments.first().toStdString());
+    if (genreStd.empty()) return fail(QStringLiteral("radio-genre %1 needs a non-empty genre").arg(verb));
+    const QString genre = QString::fromStdString(genreStd);
     const bool ignored = verb == QLatin1String("ignore");
-    const auto saved = editGenreSettings(generation, EditIgnoredRadioGenre{genre, ignored, true}, verb, genre);
+    const auto saved = editGenreSettings(generation, EditIgnoredRadioGenre{genreStd, ignored, true}, verb, genre);
     if (!saved) return fail(saved.error());
     const auto &canonical = *saved;
     if (json) {
@@ -3182,31 +3193,36 @@ int runGenreAlias(QStringList arguments, bool json)
         const auto settings = readGenreSettings(generation);
         if (!settings) return fail(settings.error());
         const auto &aliases = settings->aliases;
-        QStringList keys = aliases.keys();
+        QStringList keys;
+        keys.reserve(static_cast<qsizetype>(aliases.size()));
+        for (const auto &[k, v] : aliases) keys.push_back(QString::fromStdString(k));
         keys.sort(Qt::CaseInsensitive);
         if (json) {
             Json array = Json::array();
             for (const QString &alias : keys) {
+                const auto it = aliases.find(alias.toStdString());
                 array.push_back(Json{
                     {"alias", jsonqt::jstr(alias)},
-                    {"canonical", jsonqt::jstr(aliases.value(alias))},
+                    {"canonical", it != aliases.end() ? it->second : std::string{}},
                 });
             }
             out << jsonqt::toJsonQString(array) << '\n';
         } else {
             for (const QString &alias : keys) {
-                out << alias << '\t' << aliases.value(alias) << '\n';
+                const auto it = aliases.find(alias.toStdString());
+                out << alias << '\t' << (it != aliases.end() ? QString::fromStdString(it->second) : QString{}) << '\n';
             }
         }
         return 0;
     }
 
-    const QString alias = GenreTags::folded(arguments.first());
-    if (alias.isEmpty()) {
+    const std::string aliasStd = GenreTags::folded(arguments.first().toStdString());
+    if (aliasStd.empty()) {
         return fail(QStringLiteral("genre-alias %1 needs a non-empty alias").arg(verb));
     }
+    const QString alias = QString::fromStdString(aliasStd);
     if (verb == QLatin1String("remove")) {
-        const auto saved = editGenreSettings(generation, EditGenreAlias{alias, std::nullopt}, verb, alias);
+        const auto saved = editGenreSettings(generation, EditGenreAlias{aliasStd, std::nullopt}, verb, alias);
         if (!saved) return fail(saved.error());
         if (json) {
             out << jsonqt::toJsonQString(Json{
@@ -3224,7 +3240,8 @@ int runGenreAlias(QStringList arguments, bool json)
     if (!validation.ok()) {
         return fail(validation.error);
     }
-    const auto saved = editGenreSettings(generation, EditGenreAlias{validation.aliasFolded, validation.canonicalFolded},
+    const auto saved = editGenreSettings(
+        generation, EditGenreAlias{validation.aliasFolded.toStdString(), validation.canonicalFolded.toStdString()},
         verb, validation.aliasFolded, validation.canonicalFolded);
     if (!saved) return fail(saved.error());
     if (json) {
@@ -4047,8 +4064,8 @@ int main(int argc, char **argv) try
             const QString expectedGen = generation.selectedCore()
                 ? QString::fromStdString(generation.selectedCore()->generationId().text())
                 : QString();
-            const QString stateDir = AppPaths::stateDir(generation.profile(), true);
-            const QString serverPath = IpcSocket::serverPath(stateDir);
+            const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
+            const QString serverPath = QString::fromStdString(IpcSocket::serverPath(stateDir));
 
             const auto probeRuntimeInfo = [&](Json &outInfo, int connectMs, int readMs) -> bool {
                 const std::string encodedServer = serverPath.toStdString();
@@ -4533,9 +4550,10 @@ int main(int argc, char **argv) try
     const auto generation = StoreGeneration::process();
     if (const auto core = generation.selectedCore())
         args["store_generation"] = core->generationId().text();
-    const QString stateDir = AppPaths::stateDir(generation.profile(), true);
-    const QString serverPath = IpcSocket::serverPath(stateDir);
-    const std::string encodedServerPath = serverPath.toStdString();
+    const std::string stateDirStd = AppPaths::stateDir(generation.profile(), true);
+    const QString stateDir = QString::fromStdString(stateDirStd);
+    const std::string encodedServerPath = IpcSocket::serverPath(stateDirStd);
+    const QString serverPath = QString::fromStdString(encodedServerPath);
     const std::string_view serverPathView(encodedServerPath);
     const muzaiten::native::Deadline connectDeadline(connectTimeoutMs);
     muzaiten::native::UnixClientSocket socket;
@@ -4847,5 +4865,5 @@ int main(int argc, char **argv) try
     return fail(failure.report.summary());
 } catch (const StoreGeneration::Refusal &refusal) {
     const QString reason = QString::fromUtf8(refusal.what());
-    return fail(refusal.path.isEmpty() ? reason : QStringLiteral("%1 (%2)").arg(reason, refusal.path));
+    return fail(refusal.path.empty() ? reason : QStringLiteral("%1 (%2)").arg(reason, QString::fromStdString(refusal.path)));
 }

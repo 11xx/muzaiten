@@ -1,6 +1,6 @@
 #include "db/Database.h"
 #include "db/SettingsMirror.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "extensions/ExtensionSecrets.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "scrobble/ScrobbleSessions.h"

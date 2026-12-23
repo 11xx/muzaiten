@@ -50,8 +50,8 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core)
     m_nativeConns.push_back(backend->positionChanged.connectScoped(alive, [pub](qint64) { pub(); }));
     m_nativeConns.push_back(backend->durationChanged.connectScoped(alive, [pub](qint64) { pub(); }));
     m_nativeConns.push_back(backend->outputStatusChanged.connectScoped(alive, pub));
-    m_nativeConns.push_back(backend->technicalInfoChanged.connectScoped(alive, [this](QString text) {
-        m_technicalInfo = std::move(text); publish();
+    m_nativeConns.push_back(backend->technicalInfoChanged.connectScoped(alive, [this](std::string text) {
+        m_technicalInfo = QString::fromStdString(text); publish();
     }));
     m_nativeConns.push_back(core.extensionHost()->playbackArtworkChanged.connectScoped(alive, pub));
     m_nativeConns.push_back(core.scanService()->busyChanged.connectScoped(alive, [pub](bool) { pub(); }));

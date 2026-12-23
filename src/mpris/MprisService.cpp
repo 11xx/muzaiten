@@ -143,13 +143,14 @@ void insertPositive(muzaiten::native::Json &object, std::string_view key, qint64
 // First non-empty value of a blob tag (TagLib PropertyMap uppercase key).
 QString metaFirst(const MetadataBlob::FullMetadata &meta, const QString &key)
 {
-    const auto it = meta.tags.constFind(key);
-    if (it == meta.tags.constEnd()) {
+    const auto it = meta.tags.find(key.toStdString());
+    if (it == meta.tags.end()) {
         return {};
     }
-    for (const QString &value : *it) {
-        if (!value.trimmed().isEmpty()) {
-            return value.trimmed();
+    for (const std::string &raw : it->second) {
+        const QString value = QString::fromStdString(raw).trimmed();
+        if (!value.isEmpty()) {
+            return value;
         }
     }
     return {};
@@ -158,14 +159,15 @@ QString metaFirst(const MetadataBlob::FullMetadata &meta, const QString &key)
 // All values of a multi-valued blob tag (e.g. GENRE, COMPOSER), joined.
 QString metaJoined(const MetadataBlob::FullMetadata &meta, const QString &key)
 {
-    const auto it = meta.tags.constFind(key);
-    if (it == meta.tags.constEnd()) {
+    const auto it = meta.tags.find(key.toStdString());
+    if (it == meta.tags.end()) {
         return {};
     }
     QStringList parts;
-    for (const QString &value : *it) {
-        if (!value.trimmed().isEmpty()) {
-            parts.append(value.trimmed());
+    for (const std::string &raw : it->second) {
+        const QString value = QString::fromStdString(raw).trimmed();
+        if (!value.isEmpty()) {
+            parts.append(value);
         }
     }
     return parts.join(QStringLiteral(", "));

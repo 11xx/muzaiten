@@ -220,12 +220,12 @@ private slots:
     // ---- I1: Typed IDs carry store_generation and refuse foreign / empty ----
     void typedIdsCarryGenerationAndRefuseForeign()
     {
-        OccurrenceIdRef occ{QStringLiteral("gen-1"), QStringLiteral("occ-1")};
-        PlayInstanceIdRef playInst{QStringLiteral("gen-1"), QStringLiteral("play-1")};
-        RecordingIdRef rec{QStringLiteral("gen-1"), QStringLiteral("rec-1")};
-        CommandIdRef cmdId{QStringLiteral("gen-1"), QStringLiteral("cmd-1")};
-        QVERIFY(occ.isValid() && occ.matchesGeneration(QStringLiteral("gen-1")));
-        QVERIFY(!occ.matchesGeneration(QStringLiteral("gen-2")));
+        OccurrenceIdRef occ{"gen-1", "occ-1"};
+        PlayInstanceIdRef playInst{"gen-1", "play-1"};
+        RecordingIdRef rec{"gen-1", "rec-1"};
+        CommandIdRef cmdId{"gen-1", "cmd-1"};
+        QVERIFY(occ.isValid() && occ.matchesGeneration("gen-1"));
+        QVERIFY(!occ.matchesGeneration("gen-2"));
         QVERIFY(playInst.isValid() && rec.isValid() && cmdId.isValid());
 
         player().resetQueue({makeTrack("A", "occ-a")}, -1, -1,

@@ -1,7 +1,5 @@
 #include "projections/MappedProjection.h"
 
-#include <QByteArray>
-
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -238,10 +236,9 @@ bool fsyncDirectory(const std::string &dirPath) noexcept
     return rc == 0;
 }
 
-std::string encodePath(const QString &path)
+std::string encodePath(std::string_view path)
 {
-    const QByteArray utf8 = path.toUtf8();
-    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    return std::string(path);
 }
 
 bool mkpathOwnerOnly(const std::filesystem::path &dir)
@@ -405,9 +402,9 @@ bool isLocalMmapFilesystem(int fd) noexcept
     }
 }
 
-bool isPathMmapSafe(const QString &path)
+bool isPathMmapSafe(std::string_view path)
 {
-    if (path.isEmpty()) return false;
+    if (path.empty()) return false;
     std::error_code ec;
     std::filesystem::path probe = std::filesystem::absolute(std::filesystem::path(encodePath(path)), ec);
     if (ec || probe.empty()) probe = std::filesystem::path(encodePath(path));
@@ -428,7 +425,7 @@ bool isPathMmapSafe(const QString &path)
     return safe;
 }
 
-OpenResult openMappedProjection(const QString &path,
+OpenResult openMappedProjection(std::string_view path,
                                 const std::array<char, 8> &expectedMagic,
                                 std::uint32_t expectedVersion,
                                 const OpenOptions &options)
@@ -436,19 +433,19 @@ OpenResult openMappedProjection(const QString &path,
     OpenResult out;
     if (!options.ignoreEnvDisable && envMmapDisabled()) {
         out.failure = OpenFailure::DisabledByEnv;
-        out.error = QStringLiteral("Mapped projections disabled via MZT_DISABLE_MMAP_PROJECTIONS");
+        out.error = "Mapped projections disabled via MZT_DISABLE_MMAP_PROJECTIONS";
         return out;
     }
     const std::string encoded = encodePath(path);
     if (encoded.empty()) {
         out.failure = OpenFailure::NotFound;
-        out.error = QStringLiteral("Empty projection path");
+        out.error = "Empty projection path";
         return out;
     }
     const int fd = ::open(encoded.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         out.failure = OpenFailure::NotFound;
-        out.error = QString::fromLocal8Bit(std::strerror(errno));
+        out.error = std::strerror(errno);
         return out;
     }
 
@@ -456,19 +453,19 @@ OpenResult openMappedProjection(const QString &path,
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         ::close(fd);
         out.failure = OpenFailure::NotRegularFile;
-        out.error = QStringLiteral("Projection path is not a regular file");
+        out.error = "Projection path is not a regular file";
         return out;
     }
     if (options.forceRejectFilesystem || !isLocalMmapFilesystem(fd)) {
         ::close(fd);
         out.failure = OpenFailure::NonLocalFilesystem;
-        out.error = QStringLiteral("Projection resides on a non-local filesystem");
+        out.error = "Projection resides on a non-local filesystem";
         return out;
     }
     if (st.st_size < static_cast<off_t>(sizeof(WireHeader))) {
         ::close(fd);
         out.failure = OpenFailure::TooSmall;
-        out.error = QStringLiteral("Projection file smaller than header");
+        out.error = "Projection file smaller than header";
         return out;
     }
     const std::size_t fileSize = static_cast<std::size_t>(st.st_size);
@@ -477,7 +474,7 @@ OpenResult openMappedProjection(const QString &path,
     ::close(fd);
     if (mapped == MAP_FAILED) {
         out.failure = OpenFailure::MapFailed;
-        out.error = QString::fromLocal8Bit(std::strerror(mapErr));
+        out.error = std::strerror(mapErr);
         return out;
     }
 
@@ -489,35 +486,35 @@ OpenResult openMappedProjection(const QString &path,
     std::memcpy(&header, mapped, sizeof(WireHeader));
     if (std::memcmp(header.magic, expectedMagic.data(), expectedMagic.size()) != 0) {
         out.failure = OpenFailure::BadMagic;
-        out.error = QStringLiteral("Projection magic mismatch");
+        out.error = "Projection magic mismatch";
         return out;
     }
     if constexpr (std::endian::native == std::endian::little) {
         if ((header.flags & kFlagLittleEndian) == 0) {
             out.failure = OpenFailure::BadEndianness;
-            out.error = QStringLiteral("Projection endianness mismatch");
+            out.error = "Projection endianness mismatch";
             return out;
         }
     } else {
         if ((header.flags & kFlagLittleEndian) != 0) {
             out.failure = OpenFailure::BadEndianness;
-            out.error = QStringLiteral("Projection endianness mismatch");
+            out.error = "Projection endianness mismatch";
             return out;
         }
     }
     if (header.formatVersion != expectedVersion) {
         out.failure = OpenFailure::BadVersion;
-        out.error = QStringLiteral("Projection format version mismatch");
+        out.error = "Projection format version mismatch";
         return out;
     }
     if (header.totalBytes != fileSize) {
         out.failure = OpenFailure::SizeMismatch;
-        out.error = QStringLiteral("Projection size mismatch");
+        out.error = "Projection size mismatch";
         return out;
     }
     if (header.stampBytes > kMaxStampBytes || header.sectionCount > kMaxSections) {
         out.failure = OpenFailure::CorruptHeader;
-        out.error = QStringLiteral("Projection header bounds exceeded");
+        out.error = "Projection header bounds exceeded";
         return out;
     }
     const std::uint64_t stampOffset = sizeof(WireHeader);
@@ -526,7 +523,7 @@ OpenResult openMappedProjection(const QString &path,
     const std::uint64_t minPayloadOffset = alignUp(tableOffset + tableBytes, kHeaderAlignment);
     if (tableOffset + tableBytes > fileSize || header.payloadOffset < minPayloadOffset || header.payloadOffset > fileSize) {
         out.failure = OpenFailure::CorruptHeader;
-        out.error = QStringLiteral("Projection header offsets out of range");
+        out.error = "Projection header offsets out of range";
         return out;
     }
 
@@ -538,12 +535,12 @@ OpenResult openMappedProjection(const QString &path,
     }
     if (computeHeaderChecksum(header, stampView, wireSections) != header.headerChecksum) {
         out.failure = OpenFailure::CorruptHeader;
-        out.error = QStringLiteral("Projection header checksum mismatch");
+        out.error = "Projection header checksum mismatch";
         return out;
     }
     if (!options.expectedStamp.empty() && stampView != options.expectedStamp) {
         out.failure = OpenFailure::StampMismatch;
-        out.error = QStringLiteral("Projection upstream stamp mismatch");
+        out.error = "Projection upstream stamp mismatch";
         return out;
     }
 
@@ -552,23 +549,23 @@ OpenResult openMappedProjection(const QString &path,
         const WireSectionEntry &ws = wireSections[i];
         if (!isPowerOfTwo(ws.alignment) || ws.alignment > 4096) {
             out.failure = OpenFailure::CorruptSectionTable;
-            out.error = QStringLiteral("Invalid section alignment");
+            out.error = "Invalid section alignment";
             return out;
         }
         if (ws.offset < header.payloadOffset || ws.offset > fileSize || ws.length > fileSize - ws.offset) {
             out.failure = OpenFailure::CorruptSectionTable;
-            out.error = QStringLiteral("Section range out of bounds");
+            out.error = "Section range out of bounds";
             return out;
         }
         if (ws.length > 0 && (ws.offset % ws.alignment) != 0) {
             out.failure = OpenFailure::CorruptSectionTable;
-            out.error = QStringLiteral("Section offset misaligned");
+            out.error = "Section offset misaligned";
             return out;
         }
         for (std::uint32_t prev = 0; prev < i; ++prev) {
             if (entries[prev].id == ws.id) {
                 out.failure = OpenFailure::CorruptSectionTable;
-                out.error = QStringLiteral("Duplicate section id");
+                out.error = "Duplicate section id";
                 return out;
             }
         }
@@ -585,7 +582,7 @@ OpenResult openMappedProjection(const QString &path,
 
     if (options.verifyPayloadChecksum && !snap->verifyPayloadChecksum()) {
         out.failure = OpenFailure::CorruptHeader;
-        out.error = QStringLiteral("Projection payload checksum mismatch");
+        out.error = "Projection payload checksum mismatch";
         return out;
     }
 
@@ -594,20 +591,20 @@ OpenResult openMappedProjection(const QString &path,
     return out;
 }
 
-bool writeMappedProjection(const QString &path,
+bool writeMappedProjection(std::string_view path,
                            const std::array<char, 8> &magic,
                            std::uint32_t formatVersion,
                            std::string_view stamp,
                            std::span<const SectionSpec> sections,
-                           QString *errorOut)
+                           std::string *errorOut)
 {
-    const auto fail = [errorOut](const QString &msg) {
-        if (errorOut) *errorOut = msg;
+    const auto fail = [errorOut](std::string msg) {
+        if (errorOut) *errorOut = std::move(msg);
         return false;
     };
-    if (path.isEmpty()) return fail(QStringLiteral("Empty target path"));
-    if (stamp.size() > kMaxStampBytes) return fail(QStringLiteral("Stamp exceeds maximum size"));
-    if (sections.size() > kMaxSections) return fail(QStringLiteral("Too many sections"));
+    if (path.empty()) return fail("Empty target path");
+    if (stamp.size() > kMaxStampBytes) return fail("Stamp exceeds maximum size");
+    if (sections.size() > kMaxSections) return fail("Too many sections");
 
     std::error_code ec;
     const std::filesystem::path targetFsPath = std::filesystem::absolute(std::filesystem::path(encodePath(path)), ec);
@@ -617,8 +614,7 @@ bool writeMappedProjection(const QString &path,
     const std::string parentStr = parentFsPath.empty() ? std::string(".") : parentFsPath.string();
     // Projections hold library-derived data; their directory is as private as the profile.
     if (!mkpathOwnerOnly(std::filesystem::path(parentStr))) {
-        return fail(QStringLiteral("Failed to create directory %1")
-                        .arg(QString::fromUtf8(parentStr.data(), static_cast<qsizetype>(parentStr.size()))));
+        return fail("Failed to create directory " + parentStr);
     }
 
     const std::uint64_t tableOffset = sizeof(WireHeader) + stamp.size();
@@ -632,11 +628,11 @@ bool writeMappedProjection(const QString &path,
         const SectionSpec &spec = sections[i];
         const std::uint32_t align = spec.alignment == 0 ? 1u : spec.alignment;
         if (!isPowerOfTwo(align) || align > 4096) {
-            return fail(QStringLiteral("Invalid section alignment"));
+            return fail("Invalid section alignment");
         }
         for (std::size_t prev = 0; prev < i; ++prev) {
             if (sections[prev].id == spec.id) {
-                return fail(QStringLiteral("Duplicate section id"));
+                return fail("Duplicate section id");
             }
         }
         cursor = alignUp(cursor, align);
@@ -691,12 +687,10 @@ bool writeMappedProjection(const QString &path,
     const std::string finalEncoded = encodePath(path);
     const std::string tmpEncoded = finalEncoded + ".tmp." + std::to_string(static_cast<unsigned long long>(::getpid()))
         + "." + std::to_string(static_cast<unsigned long long>(seq));
-    const QString tmpPath = QString::fromUtf8(tmpEncoded.data(), static_cast<qsizetype>(tmpEncoded.size()));
 
     const int fd = ::open(tmpEncoded.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     if (fd < 0) {
-        return fail(QStringLiteral("Failed to create temp projection %1: %2")
-                        .arg(tmpPath, QString::fromLocal8Bit(std::strerror(errno))));
+        return fail("Failed to create temp projection " + tmpEncoded + ": " + std::strerror(errno));
     }
 
     bool ok = true;
@@ -736,20 +730,18 @@ bool writeMappedProjection(const QString &path,
     }
     if (!ok) {
         ::unlink(tmpEncoded.c_str());
-        return fail(QStringLiteral("Failed writing projection %1: %2")
-                        .arg(path, QString::fromLocal8Bit(std::strerror(writeErr))));
+        return fail("Failed writing projection " + finalEncoded + ": " + std::strerror(writeErr));
     }
     if (::rename(tmpEncoded.c_str(), finalEncoded.c_str()) != 0) {
         const int renErr = errno;
         ::unlink(tmpEncoded.c_str());
-        return fail(QStringLiteral("Failed publishing projection %1: %2")
-                        .arg(path, QString::fromLocal8Bit(std::strerror(renErr))));
+        return fail("Failed publishing projection " + finalEncoded + ": " + std::strerror(renErr));
     }
     (void)fsyncDirectory(parentStr);
     return true;
 }
 
-std::string sqliteFileStamp(const QString &dbPath)
+std::string sqliteFileStamp(std::string_view dbPath)
 {
     const std::string encoded = encodePath(dbPath);
     if (encoded.empty()) return {};
@@ -832,9 +824,9 @@ std::string sqliteFileStamp(const QString &dbPath)
     return std::string(buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))));
 }
 
-QString projectionCachePath(const QString &cacheDir, const QString &prefix, const QString &sourcePath)
+std::string projectionCachePath(std::string_view cacheDir, std::string_view prefix, std::string_view sourcePath)
 {
-    if (cacheDir.isEmpty() || sourcePath.isEmpty()) return {};
+    if (cacheDir.empty() || sourcePath.empty()) return {};
     const std::filesystem::path srcFs(encodePath(sourcePath));
     std::error_code ec;
     std::filesystem::path canonFs = std::filesystem::canonical(srcFs, ec);
@@ -851,8 +843,7 @@ QString projectionCachePath(const QString &cacheDir, const QString &prefix, cons
     const std::filesystem::path outPath = std::filesystem::path(encodePath(cacheDir))
         / "projections"
         / (encodePath(prefix) + "-" + std::string(hexBuf) + ".idx");
-    const std::string outStr = outPath.string();
-    return QString::fromUtf8(outStr.data(), static_cast<qsizetype>(outStr.size()));
+    return outPath.string();
 }
 
 } // namespace muzaiten::projections

@@ -1,6 +1,6 @@
 #include "features/FeatureStoreProvenance.h"
 
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/AnalysisSource.h"
 #include "features/FeatureStoreLock.h"
 #include "indexer/DspVersion.h"

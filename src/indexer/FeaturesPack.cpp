@@ -1,7 +1,7 @@
 #include "indexer/FeaturesPack.h"
 
 #include "app/StoreGeneration.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/FeatureStoreLock.h"
 #include "fs/FilePublish.h"
 #include "indexer/DspVersion.h"
@@ -428,8 +428,10 @@ void writePack(const QString &path, const std::vector<Json> &records, bool repla
         bytes += line;
     }
     if (!dryRun) {
-        const QByteArray payload(bytes.data(), static_cast<qsizetype>(bytes.size()));
-        const FilePublish::Outcome outcome = FilePublish::publish(path, payload, replace);
+        const FilePublish::Outcome outcome = FilePublish::publish(
+            toStdString(path),
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()),
+            replace);
         if (outcome == FilePublish::Outcome::Exists) {
             fail(2, QStringLiteral("Export needs a regular file destination and --replace to overwrite it."));
         }
@@ -557,11 +559,12 @@ muzaiten::native::Json run(QStringList arguments)
             fail(2, QStringLiteral("Unknown pack option: %1.").arg(option));
         }
     }
-    const auto generation = StoreGeneration::process({featuresPath}, StoreGeneration::DomainSelection::Unavailable);
+    const auto generation = StoreGeneration::process(
+        {toStdString(featuresPath)}, StoreGeneration::DomainSelection::Unavailable);
     // Validate all input before even opening the store. Rejections cannot migrate it.
     const std::vector<Json> incoming = operation == QLatin1String("import") ? readPack(path) : std::vector<Json>{};
     if (featuresPath.isEmpty()) {
-        featuresPath = generation.features();
+        featuresPath = QString::fromStdString(generation.features());
     }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(std::filesystem::path(toStdString(featuresPath)), ec)) {

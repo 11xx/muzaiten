@@ -113,7 +113,7 @@ std::optional<ListingObservationOwner> readListingObservationOwner(const Databas
 bool listingOwnedBy(const Database &db, std::string_view extension, std::string_view connection,
     std::string_view listing, std::span<const std::string> allowedServices = {}, bool boundedRead = false);
 std::uint64_t recordObservationCollisionRefusal(std::string_view context,
-    const ExtensionCatalogue::ObservationIdentity &key);
+    const ObservationIdentity &key);
 
 void verifyCoreSchemaObjects(const Database &db, RowId version);
 
@@ -268,7 +268,7 @@ CoreCommandOutcome executeExtensionObservationConversion(
     CatalogueCommit &commit);
 std::optional<std::string> lookupActiveV29Observation(
     const Database &db,
-    const ExtensionCatalogue::ObservationIdentity &key,
+    const ObservationIdentity &key,
     const char *context,
     bool hasRetirementTable,
     std::string_view extension,

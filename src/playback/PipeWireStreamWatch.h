@@ -3,9 +3,10 @@
 #include "native/EventLoop.h"
 #include "native/Signal.h"
 
-#include <QString>
-
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <string_view>
 
 // Follows where one native PipeWire playback stream is linked: the sink its
 // node feeds, as the graph's own link events report it, so a move made in a
@@ -27,18 +28,18 @@ public:
 
     // Follow the stream whose node is named |nodeName|, across reconnects
     // under the same name. Returns false when PipeWire cannot be reached.
-    bool start(const QString &nodeName);
+    bool start(std::string_view nodeName);
     void stop();
     bool running() const;
 
     // The sink the stream is linked to now, or empty (not linked, or moving).
-    QString linkedSink() const;
+    std::string linkedSink() const;
     // Move the live stream to |sinkName| the way a mixer does, through the
     // default metadata, without reopening it. False when the stream or the
     // sink is not known.
-    bool moveTo(const QString &sinkName);
+    bool moveTo(std::string_view sinkName);
 
-    muzaiten::native::Signal<const QString &> linkedSinkChanged;
+    muzaiten::native::Signal<const std::string &> linkedSinkChanged;
 
 private:
     struct Impl;
@@ -48,5 +49,5 @@ private:
     // The current run, bumped by every start() and stop(). A report queued by
     // a run that has since ended is dropped on delivery, so a stopped or
     // replaced run never speaks for the current one.
-    quint64 m_run = 0;
+    std::uint64_t m_run = 0;
 };

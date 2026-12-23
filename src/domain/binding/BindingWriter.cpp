@@ -10,6 +10,7 @@
 #include "domain/binding/RecordingBinding.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
+#include "native/Utf8.h"
 #include "musicdata/TypeId.h"
 #include "native/Crypto.h"
 #include "native/Utf8.h"
@@ -644,7 +645,7 @@ std::string wholeContentKey(std::string_view whole)
 
 std::string foldSimpleAscii(std::string_view input)
 {
-    return QString::fromUtf8(input.data(), static_cast<qsizetype>(input.size())).trimmed().toCaseFolded().toStdString();
+    return native::caseFold(native::trim(input));
 }
 
 struct ParsedAudioKey {

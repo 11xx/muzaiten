@@ -115,12 +115,12 @@ std::optional<StreamRepresentation> parseRepresentation(const muzaiten::native::
             || !value.endsWith(QLatin1Char('"')) || value.contains(QChar::Null)
             || value.contains(QLatin1Char('\n')) || value.contains(QLatin1Char('\r')))
             return std::nullopt;
-        representation.etag = value;
+        representation.etag = value.toStdString();
     } else {
         if (!identity->is_string()) return std::nullopt;
         const QString idStr = jsonqt::qstrVal(*identity);
         if (!isValidRepresentationIdentity(idStr)) return std::nullopt;
-        representation.identity = idStr;
+        representation.identity = idStr.toStdString();
     }
     representation.mode = StreamRepresentation::Mode::Ranged;
     representation.contentLength = length;

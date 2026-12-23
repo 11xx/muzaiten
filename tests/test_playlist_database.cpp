@@ -1,5 +1,5 @@
 #include "db/PlaylistDatabase.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 
 #include <QFile>
 #include <QFileInfo>

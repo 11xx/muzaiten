@@ -5,17 +5,19 @@
 #include "native/Signal.h"
 #include "playback/PlaybackTypes.h"
 
-#include <QVector>
-
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 // A shared playback endpoint as the sound server names it: `name` is the stable
 // identity (PipeWire node.name / PulseAudio sink name), `label` its description.
 struct OutputEndpoint {
-    QString name;
-    QString label;
+    std::string name;
+    std::string label;
 };
 
 // Where output is going, for display. `currentEndpoint` is where the stream
@@ -31,13 +33,13 @@ struct OutputStatus {
         Unsupported  // a destination is configured that this transport cannot honor
     };
     Route route = Route::System;
-    QString transport;      // what renders shared audio, e.g. "PulseAudio"
-    QString transportNote;  // why that transport, when it is not the one asked for
-    QString preferredEndpoint;
-    QString preferredLabel;
+    std::string transport;      // what renders shared audio, e.g. "PulseAudio"
+    std::string transportNote;  // why that transport, when it is not the one asked for
+    std::string preferredEndpoint;
+    std::string preferredLabel;
     bool preferredAvailable = false;
-    QString currentEndpoint;
-    QString currentLabel;
+    std::string currentEndpoint;
+    std::string currentLabel;
 
     bool operator==(const OutputStatus &) const = default;
 };
@@ -82,109 +84,109 @@ public:
         std::array<float, 32> bands{}; // Normalized magnitudes, low to high.
         float level = 0;               // Linear RMS and absolute peak, [0, 1].
         float peak = 0;
-        quint64 sequence = 0;          // Positive within a playing graph.
+        std::uint64_t sequence = 0;    // Positive within a playing graph.
         bool available = false;
     };
     virtual AudioAnalysis audioAnalysis() { return {}; }
 
     virtual void setProfile(const PlaybackProfile &profile) = 0;
-    virtual void setTimingAttempt(quint64) {}
-    virtual void play(const QString &url) = 0;
+    virtual void setTimingAttempt(std::uint64_t) {}
+    virtual void play(const std::string &url) = 0;
     // Load the source into a prerolled-but-paused state without ever producing
     // audio output. Default falls back to play()+pause() for backends that
     // cannot distinguish the two; backends that can should override.
-    virtual void loadPaused(const QString &url) { play(url); pause(); }
-    virtual void prepareNext(const QString &url) = 0;
+    virtual void loadPaused(const std::string &url) { play(url); pause(); }
+    virtual void prepareNext(const std::string &url) = 0;
     // Registers an ephemeral resolved address for diagnostic redaction and
     // identifies service sources whose opens require the owner's authority.
-    virtual void setSourceIdentity(const QString &stableMediaUri, const QString &resolvedUrl)
+    virtual void setSourceIdentity(const std::string &stableMediaUri, const std::string &resolvedUrl)
     {
-        Q_UNUSED(stableMediaUri);
-        Q_UNUSED(resolvedUrl);
+        (void)stableMediaUri;
+        (void)resolvedUrl;
     }
     struct ServiceStreamInfo {
         StreamRepresentation representation;
-        QString deliveryKind;
-        QString codec;
+        std::string deliveryKind;
+        std::string codec;
         int bitrateKbps = 0;
         int sampleRateHz = 0;
         int bitDepth = 0;
         int channels = 0;
-        qint64 durationMs = 0;
-        qint64 expiresAtMs = 0;
+        std::int64_t durationMs = 0;
+        std::int64_t expiresAtMs = 0;
         bool restoringPosition = false;
-        QString openingKey;
-        QString extensionId;
-        QString connectionId;
-        QString leaseId;
+        std::string openingKey;
+        std::string extensionId;
+        std::string connectionId;
+        std::string leaseId;
         std::function<void()> readFinished;
     };
-    virtual void setServiceStreamInfo(const QString &resolvedUrl, const ServiceStreamInfo &info)
+    virtual void setServiceStreamInfo(const std::string &resolvedUrl, const ServiceStreamInfo &info)
     {
-        Q_UNUSED(resolvedUrl);
-        Q_UNUSED(info);
+        (void)resolvedUrl;
+        (void)info;
     }
     virtual bool canArmServiceHandoff() const { return false; }
-    virtual bool armServiceHandoff(quint64, quint64) { return false; }
+    virtual bool armServiceHandoff(std::uint64_t, std::uint64_t) { return false; }
     // Publish an already claimed successor while retaining any unclaimed arm.
     virtual void commitClaimedServiceHandoff() {}
     // A claimed handoff publishes preparedTrackStarted synchronously before a mutation.
     virtual void withdrawServiceHandoff() {}
-    virtual void prepareServiceOpening(const QString &, const ServiceStreamInfo &info, bool)
+    virtual void prepareServiceOpening(const std::string &, const ServiceStreamInfo &info, bool)
     {
         if (info.readFinished) info.readFinished();
     }
-    virtual bool preparedServiceOpeningUsable(const QString &, const QString & = {}) const { return false; }
+    virtual bool preparedServiceOpeningUsable(const std::string &, const std::string & = {}) const { return false; }
     virtual void discardPreparedServiceOpening() {}
     using SpeculativeDone = std::function<void(bool)>;
-    virtual void fetchSpeculativeOpening(const QString &, const ServiceStreamInfo &info, SpeculativeDone done)
+    virtual void fetchSpeculativeOpening(const std::string &, const ServiceStreamInfo &info, SpeculativeDone done)
     {
         if (info.readFinished) info.readFinished();
         if (done) done(false);
     }
     virtual void cancelSpeculativeOpening() {}
-    virtual void purgeServiceOpenings(const QString & = {}, const QString & = {}, const QString & = {}) {}
-    virtual qint64 serviceOpeningCacheBytes() const { return 0; }
-    virtual qint64 serviceOpeningCacheBudgetBytes() const { return 0; }
+    virtual void purgeServiceOpenings(const std::string & = {}, const std::string & = {}, const std::string & = {}) {}
+    virtual std::int64_t serviceOpeningCacheBytes() const { return 0; }
+    virtual std::int64_t serviceOpeningCacheBudgetBytes() const { return 0; }
     // Arms in-RAM audio fingerprinting for a contiguous playback pass starting
     // from 0:00 of stableMediaUri, or disarms when empty. Never writes to disk.
-    virtual void setPlaybackFingerprintTarget(const QString &stableMediaUri)
+    virtual void setPlaybackFingerprintTarget(const std::string &stableMediaUri)
     {
-        Q_UNUSED(stableMediaUri);
+        (void)stableMediaUri;
     }
-    using ServiceSourceCheck = std::function<bool(const QString &)>;
+    using ServiceSourceCheck = std::function<bool(const std::string &)>;
     void setServiceSourceCheck(ServiceSourceCheck check) { m_serviceSourceCheck = std::move(check); }
-    using ServiceReadBegin = std::function<std::optional<quint64>(const QString &)>;
-    using ServiceReadEnd = std::function<void(quint64)>;
+    using ServiceReadBegin = std::function<std::optional<std::uint64_t>(const std::string &)>;
+    using ServiceReadEnd = std::function<void(std::uint64_t)>;
     void setServiceReadHooks(ServiceReadBegin begin, ServiceReadEnd end)
     {
         m_serviceReadBegin = std::move(begin);
         m_serviceReadEnd = std::move(end);
     }
-    using ServiceClock = std::function<qint64()>;
+    using ServiceClock = std::function<std::int64_t()>;
     void setServiceClock(ServiceClock clock) { m_serviceClock = std::move(clock); }
     virtual void setGaplessStopPending(bool pending)
     {
-        Q_UNUSED(pending);
+        (void)pending;
     }
     virtual void pause() = 0;
     virtual void resume() = 0;
     virtual void stop() = 0;
-    virtual void seek(qint64 positionMs) = 0;
+    virtual void seek(std::int64_t positionMs) = 0;
     virtual void setVolume(double volume0To1) = 0;
     virtual State state() const = 0;
-    virtual QString lastErrorCode() const { return {}; }
-    virtual QString lastErrorMessage() const { return {}; }
+    virtual std::string lastErrorCode() const { return {}; }
+    virtual std::string lastErrorMessage() const { return {}; }
     virtual bool hasSource() const = 0;
     // A held or starting transport can still open before it reports Playing.
     virtual bool sourceStartPending() const
     {
         return hasSource() && (state() == State::Buffering || state() == State::Stopped);
     }
-    virtual qint64 position() const = 0;
+    virtual std::int64_t position() const = 0;
     // Position a replacement source should assume, including an outstanding seek.
-    virtual qint64 resumePosition() const { return position(); }
-    virtual qint64 duration() const = 0;
+    virtual std::int64_t resumePosition() const { return position(); }
+    virtual std::int64_t duration() const = 0;
     // Resolve the boundary before a queue/policy mutation changes the identity
     // of the prepared row. Backends without gapless preloading have nothing to
     // stabilize.
@@ -194,12 +196,12 @@ public:
     virtual void onGaplessTrackAdvanced() {}
 
     // Select how the next play()/loadPaused() renders. For NativeDsd, dsdDevice
-    // is the ALSA "hw:N" to open exclusively (empty → use the profile device).
+    // is the ALSA "hw:N" to open exclusively (empty -> use the profile device).
     // No-op default keeps backends that don't support DSD passthrough working.
-    virtual void setOutputMode(OutputMode mode, const QString &dsdDevice = QString())
+    virtual void setOutputMode(OutputMode mode, const std::string &dsdDevice = {})
     {
-        Q_UNUSED(mode);
-        Q_UNUSED(dsdDevice);
+        (void)mode;
+        (void)dsdDevice;
     }
     // Whether the underlying audio engine has been initialized. Backends using
     // lazy initialization return false until first playback or device query.
@@ -217,7 +219,7 @@ public:
     // and output changes. A step delayed on behalf of one of them compares it
     // to learn whether something newer was asked for since. Pausing and
     // resuming leave what plays alone and are not counted.
-    quint64 transportRequests() const { return m_transportRequests; }
+    std::uint64_t transportRequests() const { return m_transportRequests; }
 
     // The direct (exclusive ALSA) device as resolved at the moment of opening
     // it, from the profile's stable id and last known device string.
@@ -225,66 +227,65 @@ public:
     // waits rather than opening whatever holds its old number.
     struct DirectDevice {
         bool available = false;
-        QString hwPath;
-        QString label;
+        std::string hwPath;
+        std::string label;
     };
-    using DirectDeviceCheck = std::function<DirectDevice(const QString &stableId, const QString &savedDevice)>;
+    using DirectDeviceCheck = std::function<DirectDevice(const std::string &stableId, const std::string &savedDevice)>;
     // Consulted before every direct open, retry and native DSD start.
-    virtual void setDirectDeviceCheck(DirectDeviceCheck check) { Q_UNUSED(check); }
+    virtual void setDirectDeviceCheck(DirectDeviceCheck check) { (void)check; }
     // The cards may have changed: an open waiting for the direct device
     // checks again.
     virtual void retryDirectDevice() {}
 
     // The endpoints a shared transport choice ("auto", "pipewire", ...) can
     // reach right now, for choosing one.
-    virtual QVector<OutputEndpoint> sharedEndpoints(const QString &sinkChoice) const
+    virtual std::vector<OutputEndpoint> sharedEndpoints(const std::string &sinkChoice) const
     {
-        Q_UNUSED(sinkChoice);
+        (void)sinkChoice;
         return {};
     }
 
 protected:
     void invalidateAlive() noexcept { m_alive.invalidate(); }
     void noteTransportRequest() { ++m_transportRequests; }
-    bool serviceSourceMayOpen(const QString &url) const { return m_serviceSourceCheck && m_serviceSourceCheck(url); }
-    std::optional<quint64> beginServiceRead(const QString &url) const
+    bool serviceSourceMayOpen(const std::string &url) const { return m_serviceSourceCheck && m_serviceSourceCheck(url); }
+    std::optional<std::uint64_t> beginServiceRead(const std::string &url) const
     {
         return m_serviceReadBegin ? m_serviceReadBegin(url) : std::nullopt;
     }
-    void endServiceRead(quint64 reservation) const
+    void endServiceRead(std::uint64_t reservation) const
     {
         if (m_serviceReadEnd) m_serviceReadEnd(reservation);
     }
     ServiceClock serviceClock() const { return m_serviceClock; }
 
 public:
-    muzaiten::native::Signal<quint64> firstAudioRendered;
-    muzaiten::native::Signal<const QString &> serviceOpeningReady;
+    muzaiten::native::Signal<std::uint64_t> firstAudioRendered;
+    muzaiten::native::Signal<const std::string &> serviceOpeningReady;
     muzaiten::native::Signal<State> stateChanged;
-    muzaiten::native::Signal<qint64> positionChanged;
-    muzaiten::native::Signal<qint64> durationChanged;
+    muzaiten::native::Signal<std::int64_t> positionChanged;
+    muzaiten::native::Signal<std::int64_t> durationChanged;
     muzaiten::native::Signal<> aboutToNeedNext;
     muzaiten::native::Signal<> preparedTrackStarted;
     muzaiten::native::Signal<const char *> serviceHandoffInterrupted;
     muzaiten::native::Signal<> finished;
-    muzaiten::native::Signal<QString> errorOccurred;
+    muzaiten::native::Signal<std::string> errorOccurred;
     muzaiten::native::Signal<bool> serviceDeliveryStalled;
     muzaiten::native::Signal<bool> serviceContinuationStalled;
-    muzaiten::native::Signal<qint64, bool> serviceSourceOpenBlocked;
-    muzaiten::native::Signal<QString> technicalInfoChanged;
+    muzaiten::native::Signal<std::int64_t, bool> serviceSourceOpenBlocked;
+    muzaiten::native::Signal<std::string> technicalInfoChanged;
     muzaiten::native::Signal<> outputStatusChanged;
     // A mixer moved playback off the preferred endpoint while that endpoint
     // stayed available: a deliberate choice made outside the app, which the
     // backend now requests in its place.
-    muzaiten::native::Signal<QString, QString> sharedEndpointChosenExternally;
-    muzaiten::native::Signal<QString, quint32, quint64, QByteArray> playbackFingerprintReady;
+    muzaiten::native::Signal<std::string, std::string> sharedEndpointChosenExternally;
+    muzaiten::native::Signal<std::string, std::uint32_t, std::uint64_t, std::string> playbackFingerprintReady;
 
 private:
     muzaiten::native::AliveGuard m_alive;
-    quint64 m_transportRequests = 0;
+    std::uint64_t m_transportRequests = 0;
     ServiceSourceCheck m_serviceSourceCheck;
     ServiceReadBegin m_serviceReadBegin;
     ServiceReadEnd m_serviceReadEnd;
     ServiceClock m_serviceClock;
 };
-

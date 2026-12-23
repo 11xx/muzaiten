@@ -1,23 +1,24 @@
 #pragma once
 
-#include <QString>
-#include <QStringList>
+#include <string>
+#include <string_view>
+#include <vector>
 
 struct MpdConfig {
-    QString path;
-    QString musicDirectory;
-    QString playlistDirectory;
-    QString dbFile;
-    QString stickerFile;
-    QString metadataToUse;
+    std::string path;
+    std::string musicDirectory;
+    std::string playlistDirectory;
+    std::string dbFile;
+    std::string stickerFile;
+    std::string metadataToUse;
 };
 
 class MpdConfigParser final {
 public:
-    static MpdConfig parseText(const QString &text, const QString &path = {});
-    static MpdConfig parseFile(const QString &path, QString *error = nullptr);
-    static QStringList defaultConfigCandidates();
+    static MpdConfig parseText(std::string_view text, std::string_view path = {});
+    static MpdConfig parseFile(std::string_view path, std::string *error = nullptr);
+    static std::vector<std::string> defaultConfigCandidates();
 
 private:
-    static bool parseLine(const QString &line, QString *key, QString *value);
+    static bool parseLine(std::string_view line, std::string *key, std::string *value);
 };

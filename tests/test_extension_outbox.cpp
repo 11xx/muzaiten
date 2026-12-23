@@ -2,7 +2,7 @@
 #include "core/MediaRef.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionOutbox.h"
 #include "native/SqliteDb.h"

@@ -109,7 +109,7 @@ QString ListenBrainzScrobbler::RouteKey::digest() const
     feedQ(apiRoot);
     feedQ(token);
     feedQ(historyPath);
-    feedQ(deliveryPath.file.path());
+    feed(deliveryPath.file.path());
     feedQ(deliveryPath.generation);
     feed(deliveryPath.legacyBridge ? "1" : "0");
     return QString::fromStdString(hash.finalizeHex());
@@ -331,7 +331,8 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
                                                bool credentialPending)
 {
     const QString trimmedToken = token.trimmed();
-    const RouteKey newRoute{destinationId, apiRoot, trimmedToken, history.path(), delivery};
+    const QString historyStr = QString::fromStdString(history.path());
+    const RouteKey newRoute{destinationId, apiRoot, trimmedToken, historyStr, delivery};
     const ScrobblePermit effectivePermit = updatePermit ? permit : m_sessionPermit;
     const bool activeConfig = enabled && uploadAllowed && !credentialPending
         && scrobbleCurrent(effectivePermit) && newRoute.isValid();
@@ -377,7 +378,7 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
     m_enabled = enabled;
     m_uploadAllowed = uploadAllowed;
     m_token = trimmedToken;
-    m_historyPath = history.path();
+    m_historyPath = historyStr;
     m_deliveryPath = delivery;
     m_consecutiveFailures = 0;
     m_history.select(history, delivery, destinationId);

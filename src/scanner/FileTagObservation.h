@@ -2,17 +2,18 @@
 
 #include "domain/DomainCommands.h"
 
-#include <QMap>
-#include <QStringList>
 #include <expected>
-
-struct Track;
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace muzaiten::scanner {
 
 struct FileCredit {
-    QString name;
-    std::optional<QString> join;
+    std::string name;
+    std::optional<std::string> join;
 };
 
 struct FileReleasePosition {
@@ -73,22 +74,22 @@ public:
 
 private:
     PreparedFileObservation() = default;
-    friend std::expected<PreparedFileObservation, FileObservationError> prepareFileObservation(const Track &);
+    friend std::expected<PreparedFileObservation, FileObservationError> prepareFileObservation(
+        const domain::FileTagCapture &);
 
     musicdata::Value file{musicdata::Value::Map{}};
     bool captured = false;
-    QMap<QString, QStringList> residualTags;
-    QStringList performerFrames, albumArtistFrames;
+    std::map<std::string, std::vector<std::string>> residualTags;
+    std::vector<std::string> performerFrames, albumArtistFrames;
     musicdata::Value recording{musicdata::Value::Map{}};
     std::optional<musicdata::Value> release, releaseTrack, releaseGroup, work;
     std::optional<FileReleasePosition> mediaPosition;
     CreditList performerCredits, albumArtistCredits;
 };
 
-// Call for a successful TagReader result from a completed tag batch. The
-// Track display strings are independent of what the scanner actually read.
+// Call for a successful TagReader result from a completed tag batch.
 // An omitted archive permits only file facts and measured duration.
 [[nodiscard]] std::expected<PreparedFileObservation, FileObservationError>
-prepareFileObservation(const Track &completed);
+prepareFileObservation(const domain::FileTagCapture &completed);
 
 }

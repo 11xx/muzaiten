@@ -3,9 +3,9 @@
 #include "core/RuntimeIdentity.h"
 #include "native/Json.h"
 
-#include <QString>
-
 #include <optional>
+#include <string>
+#include <string_view>
 
 namespace muzaiten::ipc {
 
@@ -44,13 +44,13 @@ enum class CommandCategory {
     Administrative,
 };
 
-CommandCategory classifyRuntimeCommand(const QString &command, const muzaiten::native::Json &args);
-CommandCategory classifyDesktopCommand(const QString &command, const muzaiten::native::Json &args);
+CommandCategory classifyRuntimeCommand(std::string_view command, const muzaiten::native::Json &args);
+CommandCategory classifyDesktopCommand(std::string_view command, const muzaiten::native::Json &args);
 
-bool isCategoryAllowed(const ClientCapabilities &caps, CommandCategory category, QString *denialReason = nullptr);
-bool isRuntimeCommandAllowed(const ClientCapabilities &caps, const QString &command, const muzaiten::native::Json &args,
-                             QString *denialReason = nullptr);
-bool isDesktopCommandAllowed(const ClientCapabilities &caps, const QString &command, const muzaiten::native::Json &args,
-                             QString *denialReason = nullptr);
+bool isCategoryAllowed(const ClientCapabilities &caps, CommandCategory category, std::string *denialReason = nullptr);
+bool isRuntimeCommandAllowed(const ClientCapabilities &caps, std::string_view command, const muzaiten::native::Json &args,
+                             std::string *denialReason = nullptr);
+bool isDesktopCommandAllowed(const ClientCapabilities &caps, std::string_view command, const muzaiten::native::Json &args,
+                             std::string *denialReason = nullptr);
 
 } // namespace muzaiten::ipc

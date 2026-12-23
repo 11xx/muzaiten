@@ -405,8 +405,8 @@ void transientObservers(DomainCoordinator &owner, const CorePath &corePath, cons
             {item}}}, {}});
     command<CoreCommandOutcome>(owner, CoreCommand{"playlist-bump",
         PlaylistCommand{CreatePlaylist{"Frontier bump", {}}}, {}});
-    take(await<CoreResult<QString>>([&](auto done) {
-        take(owner.submit(owner.aliveToken(), GenreSettingsEdit{EditGenreAlias{QStringLiteral("alt rock"), QStringLiteral("rock")}},
+    take(await<CoreResult<std::string>>([&](auto done) {
+        take(owner.submit(owner.aliveToken(), GenreSettingsEdit{EditGenreAlias{"alt rock", "rock"}},
             std::move(done)));
     }));
     require(frontierOf() >= frontierBefore + 4, "Queue, playlist, and genre writes did not advance Core frontier");

@@ -1,7 +1,7 @@
 #include "features/FeatureStore.h"
 #include "app/AppPaths.h"
 #include "core/ThreadGuard.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 
 #include "features/AnalysisSource.h"
 #include "features/FeatureStoreIndexes.h"
@@ -66,7 +66,7 @@ bool isSupportedSchemaVersion(int version)
 
 QString placeholders(qsizetype count)
 {
-    return SqlUtil::sqlPlaceholders(count);
+    return SqlUtil::sqlPlaceholdersQt(count);
 }
 
 FeatureStore::Scalars scalarsFromStmt(const SqliteStmt &stmt, int firstColumn)
@@ -245,7 +245,7 @@ void FeatureStore::attachMappedProjection(bool qualifiedMode)
     m_projection.reset();
     if (!isOpen()) return;
     const QString dbPath = SqlUtil::fromUtf8(m_db.path().string());
-    const QString cacheDir = AppPaths::resolveProfile().cache;
+    const QString cacheDir = QString::fromStdString(AppPaths::resolveProfile().cache);
     const QString idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(dbPath, cacheDir);
     if (idxPath.isEmpty()) return;
     m_projection = muzaiten::projections::FeaturesProjection::open(dbPath, idxPath, qualifiedMode);

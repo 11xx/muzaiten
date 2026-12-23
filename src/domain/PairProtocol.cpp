@@ -563,11 +563,9 @@ bool advanceWitness(const Database &db, const WitnessState &state, const std::op
     const auto finalLeaf = database.filename().native() + ".accepted";
     const auto tempLeaf = finalLeaf + ".tmp";
     const auto own = latestWitness(db, state);
-    auto raw = QByteArray::fromStdString(own.origin) + '\n' + QByteArray::number(own.serial) + '\n'
-        + QByteArray::fromStdString(own.token) + '\n';
+    std::string raw = own.origin + '\n' + std::to_string(own.serial) + '\n' + own.token + '\n';
     if (const auto &pin = advancePeer ? peer : state.peer)
-        raw += QByteArray::fromStdString(pin->origin) + ' ' + QByteArray::number(pin->serial) + ' '
-            + QByteArray::fromStdString(pin->token) + '\n';
+        raw += pin->origin + ' ' + std::to_string(pin->serial) + ' ' + pin->token + '\n';
     const int directory = ::open(database.parent_path().c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
     if (directory < 0) fail(CoreErrorCode::Storage, "Cannot open write witness directory");
     struct DirGuard {
@@ -602,11 +600,11 @@ bool advanceWitness(const Database &db, const WitnessState &state, const std::op
 
     if (::fchmod(fd, 0600) != 0)
         fail(CoreErrorCode::Storage, "Cannot set acknowledged write witness permissions");
-    for (qsizetype offset = 0; offset < raw.size();) {
-        const auto written = ::write(fd, raw.constData() + offset, static_cast<std::size_t>(raw.size() - offset));
+    for (std::size_t offset = 0; offset < raw.size();) {
+        const auto written = ::write(fd, raw.data() + offset, raw.size() - offset);
         if (written < 0 && errno == EINTR) continue;
         if (written <= 0) fail(CoreErrorCode::Storage, "Cannot write acknowledged write witness");
-        offset += static_cast<qsizetype>(written);
+        offset += static_cast<std::size_t>(written);
     }
     if (::fsync(fd) != 0)
         fail(CoreErrorCode::Storage, "Cannot sync acknowledged write witness");
@@ -881,7 +879,10 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
             fail(CoreErrorCode::Busy, "A pinned snapshot is using the selected library");
     };
     std::optional<PortableReadBarrier> readers;
-    if (pairedCommit) readers.emplace(QString::fromUtf8(sqlite3_db_filename(db.get(), "main")));
+    if (pairedCommit) {
+        const char *mainFile = sqlite3_db_filename(db.get(), "main");
+        readers.emplace(mainFile ? std::string(mainFile) : std::string{});
+    }
     bool historyRollback = false, coreRollback = false, attached = false;
     const auto restore = [&](bool preserveOuterException) {
         std::exception_ptr firstError;

@@ -14,12 +14,17 @@
 #include "playback/PlaybackRedaction.h"
 #include "playback/SilentOutput.h"
 
-#include <QtGlobal>
+#include "native/Utf8.h"
+
+#include <cstdint>
+#include <string>
+#include <string_view>
 
 #include <gst/audio/audio.h>
 #include <gst/gst.h>
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -62,7 +67,7 @@ void configureNetworkSource(GstElement *, GstElement *source, gpointer)
     const bool http = parsed->scheme == "http";
     if (!http && parsed->scheme != "https") return;
     auto *factory = gst_element_get_factory(source);
-    if (!factory || qstrcmp(GST_OBJECT_NAME(factory), "souphttpsrc") != 0
+    if (!factory || std::strcmp(GST_OBJECT_NAME(factory), "souphttpsrc") != 0
         || parsed->host.empty() || !parsed->userInfo.empty()
         || parsed->authority.find('@') != std::string::npos
         || (http && !muzaiten::native::isLoopbackIp(parsed->host))) {
@@ -79,12 +84,28 @@ void configureNetworkSource(GstElement *, GstElement *source, gpointer)
     }
 }
 
-std::atomic<quint64> g_hostAppsrcUriSeq{0};
-
-QByteArray nextHostAppsrcUri()
+bool startsWithIgnoreCase(std::string_view text, std::string_view prefix)
 {
-    return QByteArrayLiteral("appsrc://host-")
-        + QByteArray::number(g_hostAppsrcUriSeq.fetch_add(1, std::memory_order_relaxed) + 1);
+    if (text.size() < prefix.size()) return false;
+    return muzaiten::native::toLowerAscii(text.substr(0, prefix.size())) == muzaiten::native::toLowerAscii(prefix);
+}
+
+bool containsIgnoreCase(std::string_view text, std::string_view needle)
+{
+    return muzaiten::native::toLowerAscii(text).find(muzaiten::native::toLowerAscii(needle)) != std::string::npos;
+}
+
+bool isHttpOrHttps(std::string_view uri)
+{
+    return startsWithIgnoreCase(uri, "http:") || startsWithIgnoreCase(uri, "https:");
+}
+
+std::atomic<std::uint64_t> g_hostAppsrcUriSeq{0};
+
+std::string nextHostAppsrcUri()
+{
+    return "appsrc://host-"
+        + std::to_string(g_hostAppsrcUriSeq.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
 bool factoryExists(const char *name)
@@ -100,9 +121,9 @@ bool factoryExists(const char *name)
 // The node.name exposed by PipeWire is also exported as the PulseAudio sink
 // name.  Targeting it bypasses WirePlumber's default-sink selection, which can
 // briefly pick an unrelated loopback while a released card is being rebuilt.
-QString sharedSinkTarget(const PlaybackProfile &profile)
+std::string sharedSinkTarget(const PlaybackProfile &profile)
 {
-    if (profile.mode != QStringLiteral("shared") || profile.device.isEmpty()) {
+    if (profile.mode != std::string("shared") || profile.device.empty()) {
         return {};
     }
     return AudioDeviceControl::sinkNodeName(profile.device);
@@ -110,12 +131,12 @@ QString sharedSinkTarget(const PlaybackProfile &profile)
 
 } // namespace
 
-const char *GStreamerPlaybackBackend::streamTargetProperty(const QString &factory)
+const char *GStreamerPlaybackBackend::streamTargetProperty(std::string_view factory)
 {
-    if (factory == QStringLiteral("pulsesink")) {
+    if (factory == std::string("pulsesink")) {
         return "device";
     }
-    if (factory == QStringLiteral("pipewiresink")) {
+    if (factory == std::string("pipewiresink")) {
         return "target-object";
     }
     return nullptr;
@@ -123,27 +144,27 @@ const char *GStreamerPlaybackBackend::streamTargetProperty(const QString &factor
 
 namespace {
 
-QString transportLabel(const QString &factory)
+std::string transportLabel(const std::string &factory)
 {
-    if (factory == QStringLiteral("pipewiresink")) {
-        return QStringLiteral("PipeWire");
+    if (factory == std::string("pipewiresink")) {
+        return std::string("PipeWire");
     }
-    if (factory == QStringLiteral("pulsesink")) {
-        return QStringLiteral("PulseAudio");
+    if (factory == std::string("pulsesink")) {
+        return std::string("PulseAudio");
     }
-    if (factory == QStringLiteral("alsasink")) {
-        return QStringLiteral("ALSA");
+    if (factory == std::string("alsasink")) {
+        return std::string("ALSA");
     }
-    if (factory == QStringLiteral("autoaudiosink")) {
-        return QStringLiteral("automatic sink");
+    if (factory == std::string("autoaudiosink")) {
+        return std::string("automatic sink");
     }
-    if (factory == QStringLiteral("fakesink")) {
-        return QStringLiteral("silent");
+    if (factory == std::string("fakesink")) {
+        return std::string("silent");
     }
     return factory;
 }
 
-GstElement *makeSink(const PlaybackProfile &profile, QString *factory)
+GstElement *makeSink(const PlaybackProfile &profile, std::string *factory)
 {
     const auto make = [factory](const char *name) -> GstElement * {
         if (!factoryExists(name)) {
@@ -151,7 +172,7 @@ GstElement *makeSink(const PlaybackProfile &profile, QString *factory)
         }
         GstElement *sink = gst_element_factory_make(name, nullptr);
         if (sink != nullptr) {
-            *factory = QString::fromLatin1(name);
+            *factory = std::string(name);
         }
         return sink;
     };
@@ -165,26 +186,26 @@ GstElement *makeSink(const PlaybackProfile &profile, QString *factory)
     }
 
     // Bit-perfect always goes direct to ALSA hw: regardless of the sink field.
-    if (profile.mode == QStringLiteral("bit-perfect")) {
+    if (profile.mode == std::string("bit-perfect")) {
         GstElement *sink = make("alsasink");
-        if (sink != nullptr && !profile.device.isEmpty()) {
-            g_object_set(G_OBJECT(sink), "device", profile.device.toUtf8().constData(), nullptr);
+        if (sink != nullptr && !profile.device.empty()) {
+            g_object_set(G_OBJECT(sink), "device", profile.device.c_str(), nullptr);
         }
         return sink;
     }
 
     // Shared sinks get their endpoint from applyStreamTarget() at each open.
-    if (profile.sink == QStringLiteral("alsa")) {
+    if (profile.sink == std::string("alsa")) {
         GstElement *sink = make("alsasink");
-        if (sink != nullptr && !profile.device.isEmpty()) {
-            g_object_set(G_OBJECT(sink), "device", profile.device.toUtf8().constData(), nullptr);
+        if (sink != nullptr && !profile.device.empty()) {
+            g_object_set(G_OBJECT(sink), "device", profile.device.c_str(), nullptr);
         }
         return sink;
     }
-    if (profile.sink == QStringLiteral("pipewire")) {
+    if (profile.sink == std::string("pipewire")) {
         return make("pipewiresink");
     }
-    if (profile.sink == QStringLiteral("pulse")) {
+    if (profile.sink == std::string("pulse")) {
         return make("pulsesink");
     }
     // Auto takes the native transport only when this build can follow its
@@ -215,12 +236,12 @@ PlaybackBackend::State stateFromGst(GstState state)
     return PlaybackBackend::State::Stopped;
 }
 
-qint64 clockTimeToMs(gint64 value)
+std::int64_t clockTimeToMs(gint64 value)
 {
     if (value < 0 || value == static_cast<gint64>(GST_CLOCK_TIME_NONE)) {
         return 0;
     }
-    return static_cast<qint64>(value / GST_MSECOND);
+    return static_cast<std::int64_t>(value / GST_MSECOND);
 }
 
 // ACCURATE, not KEY_UNIT: sample-accurate seeks land where the user dropped
@@ -231,27 +252,27 @@ qint64 clockTimeToMs(gint64 value)
 constexpr GstSeekFlags kSeekFlags
     = static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE);
 
-bool seekPipeline(GstElement *pipeline, qint64 positionMs)
+bool seekPipeline(GstElement *pipeline, std::int64_t positionMs)
 {
     return gst_element_seek_simple(pipeline, GST_FORMAT_TIME, kSeekFlags, positionMs * GST_MSECOND);
 }
 
 const char *classifyGstError(const GError *error, bool hostPolicyViolation,
                              const std::shared_ptr<HostStreamSession> &session,
-                             const QString &rawText)
+                             const std::string &rawText)
 {
     if (hostPolicyViolation
         || (error != nullptr && error->domain == GST_RESOURCE_ERROR
             && error->code == GST_RESOURCE_ERROR_SETTINGS)
-        || rawText.contains(QLatin1String("delivery policy"), Qt::CaseInsensitive)) {
+        || containsIgnoreCase(rawText, "delivery policy")) {
         return "delivery_policy_violation";
     }
     if (session) {
-        const QString code = session->lastFailureCode();
-        if (code == QLatin1String("delivery_policy_violation")) return "delivery_policy_violation";
-        if (code == QLatin1String("continuation_rejected")) return "continuation_rejected";
-        if (code == QLatin1String("stream_truncated")) return "stream_truncated";
-        if (code == QLatin1String("source_open_failed")) return "source_open_failed";
+        const std::string code = session->lastFailureCode();
+        if (code == std::string_view("delivery_policy_violation")) return "delivery_policy_violation";
+        if (code == std::string_view("continuation_rejected")) return "continuation_rejected";
+        if (code == std::string_view("stream_truncated")) return "stream_truncated";
+        if (code == std::string_view("source_open_failed")) return "source_open_failed";
     }
     if (error != nullptr) {
         if (error->domain == GST_RESOURCE_ERROR) {
@@ -275,9 +296,9 @@ const char *classifyGstError(const GError *error, bool hostPolicyViolation,
 } // namespace
 
 struct GStreamerPlaybackBackend::ServiceHandoff {
-    const quint64 generation;
-    const quint64 attempt;
-    const QByteArray uri;
+    const std::uint64_t generation;
+    const std::uint64_t attempt;
+    const std::string uri;
     const std::shared_ptr<HostStreamSession> session;
     std::atomic<bool> attached{false};
     std::atomic<bool> atSink{false};
@@ -296,8 +317,8 @@ struct GStreamerPlaybackBackend::GraphCallbacks {
     {
         gst_segment_init(&segment, GST_FORMAT_TIME);
     }
-    static constexpr quint64 closed = std::numeric_limits<quint64>::max();
-    std::atomic<quint64> boundary{0};
+    static constexpr std::uint64_t closed = std::numeric_limits<std::uint64_t>::max();
+    std::atomic<std::uint64_t> boundary{0};
     std::atomic<bool> localPrepared{false};
     std::atomic<bool> holdLocalPrepared{false};
     std::atomic<bool> deferredLocalAboutToFinish{false};
@@ -306,12 +327,12 @@ struct GStreamerPlaybackBackend::GraphCallbacks {
     // Audio-pad skip fallback for unindexed or non-seekable streams: drops decoded
     // buffers before skipTargetNs and adjusts the sink segment so playback starts
     // accurately at the requested timestamp without requiring upstream byte seeks.
-    std::atomic<qint64> skipTargetNs{-1};
+    std::atomic<std::int64_t> skipTargetNs{-1};
     std::atomic<bool> skipPrerollMode{false};
     std::atomic<bool> skipSendingSegment{false};
     std::atomic<bool> usedAudioSkip{false};
-    std::atomic<quint64> skipDroppedBuffers{0};
-    std::atomic<quint64> skipGeneration{0};
+    std::atomic<std::uint64_t> skipDroppedBuffers{0};
+    std::atomic<std::uint64_t> skipGeneration{0};
     // Only the serialized audio sink pad accesses the segment and its stream boundary.
     GstSegment segment;
     GstPlaybackAnalysis analysis;
@@ -348,9 +369,9 @@ void GStreamerPlaybackBackend::GraphCallbacks::observeBuffer(const Ref &graph, G
         return;
     }
     const auto start = gst_segment_to_running_time(&graph->segment, GST_FORMAT_TIME, pts);
-    std::optional<qint64> gap;
+    std::optional<std::int64_t> gap;
     if (GST_CLOCK_TIME_IS_VALID(start) && GST_CLOCK_TIME_IS_VALID(route->previousEnd))
-        gap = qint64(start) - qint64(route->previousEnd);
+        gap = std::int64_t(start) - std::int64_t(route->previousEnd);
     GstPlaybackTiming::afterRendered(pad, [graph, route, gap] {
         if (!graph->active.load() || route->rendered.exchange(true)) return;
         PlaybackTiming::record(route->attempt, PlaybackTiming::attemptToken(route->attempt),
@@ -378,8 +399,8 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
 {
     assertRuntimeEntry();
     StartupTiming::mark("audio_backend_start");
-    m_profile.backend = QStringLiteral("gstreamer");
-    m_profile.sink = QStringLiteral("auto");
+    m_profile.backend = std::string("gstreamer");
+    m_profile.sink = std::string("auto");
     if (initPolicy == InitPolicy::Eager) {
         ensureGStreamerReady();
         rebuildPipeline();
@@ -484,7 +505,7 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
 void GStreamerPlaybackBackend::assertRuntimeEntry() const
 {
     MUZAITEN_ASSERT_NOT_GUI("GStreamerPlaybackBackend");
-    Q_ASSERT(m_ownerThreadId == std::this_thread::get_id());
+    assert(m_ownerThreadId == std::this_thread::get_id());
 }
 
 void GStreamerPlaybackBackend::ensureGStreamerReady()
@@ -496,9 +517,9 @@ void GStreamerPlaybackBackend::ensureGStreamerReady()
     m_gstInitialized = true;
 }
 
-bool GStreamerPlaybackBackend::acceptsSource(const QString &url) const
+bool GStreamerPlaybackBackend::acceptsSource(const std::string &url) const
 {
-    const auto parsed = muzaiten::native::parseUrl(url.toStdString());
+    const auto parsed = muzaiten::native::parseUrl(url);
     if (!parsed) return false;
     return parsed->scheme == "file" || parsed->scheme == "http" || parsed->scheme == "https";
 }
@@ -533,15 +554,15 @@ void GStreamerPlaybackBackend::setProfile(const PlaybackProfile &profile)
     }
     const bool preferenceChanged = m_profile.mode != profile.mode
         || m_profile.sharedEndpoint != profile.sharedEndpoint;
-    const bool leavingExclusive = (m_profile.mode == QStringLiteral("bit-perfect") || m_dsdActive)
-        && profile.mode == QStringLiteral("shared") && !profile.device.isEmpty();
-    const bool sharedDeviceChanged = profile.mode == QStringLiteral("shared")
-        && !profile.device.isEmpty() && m_profile.device != profile.device;
+    const bool leavingExclusive = (m_profile.mode == std::string("bit-perfect") || m_dsdActive)
+        && profile.mode == std::string("shared") && !profile.device.empty();
+    const bool sharedDeviceChanged = profile.mode == std::string("shared")
+        && !profile.device.empty() && m_profile.device != profile.device;
     if (leavingExclusive || sharedDeviceChanged) {
         m_needSharedHandoffTarget = true;
     }
     m_profile = profile;
-    m_openings.setBudgetBytes(static_cast<qint64>(std::clamp(profile.openingCacheMb, 1, 256)) * 1024 * 1024);
+    m_openings.setBudgetBytes(static_cast<std::int64_t>(std::clamp(profile.openingCacheMb, 1, 256)) * 1024 * 1024);
     if (preferenceChanged) {
         // A newer explicit choice replaces a mixer move not yet adopted.
         clearRouteOverride();
@@ -577,12 +598,12 @@ void GStreamerPlaybackBackend::setProfile(const PlaybackProfile &profile)
     if (m_profile.readAheadMb <= 0) {
         stopReadAhead();
     } else if (m_readAheadFd < 0 && !m_serviceSource) {
-        QString uri;
+        std::string uri;
         {
             std::scoped_lock locker(m_mutex);
             uri = m_currentUri;
         }
-        if (!uri.isEmpty()) {
+        if (!uri.empty()) {
             startReadAhead(uri);
         }
     }
@@ -599,41 +620,41 @@ bool GStreamerPlaybackBackend::outputConfigDiffers(const PlaybackProfile &a,
         || a.replayGain != b.replayGain
         || a.allowResample != b.allowResample
         || a.releaseSinkOnPause != b.releaseSinkOnPause
-        || (a.mode == QStringLiteral("shared")
+        || (a.mode == std::string("shared")
             && (a.sharedEndpoint != b.sharedEndpoint
                 || a.sharedEndpointFallback != b.sharedEndpointFallback));
 }
 
-void GStreamerPlaybackBackend::play(const QString &url)
+void GStreamerPlaybackBackend::play(const std::string &url)
 {
     startSource(url, State::Playing);
 }
 
-void GStreamerPlaybackBackend::loadPaused(const QString &url)
+void GStreamerPlaybackBackend::loadPaused(const std::string &url)
 {
     startSource(url, State::Paused);
 }
 
-void GStreamerPlaybackBackend::startSource(const QString &url, State target)
+void GStreamerPlaybackBackend::startSource(const std::string &url, State target)
 {
     m_waitingStart.reset();
     assertRuntimeEntry();
     clearFailureState();
     m_timing.reset();
-    if (url.isEmpty()) {
+    if (url.empty()) {
         failPendingTimingOpen();
         return;
     }
     if (!acceptsSource(url)) {
         failPendingTimingOpen();
-        recordFailureState("playback_error", QStringLiteral("Unsupported media address"));
+        recordFailureState("playback_error", std::string("Unsupported media address"));
         updateState(State::Error);
         errorOccurred(m_lastErrorMessage);
         return;
     }
     noteTransportRequest();
     ++m_sourceRevision;
-    const QString uri = uriForUrl(url);
+    const std::string uri = uriForUrl(url);
     m_serviceSource = std::exchange(m_nextServiceUri, {}) == uri;
     m_activeServiceStreamInfo = (m_serviceSource && std::exchange(m_nextServiceStreamUri, {}) == uri)
         ? std::exchange(m_nextServiceStreamInfo, {})
@@ -652,7 +673,7 @@ void GStreamerPlaybackBackend::startSource(const QString &url, State target)
     // Same after a pipeline error — GStreamer only guarantees recovery through
     // NULL, and a fresh playbin is the reliable way to leave the failed state
     // behind (READY alone can keep dead elements inside uridecodebin).
-    if (m_dsdActive && m_profile.mode == QStringLiteral("shared") && !m_profile.device.isEmpty()) {
+    if (m_dsdActive && m_profile.mode == std::string("shared") && !m_profile.device.empty()) {
         m_needSharedHandoffTarget = true;
     }
     if (m_dsdActive || m_state == State::Error || m_playbin == nullptr || hasSource()) {
@@ -669,7 +690,7 @@ void GStreamerPlaybackBackend::startSource(const QString &url, State target)
     if (!waitForRetirement(url, target, false)) openPlaybin(url, target);
 }
 
-void GStreamerPlaybackBackend::openPlaybin(const QString &url, State target, qint64 positionMs)
+void GStreamerPlaybackBackend::openPlaybin(const std::string &url, State target, std::int64_t positionMs)
 {
     m_softPaused = false;
     m_pendingSeekMs = -1;
@@ -684,7 +705,7 @@ void GStreamerPlaybackBackend::openPlaybin(const QString &url, State target, qin
     else startReadAhead(url);
 }
 
-bool GStreamerPlaybackBackend::waitForRetirement(const QString &url, State target, bool native)
+bool GStreamerPlaybackBackend::waitForRetirement(const std::string &url, State target, bool native)
 {
     if (canOpenAfterRetirement(native)) return false;
     m_waitingStart = WaitingStart{url, target, native};
@@ -706,7 +727,7 @@ void GStreamerPlaybackBackend::retirementFinished(bool exclusive)
     if (!m_waitingStart || !canOpenAfterRetirement(m_waitingStart->native)) return;
     const auto start = *std::exchange(m_waitingStart, std::nullopt);
     if (!start.native) {
-        openPlaybin(start.url, start.target, std::max<qint64>(0, start.seekMs));
+        openPlaybin(start.url, start.target, std::max<std::int64_t>(0, start.seekMs));
         return;
     }
     const auto revision = m_sourceRevision;
@@ -714,7 +735,7 @@ void GStreamerPlaybackBackend::retirementFinished(bool exclusive)
     if (start.seekMs >= 0 && revision == m_sourceRevision) seek(start.seekMs);
 }
 
-void GStreamerPlaybackBackend::setOutputMode(OutputMode mode, const QString &dsdDevice)
+void GStreamerPlaybackBackend::setOutputMode(OutputMode mode, const std::string &dsdDevice)
 {
     assertRuntimeEntry();
     m_pendingOutputMode = mode;
@@ -755,7 +776,7 @@ void GStreamerPlaybackBackend::dsdPadAddedCallback(GstElement *demux, GstPad *pa
     gst_object_unref(sinkPad);
 }
 
-bool GStreamerPlaybackBackend::buildDsdPipeline(const QString &filePath, QString *error)
+bool GStreamerPlaybackBackend::buildDsdPipeline(const std::string &filePath, std::string *error)
 {
     GstElement *src = gst_element_factory_make("filesrc", nullptr);
     GstElement *demux = gst_element_factory_make("avdemux_dsf", nullptr);
@@ -769,18 +790,18 @@ bool GStreamerPlaybackBackend::buildDsdPipeline(const QString &filePath, QString
             }
         }
         if (error != nullptr) {
-            *error = QStringLiteral("DSD playback needs the gst-plugins-bad and gst-libav plugins");
+            *error = std::string("DSD playback needs the gst-plugins-bad and gst-libav plugins");
         }
         return false;
     }
 
-    g_object_set(G_OBJECT(src), "location", filePath.toUtf8().constData(), nullptr);
+    g_object_set(G_OBJECT(src), "location", filePath.c_str(), nullptr);
     // Native DSD must reach the DAC's raw hw device; the shared PipeWire/Pulse
     // path cannot carry audio/x-dsd. The orchestration supplies the device.
-    const QString device = !m_dsdDevice.isEmpty() ? m_dsdDevice : m_profile.device;
+    const std::string device = !m_dsdDevice.empty() ? m_dsdDevice : m_profile.device;
     if (silent) g_object_set(sink, "sync", TRUE, nullptr);
-    else if (!device.isEmpty()) {
-        g_object_set(G_OBJECT(sink), "device", device.toUtf8().constData(), nullptr);
+    else if (!device.empty()) {
+        g_object_set(G_OBJECT(sink), "device", device.c_str(), nullptr);
     }
 
     GstElement *pipeline = gst_pipeline_new("muzaiten-dsd");
@@ -789,7 +810,7 @@ bool GStreamerPlaybackBackend::buildDsdPipeline(const QString &filePath, QString
             gst_object_unref(e);
         }
         if (error != nullptr) {
-            *error = QStringLiteral("Failed to create the DSD pipeline");
+            *error = std::string("Failed to create the DSD pipeline");
         }
         return false;
     }
@@ -800,7 +821,7 @@ bool GStreamerPlaybackBackend::buildDsdPipeline(const QString &filePath, QString
     if (!gst_element_link(src, demux) || !gst_element_link(convert, sink)) {
         gst_object_unref(pipeline);
         if (error != nullptr) {
-            *error = QStringLiteral("Failed to link the DSD pipeline");
+            *error = std::string("Failed to link the DSD pipeline");
         }
         return false;
     }
@@ -815,16 +836,16 @@ bool GStreamerPlaybackBackend::buildDsdPipeline(const QString &filePath, QString
     return true;
 }
 
-void GStreamerPlaybackBackend::playDsd(const QString &url, State targetState)
+void GStreamerPlaybackBackend::playDsd(const std::string &url, State targetState)
 {
     ensureGStreamerReady();
     clearFailureState();
     m_timing.reset();
-    const auto localPathOpt = muzaiten::native::localPathFromFileUrlFlexible(url.toStdString());
-    const QString filePath = localPathOpt ? QString::fromStdString(*localPathOpt) : QString();
-    if (filePath.isEmpty()) {
+    const auto localPathOpt = muzaiten::native::localPathFromFileUrlFlexible(url);
+    const std::string filePath = localPathOpt ? *localPathOpt : std::string();
+    if (filePath.empty()) {
         failPendingTimingOpen();
-        recordFailureState("playback_error", QStringLiteral("Native DSD playback requires a local file"));
+        recordFailureState("playback_error", std::string("Native DSD playback requires a local file"));
         errorOccurred(m_lastErrorMessage);
         return;
     }
@@ -855,14 +876,14 @@ void GStreamerPlaybackBackend::playDsd(const QString &url, State targetState)
 
     if (waitForRetirement(url, targetState, true)) return;
     if (m_directCheck && !measurementNullOutput()) {
-        const DirectDevice device = checkDirectDevice(!m_dsdDevice.isEmpty() ? m_dsdDevice : m_profile.device);
+        const DirectDevice device = checkDirectDevice(!m_dsdDevice.empty() ? m_dsdDevice : m_profile.device);
         if (!device.available) {
             deferDsdStart(url, targetState, device.label);
             return;
         }
         m_dsdDevice = device.hwPath;
     }
-    QString error;
+    std::string error;
     if (!buildDsdPipeline(filePath, &error)) {
         failPendingTimingOpen();
         recordFailureState("playback_error", error);
@@ -889,7 +910,7 @@ void GStreamerPlaybackBackend::playDsd(const QString &url, State targetState)
     startReadAhead(url);
 }
 
-bool GStreamerPlaybackBackend::authorizeSourceOpen(const QString &uri, State targetState, qint64 positionMs)
+bool GStreamerPlaybackBackend::authorizeSourceOpen(const std::string &uri, State targetState, std::int64_t positionMs)
 {
     if (!m_serviceSource || serviceSourceMayOpen(uri)) return true;
 
@@ -899,25 +920,24 @@ bool GStreamerPlaybackBackend::authorizeSourceOpen(const QString &uri, State tar
     stop();
     muzaiten::native::postGuarded(*m_loop, aliveToken(), [this, revision, targetState, positionMs] {
         if (revision == m_sourceRevision)
-            serviceSourceOpenBlocked(std::max<qint64>(0, positionMs), targetState == State::Playing);
+            serviceSourceOpenBlocked(std::max<std::int64_t>(0, positionMs), targetState == State::Playing);
     });
     return false;
 }
 
-bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qint64 positionMs,
-                                       const QString &preparedNextUri)
+bool GStreamerPlaybackBackend::loadUri(const std::string &uri, State targetState, std::int64_t positionMs,
+                                       const std::string &preparedNextUri)
 {
     m_serviceProgress.invalidate();
     clearNativePositionRestore();
     clearSeekInFlight();
-    const bool direct = m_profile.mode == QStringLiteral("bit-perfect");
+    const bool direct = m_profile.mode == std::string("bit-perfect");
     const bool waiting = direct ? !prepareDirectOpen() : mustWaitForOutput();
     if (!authorizeSourceOpen(uri, targetState, positionMs)) {
         failPendingTimingOpen();
         return false;
     }
-    const bool network = uri.startsWith(QStringLiteral("http:"), Qt::CaseInsensitive)
-        || uri.startsWith(QStringLiteral("https:"), Qt::CaseInsensitive);
+    const bool network = isHttpOrHttps(uri);
     observeOpen(m_audioSink, network);
     const bool useHost = useHostFetcherFor(uri);
     if (!waiting) {
@@ -935,20 +955,20 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
         m_playingUri = uri;
         m_preparedUri = preparedNextUri;
         if (m_callbacks) {
-            m_callbacks->localPrepared.store(!preparedNextUri.isEmpty(), std::memory_order_release);
+            m_callbacks->localPrepared.store(!preparedNextUri.empty(), std::memory_order_release);
             m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
             m_callbacks->deferredLocalAboutToFinish.store(false, std::memory_order_release);
         }
         invalidateGaplessAdvanceLocked();
     }
-    const QByteArray gstUri = useHost ? nextHostAppsrcUri() : uri.toUtf8();
-    g_object_set(G_OBJECT(m_playbin), "uri", gstUri.constData(), nullptr);
+    const std::string gstUri = useHost ? nextHostAppsrcUri() : uri;
+    g_object_set(G_OBJECT(m_playbin), "uri", gstUri.c_str(), nullptr);
 
     if (waiting) {
         // Hold the source in READY, exactly like a soft pause, so the
         // output's return (or a later resume) opens it at this position.
         m_softPaused = true;
-        m_resumePositionMs = std::max<qint64>(0, positionMs > 0 ? positionMs : m_pendingAudioSkipOnNextOpenMs);
+        m_resumePositionMs = std::max<std::int64_t>(0, positionMs > 0 ? positionMs : m_pendingAudioSkipOnNextOpenMs);
         m_pendingSeekMs = -1;
         m_waitingForOutput = true;
         m_waitingForDirect = direct;
@@ -965,7 +985,7 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
     m_waitingForOutput = false;
     m_waitingForDirect = false;
     m_resumeOnOutput = false;
-    const qint64 preArmedSkipMs = (m_serviceSource && m_activeServiceStreamInfo.restoringPosition)
+    const std::int64_t preArmedSkipMs = (m_serviceSource && m_activeServiceStreamInfo.restoringPosition)
         ? std::exchange(m_pendingAudioSkipOnNextOpenMs, -1)
         : -1;
     if (preArmedSkipMs > 0 && m_callbacks && m_audioSinkProbeId) {
@@ -1026,9 +1046,9 @@ void GStreamerPlaybackBackend::observeOpen(GstElement *sink, bool network)
     PlaybackTiming::mark(attempt, "backend-open");
     const auto alive = aliveToken();
     auto *loop = m_loop;
-    const quint64 revision = m_sourceRevision;
+    const std::uint64_t revision = m_sourceRevision;
     m_timing = std::make_unique<GstPlaybackTiming>(attempt, m_playbin, sink, network,
-        [this, loop, alive, revision](quint64 renderedAttempt) {
+        [this, loop, alive, revision](std::uint64_t renderedAttempt) {
             if (!alive || loop == nullptr) return;
             muzaiten::native::postGuarded(*loop, alive, [this, alive, revision, renderedAttempt] {
                 if (m_sourceRevision == revision) {
@@ -1040,43 +1060,45 @@ void GStreamerPlaybackBackend::observeOpen(GstElement *sink, bool network)
         });
 }
 
-void GStreamerPlaybackBackend::setSourceIdentity(const QString &stableMediaUri, const QString &resolvedUrl)
+void GStreamerPlaybackBackend::setSourceIdentity(const std::string &stableMediaUri, const std::string &resolvedUrl)
 {
     assertRuntimeEntry();
-    const QString &uri = resolvedUrl;
-    m_nextServiceUri = stableMediaUri.startsWith(QStringLiteral("muzaiten-ext:")) ? uri : QString();
-    QStringList liveUris;
+    const std::string &uri = resolvedUrl;
+    m_nextServiceUri = stableMediaUri.starts_with("muzaiten-ext:") ? uri : std::string();
+    std::vector<std::string> liveUris;
     {
         const std::scoped_lock locker(m_mutex);
         liveUris = {m_currentUri, m_playingUri, m_preparedUri, m_deferredDsdUri};
     }
-    liveUris.append(uri);
-    m_redactedSourceUris.removeIf([&liveUris](const QString &registered) { return !liveUris.contains(registered); });
-    if (stableMediaUri.startsWith(QStringLiteral("muzaiten-ext:")) || PlaybackRedaction::isRemote(uri)) {
-        m_redactedSourceUris.removeAll(uri);
-        m_redactedSourceUris.append(uri);
+    liveUris.push_back(uri);
+    std::erase_if(m_redactedSourceUris, [&liveUris](const std::string &registered) {
+        return std::find(liveUris.begin(), liveUris.end(), registered) == liveUris.end();
+    });
+    if (stableMediaUri.starts_with("muzaiten-ext:") || PlaybackRedaction::isRemote(uri)) {
+        std::erase(m_redactedSourceUris, uri);
+        m_redactedSourceUris.push_back(uri);
     }
 }
 
-void GStreamerPlaybackBackend::setServiceStreamInfo(const QString &resolvedUrl, const ServiceStreamInfo &info)
+void GStreamerPlaybackBackend::setServiceStreamInfo(const std::string &resolvedUrl, const ServiceStreamInfo &info)
 {
     assertRuntimeEntry();
     m_nextServiceStreamUri = uriForUrl(resolvedUrl);
     m_nextServiceStreamInfo = info;
 }
 
-void GStreamerPlaybackBackend::prepareServiceOpening(const QString &url, const ServiceStreamInfo &info,
+void GStreamerPlaybackBackend::prepareServiceOpening(const std::string &url, const ServiceStreamInfo &info,
                                                       bool wholeTrack)
 {
     assertRuntimeEntry();
     discardPreparedServiceOpening();
-    if (effectiveStreamFetcherMode() != StreamFetcherMode::Host || info.openingKey.isEmpty()) {
+    if (effectiveStreamFetcherMode() != StreamFetcherMode::Host || info.openingKey.empty()) {
         if (info.readFinished) info.readFinished();
         return;
     }
-    QString checked = url;
+    std::string checked = url;
     const auto clock = serviceClock();
-    const qint64 nowMs = clock
+    const std::int64_t nowMs = clock
         ? clock()
         : std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::system_clock::now().time_since_epoch())
@@ -1117,13 +1139,13 @@ void GStreamerPlaybackBackend::prepareServiceOpening(const QString &url, const S
     m_openingTimer.start();
 }
 
-void GStreamerPlaybackBackend::fetchSpeculativeOpening(const QString &url, const ServiceStreamInfo &info,
+void GStreamerPlaybackBackend::fetchSpeculativeOpening(const std::string &url, const ServiceStreamInfo &info,
                                                         SpeculativeDone done)
 {
     assertRuntimeEntry();
     cancelSpeculativeOpening();
-    QString checked = url;
-    if (effectiveStreamFetcherMode() != StreamFetcherMode::Host || info.openingKey.isEmpty()
+    std::string checked = url;
+    if (effectiveStreamFetcherMode() != StreamFetcherMode::Host || info.openingKey.empty()
         || !HostStreamSession::validateUrlPolicy(checked, info.deliveryKind)) {
         if (info.readFinished) info.readFinished();
         if (done) done(false);
@@ -1176,11 +1198,11 @@ void GStreamerPlaybackBackend::retireFetcher(std::unique_ptr<HostStreamFetcher> 
     muzaiten::native::postGuarded(*m_loop, aliveToken(), [this] { m_retiredFetchers.clear(); });
 }
 
-bool GStreamerPlaybackBackend::preparedServiceOpeningUsable(const QString &url, const QString &openingKey) const
+bool GStreamerPlaybackBackend::preparedServiceOpeningUsable(const std::string &url, const std::string &openingKey) const
 {
     assertRuntimeEntry();
     if (!m_preparedSession || m_preparedSession->isCancelled() || url != m_preparedSessionUrl
-        || (!openingKey.isEmpty() && openingKey != m_preparedSessionInfo.openingKey)) return false;
+        || (!openingKey.empty() && openingKey != m_preparedSessionInfo.openingKey)) return false;
     const auto state = m_preparedSession->continuationState();
     return m_preparedSession->stats().storedBytes > 0
         && state != StreamContinuationState::Failed && state != StreamContinuationState::Rejected
@@ -1204,23 +1226,23 @@ void GStreamerPlaybackBackend::discardPreparedServiceOpening()
     m_preparedWholeTrack = false;
 }
 
-void GStreamerPlaybackBackend::purgeServiceOpenings(const QString &extensionId,
-                                                     const QString &connectionId, const QString &leaseId)
+void GStreamerPlaybackBackend::purgeServiceOpenings(const std::string &extensionId,
+                                                     const std::string &connectionId, const std::string &leaseId)
 {
     assertRuntimeEntry();
     m_openings.purge(extensionId, connectionId, leaseId);
-    if (m_hostSession && (extensionId.isEmpty() || m_hostSessionInfo.extensionId == extensionId)
-        && (connectionId.isEmpty() || m_hostSessionInfo.connectionId == connectionId)
-        && (leaseId.isEmpty() || m_hostSessionInfo.leaseId == leaseId)) {
+    if (m_hostSession && (extensionId.empty() || m_hostSessionInfo.extensionId == extensionId)
+        && (connectionId.empty() || m_hostSessionInfo.connectionId == connectionId)
+        && (leaseId.empty() || m_hostSessionInfo.leaseId == leaseId)) {
         m_hostSessionInfo.openingKey.clear();
-        if (!extensionId.isEmpty() && m_hostContinuationAllowed) {
+        if (!extensionId.empty() && m_hostContinuationAllowed) {
             m_hostContinuationAllowed->store(false, std::memory_order_release);
         }
     }
     const auto &prepared = m_preparedSessionInfo;
-    if (m_preparedSession && (extensionId.isEmpty() || prepared.extensionId == extensionId)
-        && (connectionId.isEmpty() || prepared.connectionId == connectionId)
-        && (leaseId.isEmpty() || prepared.leaseId == leaseId)) {
+    if (m_preparedSession && (extensionId.empty() || prepared.extensionId == extensionId)
+        && (connectionId.empty() || prepared.connectionId == connectionId)
+        && (leaseId.empty() || prepared.leaseId == leaseId)) {
         if (m_preparedContinuationAllowed) m_preparedContinuationAllowed->store(false, std::memory_order_release);
         m_preparedContinuationAllowed.reset();
         if (m_preparedSession) m_preparedSession->cancel();
@@ -1231,9 +1253,9 @@ void GStreamerPlaybackBackend::purgeServiceOpenings(const QString &extensionId,
         m_preparedOpeningSignaled = false;
         m_preparedWholeTrack = false;
     }
-    if (m_specSession && (extensionId.isEmpty() || m_specSessionInfo.extensionId == extensionId)
-        && (connectionId.isEmpty() || m_specSessionInfo.connectionId == connectionId)
-        && (leaseId.isEmpty() || m_specSessionInfo.leaseId == leaseId)) {
+    if (m_specSession && (extensionId.empty() || m_specSessionInfo.extensionId == extensionId)
+        && (connectionId.empty() || m_specSessionInfo.connectionId == connectionId)
+        && (leaseId.empty() || m_specSessionInfo.leaseId == leaseId)) {
         cancelSpeculativeOpening();
     }
 }
@@ -1241,16 +1263,16 @@ void GStreamerPlaybackBackend::purgeServiceOpenings(const QString &extensionId,
 void GStreamerPlaybackBackend::sampleOpening(const std::shared_ptr<HostStreamSession> &session,
                                               const ServiceStreamInfo &info, OpeningCache::Priority priority)
 {
-    if (!session || session->isCancelled() || info.openingKey.isEmpty()) return;
+    if (!session || session->isCancelled() || info.openingKey.empty()) return;
     const auto stats = session->stats();
     if (stats.continuationState == StreamContinuationState::Rejected
         || stats.continuationState == StreamContinuationState::Failed) return;
-    const qint64 desired = m_preparedWholeTrack && session == m_preparedSession
-        ? info.representation.contentLength : static_cast<qint64>(stats.bytesPerSecond * 10.0);
-    const qint64 bytes = std::clamp<qint64>(desired,
+    const std::int64_t desired = m_preparedWholeTrack && session == m_preparedSession
+        ? info.representation.contentLength : static_cast<std::int64_t>(stats.bytesPerSecond * 10.0);
+    const std::int64_t bytes = std::clamp<std::int64_t>(desired,
                                            16 * 1024, m_openings.budgetBytes());
     auto opening = session->snapshotOpening(bytes);
-    if (!opening.isEmpty()) {
+    if (!opening.empty()) {
         m_openings.put(info.openingKey, std::move(opening), info.extensionId,
                        info.connectionId, info.leaseId, priority);
     }
@@ -1262,10 +1284,10 @@ void GStreamerPlaybackBackend::setStreamFetcherModeOverride(std::optional<Stream
     m_fetcherModeOverride = mode;
 }
 
-void GStreamerPlaybackBackend::setStreamBufferCapacityOverride(qint64 capacityBytes)
+void GStreamerPlaybackBackend::setStreamBufferCapacityOverride(std::int64_t capacityBytes)
 {
     assertRuntimeEntry();
-    m_bufferCapacityOverride = std::max<qint64>(0, capacityBytes);
+    m_bufferCapacityOverride = std::max<std::int64_t>(0, capacityBytes);
 }
 
 void GStreamerPlaybackBackend::setContinuationStallTimeoutMs(int timeoutMs)
@@ -1322,7 +1344,7 @@ void GStreamerPlaybackBackend::sourceSetupCallback(GstElement *playbin, GstEleme
     const auto &graph = *static_cast<GraphCallbacks::Ref *>(userData);
     graph->boundary.store(0);
     auto *factory = gst_element_get_factory(source);
-    if (factory != nullptr && qstrcmp(GST_OBJECT_NAME(factory), "appsrc") == 0 && self != nullptr) {
+    if (factory != nullptr && std::strcmp(GST_OBJECT_NAME(factory), "appsrc") == 0 && self != nullptr) {
         const auto route = graph->route.load();
         if (route) {
             gchar *uri = gst_uri_handler_get_uri(GST_URI_HANDLER(source));
@@ -1348,11 +1370,10 @@ void GStreamerPlaybackBackend::sourceSetupCallback(GstElement *playbin, GstEleme
     configureNetworkSource(playbin, source, nullptr);
 }
 
-bool GStreamerPlaybackBackend::useHostFetcherFor(const QString &uri) const
+bool GStreamerPlaybackBackend::useHostFetcherFor(const std::string &uri) const
 {
     if (!m_serviceSource) return false;
-    if (!uri.startsWith(QStringLiteral("http:"), Qt::CaseInsensitive)
-        && !uri.startsWith(QStringLiteral("https:"), Qt::CaseInsensitive)) {
+    if (!isHttpOrHttps(uri)) {
         return false;
     }
     return effectiveStreamFetcherMode() == StreamFetcherMode::Host;
@@ -1378,7 +1399,7 @@ void GStreamerPlaybackBackend::adoptPreparedFetcher()
 }
 
 HostStreamSession::RuntimeHooks GStreamerPlaybackBackend::makeHostRuntimeHooks(
-    quint64 revision, quint64 attempt, const QString &openingKey,
+    std::uint64_t revision, std::uint64_t attempt, const std::string &openingKey,
     std::shared_ptr<std::atomic<bool>> continuationAllowed)
 {
     const GstPlaybackTiming::Handle timingHandle = m_timing ? m_timing->handle() : GstPlaybackTiming::Handle{};
@@ -1410,16 +1431,16 @@ HostStreamSession::RuntimeHooks GStreamerPlaybackBackend::makeHostRuntimeHooks(
             handleHostContinuationStalled(revision, terminal);
         });
     };
-    hooks.continuationRejected = [this, loop, alive, revision, key = openingKey](const QString &) {
+    hooks.continuationRejected = [this, loop, alive, revision, key = openingKey](const std::string &) {
         if (!alive || loop == nullptr) return;
         muzaiten::native::postGuarded(*loop, alive, [this, revision, key]() {
             m_openings.erase(key);
             handleHostContinuationRejected(revision);
         });
     };
-    hooks.fatalError = [this, loop, alive, revision](const QString &message) {
+    hooks.fatalError = [this, loop, alive, revision](const std::string &message) {
         if (!alive || loop == nullptr) return;
-        if (message.contains(QLatin1String("delivery policy"), Qt::CaseInsensitive)) {
+        if (containsIgnoreCase(message, "delivery policy")) {
             muzaiten::native::postGuarded(*loop, alive, [this, revision]() {
                 if (revision == m_sourceRevision) m_hostPolicyViolation = true;
             });
@@ -1430,20 +1451,20 @@ HostStreamSession::RuntimeHooks GStreamerPlaybackBackend::makeHostRuntimeHooks(
 
 bool GStreamerPlaybackBackend::canArmServiceHandoff() const
 {
-    const quint64 expected = m_serviceHandoff ? m_serviceHandoff->generation : 0;
+    const std::uint64_t expected = m_serviceHandoff ? m_serviceHandoff->generation : 0;
     return m_callbacks && !m_callbacks->usedAudioSkip.load(std::memory_order_acquire)
         && m_callbacks->boundary.load() == expected
         && m_audioSinkProbeId && !m_graphExclusive && !m_dsdActive && !m_seekInFlight
         && m_state == State::Playing && m_targetState == State::Playing;
 }
 
-bool GStreamerPlaybackBackend::armServiceHandoff(quint64 generation, quint64 attempt)
+bool GStreamerPlaybackBackend::armServiceHandoff(std::uint64_t generation, std::uint64_t attempt)
 {
     if (m_serviceHandoff || !canArmServiceHandoff() || !m_preparedSession) return false;
     auto handoff = std::make_shared<ServiceHandoff>(
-        generation, attempt, "appsrc://prepared-" + QByteArray::number(generation), m_preparedSession);
+        generation, attempt, "appsrc://prepared-" + std::to_string(generation), m_preparedSession);
     m_callbacks->route.store(handoff);
-    quint64 idle = 0;
+    std::uint64_t idle = 0;
     if (!m_callbacks->boundary.compare_exchange_strong(idle, generation)) {
         m_callbacks->route.store(nullptr);
         return false;
@@ -1463,7 +1484,7 @@ void GStreamerPlaybackBackend::withdrawServiceHandoff()
 {
     const auto handoff = m_serviceHandoff;
     if (!handoff) return;
-    quint64 expected = handoff->generation;
+    std::uint64_t expected = handoff->generation;
     if (m_callbacks->boundary.compare_exchange_strong(expected, 0)) {
         m_callbacks->route.store(nullptr);
         m_serviceHandoff.reset();
@@ -1476,7 +1497,7 @@ void GStreamerPlaybackBackend::commitServiceHandoff(std::shared_ptr<ServiceHando
 {
     if (m_serviceHandoff != handoff) return;
     m_serviceHandoff.reset();
-    const QString uri = uriForUrl(m_preparedSessionUrl);
+    const std::string uri = uriForUrl(m_preparedSessionUrl);
     if (handoff->atSink.load()) {
         stopHostFetch();
     } else {
@@ -1515,10 +1536,10 @@ void GStreamerPlaybackBackend::commitServiceHandoff(std::shared_ptr<ServiceHando
     if (previousDuration != m_durationMs) durationChanged(m_durationMs);
 }
 
-void GStreamerPlaybackBackend::startHostFetch(const QString &uri, bool restoringPosition)
+void GStreamerPlaybackBackend::startHostFetch(const std::string &uri, bool restoringPosition)
 {
     stopHostFetch();
-    const QString &url = uri;
+    const std::string &url = uri;
     if (m_preparedSession && m_preparedSessionUrl == url
         && m_preparedSessionInfo.openingKey == m_activeServiceStreamInfo.openingKey
         && preparedServiceOpeningUsable(url, m_activeServiceStreamInfo.openingKey)) {
@@ -1622,11 +1643,11 @@ void GStreamerPlaybackBackend::stopHostFetch()
     }
 }
 
-void GStreamerPlaybackBackend::handleHostContinuationStalled(quint64 revision, bool terminal)
+void GStreamerPlaybackBackend::handleHostContinuationStalled(std::uint64_t revision, bool terminal)
 {
     if (revision != m_sourceRevision) return;
     if (terminal) {
-        recordFailureState("stream_truncated", QStringLiteral("Stream connection closed unexpectedly"));
+        recordFailureState("stream_truncated", std::string("Stream connection closed unexpectedly"));
     }
     serviceContinuationStalled(terminal);
     if (terminal && revision == m_sourceRevision) {
@@ -1638,17 +1659,17 @@ void GStreamerPlaybackBackend::handleHostContinuationStalled(quint64 revision, b
     }
 }
 
-void GStreamerPlaybackBackend::handleHostContinuationRejected(quint64 revision)
+void GStreamerPlaybackBackend::handleHostContinuationRejected(std::uint64_t revision)
 {
     if (revision != m_sourceRevision) return;
-    const qint64 pos = std::max<qint64>(0, resumePosition());
+    const std::int64_t pos = std::max<std::int64_t>(0, resumePosition());
     const bool playing = m_targetState == State::Playing || m_state == State::Playing;
     if (m_serviceSource && !serviceSourceOpenBlocked.empty()) {
         recordTimingFailure("continuation_rejected");
         requestServiceReResolve(pos, playing);
         return;
     }
-    recordFailureState("continuation_rejected", QStringLiteral("Stream playback failed"));
+    recordFailureState("continuation_rejected", std::string("Stream playback failed"));
     stopHostFetch();
     m_targetState = State::Error;
     finishTargetTransition();
@@ -1656,7 +1677,7 @@ void GStreamerPlaybackBackend::handleHostContinuationRejected(quint64 revision)
     errorOccurred(m_lastErrorMessage);
 }
 
-void GStreamerPlaybackBackend::requestServiceReResolve(qint64 positionMs, bool playing, bool useAudioSkip)
+void GStreamerPlaybackBackend::requestServiceReResolve(std::int64_t positionMs, bool playing, bool useAudioSkip)
 {
     const auto revision = m_sourceRevision + 1;
     stop();
@@ -1665,7 +1686,7 @@ void GStreamerPlaybackBackend::requestServiceReResolve(qint64 positionMs, bool p
     }
     muzaiten::native::postGuarded(*m_loop, aliveToken(), [this, revision, positionMs, playing]() {
         if (revision == m_sourceRevision) {
-            serviceSourceOpenBlocked(std::max<qint64>(0, positionMs), playing);
+            serviceSourceOpenBlocked(std::max<std::int64_t>(0, positionMs), playing);
         }
     });
 }
@@ -1679,11 +1700,11 @@ void GStreamerPlaybackBackend::recordTimingFailure(const char *code)
     }
 }
 
-void GStreamerPlaybackBackend::recordFailureState(const char *code, const QString &message)
+void GStreamerPlaybackBackend::recordFailureState(const char *code, const std::string &message)
 {
     m_lastErrorCode = (code != nullptr && code[0] != '\0')
-        ? QString::fromLatin1(code)
-        : QStringLiteral("playback_error");
+        ? std::string(code)
+        : std::string("playback_error");
     m_lastErrorMessage = message;
     recordTimingFailure(code);
 }
@@ -1704,26 +1725,26 @@ void GStreamerPlaybackBackend::cancelAudioSkip()
     }
 }
 
-bool GStreamerPlaybackBackend::startAudioSkip(qint64 positionMs, bool allowLiveInPlace, bool playing)
+bool GStreamerPlaybackBackend::startAudioSkip(std::int64_t positionMs, bool allowLiveInPlace, bool playing)
 {
     if (m_playbin == nullptr || !m_callbacks || m_audioSinkProbeId == 0 || m_dsdActive) {
         return false;
     }
-    const qint64 targetMs = std::max<qint64>(0, positionMs);
+    const std::int64_t targetMs = std::max<std::int64_t>(0, positionMs);
     std::shared_ptr<HostStreamSession> session;
-    QString uri;
+    std::string uri;
     {
         std::scoped_lock locker(m_mutex);
         session = m_hostSession;
-        uri = m_playingUri.isEmpty() ? m_currentUri : m_playingUri;
+        uri = m_playingUri.empty() ? m_currentUri : m_playingUri;
     }
 
     if (allowLiveInPlace && targetMs > 0 && m_state == State::Playing
         && m_targetState == State::Playing && !m_waitingForTargetState && !m_nativePositionRestore) {
         gint64 curNs = GST_CLOCK_TIME_NONE;
-        const qint64 currentMs = gst_element_query_position(m_playbin, GST_FORMAT_TIME, &curNs)
+        const std::int64_t currentMs = gst_element_query_position(m_playbin, GST_FORMAT_TIME, &curNs)
             ? clockTimeToMs(curNs)
-            : std::max<qint64>(0, m_positionMs);
+            : std::max<std::int64_t>(0, m_positionMs);
         if (targetMs > currentMs + 50) {
             m_callbacks->skipGeneration.fetch_add(1, std::memory_order_acq_rel);
             m_callbacks->skipPrerollMode.store(false, std::memory_order_release);
@@ -1752,10 +1773,10 @@ bool GStreamerPlaybackBackend::startAudioSkip(qint64 positionMs, bool allowLiveI
         if (!session->canRewindToStart()) {
             return false;
         }
-        QByteArray cachedOpening;
+        std::string cachedOpening;
         if (!session->hasOpeningBuffered()
             && session->representationMode() == StreamRepresentation::Mode::Ranged
-            && !m_hostSessionInfo.openingKey.isEmpty()) {
+            && !m_hostSessionInfo.openingKey.empty()) {
             if (const auto cached = m_openings.get(m_hostSessionInfo.openingKey)) {
                 cachedOpening = *cached;
             }
@@ -1787,10 +1808,10 @@ bool GStreamerPlaybackBackend::startAudioSkip(qint64 positionMs, bool allowLiveI
         m_seekInFlight = true;
         m_lastSeekMs = targetMs;
         m_pendingSeekMs = -1;
-        const QByteArray hostUri = nextHostAppsrcUri();
-        g_object_set(G_OBJECT(m_playbin), "uri", hostUri.constData(), nullptr);
+        const std::string hostUri = nextHostAppsrcUri();
+        g_object_set(G_OBJECT(m_playbin), "uri", hostUri.c_str(), nullptr);
     } else {
-        if (uri.isEmpty()) return false;
+        if (uri.empty()) return false;
         if (m_serviceSource && !serviceSourceMayOpen(uri)) {
             return false;
         }
@@ -1813,7 +1834,7 @@ bool GStreamerPlaybackBackend::startAudioSkip(qint64 positionMs, bool allowLiveI
         m_seekInFlight = true;
         m_lastSeekMs = targetMs;
         m_pendingSeekMs = -1;
-        g_object_set(G_OBJECT(m_playbin), "uri", uri.toUtf8().constData(), nullptr);
+        g_object_set(G_OBJECT(m_playbin), "uri", uri.c_str(), nullptr);
     }
 
     applyStreamTarget();
@@ -1834,7 +1855,7 @@ bool GStreamerPlaybackBackend::startAudioSkip(qint64 positionMs, bool allowLiveI
     return true;
 }
 
-void GStreamerPlaybackBackend::completeAudioSkip(quint64 generation, qint64 ptsMs)
+void GStreamerPlaybackBackend::completeAudioSkip(std::uint64_t generation, std::int64_t ptsMs)
 {
     if (!m_audioSkipInFlight || !m_callbacks
         || generation != m_callbacks->skipGeneration.load(std::memory_order_acquire)) {
@@ -1855,12 +1876,12 @@ void GStreamerPlaybackBackend::completeAudioSkip(quint64 generation, qint64 ptsM
         positionChanged(m_positionMs);
     }
     if (m_queuedSeekMs >= 0) {
-        const qint64 next = std::exchange(m_queuedSeekMs, -1);
-        const quint64 rev = m_sourceRevision;
+        const std::int64_t next = std::exchange(m_queuedSeekMs, -1);
+        const std::uint64_t rev = m_sourceRevision;
         const bool sought = issueSeek(next);
         if (rev != m_sourceRevision) return;
         if (!sought && (m_nativePositionRestore || m_serviceSource)) {
-            failPositionRestore(QStringLiteral("Could not seek to requested position"),
+            failPositionRestore(std::string("Could not seek to requested position"),
                                 m_nativePositionRestore ? "position_restore_failed" : "seek_failed");
         }
         return;
@@ -1870,11 +1891,11 @@ void GStreamerPlaybackBackend::completeAudioSkip(quint64 generation, qint64 ptsM
     }
 }
 
-void GStreamerPlaybackBackend::prepareNext(const QString &url)
+void GStreamerPlaybackBackend::prepareNext(const std::string &url)
 {
     assertRuntimeEntry();
-    QString uri;
-    if (!url.isEmpty() && acceptsSource(url) && uriForUrl(url) != m_nextServiceUri) {
+    std::string uri;
+    if (!url.empty() && acceptsSource(url) && uriForUrl(url) != m_nextServiceUri) {
         uri = uriForUrl(url);
         // Pull the next track's head into the page cache now so the gapless
         // hand-off doesn't stall on a cold read; the persistent sliding window
@@ -1883,7 +1904,7 @@ void GStreamerPlaybackBackend::prepareNext(const QString &url)
     }
     std::scoped_lock locker(m_mutex);
     m_preparedUri = uri;
-    if (m_callbacks) m_callbacks->localPrepared.store(!uri.isEmpty());
+    if (m_callbacks) m_callbacks->localPrepared.store(!uri.empty());
 }
 
 void GStreamerPlaybackBackend::setGaplessStopPending(bool pending)
@@ -1915,7 +1936,7 @@ void GStreamerPlaybackBackend::pause()
     }
     // Native DSD holds the ALSA device exclusively, so pausing must release it
     // (READY) just like bit-perfect — otherwise the card stays locked while idle.
-    const bool release = m_profile.mode == QStringLiteral("bit-perfect")
+    const bool release = m_profile.mode == std::string("bit-perfect")
         || m_profile.releaseSinkOnPause || m_dsdActive;
     if (m_nativePositionRestore) {
         m_nativeRestoreRelease = release;
@@ -1943,7 +1964,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
     // position.
     commitSinkStartedGaplessAdvanceIfNeeded();
 
-    qint64 handoffPositionMs = -1;
+    std::int64_t handoffPositionMs = -1;
     bool handoffPending = false;
     {
         std::scoped_lock locker(m_mutex);
@@ -1954,13 +1975,13 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
         GstElement *const posTarget = m_audioSink != nullptr ? m_audioSink : m_playbin;
         handoffPositionMs = gst_element_query_position(posTarget, GST_FORMAT_TIME, &pos)
             ? clockTimeToMs(pos)
-            : std::max<qint64>(0, m_positionMs);
+            : std::max<std::int64_t>(0, m_positionMs);
         if (release) {
-            QString audibleUri;
-            QString nextUri;
+            std::string audibleUri;
+            std::string nextUri;
             {
                 std::scoped_lock locker(m_mutex);
-                audibleUri = m_playingUri.isEmpty() ? m_currentUri : m_playingUri;
+                audibleUri = m_playingUri.empty() ? m_currentUri : m_playingUri;
                 nextUri = m_currentUri;
                 m_currentUri = audibleUri;
                 m_preparedUri.clear();
@@ -1970,18 +1991,18 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
                 }
                 invalidateGaplessAdvanceLocked();
             }
-            if (audibleUri.isEmpty()) return;
+            if (audibleUri.empty()) return;
             m_resumePositionMs = handoffPositionMs;
             observeRouteBeforeClose();
             stopHostFetch();
             m_softPaused = true;
             m_serviceProgress.invalidate();
             gst_element_set_state(m_playbin, GST_STATE_READY);
-            g_object_set(G_OBJECT(m_playbin), "uri", audibleUri.toUtf8().constData(), nullptr);
+            g_object_set(G_OBJECT(m_playbin), "uri", audibleUri.c_str(), nullptr);
             {
                 std::scoped_lock locker(m_mutex);
                 m_preparedUri = nextUri;
-                if (m_callbacks) m_callbacks->localPrepared.store(!nextUri.isEmpty(), std::memory_order_release);
+                if (m_callbacks) m_callbacks->localPrepared.store(!nextUri.empty(), std::memory_order_release);
             }
             m_pendingSeekMs = -1;
             clearSeekInFlight();
@@ -2009,7 +2030,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
         } else if (gst_element_query_position(m_playbin, GST_FORMAT_TIME, &pos)) {
             m_resumePositionMs = clockTimeToMs(pos);
         } else {
-            m_resumePositionMs = std::max<qint64>(0, m_positionMs);
+            m_resumePositionMs = std::max<std::int64_t>(0, m_positionMs);
         }
         observeRouteBeforeClose();
         stopHostFetch();
@@ -2040,9 +2061,9 @@ void GStreamerPlaybackBackend::resume()
         updateState(State::Buffering);
         return;
     }
-    if (!m_deferredDsdUri.isEmpty()) {
+    if (!m_deferredDsdUri.empty()) {
         // playDsd() checks the device again and defers once more if absent.
-        const QString uri = std::exchange(m_deferredDsdUri, QString());
+        const std::string uri = std::exchange(m_deferredDsdUri, std::string());
         playDsd(uri, State::Playing);
         return;
     }
@@ -2062,7 +2083,7 @@ void GStreamerPlaybackBackend::resume()
         return;
     }
     if (m_softPaused) {
-        const bool direct = m_profile.mode == QStringLiteral("bit-perfect") || m_dsdActive;
+        const bool direct = m_profile.mode == std::string("bit-perfect") || m_dsdActive;
         bool present = true;
         if (m_dsdActive && m_directCheck && !measurementNullOutput()) {
             const DirectDevice device = checkDirectDevice(m_dsdDevice);
@@ -2071,12 +2092,12 @@ void GStreamerPlaybackBackend::resume()
             if (present && device.hwPath != m_dsdDevice) {
                 // The card is back under another number: rebuild the DSD
                 // graph on it and resume at the held position.
-                QString uri;
+                std::string uri;
                 {
                     std::scoped_lock locker(m_mutex);
                     uri = m_currentUri;
                 }
-                const qint64 resumeAt = m_resumePositionMs;
+                const std::int64_t resumeAt = m_resumePositionMs;
                 playDsd(uri, State::Paused);
                 if (m_waitingStart) {
                     m_waitingStart->seekMs = resumeAt;
@@ -2110,8 +2131,8 @@ void GStreamerPlaybackBackend::resume()
         if (useHostFetcherFor(m_playingUri)) {
             gst_element_set_state(m_playbin, GST_STATE_NULL);
             startHostFetch(m_playingUri, m_resumePositionMs > 0);
-            const QByteArray hostUri = nextHostAppsrcUri();
-            g_object_set(G_OBJECT(m_playbin), "uri", hostUri.constData(), nullptr);
+            const std::string hostUri = nextHostAppsrcUri();
+            g_object_set(G_OBJECT(m_playbin), "uri", hostUri.c_str(), nullptr);
         }
         beginTargetTransition(State::Playing);
         // Preroll asynchronously; bus messages drive the held-position seek.
@@ -2122,7 +2143,7 @@ void GStreamerPlaybackBackend::resume()
     requestTransportState(State::Playing);
 }
 
-void GStreamerPlaybackBackend::setPlaybackFingerprintTarget(const QString &stableMediaUri)
+void GStreamerPlaybackBackend::setPlaybackFingerprintTarget(const std::string &stableMediaUri)
 {
     assertRuntimeEntry();
     const std::scoped_lock locker(m_fpMutex);
@@ -2132,7 +2153,7 @@ void GStreamerPlaybackBackend::setPlaybackFingerprintTarget(const QString &stabl
     m_fpSampleRate = 0;
     m_fpChannels = 0;
     m_fpTargetUri = stableMediaUri;
-    m_fpArmed.store(!stableMediaUri.isEmpty(), std::memory_order_release);
+    m_fpArmed.store(!stableMediaUri.empty(), std::memory_order_release);
 }
 
 void GStreamerPlaybackBackend::disarmFingerprintCapture()
@@ -2261,25 +2282,25 @@ void GStreamerPlaybackBackend::handleSinkBufferForFingerprint(GstBuffer *buffer)
     gst_buffer_unmap(buffer, &map);
 
     if (m_fp.exhausted()) {
-        const QString targetUri = m_fpTargetUri;
-        const quint64 fpGen = m_fpGeneration;
+        const std::string targetUri = m_fpTargetUri;
+        const std::uint64_t fpGen = m_fpGeneration;
         m_fpArmed.store(false, std::memory_order_release);
         m_fpTargetUri.clear();
         auto fpResult = m_fp.finish(0);
-        if (fpResult && !targetUri.isEmpty()) {
-            const quint32 alg = fpResult->algorithm;
-            const quint64 dur = fpResult->durationMs;
-            const QByteArray bytes(reinterpret_cast<const char *>(fpResult->rawFingerprint.data()),
-                                   static_cast<qsizetype>(fpResult->rawFingerprint.size()));
+        if (fpResult && !targetUri.empty()) {
+            const std::uint32_t alg = fpResult->algorithm;
+            const std::uint64_t dur = fpResult->durationMs;
+            const std::string bytes(reinterpret_cast<const char *>(fpResult->rawFingerprint.data()),
+                                   static_cast<std::size_t>(fpResult->rawFingerprint.size()));
             muzaiten::native::postGuarded(*m_loop, aliveToken(), [this, targetUri, fpGen, alg, dur, bytes]() {
                 bool sameTrack = false;
                 {
                     const std::scoped_lock fpLock(m_fpMutex);
                     sameTrack = (m_fpGeneration == fpGen);
                 }
-                const qint64 knownDur = sameTrack ? duration() : 0;
+                const std::int64_t knownDur = sameTrack ? duration() : 0;
                 playbackFingerprintReady(targetUri, alg,
-                                         knownDur > 0 ? static_cast<quint64>(knownDur) : dur, bytes);
+                                         knownDur > 0 ? static_cast<std::uint64_t>(knownDur) : dur, bytes);
             });
         }
     }
@@ -2290,8 +2311,8 @@ void GStreamerPlaybackBackend::handleSinkEosForFingerprint()
     if (!m_fpArmed.load(std::memory_order_acquire)) return;
     const std::scoped_lock locker(m_fpMutex);
     if (!m_fpArmed.load(std::memory_order_relaxed)) return;
-    const QString targetUri = m_fpTargetUri;
-    const quint64 fpGen = m_fpGeneration;
+    const std::string targetUri = m_fpTargetUri;
+    const std::uint64_t fpGen = m_fpGeneration;
     m_fpArmed.store(false, std::memory_order_release);
     m_fpTargetUri.clear();
     if (!m_fp.active() || m_fp.capturedSeconds() < 15.0) {
@@ -2299,20 +2320,20 @@ void GStreamerPlaybackBackend::handleSinkEosForFingerprint()
         return;
     }
     auto fpResult = m_fp.finish(0);
-    if (fpResult && !targetUri.isEmpty()) {
-        const quint32 alg = fpResult->algorithm;
-        const quint64 dur = fpResult->durationMs;
-        const QByteArray bytes(reinterpret_cast<const char *>(fpResult->rawFingerprint.data()),
-                               static_cast<qsizetype>(fpResult->rawFingerprint.size()));
+    if (fpResult && !targetUri.empty()) {
+        const std::uint32_t alg = fpResult->algorithm;
+        const std::uint64_t dur = fpResult->durationMs;
+        const std::string bytes(reinterpret_cast<const char *>(fpResult->rawFingerprint.data()),
+                               static_cast<std::size_t>(fpResult->rawFingerprint.size()));
         muzaiten::native::postGuarded(*m_loop, aliveToken(), [this, targetUri, fpGen, alg, dur, bytes]() {
             bool sameTrack = false;
             {
                 const std::scoped_lock fpLock(m_fpMutex);
                 sameTrack = (m_fpGeneration == fpGen);
             }
-            const qint64 knownDur = sameTrack ? duration() : 0;
+            const std::int64_t knownDur = sameTrack ? duration() : 0;
             playbackFingerprintReady(targetUri, alg,
-                                     knownDur > 0 ? static_cast<quint64>(knownDur) : dur, bytes);
+                                     knownDur > 0 ? static_cast<std::uint64_t>(knownDur) : dur, bytes);
         });
     }
 }
@@ -2385,7 +2406,7 @@ bool GStreamerPlaybackBackend::sourceStartPending() const
         || (m_waitingForTargetState && m_targetState == State::Playing);
 }
 
-void GStreamerPlaybackBackend::seek(qint64 positionMs)
+void GStreamerPlaybackBackend::seek(std::int64_t positionMs)
 {
     serviceHandoffInterrupted("seek");
     assertRuntimeEntry();
@@ -2393,26 +2414,26 @@ void GStreamerPlaybackBackend::seek(qint64 positionMs)
     if (positionMs > 0) disarmFingerprintCapture();
     noteTransportRequest();
     if (m_waitingStart) {
-        m_waitingStart->seekMs = std::max<qint64>(0, positionMs);
+        m_waitingStart->seekMs = std::max<std::int64_t>(0, positionMs);
         return;
     }
     if (m_playbin == nullptr) {
         return;
     }
-    positionMs = std::max<qint64>(0, positionMs);
+    positionMs = std::max<std::int64_t>(0, positionMs);
     commitSinkStartedGaplessAdvanceIfNeeded();
 
-    const qint64 serviceDuration = m_serviceSource
+    const std::int64_t serviceDuration = m_serviceSource
         ? std::max(m_activeServiceStreamInfo.durationMs, m_hostSessionInfo.durationMs)
         : 0;
-    const qint64 knownDuration = m_serviceSource
+    const std::int64_t knownDuration = m_serviceSource
         ? (serviceDuration > 0 ? std::max(m_durationMs, serviceDuration) : 0)
         : m_durationMs;
     if (knownDuration > 0 && positionMs >= knownDuration) {
         if (!m_softPaused && m_pendingSeekMs < 0 && !m_nativePositionRestore
             && (m_state == State::Playing || m_targetState == State::Playing)) {
             if (m_serviceHandoff) {
-                quint64 armed = m_serviceHandoff->generation;
+                std::uint64_t armed = m_serviceHandoff->generation;
                 if (!m_callbacks->boundary.compare_exchange_strong(armed, 0))
                     discardPreparedServiceOpening();
                 m_callbacks->route.store(nullptr);
@@ -2435,7 +2456,7 @@ void GStreamerPlaybackBackend::seek(qint64 positionMs)
             finished();
             return;
         }
-        positionMs = std::max<qint64>(0, knownDuration - 250);
+        positionMs = std::max<std::int64_t>(0, knownDuration - 250);
     }
 
     // A soft-paused pipeline sits in READY, which cannot execute a seek (the
@@ -2524,18 +2545,18 @@ void GStreamerPlaybackBackend::seek(qint64 positionMs)
         if (m_serviceSource) resetServiceProgress();
         return;
     }
-    const quint64 rev = m_sourceRevision;
+    const std::uint64_t rev = m_sourceRevision;
     if (!issueSeek(positionMs) && rev == m_sourceRevision && m_serviceSource) {
-        failPositionRestore(QStringLiteral("Could not seek to requested position"), "seek_failed");
+        failPositionRestore(std::string("Could not seek to requested position"), "seek_failed");
     }
 }
 
-void GStreamerPlaybackBackend::queuePositionRestore(qint64 positionMs)
+void GStreamerPlaybackBackend::queuePositionRestore(std::int64_t positionMs)
 {
-    m_pendingSeekMs = std::max<qint64>(0, positionMs);
+    m_pendingSeekMs = std::max<std::int64_t>(0, positionMs);
     m_nativeRestoreRelease = false;
     m_nativePositionRestore = !m_dsdActive
-        && m_sinkFactory == QStringLiteral("pipewiresink") && m_pendingSeekMs > 0;
+        && m_sinkFactory == std::string("pipewiresink") && m_pendingSeekMs > 0;
     if (m_callbacks) {
         // Hold back local gapless handoff while a flushing restore seek is
         // still pending so an early about-to-finish on short files cannot
@@ -2566,18 +2587,18 @@ void GStreamerPlaybackBackend::clearNativePositionRestore()
     }
 }
 
-void GStreamerPlaybackBackend::failPositionRestore(const QString &message, const char *code)
+void GStreamerPlaybackBackend::failPositionRestore(const std::string &message, const char *code)
 {
     // The newest requested position is the one the stream still owes; a
     // queued or pending seek supersedes the last one actually issued.
-    qint64 owed = m_lastSeekMs;
+    std::int64_t owed = m_lastSeekMs;
     if (m_pendingSeekMs >= 0) {
         owed = m_pendingSeekMs;
     }
     if (m_queuedSeekMs >= 0) {
         owed = m_queuedSeekMs;
     }
-    m_resumePositionMs = std::max<qint64>(0, owed);
+    m_resumePositionMs = std::max<std::int64_t>(0, owed);
     m_pendingSeekMs = -1;
     m_pendingAudioSkipOnNextOpenMs = -1;
     clearSeekInFlight();
@@ -2592,7 +2613,7 @@ void GStreamerPlaybackBackend::failPositionRestore(const QString &message, const
     observeRouteBeforeClose();
     gst_element_set_state(m_playbin, GST_STATE_READY);
     clearNativePositionRestore();
-    const QString redacted = PlaybackRedaction::text(message);
+    const std::string redacted = PlaybackRedaction::text(message);
     recordFailureState(code, redacted);
     m_targetState = State::Error;
     finishTargetTransition();
@@ -2600,7 +2621,7 @@ void GStreamerPlaybackBackend::failPositionRestore(const QString &message, const
     errorOccurred(redacted);
 }
 
-bool GStreamerPlaybackBackend::issueSeek(qint64 positionMs)
+bool GStreamerPlaybackBackend::issueSeek(std::int64_t positionMs)
 {
     m_lastSeekMs = positionMs;
     std::shared_ptr<HostStreamSession> session;
@@ -2671,7 +2692,7 @@ bool GStreamerPlaybackBackend::issueSeek(qint64 positionMs)
             return true;
         }
     }
-    Q_UNUSED(seqRejected);
+    (void)(seqRejected);
     return false;
 }
 
@@ -2695,15 +2716,15 @@ bool GStreamerPlaybackBackend::tryRecoverFromStreamError()
     if (m_playbin == nullptr || m_dsdActive || m_hostPolicyViolation || (m_serviceSource && m_seekInFlight)) {
         return false;
     }
-    QString uri;
+    std::string uri;
     {
         std::scoped_lock locker(m_mutex);
-        uri = m_playingUri.isEmpty() ? m_currentUri : m_playingUri;
+        uri = m_playingUri.empty() ? m_currentUri : m_playingUri;
     }
-    if (uri.isEmpty()) {
+    if (uri.empty()) {
         return false;
     }
-    const qint64 positionMs = resumePosition();
+    const std::int64_t positionMs = resumePosition();
     const State target = m_targetState == State::Paused || m_state == State::Paused
         ? State::Paused
         : State::Playing;
@@ -2726,7 +2747,7 @@ void GStreamerPlaybackBackend::handleSeekWatchdogTimeout()
     // or play intent. Fail closed so the stream releases muted-free at the
     // newest owed position.
     if (m_nativePositionRestore) {
-        failPositionRestore(QStringLiteral("Could not restore playback position"));
+        failPositionRestore(std::string("Could not restore playback position"));
         return;
     }
     // ASYNC_DONE never arrived: the flushing seek wedged the pipeline (seen
@@ -2741,14 +2762,14 @@ void GStreamerPlaybackBackend::handleSeekWatchdogTimeout()
                             effectiveState == State::Paused ? State::Paused : State::Playing);
 }
 
-bool GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State targetState,
+bool GStreamerPlaybackBackend::reloadCurrentAtPosition(std::int64_t positionMs, State targetState,
                                                        bool preservePreparedNext)
 {
-    QString uri;
-    QString nextUri;
+    std::string uri;
+    std::string nextUri;
     {
         std::scoped_lock locker(m_mutex);
-        uri = m_playingUri.isEmpty() ? m_currentUri : m_playingUri;
+        uri = m_playingUri.empty() ? m_currentUri : m_playingUri;
         // Mid-handoff, the queued next track lives in m_currentUri (about-to-
         // finish already swapped it); otherwise the prepared uri still holds it.
         if (preservePreparedNext) {
@@ -2756,7 +2777,7 @@ bool GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
         }
         invalidateGaplessAdvanceLocked();
     }
-    if (uri.isEmpty()) {
+    if (uri.empty()) {
         return false;
     }
     clearSeekInFlight();
@@ -2774,7 +2795,7 @@ void GStreamerPlaybackBackend::setVolume(double volume0To1)
     // The native DSD and bit-perfect pipelines have no software volume stage;
     // level is controlled by the DAC or hardware mixer.
     if (m_playbin != nullptr && !m_dsdActive && m_profile.softwareVolume
-        && m_profile.mode != QStringLiteral("bit-perfect")) {
+        && m_profile.mode != std::string("bit-perfect")) {
         g_object_set(G_OBJECT(m_playbin), "volume", m_volume, nullptr);
     }
 }
@@ -2789,13 +2810,13 @@ PlaybackBackend::State GStreamerPlaybackBackend::state() const
     return m_state;
 }
 
-QString GStreamerPlaybackBackend::lastErrorCode() const
+std::string GStreamerPlaybackBackend::lastErrorCode() const
 {
     assertRuntimeEntry();
     return m_lastErrorCode;
 }
 
-QString GStreamerPlaybackBackend::lastErrorMessage() const
+std::string GStreamerPlaybackBackend::lastErrorMessage() const
 {
     assertRuntimeEntry();
     return m_lastErrorMessage;
@@ -2805,16 +2826,16 @@ bool GStreamerPlaybackBackend::hasSource() const
 {
     assertRuntimeEntry();
     std::scoped_lock locker(m_mutex);
-    return m_waitingStart.has_value() || !m_currentUri.isEmpty();
+    return m_waitingStart.has_value() || !m_currentUri.empty();
 }
 
-qint64 GStreamerPlaybackBackend::position() const
+std::int64_t GStreamerPlaybackBackend::position() const
 {
     assertRuntimeEntry();
     return m_positionMs;
 }
 
-qint64 GStreamerPlaybackBackend::resumePosition() const
+std::int64_t GStreamerPlaybackBackend::resumePosition() const
 {
     assertRuntimeEntry();
     if (m_waitingStart && m_waitingStart->seekMs >= 0) return m_waitingStart->seekMs;
@@ -2825,7 +2846,7 @@ qint64 GStreamerPlaybackBackend::resumePosition() const
     return m_positionMs;
 }
 
-qint64 GStreamerPlaybackBackend::duration() const
+std::int64_t GStreamerPlaybackBackend::duration() const
 {
     assertRuntimeEntry();
     return m_durationMs;
@@ -2849,9 +2870,9 @@ void GStreamerPlaybackBackend::stabilizeGaplessHandoff()
         return;
     }
     gint64 position = GST_CLOCK_TIME_NONE;
-    const qint64 positionMs = gst_element_query_position(m_playbin, GST_FORMAT_TIME, &position)
+    const std::int64_t positionMs = gst_element_query_position(m_playbin, GST_FORMAT_TIME, &position)
         ? clockTimeToMs(position)
-        : std::max<qint64>(0, m_positionMs);
+        : std::max<std::int64_t>(0, m_positionMs);
     reloadCurrentAtPosition(positionMs,
                             m_state == State::Paused ? State::Paused : State::Playing,
                             /*preservePreparedNext=*/false);
@@ -2866,14 +2887,14 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
     if (generation != 0 && generation != GraphCallbacks::closed) {
         const auto handoff = graph->route.load();
         if (handoff && handoff->generation == generation)
-            g_object_set(playbin, "uri", handoff->uri.constData(), nullptr);
+            g_object_set(playbin, "uri", handoff->uri.c_str(), nullptr);
         return;
     }
     if (graph->holdLocalPrepared.load(std::memory_order_acquire)) {
         graph->deferredLocalAboutToFinish.store(true, std::memory_order_release);
         return;
     }
-    QString preparedUri;
+    std::string preparedUri;
     bool setNextUri = false;
     if (graph->localPrepared.exchange(false)) {
         std::scoped_lock locker(self->m_mutex);
@@ -2882,13 +2903,13 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
             preparedUri = self->m_preparedUri;
         }
         self->m_preparedUri.clear();
-        if (!preparedUri.isEmpty() && !self->m_gaplessAdvancePending) {
+        if (!preparedUri.empty() && !self->m_gaplessAdvancePending) {
             ++self->m_gaplessGeneration;
             self->m_gaplessStartQueued = false;
             self->m_gaplessAdvancePending = true;
             self->m_currentUri = preparedUri;
             setNextUri = true;
-        } else if (!preparedUri.isEmpty()) {
+        } else if (!preparedUri.empty()) {
             // A short or fully cached successor can trigger its own
             // about-to-finish before it reaches the sink. There is only one
             // prepared row at the PlayerCore boundary, so keep this URI for a
@@ -2900,7 +2921,7 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
         }
     }
     if (setNextUri && GraphCallbacks::backend(userData)) {
-        g_object_set(G_OBJECT(playbin), "uri", preparedUri.toUtf8().constData(), nullptr);
+        g_object_set(G_OBJECT(playbin), "uri", preparedUri.c_str(), nullptr);
     }
 
     const auto &graphRef = *static_cast<GraphCallbacks::Ref *>(userData);
@@ -2928,7 +2949,7 @@ void GStreamerPlaybackBackend::retirePipeline()
         for (const auto handler : m_callbacks->handlers) g_signal_handler_disconnect(previous, handler);
         m_callbacks.reset();
     }
-    const quint64 attempt = std::exchange(m_currentTimingAttempt, 0);
+    const std::uint64_t attempt = std::exchange(m_currentTimingAttempt, 0);
     const bool activated = std::exchange(m_graphActivated, false);
     const bool exclusive = std::exchange(m_graphExclusive, false);
     if (activated) {
@@ -2984,12 +3005,12 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
     // state transitions to READY or NULL race with async preroll or gapless
     // successor typefinding.
     m_playbin = gst_element_factory_make("playbin", "muzaiten-playbin");
-    const QString playbinName = m_playbin != nullptr ? QStringLiteral("playbin") : QStringLiteral("playbin3");
+    const std::string playbinName = m_playbin != nullptr ? std::string("playbin") : std::string("playbin3");
     if (m_playbin == nullptr) {
         m_playbin = gst_element_factory_make("playbin3", "muzaiten-playbin");
     }
     if (m_playbin == nullptr) {
-        recordFailureState("playback_error", QStringLiteral("GStreamer playbin is not available"));
+        recordFailureState("playback_error", std::string("GStreamer playbin is not available"));
         m_targetState = State::Error;
         finishTargetTransition();
         updateState(State::Error);
@@ -3010,7 +3031,7 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
         g_object_get(G_OBJECT(m_playbin), "flags", &flags, nullptr);
         flags &= ~(kGstPlayFlagVideo | kGstPlayFlagText);
         const bool useSoftwareVolume = m_profile.softwareVolume
-            && m_profile.mode != QStringLiteral("bit-perfect");
+            && m_profile.mode != std::string("bit-perfect");
         if (useSoftwareVolume) {
             flags |= kGstPlayFlagSoftVolume;
         } else {
@@ -3019,7 +3040,7 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
         g_object_set(G_OBJECT(m_playbin), "flags", flags, nullptr);
     }
 
-    if (m_profile.replayGain && m_profile.mode != QStringLiteral("bit-perfect")
+    if (m_profile.replayGain && m_profile.mode != std::string("bit-perfect")
         && factoryExists("rgvolume")) {
         if (GstElement *rg = gst_element_factory_make("rgvolume", "muzaiten-rgvolume")) {
             gst_object_ref_sink(rg);
@@ -3044,33 +3065,31 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
     connectGraph("element-setup", G_CALLBACK(+[](GstElement *, GstElement *element, gpointer data) {
         auto *factory = gst_element_get_factory(element);
         const auto *kind = factory ? gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS) : nullptr;
-        if (!kind || !QByteArrayView(kind).contains("/Adaptive")) return;
+        if (!kind || std::string_view(kind).find("/Adaptive") == std::string_view::npos) return;
         const auto *self = GraphCallbacks::backend(data);
         if (!self) return;
         bool isHttp = false;
         {
             std::scoped_lock locker(self->m_mutex);
-            isHttp = self->m_currentUri.startsWith(QStringLiteral("http:"), Qt::CaseInsensitive)
-                || self->m_currentUri.startsWith(QStringLiteral("https:"), Qt::CaseInsensitive);
+            isHttp = isHttpOrHttps(self->m_currentUri);
         }
         if (isHttp) rejectNetworkElement(element);
     }));
     updateEndpointMonitor();
     publishOutputStatus();
-    technicalInfoChanged(QStringLiteral("GStreamer backend using %1 with %2")
-                                  .arg(playbinName, transportLabel(m_sinkFactory)));
+    technicalInfoChanged("GStreamer backend using " + std::string(playbinName) + " with " + transportLabel(m_sinkFactory));
 }
 
 bool GStreamerPlaybackBackend::configureSink()
 {
-    QString factory;
+    std::string factory;
     GstElement *sink = makeSink(m_profile, &factory);
     if (sink == nullptr) {
         // Drive into Error (matching the playbin-missing and bus-error paths)
         // rather than letting playbin silently auto-plug its default sink — a
         // bit-perfect/explicit-device profile must not fall through to shared
         // output without the user knowing.
-        recordFailureState("playback_error", QStringLiteral("No usable GStreamer audio sink is available"));
+        recordFailureState("playback_error", std::string("No usable GStreamer audio sink is available"));
         m_targetState = State::Error;
         finishTargetTransition();
         updateState(State::Error);
@@ -3083,7 +3102,7 @@ bool GStreamerPlaybackBackend::configureSink()
     // arbitrary interval around a source switch.
     m_audioSink = GST_ELEMENT(gst_object_ref_sink(sink));
     m_sinkFactory = factory;
-    m_graphExclusive = m_profile.mode == QStringLiteral("bit-perfect") || factory == QStringLiteral("alsasink");
+    m_graphExclusive = m_profile.mode == std::string("bit-perfect") || factory == std::string("alsasink");
     ++m_sinkRun;
     // Only resolve the PipeWire handoff sink when returning a card from
     // exclusive use onto a shared sink without a pinned endpoint.
@@ -3094,28 +3113,26 @@ bool GStreamerPlaybackBackend::configureSink()
     } else {
         m_handoffTarget.clear();
     }
-    if (m_sinkFactory == QStringLiteral("pipewiresink")) {
+    if (m_sinkFactory == std::string("pipewiresink")) {
         // Name the stream's node so its links can be followed.
-        if (m_nativeNodeName.isEmpty()) {
+        if (m_nativeNodeName.empty()) {
             static int instances = 0;
-            m_nativeNodeName = QStringLiteral("muzaiten-output-%1-%2")
-                                   .arg(static_cast<qint64>(::getpid()))
-                                   .arg(++instances);
+            m_nativeNodeName = "muzaiten-output-" + std::to_string(static_cast<std::int64_t>(::getpid())) + "-" + std::to_string(++instances);
         }
         GstStructure *props = gst_structure_new("props", "node.name", G_TYPE_STRING,
-                                                m_nativeNodeName.toUtf8().constData(), nullptr);
+                                                m_nativeNodeName.c_str(), nullptr);
         g_object_set(G_OBJECT(m_audioSink), "stream-properties", props, nullptr);
         gst_structure_free(props);
-        if (m_profile.mode == QStringLiteral("shared")) {
+        if (m_profile.mode == std::string("shared")) {
             if (!m_streamWatch) {
                 m_streamWatch = std::make_unique<PipeWireStreamWatch>(m_loop);
                 m_streamWatchConn = m_streamWatch->linkedSinkChanged.connectScoped(
-                    aliveToken(), [this](const QString &linkedSink) { noteObservedRoute(linkedSink); });
+                    aliveToken(), [this](const std::string &linkedSink) { noteObservedRoute(linkedSink); });
             }
             m_streamWatch->start(m_nativeNodeName);
         }
     }
-    if (m_sinkFactory == QStringLiteral("pulsesink")) {
+    if (m_sinkFactory == std::string("pulsesink")) {
         // pulsesink announces every change to its stream (moves included) as
         // a current-device notification from the streaming thread.
         const auto notify = +[](GObject *, GParamSpec *, gpointer userData) {
@@ -3141,7 +3158,7 @@ bool GStreamerPlaybackBackend::configureSink()
             const auto &graph = *static_cast<GraphCallbacks::Ref *>(userData);
             if ((GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) != 0) {
                 GstBuffer *buffer = gst_pad_probe_info_get_buffer(info);
-                const qint64 skipTargetNs = graph->skipTargetNs.load(std::memory_order_acquire);
+                const std::int64_t skipTargetNs = graph->skipTargetNs.load(std::memory_order_acquire);
                 if (skipTargetNs > 0 && buffer != nullptr) {
                     if (!GST_BUFFER_PTS_IS_VALID(buffer)) {
                         graph->skipDroppedBuffers.fetch_add(1, std::memory_order_relaxed);
@@ -3155,7 +3172,7 @@ bool GStreamerPlaybackBackend::configureSink()
                     }
                     const bool prerollMode = graph->skipPrerollMode.exchange(false, std::memory_order_acq_rel);
                     graph->skipTargetNs.store(-1, std::memory_order_release);
-                    const quint64 gen = graph->skipGeneration.load(std::memory_order_acquire);
+                    const std::uint64_t gen = graph->skipGeneration.load(std::memory_order_acquire);
                     if (!prerollMode) {
                         if (GstElement *sinkElem = gst_pad_get_parent_element(pad)) {
                             GstClock *clock = gst_element_get_clock(sinkElem);
@@ -3188,7 +3205,7 @@ bool GStreamerPlaybackBackend::configureSink()
                             graph->skipSendingSegment.store(false, std::memory_order_release);
                         }
                     }
-                    const qint64 ptsMs = clockTimeToMs(static_cast<gint64>(pts));
+                    const std::int64_t ptsMs = clockTimeToMs(static_cast<gint64>(pts));
                     if (graph->loop != nullptr) {
                         muzaiten::native::postGuarded(*graph->loop, graph->alive, [weak = std::weak_ptr(graph), gen, ptsMs] {
                             const auto live = weak.lock();
@@ -3216,7 +3233,7 @@ bool GStreamerPlaybackBackend::configureSink()
             graph->analysis.event(event);
             if (GST_EVENT_TYPE(event) == GST_EVENT_SEGMENT) {
                 if (!graph->skipSendingSegment.load(std::memory_order_acquire)) {
-                    const qint64 skipTargetNs = graph->skipTargetNs.load(std::memory_order_acquire);
+                    const std::int64_t skipTargetNs = graph->skipTargetNs.load(std::memory_order_acquire);
                     if (skipTargetNs > 0 && graph->skipPrerollMode.load(std::memory_order_acquire)) {
                         GstSegment seg;
                         gst_event_copy_segment(event, &seg);
@@ -3315,40 +3332,40 @@ void GStreamerPlaybackBackend::releaseAudioSink()
     m_routeCheckTimer.stop();
 }
 
-QString GStreamerPlaybackBackend::streamTarget() const
+std::string GStreamerPlaybackBackend::streamTarget() const
 {
-    if (m_profile.mode != QStringLiteral("shared")) {
+    if (m_profile.mode != std::string("shared")) {
         return {};
     }
     if (preferredEndpointRoutable()) {
-        if (!m_routeOverride.isEmpty() && endpointAvailable(m_routeOverride)) {
+        if (!m_routeOverride.empty() && endpointAvailable(m_routeOverride)) {
             return m_routeOverride;
         }
         // A missing preferred endpoint is never requested: the stream either
         // waits for it or, by choice, takes the session manager's route.
-        return endpointAvailable(m_profile.sharedEndpoint) ? m_profile.sharedEndpoint : QString();
+        return endpointAvailable(m_profile.sharedEndpoint) ? m_profile.sharedEndpoint : std::string();
     }
     return m_handoffTarget;
 }
 
 void GStreamerPlaybackBackend::applyStreamTarget()
 {
-    const QString target = streamTarget();
+    const std::string target = streamTarget();
     m_handoffTarget.clear();
     m_lastRoute.clear();
     {
         // Reopens inside a running stream follow the lasting choice; the
         // one-shot hand-off target ends with the stream it opens.
         std::scoped_lock locker(m_mutex);
-        m_streamTargetUtf8 = streamTarget().toUtf8();
+        m_streamTargetUtf8 = streamTarget();
     }
     // pulsesink records the sink each stream ended up on, fallbacks included,
     // and would request it again on the next open. Overwrite that memory with
     // the intended target (none: the session manager decides) every time.
-    setSinkTarget(target.toUtf8());
+    setSinkTarget(target);
 }
 
-void GStreamerPlaybackBackend::setSinkTarget(const QByteArray &target)
+void GStreamerPlaybackBackend::setSinkTarget(std::string_view target)
 {
     const char *property = streamTargetProperty(m_sinkFactory);
     if (m_audioSink == nullptr || property == nullptr) {
@@ -3358,7 +3375,8 @@ void GStreamerPlaybackBackend::setSinkTarget(const QByteArray &target)
     if (g_object_class_find_property(G_OBJECT_GET_CLASS(m_audioSink), property) == nullptr) {
         return;
     }
-    g_object_set(G_OBJECT(m_audioSink), property, target.isEmpty() ? nullptr : target.constData(), nullptr);
+    const std::string targetStr(target);
+    g_object_set(G_OBJECT(m_audioSink), property, targetStr.empty() ? nullptr : targetStr.c_str(), nullptr);
 }
 
 void GStreamerPlaybackBackend::retargetBeforeFormatChange(GstElement *sink, GstEvent *capsEvent)
@@ -3383,7 +3401,7 @@ void GStreamerPlaybackBackend::retargetBeforeFormatChange(GstElement *sink, GstE
         return;
     }
     const auto unrefRing = [ring]() { gst_object_unref(ring); };
-    QByteArray target;
+    std::string target;
     {
         std::scoped_lock locker(m_mutex);
         target = m_streamTargetUtf8;
@@ -3393,17 +3411,17 @@ void GStreamerPlaybackBackend::retargetBeforeFormatChange(GstElement *sink, GstE
             unrefRing();
             return;  // same format: the stream stays open
         }
-        if (!target.isEmpty()) {
+        if (!target.empty()) {
             // A pinned stream may have been moved since it opened: the
             // reopened one goes where it is now, and the owner thread
             // accounts for the move.
             gchar *device = nullptr;
             g_object_get(G_OBJECT(sink), "current-device", &device, nullptr);
-            const QByteArray current(device != nullptr ? device : "");
+            const std::string current(device != nullptr ? device : "");
             g_free(device);
-            if (!current.isEmpty() && current != target) {
+            if (!current.empty() && current != target) {
                 target = current;
-                muzaiten::native::postGuarded(*m_loop, aliveToken(), [this, route = QString::fromUtf8(current),
+                muzaiten::native::postGuarded(*m_loop, aliveToken(), [this, route = current,
                                                                       run = m_sinkRun.load()]() {
                     if (run == m_sinkRun.load()) {
                         noteObservedRoute(route);
@@ -3419,30 +3437,30 @@ void GStreamerPlaybackBackend::retargetBeforeFormatChange(GstElement *sink, GstE
     }
     unrefRing();
     std::scoped_lock locker(m_sinkTargetMutex);
-    g_object_set(G_OBJECT(sink), "device", target.isEmpty() ? nullptr : target.constData(), nullptr);
+    g_object_set(G_OBJECT(sink), "device", target.empty() ? nullptr : std::string(target).c_str(), nullptr);
 }
 
-QString GStreamerPlaybackBackend::sharedSinkFactory(const QString &sinkChoice)
+std::string GStreamerPlaybackBackend::sharedSinkFactory(std::string_view sinkChoice)
 {
     initializeGStreamer();
     const auto available = [](const char *name) {
-        return factoryExists(name) ? QString::fromLatin1(name) : QString();
+        return factoryExists(name) ? std::string(name) : std::string();
     };
-    if (sinkChoice == QStringLiteral("alsa")) {
+    if (sinkChoice == std::string("alsa")) {
         return available("alsasink");
     }
-    if (sinkChoice == QStringLiteral("pipewire")) {
+    if (sinkChoice == std::string("pipewire")) {
         return available("pipewiresink");
     }
-    if (sinkChoice == QStringLiteral("pulse")) {
+    if (sinkChoice == std::string("pulse")) {
         return available("pulsesink");
     }
     if (PipeWireStreamWatch::supported() && factoryExists("pipewiresink")) {
-        return QStringLiteral("pipewiresink");
+        return std::string("pipewiresink");
     }
     for (const char *name : {"pulsesink", "autoaudiosink"}) {
         if (factoryExists(name)) {
-            return QString::fromLatin1(name);
+            return std::string(name);
         }
     }
     return {};
@@ -3458,31 +3476,31 @@ bool GStreamerPlaybackBackend::prepareDirectOpen()
     if (!device.available) {
         return false;
     }
-    if (m_audioSink != nullptr && m_playbin != nullptr && m_sinkFactory == QStringLiteral("alsasink")) {
+    if (m_audioSink != nullptr && m_playbin != nullptr && m_sinkFactory == std::string("alsasink")) {
         gchar *current = nullptr;
         g_object_get(G_OBJECT(m_audioSink), "device", &current, nullptr);
-        const bool moved = QString::fromUtf8(current) != device.hwPath;
+        const bool moved = (current != nullptr ? std::string_view(current) : std::string_view{}) != device.hwPath;
         g_free(current);
         if (moved) {
             gst_element_set_state(m_playbin, GST_STATE_NULL);
-            g_object_set(G_OBJECT(m_audioSink), "device", device.hwPath.toUtf8().constData(), nullptr);
+            g_object_set(G_OBJECT(m_audioSink), "device", device.hwPath.c_str(), nullptr);
         }
     }
     m_profile.device = device.hwPath;
     return true;
 }
 
-PlaybackBackend::DirectDevice GStreamerPlaybackBackend::checkDirectDevice(const QString &savedDevice) const
+PlaybackBackend::DirectDevice GStreamerPlaybackBackend::checkDirectDevice(const std::string &savedDevice) const
 {
     DirectDevice device = m_directCheck(m_profile.deviceId, savedDevice);
-    if (device.label.isEmpty()) {
-        device.label = !m_profile.deviceLabel.isEmpty() ? m_profile.deviceLabel
-            : (!m_profile.deviceId.isEmpty() ? m_profile.deviceId : savedDevice);
+    if (device.label.empty()) {
+        device.label = !m_profile.deviceLabel.empty() ? m_profile.deviceLabel
+            : (!m_profile.deviceId.empty() ? m_profile.deviceId : savedDevice);
     }
     return device;
 }
 
-void GStreamerPlaybackBackend::deferDsdStart(const QString &url, State targetState, const QString &label)
+void GStreamerPlaybackBackend::deferDsdStart(const std::string &url, State targetState, const std::string &label)
 {
     m_timing.reset();
     // Leave nothing open on the old number, as playDsd() would.
@@ -3521,28 +3539,28 @@ void GStreamerPlaybackBackend::retryDirectDevice()
     }
 }
 
-QVector<OutputEndpoint> GStreamerPlaybackBackend::sharedEndpoints(const QString &sinkChoice) const
+std::vector<OutputEndpoint> GStreamerPlaybackBackend::sharedEndpoints(const std::string &sinkChoice) const
 {
     assertRuntimeEntry();
-    const QString factory = sharedSinkFactory(sinkChoice);
+    const std::string factory = sharedSinkFactory(sinkChoice);
     if (m_endpoints != nullptr && m_endpoints->running() && m_monitoredFactory == factory) {
         return m_endpoints->endpoints();
     }
-    QVector<OutputEndpoint> endpoints = OutputEndpointMonitor::probe(factory);
+    std::vector<OutputEndpoint> endpoints = OutputEndpointMonitor::probe(factory);
     std::sort(endpoints.begin(), endpoints.end(), [](const OutputEndpoint &a, const OutputEndpoint &b) {
-        return a.label.localeAwareCompare(b.label) < 0;
+        return muzaiten::native::caseFold(a.label) < muzaiten::native::caseFold(b.label);
     });
     return endpoints;
 }
 
 bool GStreamerPlaybackBackend::preferredEndpointRoutable() const
 {
-    return m_profile.mode == QStringLiteral("shared") && !m_dsdActive
-        && !m_profile.sharedEndpoint.isEmpty()
+    return m_profile.mode == std::string("shared") && !m_dsdActive
+        && !m_profile.sharedEndpoint.empty()
         && streamTargetProperty(m_sinkFactory) != nullptr;
 }
 
-bool GStreamerPlaybackBackend::endpointAvailable(const QString &name) const
+bool GStreamerPlaybackBackend::endpointAvailable(std::string_view name) const
 {
     return m_endpoints == nullptr || !m_endpoints->running() || m_endpoints->contains(name);
 }
@@ -3557,9 +3575,9 @@ void GStreamerPlaybackBackend::updateEndpointMonitor()
 {
     // Only a preferred endpoint needs watching; the system route is the
     // session manager's to follow.
-    const bool wanted = m_profile.mode == QStringLiteral("shared")
-        && !m_profile.sharedEndpoint.isEmpty()
-        && !OutputEndpointMonitor::providerFor(m_sinkFactory).isEmpty();
+    const bool wanted = m_profile.mode == std::string("shared")
+        && !m_profile.sharedEndpoint.empty()
+        && !OutputEndpointMonitor::providerFor(m_sinkFactory).empty();
     if (!wanted) {
         if (m_endpoints != nullptr) {
             m_endpoints->stop();
@@ -3570,16 +3588,16 @@ void GStreamerPlaybackBackend::updateEndpointMonitor()
     if (!m_endpoints) {
         m_endpoints = std::make_unique<OutputEndpointMonitor>(m_loop);
         m_endpointAddedConn = m_endpoints->endpointAdded.connectScoped(
-            aliveToken(), [this](const QString &name) { handleEndpointAdded(name); });
+            aliveToken(), [this](const std::string &name) { handleEndpointAdded(name); });
         m_endpointRemovedConn = m_endpoints->endpointRemoved.connectScoped(
-            aliveToken(), [this](const QString &name) { handleEndpointRemoved(name); });
+            aliveToken(), [this](const std::string &name) { handleEndpointRemoved(name); });
     }
     if (!m_endpoints->running() || m_monitoredFactory != m_sinkFactory) {
-        m_monitoredFactory = m_endpoints->start(m_sinkFactory) ? m_sinkFactory : QString();
+        m_monitoredFactory = m_endpoints->start(m_sinkFactory) ? m_sinkFactory : std::string();
     }
 }
 
-void GStreamerPlaybackBackend::handleEndpointAdded(const QString &name)
+void GStreamerPlaybackBackend::handleEndpointAdded(const std::string &name)
 {
     if (name != m_profile.sharedEndpoint || !preferredEndpointRoutable()) {
         publishOutputStatus();
@@ -3587,7 +3605,7 @@ void GStreamerPlaybackBackend::handleEndpointAdded(const QString &name)
     }
     {
         std::scoped_lock locker(m_mutex);
-        m_streamTargetUtf8 = name.toUtf8();
+        m_streamTargetUtf8 = name;
     }
     if (m_waitingForOutput) {
         m_waitingForOutput = false;
@@ -3607,21 +3625,21 @@ void GStreamerPlaybackBackend::handleEndpointAdded(const QString &name)
     }
     // A fallback stream may be playing elsewhere: bring it back. (pulsesink
     // only records a target while no stream is open.)
-    if (m_sinkFactory == QStringLiteral("pulsesink")) {
-        setSinkTarget(name.toUtf8());
+    if (m_sinkFactory == std::string("pulsesink")) {
+        setSinkTarget(name);
     } else {
         returnToPreferred();
     }
     publishOutputStatus();
 }
 
-void GStreamerPlaybackBackend::moveOpenStreamTo(const QString &sink)
+void GStreamerPlaybackBackend::moveOpenStreamTo(const std::string &sink)
 {
     // pulsesink moves its live stream when given a target; a native stream
     // is moved through the PipeWire metadata, as a mixer would. Only a stream
     // that can be neither is reopened.
-    if (m_sinkFactory == QStringLiteral("pulsesink")) {
-        setSinkTarget(sink.toUtf8());
+    if (m_sinkFactory == std::string("pulsesink")) {
+        setSinkTarget(sink);
     } else if (m_streamWatch == nullptr || !m_streamWatch->moveTo(sink)) {
         if (m_state == State::Playing || m_state == State::Paused) {
             reloadCurrentAtPosition(m_positionMs, m_state);
@@ -3629,9 +3647,9 @@ void GStreamerPlaybackBackend::moveOpenStreamTo(const QString &sink)
     }
 }
 
-void GStreamerPlaybackBackend::handleEndpointRemoved(const QString &name)
+void GStreamerPlaybackBackend::handleEndpointRemoved(const std::string &name)
 {
-    if (!m_routeOverride.isEmpty()
+    if (!m_routeOverride.empty()
         && (name == m_routeOverride || name == m_overrideFrom || name == m_profile.sharedEndpoint)) {
         // A sink vanished around a move: the move may have been forced.
         clearRouteOverride();
@@ -3676,12 +3694,12 @@ void GStreamerPlaybackBackend::waitForPreferredEndpoint()
     pauseInternal(/*release=*/true);
 }
 
-QString GStreamerPlaybackBackend::currentRouteNow() const
+std::string GStreamerPlaybackBackend::currentRouteNow() const
 {
     if (m_audioSink == nullptr || m_softPaused) {
         return {};
     }
-    if (m_sinkFactory == QStringLiteral("pulsesink")) {
+    if (m_sinkFactory == std::string("pulsesink")) {
         GstState state = GST_STATE_NULL;
         gst_element_get_state(m_audioSink, &state, nullptr, 0);
         if (state < GST_STATE_PAUSED) {
@@ -3690,11 +3708,11 @@ QString GStreamerPlaybackBackend::currentRouteNow() const
         // Asks the server, so a move made a moment ago is already visible.
         gchar *device = nullptr;
         g_object_get(G_OBJECT(m_audioSink), "current-device", &device, nullptr);
-        const QString current = QString::fromUtf8(device);
+        const std::string current = device != nullptr ? std::string(device) : std::string{};
         g_free(device);
         return current;
     }
-    if (m_sinkFactory == QStringLiteral("pipewiresink") && m_streamWatch != nullptr) {
+    if (m_sinkFactory == std::string("pipewiresink") && m_streamWatch != nullptr) {
         return m_streamWatch->linkedSink();
     }
     return {};
@@ -3707,28 +3725,28 @@ void GStreamerPlaybackBackend::checkCurrentRoute()
 
 void GStreamerPlaybackBackend::observeRouteBeforeClose()
 {
-    const QString current = currentRouteNow();
-    if (!current.isEmpty()) {
+    const std::string current = currentRouteNow();
+    if (!current.empty()) {
         noteObservedRoute(current);
     }
 }
 
-void GStreamerPlaybackBackend::noteObservedRoute(const QString &current)
+void GStreamerPlaybackBackend::noteObservedRoute(const std::string &current)
 {
     m_currentEndpoint = current;
-    QByteArray requested;
+    std::string requested;
     {
         std::scoped_lock locker(m_mutex);
         requested = m_streamTargetUtf8;
     }
     // Only a pinned stream stays where it was put unless someone moves it or
     // its sink goes away; an unpinned one is the session manager's to route.
-    if (current.isEmpty() || requested.isEmpty() || !preferredEndpointRoutable()) {
+    if (current.empty() || requested.empty() || !preferredEndpointRoutable()) {
         publishOutputStatus();
         return;
     }
-    const QString asked = QString::fromUtf8(requested);
-    const QString from = m_lastRoute.isEmpty() ? asked : m_lastRoute;
+    const std::string &asked = requested;
+    const std::string from = m_lastRoute.empty() ? asked : m_lastRoute;
     m_lastRoute = current;
     if (current == asked) {
         publishOutputStatus();
@@ -3744,7 +3762,7 @@ void GStreamerPlaybackBackend::noteObservedRoute(const QString &current)
     }
     {
         std::scoped_lock locker(m_mutex);
-        m_streamTargetUtf8 = current.toUtf8();
+        m_streamTargetUtf8 = current;
     }
     publishOutputStatus();
 }
@@ -3755,12 +3773,12 @@ void GStreamerPlaybackBackend::clearRouteOverride()
     m_overrideFrom.clear();
     m_externalMoveTimer.stop();
     std::scoped_lock locker(m_mutex);
-    m_streamTargetUtf8 = streamTarget().toUtf8();
+    m_streamTargetUtf8 = streamTarget();
 }
 
 void GStreamerPlaybackBackend::returnToPreferred()
 {
-    const QString preferred = m_profile.sharedEndpoint;
+    const std::string preferred = m_profile.sharedEndpoint;
     if (!preferredEndpointRoutable() || !endpointAvailable(preferred) || m_currentEndpoint == preferred
         || m_playbin == nullptr || m_softPaused || !(m_state == State::Playing || m_state == State::Paused)) {
         return;
@@ -3770,9 +3788,9 @@ void GStreamerPlaybackBackend::returnToPreferred()
 
 void GStreamerPlaybackBackend::confirmExternalMove()
 {
-    const QString candidate = m_routeOverride;
-    const QString from = m_overrideFrom;
-    if (candidate.isEmpty()) {
+    const std::string candidate = m_routeOverride;
+    const std::string from = m_overrideFrom;
+    if (candidate.empty()) {
         return;
     }
     if (m_endpoints == nullptr || !m_endpoints->running()) {
@@ -3790,7 +3808,7 @@ void GStreamerPlaybackBackend::confirmExternalMove()
     if (!deliberate) {
         {
             std::scoped_lock locker(m_mutex);
-            m_streamTargetUtf8 = streamTarget().toUtf8();
+            m_streamTargetUtf8 = streamTarget();
         }
         returnToPreferred();
         publishOutputStatus();
@@ -3801,7 +3819,7 @@ void GStreamerPlaybackBackend::confirmExternalMove()
     m_profile.sharedEndpointLabel = m_endpoints->label(candidate);
     {
         std::scoped_lock locker(m_mutex);
-        m_streamTargetUtf8 = candidate.toUtf8();
+        m_streamTargetUtf8 = candidate;
     }
     sharedEndpointChosenExternally(candidate, m_profile.sharedEndpointLabel);
     publishOutputStatus();
@@ -3811,8 +3829,8 @@ OutputStatus GStreamerPlaybackBackend::outputStatus() const
 {
     assertRuntimeEntry();
     OutputStatus status;
-    if (m_dsdActive || m_waitingForDirect || m_profile.mode == QStringLiteral("bit-perfect")) {
-        status.transport = QStringLiteral("ALSA");
+    if (m_dsdActive || m_waitingForDirect || m_profile.mode == std::string("bit-perfect")) {
+        status.transport = std::string("ALSA");
         status.route = m_waitingForOutput && m_waitingForDirect ? OutputStatus::Route::Waiting
                                                                : OutputStatus::Route::Direct;
         if (status.route == OutputStatus::Route::Waiting) {
@@ -3822,24 +3840,24 @@ OutputStatus GStreamerPlaybackBackend::outputStatus() const
     }
     if (!m_gstInitialized && m_playbin == nullptr) {
         if (clockedNullOutput()) {
-            status.transport = QStringLiteral("silent");
-        } else if (m_profile.sink == QStringLiteral("alsa")) {
-            status.transport = QStringLiteral("ALSA");
-        } else if (m_profile.sink == QStringLiteral("pipewire")) {
-            status.transport = QStringLiteral("PipeWire");
-        } else if (m_profile.sink == QStringLiteral("pulse")) {
-            status.transport = QStringLiteral("PulseAudio");
+            status.transport = std::string("silent");
+        } else if (m_profile.sink == std::string("alsa")) {
+            status.transport = std::string("ALSA");
+        } else if (m_profile.sink == std::string("pipewire")) {
+            status.transport = std::string("PipeWire");
+        } else if (m_profile.sink == std::string("pulse")) {
+            status.transport = std::string("PulseAudio");
         } else {
             status.transport = PipeWireStreamWatch::supported()
-                ? QStringLiteral("PipeWire") : QStringLiteral("PulseAudio");
+                ? std::string("PipeWire") : std::string("PulseAudio");
         }
-        if (m_profile.sharedEndpoint.isEmpty()) {
+        if (m_profile.sharedEndpoint.empty()) {
             status.route = OutputStatus::Route::System;
             return status;
         }
         status.preferredEndpoint = m_profile.sharedEndpoint;
         status.preferredLabel = m_profile.sharedEndpointLabel;
-        const bool routable = !clockedNullOutput() && m_profile.sink != QStringLiteral("alsa");
+        const bool routable = !clockedNullOutput() && m_profile.sink != std::string("alsa");
         if (!routable) {
             status.route = OutputStatus::Route::Unsupported;
             return status;
@@ -3849,23 +3867,23 @@ OutputStatus GStreamerPlaybackBackend::outputStatus() const
         return status;
     }
     status.transport = transportLabel(m_sinkFactory);
-    if (m_profile.sink == QStringLiteral("auto") && m_sinkFactory == QStringLiteral("pulsesink")) {
+    if (m_profile.sink == std::string("auto") && m_sinkFactory == std::string("pulsesink")) {
         status.transportNote = factoryExists("pipewiresink")
-            ? QStringLiteral("this build cannot follow PipeWire streams")
-            : QStringLiteral("the GStreamer PipeWire plugin is not installed");
-    } else if (m_profile.sink == QStringLiteral("auto") && m_sinkFactory == QStringLiteral("autoaudiosink")) {
-        status.transportNote = QStringLiteral("no GStreamer PipeWire or PulseAudio plugin is installed");
-    } else if (m_sinkFactory == QStringLiteral("pipewiresink")
+            ? std::string("this build cannot follow PipeWire streams")
+            : std::string("the GStreamer PipeWire plugin is not installed");
+    } else if (m_profile.sink == std::string("auto") && m_sinkFactory == std::string("autoaudiosink")) {
+        status.transportNote = std::string("no GStreamer PipeWire or PulseAudio plugin is installed");
+    } else if (m_sinkFactory == std::string("pipewiresink")
                && (m_streamWatch == nullptr || !m_streamWatch->running())) {
-        status.transportNote = QStringLiteral("mixer moves are not followed with this transport here");
+        status.transportNote = std::string("mixer moves are not followed with this transport here");
     }
     // Only an open stream is linked anywhere.
     const bool streamOpen = !m_softPaused && (m_state == State::Playing || m_state == State::Paused);
-    status.currentEndpoint = streamOpen ? m_currentEndpoint : QString();
+    status.currentEndpoint = streamOpen ? m_currentEndpoint : std::string();
     if (m_endpoints != nullptr) {
         status.currentLabel = m_endpoints->label(status.currentEndpoint);
     }
-    if (m_profile.sharedEndpoint.isEmpty()) {
+    if (m_profile.sharedEndpoint.empty()) {
         status.route = OutputStatus::Route::System;
         return status;
     }
@@ -3901,7 +3919,7 @@ void GStreamerPlaybackBackend::publishOutputStatus()
 
 void GStreamerPlaybackBackend::queueGaplessAdvanceFromSink()
 {
-    quint64 generation = 0;
+    std::uint64_t generation = 0;
     {
         std::scoped_lock locker(m_mutex);
         if (!m_gaplessAdvancePending || m_gaplessStartQueued) {
@@ -3917,7 +3935,7 @@ void GStreamerPlaybackBackend::queueGaplessAdvanceFromSink()
     });
 }
 
-void GStreamerPlaybackBackend::commitGaplessAdvance(quint64 generation, qint64 initialPositionMs)
+void GStreamerPlaybackBackend::commitGaplessAdvance(std::uint64_t generation, std::int64_t initialPositionMs)
 {
     {
         std::scoped_lock locker(m_mutex);
@@ -3930,13 +3948,13 @@ void GStreamerPlaybackBackend::commitGaplessAdvance(quint64 generation, qint64 i
     }
     m_serviceSource = false;
     m_serviceProgress.invalidate();
-    const quint64 revision = ++m_sourceRevision;
+    const std::uint64_t revision = ++m_sourceRevision;
 
     // Reset m_positionMs before announcing the successor so synchronous
     // observers of preparedTrackStarted() see position 0, then emit
     // positionChanged() afterwards so the outgoing session never observes the
     // successor's timeline as a backward seek.
-    const qint64 previousPosition = std::exchange(m_positionMs, 0);
+    const std::int64_t previousPosition = std::exchange(m_positionMs, 0);
     preparedTrackStarted();
     if (revision != m_sourceRevision) {
         return;
@@ -3953,7 +3971,7 @@ void GStreamerPlaybackBackend::commitGaplessAdvance(quint64 generation, qint64 i
     gint64 duration = GST_CLOCK_TIME_NONE;
     if (m_playbin != nullptr
         && gst_element_query_duration(m_playbin, GST_FORMAT_TIME, &duration)) {
-        const qint64 durationMs = clockTimeToMs(duration);
+        const std::int64_t durationMs = clockTimeToMs(duration);
         if (durationMs != m_durationMs) {
             m_durationMs = durationMs;
             durationChanged(m_durationMs);
@@ -3963,7 +3981,7 @@ void GStreamerPlaybackBackend::commitGaplessAdvance(quint64 generation, qint64 i
 
 bool GStreamerPlaybackBackend::commitSinkStartedGaplessAdvanceIfNeeded()
 {
-    quint64 generation = 0;
+    std::uint64_t generation = 0;
     {
         std::scoped_lock locker(m_mutex);
         if (m_gaplessAdvancePending && m_gaplessStartQueued) {
@@ -3993,7 +4011,7 @@ void GStreamerPlaybackBackend::poll()
         checkServiceProgress();
         return;
     }
-    const qint64 previousPosition = m_positionMs;
+    const std::int64_t previousPosition = m_positionMs;
     pollPosition();
     if (m_audioSinkProbeId == 0 && m_positionMs > previousPosition && m_serviceProgress.isValid())
         m_serviceProgress.start();
@@ -4058,16 +4076,16 @@ void GStreamerPlaybackBackend::pollPosition()
 
     gint64 position = GST_CLOCK_TIME_NONE;
     gint64 duration = GST_CLOCK_TIME_NONE;
-    const qint64 previousPositionMs = m_positionMs;
+    const std::int64_t previousPositionMs = m_positionMs;
     GstElement *const positionTarget = (handoffPending && m_audioSink != nullptr) ? m_audioSink : m_playbin;
-    std::optional<qint64> queriedPositionMs;
+    std::optional<std::int64_t> queriedPositionMs;
     if (gst_element_query_position(positionTarget, GST_FORMAT_TIME, &position)
         || (!serviceClaimed && positionTarget != m_playbin
             && gst_element_query_position(m_playbin, GST_FORMAT_TIME, &position))) {
         queriedPositionMs = clockTimeToMs(position);
     }
 
-    quint64 fallbackGeneration = 0;
+    std::uint64_t fallbackGeneration = 0;
     if (queriedPositionMs.has_value() && m_audioSinkProbeId == 0 && handoffPending && m_state == State::Playing) {
         const bool positionReset = (*queriedPositionMs + 1000 < previousPositionMs)
             || (*queriedPositionMs <= 2000 && previousPositionMs > *queriedPositionMs + 250);
@@ -4091,7 +4109,7 @@ void GStreamerPlaybackBackend::pollPosition()
         positionChanged(m_positionMs);
     }
     if (!handoffPending && gst_element_query_duration(m_playbin, GST_FORMAT_TIME, &duration)) {
-        const qint64 durationMs = clockTimeToMs(duration);
+        const std::int64_t durationMs = clockTimeToMs(duration);
         if (durationMs != m_durationMs) {
             m_durationMs = durationMs;
             durationChanged(m_durationMs);
@@ -4105,7 +4123,7 @@ void GStreamerPlaybackBackend::pollPosition()
             session = m_hostSession;
         }
         if (session) {
-            const qint64 observedDuration = std::max(m_durationMs, m_hostSessionInfo.durationMs);
+            const std::int64_t observedDuration = std::max(m_durationMs, m_hostSessionInfo.durationMs);
             if (observedDuration > 0) session->observeDurationMs(observedDuration);
             if (m_state == State::Playing && !m_seekInFlight) {
                 session->observeDecoderProgress(m_positionMs);
@@ -4139,7 +4157,7 @@ void GStreamerPlaybackBackend::checkServiceProgress()
     const auto dropped = m_callbacks
         ? m_callbacks->skipDroppedBuffers.load(std::memory_order_relaxed)
         : 0;
-    qint64 hostBytes = m_observedHostBytes;
+    std::int64_t hostBytes = m_observedHostBytes;
     {
         std::scoped_lock locker(m_mutex);
         if (m_hostSession) hostBytes = m_hostSession->totalBytesReceived();
@@ -4158,9 +4176,9 @@ void GStreamerPlaybackBackend::checkServiceProgress()
 void GStreamerPlaybackBackend::failServiceDelivery(bool started)
 {
     const char *code = started ? "stream_stalled" : "stream_start_timeout";
-    const QString message = started
-        ? QStringLiteral("Playback timed out after audio stopped")
-        : QStringLiteral("Playback timed out waiting for audio");
+    const std::string message = started
+        ? std::string("Playback timed out after audio stopped")
+        : std::string("Playback timed out waiting for audio");
     recordFailureState(code, message);
     const auto revision = m_sourceRevision;
     // End the session at its last rendered position before clearing the timeline.
@@ -4234,7 +4252,7 @@ void GStreamerPlaybackBackend::handleTargetTransitionTimeout()
     // A restore still owed its seek cannot be dropped here: its preroll may
     // complete later, and the stream would then play from zero without a report.
     if (m_nativePositionRestore || m_pendingSeekMs > 0) {
-        failPositionRestore(QStringLiteral("Could not restore playback position"));
+        failPositionRestore(std::string("Could not restore playback position"));
         return;
     }
 
@@ -4244,7 +4262,7 @@ void GStreamerPlaybackBackend::handleTargetTransitionTimeout()
     GstState current = GST_STATE_NULL;
     GstState pending = GST_STATE_VOID_PENDING;
     gst_element_get_state(m_playbin, &current, &pending, 0);
-    Q_UNUSED(pending)
+    (void)pending;
     finishTargetTransition();
     publishObservedState(stateFromGst(current));
 }
@@ -4279,8 +4297,8 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         GError *error = nullptr;
         gchar *debug = nullptr;
         gst_message_parse_error(message, &error, &debug);
-        QString rawText = error != nullptr ? QString::fromUtf8(error->message) : QStringLiteral("Unknown GStreamer error");
-        QStringList sourceUris;
+        std::string rawText = (error != nullptr && error->message != nullptr) ? std::string(error->message) : std::string("Unknown GStreamer error");
+        std::vector<std::string> sourceUris;
         std::shared_ptr<HostStreamSession> session;
         {
             const std::scoped_lock locker(m_mutex);
@@ -4290,11 +4308,11 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         const char *errorCode = classifyGstError(error, m_hostPolicyViolation, session, rawText);
         const bool gstSeekError = (error != nullptr && error->domain == GST_RESOURCE_ERROR
                                    && error->code == GST_RESOURCE_ERROR_SEEK);
-        const bool privateSource = sourceUris.isEmpty() ? !m_redactedSourceUris.isEmpty()
-            : std::any_of(sourceUris.cbegin(), sourceUris.cend(), [this](const QString &uri) {
-                return !uri.isEmpty() && m_redactedSourceUris.contains(uri);
+        const bool privateSource = sourceUris.empty() ? !m_redactedSourceUris.empty()
+            : std::any_of(sourceUris.cbegin(), sourceUris.cend(), [this](const std::string &uri) {
+                return !uri.empty() && std::find(m_redactedSourceUris.begin(), m_redactedSourceUris.end(), uri) != m_redactedSourceUris.end();
             });
-        const QString text = PlaybackRedaction::error(rawText, sourceUris, privateSource);
+        const std::string text = PlaybackRedaction::error(rawText, sourceUris, privateSource);
         rawText.clear();
         if (error != nullptr) {
             g_error_free(error);
@@ -4317,7 +4335,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
             && ((session && session->isSequential() && session->consumeSequentialSeekRejected())
                 || (!session && gstSeekError));
         if (recoverableServiceSeek) {
-            const qint64 targetMs = m_queuedSeekMs >= 0 ? m_queuedSeekMs : m_lastSeekMs;
+            const std::int64_t targetMs = m_queuedSeekMs >= 0 ? m_queuedSeekMs : m_lastSeekMs;
             const bool playing = m_targetState == State::Playing || m_state == State::Playing;
             clearSeekInFlight();
             if (startAudioSkip(targetMs, /*allowLiveInPlace=*/false, playing)) {
@@ -4332,7 +4350,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         // often survivable: reload the source in place before surfacing the
         // error and freezing the transport on the user.
         if (tryRecoverFromStreamError()) {
-            technicalInfoChanged(QStringLiteral("Recovered from pipeline error: %1").arg(text));
+            technicalInfoChanged("Recovered from pipeline error: " + text);
             break;
         }
         // An unrecovered error must not leave a restore armed: its mute would
@@ -4362,7 +4380,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         if (m_serviceHandoff && m_serviceHandoff->atSink.load())
             commitServiceHandoff(m_serviceHandoff);
         else if (m_serviceHandoff) {
-            quint64 armed = m_serviceHandoff->generation;
+            std::uint64_t armed = m_serviceHandoff->generation;
             if (!m_callbacks->boundary.compare_exchange_strong(armed, 0))
                 discardPreparedServiceOpening();
             m_callbacks->route.store(nullptr);
@@ -4393,7 +4411,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
                 gst_element_set_state(m_playbin, GST_STATE_PLAYING);
                 break;
             }
-            const qint64 seekTo = m_pendingSeekMs;
+            const std::int64_t seekTo = m_pendingSeekMs;
             const bool needDeferredZeroSeek = (seekTo == 0 && m_callbacks
                 && m_callbacks->deferredLocalAboutToFinish.exchange(false, std::memory_order_acq_rel));
             if (seekTo > 0 || needDeferredZeroSeek) {
@@ -4411,7 +4429,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
                     m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
                     m_callbacks->deferredLocalAboutToFinish.store(false, std::memory_order_release);
                 }
-                const quint64 rev = m_sourceRevision;
+                const std::uint64_t rev = m_sourceRevision;
                 const bool sought = issueSeek(seekTo);
                 if (rev != m_sourceRevision || m_audioSkipInFlight) {
                     if (rev == m_sourceRevision) m_pendingSeekMs = -1;
@@ -4419,7 +4437,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
                 }
                 if (!sought) {
                     // The position is still pending, so the failure keeps it as the owed resume point.
-                    failPositionRestore(QStringLiteral("Could not restore playback position"));
+                    failPositionRestore(std::string("Could not restore playback position"));
                     break;
                 }
             } else if (m_callbacks) {
@@ -4445,7 +4463,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
                             session = m_hostSession;
                         }
                         if (session && session->isSequential() && session->consumeSequentialSeekRejected()) {
-                            const qint64 targetMs = m_queuedSeekMs >= 0 ? m_queuedSeekMs : m_lastSeekMs;
+                            const std::int64_t targetMs = m_queuedSeekMs >= 0 ? m_queuedSeekMs : m_lastSeekMs;
                             const bool playing = m_targetState == State::Playing || m_state == State::Playing;
                             clearSeekInFlight();
                             if (startAudioSkip(targetMs, /*allowLiveInPlace=*/false, playing)) {
@@ -4468,14 +4486,14 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
                         }
                     }
                     if (m_queuedSeekMs >= 0) {
-                        const qint64 next = m_queuedSeekMs;
+                        const std::int64_t next = m_queuedSeekMs;
                         m_queuedSeekMs = -1;
-                        const quint64 rev = m_sourceRevision;
+                        const std::uint64_t rev = m_sourceRevision;
                         const bool sought = issueSeek(next);
                         if (rev != m_sourceRevision) break;
                         if (!sought && (m_nativePositionRestore || m_serviceSource)) {
                             // A refused retarget is the newest owed position; issueSeek() recorded it as the last seek.
-                            failPositionRestore(QStringLiteral("Could not restore playback position"),
+                            failPositionRestore(std::string("Could not restore playback position"),
                                                 m_nativePositionRestore ? "position_restore_failed" : "seek_failed");
                             break;
                         }
@@ -4495,7 +4513,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
             GstState current = GST_STATE_NULL;
             GstState pending = GST_STATE_VOID_PENDING;
             gst_element_get_state(m_playbin, &current, &pending, 0);
-            Q_UNUSED(pending)
+            (void)pending;
             if (!m_softPaused && !m_nativePositionRestore && !m_seekInFlight) {
                 pollPosition();
             }
@@ -4510,10 +4528,10 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
             GstState newState = GST_STATE_NULL;
             GstState pending = GST_STATE_NULL;
             gst_message_parse_state_changed(message, &oldState, &newState, &pending);
-            Q_UNUSED(oldState)
-            Q_UNUSED(pending)
+            (void)oldState;
+            (void)pending;
             if (m_nativePositionRestore && m_pendingSeekMs >= 0 && newState == GST_STATE_PLAYING) {
-                const qint64 seekTo = std::exchange(m_pendingSeekMs, -1);
+                const std::int64_t seekTo = std::exchange(m_pendingSeekMs, -1);
                 bool handoffPending = false;
                 {
                     std::scoped_lock locker(m_mutex);
@@ -4525,11 +4543,11 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
                     break;
                 }
                 if (m_callbacks) m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
-                const quint64 rev = m_sourceRevision;
+                const std::uint64_t rev = m_sourceRevision;
                 issueSeek(seekTo);
                 if (rev != m_sourceRevision) break;
                 if (!m_seekInFlight) {
-                    failPositionRestore(QStringLiteral("Could not restore playback position"));
+                    failPositionRestore(std::string("Could not restore playback position"));
                     break;
                 }
             }
@@ -4586,10 +4604,10 @@ void GStreamerPlaybackBackend::updateState(State state)
     publishOutputStatus();
 }
 
-void GStreamerPlaybackBackend::resetTimeline(qint64 positionMs, qint64 durationMs)
+void GStreamerPlaybackBackend::resetTimeline(std::int64_t positionMs, std::int64_t durationMs)
 {
-    const qint64 safePosition = std::max<qint64>(0, positionMs);
-    const qint64 safeDuration = std::max<qint64>(0, durationMs);
+    const std::int64_t safePosition = std::max<std::int64_t>(0, positionMs);
+    const std::int64_t safeDuration = std::max<std::int64_t>(0, durationMs);
     const bool positionUpdated = m_positionMs != safePosition;
     const bool durationUpdated = m_durationMs != safeDuration;
     m_positionMs = safePosition;
@@ -4602,7 +4620,7 @@ void GStreamerPlaybackBackend::resetTimeline(qint64 positionMs, qint64 durationM
     }
 }
 
-QString GStreamerPlaybackBackend::uriForUrl(const QString &url) const
+std::string GStreamerPlaybackBackend::uriForUrl(const std::string &url) const
 {
     return url;
 }
@@ -4612,12 +4630,12 @@ void GStreamerPlaybackBackend::onGaplessTrackAdvanced()
     assertRuntimeEntry();
     // The prepared track has become the current one (no play() call fires for a
     // gapless advance), so re-point the read-ahead window at the new file.
-    QString uri;
+    std::string uri;
     {
         std::scoped_lock locker(m_mutex);
         uri = m_currentUri;
     }
-    if (!uri.isEmpty()) {
+    if (!uri.empty()) {
         startReadAhead(uri);
     } else {
         stopReadAhead();
@@ -4625,17 +4643,17 @@ void GStreamerPlaybackBackend::onGaplessTrackAdvanced()
 }
 
 namespace {
-constexpr qint64 kMiB = 1024 * 1024;
+constexpr std::int64_t kMiB = 1024 * 1024;
 } // namespace
 
-void GStreamerPlaybackBackend::startReadAhead(const QString &url)
+void GStreamerPlaybackBackend::startReadAhead(const std::string &url)
 {
     stopReadAhead();
 
     if (m_profile.readAheadMb <= 0) {
         return;
     }
-    const auto pathOpt = muzaiten::native::localPathFromFileUrlFlexible(url.toStdString());
+    const auto pathOpt = muzaiten::native::localPathFromFileUrlFlexible(url);
     if (!pathOpt) {
         return;
     }
@@ -4653,7 +4671,7 @@ void GStreamerPlaybackBackend::startReadAhead(const QString &url)
     }
 
     m_readAheadFd = fd;
-    m_readAheadSize = static_cast<qint64>(st.st_size);
+    m_readAheadSize = static_cast<std::int64_t>(st.st_size);
     m_readAheadAdvised = 0;
     // Hint sequential access so the kernel widens its own read-ahead window;
     // then prime the head of the file immediately.
@@ -4661,7 +4679,7 @@ void GStreamerPlaybackBackend::startReadAhead(const QString &url)
     pumpReadAhead(0);
 }
 
-void GStreamerPlaybackBackend::pumpReadAhead(qint64 positionMs)
+void GStreamerPlaybackBackend::pumpReadAhead(std::int64_t positionMs)
 {
     if (m_readAheadFd < 0 || m_profile.readAheadMb <= 0 || m_readAheadSize <= 0) {
         return;
@@ -4669,19 +4687,19 @@ void GStreamerPlaybackBackend::pumpReadAhead(qint64 positionMs)
 
     // Estimate the current byte offset from the playback ratio (approximate for
     // VBR, which is fine — this is only a cache hint).
-    qint64 offset = 0;
+    std::int64_t offset = 0;
     if (positionMs > 0 && m_durationMs > 0) {
-        offset = m_readAheadSize * std::min<qint64>(positionMs, m_durationMs) / m_durationMs;
+        offset = m_readAheadSize * std::min<std::int64_t>(positionMs, m_durationMs) / m_durationMs;
     }
 
-    const qint64 window = static_cast<qint64>(m_profile.readAheadMb) * kMiB;
+    const std::int64_t window = static_cast<std::int64_t>(m_profile.readAheadMb) * kMiB;
     // A large backward seek lands before the warmed region: rewind the watermark
     // so the new neighbourhood gets pulled in again.
     if (offset + window < m_readAheadAdvised) {
         m_readAheadAdvised = offset;
     }
 
-    const qint64 desiredEnd = std::min(m_readAheadSize, offset + window);
+    const std::int64_t desiredEnd = std::min(m_readAheadSize, offset + window);
     if (desiredEnd > m_readAheadAdvised) {
         ::posix_fadvise(m_readAheadFd, m_readAheadAdvised,
                         desiredEnd - m_readAheadAdvised, POSIX_FADV_WILLNEED);
@@ -4699,12 +4717,12 @@ void GStreamerPlaybackBackend::stopReadAhead()
     m_readAheadAdvised = 0;
 }
 
-void GStreamerPlaybackBackend::warmFileHead(const QString &url) const
+void GStreamerPlaybackBackend::warmFileHead(const std::string &url) const
 {
     if (m_profile.readAheadMb <= 0) {
         return;
     }
-    const auto pathOpt = muzaiten::native::localPathFromFileUrlFlexible(url.toStdString());
+    const auto pathOpt = muzaiten::native::localPathFromFileUrlFlexible(url);
     if (!pathOpt) {
         return;
     }
@@ -4714,7 +4732,7 @@ void GStreamerPlaybackBackend::warmFileHead(const QString &url) const
         return;
     }
     // Page cache is per-inode, so the warmed pages persist after we drop the fd.
-    ::posix_fadvise(fd, 0, static_cast<qint64>(m_profile.readAheadMb) * kMiB,
+    ::posix_fadvise(fd, 0, static_cast<std::int64_t>(m_profile.readAheadMb) * kMiB,
                     POSIX_FADV_WILLNEED);
     ::close(fd);
 }

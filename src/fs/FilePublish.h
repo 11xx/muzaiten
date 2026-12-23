@@ -1,8 +1,5 @@
 #pragma once
 
-#include <QByteArray>
-#include <QString>
-
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -34,7 +31,6 @@ enum class Outcome {
 // A new file gets the same permissions as in the exclusive path: 0666 before
 // the umask.
 Outcome publish(std::string_view path, std::span<const std::uint8_t> bytes, bool replace);
-Outcome publish(const QString &path, const QByteArray &bytes, bool replace);
 
 // Test seams that production code never installs. The hook runs once the
 // complete content is written and before the destination is published. The

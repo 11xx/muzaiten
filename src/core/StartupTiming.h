@@ -1,8 +1,8 @@
 #pragma once
 
-#include <QtTypes>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <mutex>
 #include <unistd.h>
@@ -16,7 +16,7 @@ inline std::atomic<bool> enabled{false};
 inline std::mutex output;
 inline std::atomic<unsigned> completed{0};
 enum Milestone : unsigned { FrameLoop = 1, Input = 2, Frontend = 4 };
-using Observer = void (*)(const char *, qint64, bool);
+using Observer = void (*)(const char *, std::int64_t, bool);
 inline Observer observe = nullptr;
 inline bool recording()
 {

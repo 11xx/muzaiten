@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <fcntl.h>
 #include <map>
 #include <unistd.h>
@@ -15,9 +16,9 @@
 namespace StorePaths {
 namespace fs = std::filesystem;
 
-fs::path absolute(const QString &path)
+fs::path absolute(std::string_view path)
 {
-    const fs::path native(path.toStdString());
+    const fs::path native(path);
     if (native.is_absolute()) return native;
     std::error_code ec;
     return fs::current_path(ec) / native;
@@ -27,7 +28,7 @@ fs::path absolute(const QString &path)
 // the nearest existing ancestor, but even a dangling link must resolve, and
 // parent traversal after a missing component is refused so lexical folding
 // cannot bypass uncanonicalized symlinks.
-fs::path resolvedPath(const QString &path)
+fs::path resolvedPath(std::string_view path)
 {
     const auto input = absolute(path);
     auto resolved = input.root_path();
@@ -35,7 +36,7 @@ fs::path resolvedPath(const QString &path)
     for (const auto &part : input.relative_path()) {
         if (missing) {
             if (part == "..") {
-                throw Refusal(path, QStringLiteral("Cannot verify an isolated store path"));
+                throw Refusal(std::string(path), "Cannot verify an isolated store path");
             }
             resolved /= part;
             continue;
@@ -51,7 +52,7 @@ fs::path resolvedPath(const QString &path)
             resolved = fs::canonical(resolved, error);
         }
         if (error) {
-            throw Refusal(path, QStringLiteral("Cannot verify an isolated store path"));
+            throw Refusal(std::string(path), "Cannot verify an isolated store path");
         }
     }
     resolved = resolved.lexically_normal();
@@ -64,30 +65,30 @@ bool within(const fs::path &path, const fs::path &root)
     return std::ranges::starts_with(path, root);
 }
 
-Refusal::Refusal(QString location, QString message)
-    : std::runtime_error(message.toStdString()), path(std::move(location))
+Refusal::Refusal(std::string location, std::string message)
+    : std::runtime_error(std::move(message)), path(std::move(location))
 {
 }
 
 fs::path ordinaryDataRoot(const AppPaths::Profile &profile)
 {
     const auto ordinary = AppPaths::ordinaryProfile();
-    if (!profile.root.isEmpty() || profile.data != ordinary.data || profile.state != ordinary.state ||
+    if (!profile.root.empty() || profile.data != ordinary.data || profile.state != ordinary.state ||
         profile.cache != ordinary.cache || profile.config != ordinary.config)
-        throw Refusal(profile.data, QStringLiteral("Library adoption requires the configured installation paths"));
+        throw Refusal(profile.data, "Library adoption requires the configured installation paths");
 
     std::vector<fs::path> roots;
     for (const auto &name : {profile.data, profile.state, profile.cache, profile.config}) {
         const auto path = resolvedPath(name);
         if (!path.has_filename() || absolute(name) != path ||
             std::ranges::any_of(roots, [&](const auto &other) { return within(path, other) || within(other, path); }))
-            throw Refusal(name, QStringLiteral("Library adoption requires distinct, direct installation directories"));
+            throw Refusal(name, "Library adoption requires distinct, direct installation directories");
         struct stat info{};
         if (::lstat(path.c_str(), &info) == 0) {
             if (!S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & (S_IWGRP | S_IWOTH)))
-                throw Refusal(name, QStringLiteral("The installation directory must be owned by the current user"));
+                throw Refusal(name, "The installation directory must be owned by the current user");
         } else if (errno != ENOENT) {
-            throw Refusal(name, QStringLiteral("Cannot inspect the installation directory"));
+            throw Refusal(name, "Cannot inspect the installation directory");
         }
         roots.push_back(path);
     }
@@ -96,8 +97,8 @@ fs::path ordinaryDataRoot(const AppPaths::Profile &profile)
 
 fs::path isolatedRoot(const AppPaths::Profile &profile)
 {
-    if (profile.root.isEmpty()) {
-        throw Refusal({}, QStringLiteral("A non-legacy store generation requires an explicit isolated state root"));
+    if (profile.root.empty()) {
+        throw Refusal({}, "A non-legacy store generation requires an explicit isolated state root");
     }
     const auto root = resolvedPath(profile.root);
     const auto xdg = AppPaths::xdgProfile();
@@ -106,27 +107,27 @@ fs::path isolatedRoot(const AppPaths::Profile &profile)
                              ordinary.data, ordinary.state, ordinary.cache}) {
         const auto target = resolvedPath(path);
         if (within(root, target) || within(target, root)) {
-            throw Refusal(profile.root, QStringLiteral("The isolated state root overlaps the ordinary profile"));
+            throw Refusal(profile.root, "The isolated state root overlaps the ordinary profile");
         }
     }
     return root;
 }
 
-fs::path contained(const QString &path, const fs::path &root)
+fs::path contained(std::string_view path, const fs::path &root)
 {
     const auto target = resolvedPath(path);
     if (!within(target, root))
-        throw Refusal(path, QStringLiteral("Store path escapes the isolated state root"));
+        throw Refusal(std::string(path), "Store path escapes the isolated state root");
     return target;
 }
 
 namespace {
 
-fs::path checkDatabaseFile(const QString &path, const fs::path &root, bool noAliases)
+fs::path checkDatabaseFile(std::string_view path, const fs::path &root, bool noAliases)
 {
     const auto target = contained(path, root);
     if (noAliases && absolute(path) != target)
-        throw Refusal(path, QStringLiteral("Store path uses an alias"));
+        throw Refusal(std::string(path), "Store path uses an alias");
     std::error_code error;
     const auto status = fs::status(target, error);
     if (error == std::errc::no_such_file_or_directory) return target;
@@ -135,7 +136,7 @@ fs::path checkDatabaseFile(const QString &path, const fs::path &root, bool noAli
         if (!error && links == 1) return target;
         if (noAliases && error == std::errc::no_such_file_or_directory) return target;
     }
-    throw Refusal(path, QStringLiteral("Cannot verify an isolated store file"));
+    throw Refusal(std::string(path), "Cannot verify an isolated store file");
 }
 
 }
@@ -143,14 +144,14 @@ fs::path checkDatabaseFile(const QString &path, const fs::path &root, bool noAli
 std::optional<struct stat> privateFile(const fs::path &path)
 {
     struct stat info {};
-    const auto name = QString::fromStdString(path.string());
+    const std::string name = path.string();
     if (::lstat(path.c_str(), &info) != 0) {
         if (errno == ENOENT) return std::nullopt;
-        throw Refusal(name, QStringLiteral("Cannot verify domain store file"));
+        throw Refusal(name, "Cannot verify domain store file");
     }
     if (!S_ISREG(info.st_mode) || info.st_uid != geteuid()
         || (info.st_mode & (S_IWGRP | S_IWOTH)) || info.st_nlink != 1)
-        throw Refusal(name, QStringLiteral("Unsafe domain store file"));
+        throw Refusal(name, "Unsafe domain store file");
     return info;
 }
 
@@ -211,15 +212,15 @@ bool copyStoreFileToScratch(const fs::path &source, const struct stat &expectedS
     return ::pread(src, &extra, 1, static_cast<off_t>(copied)) == 0;
 }
 
-void checkDatabase(const QString &db, const fs::path &root, bool noAliases)
+void checkDatabase(std::string_view db, const fs::path &root, bool noAliases)
 {
     const auto target = checkDatabaseFile(db, root, noAliases);
-    const QString canonical = QString::fromStdString(target.string());
+    const std::string canonical = target.string();
     const bool aliased = absolute(db) != target;
+    const std::string dbStr(db);
     for (const auto *suffix : {"-wal", "-shm", "-journal", ".lock"}) {
-        const auto extension = QString::fromLatin1(suffix);
-        checkDatabaseFile(db + extension, root, noAliases);
-        if (aliased) checkDatabaseFile(canonical + extension, root, noAliases);
+        checkDatabaseFile(dbStr + suffix, root, noAliases);
+        if (aliased) checkDatabaseFile(canonical + suffix, root, noAliases);
     }
 }
 

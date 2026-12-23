@@ -60,17 +60,34 @@ std::string_view owner(const Value &ext, std::string_view kind)
     return id;
 }
 
-QByteArray digest(const Value &map, std::string_view key)
+std::optional<Bytes> decodeLowerHex32(std::string_view encoded)
 {
-    const auto encoded = QByteArray::fromStdString(std::string(requiredText(map, key)));
-    const auto raw = QByteArray::fromHex(encoded);
-    if (raw.size() != 32 || raw.toHex() != encoded) fail(CoreErrorCode::Rejected, "Invalid recovery source digest");
+    if (encoded.size() != 64) return std::nullopt;
+    Bytes raw(32);
+    auto nibble = [](char c) noexcept -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < 32; ++i) {
+        const int hi = nibble(encoded[i * 2]);
+        const int lo = nibble(encoded[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return std::nullopt;
+        raw[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    }
     return raw;
 }
 
-ByteView view(const QByteArray &raw)
+Bytes digest(const Value &map, std::string_view key)
 {
-    return {reinterpret_cast<const std::uint8_t *>(raw.constData()), std::size_t(raw.size())};
+    const auto raw = decodeLowerHex32(requiredText(map, key));
+    if (!raw) fail(CoreErrorCode::Rejected, "Invalid recovery source digest");
+    return *raw;
+}
+
+ByteView view(const Bytes &raw)
+{
+    return {raw.data(), raw.size()};
 }
 
 Carrier carrier(std::string_view name)
@@ -3513,10 +3530,10 @@ void validateRestoredPassageClosure(const Database &db, const std::function<void
             checkStop();
             if (!validLowerHexDigest(sec.digestHex))
                 fail(CoreErrorCode::RecoveryRequired, "Invalid prior historical section digest");
-            const auto rawDigest = QByteArray::fromHex(QByteArray::fromStdString(sec.digestHex));
-            if (rawDigest.size() != 32)
+            const auto rawDigest = decodeLowerHex32(sec.digestHex);
+            if (!rawDigest)
                 fail(CoreErrorCode::RecoveryRequired, "Invalid prior historical section digest");
-            const auto digView = view(rawDigest);
+            const auto digView = view(*rawDigest);
             Query heldPl(db, R"(SELECT p.kind FROM playlist p JOIN identity i ON i.rid=p.playlist_rid
                 WHERE i.public_id=?1)", sec.playlistId);
             if (!heldPl.next()) continue;

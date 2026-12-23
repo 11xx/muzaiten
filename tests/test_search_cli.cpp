@@ -17,7 +17,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -353,7 +353,7 @@ private slots:
 
     void buildsReusesAndRefreshes()
     {
-        const QString dbPath = StoreGeneration::select().library().path();
+        const QString dbPath = QString::fromStdString(StoreGeneration::select().library().path());
         {
             Database db(QStringLiteral("cli-setup-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
             QVERIFY2(db.open(dbPath), qPrintable(db.lastError()));
@@ -623,7 +623,7 @@ private slots:
 
     void streamRecordsRebuildsStaleCacheWithoutDuplicateRows()
     {
-        const QString dbPath = StoreGeneration::select().library().path();
+        const QString dbPath = QString::fromStdString(StoreGeneration::select().library().path());
         {
             Database db(QStringLiteral("cli-stream-stale-%1")
                 .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
@@ -663,7 +663,7 @@ private slots:
 
     void semanticSearchRanksInjectedQueryVector()
     {
-        const QString dbPath = StoreGeneration::select().library().path();
+        const QString dbPath = QString::fromStdString(StoreGeneration::select().library().path());
         Track warm = makeTrack(m_temp.path(), QStringLiteral("10.flac"), QStringLiteral("Warm Piano"), 70);
         warm.artistName = QStringLiteral("Alpha");
         warm.albumArtistName = QStringLiteral("Alpha");

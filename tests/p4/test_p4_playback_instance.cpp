@@ -315,8 +315,8 @@ private slots:
 
         // Track A becomes audible (P1).
         player().playAt(0);
-        const QString p1 = player().playInstanceId();
-        QVERIFY(p1.startsWith(QStringLiteral("play_instance_")));
+        const PlayInstanceId p1 = player().playInstanceId();
+        QVERIFY(QString::fromStdString(p1).startsWith(QStringLiteral("play_instance_")));
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Pending);
         QCOMPARE(player().timebaseSnapshot().rate, 0.0);
         m_backend->emitFirstAudio();
@@ -343,8 +343,8 @@ private slots:
         QVERIFY(resolver.admissionRequests.isEmpty());
         QVERIFY(!player().sessionTracker()->isAdmitting());
 
-        const QString p2 = player().playInstanceId();
-        QVERIFY(!p2.isEmpty());
+        const PlayInstanceId p2 = player().playInstanceId();
+        QVERIFY(!p2.empty());
         QVERIFY(p2 != p1);
         QCOMPARE(adm.playInstanceId, p2);
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Pending);
@@ -373,14 +373,14 @@ private slots:
         // Delayed track-targeted commands naming P1 are refused while B is Pending.
         CoreCommand stalePause;
         stalePause.kind = CoreCommand::Kind::Pause;
-        stalePause.expectedPlayInstanceId = p1;
+        stalePause.expectedPlayInstanceId = QString::fromStdString(p1);
         const auto stalePauseReply = submitAndAwait(*m_client, stalePause);
         QCOMPARE(stalePauseReply.status, Async::Status::Failed);
         QCOMPARE(stalePauseReply.error.code, QStringLiteral("stale-play-instance"));
 
         CoreCommand staleNext;
         staleNext.kind = CoreCommand::Kind::Next;
-        staleNext.expectedPlayInstanceId = p1;
+        staleNext.expectedPlayInstanceId = QString::fromStdString(p1);
         const auto staleNextReply = submitAndAwait(*m_client, staleNext);
         QCOMPARE(staleNextReply.status, Async::Status::Failed);
         QCOMPARE(staleNextReply.error.code, QStringLiteral("stale-play-instance"));
@@ -389,7 +389,7 @@ private slots:
         // Track-targeted pause naming P2 targets Pending B cleanly.
         CoreCommand pauseP2;
         pauseP2.kind = CoreCommand::Kind::Pause;
-        pauseP2.expectedPlayInstanceId = p2;
+        pauseP2.expectedPlayInstanceId = QString::fromStdString(p2);
         QCOMPARE(submitAndAwait(*m_client, pauseP2).status, Async::Status::Ok);
         // Clear pending pause back to play via global transport so B finishes audible.
         CoreCommand globalPlay;
@@ -411,7 +411,7 @@ private slots:
         // Complete admitPlayback -> durable reporting session ID is separate from P2; still Pending until firstAudio.
         QVERIFY(resolver.completeAdmission(0, true));
         QVERIFY(!player().currentPlaybackSessionId().isEmpty());
-        QVERIFY(player().currentPlaybackSessionId() != p2);
+        QVERIFY(player().currentPlaybackSessionId() != QString::fromStdString(p2));
         QCOMPARE(player().playInstanceId(), p2);
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Pending);
 
@@ -442,8 +442,8 @@ private slots:
         QCOMPARE(resolver.resolveRequests.size(), 1);
         QVERIFY(resolver.completeResolve(resolver.resolveRequests.last().id, std::nullopt, m_clock.nowMs() + 300000));
 
-        const QString p1 = player().playInstanceId();
-        QVERIFY(!p1.isEmpty());
+        const PlayInstanceId p1 = player().playInstanceId();
+        QVERIFY(!p1.empty());
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Audible);
         m_backend->setPosition(30000);
         const QString initialLease = player().activeSource().lease.leaseId;
@@ -528,22 +528,22 @@ private slots:
         player().resetQueue({a}, 0, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
 
         player().playAt(0);
-        const QString p1 = player().playInstanceId();
-        QVERIFY(!p1.isEmpty());
+        const PlayInstanceId p1 = player().playInstanceId();
+        QVERIFY(!p1.empty());
         QCOMPARE(player().playInstanceOccurrenceId(), QStringLiteral("occ-replay-a"));
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Audible);
 
         // Explicit replay of same occurrence mints P2 != P1 with identical occurrence_id.
         player().playAt(0);
-        const QString p2 = player().playInstanceId();
-        QVERIFY(!p2.isEmpty());
+        const PlayInstanceId p2 = player().playInstanceId();
+        QVERIFY(!p2.empty());
         QVERIFY(p2 != p1);
         QCOMPARE(player().playInstanceOccurrenceId(), QStringLiteral("occ-replay-a"));
 
         // Stale command referencing P1 is refused cleanly.
         CoreCommand staleP1;
         staleP1.kind = CoreCommand::Kind::Pause;
-        staleP1.expectedPlayInstanceId = p1;
+        staleP1.expectedPlayInstanceId = QString::fromStdString(p1);
         const auto r1 = submitAndAwait(*m_client, staleP1);
         QCOMPARE(r1.status, Async::Status::Failed);
         QCOMPARE(r1.error.code, QStringLiteral("stale-play-instance"));
@@ -551,8 +551,8 @@ private slots:
         // RepeatMode::One wrap mints P3 != P2 with identical occurrence_id.
         player().setRepeatMode(RepeatMode::One);
         m_backend->triggerFinished();
-        const QString p3 = player().playInstanceId();
-        QVERIFY(!p3.isEmpty());
+        const PlayInstanceId p3 = player().playInstanceId();
+        QVERIFY(!p3.empty());
         QVERIFY(p3 != p2);
         QVERIFY(p3 != p1);
         QCOMPARE(player().playInstanceOccurrenceId(), QStringLiteral("occ-replay-a"));
@@ -562,7 +562,7 @@ private slots:
         CoreCommand staleP2;
         staleP2.kind = CoreCommand::Kind::Seek;
         staleP2.number = 5000;
-        staleP2.expectedPlayInstanceId = p2;
+        staleP2.expectedPlayInstanceId = QString::fromStdString(p2);
         const auto r2 = submitAndAwait(*m_client, staleP2);
         QCOMPARE(r2.status, Async::Status::Failed);
         QCOMPARE(r2.error.code, QStringLiteral("stale-play-instance"));
@@ -570,7 +570,7 @@ private slots:
         CoreCommand validP3;
         validP3.kind = CoreCommand::Kind::Seek;
         validP3.number = 5000;
-        validP3.expectedPlayInstanceId = p3;
+        validP3.expectedPlayInstanceId = QString::fromStdString(p3);
         const auto r3 = submitAndAwait(*m_client, validP3);
         QCOMPARE(r3.status, Async::Status::Ok);
         QCOMPARE(m_backend->position(), qint64{5000});
@@ -603,11 +603,11 @@ private slots:
         player().playAt(0);
         QCOMPARE(resolver.resolveRequests.size(), 1);
         QVERIFY(resolver.completeResolve(resolver.resolveRequests.last().id, std::nullopt, m_clock.nowMs() + 300000));
-        const QString p1 = player().playInstanceId();
+        const PlayInstanceId p1 = player().playInstanceId();
         const QString sessionA = player().currentPlaybackSessionId();
-        QVERIFY(!p1.isEmpty());
+        QVERIFY(!p1.empty());
         QVERIFY(!sessionA.isEmpty());
-        QVERIFY(p1 != sessionA);
+        QVERIFY(QString::fromStdString(p1) != sessionA);
         const quint64 mintCountAfterA = player().playInstanceMintCount();
 
         // Complete PrepareNext resolve for B.
@@ -663,14 +663,14 @@ private slots:
         sessionEvents.clear();
         m_backend->triggerPreparedTrackStarted();
 
-        const QString p4 = player().playInstanceId();
-        QVERIFY(!p4.isEmpty());
+        const PlayInstanceId p4 = player().playInstanceId();
+        QVERIFY(!p4.empty());
         QVERIFY(p4 != p1);
         QCOMPARE(player().playInstanceMintCount(), mintCountAfterA + 1);
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Audible);
         QCOMPARE(player().playInstanceOccurrenceId(), QStringLiteral("occ-gap-c"));
         QCOMPARE(player().currentPlaybackSessionId(), prospectiveSessionC);
-        QVERIFY(p4 != prospectiveSessionC);
+        QVERIFY(QString::fromStdString(p4) != prospectiveSessionC);
 
         // PlaybackSessionTracker emitted separate Ended(Natural) for A and Started(gapless_from=sessionA) for C.
         const bool endedANatural = std::ranges::any_of(sessionEvents, [&](const PlaybackSessionEvent &ev) {
@@ -712,7 +712,7 @@ private slots:
         m_backend->setPosition(195000);
         QVERIFY(player().hasArmedServiceHandoff());
 
-        const QString p1 = player().playInstanceId();
+        const PlayInstanceId p1 = player().playInstanceId();
         const QString leaseB = player().preparedSource().lease.leaseId;
         const int resolvesBefore = resolver.resolveRequests.size();
         const Async::Revision qRev = player().queueRevision();
@@ -740,9 +740,9 @@ private slots:
         player().resetQueue({a, b, c}, 0, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
 
         player().playAt(0);
-        const QString p1 = player().playInstanceId();
+        const PlayInstanceId p1 = player().playInstanceId();
         player().playAt(1);
-        const QString p2 = player().playInstanceId();
+        const PlayInstanceId p2 = player().playInstanceId();
         QVERIFY(p1 != p2);
         QVERIFY(drain(*m_client));
         m_backend->resetCallCounters();
@@ -750,14 +750,14 @@ private slots:
         // Stale pause, next, and seek targeting P1 all refuse cleanly with zero backend side effects.
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Pause};
-            cmd.expectedPlayInstanceId = p1;
+            cmd.expectedPlayInstanceId = QString::fromStdString(p1);
             const auto r = submitAndAwait(*m_client, cmd);
             QCOMPARE(r.status, Async::Status::Failed);
             QCOMPARE(r.error.code, QStringLiteral("stale-play-instance"));
         }
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Next};
-            cmd.expectedPlayInstanceId = p1;
+            cmd.expectedPlayInstanceId = QString::fromStdString(p1);
             const auto r = submitAndAwait(*m_client, cmd);
             QCOMPARE(r.status, Async::Status::Failed);
             QCOMPARE(r.error.code, QStringLiteral("stale-play-instance"));
@@ -765,7 +765,7 @@ private slots:
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Seek};
             cmd.number = 12000;
-            cmd.expectedPlayInstanceId = p1;
+            cmd.expectedPlayInstanceId = QString::fromStdString(p1);
             const auto r = submitAndAwait(*m_client, cmd);
             QCOMPARE(r.status, Async::Status::Failed);
             QCOMPARE(r.error.code, QStringLiteral("stale-play-instance"));
@@ -779,13 +779,13 @@ private slots:
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Seek};
             cmd.number = 12000;
-            cmd.expectedPlayInstanceId = p2;
+            cmd.expectedPlayInstanceId = QString::fromStdString(p2);
             QCOMPARE(submitAndAwait(*m_client, cmd).status, Async::Status::Ok);
             QCOMPARE(m_backend->position(), qint64{12000});
         }
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Pause};
-            cmd.expectedPlayInstanceId = p2;
+            cmd.expectedPlayInstanceId = QString::fromStdString(p2);
             QCOMPARE(submitAndAwait(*m_client, cmd).status, Async::Status::Ok);
             QCOMPARE(player().playInstanceState(), PlayInstanceState::Paused);
         }
@@ -806,13 +806,13 @@ private slots:
         }
 
         // After stop(), ended play_instance is no longer addressable by track-targeted commands.
-        const QString p3 = player().playInstanceId();
+        const PlayInstanceId p3 = player().playInstanceId();
         player().stop();
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Ended);
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Seek};
             cmd.number = 3000;
-            cmd.expectedPlayInstanceId = p3;
+            cmd.expectedPlayInstanceId = QString::fromStdString(p3);
             const auto r = submitAndAwait(*m_client, cmd);
             QCOMPARE(r.status, Async::Status::Failed);
             QCOMPARE(r.error.code, QStringLiteral("stale-play-instance"));
@@ -833,7 +833,7 @@ private slots:
         player().resetQueue({svc}, 0, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
         player().playAt(0);
 
-        const QString p1 = player().playInstanceId();
+        const PlayInstanceId p1 = player().playInstanceId();
         m_backend->setPosition(22500);
         QCOMPARE(player().timebaseSnapshot().playInstanceId, p1);
         QCOMPARE(player().timebaseSnapshot().occurrenceId, QStringLiteral("occ-stall"));
@@ -949,7 +949,7 @@ private slots:
         QVERIFY(admB.admitted());
         QCOMPARE(admB.commandId, quint64{101});
         QCOMPARE(admB.atEpoch, epochBefore);
-        QVERIFY(!admB.playInstanceId.isEmpty());
+        QVERIFY(!admB.playInstanceId.empty());
         QCOMPARE(resolver.resolveRequests.size(), 1);
         QVERIFY(!resolver.resolveRequests.first().completed);
 
@@ -1036,9 +1036,9 @@ private slots:
 
         output().setFrontendAvailable(true);
         PlaybackProfile prof;
-        prof.mode = QStringLiteral("shared");
-        prof.deviceId = QStringLiteral("alsa_card.dsd");
-        prof.device = QStringLiteral("hw:3");
+        prof.mode = "shared";
+        prof.deviceId = "alsa_card.dsd";
+        prof.device = "hw:3";
         prof.allowResample = false;
         output().initializeProfile(prof);
 
@@ -1103,9 +1103,9 @@ private slots:
 
         output().setFrontendAvailable(true);
         PlaybackProfile prof;
-        prof.mode = QStringLiteral("shared");
-        prof.deviceId = QStringLiteral("alsa_card.dsd");
-        prof.device = QStringLiteral("hw:3");
+        prof.mode = "shared";
+        prof.deviceId = "alsa_card.dsd";
+        prof.device = "hw:3";
         prof.allowResample = false;
         output().initializeProfile(prof);
 
@@ -1185,9 +1185,9 @@ private slots:
         headlessOutput.setTakeoverSettleDelayMs(0);
 
         PlaybackProfile prof;
-        prof.mode = QStringLiteral("shared");
-        prof.deviceId = QStringLiteral("alsa_card.dsd");
-        prof.device = QStringLiteral("hw:3");
+        prof.mode = "shared";
+        prof.deviceId = "alsa_card.dsd";
+        prof.device = "hw:3";
         prof.allowResample = false;
         headlessOutput.initializeProfile(prof);
 

@@ -3,6 +3,8 @@
 #include "domain/CheckpointRestore.h"
 #include "domain/CoreSql.h"
 
+#include <string>
+
 namespace muzaiten::domain::detail {
 
 class PortableStage;
@@ -10,7 +12,7 @@ class PortableStage;
 inline constexpr auto checkpointGenreSettingsKind = "org.muzaiten.recovery-genre-settings/1";
 
 std::optional<GenreSettings> readGenreSettings(const Database &db);
-QString editGenreSettings(const Database &db, const GenreSettingsEdit &edit);
+std::string editGenreSettings(const Database &db, const GenreSettingsEdit &edit);
 void boundGenreSettingsEdit(const GenreSettingsEdit &edit);
 std::optional<musicdata::Value> checkpointGenreSettings(const Database &db);
 GenreSettings decodeCheckpointGenreSettings(const musicdata::Value &ext);

@@ -46,8 +46,8 @@ CoreResult<Work> readWork(const CorePath &path, std::int64_t intent, std::string
     if (!placement) return std::unexpected(placement.error());
     std::string rootPath = *placement ? std::move((*placement)->first) : std::string{};
     const auto &bytes = (*capture)->archive;
-    auto archive = MetadataBlob::decodeChecked(QByteArray::fromRawData(reinterpret_cast<const char *>(bytes.data()),
-        static_cast<qsizetype>(bytes.size())), (*capture)->archiveSize, 256 * 1024);
+    auto archive = MetadataBlob::decodeChecked(std::span<const std::uint8_t>(bytes.data(), bytes.size()),
+        (*capture)->archiveSize, 256 * 1024);
     if (!archive)
         return std::unexpected(CoreError{CoreErrorCode::Storage, "Invalid rating claim archive"});
     return Work{std::move(*claim), std::move(*archive), std::move(rootPath)};

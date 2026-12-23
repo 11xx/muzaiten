@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QString>
+#include <string>
 
 class Rating final {
 public:
@@ -16,7 +16,7 @@ public:
     static constexpr int unset = -1;
 
     static int normalized0To100(int value);
-    static QString displayText(int value0To100);
+    static std::string displayText(int value0To100);
     static bool isValidStoredValue(int value);
 };
 

@@ -132,7 +132,8 @@ int runHistoryFixture(const GenerationId &generation, int argc, char **argv)
 {
     const std::string_view operation(argv[3]);
     const auto profile = AppPaths::resolveProfile();
-    const auto path = take(HistoryPath::checked(profile, generation, qEnvironmentVariable("I55_EXPLICIT")));
+    const char *explicitEnv = std::getenv("I55_EXPLICIT");
+    const auto path = take(HistoryPath::checked(profile, generation, explicitEnv ? std::string_view(explicitEnv) : std::string_view{}));
     const bool writer = operation == "history-writer" || operation == "history-local-pin" || operation.starts_with("history-append")
         || operation.starts_with("history-put");
     const auto mode = operation == "history-init" ? HistoryOpen::InitializePair

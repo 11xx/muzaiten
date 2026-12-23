@@ -11,47 +11,49 @@ void ContractFakeBackend::setProfile(const PlaybackProfile &profile)
     lastProfile = profile;
 }
 
-void ContractFakeBackend::setTimingAttempt(quint64 attempt)
+void ContractFakeBackend::setTimingAttempt(std::uint64_t attempt)
 {
     m_timingAttempt = attempt;
 }
 
-void ContractFakeBackend::play(const QString &url)
+void ContractFakeBackend::play(const std::string &url)
 {
     noteTransportRequest();
     ++playCalls;
-    m_source = url;
+    const QString qUrl = QString::fromStdString(url);
+    m_source = qUrl;
     m_state = State::Playing;
-    playedUrls.push_back(url);
-    emit stateChanged(m_state);
+    playedUrls.push_back(qUrl);
+    stateChanged(m_state);
     if (autoEmitFirstAudio) {
         emitFirstAudio();
     }
 }
 
-void ContractFakeBackend::loadPaused(const QString &url)
+void ContractFakeBackend::loadPaused(const std::string &url)
 {
     noteTransportRequest();
     ++loadPausedCalls;
-    m_source = url;
+    const QString qUrl = QString::fromStdString(url);
+    m_source = qUrl;
     m_state = loadPausedLeavesStopped ? State::Stopped : State::Paused;
     m_positionMs = 0;
-    loadedPausedUrls.push_back(url);
-    emit stateChanged(m_state);
+    loadedPausedUrls.push_back(qUrl);
+    stateChanged(m_state);
 }
 
-void ContractFakeBackend::prepareNext(const QString &url)
+void ContractFakeBackend::prepareNext(const std::string &url)
 {
     ++prepareNextCalls;
-    preparedUrls.push_back(url);
+    preparedUrls.push_back(QString::fromStdString(url));
 }
 
-void ContractFakeBackend::setSourceIdentity(const QString &stableMediaUri, const QString &resolvedUrl)
+void ContractFakeBackend::setSourceIdentity(const std::string &stableMediaUri, const std::string &resolvedUrl)
 {
-    sourceIdentities.push_back({stableMediaUri, resolvedUrl});
+    sourceIdentities.push_back({QString::fromStdString(stableMediaUri), QString::fromStdString(resolvedUrl)});
 }
 
-void ContractFakeBackend::setServiceStreamInfo(const QString &resolvedUrl, const ServiceStreamInfo &info)
+void ContractFakeBackend::setServiceStreamInfo(const std::string &resolvedUrl, const ServiceStreamInfo &info)
 {
     Q_UNUSED(resolvedUrl);
     if (info.readFinished) {
@@ -64,7 +66,7 @@ bool ContractFakeBackend::canArmServiceHandoff() const
     return allowServiceHandoff;
 }
 
-bool ContractFakeBackend::armServiceHandoff(quint64 generation, quint64 attempt)
+bool ContractFakeBackend::armServiceHandoff(std::uint64_t generation, std::uint64_t attempt)
 {
     ++armHandoffCalls;
     if (!allowServiceHandoff) {
@@ -84,25 +86,25 @@ void ContractFakeBackend::withdrawServiceHandoff()
     armedHandoffAttempt = 0;
 }
 
-void ContractFakeBackend::prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool preload)
+void ContractFakeBackend::prepareServiceOpening(const std::string &url, const ServiceStreamInfo &info, bool preload)
 {
     Q_UNUSED(preload);
     if (simulateOpenings) {
-        preparedOpeningUrl = url;
-        preparedOpeningKey = info.openingKey;
+        preparedOpeningUrl = QString::fromStdString(url);
+        preparedOpeningKey = QString::fromStdString(info.openingKey);
     }
     if (info.readFinished) {
         info.readFinished();
     }
-    if (simulateOpenings && !info.openingKey.isEmpty()) {
-        emit serviceOpeningReady(info.openingKey);
+    if (simulateOpenings && !info.openingKey.empty()) {
+        serviceOpeningReady(info.openingKey);
     }
 }
 
-bool ContractFakeBackend::preparedServiceOpeningUsable(const QString &url, const QString &openingKey) const
+bool ContractFakeBackend::preparedServiceOpeningUsable(const std::string &url, const std::string &openingKey) const
 {
-    return simulateOpenings && url == preparedOpeningUrl
-        && (openingKey.isEmpty() || openingKey == preparedOpeningKey);
+    return simulateOpenings && QString::fromStdString(url) == preparedOpeningUrl
+        && (openingKey.empty() || QString::fromStdString(openingKey) == preparedOpeningKey);
 }
 
 void ContractFakeBackend::discardPreparedServiceOpening()
@@ -111,7 +113,7 @@ void ContractFakeBackend::discardPreparedServiceOpening()
     preparedOpeningKey.clear();
 }
 
-void ContractFakeBackend::fetchSpeculativeOpening(const QString &, const ServiceStreamInfo &info, SpeculativeDone done)
+void ContractFakeBackend::fetchSpeculativeOpening(const std::string &, const ServiceStreamInfo &info, SpeculativeDone done)
 {
     if (info.readFinished) {
         info.readFinished();
@@ -121,10 +123,12 @@ void ContractFakeBackend::fetchSpeculativeOpening(const QString &, const Service
     }
 }
 
-void ContractFakeBackend::purgeServiceOpenings(const QString &extensionId, const QString &connectionId,
-                                               const QString &leaseId)
+void ContractFakeBackend::purgeServiceOpenings(const std::string &extensionId, const std::string &connectionId,
+                                               const std::string &leaseId)
 {
-    purgedOpenings.push_back({extensionId, connectionId, leaseId});
+    purgedOpenings.push_back({QString::fromStdString(extensionId),
+                              QString::fromStdString(connectionId),
+                              QString::fromStdString(leaseId)});
     discardPreparedServiceOpening();
 }
 
@@ -161,14 +165,14 @@ void ContractFakeBackend::stop()
     emit stateChanged(m_state);
 }
 
-void ContractFakeBackend::seek(qint64 positionMs)
+void ContractFakeBackend::seek(std::int64_t positionMs)
 {
     noteTransportRequest();
     ++seekCalls;
     lastSeekMs = positionMs;
     m_positionMs = positionMs;
     seekPositions.push_back(positionMs);
-    emit positionChanged(m_positionMs);
+    positionChanged(m_positionMs);
 }
 
 void ContractFakeBackend::setVolume(double volume0To1)
@@ -176,10 +180,10 @@ void ContractFakeBackend::setVolume(double volume0To1)
     lastVolume = volume0To1;
 }
 
-void ContractFakeBackend::setOutputMode(OutputMode mode, const QString &dsdDevice)
+void ContractFakeBackend::setOutputMode(OutputMode mode, const std::string &dsdDevice)
 {
     outputModes.push_back(mode);
-    outputDevices.push_back(dsdDevice);
+    outputDevices.push_back(QString::fromStdString(dsdDevice));
 }
 
 bool ContractFakeBackend::sourceStartPending() const

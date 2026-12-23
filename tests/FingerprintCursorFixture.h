@@ -1,6 +1,6 @@
 #pragma once
 
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "native/SqliteDb.h"
 
 #include <QStringList>

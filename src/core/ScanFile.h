@@ -44,3 +44,5 @@ struct ScanFileChange {
 
 using ScanFileChanges = std::vector<ScanFileChange>;
 inline constexpr std::size_t maxScanFileChanges = 256;
+
+enum class ScanRootAvailability { Unobserved, Available, Unavailable };

@@ -127,14 +127,14 @@ bool writeLargeFlacOver32MiB(const QString &dstPath, const QString &title, const
 
 bool initializePair(const AppPaths::Profile &profile, const domain::GenerationId &generation)
 {
-    QDir().mkpath(profile.data);
-    QDir().mkpath(profile.state);
-    QDir().mkpath(profile.cache);
-    QDir().mkpath(profile.config);
-    ::chmod(QFile::encodeName(profile.data).constData(), 0700);
-    ::chmod(QFile::encodeName(profile.state).constData(), 0700);
-    ::chmod(QFile::encodeName(profile.cache).constData(), 0700);
-    ::chmod(QFile::encodeName(profile.config).constData(), 0700);
+    QDir().mkpath(QString::fromStdString(profile.data));
+    QDir().mkpath(QString::fromStdString(profile.state));
+    QDir().mkpath(QString::fromStdString(profile.cache));
+    QDir().mkpath(QString::fromStdString(profile.config));
+    ::chmod(profile.data.c_str(), 0700);
+    ::chmod(profile.state.c_str(), 0700);
+    ::chmod(profile.cache.c_str(), 0700);
+    ::chmod(profile.config.c_str(), 0700);
     const auto path = domain::HistoryPath::checked(profile, generation);
     if (!path) return false;
     std::optional<domain::CoreResult<void>> ready;
@@ -147,7 +147,7 @@ bool initializePair(const AppPaths::Profile &profile, const domain::GenerationId
 
 QString coreDbFile(const AppPaths::Profile &profile, const domain::GenerationId &generation)
 {
-    return profile.data + u"/generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s;
+    return QString::fromStdString(profile.data) + u"/generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s;
 }
 
 ScanRoot makeScanRoot(const QString &path)

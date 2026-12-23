@@ -371,7 +371,10 @@ QStringList legacyGroupLabelsForTrack(LibraryReader::Stores &stores, const Track
     if (mode == BrowseGroupMode::Genre) {
         QStringList raw = stores.library.genresForTrack(t.path);
         if (raw.isEmpty()) {
-            raw = stores.library.fullMetadata(t.path).tags.value(QStringLiteral("GENRE"));
+            const auto meta = stores.library.fullMetadata(t.path);
+            if (const auto it = meta.tags.find("GENRE"); it != meta.tags.end()) {
+                for (const auto &v : it->second) raw.push_back(QString::fromStdString(v));
+            }
         }
         QStringList out;
         QSet<QString> seen;
@@ -389,12 +392,14 @@ QStringList legacyGroupLabelsForTrack(LibraryReader::Stores &stores, const Track
         const auto meta = stores.library.fullMetadata(t.path);
         QStringList out;
         QSet<QString> seen;
-        for (const QString &c : meta.tags.value(QStringLiteral("COMPOSER"))) {
-            const QString trimmed = c.trimmed();
-            const QString folded = trimmed.toLower();
-            if (folded.isEmpty() || seen.contains(folded)) continue;
-            seen.insert(folded);
-            out.push_back(trimmed);
+        if (const auto it = meta.tags.find("COMPOSER"); it != meta.tags.end()) {
+            for (const auto &cRaw : it->second) {
+                const QString trimmed = QString::fromStdString(cRaw).trimmed();
+                const QString folded = trimmed.toLower();
+                if (folded.isEmpty() || seen.contains(folded)) continue;
+                seen.insert(folded);
+                out.push_back(trimmed);
+            }
         }
         if (out.isEmpty()) out.push_back(QStringLiteral("Unknown composer"));
         return out;
@@ -450,7 +455,7 @@ RuntimeIpcV2::RuntimeIpcV2(AppCore &core)
     m_artworkObservationFlushTimer.onTimeout([this, alive]() {
         if (alive.alive()) flushSignedArtworkObservationsNow();
     });
-    m_telemetry.configureFromEnvironment(AppPaths::stateDir(m_core.m_stores.profile(), false));
+    m_telemetry.configureFromEnvironment(QString::fromStdString(AppPaths::stateDir(m_core.m_stores.profile(), false)));
 }
 
 RuntimeIpcV2::~RuntimeIpcV2()
@@ -856,7 +861,7 @@ void RuntimeIpcV2::addQueueTrackIndicators(Json &json, const Track &track, int r
             const QString message = !wait.isEmpty() ? wait
                 : !route.message.isEmpty() ? route.message : QStringLiteral("Playback route unavailable");
             issue = Json{{"kind", jsonqt::jstr(kind)},
-                         {"message", jsonqt::jstr(muzaiten::SecretRedactor::global().redactString(message))}};
+                         {"message", muzaiten::SecretRedactor::global().redactString(message.toStdString())}};
         }
     }
     json["route_issue"] = std::move(issue);
@@ -865,9 +870,9 @@ void RuntimeIpcV2::addQueueTrackIndicators(Json &json, const Track &track, int r
 bool RuntimeIpcV2::pathOverlapsProfile(const QString &candidatePath, const AppPaths::Profile &profile)
 {
     try {
-        const auto resolved = StorePaths::resolvedPath(candidatePath);
+        const auto resolved = StorePaths::resolvedPath(candidatePath.toStdString());
         for (const auto &path : {profile.root, profile.data, profile.state, profile.cache, profile.config}) {
-            if (path.isEmpty()) continue;
+            if (path.empty()) continue;
             const auto storage = StorePaths::resolvedPath(path);
             if (StorePaths::within(resolved, storage) || StorePaths::within(storage, resolved)) {
                 return true;
@@ -1105,7 +1110,8 @@ void RuntimeIpcV2::wireSignals()
 
         auto publishPlaybackError = [this](const QString &playInstanceId, const QString &stateName,
                                            const QString &code, const QString &rawMessage) {
-            QString redacted = muzaiten::SecretRedactor::global().redactString(rawMessage).trimmed();
+            QString redacted = QString::fromStdString(
+                muzaiten::SecretRedactor::global().redactString(rawMessage.toStdString())).trimmed();
             if (redacted.isEmpty()) {
                 redacted = !code.isEmpty() ? code : QStringLiteral("Playback failed");
             }
@@ -1135,16 +1141,17 @@ void RuntimeIpcV2::wireSignals()
         m_nativeConns.push_back(m_core.m_player->playInstanceFailed.connectScoped(alive,
                 [publishPlaybackError](const muzaiten::PlayInstanceId &playInstanceId,
                                        const QString &errorCode, const QString &errorMessage) {
-                    publishPlaybackError(playInstanceId, QStringLiteral("refused"), errorCode, errorMessage);
+                    publishPlaybackError(QString::fromStdString(playInstanceId), QStringLiteral("refused"), errorCode, errorMessage);
                 }));
         m_nativeConns.push_back(m_core.m_player->playInstanceChanged.connectScoped(alive,
                 [this, publishPlaybackError](const muzaiten::PlayInstanceId &playInstanceId,
                                              muzaiten::PlayInstanceState state,
                                              const QString &occurrenceId) {
                     Q_UNUSED(occurrenceId);
+                    const QString qId = QString::fromStdString(playInstanceId);
                     if (state == muzaiten::PlayInstanceState::Pending
                         || state == muzaiten::PlayInstanceState::Audible) {
-                        if (playInstanceId != m_lastPublishedFailedInstanceId) {
+                        if (qId != m_lastPublishedFailedInstanceId) {
                             m_lastPublishedFailedInstanceId.clear();
                             m_lastPublishedFailedMessage.clear();
                         }
@@ -1154,14 +1161,15 @@ void RuntimeIpcV2::wireSignals()
                         const QString errMsg = m_core.m_player->playbackErrorMessage();
                         const QString errCode = m_core.m_player->playbackErrorCode();
                         if (!errMsg.isEmpty() || !errCode.isEmpty()) {
-                            publishPlaybackError(playInstanceId, playInstanceStateName(state), errCode, errMsg);
+                            publishPlaybackError(qId, playInstanceStateName(state), errCode, errMsg);
                         }
                     }
                 }));
         m_nativeConns.push_back(m_core.m_player->playbackStallChanged.connectScoped(alive,
                 [this, publishPlaybackError] {
-                    const QString reason = muzaiten::SecretRedactor::global().redactString(
-                        m_core.m_player->playbackStallReason().trimmed());
+                    const QString reason = QString::fromStdString(
+                        muzaiten::SecretRedactor::global().redactString(
+                            m_core.m_player->playbackStallReason().trimmed().toStdString()));
                     const QString occurrence = reason.isEmpty() ? QString{} : m_core.m_player->currentOccurrenceId();
                     if (reason == m_lastPublishedStallReason && occurrence == m_lastPublishedStalledOccurrence) return;
                     m_lastPublishedStallReason = reason;
@@ -1172,12 +1180,14 @@ void RuntimeIpcV2::wireSignals()
                         {"stall_message", jsonqt::jstr(reason)},
                     });
                     if (!reason.isEmpty()) {
-                        publishPlaybackError(m_core.m_player->playInstanceId(), QStringLiteral("stalled"),
+                        publishPlaybackError(QString::fromStdString(m_core.m_player->playInstanceId()),
+                                             QStringLiteral("stalled"),
                                              QStringLiteral("playback_stalled"), reason);
                     }
                 }));
         const auto publishSkippedTrack = [this](const Track &track, const QString &reason, const QString &code) {
-            const QString redacted = muzaiten::SecretRedactor::global().redactString(reason).trimmed();
+            const QString redacted = QString::fromStdString(
+                muzaiten::SecretRedactor::global().redactString(reason.toStdString())).trimmed();
             publishDomainEvent(QStringLiteral("notices"), {QStringLiteral("notice")}, Json{
                 {"event", "track_skipped"},
                 {"notice_id", static_cast<qint64>(++m_nextNoticeId)},
@@ -1216,7 +1226,8 @@ void RuntimeIpcV2::wireSignals()
         }));
     }
     m_nativeConns.push_back(m_core.notice.connectScoped(alive, [this](QString message, int timeoutMs) {
-        const QString redacted = muzaiten::SecretRedactor::global().redactString(std::move(message)).trimmed();
+        const QString redacted = QString::fromStdString(
+            muzaiten::SecretRedactor::global().redactString(message.toStdString())).trimmed();
         if (redacted.isEmpty()) return;
         const QString severity = inferNoticeSeverity(redacted);
         const int effectiveTimeoutMs = timeoutMs > 0
@@ -1607,9 +1618,9 @@ void RuntimeIpcV2::removeLocalArtworkWatch()
 muzaiten::artwork::ArtworkStore *RuntimeIpcV2::ensureArtworkStore()
 {
     if (m_artworkStore) return m_artworkStore.get();
-    const QString cacheDir = AppPaths::cacheDir(m_core.m_stores.profile(), true);
+    const std::string cacheDir = AppPaths::cacheDir(m_core.m_stores.profile(), true);
     muzaiten::artwork::StoreConfig cfg;
-    cfg.cacheDir = cacheDir.toUtf8().toStdString();
+    cfg.cacheDir = cacheDir;
     if (m_core.m_state != nullptr) {
         cfg.fixedBudgetBytes = std::max<qint64>(
             0, m_core.m_state->setting(QStringLiteral("artwork.cacheBudgetBytes")).toLongLong());
@@ -1839,7 +1850,7 @@ void RuntimeIpcV2::publishDomainEvent(const QString &domain, const QStringList &
     payload["revision"] = static_cast<qint64>(m_core.m_ipcEffectWatermark);
     payload["effect_watermark"] = static_cast<qint64>(m_core.m_ipcEffectWatermark);
     payload["changed_keys"] = jsonqt::toJsonStringArray(changedKeys);
-    m_core.m_ipc->publishEvent(domain, m_core.m_ipcEffectWatermark, payload);
+    m_core.m_ipc->publishEvent(domain.toStdString(), m_core.m_ipcEffectWatermark, payload);
 }
 
 std::optional<Json> RuntimeIpcV2::dispatch(const QString &command, const Json &args,
@@ -2623,16 +2634,26 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
         ctx.preferences = prefs.isEmpty() ? nullptr : &prefs;
 
         Json tagsObj = Json::object();
-        for (auto it = bundle.fullMeta.tags.cbegin(); it != bundle.fullMeta.tags.cend(); ++it) {
-            tagsObj[jsonqt::jstr(it.key())] = jsonqt::toJsonStringArray(it.value());
+        for (const auto &[k, vals] : bundle.fullMeta.tags) {
+            Json arr = Json::array();
+            for (const auto &v : vals) arr.push_back(v);
+            tagsObj[k] = std::move(arr);
         }
-        const QString codec = !bundle.track.codec.isEmpty() ? bundle.track.codec : bundle.fullMeta.codec;
+        const QString codec = !bundle.track.codec.isEmpty() ? bundle.track.codec : QString::fromStdString(bundle.fullMeta.codec);
         const int sampleRate = bundle.track.sampleRateHz > 0 ? bundle.track.sampleRateHz : bundle.fullMeta.sampleRateHz;
         const int bitrate = bundle.track.bitrateKbps > 0 ? bundle.track.bitrateKbps : bundle.fullMeta.bitrateKbps;
         const int bitDepth = bundle.track.bitDepth > 0 ? bundle.track.bitDepth : bundle.fullMeta.bitDepth;
         const int channels = bundle.track.channels > 0 ? bundle.track.channels : bundle.fullMeta.channels;
-        const QString composer = bundle.fullMeta.tags.value(QStringLiteral("COMPOSER")).join(QStringLiteral("; "));
-        const QString comment = bundle.fullMeta.tags.value(QStringLiteral("COMMENT")).join(QStringLiteral("\n"));
+        const auto joinTag = [&](const char *key, const QString &sep) -> QString {
+            const auto it = bundle.fullMeta.tags.find(key);
+            if (it == bundle.fullMeta.tags.end()) return {};
+            QStringList list;
+            list.reserve(static_cast<qsizetype>(it->second.size()));
+            for (const auto &v : it->second) list.push_back(QString::fromStdString(v));
+            return list.join(sep);
+        };
+        const QString composer = joinTag("COMPOSER", QStringLiteral("; "));
+        const QString comment = joinTag("COMMENT", QStringLiteral("\n"));
         const QString genreJoined = bundle.genres.join(QStringLiteral(", "));
         const QString yearStr = !extractFourDigitYear(bundle.track.date).isEmpty()
             ? extractFourDigitYear(bundle.track.date)
@@ -3002,9 +3023,13 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
                     outcome.bundle.origin = QStringLiteral("adhoc_local");
                     outcome.bundle.track = std::move(probed);
                     outcome.bundle.fullMeta = std::move(fullMeta);
-                    outcome.bundle.genres = GenreTags::fromMetadata(outcome.bundle.fullMeta);
+                    for (const auto &g : GenreTags::fromMetadata(outcome.bundle.fullMeta)) {
+                        outcome.bundle.genres.push_back(QString::fromStdString(g));
+                    }
                     if (outcome.bundle.genres.isEmpty()) {
-                        outcome.bundle.genres = outcome.bundle.fullMeta.tags.value(QStringLiteral("GENRE"));
+                        if (const auto it = outcome.bundle.fullMeta.tags.find("GENRE"); it != outcome.bundle.fullMeta.tags.end()) {
+                            for (const auto &v : it->second) outcome.bundle.genres.push_back(QString::fromStdString(v));
+                        }
                     }
                     outcome.bundle.neverRadio = stores.library.trackFlag(
                         outcome.bundle.track.path, Database::TrackFlag::NeverRadio);
@@ -3064,7 +3089,9 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
                 if (res.ok() && res.value && *res.value) {
                     bundle.track = (*res.value)->first;
                     bundle.fullMeta = (*res.value)->second;
-                    bundle.genres = bundle.fullMeta.tags.value(QStringLiteral("GENRE"));
+                    if (const auto it = bundle.fullMeta.tags.find("GENRE"); it != bundle.fullMeta.tags.end()) {
+                        for (const auto &v : it->second) bundle.genres.push_back(QString::fromStdString(v));
+                    }
                 }
                 bundle.neverRadio = m_core.trackFlag(bundle.track.path, QStringLiteral("never_radio"));
                 bundle.noLearn = m_core.trackFlag(bundle.track.path, QStringLiteral("no_learn"));
@@ -3088,7 +3115,9 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
             bundle.fullMeta = stores.library.fullMetadata(bundle.track.path);
             bundle.genres = stores.library.genresForTrack(bundle.track.path);
             if (bundle.genres.isEmpty()) {
-                bundle.genres = bundle.fullMeta.tags.value(QStringLiteral("GENRE"));
+                if (const auto it = bundle.fullMeta.tags.find("GENRE"); it != bundle.fullMeta.tags.end()) {
+                    for (const auto &v : it->second) bundle.genres.push_back(QString::fromStdString(v));
+                }
             }
             bundle.neverRadio = stores.library.trackFlag(bundle.track.path, Database::TrackFlag::NeverRadio);
             bundle.noLearn = stores.library.trackFlag(bundle.track.path, Database::TrackFlag::NoLearn);
@@ -3326,16 +3355,16 @@ Json RuntimeIpcV2::handleLibraryLinkRootsList()
             for (const LinkRoot &lr : roots) {
                 rootsArr.push_back(Json{
                     {"id", lr.id},
-                    {"name", jsonqt::jstr(lr.name)},
-                    {"source_prefix", jsonqt::jstr(lr.sourcePrefix)},
-                    {"target_prefix", jsonqt::jstr(lr.targetPrefix)},
-                    {"old_prefix", jsonqt::jstr(lr.sourcePrefix)},
-                    {"new_prefix", jsonqt::jstr(lr.targetPrefix)},
+                    {"name", lr.name},
+                    {"source_prefix", lr.sourcePrefix},
+                    {"target_prefix", lr.targetPrefix},
+                    {"old_prefix", lr.sourcePrefix},
+                    {"new_prefix", lr.targetPrefix},
                     {"priority", lr.priority},
                     {"readable", lr.readable},
                     {"writable", lr.writable},
                     {"enabled", lr.enabled},
-                    {"target_exists", pathIsDirQ(lr.targetPrefix)},
+                    {"target_exists", pathIsDirQ(QString::fromStdString(lr.targetPrefix))},
                 });
             }
             QSet<QString> unlinkedSet;
@@ -3343,8 +3372,9 @@ Json RuntimeIpcV2::handleLibraryLinkRootsList()
                 if (!pathIsDirQ(sr.path)) {
                     bool covered = false;
                     for (const LinkRoot &lr : roots) {
-                        if (lr.enabled && !lr.sourcePrefix.isEmpty()
-                            && (sr.path == lr.sourcePrefix || sr.path.startsWith(lr.sourcePrefix + QLatin1Char('/')))) {
+                        const QString src = QString::fromStdString(lr.sourcePrefix);
+                        if (lr.enabled && !src.isEmpty()
+                            && (sr.path == src || sr.path.startsWith(src + QLatin1Char('/')))) {
                             covered = true;
                             break;
                         }
@@ -3357,8 +3387,9 @@ Json RuntimeIpcV2::handleLibraryLinkRootsList()
                 if (parent.isEmpty() || pathIsDirQ(parent)) continue;
                 bool covered = false;
                 for (const LinkRoot &lr : roots) {
-                    if (lr.enabled && !lr.sourcePrefix.isEmpty()
-                        && (missingPath == lr.sourcePrefix || missingPath.startsWith(lr.sourcePrefix + QLatin1Char('/')))) {
+                    const QString src = QString::fromStdString(lr.sourcePrefix);
+                    if (lr.enabled && !src.isEmpty()
+                        && (missingPath == src || missingPath.startsWith(src + QLatin1Char('/')))) {
                         covered = true;
                         break;
                     }
@@ -3417,7 +3448,7 @@ Json RuntimeIpcV2::handleLibraryLinkRootsApply(const Json &args)
     LinkRoot match;
     bool found = false;
     for (const LinkRoot &lr : existing) {
-        if (cleanDirPath(lr.sourcePrefix) == oldPrefix) {
+        if (cleanDirPath(QString::fromStdString(lr.sourcePrefix)) == oldPrefix) {
             match = lr;
             found = true;
             break;
@@ -3441,14 +3472,14 @@ Json RuntimeIpcV2::handleLibraryLinkRootsApply(const Json &args)
     }
 
     LinkRoot target = found ? match : LinkRoot{};
-    target.name = jsonqt::qstr(args, "name").trimmed();
-    if (target.name.isEmpty()) {
-        target.name = found && !match.name.isEmpty()
+    target.name = jsonqt::qstr(args, "name").trimmed().toStdString();
+    if (target.name.empty()) {
+        target.name = found && !match.name.empty()
             ? match.name
-            : (fileNameQ(newPrefix).isEmpty() ? newPrefix : fileNameQ(newPrefix));
+            : (fileNameQ(newPrefix).isEmpty() ? newPrefix : fileNameQ(newPrefix)).toStdString();
     }
-    target.sourcePrefix = oldPrefix;
-    target.targetPrefix = newPrefix;
+    target.sourcePrefix = oldPrefix.toStdString();
+    target.targetPrefix = newPrefix.toStdString();
     if (jsonqt::hasField(args, "priority")) {
         target.priority = jsonqt::intField(args, "priority", 100);
     } else if (!found) {
@@ -5141,7 +5172,7 @@ Json RuntimeIpcV2::handleLegacyAdoptionStatus()
     }
 
     const AppPaths::Profile profile = m_core.m_stores.profile();
-    const QString legacyLibPath = joinPathQ(profile.data, QStringLiteral("library.sqlite"));
+    const QString legacyLibPath = joinPathQ(QString::fromStdString(profile.data), QStringLiteral("library.sqlite"));
     const bool legacyDetected = pathExistsQ(legacyLibPath);
     const bool adopted = bool(m_core.m_selectedHistory);
     const bool legacyBridge = m_core.m_stores.legacyBridge();
@@ -5233,7 +5264,7 @@ Json RuntimeIpcV2::handleLegacyAdoptionRun(const Json &args)
 
     const QString legacyLibPath = !requestedPath.isEmpty()
         ? requestedPath
-        : joinPathQ(m_core.m_stores.profile().data, QStringLiteral("library.sqlite"));
+        : joinPathQ(QString::fromStdString(m_core.m_stores.profile().data), QStringLiteral("library.sqlite"));
     return Json{
         {"adopted", false},
         {"requires_offline_adoption", true},

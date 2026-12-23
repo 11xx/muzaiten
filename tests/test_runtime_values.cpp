@@ -46,7 +46,7 @@ void RuntimeValuesTest::timingKeepsHelperRunsAndAttemptsSeparate()
     QCOMPARE(jsonqt::fieldArray(plays[1], "rows").back(), second);
     for (quint64 id = 3; id <= 17; ++id)
         history.host(id, 3000, "attempt-" + QByteArray::number(id), "play-request", true);
-    QVERIFY(jsonqt::fieldArray(history.playback(u"attempt-1"_s, false), "plays").empty());
+    QVERIFY(jsonqt::fieldArray(history.playback("attempt-1", false), "plays").empty());
     QCOMPARE(static_cast<int>(jsonqt::fieldArray(history.playback({}, false), "plays").size()), 16);
     QCOMPARE(jsonqt::qstr(jsonqt::fieldArray(history.playback({}, true), "plays").front(), "correlation"), u"attempt-17"_s);
 }

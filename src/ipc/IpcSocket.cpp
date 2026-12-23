@@ -1,18 +1,19 @@
 #include "ipc/IpcSocket.h"
 
 #include "native/Crypto.h"
+#include "native/Utf8.h"
 
 #include <array>
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <string_view>
 
-#ifdef Q_OS_UNIX
+#if defined(__unix__) || defined(__APPLE__)
 #include <cerrno>
-#include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -23,39 +24,39 @@ namespace IpcSocket {
 
 namespace {
 
-#ifdef Q_OS_UNIX
-static_assert(sizeof(sockaddr_un::sun_path) - 1 == static_cast<size_t>(kMaxUnixSocketPathBytes));
+#if defined(__unix__) || defined(__APPLE__)
+static_assert(sizeof(sockaddr_un::sun_path) - 1 == kMaxUnixSocketPathBytes);
 #endif
 
 // RFC 3174 SHA-1 for wire compatibility with muzaiten-umber's runtime socket
 // path derivation (muzaiten-<8 hex chars>.sock).
 std::string sha1Hex(std::string_view input)
 {
-    uint32_t h0 = 0x67452301u;
-    uint32_t h1 = 0xEFCDAB89u;
-    uint32_t h2 = 0x98BADCFEu;
-    uint32_t h3 = 0x10325476u;
-    uint32_t h4 = 0xC3D2E1F0u;
+    std::uint32_t h0 = 0x67452301u;
+    std::uint32_t h1 = 0xEFCDAB89u;
+    std::uint32_t h2 = 0x98BADCFEu;
+    std::uint32_t h3 = 0x10325476u;
+    std::uint32_t h4 = 0xC3D2E1F0u;
 
-    const auto processBlock = [&](const uint8_t block[64]) noexcept {
-        uint32_t w[80];
+    const auto processBlock = [&](const std::uint8_t block[64]) noexcept {
+        std::uint32_t w[80];
         for (int i = 0; i < 16; ++i) {
-            w[i] = (static_cast<uint32_t>(block[i * 4]) << 24u)
-                | (static_cast<uint32_t>(block[i * 4 + 1]) << 16u)
-                | (static_cast<uint32_t>(block[i * 4 + 2]) << 8u)
-                | static_cast<uint32_t>(block[i * 4 + 3]);
+            w[i] = (static_cast<std::uint32_t>(block[i * 4]) << 24u)
+                | (static_cast<std::uint32_t>(block[i * 4 + 1]) << 16u)
+                | (static_cast<std::uint32_t>(block[i * 4 + 2]) << 8u)
+                | static_cast<std::uint32_t>(block[i * 4 + 3]);
         }
         for (int i = 16; i < 80; ++i) {
             w[i] = std::rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
         }
-        uint32_t a = h0;
-        uint32_t b = h1;
-        uint32_t c = h2;
-        uint32_t d = h3;
-        uint32_t e = h4;
+        std::uint32_t a = h0;
+        std::uint32_t b = h1;
+        std::uint32_t c = h2;
+        std::uint32_t d = h3;
+        std::uint32_t e = h4;
         for (int i = 0; i < 80; ++i) {
-            uint32_t f = 0;
-            uint32_t k = 0;
+            std::uint32_t f = 0;
+            std::uint32_t k = 0;
             if (i < 20) {
                 f = (b & c) | ((~b) & d);
                 k = 0x5A827999u;
@@ -69,7 +70,7 @@ std::string sha1Hex(std::string_view input)
                 f = b ^ c ^ d;
                 k = 0xCA62C1D6u;
             }
-            const uint32_t temp = std::rotl(a, 5) + f + e + k + w[i];
+            const std::uint32_t temp = std::rotl(a, 5) + f + e + k + w[i];
             e = d;
             d = c;
             c = std::rotl(b, 30);
@@ -83,24 +84,24 @@ std::string sha1Hex(std::string_view input)
         h4 += e;
     };
 
-    const auto *bytes = reinterpret_cast<const uint8_t *>(input.data());
-    const size_t len = input.size();
-    size_t pos = 0;
+    const auto *bytes = reinterpret_cast<const std::uint8_t *>(input.data());
+    const std::size_t len = input.size();
+    std::size_t pos = 0;
     while (pos + 64 <= len) {
         processBlock(bytes + pos);
         pos += 64;
     }
 
-    uint8_t tail[128]{};
-    const size_t rem = len - pos;
+    std::uint8_t tail[128]{};
+    const std::size_t rem = len - pos;
     if (rem > 0) {
         std::memcpy(tail, bytes + pos, rem);
     }
     tail[rem] = 0x80u;
-    const size_t paddedLen = (rem + 1 + 8 <= 64) ? 64 : 128;
-    const uint64_t bitLen = static_cast<uint64_t>(len) * 8u;
+    const std::size_t paddedLen = (rem + 1 + 8 <= 64) ? 64 : 128;
+    const std::uint64_t bitLen = static_cast<std::uint64_t>(len) * 8u;
     for (int i = 0; i < 8; ++i) {
-        tail[paddedLen - 1 - static_cast<size_t>(i)] = static_cast<uint8_t>((bitLen >> (i * 8)) & 0xFFu);
+        tail[paddedLen - 1 - static_cast<std::size_t>(i)] = static_cast<std::uint8_t>((bitLen >> (i * 8)) & 0xFFu);
     }
     processBlock(tail);
     if (paddedLen == 128) {
@@ -108,10 +109,10 @@ std::string sha1Hex(std::string_view input)
     }
 
     static constexpr char kHex[] = "0123456789abcdef";
-    const std::array<uint32_t, 5> digest{h0, h1, h2, h3, h4};
+    const std::array<std::uint32_t, 5> digest{h0, h1, h2, h3, h4};
     std::string hex;
     hex.reserve(40);
-    for (const uint32_t word : digest) {
+    for (const std::uint32_t word : digest) {
         for (int shift = 28; shift >= 0; shift -= 4) {
             hex.push_back(kHex[(word >> shift) & 0xFu]);
         }
@@ -119,153 +120,147 @@ std::string sha1Hex(std::string_view input)
     return hex;
 }
 
-QString cleanFsPath(const QString &raw)
+std::string cleanFsPath(std::string_view raw)
 {
-    std::string norm = std::filesystem::path(raw.toStdString()).lexically_normal().string();
+    std::string norm = std::filesystem::path(raw).lexically_normal().string();
     while (norm.size() > 1 && norm.back() == '/') {
         norm.pop_back();
     }
-    return QString::fromStdString(norm);
+    return norm;
 }
 
-QString joinPath(const QString &base, const QString &leaf)
+std::string joinPath(std::string_view base, std::string_view leaf)
 {
-    return QString::fromStdString((std::filesystem::path(base.toStdString()) / leaf.toStdString()).string());
+    return (std::filesystem::path(base) / std::filesystem::path(leaf)).string();
 }
 
-QString runtimeSocketBase()
+std::string runtimeSocketBase()
 {
-    const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR").trimmed();
-    if (!runtime.isEmpty()) {
+    const char *env = std::getenv("XDG_RUNTIME_DIR");
+    if (env == nullptr) {
+        return {};
+    }
+    const std::string runtime(muzaiten::native::trim(env));
+    if (!runtime.empty()) {
         return cleanFsPath(runtime);
     }
     return {};
 }
 
-QString fallbackSocketPath(const QString &stateDir, const char *leafName)
+std::string fallbackSocketPath(std::string_view stateDir, std::string_view leafName)
 {
-    const QString hash = profileId(stateDir).left(16);
-#ifdef Q_OS_UNIX
-    const auto uid = static_cast<qulonglong>(::geteuid());
+    const std::string hash = profileId(stateDir).substr(0, 16);
+#if defined(__unix__) || defined(__APPLE__)
+    const auto uid = static_cast<unsigned long long>(::geteuid());
 #else
-    const qulonglong uid = 0;
+    const unsigned long long uid = 0;
 #endif
-    return QStringLiteral("/tmp/mzt-%1-%2/%3")
-        .arg(QString::number(uid), hash, QString::fromLatin1(leafName));
+    return "/tmp/mzt-" + std::to_string(uid) + "-" + hash + "/" + std::string(leafName);
 }
 
-bool isPrivateFallbackDir(const QByteArray &parentDir)
+bool isPrivateFallbackDir(std::string_view parentDir)
 {
-    constexpr QByteArrayView prefix("/tmp/mzt-");
-    if (!parentDir.startsWith(prefix) || parentDir.size() <= prefix.size()) {
+    constexpr std::string_view prefix = "/tmp/mzt-";
+    if (!parentDir.starts_with(prefix) || parentDir.size() <= prefix.size()) {
         return false;
     }
-    return parentDir.indexOf('/', prefix.size()) < 0;
+    return parentDir.find('/', prefix.size()) == std::string_view::npos;
 }
 
 } // namespace
 
-QString serverPath(const QString &stateDir)
+std::string serverPath(std::string_view stateDir)
 {
     // The state dir is the per-instance identity: every override mechanism
     // (flags, env, --state-root, dev-state, config file) funnels through it.
-    const QByteArray identity = stateDir.toUtf8();
-    const std::string fullSha1 = sha1Hex(std::string_view(identity.constData(), static_cast<size_t>(identity.size())));
-    const QString hash = QString::fromLatin1(fullSha1.data(), 8);
+    const std::string fullSha1 = sha1Hex(stateDir);
+    const std::string hash = fullSha1.substr(0, 8);
 
-    const QString base = runtimeSocketBase();
-    if (!base.isEmpty()) {
-        const QString natural = joinPath(base, QStringLiteral("muzaiten-%1.sock").arg(hash));
-        if (natural.toUtf8().size() <= kMaxAutoSocketPathBytes) {
+    const std::string base = runtimeSocketBase();
+    if (!base.empty()) {
+        const std::string natural = joinPath(base, "muzaiten-" + hash + ".sock");
+        if (natural.size() <= kMaxAutoSocketPathBytes) {
             return natural;
         }
     }
     return fallbackSocketPath(stateDir, "r.sock");
 }
 
-QString controlPath(const QString &stateDir)
+std::string controlPath(std::string_view stateDir)
 {
-    const QString base = runtimeSocketBase();
-    if (!base.isEmpty()) {
-        const QString natural = joinPath(base, QStringLiteral("mzt-ctl-") + profileId(stateDir).left(24));
-        if (natural.toUtf8().size() <= kMaxAutoSocketPathBytes) {
+    const std::string base = runtimeSocketBase();
+    if (!base.empty()) {
+        const std::string natural = joinPath(base, "mzt-ctl-" + profileId(stateDir).substr(0, 24));
+        if (natural.size() <= kMaxAutoSocketPathBytes) {
             return natural;
         }
     }
     return fallbackSocketPath(stateDir, "c.sock");
 }
 
-QString profileId(const QString &stateDir)
+std::string profileId(std::string_view stateDir)
 {
-    const QByteArray utf8 = stateDir.toUtf8();
-    const std::string hex = muzaiten::native::sha256Hex(
-        std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
-    return QString::fromLatin1(hex.data(), static_cast<qsizetype>(hex.size()));
+    return muzaiten::native::sha256Hex(stateDir);
 }
 
-QString lockPath(const QString &stateDir)
+std::string lockPath(std::string_view stateDir)
 {
-    return joinPath(stateDir, QStringLiteral("muzaiten.lock"));
+    return joinPath(stateDir, "muzaiten.lock");
 }
 
-QString desktopLockPath(const QString &stateDir)
+std::string desktopLockPath(std::string_view stateDir)
 {
-    return joinPath(stateDir, QStringLiteral("desktop.lock"));
+    return joinPath(stateDir, "desktop.lock");
 }
 
-bool validateSocketPath(const QString &socketPath, QString *error)
+bool validateSocketPath(std::string_view socketPath, std::string *error)
 {
-    const QString trimmed = socketPath.trimmed();
-    if (trimmed.isEmpty()) {
-        if (error) *error = QStringLiteral("IPC socket path is empty");
+    const std::string trimmed(muzaiten::native::trim(socketPath));
+    if (trimmed.empty()) {
+        if (error) *error = "IPC socket path is empty";
         return false;
     }
-    const QByteArray encoded = trimmed.toUtf8();
-    if (encoded.contains('\0')) {
-        if (error) *error = QStringLiteral("IPC socket path contains an embedded NUL byte");
+    if (trimmed.find('\0') != std::string::npos) {
+        if (error) *error = "IPC socket path contains an embedded NUL byte";
         return false;
     }
-    if (encoded.size() > kMaxUnixSocketPathBytes) {
+    if (trimmed.size() > kMaxUnixSocketPathBytes) {
         if (error) {
-            *error = QStringLiteral("IPC socket path exceeds the %1-byte Unix socket limit (%2 bytes): %3")
-                         .arg(kMaxUnixSocketPathBytes)
-                         .arg(encoded.size())
-                         .arg(trimmed);
+            *error = "IPC socket path exceeds the " + std::to_string(kMaxUnixSocketPathBytes)
+                + "-byte Unix socket limit (" + std::to_string(trimmed.size()) + " bytes): " + trimmed;
         }
         return false;
     }
     return true;
 }
 
-bool ensureSocketDirectory(const QString &socketPath, QString *error)
+bool ensureSocketDirectory(std::string_view socketPath, std::string *error)
 {
     if (!validateSocketPath(socketPath, error)) {
         return false;
     }
-#ifdef Q_OS_UNIX
-    const QByteArray encoded = socketPath.trimmed().toUtf8();
-    const qsizetype slash = encoded.lastIndexOf('/');
-    if (slash <= 0) {
+#if defined(__unix__) || defined(__APPLE__)
+    const std::string encoded(muzaiten::native::trim(socketPath));
+    const std::size_t slash = encoded.rfind('/');
+    if (slash == std::string::npos || slash == 0) {
         return true;
     }
-    const QByteArray parentDir = encoded.left(slash);
+    const std::string parentDir = encoded.substr(0, slash);
     if (!isPrivateFallbackDir(parentDir)) {
         return true;
     }
 
-    if (::mkdir(parentDir.constData(), 0700) != 0 && errno != EEXIST) {
+    if (::mkdir(parentDir.c_str(), 0700) != 0 && errno != EEXIST) {
         if (error) {
-            *error = QStringLiteral("Could not create private socket directory %1: %2")
-                         .arg(QString::fromUtf8(parentDir), QString::fromLocal8Bit(std::strerror(errno)));
+            *error = "Could not create private socket directory " + parentDir + ": " + std::strerror(errno);
         }
         return false;
     }
 
-    const int fd = ::open(parentDir.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int fd = ::open(parentDir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         if (error) {
-            *error = QStringLiteral("Refusing unsafe or unavailable private socket directory %1: %2")
-                         .arg(QString::fromUtf8(parentDir), QString::fromLocal8Bit(std::strerror(errno)));
+            *error = "Refusing unsafe or unavailable private socket directory " + parentDir + ": " + std::strerror(errno);
         }
         return false;
     }
@@ -275,16 +270,14 @@ bool ensureSocketDirectory(const QString &socketPath, QString *error)
         const int err = errno;
         ::close(fd);
         if (error) {
-            *error = QStringLiteral("Could not inspect private socket directory %1: %2")
-                         .arg(QString::fromUtf8(parentDir), QString::fromLocal8Bit(std::strerror(err)));
+            *error = "Could not inspect private socket directory " + parentDir + ": " + std::strerror(err);
         }
         return false;
     }
     if (!S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()) {
         ::close(fd);
         if (error) {
-            *error = QStringLiteral("Refusing private socket directory not owned by current user: %1")
-                         .arg(QString::fromUtf8(parentDir));
+            *error = "Refusing private socket directory not owned by current user: " + parentDir;
         }
         return false;
     }
@@ -292,8 +285,7 @@ bool ensureSocketDirectory(const QString &socketPath, QString *error)
         if (::fchmod(fd, 0700) != 0 || ::fstat(fd, &st) != 0 || (st.st_mode & 0077) != 0) {
             ::close(fd);
             if (error) {
-                *error = QStringLiteral("Refusing private socket directory with non-private permissions: %1")
-                             .arg(QString::fromUtf8(parentDir));
+                *error = "Refusing private socket directory with non-private permissions: " + parentDir;
             }
             return false;
         }

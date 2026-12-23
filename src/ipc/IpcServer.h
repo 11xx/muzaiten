@@ -8,16 +8,16 @@
 #include "native/Signal.h"
 #include "native/Sockets.h"
 
-#include <QByteArray>
-#include <QHash>
-#include <QSet>
-#include <QString>
-#include <QStringList>
-#include <QVector>
-
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 // Newline-delimited JSON command socket (the muzaiten endpoint).
 //
@@ -35,14 +35,14 @@
 // Requests without request_id preserve strict FIFO reply ordering.
 class IpcServer final {
 public:
-    using Handler = std::function<muzaiten::native::Json(const QString &command, const muzaiten::native::Json &args)>;
+    using Handler = std::function<muzaiten::native::Json(const std::string &command, const muzaiten::native::Json &args)>;
     using Reply = std::function<void(const muzaiten::native::Json &payload)>;
     using DisconnectHandler = std::function<void()>;
 
     struct ClientLimits {
-        qsizetype maxRequestBytes = 64 * 1024;
-        qsizetype maxOutboundBytes = 2 * 1024 * 1024;
-        qsizetype maxReadyReplyBytes = 2 * 1024 * 1024;
+        std::size_t maxRequestBytes = 64 * 1024;
+        std::size_t maxOutboundBytes = 2 * 1024 * 1024;
+        std::size_t maxReadyReplyBytes = 2 * 1024 * 1024;
         int maxPendingDeferredReplies = 32;
         int maxPendingArtworkDeferredReplies = 0; // 0 = auto cap reserving interactive slots
         int maxDeltaBacklog = 64;
@@ -54,38 +54,38 @@ public:
     };
 
     struct ExternalPin {
-        QString pinId;
-        QString owner;
-        QString reason;
-        QString baseGeneration;
-        qint64 bytesHeld = 0;
+        std::string pinId;
+        std::string owner;
+        std::string reason;
+        std::string baseGeneration;
+        std::int64_t bytesHeld = 0;
         bool reclaimable = false;
     };
 
     struct RequestContext {
-        quint64 connectionId = 0;
-        quint64 requestSeq = 0;
-        QString clientId;
-        QString actorId;
+        std::uint64_t connectionId = 0;
+        std::uint64_t requestSeq = 0;
+        std::string clientId;
+        std::string actorId;
         muzaiten::ipc::ClientCapabilities capabilities;
-        QString storeGeneration;
+        std::string storeGeneration;
         bool hasStoreGeneration = false;
         bool requireGeneration = false;
-        quint64 incarnation = 0;
-        quint64 commandId = 0;
-        std::optional<qint64> notAfterMs;
-        QByteArray canonicalPayloadHash;
+        std::uint64_t incarnation = 0;
+        std::uint64_t commandId = 0;
+        std::optional<std::int64_t> notAfterMs;
+        std::vector<std::uint8_t> canonicalPayloadHash;
         muzaiten::native::Json requestId;
         bool hasRequestId = false;
     };
 
     struct ServerStats {
-        quint64 totalDroppedDeltas = 0;
-        quint64 totalRebaseTransitions = 0;
-        quint64 evictedSlowClients = 0;
-        quint64 refusedDeferredReplies = 0;
-        QString lastEvictedClientId;
-        QString lastEvictionReason;
+        std::uint64_t totalDroppedDeltas = 0;
+        std::uint64_t totalRebaseTransitions = 0;
+        std::uint64_t evictedSlowClients = 0;
+        std::uint64_t refusedDeferredReplies = 0;
+        std::string lastEvictedClientId;
+        std::string lastEvictionReason;
     };
 
     // Process-lifetime atomic profile ownership lock (shared with desktop/runtime
@@ -97,15 +97,15 @@ public:
         ProfileLock(const ProfileLock &) = delete;
         ProfileLock &operator=(const ProfileLock &) = delete;
 
-        bool acquire(const QString &stateDir);
+        bool acquire(std::string_view stateDir);
         void release();
         bool isHeld() const { return m_lock != nullptr; }
-        QString lastError() const { return m_lastError; }
+        std::string lastError() const { return m_lastError; }
 
     private:
         std::unique_ptr<muzaiten::native::LockFile> m_lock;
-        QString m_stateDir;
-        QString m_lastError;
+        std::string m_stateDir;
+        std::string m_lastError;
     };
 
     explicit IpcServer(muzaiten::native::EventLoop *loop = nullptr);
@@ -139,99 +139,99 @@ public:
     // verified https://www.last.fm/api/auth/ launch URL in top-level "url".
     Reply deferAuthUrlReply(DisconnectHandler onDisconnect = {});
     bool isCurrentCallDeferralRefused() const;
-    quint64 requester() const;
+    std::uint64_t requester() const;
     const RequestContext *currentRequest() const;
-    quint64 currentIpcClientId() const;
+    std::uint64_t currentIpcClientId() const;
     // Returns whether `requester` (from requester()) is still an open, live
     // client connection able to receive a reply.
-    bool isRequesterConnected(quint64 requester) const;
+    bool isRequesterConnected(std::uint64_t requester) const;
 
     // Session & subscription controls for the currently executing handler call.
-    bool configureCurrentClient(const QString &clientId, const QString &actorId,
+    bool configureCurrentClient(std::string_view clientId, std::string_view actorId,
                                 std::optional<muzaiten::ipc::ClientCapabilities> requestedCaps,
                                 std::optional<bool> requireGeneration,
-                                QString *errorCode = nullptr, QString *errorMessage = nullptr);
-    void setCurrentClientSubscribed(bool subscribed, const QStringList &domains = {},
-                                    quint64 initialAckRevision = 0);
-    bool acknowledgeCurrentClientRevision(quint64 revision, bool *rebaseRequiredOut = nullptr,
-                                          quint64 *droppedDeltasOut = nullptr);
-    quint64 clearCurrentClientRebase(quint64 rebasedRevision);
-    bool isCurrentClientSubscribed(const QString &domain = {}) const;
+                                std::string *errorCode = nullptr, std::string *errorMessage = nullptr);
+    void setCurrentClientSubscribed(bool subscribed, const std::vector<std::string> &domains = {},
+                                    std::uint64_t initialAckRevision = 0);
+    bool acknowledgeCurrentClientRevision(std::uint64_t revision, bool *rebaseRequiredOut = nullptr,
+                                          std::uint64_t *droppedDeltasOut = nullptr);
+    std::uint64_t clearCurrentClientRebase(std::uint64_t rebasedRevision);
+    bool isCurrentClientSubscribed(std::string_view domain = {}) const;
 
     // Non-blocking bounded event push to subscribed clients (or one target
     // client when `onlyClientId` is non-zero). Transitions stalled or backlogged
     // clients to rebase-required without blocking playback or healthy clients.
-    void publishEvent(const QString &domain, quint64 revision, const muzaiten::native::Json &eventPayload,
-                      quint64 onlyClientId = 0);
+    void publishEvent(std::string_view domain, std::uint64_t revision, const muzaiten::native::Json &eventPayload,
+                      std::uint64_t onlyClientId = 0);
 
     // Non-blocking targeted single-client event push by connectionId
     // (`currentIpcClientId()`). Never broadcasts globally, does not require
     // `subscribe`, and does not perturb delta-revision ack/rebase tracking.
     // Returns false if the client is gone or would exceed `maxOutboundBytes`.
-    bool sendEventToClient(quint64 clientId, const muzaiten::native::Json &eventPayload);
+    bool sendEventToClient(std::uint64_t clientId, const muzaiten::native::Json &eventPayload);
 
     // Un-reclaimable external pin accounting reported in diagnosticsJson().
     void registerExternalPin(ExternalPin pin);
-    void releaseExternalPin(const QString &pinId);
-    QVector<ExternalPin> externalPins() const;
+    void releaseExternalPin(std::string_view pinId);
+    std::vector<ExternalPin> externalPins() const;
 
     ServerStats stats() const { return m_stats; }
     int connectedClientCount() const { return static_cast<int>(m_clients.size()); }
-    muzaiten::native::Json diagnosticsJson(quint64 currentRuntimeRevision = 0) const;
+    muzaiten::native::Json diagnosticsJson(std::uint64_t currentRuntimeRevision = 0) const;
 
     // Listens at the given path, taking an
     // atomic per-state lock before removing any stale socket file. False +
     // lastError() on failure; never fatal to the app.
-    bool listen(QString path, QString lockPath = {});
-    bool listenForDesktop(const QString &stateDir);
-    bool listenForDesktopRemote(const QString &stateDir);
-    bool listenForRuntime(const QString &stateDir);
-    QString serverPath() const;
-    QString lastError() const;
+    bool listen(std::string path, std::string lockPath = {});
+    bool listenForDesktop(std::string_view stateDir);
+    bool listenForDesktopRemote(std::string_view stateDir);
+    bool listenForRuntime(std::string_view stateDir);
+    std::string serverPath() const;
+    std::string lastError() const;
 
-    muzaiten::native::Signal<quint64> clientDisconnected;
-    muzaiten::native::Signal<quint64> clientOutboundDrained;
+    muzaiten::native::Signal<std::uint64_t> clientDisconnected;
+    muzaiten::native::Signal<std::uint64_t> clientOutboundDrained;
 
 private:
     class ClientConnection;
 
     struct ReplyOrder {
-        quint64 nextRequest = 0;
-        quint64 nextFifoSeq = 0;
-        quint64 nextReply = 0;
-        qsizetype readyBytes = 0;
+        std::uint64_t nextRequest = 0;
+        std::uint64_t nextFifoSeq = 0;
+        std::uint64_t nextReply = 0;
+        std::size_t readyBytes = 0;
         int pendingDeferred = 0;
         int pendingArtworkDeferred = 0;
-        QSet<quint64> deferredRequests;
-        QSet<quint64> artworkDeferredRequests;
-        QSet<quint64> inFlightMultiplexed;
-        QHash<quint64, QByteArray> ready;
-        QHash<quint64, DisconnectHandler> disconnectHandlers;
+        std::unordered_set<std::uint64_t> deferredRequests;
+        std::unordered_set<std::uint64_t> artworkDeferredRequests;
+        std::unordered_set<std::uint64_t> inFlightMultiplexed;
+        std::unordered_map<std::uint64_t, std::string> ready;
+        std::unordered_map<std::uint64_t, DisconnectHandler> disconnectHandlers;
     };
 
     struct ClientSession {
-        quint64 connectionId = 0;
-        QString clientId;
-        QString actorId;
+        std::uint64_t connectionId = 0;
+        std::string clientId;
+        std::string actorId;
         muzaiten::ipc::ClientCapabilities capabilities;
         bool requireGeneration = false;
         bool subscribed = false;
-        QSet<QString> subscribedDomains;
-        quint64 acknowledgedRevision = 0;
-        quint64 lastOfferedRevision = 0;
-        quint64 latestSkippedRevision = 0;
+        std::unordered_set<std::string> subscribedDomains;
+        std::uint64_t acknowledgedRevision = 0;
+        std::uint64_t lastOfferedRevision = 0;
+        std::uint64_t latestSkippedRevision = 0;
         int unackedDeltas = 0;
         bool rebaseRequired = false;
         bool rebaseNoticePending = false;
-        quint64 droppedDeltas = 0;
-        quint64 rebaseTransitions = 0;
-        qsizetype peakOutboundBytes = 0;
+        std::uint64_t droppedDeltas = 0;
+        std::uint64_t rebaseTransitions = 0;
+        std::size_t peakOutboundBytes = 0;
     };
 
     struct HandlerCall {
         ClientConnection *socket = nullptr;
-        quint64 request = 0;
-        quint64 fifoSeq = 0;
+        std::uint64_t request = 0;
+        std::uint64_t fifoSeq = 0;
         bool hasFifoSeq = false;
         bool deferred = false;
         bool deferralRefused = false;
@@ -244,15 +244,15 @@ private:
     void onBytesWritten(ClientConnection *socket);
     void onClientDisconnected(ClientConnection *socket);
     void scheduleClientDisconnect(ClientConnection *socket);
-    QByteArray encodeReply(muzaiten::native::Json payload, bool hasRequestId = false,
-                           const muzaiten::native::Json &requestId = nullptr,
-                           bool preserveLastFmAuthUrl = false) const;
-    QByteArray encodeEvent(muzaiten::native::Json payload) const;
-    QByteArray replyFor(ClientConnection *socket, const QByteArray &line);
-    bool writeOutboundChunk(ClientConnection *socket, const QByteArray &chunk);
-    void answer(ClientConnection *socket, quint64 request, quint64 fifoSeq, const QByteArray &reply);
-    void answerMultiplexed(ClientConnection *socket, quint64 request, const QByteArray &reply);
-    void evictSlowClient(ClientConnection *socket, const QString &reason);
+    std::string encodeReply(muzaiten::native::Json payload, bool hasRequestId = false,
+                            const muzaiten::native::Json &requestId = nullptr,
+                            bool preserveLastFmAuthUrl = false) const;
+    std::string encodeEvent(muzaiten::native::Json payload) const;
+    std::string replyFor(ClientConnection *socket, std::string_view line);
+    bool writeOutboundChunk(ClientConnection *socket, std::string_view chunk);
+    void answer(ClientConnection *socket, std::uint64_t request, std::uint64_t fifoSeq, std::string_view reply);
+    void answerMultiplexed(ClientConnection *socket, std::uint64_t request, std::string_view reply);
+    void evictSlowClient(ClientConnection *socket, std::string_view reason);
     void tryFlushRebaseNotice(ClientConnection *socket);
     int effectiveArtworkDeferredLimit() const;
 
@@ -264,19 +264,19 @@ private:
     ClientLimits m_limits;
     const muzaiten::SecretRedactor *m_redactor = nullptr;
     muzaiten::ipc::ClientCapabilities m_defaultCapabilities = muzaiten::ipc::ClientCapabilities::legacyDefault();
-    quint64 m_nextConnId = 0;
-    QHash<quint64, ClientConnection *> m_byConnId;
-    QHash<ClientConnection *, std::shared_ptr<ClientConnection>> m_ownedClients;
-    QHash<ClientConnection *, QByteArray> m_buffers;
-    QHash<ClientConnection *, ReplyOrder> m_replyOrder;
-    QHash<ClientConnection *, ClientSession> m_clients;
-    QHash<QString, ExternalPin> m_externalPins;
+    std::uint64_t m_nextConnId = 0;
+    std::unordered_map<std::uint64_t, ClientConnection *> m_byConnId;
+    std::unordered_map<ClientConnection *, std::shared_ptr<ClientConnection>> m_ownedClients;
+    std::unordered_map<ClientConnection *, std::string> m_buffers;
+    std::unordered_map<ClientConnection *, ReplyOrder> m_replyOrder;
+    std::unordered_map<ClientConnection *, ClientSession> m_clients;
+    std::unordered_map<std::string, ExternalPin> m_externalPins;
     ServerStats m_stats;
     HandlerCall *m_handlerCall = nullptr;
     std::unique_ptr<muzaiten::native::LockFile> m_lock;
     std::unique_ptr<muzaiten::native::LockFile> m_desktopLock;
-    QString m_desktopState;
-    QString m_desktopRemoteState;
-    QString m_path;
-    QString m_lastError;
+    std::string m_desktopState;
+    std::string m_desktopRemoteState;
+    std::string m_path;
+    std::string m_lastError;
 };

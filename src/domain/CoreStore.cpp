@@ -5,15 +5,12 @@
 
 #include "app/StoreGeneration.h"
 #include "app/StorePathChecks.h"
-#include "core/Album.h"
-#include "core/Artist.h"
 #include "core/MetadataBlob.h"
-#include "core/Track.h"
 #include "core/ScanReadWitness.h"
+#include "domain/CatalogueObservationInterface.h"
 #include "domain/CoreSchema.h"
 #include "domain/CheckpointGenreSettings.h"
 #include "domain/HistoryRecords.h"
-#include "core/ScanReadWitness.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/FileCapturesSql.h"
 #include "domain/binding/BindingWriter.h"
@@ -28,7 +25,6 @@
 #include "domain/PairSchema.h"
 #include "domain/GenerationLease.h"
 #include "domain/DomainCommands.h"
-#include "extensions/CatalogueObservation.h"
 #include "domain/CoreViewsInternal.h"
 #include "domain/SourceIndexWriter.h"
 #include "projections/MappedProjection.h"
@@ -187,17 +183,16 @@ void upsertChromaprintIndex(const Database &db, RowId fileRid, RowId evidenceRid
 }
 
 namespace {
-std::string joinUnitSeparated(const QStringList &items)
+std::string joinUnitSeparated(const std::vector<std::string> &items)
 {
-    if (items.isEmpty()) return {};
+    if (items.empty()) return {};
     std::string out;
     bool first = true;
-    for (const QString &item : items) {
-        const QByteArray utf8 = item.toUtf8();
-        if (utf8.isEmpty()) continue;
+    for (const std::string &item : items) {
+        if (item.empty()) continue;
         if (!first) out.push_back('\x1f');
         first = false;
-        out.append(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+        out.append(item);
     }
     return out;
 }
@@ -208,16 +203,13 @@ void upsertFileSummary(const Database &db, RowId fileRid, RowId version, std::st
 {
     if (archive.empty() || archiveSize <= 0) return;
     if (!Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_file_summary'").next()) return;
-    const auto raw = QByteArray::fromRawData(reinterpret_cast<const char *>(archive.data()),
-        static_cast<qsizetype>(archive.size()));
-    constexpr qint64 maxCaptureBytes = 256 * 1024;
-    const auto decoded = MetadataBlob::decodeChecked(raw, archiveSize, maxCaptureBytes);
+    constexpr std::int64_t maxCaptureBytes = 256 * 1024;
+    const auto decoded = MetadataBlob::decodeChecked(archive, archiveSize, maxCaptureBytes);
     if (!decoded) return;
     const auto slash = nativePath.rfind('/');
     const auto base = slash == std::string_view::npos ? nativePath : nativePath.substr(slash + 1);
-    const QString filename = QString::fromUtf8(base.data(), static_cast<qsizetype>(base.size()));
-    const auto summary = MetadataBlob::summarizeCaptured(*decoded, filename);
-    const auto utf8 = [](const QString &value) { return value.toUtf8().toStdString(); };
+    const auto summary = MetadataBlob::summarizeCaptured(*decoded, base);
+    const auto utf8 = [](const std::string &value) -> const std::string & { return value; };
     Query stmt(db, R"(INSERT INTO ops_file_summary(
             file_rid,version,title,artist_name,album_artist_name,album_title,
             title_sort,artist_sort,album_artist_sort,album_sort,
@@ -2158,35 +2150,31 @@ CoreResult<std::size_t> CoreStore::backfillFileSummaries(unsigned limit, const s
                 mb_recording_id=excluded.mb_recording_id,mb_release_group_id=excluded.mb_release_group_id)");
 
         std::size_t filled = 0;
-        constexpr qint64 maxCaptureBytes = 256 * 1024;
+        constexpr std::int64_t maxCaptureBytes = 256 * 1024;
         for (const auto &entry : batch) {
             cancel.check();
             if (entry.archive.empty() || entry.archiveSize <= 0) continue;
-            const auto raw = QByteArray::fromRawData(reinterpret_cast<const char *>(entry.archive.data()),
-                static_cast<qsizetype>(entry.archive.size()));
-            const auto decoded = MetadataBlob::decodeChecked(raw, entry.archiveSize, maxCaptureBytes);
+            const auto decoded = MetadataBlob::decodeChecked(entry.archive, entry.archiveSize, maxCaptureBytes);
             if (!decoded) continue;
             const auto slash = entry.path.rfind('/');
             const auto base = slash == std::string::npos ? std::string_view(entry.path)
                                                          : std::string_view(entry.path).substr(slash + 1);
-            const QString filename = QString::fromUtf8(base.data(), static_cast<qsizetype>(base.size()));
-            const auto summary = MetadataBlob::summarizeCaptured(*decoded, filename);
-            const auto bindQString = [&](int col, const QString &value) {
-                const QByteArray bytes = value.toUtf8();
-                upsert.bindText(col, std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+            const auto summary = MetadataBlob::summarizeCaptured(*decoded, base);
+            const auto bindStr = [&](int col, const std::string &value) {
+                upsert.bindText(col, value);
             };
             upsert.bindInteger(1, entry.fileRid);
             upsert.bindInteger(2, entry.version);
-            bindQString(3, summary.title);
-            bindQString(4, summary.artistName);
-            bindQString(5, summary.albumArtistName);
-            bindQString(6, summary.albumTitle);
-            bindQString(7, summary.titleSort);
-            bindQString(8, summary.artistSort);
-            bindQString(9, summary.albumArtistSort);
-            bindQString(10, summary.albumSort);
-            bindQString(11, summary.date);
-            bindQString(12, summary.originalDate);
+            bindStr(3, summary.title);
+            bindStr(4, summary.artistName);
+            bindStr(5, summary.albumArtistName);
+            bindStr(6, summary.albumTitle);
+            bindStr(7, summary.titleSort);
+            bindStr(8, summary.artistSort);
+            bindStr(9, summary.albumArtistSort);
+            bindStr(10, summary.albumSort);
+            bindStr(11, summary.date);
+            bindStr(12, summary.originalDate);
             upsert.bindInteger(13, static_cast<RowId>(summary.trackNumber));
             upsert.bindInteger(14, static_cast<RowId>(summary.discNumber));
             upsert.bindInteger(15, static_cast<RowId>(entry.durationMs));
@@ -2194,14 +2182,14 @@ CoreResult<std::size_t> CoreStore::backfillFileSummaries(unsigned limit, const s
             upsert.bindInteger(17, static_cast<RowId>(summary.bitrateKbps));
             upsert.bindInteger(18, static_cast<RowId>(summary.channels));
             upsert.bindInteger(19, static_cast<RowId>(summary.bitDepth));
-            bindQString(20, summary.codec);
+            bindStr(20, summary.codec);
             upsert.bindInteger(21, static_cast<RowId>(summary.rating0To100));
             const std::string genresJoined = joinUnitSeparated(summary.foldedGenres);
             const std::string mediaJoined = joinUnitSeparated(summary.mediaTags);
             upsert.bindText(22, genresJoined);
             upsert.bindText(23, mediaJoined);
-            bindQString(24, summary.mbRecordingId);
-            bindQString(25, summary.mbReleaseGroupId);
+            bindStr(24, summary.mbRecordingId);
+            bindStr(25, summary.mbReleaseGroupId);
             upsert.next();
             upsert.reset();
             ++filled;
@@ -3091,15 +3079,15 @@ private:
 
     void append(std::string_view value)
     {
-        if (value.size() > limit - static_cast<std::size_t>(bytes.size()))
+        if (value.size() > limit - bytes.size())
             fail(CoreErrorCode::ResourceRefused, "Local source memberships exceed the browse memory limit");
-        bytes.append(value.data(), static_cast<qsizetype>(value.size()));
+        bytes.append(value.data(), value.size());
     }
 
     std::uint32_t spanStart() const { return static_cast<std::uint32_t>(bytes.size()); }
     Text spanFrom(std::uint32_t start) const { return {start, spanStart() - start}; }
 
-    std::string_view view(Text text) const { return {bytes.constData() + text.offset, text.size}; }
+    std::string_view view(Text text) const { return {bytes.data() + text.offset, text.size}; }
 
     Text retainIds(const std::vector<std::string> &values)
     {
@@ -3123,7 +3111,7 @@ private:
         return result;
     }
 
-    QByteArray bytes;
+    std::string bytes;
     std::vector<Entry> entries;
 };
 } // namespace
@@ -3590,9 +3578,7 @@ CoreResult<std::shared_ptr<const binding::LocalBindingRestore>> CoreStore::prepa
 
 std::expected<FileRatingObservation, MetadataBlob::DecodeError> CoreStore::CurrentFileCapture::ratingObservation() const
 {
-    const auto bytes = QByteArray::fromRawData(reinterpret_cast<const char *>(archive.data()),
-        static_cast<qsizetype>(archive.size()));
-    return MetadataBlob::decodeChecked(bytes, archiveSize, 256 * 1024).transform(observeFileRating);
+    return MetadataBlob::decodeChecked(archive, archiveSize, 256 * 1024).transform(observeFileRating);
 }
 
 CoreResult<std::optional<CoreStore::CurrentFileCapture>> CoreStore::currentFileCapture(std::string_view file) const
@@ -3820,7 +3806,7 @@ CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64
             }
             auto [expectedDevice, expectedInode] = resolveExpectedRoot(rows, 7, 8, 9, 10, confirmed);
             result.push_back({rows.integer(0), std::string(rows.text(1)),
-                QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())),
+                std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size()),
                 rows.integer(3) != 0, static_cast<RatingIntentState>(rows.integer(4)),
                 unavailable,
                 rows.null(6) ? std::string{} : std::string(rows.text(6)),
@@ -3845,15 +3831,14 @@ CoreResult<void> CoreStore::finishRatingRetirement(std::int64_t intent, std::str
             intent, attempt, sqlite3_db_filename(db->sql.get(), "main"), readInstallation(db->sql).localGeneration);
         if (!row.next()) fail(CoreErrorCode::StaleRevision, "Rating retirement lost its completed receipt");
         const auto stored = row.bytes(0);
-        auto proof = RatingPublicationProof::restore(QByteArray::fromRawData(
-            reinterpret_cast<const char *>(stored.data()), static_cast<qsizetype>(stored.size())));
+        auto proof = RatingPublicationProof::restore(
+            std::string_view(reinterpret_cast<const char *>(stored.data()), stored.size()));
         if (!proof || proof->sideName.empty()) fail(CoreErrorCode::Storage, "Invalid rating retirement receipt");
         if (!proof->retired) {
             proof->retired = true;
             const auto receipt = proof->manifest();
             write(db->sql, "UPDATE ops_rating_publication SET manifest=?2 WHERE intent=?1", intent,
-                musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(receipt.constData()),
-                    static_cast<std::size_t>(receipt.size())));
+                musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(receipt.data()), receipt.size()));
             recordStamp(db->sql);
         }
         tx.commit();
@@ -3875,8 +3860,8 @@ CoreResult<void> CoreStore::finishRatingCleanup(std::int64_t intent, std::string
         if (!row.next()) fail(CoreErrorCode::StaleRevision, "Rating cleanup lost its settled journal");
         const auto disposition = static_cast<RatingIntentState>(row.integer(0));
         const auto stored = row.bytes(1);
-        auto proof = RatingPublicationProof::restore(QByteArray::fromRawData(
-            reinterpret_cast<const char *>(stored.data()), static_cast<qsizetype>(stored.size())));
+        auto proof = RatingPublicationProof::restore(
+            std::string_view(reinterpret_cast<const char *>(stored.data()), stored.size()));
         if (!proof || (disposition != RatingIntentState::ExternalConflict && proof->sideName.empty()))
             fail(CoreErrorCode::Storage, "Invalid rating cleanup receipt");
         if (disposition == RatingIntentState::ExternalConflict) {
@@ -3886,8 +3871,7 @@ CoreResult<void> CoreStore::finishRatingCleanup(std::int64_t intent, std::string
                 proof->retired = true;
                 const auto receipt = proof->manifest();
                 write(db->sql, "UPDATE ops_rating_publication SET manifest=?2 WHERE intent=?1", intent,
-                    musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(receipt.constData()),
-                        static_cast<std::size_t>(receipt.size())));
+                    musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(receipt.data()), receipt.size()));
                 recordStamp(db->sql);
             }
         } else {
@@ -3899,14 +3883,14 @@ CoreResult<void> CoreStore::finishRatingCleanup(std::int64_t intent, std::string
     });
 }
 
-CoreResult<void> CoreStore::recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest)
+CoreResult<void> CoreStore::recordRatingJournal(const RatingMirrorClaim &claim, std::string_view manifest)
 {
     return storeResult([&] {
         if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Rating journal requires the owner");
         Transaction tx(db->sql);
         if (readRatingClaim(db->sql, claim.intent, claim.attempt) != claim)
             fail(CoreErrorCode::StaleRevision, "Rating claim changed before recording the prepared file");
-        if (manifest.isEmpty() || manifest.size() > 8192)
+        if (manifest.empty() || manifest.size() > 8192)
             fail(CoreErrorCode::ResourceRefused, "Rating journal entry exceeds the proof limit");
         Query missingRoot(db->sql, R"(SELECT p.file_rid,r.absolute_path,p.relative_path,w.version
             FROM ops_rating_intent i
@@ -3925,8 +3909,8 @@ CoreResult<void> CoreStore::recordRatingJournal(const RatingMirrorClaim &claim, 
             }
         }
         write(db->sql, "INSERT INTO ops_rating_publication(intent,attempt,manifest) VALUES(?1,?2,?3)",
-            claim.intent, claim.attempt, musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(manifest.constData()),
-                static_cast<std::size_t>(manifest.size())));
+            claim.intent, claim.attempt, musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(manifest.data()),
+                manifest.size()));
         recordStamp(db->sql);
         tx.commit();
         const auto witnessed = storeResult([&] { PairProtocol::publish(*this); });
@@ -4453,8 +4437,8 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
         std::optional<RatingPublicationProof> proof;
         if (journal && !held.null(8)) {
             const auto raw = held.bytes(8);
-            auto restored = RatingPublicationProof::restore(QByteArray::fromRawData(
-                reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())));
+            auto restored = RatingPublicationProof::restore(
+                std::string_view(reinterpret_cast<const char *>(raw.data()), raw.size()));
             if (!restored) fail(CoreErrorCode::Storage, "Invalid rating publication manifest");
             proof = std::move(*restored);
         }
@@ -4504,16 +4488,26 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             }
             return proof->verifyAnchoredWitness(proof->before);
         };
+        const auto bytesToHex = [](std::string_view raw) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            std::string hex;
+            hex.reserve(raw.size() * 2);
+            for (const unsigned char b : raw) {
+                hex.push_back(kHex[b >> 4]);
+                hex.push_back(kHex[b & 0x0F]);
+            }
+            return hex;
+        };
         const auto publishedFileMatches = [&] {
             if (!published) return false;
             if (proof) {
-                if (proof->sideName.empty() || proof->sourcePath != published->tags.path.toStdString()) return false;
+                if (proof->sideName.empty() || proof->sourcePath != published->tags.path) return false;
                 if (published->witness.signature != proof->output.signature
                     || !muzaiten::fs_identity::devicesMatchPersisted(proof->output.device, published->witness.device)
                     || published->witness.inode != proof->output.inode)
                     return false;
                 if (!proof->verifyAnchoredWitness(published->witness)) return false;
-            } else if (scanPathWitness(published->tags.path.toStdString()) != published->witness) {
+            } else if (scanPathWitness(published->tags.path) != published->witness) {
                 return false;
             }
             if (published->content) {
@@ -4521,7 +4515,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                     || published->content->duration() != published->tags.duration)
                     return false;
                 if (proof && (!published->content->whole()
-                        || published->content->whole()->sha256 != proof->outputHash.toHex().toStdString()))
+                        || published->content->whole()->sha256 != bytesToHex(proof->outputHash)))
                     return false;
             }
             return true;
@@ -4577,7 +4571,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             const auto liveRecordings = validActGroup
                 ? readCanonical(db->sql, AliasRelation::SameAs, actRecording, GraphTrust{}, groupBudget).members
                 : std::vector<std::string>{};
-            const std::string beforeHex = proof->beforeHash.toHex().toStdString();
+            const std::string beforeHex = bytesToHex(proof->beforeHash);
             Query current(db->sql, R"(SELECT p.present,p.pending,p.version,r.absolute_path,p.relative_path,
                     NOT EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root),
                     NOT EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid),
@@ -4635,8 +4629,8 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                 : std::vector<std::string>{};
             const auto packed = encodeRatingWitness(published->witness);
             write(db->sql, "UPDATE ops_rating_intent SET delivered_native=?2 WHERE intent=?1", intent, musicdata::ByteView(packed));
-            const std::string beforeHex = proof ? proof->beforeHash.toHex().toStdString() : std::string{};
-            const std::string outputHex = proof ? proof->outputHash.toHex().toStdString() : std::string{};
+            const std::string beforeHex = proof ? bytesToHex(proof->beforeHash) : std::string{};
+            const std::string outputHex = proof ? bytesToHex(proof->outputHash) : std::string{};
             bool captureCurrent = false;
             Query placement(db->sql, R"(SELECT p.root,r.epoch,r.absolute_path,p.relative_path,p.version,p.pending,
                     p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,i.public_id,p.present,
@@ -4654,7 +4648,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                 const auto expectedPath = rootPath + (rootPath == "/" ? "" : "/") + rel;
                 const std::string fileId(placement.text(9));
                 const bool placementPresent = placement.integer(10) != 0;
-                if (expectedPath == published->tags.path.toStdString()) {
+                if (expectedPath == published->tags.path) {
                     if (published->content && !published->content->verifyLocation(rootPath, rel)) {
                         if (!publishedFileMatches())
                             fail(CoreErrorCode::StaleRevision, "Published rating changed before acknowledgement");
@@ -4840,8 +4834,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                     proof->retired = true;
                     const auto receipt = proof->manifest();
                     write(db->sql, "UPDATE ops_rating_publication SET settled=1,manifest=?2 WHERE intent=?1", intent,
-                        musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(receipt.constData()),
-                            static_cast<std::size_t>(receipt.size())));
+                        musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(receipt.data()), receipt.size()));
                 } else {
                     write(db->sql, "UPDATE ops_rating_publication SET settled=1 WHERE intent=?1", intent);
                 }
@@ -4964,16 +4957,16 @@ std::atomic<std::uint64_t> g_observationCollisionRefusals{0};
 }
 
 std::uint64_t detail::recordObservationCollisionRefusal(std::string_view context,
-    const ExtensionCatalogue::ObservationIdentity &key)
+    const ObservationIdentity &key)
 {
     const auto count = g_observationCollisionRefusals.fetch_add(1, std::memory_order_relaxed) + 1;
     std::fprintf(stderr,
         "Refusing durable observation on colliding v29 coordinate %.*s "
         "ext=%s account=%s service=%s item=%s key=%s record_kind=%.*s refusals=%llu\n",
         static_cast<int>(context.size()), context.data(),
-        key.extension.toUtf8().constData(), key.account.toUtf8().constData(),
-        key.ref.service.toUtf8().constData(), key.ref.item.toUtf8().constData(),
-        key.ref.key.toUtf8().constData(),
+        key.extension.c_str(), key.account.c_str(),
+        key.service.c_str(), key.item.c_str(),
+        key.key.c_str(),
         static_cast<int>(musicdata::recordName(key.recordKind).size()),
         musicdata::recordName(key.recordKind).data(),
         static_cast<unsigned long long>(count));
@@ -5009,17 +5002,17 @@ CoreResult<bool> CoreStore::hasPairedHistoryListen(std::string_view recordingId)
     });
 }
 
-CoreResult<std::optional<std::string>> CoreStore::observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const
+CoreResult<std::optional<std::string>> CoreStore::observationIdentity(const ObservationIdentity &key) const
 {
     return storeResult([&]() -> std::optional<std::string> {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         if (!key.valid()) return std::nullopt;
         if (db->version < observationSchemaVersion) return std::nullopt;
-        const std::string ext = key.extension.toStdString();
-        const std::string acct = key.account.toStdString();
-        const std::string svc = key.ref.service.toStdString();
-        const std::string item = key.ref.item.toStdString();
-        const std::string opaque = key.ref.key.toStdString();
+        const std::string &ext = key.extension;
+        const std::string &acct = key.account;
+        const std::string &svc = key.service;
+        const std::string &item = key.item;
+        const std::string &opaque = key.key;
         const auto kind = musicdata::recordName(key.recordKind);
         if (db->version >= observationCoordinateSchemaVersion) {
             // Only the prepared statement belongs to the connection. Each lookup binds
@@ -5040,14 +5033,14 @@ CoreResult<std::optional<std::string>> CoreStore::observationIdentity(const Exte
             row->reset();
             db->observationLookup = std::move(row);
             if (found) return found;
-            if (key.scope == ExtensionCatalogue::ObservationScope::Account) {
+            if (key.scope == ObservationScope::Account) {
                 return detail::lookupActiveV29Observation(
                     db->sql, key, "lookup", db->version >= observationRetirementSchemaVersion,
                     ext, acct, svc, item, opaque, kind);
             }
             return std::nullopt;
         }
-        if (key.scope != ExtensionCatalogue::ObservationScope::Account) return std::nullopt;
+        if (key.scope != ObservationScope::Account) return std::nullopt;
         Query row(db->sql, R"(SELECT public_id FROM ops_observation_identity
             WHERE extension=?1 AND account=?2 AND service=?3 AND item=?4 AND opaque_key=?5
                 AND record_kind=?6)",
@@ -5289,11 +5282,11 @@ void CoreStore::startSourceIndex(std::shared_ptr<PublishedSources> output, const
         upgrade(db->sql, generation, cancelled);
         db->version = schemaVersion;
     }
-    const QString dbPath = QString::fromUtf8(db->file.native().data(), static_cast<qsizetype>(db->file.native().size()));
-    const QString cacheDir = AppPaths::cacheDir(db->profile, false);
-    const QString cachePath = (!cacheDir.isEmpty() && !dbPath.isEmpty())
-        ? projections::projectionCachePath(cacheDir, QStringLiteral("source-index"), dbPath)
-        : QString{};
+    const std::string dbPath = db->file.native();
+    const std::string cacheDir = AppPaths::cacheDir(db->profile, false);
+    const std::string cachePath = (!cacheDir.empty() && !dbPath.empty())
+        ? projections::projectionCachePath(cacheDir, "source-index", dbPath)
+        : std::string{};
     db->sources.publish(std::move(output), cancelled, cachePath, dbPath);
 }
 
@@ -5341,21 +5334,16 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
         if (std::holds_alternative<ApplyFileBindings>(command.body))
             beforeCommit = [&] { verifyBindingSources(db->sql, command.id); };
         if (const auto *reconcile = std::get_if<ReconcileLegacyIdentities>(&command.body)) {
-            const auto anchor = StoreGeneration::legacyAdoptionAnchor(
-                db->profile, QString::fromStdString(db->generation));
-            if (anchor.isEmpty())
+            const auto anchor = StoreGeneration::legacyAdoptionAnchor(db->profile, db->generation);
+            if (anchor.empty())
                 fail(CoreErrorCode::Rejected, "Legacy identity reconciliation requires an adopted generation");
             const auto bridge = StoreGeneration::bridgeRuntimeProfile(db->profile, anchor);
             const auto bridgeState = StorePaths::absolute(bridge.state);
             const auto bridgeData = StorePaths::absolute(bridge.data);
             const auto witnessPath = bridgeState / ".legacy-playback.sqlite";
             const auto rootsPath = bridgeData / "library.sqlite";
-            StorePaths::checkDatabase(
-                QString::fromUtf8(witnessPath.native().data(), static_cast<qsizetype>(witnessPath.native().size())),
-                bridgeState, true);
-            StorePaths::checkDatabase(
-                QString::fromUtf8(rootsPath.native().data(), static_cast<qsizetype>(rootsPath.native().size())),
-                bridgeData, true);
+            StorePaths::checkDatabase(witnessPath.native(), bridgeState, true);
+            StorePaths::checkDatabase(rootsPath.native(), bridgeData, true);
             reconcileContext = detail::LegacyReconciliationContext{witnessPath, rootsPath};
             beforeCommit = [&] {
                 rootsLock = detail::verifyLegacyIdentityProofs(db->sql, *reconcile, *reconcileContext, cancelled);
@@ -5437,7 +5425,7 @@ CoreResult<GenreSettings> CoreStore::genreSettings() const
     });
 }
 
-CoreResult<QString> CoreStore::editGenreSettings(const GenreSettingsEdit &edit, const std::function<bool()> &cancelled)
+CoreResult<std::string> CoreStore::editGenreSettings(const GenreSettingsEdit &edit, const std::function<bool()> &cancelled)
 {
     return storeResult([&] {
         if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Genre settings require the selected Core writer");
@@ -5466,33 +5454,30 @@ CoreResult<LocalCatalogueRevision> CoreStore::localCatalogueRevision() const
 
 namespace {
 
-std::string mpdField(const QString &value) { return value.toStdString(); }
-RowId mpdField(qint64 value) { return value; }
+const std::string &mpdField(const std::string &value) { return value; }
+RowId mpdField(std::int64_t value) { return value; }
+RowId mpdField(int value) { return value; }
 
-QString mpdText(const Query &row, int column)
+std::string mpdText(const Query &row, int column)
 {
-    const auto text = row.text(column);
-    return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size()));
+    return std::string(row.text(column));
 }
 
-QString mpdPath(const QString &uri, const QString &directory)
+std::string mpdPath(std::string_view uri, std::string_view directory)
 {
-    const std::string uriUtf8 = uri.toUtf8().toStdString();
-    if (!uriUtf8.empty() && uriUtf8.front() == '/') return uri;
-    const std::filesystem::path joined = std::filesystem::path(directory.toUtf8().toStdString()) / uriUtf8;
+    if (!uri.empty() && uri.front() == '/') return std::string(uri);
+    const std::filesystem::path joined = std::filesystem::path(directory) / uri;
     std::string clean = joined.lexically_normal().string();
     while (clean.size() > 1 && clean.back() == '/') clean.pop_back();
-    return QString::fromUtf8(clean.data(), static_cast<qsizetype>(clean.size()));
+    return clean;
 }
 
-QString mpdParentDir(const QString &path)
+std::string mpdParentDir(std::string_view path)
 {
     std::error_code ec;
-    const std::filesystem::path abs = std::filesystem::absolute(
-        std::filesystem::path(path.toUtf8().toStdString()), ec);
-    const std::filesystem::path parent = (ec ? std::filesystem::path(path.toUtf8().toStdString()) : abs).parent_path();
-    const std::string s = parent.string();
-    return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
+    const std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(path), ec);
+    const std::filesystem::path parent = (ec ? std::filesystem::path(path) : abs).parent_path();
+    return parent.string();
 }
 
 constexpr std::string_view mpdTrackSelect = R"(SELECT uri, music_directory, title, artist_name,
@@ -5500,13 +5485,12 @@ constexpr std::string_view mpdTrackSelect = R"(SELECT uri, music_directory, titl
     musicbrainz_artist_id, musicbrainz_album_artist_id, musicbrainz_album_id, musicbrainz_recording_id,
     musicbrainz_release_track_id FROM published_mpd_catalogue)";
 
-Track mpdTrack(const Query &row)
+CoreMpdTrack mpdTrack(const Query &row)
 {
-    Track track;
-    track.path = mpdPath(mpdText(row, 0), mpdText(row, 1));
+    CoreMpdTrack track;
+    track.path = mpdPath(row.text(0), row.text(1));
     track.parentDir = mpdParentDir(track.path);
-    const std::string fn = std::filesystem::path(track.path.toUtf8().toStdString()).filename().string();
-    track.filename = QString::fromUtf8(fn.data(), static_cast<qsizetype>(fn.size()));
+    track.filename = std::filesystem::path(track.path).filename().string();
     track.title = mpdText(row, 2);
     track.artistName = mpdText(row, 3);
     track.albumArtistName = mpdText(row, 4);
@@ -5515,12 +5499,11 @@ Track mpdTrack(const Query &row)
     track.discNumber = static_cast<int>(row.integer(7));
     track.durationMs = row.integer(8);
     track.date = mpdText(row, 9);
-    track.musicBrainz.artistId = mpdText(row, 10);
-    track.musicBrainz.albumArtistId = mpdText(row, 11);
-    track.musicBrainz.releaseId = mpdText(row, 12);
-    track.musicBrainz.recordingId = mpdText(row, 13);
-    track.musicBrainz.trackId = mpdText(row, 14);
-    track.mpdCatalogue = true;
+    track.mbArtistId = mpdText(row, 10);
+    track.mbAlbumArtistId = mpdText(row, 11);
+    track.mbReleaseId = mpdText(row, 12);
+    track.mbRecordingId = mpdText(row, 13);
+    track.mbTrackId = mpdText(row, 14);
     return track;
 }
 
@@ -5536,7 +5519,7 @@ CoreResult<bool> CoreStore::applyMpdImport(const MpdCatalogue::Step &step, const
         bool more = false;
         const auto *publication = std::get_if<MpdCatalogue::Publish>(&step);
         if (const auto *stage = std::get_if<MpdCatalogue::Stage>(&step)) {
-            const auto batch = stage->batch.toStdString();
+            const auto &batch = stage->batch;
             if (Query(db->sql, "SELECT 1 FROM mpd_catalogues WHERE batch=?", batch).next())
                 fail(CoreErrorCode::StaleRevision, "An MPD batch has already been published");
             write(db->sql, MpdSql::beginBatch, batch);
@@ -5546,10 +5529,10 @@ CoreResult<bool> CoreStore::applyMpdImport(const MpdCatalogue::Step &step, const
                 }, MpdCatalogue::fields(track));
             }
         } else if (publication) {
-            const auto batch = publication->batch.toStdString();
+            const auto &batch = publication->batch;
             write(db->sql, MpdSql::beginBatch, batch);
-            write(db->sql, MpdSql::publish, batch, publication->source.toStdString(),
-                publication->musicDirectory.toStdString(), publication->configPath.toStdString());
+            write(db->sql, MpdSql::publish, batch, publication->source,
+                publication->musicDirectory, publication->configPath);
             recordStamp(db->sql);
         } else {
             std::string retired;
@@ -5575,9 +5558,9 @@ CoreResult<bool> CoreStore::applyMpdImport(const MpdCatalogue::Step &step, const
     });
 }
 
-CoreResult<qint64> CoreStore::mpdSourceId() const
+CoreResult<std::int64_t> CoreStore::mpdSourceId() const
 {
-    return storeResult([&]() -> qint64 {
+    return storeResult([&]() -> std::int64_t {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         if (db->version < mpdSchemaVersion) return 0;
         Query row(db->sql, "SELECT id FROM mpd_catalogues ORDER BY id LIMIT 1");
@@ -5585,28 +5568,28 @@ CoreResult<qint64> CoreStore::mpdSourceId() const
     });
 }
 
-CoreResult<QString> CoreStore::mpdCatalogueRevision() const
+CoreResult<std::string> CoreStore::mpdCatalogueRevision() const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < mpdSchemaVersion) return QString{};
+        if (db->version < mpdSchemaVersion) return std::string{};
         Query row(db->sql, "SELECT group_concat(batch, ',') FROM (SELECT batch FROM mpd_catalogues ORDER BY id)");
         if (!row.next()) fail(CoreErrorCode::Storage, "MPD catalogue revision is missing");
         return mpdText(row, 0);
     });
 }
 
-CoreResult<QVector<Artist>> CoreStore::mpdAlbumArtists() const
+CoreResult<std::vector<CoreMpdArtist>> CoreStore::mpdAlbumArtists() const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        QVector<Artist> artists;
+        std::vector<CoreMpdArtist> artists;
         if (db->version < mpdSchemaVersion) return artists;
         Query rows(db->sql, R"(SELECT album_artist_name, COUNT(DISTINCT album_title)
             FROM published_mpd_catalogue WHERE album_artist_name != ''
             GROUP BY album_artist_name ORDER BY lower(album_artist_name))");
         while (rows.next()) {
-            Artist artist;
+            CoreMpdArtist artist;
             artist.name = mpdText(rows, 0);
             artist.albumCount = static_cast<int>(rows.integer(1));
             artists.push_back(std::move(artist));
@@ -5615,56 +5598,60 @@ CoreResult<QVector<Artist>> CoreStore::mpdAlbumArtists() const
     });
 }
 
-CoreResult<QVector<Album>> CoreStore::mpdAlbumsForArtist(const QString &artist) const
+CoreResult<std::vector<CoreMpdAlbum>> CoreStore::mpdAlbumsForArtist(std::string_view artist) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        QVector<Album> albums;
+        std::vector<CoreMpdAlbum> albums;
         if (db->version < mpdSchemaVersion) return albums;
         Query rows(db->sql, R"(SELECT album_title, MIN(date), COUNT(*), MIN(uri),
             (SELECT music_directory FROM published_mpd_catalogue p
                 WHERE p.album_artist_name=r.album_artist_name AND p.album_title IS r.album_title
                 ORDER BY uri, catalogue_id LIMIT 1)
             FROM published_mpd_catalogue r WHERE album_artist_name=?
-            GROUP BY album_title ORDER BY lower(album_title))", artist.toStdString());
+            GROUP BY album_title ORDER BY lower(album_title))", artist);
         while (rows.next()) {
-            Album album;
+            CoreMpdAlbum album;
             album.title = mpdText(rows, 0);
-            album.albumArtistName = artist;
+            album.albumArtistName = std::string(artist);
             album.date = mpdText(rows, 1);
             album.trackCount = static_cast<int>(rows.integer(2));
-            album.representativeDir = mpdParentDir(mpdPath(mpdText(rows, 3), mpdText(rows, 4)));
+            album.representativeDir = mpdParentDir(mpdPath(rows.text(3), rows.text(4)));
             albums.push_back(std::move(album));
         }
         return albums;
     });
 }
 
-CoreResult<QVector<Track>> CoreStore::mpdTracksForArtist(const QString &artist, const QStringList &albums) const
+CoreResult<std::vector<CoreMpdTrack>> CoreStore::mpdTracksForArtist(std::string_view artist,
+    const std::vector<std::string> &albums) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        QVector<Track> tracks;
+        std::vector<CoreMpdTrack> tracks;
         if (db->version < mpdSchemaVersion) return tracks;
-        auto filters = albums;
-        filters.removeAll(QString());
+        std::vector<std::string_view> filters;
+        filters.reserve(albums.size());
+        for (const auto &a : albums) {
+            if (!a.empty()) filters.push_back(a);
+        }
         std::string sql(mpdTrackSelect);
         sql += " WHERE album_artist_name=?";
-        if (!filters.isEmpty()) {
+        if (!filters.empty()) {
             sql += " AND album_title IN (?";
-            for (qsizetype i = 1; i < filters.size(); ++i) sql += ",?";
+            for (std::size_t i = 1; i < filters.size(); ++i) sql += ",?";
             sql += ")";
         }
         sql += " ORDER BY lower(album_title), disc_number, track_number, lower(title), catalogue_id, uri";
-        Query rows(db->sql, sql, artist.toStdString());
-        for (qsizetype i = 0; i < filters.size(); ++i)
-            rows.bindText(static_cast<int>(i + 2), filters[i].toStdString());
+        Query rows(db->sql, sql, artist);
+        for (std::size_t i = 0; i < filters.size(); ++i)
+            rows.bindText(static_cast<int>(i + 2), filters[i]);
         while (rows.next()) tracks.push_back(mpdTrack(rows));
         return tracks;
     });
 }
 
-CoreResult<void> CoreStore::visitMpdTracks(const std::function<bool(const Track &)> &visit) const
+CoreResult<void> CoreStore::visitMpdTracks(const std::function<bool(const CoreMpdTrack &)> &visit) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
@@ -6431,7 +6418,7 @@ bool listingOwnedBy(const Database &db, std::string_view extension, std::string_
 {
     if (extension.empty() || listing.empty() || musicdata::prefix(listing) != "listing")
         return false;
-    if (connection == ExtensionCatalogue::extensionOwnerAccountTokenUtf8)
+    if (connection == extensionOwnerAccountTokenUtf8)
         return false;
 
     Query rec(db, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
@@ -6455,7 +6442,7 @@ bool listingOwnedBy(const Database &db, std::string_view extension, std::string_
     if (!parsed) return false;
     const auto [instExt, instAcct] = *parsed;
     if (instExt != extension) return false;
-    const bool extensionOwned = instAcct == ExtensionCatalogue::extensionOwnerAccountTokenUtf8;
+    const bool extensionOwned = instAcct == extensionOwnerAccountTokenUtf8;
     if (!extensionOwned && (connection.empty() || instAcct != connection))
         return false;
 
@@ -6799,7 +6786,7 @@ CoreResult<std::optional<std::string>> CoreStore::listingForResolvedSubject(std:
                       AND l.record_kind='listing'
                     WHERE s.scope=1 AND s.public_id=?1 AND s.extension=?2
                       AND (s.account=?3 OR s.account=?4) AND s.record_kind<>'listing')",
-                    member, extension, connection, ExtensionCatalogue::extensionOwnerAccountTokenUtf8);
+                    member, extension, connection, extensionOwnerAccountTokenUtf8);
                 while (sibling.next()) {
                     budget.step();
                     const std::string id(sibling.text(0));
@@ -6832,7 +6819,7 @@ CoreResult<std::optional<std::string>> CoreStore::listingForResolvedSubject(std:
                       AND l.subject_kind=s.subject_kind AND l.record_kind='listing'
                     WHERE s.public_id=?1 AND s.extension=?2
                       AND (s.account=?3 OR s.account=?4) AND s.record_kind<>'listing')",
-                    member, extension, connection, ExtensionCatalogue::extensionOwnerAccountTokenUtf8);
+                    member, extension, connection, extensionOwnerAccountTokenUtf8);
                 while (legacy.next()) {
                     budget.step();
                     const std::string id(legacy.text(0));
@@ -6939,7 +6926,7 @@ CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::str
                         AND s.record_kind<>'listing'
                     WHERE l.scope=1 AND l.public_id=?1 AND l.record_kind='listing' AND l.extension=?2
                         AND (l.account=?3 OR l.account=?4))",
-                    listing, extension, connection, ExtensionCatalogue::extensionOwnerAccountTokenUtf8);
+                    listing, extension, connection, extensionOwnerAccountTokenUtf8);
                 while (sibling.next()) {
                     budget.step();
                     addCanonical(sibling.text(0));
@@ -6970,7 +6957,7 @@ CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::str
                         AND s.subject_kind=l.subject_kind AND s.record_kind<>'listing'
                     WHERE l.public_id=?1 AND l.record_kind='listing' AND l.extension=?2
                         AND (l.account=?3 OR l.account=?4))",
-                    listing, extension, connection, ExtensionCatalogue::extensionOwnerAccountTokenUtf8);
+                    listing, extension, connection, extensionOwnerAccountTokenUtf8);
                 while (legacy.next()) {
                     budget.step();
                     addCanonical(legacy.text(0));

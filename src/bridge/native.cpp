@@ -130,7 +130,7 @@ void seal()
 
 AppPaths::Profile privateProfile(const char *root)
 {
-    const auto path = QString::fromUtf8(root);
+    const std::string path = root ? std::string(root) : std::string();
     return {path, path + "/data", path + "/state", path + "/cache", path + "/config"};
 }
 
@@ -316,7 +316,7 @@ void radioProjection(const char *root, const char *generationValue, const char *
     owner.reset();
 
     Database config(QStringLiteral("bridge-radio-fixture"));
-    require(config.open(profile.data + QStringLiteral("/library.sqlite")), "Could not open bridge fixture configuration");
+    require(config.open(QString::fromStdString(profile.data) + QStringLiteral("/library.sqlite")), "Could not open bridge fixture configuration");
     RadioSources radio(&config, nullptr, std::make_shared<const HistoryPath>(path));
     const auto keys = radio.resolvedSongKeys();
     Database legacy(QStringLiteral("bridge-radio-oracle"));
@@ -382,13 +382,14 @@ void scrobbleFixture(const char *root, const char *snapshot, std::string_view ac
     // reads the historical catalogue without migrating the comparison specimen.
     if (!library.openReadOnly(QString::fromUtf8(snapshot)))
         throw std::runtime_error(library.lastError().toStdString());
-    ExtensionSecrets secrets({profile.root, profile.config, profile.state, profile.data},
-                             profile.state, Backend::Passphrase);
+    ExtensionSecrets secrets({QString::fromStdString(profile.root), QString::fromStdString(profile.config),
+                              QString::fromStdString(profile.state), QString::fromStdString(profile.data)},
+                             QString::fromStdString(profile.state), Backend::Passphrase);
     ScrobbleSessions routes(library, secrets, QString::fromUtf8(snapshot));
     const auto id = ScrobbleDestinationConfig::lastFmId();
     const bool createVault = action == "adopt";
     std::error_code vaultEc;
-    if (createVault || std::filesystem::exists(std::filesystem::path((profile.state + "/extension-credentials/vault").toStdString()), vaultEc)) {
+    if (createVault || std::filesystem::exists(std::filesystem::path(profile.state + "/extension-credentials/vault"), vaultEc)) {
         const bool opened = await<bool>([&](auto done) {
             secrets.vaultChanged = [&secrets, done] {
                 const auto state = secrets.vaultState();

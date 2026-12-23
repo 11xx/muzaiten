@@ -271,7 +271,7 @@ bool AppCore::recordSelectedHistoryEvent(std::string kind, const muzaiten::nativ
     using muzaiten::musicdata::TypeId;
     if (!m_catalogueOwner) return false;
     auto sent = m_catalogueOwner->submit(m_alive.token(), HistoryRuntimeRecord{TypeId::mint("evidence").format(),
-        std::move(kind), muzaiten::jsonqt::toJsonBytes(body)}, [this](CoreResult<void> result) {
+        std::move(kind), muzaiten::native::dumpJson(body)}, [this](CoreResult<void> result) {
             if (!result) historyFailed(QString::fromStdString(result.error().detail));
         });
     if (!sent) historyFailed(QString::fromStdString(sent.error().detail));

@@ -1,7 +1,7 @@
 #include "core/ThreadGuard.h"
 
-#include <QtGlobal>
 #include <atomic>
+#include <cassert>
 #include <thread>
 
 namespace {
@@ -21,6 +21,6 @@ bool ThreadGuard::onGuiThread()
 
 void ThreadGuard::assertNotGui(const char *operation)
 {
-    Q_ASSERT_X(!onGuiThread(), operation, "Runtime work must run outside the GUI thread");
-    Q_UNUSED(operation);
+    (void)operation;
+    assert(!onGuiThread() && "Runtime work must run outside the GUI thread");
 }

@@ -56,7 +56,7 @@ bool writeToneWav(const QString &path, quint32 sampleRate, int durationMs)
 PlaybackProfile pulseProfile()
 {
     PlaybackProfile profile;
-    profile.sink = QStringLiteral("pulse");
+    profile.sink = "pulse";
     profile.sharedSink = profile.sink;
     return profile;
 }
@@ -65,8 +65,8 @@ PlaybackProfile pulseProfile()
 PlaybackProfile transportProfile(const QString &transport)
 {
     PlaybackProfile profile;
-    profile.sink = transport;
-    profile.sharedSink = transport;
+    profile.sink = transport.toStdString();
+    profile.sharedSink = profile.sink;
     return profile;
 }
 
@@ -276,7 +276,7 @@ private slots:
         const QString virtualSink = QStringLiteral("muz_virtual_%1").arg(m_round);
         m_modules.insert(virtualSink, m_graph->addSink(virtualSink, QStringLiteral("Virtual mix")));
         PlaybackProfile profile = pulseProfile();
-        profile.sharedEndpoint = virtualSink;
+        profile.sharedEndpoint = virtualSink.toStdString();
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
         muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
@@ -290,7 +290,7 @@ private slots:
         QVERIFY2(initialTarget.has_value(), "expected an active playback stream");
         QCOMPARE(*initialTarget, virtualSink);
         QCOMPARE(backend.outputStatus().route, OutputStatus::Route::Preferred);
-        QCOMPARE(backend.outputStatus().preferredLabel, QStringLiteral("Virtual mix"));
+        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredLabel), QStringLiteral("Virtual mix"));
         QVERIFY(m_graph->carriesAudio(virtualSink));
 
         // A new device becomes the default, and a capture-only one appears.
@@ -333,8 +333,8 @@ private slots:
         SKIP_UNLESS_TRANSPORT(transport);
         const QString late = QStringLiteral("muz_late_%1").arg(m_round);
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = late;
-        profile.sharedEndpointLabel = QStringLiteral("Late device");
+        profile.sharedEndpoint = late.toStdString();
+        profile.sharedEndpointLabel = "Late device";
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
         muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
@@ -342,7 +342,7 @@ private slots:
         backend.play(url("long-a"));
         QCOMPARE(backend.state(), PlaybackBackend::State::Buffering);
         QCOMPARE(backend.outputStatus().route, OutputStatus::Route::Waiting);
-        QCOMPARE(backend.outputStatus().preferredLabel, QStringLiteral("Late device"));
+        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredLabel), QStringLiteral("Late device"));
         QTest::qWait(500);
         QVERIFY(m_graph->streams().isEmpty());
         // Another track picked while waiting replaces the held one.
@@ -352,14 +352,14 @@ private slots:
 
         m_modules.insert(late, m_graph->addSink(late));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
-        QVERIFY(backend.m_playingUri.endsWith(QStringLiteral("long-b.wav")));
+        QVERIFY(backend.m_playingUri.ends_with("long-b.wav"));
         QCOMPARE(awaitRoute(late), late);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 8000);
 
         m_graph->removeModule(m_modules.take(late));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Buffering, 8000);
         QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
-        QVERIFY(backend.outputStatus().currentEndpoint.isEmpty());
+        QVERIFY(backend.outputStatus().currentEndpoint.empty());
         const qint64 held = backend.position();
         QVERIFY2(held >= 1500, qPrintable(QString::number(held)));
 
@@ -375,7 +375,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
         QCOMPARE(awaitRoute(late), late);
         QVERIFY2(backend.position() >= held - 250, qPrintable(QString::number(backend.position())));
-        QCOMPARE(backend.outputStatus().preferredEndpoint, late);
+        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), late);
         QCOMPARE(errors.count(), 0);
         backend.stop();
     }
@@ -397,7 +397,7 @@ private slots:
         const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
         m_modules.insert(preferred, m_graph->addSink(preferred));
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = preferred;
+        profile.sharedEndpoint = preferred.toStdString();
         profile.sharedEndpointFallback = true;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
@@ -406,11 +406,11 @@ private slots:
         backend.play(url("long-a"));
         QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().currentEndpoint, preferred, 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(QString::fromStdString(backend.outputStatus().currentEndpoint), preferred, 8000);
 
         m_graph->removeModule(m_modules.take(preferred));
         QCOMPARE(awaitRoute(m_main), m_main);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().currentEndpoint, m_main, 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(QString::fromStdString(backend.outputStatus().currentEndpoint), m_main, 8000);
         QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().route, OutputStatus::Route::Fallback, 8000);
         QCOMPARE(backend.state(), PlaybackBackend::State::Playing);
         QTest::qWait(1500);
@@ -420,7 +420,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().route, OutputStatus::Route::Preferred, 8000);
         QTest::qWait(1500);
         QCOMPARE(adopted.count(), 0);
-        QCOMPARE(backend.outputStatus().preferredEndpoint, preferred);
+        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), preferred);
         QCOMPARE(errors.count(), 0);
         backend.stop();
     }
@@ -445,7 +445,7 @@ private slots:
         const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
         m_modules.insert(preferred, m_graph->addSink(preferred));
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = preferred;
+        profile.sharedEndpoint = preferred.toStdString();
         profile.sharedEndpointFallback = fallback;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
@@ -479,7 +479,7 @@ private slots:
         const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
         m_modules.insert(preferred, m_graph->addSink(preferred));
         PlaybackProfile profile = pulseProfile();
-        profile.sharedEndpoint = preferred;
+        profile.sharedEndpoint = preferred.toStdString();
         profile.releaseSinkOnPause = true;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
@@ -491,7 +491,7 @@ private slots:
         QVERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
         QTRY_COMPARE_WITH_TIMEOUT(adopted.count(), 1, 8000);
         QCOMPARE(adopted.first().at(0).toString(), m_other);
-        QCOMPARE(backend.outputStatus().preferredEndpoint, m_other);
+        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), m_other);
 
         backend.pause();
         QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
@@ -524,7 +524,7 @@ private slots:
         const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
         m_modules.insert(preferred, m_graph->addSink(preferred));
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = preferred;
+        profile.sharedEndpoint = preferred.toStdString();
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
         muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
@@ -559,7 +559,7 @@ private slots:
         const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
         m_modules.insert(preferred, m_graph->addSink(preferred));
         PlaybackProfile profile = pulseProfile();
-        profile.sharedEndpoint = preferred;
+        profile.sharedEndpoint = preferred.toStdString();
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
         muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
@@ -584,7 +584,7 @@ private slots:
         QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
 
         QTRY_COMPARE_WITH_TIMEOUT(adopted.count(), 1, 5000);
-        QCOMPARE(backend.outputStatus().preferredEndpoint, m_other);
+        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), m_other);
         backend.stop();
     }
 
@@ -609,7 +609,7 @@ private slots:
         const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
         m_modules.insert(preferred, m_graph->addSink(preferred));
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = preferred;
+        profile.sharedEndpoint = preferred.toStdString();
         profile.sharedEndpointFallback = fallback;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
@@ -631,7 +631,7 @@ private slots:
         }
         QTest::qWait(2000);
         QCOMPARE(adopted.count(), 0);
-        QCOMPARE(backend.outputStatus().preferredEndpoint, preferred);
+        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), preferred);
 
         m_modules.insert(preferred, m_graph->addSink(preferred));
         QCOMPARE(awaitRoute(preferred, 12000), preferred);
@@ -652,19 +652,19 @@ private slots:
         const QString name = QStringLiteral("muz-watch-%1").arg(m_round);
         PipeWireStreamWatch watch;
         muzaiten::test::NativeSignalSpy changed(watch.linkedSinkChanged);
-        QVERIFY(watch.start(name));
+        QVERIFY(watch.start(name.toStdString()));
         QProcess player;
         player.start(QStringLiteral("pw-cat"),
                      {QStringLiteral("--playback"), QStringLiteral("--target"), m_main,
                       QStringLiteral("-P"), QStringLiteral("{ node.name = \"%1\" }").arg(name), path("long-a")});
         QVERIFY(player.waitForStarted(3000));
-        QTRY_COMPARE_WITH_TIMEOUT(watch.linkedSink(), m_main, 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(QString::fromStdString(watch.linkedSink()), m_main, 8000);
         QVERIFY(m_graph->mixerMove(m_other));
-        QTRY_COMPARE_WITH_TIMEOUT(watch.linkedSink(), m_other, 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(QString::fromStdString(watch.linkedSink()), m_other, 8000);
         QTRY_VERIFY_WITH_TIMEOUT(!changed.isEmpty() && changed.last().first().toString() == m_other, 3000);
         player.kill();
         player.waitForFinished(3000);
-        QTRY_COMPARE_WITH_TIMEOUT(watch.linkedSink(), QString(), 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(QString::fromStdString(watch.linkedSink()), QString(), 8000);
         watch.stop();
     }
 
@@ -689,16 +689,16 @@ private slots:
         const QString name = QStringLiteral("muz-watch-%1").arg(m_round);
         PipeWireStreamWatch watch;
         muzaiten::test::NativeSignalSpy changed(watch.linkedSinkChanged);
-        QVERIFY(watch.start(name));
+        QVERIFY(watch.start(name.toStdString()));
         QProcess player;
         player.start(QStringLiteral("pw-cat"),
                      {QStringLiteral("--playback"), QStringLiteral("--target"), m_main,
                       QStringLiteral("-P"), QStringLiteral("{ node.name = \"%1\" }").arg(name), path("long-a")});
         QVERIFY(player.waitForStarted(3000));
         // The route is known to the watch, and its report is still queued.
-        QVERIFY(PrivateAudioGraph::waitFor([&] { return watch.linkedSink() == m_main; }));
+        QVERIFY(PrivateAudioGraph::waitFor([&] { return QString::fromStdString(watch.linkedSink()) == m_main; }));
         if (replaced) {
-            QVERIFY(watch.start(name + QStringLiteral("-other")));
+            QVERIFY(watch.start((name + QStringLiteral("-other")).toStdString()));
         } else {
             watch.stop();
         }
@@ -717,8 +717,8 @@ private slots:
     void endpointMonitorDropsEventsOfEndedRuns()
     {
         OutputEndpointMonitor monitor;
-        QVERIFY(monitor.start(QStringLiteral("pulsesink")));
-        QVERIFY(monitor.contains(m_other));
+        QVERIFY(monitor.start("pulsesink"));
+        QVERIFY(monitor.contains(m_other.toStdString()));
         muzaiten::test::NativeSignalSpy removed(monitor.endpointRemoved);
 
         m_graph->removeModule(m_modules.take(m_other));
@@ -726,11 +726,11 @@ private slots:
         QThread::msleep(800);
         monitor.stop();
         m_modules.insert(m_other, m_graph->addSink(m_other));
-        QVERIFY(monitor.start(QStringLiteral("pulsesink")));
-        QVERIFY(monitor.contains(m_other));
+        QVERIFY(monitor.start("pulsesink"));
+        QVERIFY(monitor.contains(m_other.toStdString()));
 
         QTest::qWait(500);
-        QVERIFY(monitor.contains(m_other));
+        QVERIFY(monitor.contains(m_other.toStdString()));
         QCOMPARE(removed.count(), 0);
         monitor.stop();
     }
@@ -754,7 +754,7 @@ private slots:
         m_modules.insert(preferred, m_graph->addSink(preferred));
         m_modules.insert(chosen, m_graph->addSink(chosen));
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = preferred;
+        profile.sharedEndpoint = preferred.toStdString();
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
         muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
@@ -765,14 +765,14 @@ private slots:
         // No event processing from the move until the new output is chosen.
         QVERIFY(m_graph->mixerMove(m_other));
         QThread::msleep(300);
-        profile.sharedEndpoint = chosen;
+        profile.sharedEndpoint = chosen.toStdString();
         backend.setProfile(profile);
 
         // As after an output change in the app, events run before the track
         // is reopened on the new output.
         QTest::qWait(1500);
         QCOMPARE(adopted.count(), 0);
-        QCOMPARE(backend.outputStatus().preferredEndpoint, chosen);
+        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), chosen);
         backend.play(url("long-b"));
         QCOMPARE(awaitRoute(chosen), chosen);
         const auto target = m_graph->requestedTarget();
@@ -805,9 +805,9 @@ private:
         return m_dir.filePath(QString::fromLatin1(name) + QStringLiteral(".wav"));
     }
 
-    QString url(const char *name) const
+    std::string url(const char *name) const
     {
-        return QString::fromUtf8(QUrl::fromLocalFile(path(name)).toEncoded());
+        return QUrl::fromLocalFile(path(name)).toEncoded().toStdString();
     }
 
     std::unique_ptr<PrivateAudioGraph> m_graph;

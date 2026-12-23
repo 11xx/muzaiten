@@ -2977,7 +2977,7 @@ muzaiten::domain::CoreStore *RuntimeIpcV2::ensureArtworkSyncCoreReader()
     }
     scheduleIdleMemoryTrim();
     const auto corePath = m_core.m_selectedHistory->corePath();
-    const QString targetFile = corePath.filePath();
+    const QString targetFile = QString::fromStdString(corePath.filePath());
     const std::string targetGen = corePath.generationId().text();
     if (!m_artworkSyncCoreReader
         || m_artworkSyncCoreFilePath != targetFile
@@ -4228,7 +4228,7 @@ void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop,
             postReleaseKey(job.dedupKey, false);
             continue;
         }
-        const QString targetCoreFile = job.corePath->filePath();
+        const QString targetCoreFile = QString::fromStdString(job.corePath->filePath());
         const std::string targetCoreGen = job.corePath->generationId().text();
         if (!coreReader || openCoreFilePath != targetCoreFile || openCoreGeneration != targetCoreGen) {
             coreReader.reset();

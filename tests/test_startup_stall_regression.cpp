@@ -44,18 +44,18 @@ class StubPlaybackBackend final : public PlaybackBackend {
 public:
     StubPlaybackBackend() = default;
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QString &) override {}
-    void loadPaused(const QString &) override {}
-    void prepareNext(const QString &) override {}
+    void play(const std::string &) override {}
+    void loadPaused(const std::string &) override {}
+    void prepareNext(const std::string &) override {}
     void pause() override {}
     void resume() override {}
     void stop() override {}
-    void seek(qint64) override {}
+    void seek(std::int64_t) override {}
     void setVolume(double) override {}
     State state() const override { return State::Stopped; }
     bool hasSource() const override { return false; }
-    qint64 position() const override { return 0; }
-    qint64 duration() const override { return 0; }
+    std::int64_t position() const override { return 0; }
+    std::int64_t duration() const override { return 0; }
 };
 
 bool writeSilentWav(const QString &path, int durationMs = 3000)
@@ -390,7 +390,7 @@ private slots:
         QVERIFY(!stderrBuf.contains("startup gst_init_start "));
 
         RuntimeIpcClient::Options opts;
-        opts.clientId = QStringLiteral("cmd1-witness");
+        opts.clientId = "cmd1-witness";
         opts.accessTier = muzaiten::AccessTier::Administrative;
         opts.autoSubscribe = false;
         RuntimeIpcClient client(opts);
@@ -399,8 +399,8 @@ private slots:
         std::optional<muzaiten::native::Json> cmd1Reply;
         QEventLoop cmd1Loop;
         timer.start();
-        client.connectToRuntime(stateDir);
-        QVERIFY(client.sendCommand(QStringLiteral("volume"), muzaiten::native::Json{{"percent", 64}},
+        client.connectToRuntime(stateDir.toStdString());
+        QVERIFY(client.sendCommand("volume", muzaiten::native::Json{{"percent", 64}},
                                    [&](const muzaiten::native::Json &r) {
                                        cmd1Reply = r;
                                        cmd1Loop.quit();
@@ -450,21 +450,21 @@ private slots:
         backend.setVolume(0.75);
         QCOMPARE(backend.isOutputInitialized(), false);
         QCOMPARE(backend.outputStatus().route, OutputStatus::Route::System);
-        QCOMPARE(backend.outputStatus().transport, QStringLiteral("silent"));
+        QCOMPARE(QString::fromStdString(backend.outputStatus().transport), QStringLiteral("silent"));
 
-        profile.sharedEndpoint = QStringLiteral("pinned_sink");
-        profile.sharedEndpointLabel = QStringLiteral("Pinned");
+        profile.sharedEndpoint = "pinned_sink";
+        profile.sharedEndpointLabel = "Pinned";
         backend.setProfile(profile);
         QCOMPARE(backend.isOutputInitialized(), false);
         QCOMPARE(backend.outputStatus().route, OutputStatus::Route::Unsupported);
-        QCOMPARE(backend.outputStatus().preferredLabel, QStringLiteral("Pinned"));
+        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredLabel), QStringLiteral("Pinned"));
 
         profile.sharedEndpoint.clear();
         backend.setProfile(profile);
         QCOMPARE(backend.isOutputInitialized(), false);
 
         // First playback lazily initializes GStreamer and plays cleanly.
-        backend.play(QString::fromUtf8(QUrl::fromLocalFile(wav).toEncoded()));
+        backend.play(QUrl::fromLocalFile(wav).toEncoded().toStdString());
         QCOMPARE(backend.isOutputInitialized(), true);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 5000);
         backend.stop();
@@ -472,7 +472,7 @@ private slots:
 
         // DSD support and shared endpoint queries remain fully functional.
         (void)backend.dsdSupport();
-        (void)backend.sharedEndpoints(QStringLiteral("auto"));
+        (void)backend.sharedEndpoints("auto");
     }
 };
 

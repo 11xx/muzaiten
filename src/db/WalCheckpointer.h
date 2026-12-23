@@ -3,11 +3,12 @@
 #include "app/StoreFile.h"
 #include "native/EventLoop.h"
 
-#include <QString>
-
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 
 // Checkpoints WAL-mode SQLite databases from its own thread, for stores whose
 // writes run on a runtime connection with automatic checkpointing turned off. A
@@ -49,9 +50,9 @@ public:
         int lastLogFrames = 0;
         int lastCheckpointedFrames = 0;
         CommitOutcome lastOutcome = CommitOutcome::BelowThreshold;
-        quint64 requestedEpoch = 0;
-        quint64 attemptEpoch = 0;
-        quint64 checkpointedEpoch = 0;
+        std::uint64_t requestedEpoch = 0;
+        std::uint64_t attemptEpoch = 0;
+        std::uint64_t checkpointedEpoch = 0;
     };
 
     static constexpr int kIdleCheckpointFrames = 500;
@@ -71,13 +72,13 @@ public:
     // Called from a watched connection's SQLite WAL commit hook. Wakes the
     // checkpointer thread immediately once the WAL reaches the forced threshold
     // and enforces the kMaxWalFrames durability boundary for non-GUI writers.
-    static CommitOutcome notifyWalCommit(const QString &databasePath, int walFrames);
+    static CommitOutcome notifyWalCommit(std::string_view databasePath, int walFrames);
     // Returns the latest checkpoint attempt/progress status for a watched store.
     static SlotStatus slotStatus(const StoreFile &file);
     // Optional synchronization hook invoked on the worker thread immediately
     // after PRAGMA wal_checkpoint(PASSIVE) returns and before publishing the
     // attempt/progress epochs, used by tests to exercise exact interleavings.
-    static void setAfterCheckpointHookForTest(std::function<void(const QString &databasePath, bool fromPoll)> hook);
+    static void setAfterCheckpointHookForTest(std::function<void(const std::string &databasePath, bool fromPoll)> hook);
     // Returns without joining. Completion follows worker cleanup and thread exit.
     void shutdown(muzaiten::native::AliveToken guard = {}, std::function<void()> done = {});
     bool isStopped() const;

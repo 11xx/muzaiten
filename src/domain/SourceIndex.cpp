@@ -785,7 +785,7 @@ void visitManagedLocalSourceGroups(const Database &db, const std::function<void(
 }
 
 void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled,
-    const QString &cachePath, const QString &dbPath)
+    const std::string &cachePath, const std::string &dbPath)
 {
     using Data = SourceIndex::Data;
     using Base = Data::Base;
@@ -802,7 +802,7 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
     Transaction read(db, false);
     std::string scope, legacyScope, stamp;
     bool checkpointed = false;
-    if (!cachePath.isEmpty() && !dbPath.isEmpty()) {
+    if (!cachePath.empty() && !dbPath.empty()) {
         Query meta(db, R"(SELECT printf('sources2|%s|%s|%d|%d|%d|',
             hex(local_generation),hex(writer_origin),application_id,user_version,schema_version),
             printf('%lld|%lld|%s',frontier,revision,(SELECT hex(token) FROM ops_stamp ORDER BY serial DESC LIMIT 1)),
@@ -832,7 +832,7 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
     // the large immutable index. Bind the receipt to both the index and the
     // checkpoint. Missing, torn or stale receipts only force another scan.
     constexpr std::array<char, 8> receiptMagic{'M', 'Z', 'T', 'S', 'R', 'O', 'K', 0};
-    const auto receiptPath = cachePath + QStringLiteral(".checked");
+    const std::string receiptPath = cachePath + ".checked";
     std::string receipt;
     std::shared_ptr<Base> candidate;
     if (!stamp.empty()) {

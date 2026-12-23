@@ -3,8 +3,6 @@
 #include "core/ScanFile.h"
 #include "core/FileRatingObservation.h"
 
-#include <QByteArray>
-
 #include <optional>
 #include <string>
 #include <utility>
@@ -45,7 +43,7 @@ struct RatingSplitChoice {
 
 struct RatingDifference {
     std::string recording, file;
-    QByteArray basis;
+    std::string basis;
     std::optional<std::string> split = {};
 };
 
@@ -56,18 +54,18 @@ struct RatingReviewRow {
     std::optional<int> intended, observed;
     std::optional<std::int64_t> version;
     bool observedMissing = false;
-    QString title, observation;
-    QString binding = {}, intendedFields = {};
+    std::string title, observation;
+    std::string binding = {}, intendedFields = {};
     std::optional<RatingDifference> difference = {};
     bool retirementPending = false;
-    QByteArray observedBasis = {};
+    std::string observedBasis = {};
     std::string preservedOriginal = {};
 };
 
 struct RatingJournalEntry {
     std::int64_t intent;
     std::string attempt;
-    QByteArray manifest;
+    std::string manifest;
     bool settled = false;
     RatingIntentState disposition = RatingIntentState::Pending;
     bool rootUnavailable = false;

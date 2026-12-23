@@ -1,11 +1,15 @@
 #include "playback/OutputEndpointMonitor.h"
 
-#include "native/EventLoop.h"
 #include "core/ThreadGuard.h"
+#include "native/EventLoop.h"
+#include "native/Utf8.h"
 #include "playback/AudioDeviceControl.h"
 #include "playback/GStreamerInit.h"
 
 #include <algorithm>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include <gst/gst.h>
 
@@ -13,29 +17,32 @@ namespace {
 
 // The stable name a sink element accepts as its target: PulseAudio devices
 // carry it as "internal-name", PipeWire devices as their node.name.
-QString endpointName(GstDevice *device)
+std::string endpointName(GstDevice *device)
 {
     if (g_object_class_find_property(G_OBJECT_GET_CLASS(device), "internal-name") != nullptr) {
         gchar *name = nullptr;
         g_object_get(G_OBJECT(device), "internal-name", &name, nullptr);
-        const QString result = QString::fromUtf8(name);
+        const std::string result = name != nullptr ? std::string(name) : std::string{};
         g_free(name);
-        if (!result.isEmpty()) {
+        if (!result.empty()) {
             return result;
         }
     }
-    QString result;
+    std::string result;
     if (GstStructure *props = gst_device_get_properties(device)) {
-        result = QString::fromUtf8(gst_structure_get_string(props, "node.name"));
+        const char *node = gst_structure_get_string(props, "node.name");
+        if (node != nullptr) {
+            result = node;
+        }
         gst_structure_free(props);
     }
     return result;
 }
 
-QString endpointLabel(GstDevice *device)
+std::string endpointLabel(GstDevice *device)
 {
     gchar *display = gst_device_get_display_name(device);
-    const QString label = QString::fromUtf8(display);
+    const std::string label = display != nullptr ? std::string(display) : std::string{};
     g_free(display);
     return label;
 }
@@ -45,17 +52,17 @@ struct ProviderRun {
     OutputEndpointMonitor *monitor = nullptr;
     muzaiten::native::EventLoop *loop = nullptr;
     muzaiten::native::AliveToken alive;
-    quint64 run = 0;
+    std::uint64_t run = 0;
 };
 
-GstDeviceProvider *makeProvider(const QString &sinkFactory)
+GstDeviceProvider *makeProvider(std::string_view sinkFactory)
 {
-    const QString provider = OutputEndpointMonitor::providerFor(sinkFactory);
-    if (provider.isEmpty()) {
+    const std::string provider = OutputEndpointMonitor::providerFor(sinkFactory);
+    if (provider.empty()) {
         return nullptr;
     }
     GStreamerInit::ensureInitialized();
-    return gst_device_provider_factory_get_by_name(provider.toLatin1().constData());
+    return gst_device_provider_factory_get_by_name(provider.c_str());
 }
 
 } // namespace
@@ -71,21 +78,21 @@ OutputEndpointMonitor::~OutputEndpointMonitor()
     stop();
 }
 
-QString OutputEndpointMonitor::providerFor(const QString &sinkFactory)
+std::string OutputEndpointMonitor::providerFor(std::string_view sinkFactory)
 {
-    if (sinkFactory == QStringLiteral("pulsesink")) {
-        return QStringLiteral("pulsedeviceprovider");
+    if (sinkFactory == "pulsesink") {
+        return "pulsedeviceprovider";
     }
-    if (sinkFactory == QStringLiteral("pipewiresink")) {
-        return QStringLiteral("pipewiredeviceprovider");
+    if (sinkFactory == "pipewiresink") {
+        return "pipewiredeviceprovider";
     }
     return {};
 }
 
-QVector<OutputEndpoint> OutputEndpointMonitor::probe(const QString &sinkFactory)
+std::vector<OutputEndpoint> OutputEndpointMonitor::probe(std::string_view sinkFactory)
 {
     MUZAITEN_ASSERT_NOT_GUI("OutputEndpointMonitor::probe");
-    QVector<OutputEndpoint> result;
+    std::vector<OutputEndpoint> result;
     GstDeviceProvider *provider = makeProvider(sinkFactory);
     if (provider == nullptr) {
         return result;
@@ -94,9 +101,9 @@ QVector<OutputEndpoint> OutputEndpointMonitor::probe(const QString &sinkFactory)
     for (GList *item = devices; item != nullptr; item = item->next) {
         auto *device = GST_DEVICE(item->data);
         if (gst_device_has_classes(device, "Audio/Sink")) {
-            const QString name = endpointName(device);
-            if (!name.isEmpty()) {
-                result.append({name, endpointLabel(device)});
+            const std::string name = endpointName(device);
+            if (!name.empty()) {
+                result.push_back({name, endpointLabel(device)});
             }
         }
     }
@@ -105,7 +112,7 @@ QVector<OutputEndpoint> OutputEndpointMonitor::probe(const QString &sinkFactory)
     return result;
 }
 
-bool OutputEndpointMonitor::start(const QString &sinkFactory)
+bool OutputEndpointMonitor::start(std::string_view sinkFactory)
 {
     stop();
     m_provider = makeProvider(sinkFactory);
@@ -127,8 +134,8 @@ bool OutputEndpointMonitor::start(const QString &sinkFactory)
                 gst_message_parse_device_removed(message, &device);
             }
             if (device != nullptr && gst_device_has_classes(device, "Audio/Sink")) {
-                const QString name = endpointName(device);
-                const QString label = endpointLabel(device);
+                const std::string name = endpointName(device);
+                const std::string label = endpointLabel(device);
                 const auto *source = static_cast<const ProviderRun *>(userData);
                 OutputEndpointMonitor *monitor = source->monitor;
                 // Dropped if the monitor is gone or this run ended meanwhile.
@@ -165,9 +172,9 @@ bool OutputEndpointMonitor::start(const QString &sinkFactory)
     for (GList *item = devices; item != nullptr; item = item->next) {
         auto *device = GST_DEVICE(item->data);
         if (gst_device_has_classes(device, "Audio/Sink")) {
-            const QString name = endpointName(device);
-            if (!name.isEmpty()) {
-                m_endpoints.insert(name, endpointLabel(device));
+            const std::string name = endpointName(device);
+            if (!name.empty()) {
+                m_endpoints[name] = endpointLabel(device);
             }
         }
     }
@@ -190,35 +197,35 @@ void OutputEndpointMonitor::stop()
     m_endpoints.clear();
 }
 
-QVector<OutputEndpoint> OutputEndpointMonitor::endpoints() const
+std::vector<OutputEndpoint> OutputEndpointMonitor::endpoints() const
 {
-    QVector<OutputEndpoint> result;
+    std::vector<OutputEndpoint> result;
     result.reserve(m_endpoints.size());
-    for (auto it = m_endpoints.cbegin(); it != m_endpoints.cend(); ++it) {
-        result.append({it.key(), it.value()});
+    for (const auto &[k, v] : m_endpoints) {
+        result.push_back({k, v});
     }
     std::sort(result.begin(), result.end(), [](const OutputEndpoint &a, const OutputEndpoint &b) {
-        return a.label.localeAwareCompare(b.label) < 0;
+        return muzaiten::native::caseFold(a.label) < muzaiten::native::caseFold(b.label);
     });
     return result;
 }
 
-void OutputEndpointMonitor::add(const QString &name, const QString &label)
+void OutputEndpointMonitor::add(const std::string &name, const std::string &label)
 {
-    if (name.isEmpty()) {
+    if (name.empty()) {
         return;
     }
     AudioDeviceControl::invalidateSnapshot();
     const bool known = m_endpoints.contains(name);
-    m_endpoints.insert(name, label);
+    m_endpoints[name] = label;
     if (!known) {
         endpointAdded(name);
     }
 }
 
-void OutputEndpointMonitor::remove(const QString &name)
+void OutputEndpointMonitor::remove(const std::string &name)
 {
-    if (m_endpoints.remove(name) > 0) {
+    if (m_endpoints.erase(name) > 0) {
         AudioDeviceControl::invalidateSnapshot();
         endpointRemoved(name);
     }

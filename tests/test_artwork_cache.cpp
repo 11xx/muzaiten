@@ -10,7 +10,7 @@
 #include <QTest>
 #include <QUuid>
 
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "extensions/ExtensionArtwork.h"
 #include "scanner/ArtworkCache.h"
 #include "scanner/ArtworkCodec.h"

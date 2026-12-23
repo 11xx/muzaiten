@@ -33,7 +33,14 @@ Value signedNumber(RowId n) { return n < 0 ? Value{Negative{std::uint64_t(-(n + 
 
 std::string hex(const Digest &digest)
 {
-    return QByteArray(reinterpret_cast<const char *>(digest.data()), digest.size()).toHex().toStdString();
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(digest.size() * 2);
+    for (const std::uint8_t b : digest) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0Fu]);
+    }
+    return out;
 }
 
 std::string_view inventoryKey(RecordKind kind)

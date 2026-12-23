@@ -73,10 +73,10 @@ QString pathIn(const QString &dir, const QString &file)
 QString sourcePath(const StoreGeneration &profile, Store store)
 {
     switch (store) {
-    case Store::Library: return profile.library(false).path();
-    case Store::Playlists: return profile.playlists(false).path();
-    case Store::History: return profile.history(false).path();
-    case Store::State: return profile.settings(false).path();
+    case Store::Library: return QString::fromStdString(profile.library(false).path());
+    case Store::Playlists: return QString::fromStdString(profile.playlists(false).path());
+    case Store::History: return QString::fromStdString(profile.history(false).path());
+    case Store::State: return QString::fromStdString(profile.settings(false).path());
     }
     qFatal("Unknown legacy store");
 }
@@ -895,19 +895,20 @@ void Capture::recheck() const
 std::unique_ptr<Capture> capture(const StoreGeneration &generation, const CaptureOptions &options)
 {
     checkCancel(options);
-    const auto stateDir = AppPaths::stateDir(generation.profile(), false);
+    const std::string stateDirStd = AppPaths::stateDir(generation.profile(), false);
+    const QString stateDir = QString::fromStdString(stateDirStd);
     if (!exists(stateDir))
         refuse(Store::State, sourcePath(generation, Store::State), QStringLiteral("The legacy source database is missing"));
-    const auto instancePath = IpcSocket::lockPath(stateDir);
+    const std::string instancePathStd = IpcSocket::lockPath(stateDirStd);
+    const QString instancePath = QString::fromStdString(instancePathStd);
     auto lease = exclusiveDirectoryLock(stateDir);
     if (exists(instancePath)) {
         struct stat info{};
-        const std::string encoded = instancePath.toStdString();
-        if (::lstat(encoded.c_str(), &info) != 0 ||
+        if (::lstat(instancePathStd.c_str(), &info) != 0 ||
             !S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_uid != ::geteuid())
             refuse(QStringLiteral("profile"), instancePath, QStringLiteral("The runtime ownership file is unsafe"));
     }
-    auto instance = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(instancePath.toStdString()));
+    auto instance = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(instancePathStd));
     instance->setStaleLockTimeMs(0);
     if (!instance->tryLock())
         refuse(QStringLiteral("profile"), instancePath, QStringLiteral("Muzaiten or an offline owner holds the profile lock"));
@@ -923,8 +924,10 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
     }
     for (const auto &store : locked) store.checkUnchanged();
 
-    const QString parent = options.scratchParent.isEmpty() ? generation.profile().cache : options.scratchParent;
-    const auto scratchPath = StorePaths::resolvedPath(pathIn(parent, QStringLiteral("legacy-bridge")));
+    const QString parent = options.scratchParent.isEmpty()
+        ? QString::fromStdString(generation.profile().cache)
+        : options.scratchParent;
+    const auto scratchPath = StorePaths::resolvedPath(pathIn(parent, QStringLiteral("legacy-bridge")).toStdString());
     for (const auto &dir : {generation.profile().state, generation.profile().data}) {
         const auto sourceDir = StorePaths::resolvedPath(dir);
         if (StorePaths::within(scratchPath, sourceDir) || StorePaths::within(sourceDir, scratchPath))

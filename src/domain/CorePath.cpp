@@ -8,6 +8,7 @@
 #include "musicdata/TypeId.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
+#include "native/Utf8.h"
 
 #include <sqlite3.h>
 
@@ -29,17 +30,16 @@ namespace {
 namespace fs = std::filesystem;
 using musicdata::TypeId;
 
-QString displayPath(const fs::path &path)
+std::string displayPath(const fs::path &path)
 {
-    const auto &native = path.native();
-    return QString::fromUtf8(native.data(), static_cast<qsizetype>(native.size()));
+    return path.native();
 }
 
-fs::path checkedDirectory(const QString &name, const fs::path &root)
+fs::path checkedDirectory(std::string_view name, const fs::path &root)
 {
     const auto path = StorePaths::contained(name, root);
-    if (name.isEmpty() || StorePaths::absolute(name) != path || displayPath(path) != name)
-        throw StorePaths::Refusal(name, QStringLiteral("Core directory must use its canonical path"));
+    if (name.empty() || StorePaths::absolute(name) != path || displayPath(path) != name)
+        throw StorePaths::Refusal(std::string(name), "Core directory must use its canonical path");
     return path;
 }
 
@@ -51,7 +51,7 @@ void checkPrivateDirectories(const fs::path &root, const fs::path &directory)
         if ((result == 0 && (!S_ISDIR(info.st_mode) || info.st_uid != geteuid()
                                 || (info.st_mode & (S_IWGRP | S_IWOTH))))
             || (result != 0 && errno != ENOENT)) {
-            throw StorePaths::Refusal(displayPath(path), QStringLiteral("Core directory is not private"));
+            throw StorePaths::Refusal(displayPath(path), "Core directory is not private");
         }
         if (path == root)
             return;
@@ -60,7 +60,7 @@ void checkPrivateDirectories(const fs::path &root, const fs::path &directory)
 
 std::pair<fs::path, fs::path> checkedProfileData(const AppPaths::Profile &profile)
 {
-    if (profile.root.isEmpty()) {
+    if (profile.root.empty()) {
         const auto data = StorePaths::ordinaryDataRoot(profile);
         return {data, data};
     }
@@ -68,17 +68,17 @@ std::pair<fs::path, fs::path> checkedProfileData(const AppPaths::Profile &profil
     checkedDirectory(profile.root, root);
     const auto data = checkedDirectory(profile.data, root);
     if (data == root)
-        throw StorePaths::Refusal(profile.data, QStringLiteral("Core data must be below the isolated root"));
+        throw StorePaths::Refusal(profile.data, "Core data must be below the isolated root");
     for (const auto &category : {profile.state, profile.cache, profile.config}) {
         const auto sibling = checkedDirectory(category, root);
         if (StorePaths::within(data, sibling) || StorePaths::within(sibling, data))
-            throw StorePaths::Refusal(category, QStringLiteral("Core data overlaps another profile category"));
+            throw StorePaths::Refusal(category, "Core data overlaps another profile category");
         checkPrivateDirectories(root, sibling);
     }
     return {root, data};
 }
 CoreResult<fs::path> generationPointerFile(const AppPaths::Profile &profile, const char *name,
-    const QString &aliasMessage)
+    std::string_view aliasMessage)
 {
     try {
         const auto [root, data] = checkedProfileData(profile);
@@ -89,7 +89,7 @@ CoreResult<fs::path> generationPointerFile(const AppPaths::Profile &profile, con
         const auto text = displayPath(file);
         const auto resolved = StorePaths::contained(text, data);
         if (StorePaths::absolute(text) != resolved)
-            throw StorePaths::Refusal(text, aliasMessage);
+            throw StorePaths::Refusal(text, std::string(aliasMessage));
         return file;
     } catch (const StorePaths::Refusal &error) {
         return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
@@ -97,7 +97,7 @@ CoreResult<fs::path> generationPointerFile(const AppPaths::Profile &profile, con
 }
 
 CoreResult<SelectedGenerationRecord> readGenerationPointer(const AppPaths::Profile &profile, const char *name,
-    const QString &aliasMessage, const char *missingMessage, const char *label)
+    std::string_view aliasMessage, const char *missingMessage, const char *label)
 {
     const auto path = generationPointerFile(profile, name, aliasMessage);
     if (!path) return std::unexpected(path.error());
@@ -684,18 +684,18 @@ bool isCanonicalReceiptLineage(std::string_view sourceInstallation,
         && installedHistoryOrigin != sourceHistoryOrigin;
 }
 
-QString CorePath::filePath() const
+std::string CorePath::filePath() const
 {
     return displayPath(file);
 }
 
-QString HistoryPath::filePath() const
+std::string HistoryPath::filePath() const
 {
     return displayPath(file);
 }
 
 CoreResult<CorePath> CorePath::checked(const AppPaths::Profile &profile, const GenerationId &generation,
-    const QString &explicitFile)
+    std::string_view explicitFile)
 {
     if (const auto valid = GenerationId::parse(generation.text()); !valid)
         return std::unexpected(valid.error());
@@ -705,8 +705,8 @@ CoreResult<CorePath> CorePath::checked(const AppPaths::Profile &profile, const G
         checkedDirectory(displayPath(directory), data);
         checkPrivateDirectories(root, directory);
         const auto file = directory / "core.sqlite";
-        if (!explicitFile.isEmpty() && explicitFile != displayPath(file))
-            throw StorePaths::Refusal(explicitFile, QStringLiteral("Explicit Core path differs from the selected generation"));
+        if (!explicitFile.empty() && explicitFile != displayPath(file))
+            throw StorePaths::Refusal(std::string(explicitFile), "Explicit Core path differs from the selected generation");
         StorePaths::checkDatabase(displayPath(file), data, true);
         return CorePath(profile, generation, file);
     } catch (const StorePaths::Refusal &error) {
@@ -741,7 +741,7 @@ CoreResult<CorePath> CorePath::checkedFreshStaging(const AppPaths::Profile &prof
     const auto valid = GenerationId::parse(generation.text());
     if (!valid)
         return std::unexpected(valid.error());
-    if (profile.root.isEmpty())
+    if (profile.root.empty())
         return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Fresh restore staging requires an isolated profile"});
     try {
         const auto [root, data] = checkedProfileData(profile);
@@ -783,13 +783,13 @@ CoreResult<void> CorePath::recheck() const
 CoreResult<fs::path> HistoryPath::selectedFile(const AppPaths::Profile &profile)
 {
     return generationPointerFile(profile, "selected.cbor",
-        QStringLiteral("Selected generation pointer uses an alias"));
+        "Selected generation pointer uses an alias");
 }
 
 CoreResult<SelectedGenerationRecord> HistoryPath::readSelectedGeneration(const AppPaths::Profile &profile)
 {
     return readGenerationPointer(profile, "selected.cbor",
-        QStringLiteral("Selected generation pointer uses an alias"),
+        "Selected generation pointer uses an alias",
         "No selected store generation is configured",
         "selected store generation pointer");
 }
@@ -797,7 +797,7 @@ CoreResult<SelectedGenerationRecord> HistoryPath::readSelectedGeneration(const A
 CoreResult<SelectedGenerationRecord> HistoryPath::readLegacyRollback(const AppPaths::Profile &profile)
 {
     return readGenerationPointer(profile, legacyRollbackName,
-        QStringLiteral("Legacy rollback receipt uses an alias"),
+        "Legacy rollback receipt uses an alias",
         "No legacy rollback receipt is configured",
         "legacy rollback receipt");
 }
@@ -985,7 +985,7 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
 CoreResult<FreshRestoreSelectionReceipt> HistoryPath::readFreshRestoreReceipt(
     const AppPaths::Profile &profile)
 {
-    if (profile.root.isEmpty())
+    if (profile.root.empty())
         return std::unexpected(CoreError{CoreErrorCode::Unopened, "Missing restore receipt"});
     fs::path rootPath;
     try {
@@ -1600,8 +1600,8 @@ CoreResult<void> HistoryPath::checkNotUnpublishedFreshRestoreStage(const AppPath
             current = parent;
         }
     };
-    const auto addPathAndAncestors = [&](const QString &value) {
-        if (value.isEmpty()) return;
+    const auto addPathAndAncestors = [&](std::string_view value) {
+        if (value.empty()) return;
         try {
             addAncestors(StorePaths::resolvedPath(value));
         } catch (const StorePaths::Refusal &) {
@@ -1613,9 +1613,11 @@ CoreResult<void> HistoryPath::checkNotUnpublishedFreshRestoreStage(const AppPath
     addPathAndAncestors(profile.root);
     for (const auto &category : {profile.data, profile.state, profile.cache, profile.config})
         addPathAndAncestors(category);
-    const QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR").trimmed();
-    if (!runtimeDir.isEmpty())
-        addPathAndAncestors(runtimeDir);
+    if (const char *rawRuntimeDir = std::getenv("XDG_RUNTIME_DIR"); rawRuntimeDir != nullptr) {
+        const std::string_view runtimeDir = muzaiten::native::trim(rawRuntimeDir);
+        if (!runtimeDir.empty())
+            addPathAndAncestors(runtimeDir);
+    }
 
     for (const auto &candidate : candidates) {
         if (const auto ok = checkDirectoryNotUnpublishedFreshStage(candidate); !ok)
@@ -1900,7 +1902,7 @@ CoreResult<void> HistoryPath::checkNotUnpublishedRestoreStage(
     if (const auto freshCheck = checkNotUnpublishedFreshRestoreStage(profile); !freshCheck)
         return freshCheck;
     const auto ownerPath = generationPointerFile(profile, ".muzaiten-restore.owner",
-        QStringLiteral("Restore staging ownership file uses an alias"));
+        "Restore staging ownership file uses an alias");
     if (!ownerPath) return std::unexpected(ownerPath.error());
 
     const int fd = ::open(ownerPath->c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -2053,12 +2055,12 @@ CoreResult<void> HistoryPath::checkNotUnpublishedRestoreStage(
 }
 
 CoreResult<HistoryPath> HistoryPath::checked(const AppPaths::Profile &profile, const GenerationId &generation,
-    const QString &explicitFile)
+    std::string_view explicitFile)
 {
     auto core = CorePath::checked(profile, generation);
     if (!core) return std::unexpected(core.error());
     const auto file = core->file.parent_path() / "history.sqlite";
-    if (!explicitFile.isEmpty() && explicitFile != displayPath(file))
+    if (!explicitFile.empty() && explicitFile != displayPath(file))
         return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Explicit History path differs from the selected generation"});
     try {
         StorePaths::checkDatabase(displayPath(file), StorePaths::absolute(profile.data), true);

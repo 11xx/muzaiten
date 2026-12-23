@@ -654,7 +654,7 @@ bool writeStagedFromGenerator(int fd, const CacheSignature &signature,
 
 QString defaultPath()
 {
-    const std::filesystem::path p = std::filesystem::path(encodePath(AppPaths::cacheDir())) / "search-index.cache";
+    const std::filesystem::path p = std::filesystem::path(AppPaths::cacheDir()) / "search-index.cache";
     const std::string s = p.string();
     return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
 }

@@ -212,13 +212,17 @@ QByteArray digest(const Descriptor &source, int destination = -1)
     }
 }
 
-bool verified(const Descriptor &file, const ScanReadWitness &identity, const QByteArray &hash,
-    const QByteArray &fingerprint)
+bool verified(const Descriptor &file, const ScanReadWitness &identity, std::string_view hash,
+    std::string_view fingerprint)
 {
     const auto observed = file.witness();
     const auto attrs = metadata(file);
-    return sameObject(observed, identity) && attrs && attrs->fingerprint() == fingerprint
-        && digest(file) == hash && file.witness() == observed;
+    const QByteArray attrFp = attrs ? attrs->fingerprint() : QByteArray{};
+    const QByteArray fileDigest = digest(file);
+    return sameObject(observed, identity) && attrs
+        && std::string_view(attrFp.constData(), static_cast<std::size_t>(attrFp.size())) == fingerprint
+        && std::string_view(fileDigest.constData(), static_cast<std::size_t>(fileDigest.size())) == hash
+        && file.witness() == observed;
 }
 
 // A conflicting open breaks the lease by notifying this thread. Deliver the
@@ -256,11 +260,14 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
     domain::RatingPublicationProof::DirectoryMountStatFn statNode)
 {
     RatingFilePublication pending;
+    const auto bytesToStd = [](const QByteArray &b) {
+        return std::string(b.constData(), static_cast<std::size_t>(b.size()));
+    };
     pending.sourcePath = stage.claim().path;
     pending.before = stage.before().witness;
-    pending.beforeHash = stage.before().bytes.whole;
-    pending.preservedHeader = stage.before().bytes.nonRatingHeader;
-    pending.preservedTail = stage.before().bytes.tail;
+    pending.beforeHash = bytesToStd(stage.before().bytes.whole);
+    pending.preservedHeader = bytesToStd(stage.before().bytes.nonRatingHeader);
+    pending.preservedTail = bytesToStd(stage.before().bytes.tail);
     pending.previousFields = stage.before().fields;
     pending.intendedFields = stage.prepared().intended;
     const Target target(pending.sourcePath);
@@ -294,8 +301,10 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
     const auto existing = metadata(source);
     if (!existing || source.witness() != pending.before)
         return std::unexpected(QStringLiteral("The source links or attributes cannot be preserved"));
-    pending.attributes = existing->fingerprint();
-    pending.outputHash = stage.prepared().file.bytes.whole;
+    const QByteArray existingFp = existing->fingerprint();
+    pending.attributes.assign(existingFp.constData(), static_cast<std::size_t>(existingFp.size()));
+    pending.outputHash.assign(stage.prepared().file.bytes.whole.constData(),
+                              static_cast<std::size_t>(stage.prepared().file.bytes.whole.size()));
     if (matching) {
         pending.output = pending.before;
         return pending;
@@ -318,7 +327,9 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
     const auto &staged = stage.prepared().file;
     const Descriptor input(open(staged.nativePath.c_str(), O_RDONLY | sourceFlags));
     const Descriptor output(openat(side, "output", O_WRONLY | O_CREAT | O_EXCL | sourceFlags, 0600));
-    if (!input || !output || input.witness() != staged.witness || digest(input, output) != pending.outputHash
+    const QByteArray copiedDigest = digest(input, output);
+    if (!input || !output || input.witness() != staged.witness
+        || std::string_view(copiedDigest.constData(), static_cast<std::size_t>(copiedDigest.size())) != pending.outputHash
         || input.witness() != staged.witness || fsync(output) != 0
         || !setMetadata(output, *existing) || fsync(output) != 0)
         return std::unexpected(QStringLiteral("Cannot copy and verify the prepared rating on the source filesystem"));
@@ -330,10 +341,10 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
     return pending;
 }
 
-std::expected<RatingFilePublication, QString> RatingFilePublication::restore(const QByteArray &manifest)
+std::expected<RatingFilePublication, QString> RatingFilePublication::restore(std::string_view manifest)
 {
     auto restored = domain::RatingPublicationProof::restore(manifest);
-    if (!restored) return std::unexpected(restored.error());
+    if (!restored) return std::unexpected(QString::fromStdString(restored.error()));
     RatingFilePublication result;
     static_cast<domain::RatingPublicationProof &>(result) = std::move(*restored);
     return result;
@@ -355,7 +366,12 @@ State RatingFilePublication::publish() const
         return State::Blocked;
     if (!signal.watch(source) || !signal.watch(ready)) return State::Retry;
     const auto attrs = metadata(source), stageAttrs = metadata(ready);
-    if (!attrs || !stageAttrs || attrs->fingerprint() != attributes || stageAttrs->fingerprint() != attributes
+    const auto fpMatches = [&](const auto &m) {
+        if (!m) return false;
+        const QByteArray fp = m->fingerprint();
+        return std::string_view(fp.constData(), static_cast<std::size_t>(fp.size())) == attributes;
+    };
+    if (!fpMatches(attrs) || !fpMatches(stageAttrs)
         || source.witness() != before || named(target.parent, name) != before
         || named(side, "output") != output || !target.anchored(parentDevice, parentInode))
         return State::Conflict;

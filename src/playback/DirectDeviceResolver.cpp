@@ -75,17 +75,17 @@ void DirectDeviceResolver::handleInotifyReadable()
     }
 }
 
-AudioDeviceControl::DirectTarget DirectDeviceResolver::resolve(const QString &stableId,
-                                                               const QString &savedDevice)
+AudioDeviceControl::DirectTarget DirectDeviceResolver::resolve(std::string_view stableId,
+                                                               std::string_view savedDevice)
 {
     using Status = AudioDeviceControl::DirectTarget::Status;
-    if (m_watching && !stableId.isEmpty() && stableId == m_cachedId)
+    if (m_watching && !stableId.empty() && stableId == m_cachedId)
         return m_cached;
     const AudioDeviceControl::DirectTarget target = AudioDeviceControl::resolveDirect(stableId, savedDevice);
     // Only a found card is reused; an absent one is looked for again at the
     // next use, since PipeWire may register it after the device node appears.
     if (target.status == Status::Resolved) {
-        m_cachedId = stableId;
+        m_cachedId = std::string(stableId);
         m_cached = target;
     } else {
         invalidate();

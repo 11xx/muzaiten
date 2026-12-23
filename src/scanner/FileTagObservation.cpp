@@ -1,23 +1,26 @@
 #include "scanner/FileTagObservation.h"
 
-#include "core/MediaRef.h"
 #include "core/MetadataBlob.h"
-#include "core/Track.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <initializer_list>
 #include <set>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace muzaiten::scanner {
 namespace {
 using namespace musicdata;
 using enum RecordKind;
-using namespace Qt::StringLiterals;
-using Tags = QMap<QString, QStringList>;
-using TagKeys = std::initializer_list<QLatin1StringView>;
+using Tags = std::map<std::string, std::vector<std::string>>;
+using TagKeys = std::initializer_list<std::string_view>;
 using CreditList = PreparedFileObservation::CreditList;
 
 // Coverage is recorded by the projections. The original map remains readable
@@ -26,20 +29,20 @@ struct TagProjection {
     const Tags &tags;
     Tags residual = tags;
 
-    void cover(QLatin1StringView key) { residual.remove(key.toString()); }
-    void cover(const QStringList &keys)
+    void cover(std::string_view key) { residual.erase(std::string(key)); }
+    void cover(const std::vector<std::string> &keys)
     {
         for (const auto &key : keys)
-            residual.remove(key);
+            residual.erase(key);
     }
 };
 
 constexpr auto extensionName = "org.muzaiten.file-tags";
-constexpr qsizetype maxArchiveBytes = 256 * 1024;
-constexpr qsizetype maxLocatorLength = 16 * 1024;
+constexpr std::int64_t maxArchiveBytes = 256 * 1024;
+constexpr std::size_t maxLocatorLength = 16 * 1024;
 constexpr std::size_t maxCreditSlots = 128;
 
-Value value(const QString &text) { return {text.toStdString()}; }
+Value value(std::string_view text) { return {std::string(text)}; }
 
 // Prepared values are bounded and use the same wire representation as the batch.
 Value copy(const Value &input) { return decodeRecord(encodeRecord(input)); }
@@ -56,132 +59,132 @@ Value reference(std::string_view key, std::string_view id)
     return body;
 }
 
-const QStringList &values(const Tags &tags, QLatin1StringView key)
+const std::vector<std::string> &values(const Tags &tags, std::string_view key)
 {
-    static const QStringList empty;
-    const auto found = tags.constFind(key.toString());
-    return found == tags.cend() ? empty : found.value();
+    static const std::vector<std::string> empty;
+    const auto found = tags.find(std::string(key));
+    return found == tags.end() ? empty : found->second;
 }
 
-QString single(const Tags &tags, TagKeys keys)
+std::string single(const Tags &tags, TagKeys keys)
 {
-    QString result;
+    std::string result;
     for (const auto key : keys) {
         const auto &list = values(tags, key);
         if (list.empty())
             continue;
-        if (list.size() != 1 || list.front().trimmed().isEmpty() || (!result.isEmpty() && result != list.front()))
+        if (list.size() != 1 || native::trim(list.front()).empty() || (!result.empty() && result != list.front()))
             return {};
         result = list.front();
     }
     return result;
 }
 
-void putText(Value &fields, std::string_view name, const QString &text)
+void putText(Value &fields, std::string_view name, std::string_view text)
 {
-    if (!text.isEmpty())
+    if (!text.empty())
         setMember(fields, name, value(text));
 }
 
-void putScalar(Value &fields, std::string_view name, TagProjection &source, QLatin1StringView key)
+void putScalar(Value &fields, std::string_view name, TagProjection &source, std::string_view key)
 {
     const auto text = single(source.tags, {key});
-    if (text.isEmpty())
+    if (text.empty())
         return;
     putText(fields, name, text);
     source.cover(key);
 }
 
-Value textList(const QStringList &strings)
+Value textList(const std::vector<std::string> &strings)
 {
     Value::Array result;
-    result.reserve(static_cast<std::size_t>(strings.size()));
+    result.reserve(strings.size());
     for (const auto &text : strings)
         result.push_back(value(text));
     return {std::move(result)};
 }
 
-void putList(Value &fields, std::string_view name, TagProjection &source, QLatin1StringView key, bool distinct = false)
+void putList(Value &fields, std::string_view name, TagProjection &source, std::string_view key, bool distinct = false)
 {
     const auto &strings = values(source.tags, key);
-    std::set<QString> seen;
+    std::set<std::string> seen;
     Value::Array result;
     for (const auto &text : strings) {
-        if (!text.trimmed().isEmpty() && (!distinct || seen.insert(text).second))
+        if (!native::trim(text).empty() && (!distinct || seen.insert(text).second))
             result.push_back(value(text));
     }
     if (result.empty())
         return;
-    if (result.size() == static_cast<std::size_t>(strings.size()))
+    if (result.size() == strings.size())
         source.cover(key);
     setMember(fields, name, Value{std::move(result)});
 }
 
-bool isAsciiDigit(QChar c) noexcept
+bool isAsciiDigit(char c) noexcept
 {
-    return c.unicode() >= '0' && c.unicode() <= '9';
+    return c >= '0' && c <= '9';
 }
 
-bool isLowerHex(QChar c) noexcept
+bool isLowerHex(char c) noexcept
 {
-    return (c.unicode() >= '0' && c.unicode() <= '9') || (c.unicode() >= 'a' && c.unicode() <= 'f');
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
 }
 
-bool isDateShape(const QString &text) noexcept
+bool isDateShape(std::string_view text) noexcept
 {
-    const qsizetype n = text.size();
+    const std::size_t n = text.size();
     if (n != 4 && n != 7 && n != 10) {
         return false;
     }
-    for (qsizetype i = 0; i < n; ++i) {
+    for (std::size_t i = 0; i < n; ++i) {
         if (i == 4 || i == 7) {
-            if (text.at(i) != QLatin1Char('-')) {
+            if (text[i] != '-') {
                 return false;
             }
-        } else if (!isAsciiDigit(text.at(i))) {
+        } else if (!isAsciiDigit(text[i])) {
             return false;
         }
     }
     return true;
 }
 
-bool isDecimalString(const QString &text) noexcept
+bool isDecimalString(std::string_view text) noexcept
 {
-    const qsizetype n = text.size();
-    qsizetype i = 0;
-    if (i < n && text.at(i) == QLatin1Char('-')) {
+    const std::size_t n = text.size();
+    std::size_t i = 0;
+    if (i < n && text[i] == '-') {
         ++i;
     }
     if (i >= n) {
         return false;
     }
-    if (text.at(i) == QLatin1Char('0')) {
+    if (text[i] == '0') {
         ++i;
-    } else if (text.at(i).unicode() >= '1' && text.at(i).unicode() <= '9') {
+    } else if (text[i] >= '1' && text[i] <= '9') {
         ++i;
-        while (i < n && isAsciiDigit(text.at(i))) {
+        while (i < n && isAsciiDigit(text[i])) {
             ++i;
         }
     } else {
         return false;
     }
-    if (i < n && text.at(i) == QLatin1Char('.')) {
+    if (i < n && text[i] == '.') {
         ++i;
-        const qsizetype fracStart = i;
-        while (i < n && isAsciiDigit(text.at(i))) {
+        const std::size_t fracStart = i;
+        while (i < n && isAsciiDigit(text[i])) {
             ++i;
         }
         if (i == fracStart) {
             return false;
         }
     }
-    if (i < n && (text.at(i) == QLatin1Char('e') || text.at(i) == QLatin1Char('E'))) {
+    if (i < n && (text[i] == 'e' || text[i] == 'E')) {
         ++i;
-        if (i < n && (text.at(i) == QLatin1Char('+') || text.at(i) == QLatin1Char('-'))) {
+        if (i < n && (text[i] == '+' || text[i] == '-')) {
             ++i;
         }
-        const qsizetype expStart = i;
-        while (i < n && isAsciiDigit(text.at(i))) {
+        const std::size_t expStart = i;
+        while (i < n && isAsciiDigit(text[i])) {
             ++i;
         }
         if (i == expStart) {
@@ -191,31 +194,39 @@ bool isDecimalString(const QString &text) noexcept
     return i == n;
 }
 
-bool isLowerUuid(const QString &text) noexcept
+bool isLowerUuid(std::string_view text) noexcept
 {
     if (text.size() != 36) {
         return false;
     }
-    for (qsizetype i = 0; i < 36; ++i) {
+    for (std::size_t i = 0; i < 36; ++i) {
         if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (text.at(i) != QLatin1Char('-')) {
+            if (text[i] != '-') {
                 return false;
             }
-        } else if (!isLowerHex(text.at(i))) {
+        } else if (!isLowerHex(text[i])) {
             return false;
         }
     }
     return true;
 }
 
-void putDate(Value &fields, std::string_view name, TagProjection &source, QLatin1StringView key)
+int parseDigits(std::string_view sv) noexcept
 {
-    const auto text = single(source.tags, {key}).trimmed();
+    int v = 0;
+    std::from_chars(sv.data(), sv.data() + sv.size(), v);
+    return v;
+}
+
+void putDate(Value &fields, std::string_view name, TagProjection &source, std::string_view key)
+{
+    const std::string raw = single(source.tags, {key});
+    const std::string_view text = native::trim(raw);
     if (!isDateShape(text))
         return;
-    const int year = text.first(4).toInt();
-    const unsigned month = text.size() >= 7 ? static_cast<unsigned>(text.sliced(5, 2).toInt()) : 1u;
-    const unsigned day = text.size() == 10 ? static_cast<unsigned>(text.sliced(8, 2).toInt()) : 1u;
+    const int year = parseDigits(text.substr(0, 4));
+    const unsigned month = text.size() >= 7 ? static_cast<unsigned>(parseDigits(text.substr(5, 2))) : 1u;
+    const unsigned day = text.size() == 10 ? static_cast<unsigned>(parseDigits(text.substr(8, 2))) : 1u;
     const std::chrono::year_month_day ymd{
         std::chrono::year{year}, std::chrono::month{month}, std::chrono::day{day}};
     if (year > 0 && ymd.ok()) {
@@ -226,28 +237,40 @@ void putDate(Value &fields, std::string_view name, TagProjection &source, QLatin
 
 enum class CodeCase { Upper, Lower };
 
-void putCode(Value &fields, std::string_view name, TagProjection &source, QLatin1StringView key,
-             qsizetype length, CodeCase casing)
+std::string toUpperAscii(std::string_view text)
 {
-    const auto text = single(source.tags, {key}).trimmed();
-    if (text.size() != length || !std::ranges::all_of(text, [](QChar c) {
-            return (c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z');
+    std::string out(text);
+    for (char &ch : out) {
+        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    return out;
+}
+
+void putCode(Value &fields, std::string_view name, TagProjection &source, std::string_view key,
+             std::size_t length, CodeCase casing)
+{
+    const std::string raw = single(source.tags, {key});
+    const std::string_view text = native::trim(raw);
+    if (text.size() != length || !std::ranges::all_of(text, [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
         }))
         return;
-    putText(fields, name, casing == CodeCase::Upper ? text.toUpper() : text.toLower());
+    putText(fields, name, casing == CodeCase::Upper ? toUpperAscii(text) : native::toLowerAscii(text));
     source.cover(key);
 }
 
-void putReplayGain(Value &fields, TagProjection &source, QLatin1StringView gainKey, QLatin1StringView peakKey)
+void putReplayGain(Value &fields, TagProjection &source, std::string_view gainKey, std::string_view peakKey)
 {
-    auto gain = single(source.tags, {gainKey}).trimmed();
-    if (gain.endsWith(u"dB", Qt::CaseInsensitive))
-        gain.chop(2);
-    gain = gain.trimmed();
-    if (gain.startsWith(u'+'))
-        gain.remove(0, 1);
-    const auto peak = single(source.tags, {peakKey}).trimmed();
-    if (!isDecimalString(gain) || !isDecimalString(peak) || peak.startsWith(u'-'))
+    const std::string rawGain = single(source.tags, {gainKey});
+    std::string_view gain = native::trim(rawGain);
+    if (gain.size() >= 2 && native::toLowerAscii(gain.substr(gain.size() - 2)) == "db")
+        gain.remove_suffix(2);
+    gain = native::trim(gain);
+    if (!gain.empty() && gain.front() == '+')
+        gain.remove_prefix(1);
+    const std::string rawPeak = single(source.tags, {peakKey});
+    const std::string_view peak = native::trim(rawPeak);
+    if (!isDecimalString(gain) || !isDecimalString(peak) || (!peak.empty() && peak.front() == '-'))
         return;
     auto pair = object();
     putText(pair, "gain_db", gain);
@@ -257,20 +280,20 @@ void putReplayGain(Value &fields, TagProjection &source, QLatin1StringView gainK
     source.cover(peakKey);
 }
 
-void alternates(Value &fields, TagProjection &source, QLatin1StringView sort, QLatin1StringView transliteration)
+void alternates(Value &fields, TagProjection &source, std::string_view sort, std::string_view transliteration)
 {
     Value::Array result;
     for (const auto &[key, kind] : {std::pair{sort, "sort"}, {transliteration, "transliteration"}}) {
         const auto &strings = values(source.tags, key);
         const auto before = result.size();
         for (const auto &text : strings) {
-            if (text.trimmed().isEmpty())
+            if (native::trim(text).empty())
                 continue;
             auto entry = reference("kind", kind);
             putText(entry, "text", text);
             result.push_back(std::move(entry));
         }
-        if (!strings.empty() && result.size() - before == static_cast<std::size_t>(strings.size()))
+        if (!strings.empty() && result.size() - before == strings.size())
             source.cover(key);
     }
     if (!result.empty())
@@ -281,12 +304,12 @@ using Codes = std::set<std::string>;
 
 struct ObservedCodes {
     Codes values;
-    QStringList frames;
+    std::vector<std::string> frames;
 
     void merge(ObservedCodes other)
     {
         values.merge(other.values);
-        frames.append(other.frames);
+        frames.insert(frames.end(), other.frames.begin(), other.frames.end());
     }
 };
 
@@ -300,9 +323,9 @@ ObservedCodes codes(const Tags &tags, TagKeys keys, std::string_view scheme)
         if (frame.empty())
             continue;
         std::vector<std::string> ordered;
-        ordered.reserve(static_cast<std::size_t>(frame.size()));
+        ordered.reserve(frame.size());
         for (const auto &tag : frame) {
-            auto text = std::string(scheme) + ':' + tag.trimmed().toStdString();
+            std::string text = std::string(scheme) + ':' + std::string(native::trim(tag));
             auto canonical = normalizeIdentifier(text, false);
             if (canonical)
                 result.values.insert(*canonical);
@@ -317,7 +340,7 @@ ObservedCodes codes(const Tags &tags, TagKeys keys, std::string_view scheme)
         // discarded a value or if the set lost its order or multiplicity.
         if (std::ranges::none_of(ordered, &std::string::empty)
             && std::ranges::adjacent_find(ordered, std::ranges::greater_equal{}) == ordered.end())
-            result.frames.push_back(key.toString());
+            result.frames.emplace_back(key);
     }
     if (competingFrames)
         result.frames.clear();
@@ -327,15 +350,15 @@ ObservedCodes codes(const Tags &tags, TagKeys keys, std::string_view scheme)
 ObservedCodes acoustIdCodes(const Tags &tags)
 {
     ObservedCodes result;
-    const auto &frame = values(tags, "ACOUSTID_ID"_L1);
+    const auto &frame = values(tags, "ACOUSTID_ID");
     if (frame.empty())
         return result;
     std::vector<std::string> ordered;
-    ordered.reserve(static_cast<std::size_t>(frame.size()));
+    ordered.reserve(frame.size());
     for (const auto &tag : frame) {
-        const auto lower = tag.trimmed().toLower();
-        if (isLowerUuid(lower) && lower != u"00000000-0000-0000-0000-000000000000"_s) {
-            auto canonical = "acoustid/track:" + lower.toStdString();
+        const std::string lower = native::toLowerAscii(native::trim(tag));
+        if (isLowerUuid(lower) && lower != "00000000-0000-0000-0000-000000000000") {
+            auto canonical = "acoustid/track:" + lower;
             result.values.insert(canonical);
             ordered.push_back(std::move(canonical));
         } else {
@@ -344,7 +367,7 @@ ObservedCodes acoustIdCodes(const Tags &tags)
     }
     if (std::ranges::none_of(ordered, &std::string::empty)
         && std::ranges::adjacent_find(ordered, std::ranges::greater_equal{}) == ordered.end())
-        result.frames.push_back(u"ACOUSTID_ID"_s);
+        result.frames.emplace_back("ACOUSTID_ID");
     return result;
 }
 
@@ -365,18 +388,19 @@ void putIdentifiers(Value &fields, TagProjection &source, const ObservedCodes &o
     source.cover(observed.frames);
 }
 
-std::optional<unsigned> positive(QStringView text)
+std::optional<unsigned> positive(std::string_view text)
 {
-    if (text.isEmpty() || !std::ranges::all_of(text, [](QChar c) { return c >= u'0' && c <= u'9'; }))
+    if (text.empty() || !std::ranges::all_of(text, isAsciiDigit))
         return {};
-    bool ok = false;
-    const auto number = text.toUInt(&ok);
-    return ok && number > 0 ? std::optional{number} : std::nullopt;
+    unsigned number = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), number);
+    return ec == std::errc{} && ptr == text.data() + text.size() && number > 0
+        ? std::optional{number} : std::nullopt;
 }
 
 struct ObservedPosition {
     unsigned number = 0;
-    QStringList frames;
+    std::vector<std::string> frames;
 };
 
 ObservedPosition position(const Tags &tags, TagKeys numbers, TagKeys totals)
@@ -388,37 +412,37 @@ ObservedPosition position(const Tags &tags, TagKeys numbers, TagKeys totals)
         target = observed;
         return true;
     };
-    QStringList frames;
+    std::vector<std::string> frames;
     for (const auto key : numbers) {
         const auto &frame = values(tags, key);
         for (const auto &raw : frame) {
-            const auto parts = QStringView(raw).trimmed().split(u'/');
-            if (parts.size() > 2 || !merge(number, positive(parts.front().trimmed())))
+            const auto parts = native::split(native::trim(raw), '/', true);
+            if (parts.size() > 2 || !merge(number, positive(native::trim(parts.front()))))
                 return {};
-            if (parts.size() == 2 && !merge(total, positive(parts.back().trimmed())))
+            if (parts.size() == 2 && !merge(total, positive(native::trim(parts.back()))))
                 return {};
         }
-        if (frame.size() == 1 && !frame.front().contains(u'/'))
-            frames.push_back(key.toString());
+        if (frame.size() == 1 && frame.front().find('/') == std::string::npos)
+            frames.emplace_back(key);
     }
     for (const auto key : totals)
         for (const auto &raw : values(tags, key))
-            if (!merge(total, positive(QStringView(raw).trimmed())))
+            if (!merge(total, positive(native::trim(raw))))
                 return {};
     if (!number || (total && *number > *total))
         return {};
     return {*number, std::move(frames)};
 }
 
-void transcribeJoins(std::vector<FileCredit> &credits, const QString &display)
+void transcribeJoins(std::vector<FileCredit> &credits, std::string_view display)
 {
-    if (credits.size() < 2 || !display.startsWith(credits.front().name))
+    if (credits.size() < 2 || !display.starts_with(credits.front().name))
         return;
-    qsizetype end = 0;
-    std::vector<qsizetype> starts;
+    std::size_t end = 0;
+    std::vector<std::size_t> starts;
     for (const auto &credit : credits) {
-        const auto start = display.indexOf(credit.name, end, Qt::CaseSensitive);
-        if (start < 0)
+        const std::size_t start = display.find(credit.name, end);
+        if (start == std::string_view::npos)
             return;
         starts.push_back(start);
         end = start + credit.name.size();
@@ -428,24 +452,24 @@ void transcribeJoins(std::vector<FileCredit> &credits, const QString &display)
     // A join is known only if matching from the other end gives the same spans.
     for (std::size_t i = credits.size(); i-- > 0;) {
         const auto &name = credits[i].name;
-        if (display.lastIndexOf(name, end - name.size(), Qt::CaseSensitive) != starts[i])
+        if (end < name.size() || display.rfind(name, end - name.size()) != starts[i])
             return;
         end = starts[i];
     }
     for (std::size_t i = 1; i < credits.size(); ++i) {
         auto &previous = credits[i - 1];
-        const auto start = starts[i - 1] + previous.name.size();
-        previous.join = display.mid(start, starts[i] - start);
+        const std::size_t start = starts[i - 1] + previous.name.size();
+        previous.join = std::string(display.substr(start, starts[i] - start));
     }
 }
 
-CreditList creditList(const Tags &tags, QLatin1StringView plural, TagKeys displayKeys, QLatin1StringView codeKey,
-                      QStringList &frames)
+CreditList creditList(const Tags &tags, std::string_view plural, TagKeys displayKeys, std::string_view codeKey,
+                      std::vector<std::string> &frames)
 {
     CreditList result;
     const auto display = single(tags, displayKeys);
     const auto &rawCodes = values(tags, codeKey);
-    result.identifierTagsPresent = tags.contains(codeKey.toString());
+    result.identifierTagsPresent = tags.contains(std::string(codeKey));
     auto names = values(tags, plural);
     if (names.empty()) {
         for (const auto key : displayKeys) {
@@ -459,15 +483,15 @@ CreditList creditList(const Tags &tags, QLatin1StringView plural, TagKeys displa
             names = observed;
         }
     }
-    if (static_cast<std::size_t>(names.size()) > maxCreditSlots
-        || std::ranges::any_of(names, [](const QString &name) { return name.trimmed().isEmpty(); })) {
+    if (names.size() > maxCreditSlots
+        || std::ranges::any_of(names, [](const std::string &name) { return native::trim(name).empty(); })) {
         result.unusableNames = true;
         return result;
     }
     for (const auto &name : names)
         result.credits.push_back({name, std::nullopt});
     transcribeJoins(result.credits, display);
-    QString joined;
+    std::string joined;
     for (const auto &credit : result.credits) {
         joined += credit.name;
         if (credit.join)
@@ -475,12 +499,12 @@ CreditList creditList(const Tags &tags, QLatin1StringView plural, TagKeys displa
     }
     const bool hasJoins = result.credits.size() > 1 && result.credits.front().join.has_value();
     if (!values(tags, plural).empty())
-        frames.push_back(plural.toString());
+        frames.emplace_back(plural);
     for (const auto key : displayKeys) {
         const auto &observed = values(tags, key);
         if (!observed.empty() && (observed == names
             || (hasJoins && observed.size() == 1 && observed.front() == joined)))
-            frames.push_back(key.toString());
+            frames.emplace_back(key);
     }
     if (names.size() == 1 && rawCodes.size() == 1 && std::ranges::all_of(displayKeys, [&](auto key) {
             const auto &observed = values(tags, key);
@@ -489,14 +513,14 @@ CreditList creditList(const Tags &tags, QLatin1StringView plural, TagKeys displa
         const auto normalized = codes(tags, {codeKey}, "musicbrainz-artist");
         if (!normalized.values.empty()) {
             result.statedIdentifier = *normalized.values.begin();
-            frames.push_back(codeKey.toString());
+            frames.emplace_back(codeKey);
         }
     }
     return result;
 }
 
 struct RoleTag {
-    QLatin1StringView tag;
+    std::string_view tag;
     std::string_view role;
 };
 
@@ -507,18 +531,18 @@ void contributors(Value &fields, TagProjection &source, std::initializer_list<Ro
         const auto &frame = values(source.tags, key);
         const auto before = list.size();
         for (const auto &raw : frame) {
-            QString name = raw;
-            QString detail;
-            if (key == "PERFORMER"_L1 && raw.endsWith(u')')) {
-                const auto split = raw.lastIndexOf(u" ("_s);
-                if (split > 0 && split + 3 < raw.size()) {
-                    name = raw.left(split);
-                    detail = raw.sliced(split + 2, raw.size() - split - 3);
+            std::string_view name = raw;
+            std::string_view detail;
+            if (key == "PERFORMER" && raw.ends_with(')')) {
+                const std::size_t split = raw.rfind(" (");
+                if (split != std::string::npos && split > 0 && split + 3 < raw.size()) {
+                    name = std::string_view(raw).substr(0, split);
+                    detail = std::string_view(raw).substr(split + 2, raw.size() - split - 3);
                 }
             }
-            if (name.trimmed().isEmpty())
+            if (native::trim(name).empty())
                 continue;
-            auto entry = reference("name", name.toStdString());
+            auto entry = reference("name", name);
             auto roleValue = reference("role", role);
             putText(roleValue, "text", detail);
             Value::Array roles;
@@ -526,7 +550,7 @@ void contributors(Value &fields, TagProjection &source, std::initializer_list<Ro
             setMember(entry, "roles", Value{std::move(roles)});
             list.push_back(std::move(entry));
         }
-        if (!frame.empty() && list.size() - before == static_cast<std::size_t>(frame.size()))
+        if (!frame.empty() && list.size() - before == frame.size())
             source.cover(key);
     }
     if (!list.empty())
@@ -539,27 +563,27 @@ Value rawArchive(const Tags &tags, bool captured)
     setMember(archive, "version", integer(1));
     if (captured) {
         Value::Map map;
-        map.reserve(static_cast<std::size_t>(tags.size()));
-        for (auto it = tags.cbegin(); it != tags.cend(); ++it)
-            map.emplace_back(value(it.key()), textList(it.value()));
+        map.reserve(tags.size());
+        for (const auto &[k, v] : tags)
+            map.emplace_back(value(k), textList(v));
         setMember(archive, "tags", Value{std::move(map)});
     }
     return archive;
 }
 
-Value fileRecord(const ::Track &track)
+Value fileRecord(const domain::FileTagCapture &tags)
 {
     auto body = object();
-    putText(body, "locator", track.path);
-    setMember(body, "size", integer(track.fileSize));
-    setMember(body, "mtime", integer(track.fileMtime));
+    putText(body, "locator", tags.path);
+    setMember(body, "size", integer(tags.size));
+    setMember(body, "mtime", integer(tags.modified));
     auto audio = object();
-    for (const auto &[key, number] : {std::pair{"sample_rate_hz", track.sampleRateHz},
-             {"channels", track.channels}, {"bit_depth", track.bitDepth}, {"bitrate_kbps", track.bitrateKbps}}) {
+    for (const auto &[key, number] : {std::pair{"sample_rate_hz", tags.sampleRate},
+             {"channels", tags.channels}, {"bit_depth", tags.bitDepth}, {"bitrate_kbps", tags.bitrate}}) {
         if (number > 0)
             setMember(audio, key, integer(number));
     }
-    putText(audio, "codec_hint", track.codec);
+    putText(audio, "codec_hint", tags.codec);
     auto format = object();
     setMember(format, "org.muzaiten.scanner-audio", std::move(audio));
     setMember(body, "format", std::move(format));
@@ -568,21 +592,22 @@ Value fileRecord(const ::Track &track)
 
 } // namespace
 
-std::expected<PreparedFileObservation, FileObservationError> prepareFileObservation(const ::Track &track)
+std::expected<PreparedFileObservation, FileObservationError> prepareFileObservation(
+    const domain::FileTagCapture &capture)
 {
     using E = FileObservationError;
-    if (!track.scanError.isEmpty() || track.missing || track.path.isEmpty() || isExtensionMedia(track.path)
-        || !track.path.startsWith(QLatin1Char('/')) || track.fileSize < 0 || (track.sampleRateHz <= 0 && track.channels <= 0))
+    if (capture.hasError || capture.path.empty() || capture.path.starts_with("muzaiten-ext:")
+        || capture.path.front() != '/' || capture.size < 0 || (capture.sampleRate <= 0 && capture.channels <= 0))
         return std::unexpected(E{E::NotCompleted});
-    if (track.path.size() > maxLocatorLength || track.codec.size() > maxLocatorLength)
+    if (capture.path.size() > maxLocatorLength || capture.codec.size() > maxLocatorLength)
         return std::unexpected(E{E::TooLarge, "file"});
 
-    const bool captured = !track.fullMetadataBlob.isEmpty();
-    if (!captured && track.fullMetadataRawSize != 0)
+    const bool captured = !capture.archive.empty();
+    if (!captured && capture.archiveSize != 0)
         return std::unexpected(E{E::InvalidArchive, "archive"});
     Tags tags;
     if (captured) {
-        auto archive = MetadataBlob::decodeChecked(track.fullMetadataBlob, track.fullMetadataRawSize, maxArchiveBytes);
+        auto archive = MetadataBlob::decodeChecked(capture.archive, capture.archiveSize, maxArchiveBytes);
         if (!archive)
             return std::unexpected(E{archive.error() == MetadataBlob::DecodeError::TooLarge
                 ? E::TooLarge : E::InvalidArchive, "archive"});
@@ -590,86 +615,87 @@ std::expected<PreparedFileObservation, FileObservationError> prepareFileObservat
     }
 
     PreparedFileObservation prepared;
-    prepared.file = fileRecord(track);
+    prepared.file = fileRecord(capture);
     prepared.captured = captured;
     TagProjection source{tags};
 
     auto &recording = prepared.recording;
-    putScalar(recording, "title", source, "TITLE"_L1);
-    if (track.durationMs > 0)
-        setMember(recording, "duration_ms", integer(track.durationMs));
-    putList(recording, "genres", source, "GENRE"_L1);
-    putScalar(recording, "version", source, "VERSION"_L1);
-    putScalar(recording, "copyright", source, "COPYRIGHT"_L1);
-    const auto explicitText = single(tags, {"EXPLICIT"_L1}).trimmed().toLower();
-    if (explicitText == u"1" || explicitText == u"true" || explicitText == u"0" || explicitText == u"false") {
-        setMember(recording, "explicit", Value{explicitText == u"1" || explicitText == u"true"});
-        source.cover("EXPLICIT"_L1);
+    putScalar(recording, "title", source, "TITLE");
+    if (capture.duration > 0)
+        setMember(recording, "duration_ms", integer(capture.duration));
+    putList(recording, "genres", source, "GENRE");
+    putScalar(recording, "version", source, "VERSION");
+    putScalar(recording, "copyright", source, "COPYRIGHT");
+    const std::string explicitRaw = single(tags, {"EXPLICIT"});
+    const std::string explicitText = native::toLowerAscii(native::trim(explicitRaw));
+    if (explicitText == "1" || explicitText == "true" || explicitText == "0" || explicitText == "false") {
+        setMember(recording, "explicit", Value{explicitText == "1" || explicitText == "true"});
+        source.cover("EXPLICIT");
     }
-    putCode(recording, "language", source, "LANGUAGE"_L1, 3, CodeCase::Lower);
-    putReplayGain(recording, source, "REPLAYGAIN_TRACK_GAIN"_L1, "REPLAYGAIN_TRACK_PEAK"_L1);
-    alternates(recording, source, "TITLESORT"_L1, "TITLESORTEN"_L1);
-    auto recordingCodes = codes(tags, {"MUSICBRAINZ_TRACKID"_L1, "MUSICBRAINZ_RECORDINGID"_L1}, "musicbrainz-recording");
-    recordingCodes.merge(codes(tags, {"ISRC"_L1}, "isrc"));
+    putCode(recording, "language", source, "LANGUAGE", 3, CodeCase::Lower);
+    putReplayGain(recording, source, "REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_TRACK_PEAK");
+    alternates(recording, source, "TITLESORT", "TITLESORTEN");
+    auto recordingCodes = codes(tags, {"MUSICBRAINZ_TRACKID", "MUSICBRAINZ_RECORDINGID"}, "musicbrainz-recording");
+    recordingCodes.merge(codes(tags, {"ISRC"}, "isrc"));
     recordingCodes.merge(acoustIdCodes(tags));
     putIdentifiers(recording, source, recordingCodes);
-    prepared.performerCredits = creditList(tags, "ARTISTS"_L1, {"ARTIST"_L1}, "MUSICBRAINZ_ARTISTID"_L1,
+    prepared.performerCredits = creditList(tags, "ARTISTS", {"ARTIST"}, "MUSICBRAINZ_ARTISTID",
         prepared.performerFrames);
-    contributors(recording, source, {{"PERFORMER"_L1, "performer"}, {"CONDUCTOR"_L1, "conductor"},
-        {"ARRANGER"_L1, "arranger"}, {"PRODUCER"_L1, "producer"}, {"ENGINEER"_L1, "engineer"},
-        {"MIXER"_L1, "mixer"}, {"MASTERING"_L1, "mastering"}, {"REMIXER"_L1, "remixer"}});
+    contributors(recording, source, {{"PERFORMER", "performer"}, {"CONDUCTOR", "conductor"},
+        {"ARRANGER", "arranger"}, {"PRODUCER", "producer"}, {"ENGINEER", "engineer"},
+        {"MIXER", "mixer"}, {"MASTERING", "mastering"}, {"REMIXER", "remixer"}});
 
-    const auto album = single(tags, {"ALBUM"_L1});
-    auto releaseIds = codes(tags, {"MUSICBRAINZ_ALBUMID"_L1, "MUSICBRAINZ_RELEASEID"_L1}, "musicbrainz-release");
+    const auto album = single(tags, {"ALBUM"});
+    auto releaseIds = codes(tags, {"MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_RELEASEID"}, "musicbrainz-release");
     const auto releaseIdCount = releaseIds.values.size();
-    prepared.albumArtistCredits = creditList(tags, "ALBUMARTISTS"_L1,
-        {"ALBUMARTIST"_L1, "ALBUM ARTIST"_L1, "ALBUM_ARTIST"_L1}, "MUSICBRAINZ_ALBUMARTISTID"_L1,
+    prepared.albumArtistCredits = creditList(tags, "ALBUMARTISTS",
+        {"ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST"}, "MUSICBRAINZ_ALBUMARTISTID",
         prepared.albumArtistFrames);
-    if (!album.isEmpty() || releaseIdCount == 1) {
+    if (!album.empty() || releaseIdCount == 1) {
         auto &release = prepared.release.emplace(object());
-        putScalar(release, "title", source, "ALBUM"_L1);
-        putDate(release, "released", source, "DATE"_L1);
-        const auto originalKey = values(tags, "ORIGINALDATE"_L1).empty() ? "ORIGINALYEAR"_L1 : "ORIGINALDATE"_L1;
+        putScalar(release, "title", source, "ALBUM");
+        putDate(release, "released", source, "DATE");
+        const std::string_view originalKey = values(tags, "ORIGINALDATE").empty() ? "ORIGINALYEAR" : "ORIGINALDATE";
         putDate(release, "original_released", source, originalKey);
-        const auto labelKey = values(tags, "LABEL"_L1).empty() ? "PUBLISHER"_L1 : "LABEL"_L1;
+        const std::string_view labelKey = values(tags, "LABEL").empty() ? "PUBLISHER" : "LABEL";
         putList(release, "labels", source, labelKey);
-        putList(release, "genres", source, "ALBUMGENRE"_L1);
-        putList(release, "catalogue_numbers", source, "CATALOGNUMBER"_L1, true);
-        putList(release, "release_types", source, "RELEASETYPE"_L1, true);
-        putCode(release, "country", source, "RELEASECOUNTRY"_L1, 2, CodeCase::Upper);
-        putReplayGain(release, source, "REPLAYGAIN_ALBUM_GAIN"_L1, "REPLAYGAIN_ALBUM_PEAK"_L1);
-        alternates(release, source, "ALBUMSORT"_L1, "ALBUMSORTEN"_L1);
+        putList(release, "genres", source, "ALBUMGENRE");
+        putList(release, "catalogue_numbers", source, "CATALOGNUMBER", true);
+        putList(release, "release_types", source, "RELEASETYPE", true);
+        putCode(release, "country", source, "RELEASECOUNTRY", 2, CodeCase::Upper);
+        putReplayGain(release, source, "REPLAYGAIN_ALBUM_GAIN", "REPLAYGAIN_ALBUM_PEAK");
+        alternates(release, source, "ALBUMSORT", "ALBUMSORTEN");
         if (releaseIdCount > 1)
             releaseIds.frames.clear();
-        releaseIds.merge(codes(tags, {"BARCODE"_L1, "UPC"_L1, "EAN"_L1}, "barcode"));
+        releaseIds.merge(codes(tags, {"BARCODE", "UPC", "EAN"}, "barcode"));
         putIdentifiers(release, source, releaseIds);
 
-        const auto disc = position(tags, {"DISCNUMBER"_L1, "DISC"_L1}, {"DISCTOTAL"_L1, "TOTALDISCS"_L1});
-        const auto trackNumber = position(tags, {"TRACKNUMBER"_L1, "TRACK"_L1}, {"TRACKTOTAL"_L1, "TOTALTRACKS"_L1});
+        const auto disc = position(tags, {"DISCNUMBER", "DISC"}, {"DISCTOTAL", "TOTALDISCS"});
+        const auto trackNumber = position(tags, {"TRACKNUMBER", "TRACK"}, {"TRACKTOTAL", "TOTALTRACKS"});
         if (releaseIdCount <= 1 && disc.number && trackNumber.number) {
             prepared.mediaPosition = FileReleasePosition{disc.number, trackNumber.number};
             source.cover(disc.frames);
             source.cover(trackNumber.frames);
             auto &trackFields = prepared.releaseTrack.emplace(object());
-            putScalar(trackFields, "title", source, "TITLE"_L1);
-            putScalar(trackFields, "medium_format", source, "MEDIA"_L1);
-            putIdentifiers(trackFields, source, codes(tags, {"MUSICBRAINZ_RELEASETRACKID"_L1}, "musicbrainz-release-track"));
+            putScalar(trackFields, "title", source, "TITLE");
+            putScalar(trackFields, "medium_format", source, "MEDIA");
+            putIdentifiers(trackFields, source, codes(tags, {"MUSICBRAINZ_RELEASETRACKID"}, "musicbrainz-release-track"));
         }
     }
 
-    const auto groupIds = codes(tags, {"MUSICBRAINZ_RELEASEGROUPID"_L1}, "musicbrainz-release-group");
+    const auto groupIds = codes(tags, {"MUSICBRAINZ_RELEASEGROUPID"}, "musicbrainz-release-group");
     if (groupIds.values.size() == 1)
         putIdentifiers(prepared.releaseGroup.emplace(object()), source, groupIds);
 
-    const auto workTitle = single(tags, {"WORK"_L1});
-    auto workIds = codes(tags, {"MUSICBRAINZ_WORKID"_L1}, "musicbrainz-work");
-    auto iswcs = codes(tags, {"ISWC"_L1}, "iswc");
-    if (workIds.values.size() == 1 || (workIds.values.empty() && (!workTitle.isEmpty() || iswcs.values.size() == 1))) {
+    const auto workTitle = single(tags, {"WORK"});
+    auto workIds = codes(tags, {"MUSICBRAINZ_WORKID"}, "musicbrainz-work");
+    auto iswcs = codes(tags, {"ISWC"}, "iswc");
+    if (workIds.values.size() == 1 || (workIds.values.empty() && (!workTitle.empty() || iswcs.values.size() == 1))) {
         auto &work = prepared.work.emplace(object());
-        putScalar(work, "title", source, "WORK"_L1);
+        putScalar(work, "title", source, "WORK");
         workIds.merge(std::move(iswcs));
         putIdentifiers(work, source, workIds);
-        contributors(work, source, {{"COMPOSER"_L1, "composer"}, {"LYRICIST"_L1, "lyricist"}, {"WRITER"_L1, "writer"}});
+        contributors(work, source, {{"COMPOSER", "composer"}, {"LYRICIST", "lyricist"}, {"WRITER", "writer"}});
     }
     // A successful batch must emit every prepared subject checked below.
     // Artist coverage waits for the actual materialization's bindings.

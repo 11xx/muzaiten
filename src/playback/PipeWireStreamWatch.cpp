@@ -38,7 +38,7 @@ struct PipeWireStreamWatch::Impl {
     PipeWireStreamWatch *owner = nullptr;
     muzaiten::native::EventLoop *eventLoop = nullptr;
     muzaiten::native::AliveToken alive;
-    quint64 run = 0;
+    std::uint64_t run = 0;
     std::string streamName;
     pw_thread_loop *loop = nullptr;
     pw_context *context = nullptr;
@@ -61,15 +61,15 @@ struct PipeWireStreamWatch::Impl {
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> links;
 
     mutable std::mutex mutex;
-    QString linked;
+    std::string linked;
 
     void publish()
     {
-        QString route;
+        std::string route;
         for (const auto &[link, ends] : links) {
             if (streamNodes.contains(ends.first)) {
                 if (const auto sink = sinks.find(ends.second); sink != sinks.end()) {
-                    route = QString::fromStdString(sink->second.name);
+                    route = sink->second.name;
                     break;
                 }
             }
@@ -163,7 +163,7 @@ bool PipeWireStreamWatch::supported()
     return true;
 }
 
-bool PipeWireStreamWatch::start(const QString &nodeName)
+bool PipeWireStreamWatch::start(std::string_view nodeName)
 {
     static const pw_registry_events registryEvents = {
         .version = PW_VERSION_REGISTRY_EVENTS,
@@ -177,7 +177,7 @@ bool PipeWireStreamWatch::start(const QString &nodeName)
     d->eventLoop = m_loop;
     d->alive = m_alive.token();
     d->run = ++m_run;
-    d->streamName = nodeName.toStdString();
+    d->streamName = std::string(nodeName);
     d->loop = pw_thread_loop_new("muzaiten-route", nullptr);
     if (d->loop != nullptr) {
         d->context = pw_context_new(pw_thread_loop_get_loop(d->loop), nullptr, 0);
@@ -236,7 +236,7 @@ bool PipeWireStreamWatch::running() const
     return d != nullptr;
 }
 
-QString PipeWireStreamWatch::linkedSink() const
+std::string PipeWireStreamWatch::linkedSink() const
 {
     if (!d) {
         return {};
@@ -245,12 +245,12 @@ QString PipeWireStreamWatch::linkedSink() const
     return d->linked;
 }
 
-bool PipeWireStreamWatch::moveTo(const QString &sinkName)
+bool PipeWireStreamWatch::moveTo(std::string_view sinkName)
 {
     if (!d || d->loop == nullptr) {
         return false;
     }
-    const std::string name = sinkName.toStdString();
+    const std::string name(sinkName);
     pw_thread_loop_lock(d->loop);
     uint32_t sinkId = SPA_ID_INVALID;
     std::string serial;
@@ -293,9 +293,8 @@ bool PipeWireStreamWatch::supported()
     return false;
 }
 
-bool PipeWireStreamWatch::start(const QString &nodeName)
+bool PipeWireStreamWatch::start(std::string_view)
 {
-    Q_UNUSED(nodeName);
     return false;
 }
 
@@ -309,14 +308,13 @@ bool PipeWireStreamWatch::running() const
     return false;
 }
 
-QString PipeWireStreamWatch::linkedSink() const
+std::string PipeWireStreamWatch::linkedSink() const
 {
     return {};
 }
 
-bool PipeWireStreamWatch::moveTo(const QString &sinkName)
+bool PipeWireStreamWatch::moveTo(std::string_view)
 {
-    Q_UNUSED(sinkName);
     return false;
 }
 

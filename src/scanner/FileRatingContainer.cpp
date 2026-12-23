@@ -225,17 +225,17 @@ void appendLengthPrefixed(QByteArray &out, QByteArrayView value)
     out.append(value);
 }
 
-std::optional<QStringList> *ratingField(FileRatingFields &fields, QByteArrayView key)
+std::optional<std::vector<std::string>> *ratingField(FileRatingFields &fields, QByteArrayView key)
 {
     if (key.compare("RATING", Qt::CaseInsensitive) == 0) return &fields.rating;
     if (key.compare("FMPS_RATING", Qt::CaseInsensitive) == 0) return &fields.fmps;
     return nullptr;
 }
 
-void addValue(std::optional<QStringList> &field, QString value)
+void addValue(std::optional<std::vector<std::string>> &field, QString value)
 {
     if (!field) field.emplace();
-    field->push_back(std::move(value));
+    field->push_back(value.toStdString());
 }
 
 struct Comments {
@@ -285,7 +285,8 @@ std::expected<Comments, Error> comments(QByteArrayView input, FileRatingFields &
             if (!field) return;
             for (const auto &value : *field) {
                 QByteArray entry(key.data(), key.size());
-                appendLengthPrefixed(result.replacement, entry.append('=').append(value.toUtf8()));
+                appendLengthPrefixed(result.replacement,
+                    entry.append('=').append(value.data(), static_cast<qsizetype>(value.size())));
             }
         };
         append(desired->rating, "RATING");
@@ -539,7 +540,7 @@ std::expected<RatingContainerHeader, Error> mp3(RawFdReader &file, bool rawWitne
             if (!field) return;
             for (const auto &value : *field) {
                 QByteArray data(1, '\0'); // ISO-8859-1, for the ASCII key and exact numeral
-                data.append(key).append('\0').append(value.toLatin1()).append('\0');
+                data.append(key).append('\0').append(value.data(), static_cast<qsizetype>(value.size())).append('\0');
                 others.append("TXXX");
                 const auto size = static_cast<quint32>(data.size());
                 if (version == 4) appendSyncsafe(others, size);

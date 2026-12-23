@@ -1,4 +1,4 @@
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "indexer/Dsp.h"
 
 #include <QCoreApplication>

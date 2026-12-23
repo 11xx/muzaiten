@@ -44,17 +44,17 @@ class CapturePlayback final : public PlaybackBackend {
 public:
     QList<QString> starts;
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QString &url) override { starts.append(url); change(State::Playing); }
-    void prepareNext(const QString &) override {}
+    void play(const std::string &url) override { starts.append(QString::fromStdString(url)); change(State::Playing); }
+    void prepareNext(const std::string &) override {}
     void pause() override { change(State::Paused); }
     void resume() override { change(State::Playing); }
     void stop() override { change(State::Stopped); }
-    void seek(qint64) override {}
+    void seek(std::int64_t) override {}
     void setVolume(double) override {}
     State state() const override { return current; }
     bool hasSource() const override { return current != State::Stopped; }
-    qint64 position() const override { return 0; }
-    qint64 duration() const override { return 180000; }
+    std::int64_t position() const override { return 0; }
+    std::int64_t duration() const override { return 180000; }
 
 private:
     void change(State state) { current = state; emit stateChanged(state); }
@@ -64,7 +64,7 @@ private:
 QJsonObject request(const AppPaths::Profile &profile, const QString &command, const QJsonObject &args = {})
 {
     muzaiten::test::NativeTestSocket socket;
-    socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(profile, false)));
+    socket.connectToServer(QString::fromStdString(IpcSocket::serverPath(AppPaths::stateDir(profile, false))));
     if (!socket.waitForConnected(1000)) return {};
     socket.write(QJsonDocument(QJsonObject{{u"command"_s, command}, {u"args"_s, args}}).toJson(QJsonDocument::Compact) + '\n');
     if (!QTest::qWaitFor([&] { return socket.canReadLine(); }, 5000)) return {};
@@ -205,7 +205,7 @@ private slots:
                 const auto libFile = stores.library(false);
                 {
                     Database db(u"reconcile-fences-disable"_s);
-                    QVERIFY(db.open(libFile.path()));
+                    QVERIFY(db.open(QString::fromStdString(libFile.path())));
                     auto scanRoots = db.scanRoots();
                     QVERIFY(!scanRoots.isEmpty());
                     for (auto &sr : scanRoots) {
@@ -229,7 +229,7 @@ private slots:
 
                 {
                     Database db(u"reconcile-fences-reenable"_s);
-                    QVERIFY(db.open(libFile.path()));
+                    QVERIFY(db.open(QString::fromStdString(libFile.path())));
                     auto scanRoots = db.scanRoots();
                     for (auto &sr : scanRoots) {
                         sr.libraryEnabled = true;
@@ -244,7 +244,7 @@ private slots:
                     const auto clearHook = qScopeGuard([] { setLegacyIdentityCommitHookForTesting({}); });
                     setLegacyIdentityCommitHookForTesting([&](LegacyIdentityCommitStage stage) {
                         if (stage != LegacyIdentityCommitStage::BeforeRootsLock || hookFired.exchange(true)) return;
-                        std::thread disabler([pathStr = libFile.path()] {
+                        std::thread disabler([pathStr = QString::fromStdString(libFile.path())] {
                             Database db(u"reconcile-fences-before-lock-disable"_s);
                             if (!db.open(pathStr)) return;
                             auto scanRoots = db.scanRoots();
@@ -268,7 +268,7 @@ private slots:
                 }
                 {
                     Database db(u"reconcile-fences-reenable-after-lock"_s);
-                    QVERIFY(db.open(libFile.path()));
+                    QVERIFY(db.open(QString::fromStdString(libFile.path())));
                     auto scanRoots = db.scanRoots();
                     for (auto &sr : scanRoots) {
                         sr.libraryEnabled = true;
@@ -318,7 +318,7 @@ private slots:
                     std::atomic_bool disableStarted{false};
                     std::atomic_bool disableFinished{false};
                     QVector<ScanRoot> disabledRoots;
-                    std::thread rootWriter([pathStr = libFile.path(), &disableStarted, &disableFinished, &disabledRoots] {
+                    std::thread rootWriter([pathStr = QString::fromStdString(libFile.path()), &disableStarted, &disableFinished, &disabledRoots] {
                         Database db(u"reconcile-fences-inflight-disable"_s);
                         if (!db.open(pathStr)) return;
                         auto scanRoots = db.scanRoots();
@@ -364,7 +364,7 @@ private slots:
                 }
                 {
                     Database db(u"reconcile-fences-reenable-after-inflight"_s);
-                    QVERIFY(db.open(libFile.path()));
+                    QVERIFY(db.open(QString::fromStdString(libFile.path())));
                     auto scanRoots = db.scanRoots();
                     for (auto &sr : scanRoots) {
                         sr.libraryEnabled = true;
@@ -380,7 +380,7 @@ private slots:
                     QVector<ScanRoot> existingRoots;
                     {
                         Database db(u"reconcile-fences-window-close-read"_s);
-                        QVERIFY(db.open(libFile.path()));
+                        QVERIFY(db.open(QString::fromStdString(libFile.path())));
                         existingRoots = db.scanRoots();
                         QVERIFY(!existingRoots.isEmpty());
                     }
@@ -508,7 +508,7 @@ private slots:
 
                     {
                         Database db(u"reconcile-fences-window-close-verify"_s);
-                        QVERIFY(db.open(libFile.path()));
+                        QVERIFY(db.open(QString::fromStdString(libFile.path())));
                         QVERIFY(db.enabledLibraryRoots().isEmpty());
                     }
                     {
@@ -520,7 +520,7 @@ private slots:
                 }
                 {
                     Database db(u"reconcile-fences-reenable-after-window-close"_s);
-                    QVERIFY(db.open(libFile.path()));
+                    QVERIFY(db.open(QString::fromStdString(libFile.path())));
                     auto scanRoots = db.scanRoots();
                     for (auto &sr : scanRoots) {
                         sr.libraryEnabled = true;

@@ -178,10 +178,10 @@ std::expected<FileRatingFields, FileRatingMirrorFailure> projectFileRating(const
         && observeRatingFields(before).value == value)
         return before;
 
-    FileRatingFields fields{QStringList{QString::number(value)}, {}};
+    FileRatingFields fields{std::vector<std::string>{std::to_string(value)}, {}};
     if (before.fmps) {
-        const auto fraction = QString::number(100 + value % 100).last(2);
-        fields.fmps = QStringList{QString::number(value / 100) + u'.' + fraction};
+        const std::string frac = std::to_string(100 + value % 100).substr(1, 2);
+        fields.fmps = std::vector<std::string>{std::to_string(value / 100) + "." + frac};
     }
     return fields;
 }

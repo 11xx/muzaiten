@@ -1,7 +1,7 @@
 add_executable(test_domain_core_caller core_caller.cpp view_caller.cpp history_caller.cpp)
 set_target_properties(test_domain_core_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_core_caller)
-target_link_libraries(test_domain_core_caller PRIVATE testlib::domain PkgConfig::GLIB)
+target_link_libraries(test_domain_core_caller PRIVATE testlib::domain Qt6::Core PkgConfig::GLIB)
 add_test(NAME test_domain_core
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_core.py"
             "$<TARGET_FILE:test_domain_core_caller>")
@@ -24,7 +24,7 @@ add_test(NAME test_domain_history
 add_executable(test_domain_coordinator_caller coordinator_caller.cpp)
 set_target_properties(test_domain_coordinator_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_coordinator_caller)
-target_link_libraries(test_domain_coordinator_caller PRIVATE testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+target_link_libraries(test_domain_coordinator_caller PRIVATE testlib::domain Qt6::Core ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 add_test(NAME test_domain_coordinator
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_coordinator.py"
         "$<TARGET_FILE:test_domain_coordinator_caller>" "$<TARGET_FILE:test_domain_core_caller>"
@@ -33,7 +33,7 @@ add_test(NAME test_domain_coordinator
 add_executable(test_domain_paired_caller paired_caller.cpp count_caller.cpp)
 set_target_properties(test_domain_paired_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_paired_caller)
-target_link_libraries(test_domain_paired_caller PRIVATE testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+target_link_libraries(test_domain_paired_caller PRIVATE testlib::domain Qt6::Core ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 add_test(NAME test_domain_paired
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_paired.py"
         "$<TARGET_FILE:test_domain_paired_caller>" "$<TARGET_FILE:test_domain_coordinator_caller>"
@@ -96,14 +96,14 @@ set_tests_properties(test_domain_rating_publication PROPERTIES LABELS publicatio
 add_executable(test_domain_playlists playlist_caller.cpp)
 set_target_properties(test_domain_playlists PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_playlists)
-target_link_libraries(test_domain_playlists PRIVATE testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+target_link_libraries(test_domain_playlists PRIVATE testlib::domain Qt6::Core ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 add_test(NAME test_domain_playlists COMMAND test_domain_playlists)
 add_test(NAME test_domain_queues COMMAND test_domain_playlists --queues)
 
 add_executable(test_domain_checkpoint_caller checkpoint_caller.cpp)
 set_target_properties(test_domain_checkpoint_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_checkpoint_caller)
-target_link_libraries(test_domain_checkpoint_caller PRIVATE testlib::domain PkgConfig::GLIB)
+target_link_libraries(test_domain_checkpoint_caller PRIVATE testlib::domain Qt6::Core PkgConfig::GLIB)
 add_test(NAME test_domain_checkpoint
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_checkpoint.py"
         "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
@@ -113,7 +113,7 @@ set_tests_properties(test_domain_checkpoint PROPERTIES TIMEOUT 600)
 add_executable(test_domain_survivor_caller survivor_caller.cpp)
 set_target_properties(test_domain_survivor_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_survivor_caller)
-target_link_libraries(test_domain_survivor_caller PRIVATE testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+target_link_libraries(test_domain_survivor_caller PRIVATE testlib::domain Qt6::Core ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 add_test(NAME test_domain_survivor
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_survivor.py"
         "$<TARGET_FILE:test_domain_survivor_caller>" "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:mdm-conform>")

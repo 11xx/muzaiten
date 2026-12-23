@@ -60,6 +60,18 @@ struct ObservationIdentity {
     }
 
     bool operator==(const ObservationIdentity &) const = default;
+    operator muzaiten::domain::ObservationIdentity() const
+    {
+        return muzaiten::domain::ObservationIdentity{
+            static_cast<muzaiten::domain::ObservationScope>(scope),
+            extension.toStdString(),
+            account.toStdString(),
+            ref.service.toStdString(),
+            ref.item.toStdString(),
+            ref.key.toStdString(),
+            recordKind,
+        };
+    }
     friend size_t qHash(const ObservationIdentity &key, size_t seed = 0) noexcept
     {
         return qHashMulti(seed, static_cast<int>(key.scope), key.extension, key.account,
@@ -105,7 +117,7 @@ struct ObservationError {
     std::optional<ObservationIdentity> identity = {};
 };
 
-class PreparedObservation {
+class PreparedObservation final : public muzaiten::domain::PreparedCatalogueObservation {
 public:
     struct DesiredIdentifiedBy {
         ObservationIdentity from;
@@ -133,6 +145,22 @@ public:
     // The host authorizes admission at the write handoff.
     [[nodiscard]] std::expected<muzaiten::domain::AdmitCatalogue, ObservationError>
     materialize(const ObservationAssignments &assignments, const ObservationFact &fact) const;
+
+    // muzaiten::domain::PreparedCatalogueObservation interface
+    [[nodiscard]] std::vector<muzaiten::domain::ObservationIdentity> domainRequiredIdentities() const override;
+    [[nodiscard]] muzaiten::domain::ObservationScope domainEffectiveScope() const override;
+    [[nodiscard]] std::optional<muzaiten::domain::ObservationScope> domainListingScope() const override;
+    [[nodiscard]] muzaiten::domain::ObservationIdentity domainSubjectIdentity() const override;
+    [[nodiscard]] bool domainHasListing() const override;
+    [[nodiscard]] std::optional<muzaiten::domain::ObservationIdentity> domainListingIdentity() const override;
+    [[nodiscard]] bool domainEmitsListingOf() const override;
+    [[nodiscard]] bool domainAllowsLegacyMediaReuse() const override;
+    [[nodiscard]] std::vector<muzaiten::domain::ObservationLocalCreditSlot> domainLocalCreditSlots() const override;
+    [[nodiscard]] std::vector<muzaiten::domain::ObservationDesiredIdentifiedBy> domainDesiredIdentifiedBy() const override;
+    [[nodiscard]] muzaiten::musicdata::Bytes domainEncodeAct() const override;
+    [[nodiscard]] std::optional<muzaiten::domain::AdmitCatalogue> domainMaterialize(
+        const muzaiten::domain::ObservationAssignments &assignments,
+        const muzaiten::domain::ObservationFact &fact) const override;
 
 private:
     friend class ::ExtensionHost;

@@ -1,4 +1,5 @@
 #include "app/AppCoreInternal.h"
+#include "scanner/FileTagCaptureQt.h"
 
 namespace muzaiten::app_core_detail {
 
@@ -650,9 +651,14 @@ std::expected<AppCore::ExtensionAdmission, QString> AppCore::prepareExtensionAdm
     auto prepared = m_extensions->prepareExtensionTrackObservation(track);
     if (!prepared) return std::unexpected(prepared.error());
     if (const auto *selection = prepared->selection()) {
-        const auto scope = selection->effectiveScope();
+        const auto domScope = selection->domainEffectiveScope();
+        const auto scope = domScope == muzaiten::domain::ObservationScope::Public
+            ? ExtensionCatalogue::ObservationScope::Public
+            : ExtensionCatalogue::ObservationScope::Account;
         owner = ExtensionTrackOwnerKey{track.path, scope, ref->extensionId,
-            scope == ExtensionCatalogue::ObservationScope::Public ? QString{} : selection->subjectIdentity().account};
+            scope == ExtensionCatalogue::ObservationScope::Public
+                ? QString{}
+                : QString::fromStdString(selection->domainSubjectIdentity().account)};
     }
     return ExtensionAdmission{std::move(track), std::move(owner), std::move(*prepared)};
 }
@@ -972,8 +978,9 @@ void AppCore::admitLocalFiles(muzaiten::native::AliveToken requester, QStringLis
                 continue;
             }
             const auto encoded = MetadataBlob::encode(fullMetadata);
-            constexpr qsizetype maxArchiveBytes = 256 * 1024;
-            if (encoded.data.isEmpty() || encoded.data.size() > maxArchiveBytes || encoded.rawSize > maxArchiveBytes) {
+            constexpr std::size_t maxArchiveBytes = 256 * 1024;
+            if (encoded.data.empty() || encoded.data.size() > maxArchiveBytes
+                || encoded.rawSize > static_cast<std::int64_t>(maxArchiveBytes)) {
                 item.error = QStringLiteral("file metadata is too large.");
                 continue;
             }
@@ -982,12 +989,15 @@ void AppCore::admitLocalFiles(muzaiten::native::AliveToken requester, QStringLis
             readTrack.filename = fileNameOf(cleaned);
             readTrack.fileSize = observed->signature.size;
             readTrack.fileMtime = observed->signature.mtimeSeconds;
-            readTrack.fullMetadataBlob = encoded.data;
+            readTrack.fullMetadataBlob = QByteArray(
+                reinterpret_cast<const char *>(encoded.data.data()),
+                static_cast<qsizetype>(encoded.data.size()));
             readTrack.fullMetadataRawSize = encoded.rawSize;
             readTrack.missing = false;
             readTrack.scanError.clear();
             const auto adHocProof = binding::readAdHocContentProof(native, *observed);
-            item.command.emplace(AdmitAdHocLocalFile{native, *observed, FileTagCapture(readTrack), enabledRoots, adHocProof});
+            item.command.emplace(AdmitAdHocLocalFile{
+                native, *observed, muzaiten::scanner::fileTagCaptureFromTrack(readTrack), enabledRoots, adHocProof});
             item.readTrack = std::move(readTrack);
         }
 
@@ -1189,13 +1199,14 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
 
     const auto *sel = prepared->selection();
     if (!sel) return;
-    const bool accountObservation = sel->effectiveScope() == ExtensionCatalogue::ObservationScope::Account;
+    const bool accountObservation = sel->domainEffectiveScope() == muzaiten::domain::ObservationScope::Account;
     const auto accountAuthorizedFor = [&](const std::string &recordingId) -> bool {
         if (!accountObservation) return true;
         if (recordingId.empty()) return false;
+        const auto &subId = sel->domainSubjectIdentity();
         const auto owned = core->accountOwnsSubject(
-            sel->subjectIdentity().extension.toStdString(),
-            sel->subjectIdentity().account.toStdString(),
+            subId.extension,
+            subId.account,
             recordingId);
         return owned && *owned;
     };
@@ -1207,10 +1218,11 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
         const auto canonHeld = core->canonical(AliasRelation::SameAs, heldRecordingId);
         const std::string heldCanon = (canonHeld && !canonHeld->canonical.empty())
             ? canonHeld->canonical : heldRecordingId;
-        const auto resolveTarget = [&](const ExtensionCatalogue::ObservationIdentity &coord) -> std::optional<std::string> {
+        const auto resolveTarget = [&](const muzaiten::domain::ObservationIdentity &coord) -> std::optional<std::string> {
             if (const auto direct = core->observationIdentity(coord); direct && *direct) return *direct;
-            if (coord.scope == ExtensionCatalogue::ObservationScope::Account) {
-                const auto pubCoord = ExtensionCatalogue::ObservationIdentity::publicCoordinate(coord.ref, coord.recordKind);
+            if (coord.scope == muzaiten::domain::ObservationScope::Account) {
+                const auto pubCoord = muzaiten::domain::ObservationIdentity::publicCoordinate(
+                    coord.service, coord.item, coord.key, coord.recordKind);
                 if (pubCoord.valid()) {
                     if (const auto pub = core->observationIdentity(pubCoord); pub && *pub) return *pub;
                 }
@@ -1223,7 +1235,7 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
             const auto cb = core->canonical(AliasRelation::SameAs, b);
             return ca && cb && !ca->canonical.empty() && ca->canonical == cb->canonical;
         };
-        const auto subObs = resolveTarget(sel->subjectIdentity());
+        const auto subObs = resolveTarget(sel->domainSubjectIdentity());
         std::string subCanon;
         if (subObs && !subObs->empty()) {
             const auto canonSub = core->canonical(AliasRelation::SameAs, *subObs);
@@ -1231,7 +1243,7 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
         }
         const bool subjectConflictsWithHeld = !subCanon.empty() && subCanon != heldCanon;
         bool allowed = false;
-        if (const auto listId = sel->listingIdentity(); listId && !subjectConflictsWithHeld) {
+        if (const auto listId = sel->domainListingIdentity(); listId && !subjectConflictsWithHeld) {
             const auto listObs = resolveTarget(*listId);
             if (listObs && !listObs->empty()
                 && (heldListingId.empty() || sameCanonical(*listObs, heldListingId))) {
@@ -1243,7 +1255,7 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
             }
         }
         if (!allowed && !subCanon.empty() && subCanon == heldCanon) {
-            if (const auto listId = sel->listingIdentity()) {
+            if (const auto listId = sel->domainListingIdentity()) {
                 const auto listObs = resolveTarget(*listId);
                 if (listObs && !listObs->empty()
                     && (heldListingId.empty() || sameCanonical(*listObs, heldListingId))) {
@@ -1253,12 +1265,12 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
                 allowed = true;
             }
         }
-        if (!allowed && sel->effectiveScope() == ExtensionCatalogue::ObservationScope::Public && !subCanon.empty()) {
+        if (!allowed && sel->domainEffectiveScope() == muzaiten::domain::ObservationScope::Public && !subCanon.empty()) {
             allowed = true;
         }
         if (!allowed) return;
     } else if (accountObservation) {
-        if (const auto listId = sel->listingIdentity()) {
+        if (const auto listId = sel->domainListingIdentity()) {
             if (const auto listObs = core->observationIdentity(*listId);
                 listObs && *listObs && !(*listObs)->empty()) {
                 if (const auto listRec = core->recordingForHeldListing(**listObs);
@@ -1267,7 +1279,7 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
                 }
             }
         }
-        if (const auto subObs = core->observationIdentity(sel->subjectIdentity());
+        if (const auto subObs = core->observationIdentity(sel->domainSubjectIdentity());
             subObs && *subObs && !(*subObs)->empty() && !accountAuthorizedFor(**subObs)) {
             return;
         }
@@ -1275,12 +1287,17 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
 
     std::optional<ExtensionTrackOwnerKey> enrichOwner = heldOwnerKey;
     if (sel && ref) {
-        const auto scope = sel->effectiveScope();
+        const auto domScope = sel->domainEffectiveScope();
+        const auto scope = domScope == muzaiten::domain::ObservationScope::Public
+            ? ExtensionCatalogue::ObservationScope::Public
+            : ExtensionCatalogue::ObservationScope::Account;
         enrichOwner = ExtensionTrackOwnerKey{
             routed.path,
             scope,
             ref->extensionId,
-            scope == ExtensionCatalogue::ObservationScope::Public ? QString{} : sel->subjectIdentity().account,
+            scope == ExtensionCatalogue::ObservationScope::Public
+                ? QString{}
+                : QString::fromStdString(sel->domainSubjectIdentity().account),
         };
     }
     const QString ownerKeyStr = (enrichOwner && enrichOwner->valid()) ? enrichOwner->cacheKey() : routed.path;
@@ -1301,9 +1318,9 @@ void AppCore::loadExtensionMetadataCache()
 {
     using muzaiten::native::Json;
     namespace jsonqt = muzaiten::jsonqt;
-    const QString cacheDir = !m_stores.profile().cache.isEmpty()
-        ? m_stores.profile().cache
-        : parentDirPath(m_stores.artwork());
+    const QString cacheDir = !m_stores.profile().cache.empty()
+        ? QString::fromStdString(m_stores.profile().cache)
+        : parentDirPath(QString::fromStdString(m_stores.artwork()));
     if (cacheDir.isEmpty()) return;
     const auto raw = muzaiten::native::readFile(
         std::filesystem::path(joinPath(cacheDir, QStringLiteral("extension-metadata-v1.json")).toStdString()));
@@ -1373,9 +1390,9 @@ void AppCore::saveExtensionMetadataCache(bool force)
     if (!m_extensionMetaCacheDirty) return;
     const qint64 now = nowEpochMs();
     if (!force && (now - m_extensionMetaLastSavedMs) < 3000) return;
-    const QString cacheDir = !m_stores.profile().cache.isEmpty()
-        ? m_stores.profile().cache
-        : parentDirPath(m_stores.artwork());
+    const QString cacheDir = !m_stores.profile().cache.empty()
+        ? QString::fromStdString(m_stores.profile().cache)
+        : parentDirPath(QString::fromStdString(m_stores.artwork()));
     if (cacheDir.isEmpty()) return;
     (void)muzaiten::native::ensureDir(std::filesystem::path(cacheDir.toStdString()));
     m_extensionMetaCacheDirty = false;

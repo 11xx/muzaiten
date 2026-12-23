@@ -16,6 +16,7 @@
 #include "musicdata/TypeId.h"
 #include "native/Crypto.h"
 #include "native/Json.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
 #include <array>
@@ -143,7 +144,7 @@ void checkNotOrdinaryProfile(const fs::path &path)
     const auto ordinary = AppPaths::ordinaryProfile();
     for (const auto &entry : {xdg.data, xdg.state, xdg.cache, xdg.config,
              ordinary.data, ordinary.state, ordinary.cache}) {
-        if (entry.isEmpty()) continue;
+        if (entry.empty()) continue;
         const auto target = StorePaths::resolvedPath(entry);
         if (overlaps(path, target))
             fail(CoreErrorCode::UnsafePath, "Survivor path overlaps the ordinary profile");
@@ -269,7 +270,7 @@ struct CheckedHeader {
 struct RawWitnessFile {
     bool present = false;
     bool oversized = false;
-    QByteArray bytes;
+    std::string bytes;
 };
 
 class WorkDirGuard {
@@ -834,7 +835,7 @@ RawWitnessFile readCopiedWitness(const fs::path &copiedWitnessPath, bool present
     struct stat info {};
     if (::fstat(fd.fd, &info) != 0) ioFailure("Cannot inspect copied accepted-write witness");
     if (info.st_size > static_cast<off_t>(maxWitnessBytes)) return {true, true, {}};
-    QByteArray data(static_cast<qsizetype>(info.st_size), '\0');
+    std::string data(static_cast<std::size_t>(info.st_size), '\0');
     std::size_t received = 0;
     while (received < static_cast<std::size_t>(info.st_size)) {
         const auto count = ::pread(fd.fd, data.data() + received,
@@ -1034,12 +1035,12 @@ void verifyHistorySchemaAndMeta(const Database &db, unsigned headerVersion, Surv
     identity.schemaVersion = static_cast<int>(version);
 }
 
-std::optional<std::uint64_t> parseNonNegative(const QByteArray &field)
+std::optional<std::uint64_t> parseNonNegative(std::string_view field)
 {
-    if (field.isEmpty()) return std::nullopt;
+    if (field.empty()) return std::nullopt;
     std::uint64_t value = 0;
-    const auto *end = field.constData() + field.size();
-    const auto parsed = std::from_chars(field.constData(), end, value);
+    const auto *end = field.data() + field.size();
+    const auto parsed = std::from_chars(field.data(), end, value);
     if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
     if (value > static_cast<std::uint64_t>(std::numeric_limits<RowId>::max())) return std::nullopt;
     return value;
@@ -1085,15 +1086,15 @@ SurvivorWitnessReport inspectWitness(const Database &db, const SurvivorIdentity 
         report.detail = "Accepted-write witness file exceeds its maximum byte size";
         return report;
     }
-    const auto fields = raw.bytes.split('\n');
-    if ((fields.size() != 4 && fields.size() != 5) || !fields.back().isEmpty()) {
+    const auto fields = native::split(raw.bytes, '\n', true);
+    if ((fields.size() != 4 && fields.size() != 5) || !fields.back().empty()) {
         report.status = SurvivorWitnessStatus::Malformed;
         report.detail = "Accepted-write witness file has an invalid line structure";
         return report;
     }
-    const auto fileOrigin = fields[0].toStdString();
+    const std::string fileOrigin(fields[0]);
     const auto serial = parseNonNegative(fields[1]);
-    const auto token = fields[2].toStdString();
+    const std::string token(fields[2]);
     if (!serial || token.empty()) {
         report.status = SurvivorWitnessStatus::Malformed;
         report.detail = "Accepted-write witness serial or token is malformed";
@@ -1102,14 +1103,14 @@ SurvivorWitnessReport inspectWitness(const Database &db, const SurvivorIdentity 
     report.acknowledgedSerial = *serial;
     report.acknowledgedToken = token;
     if (fields.size() == 5) {
-        const auto pin = fields[3].split(' ');
+        const auto pin = native::split(fields[3], ' ', true);
         const auto peerSerial = pin.size() == 3 ? parseNonNegative(pin[1]) : std::nullopt;
-        if (pin.size() != 3 || pin[0].isEmpty() || !peerSerial || pin[2].isEmpty()) {
+        if (pin.size() != 3 || pin[0].empty() || !peerSerial || pin[2].empty()) {
             report.status = SurvivorWitnessStatus::Malformed;
             report.detail = "Accepted-write witness companion pin is malformed";
             return report;
         }
-        report.peerPin = SurvivorPeerPin{pin[0].toStdString(), *peerSerial, pin[2].toStdString()};
+        report.peerPin = SurvivorPeerPin{std::string(pin[0]), *peerSerial, std::string(pin[2])};
     }
     if (fileOrigin != expectedOrigin) {
         report.status = SurvivorWitnessStatus::OriginMismatch;
@@ -1274,8 +1275,14 @@ void inspectHistoryPairAndInFlight(const Database &db, int version, std::uint64_
 
 std::string hexDigest(const Digest &digest)
 {
-    return QByteArray(reinterpret_cast<const char *>(digest.data()),
-        static_cast<qsizetype>(digest.size())).toHex().toStdString();
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(digest.size() * 2);
+    for (const std::uint8_t b : digest) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0Fu]);
+    }
+    return out;
 }
 
 unsigned protectionRank(const Value &value)
@@ -1389,9 +1396,9 @@ const Value &recoveryMap(const Value &body, std::string_view key)
 std::string recoveryDigest(const Value &map, std::string_view key)
 {
     const auto text = recoveryText(map, key);
-    const auto encoded = QByteArray::fromStdString(std::string(text));
-    const auto raw = QByteArray::fromHex(encoded);
-    if (raw.size() != 32 || raw.toHex() != encoded)
+    if (text.size() != 64 || !std::ranges::all_of(text, [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        }))
         fail(CoreErrorCode::RecoveryRequired, "Invalid recovery digest in verified checkpoint");
     return std::string(text);
 }
@@ -3176,24 +3183,26 @@ void diffCoreGenreSettings(const std::optional<GenreSettings> &cutSettings,
 {
     if (!cutSettings && !survSettings) return;
     if (cutSettings && !survSettings) {
-        auto aliases = cutSettings->aliases.keys();
-        auto ignored = cutSettings->ignored.values();
+        std::vector<std::string> aliases;
+        aliases.reserve(cutSettings->aliases.size());
+        for (const auto &[k, v] : cutSettings->aliases) { (void)v; aliases.push_back(k); }
+        std::vector<std::string> ignored(cutSettings->ignored.begin(), cutSettings->ignored.end());
         std::ranges::sort(aliases);
         std::ranges::sort(ignored);
         for (const auto &alias : aliases) {
             checkStop(cancelled);
             recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
-                SurvivorChangeKind::MissingFromSurvivor, "genre-alias", alias.toStdString(),
+                SurvivorChangeKind::MissingFromSurvivor, "genre-alias", alias,
                 "protected genre alias absent from survivor (-> "
-                    + cutSettings->aliases.value(alias).toStdString() + ")"});
+                    + cutSettings->aliases.at(alias) + ")"});
         }
         for (const auto &genre : ignored) {
             checkStop(cancelled);
             recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
-                SurvivorChangeKind::MissingFromSurvivor, "ignored-radio-genre", genre.toStdString(),
+                SurvivorChangeKind::MissingFromSurvivor, "ignored-radio-genre", genre,
                 "protected ignored radio genre absent from survivor"});
         }
-        if (aliases.isEmpty() && ignored.isEmpty()) {
+        if (aliases.empty() && ignored.empty()) {
             recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
                 SurvivorChangeKind::OlderInSurvivor, "genre-settings", "ops_genre_settings",
                 "explicit empty genre settings absent from survivor"});
@@ -3203,23 +3212,25 @@ void diffCoreGenreSettings(const std::optional<GenreSettings> &cutSettings,
     if (!cutSettings && survSettings) {
         // ops_genre_settings existence is monotonic once created, so a survivor
         // carrying a settings snapshot when the cut never had one is forward-only.
-        auto aliases = survSettings->aliases.keys();
-        auto ignored = survSettings->ignored.values();
+        std::vector<std::string> aliases;
+        aliases.reserve(survSettings->aliases.size());
+        for (const auto &[k, v] : survSettings->aliases) { (void)v; aliases.push_back(k); }
+        std::vector<std::string> ignored(survSettings->ignored.begin(), survSettings->ignored.end());
         std::ranges::sort(aliases);
         std::ranges::sort(ignored);
         for (const auto &alias : aliases) {
             checkStop(cancelled);
             recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
-                SurvivorChangeKind::Added, "genre-alias", alias.toStdString(),
-                "-> " + survSettings->aliases.value(alias).toStdString()}, true);
+                SurvivorChangeKind::Added, "genre-alias", alias,
+                "-> " + survSettings->aliases.at(alias)}, true);
         }
         for (const auto &genre : ignored) {
             checkStop(cancelled);
             recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
-                SurvivorChangeKind::Added, "ignored-radio-genre", genre.toStdString(),
+                SurvivorChangeKind::Added, "ignored-radio-genre", genre,
                 "ignored in radio"}, true);
         }
-        if (aliases.isEmpty() && ignored.isEmpty()) {
+        if (aliases.empty() && ignored.empty()) {
             recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
                 SurvivorChangeKind::Changed, "genre-settings", "ops_genre_settings",
                 "explicit empty genre settings (absent in cut)"}, true);
@@ -3227,31 +3238,29 @@ void diffCoreGenreSettings(const std::optional<GenreSettings> &cutSettings,
         return;
     }
 
-    std::set<QString> aliasKeys;
-    for (auto it = cutSettings->aliases.cbegin(); it != cutSettings->aliases.cend(); ++it)
-        aliasKeys.insert(it.key());
-    for (auto it = survSettings->aliases.cbegin(); it != survSettings->aliases.cend(); ++it)
-        aliasKeys.insert(it.key());
+    std::set<std::string> aliasKeys;
+    for (const auto &[k, v] : cutSettings->aliases) { (void)v; aliasKeys.insert(k); }
+    for (const auto &[k, v] : survSettings->aliases) { (void)v; aliasKeys.insert(k); }
     for (const auto &alias : aliasKeys) {
         checkStop(cancelled);
-        const auto inCut = cutSettings->aliases.constFind(alias);
-        const auto inSurv = survSettings->aliases.constFind(alias);
-        if (inCut == cutSettings->aliases.cend()) {
+        const auto inCut = cutSettings->aliases.find(alias);
+        const auto inSurv = survSettings->aliases.find(alias);
+        if (inCut == cutSettings->aliases.end()) {
             recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
-                SurvivorChangeKind::Added, "genre-alias", alias.toStdString(),
-                "-> " + inSurv.value().toStdString()});
-        } else if (inSurv == survSettings->aliases.cend()) {
+                SurvivorChangeKind::Added, "genre-alias", alias,
+                "-> " + inSurv->second});
+        } else if (inSurv == survSettings->aliases.end()) {
             recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
-                SurvivorChangeKind::Removed, "genre-alias", alias.toStdString(),
-                "removed (was -> " + inCut.value().toStdString() + ")"});
-        } else if (inCut.value() != inSurv.value()) {
+                SurvivorChangeKind::Removed, "genre-alias", alias,
+                "removed (was -> " + inCut->second + ")"});
+        } else if (inCut->second != inSurv->second) {
             recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
-                SurvivorChangeKind::Changed, "genre-alias", alias.toStdString(),
-                inCut.value().toStdString() + " -> " + inSurv.value().toStdString()});
+                SurvivorChangeKind::Changed, "genre-alias", alias,
+                inCut->second + " -> " + inSurv->second});
         }
     }
 
-    std::set<QString> ignoredKeys;
+    std::set<std::string> ignoredKeys;
     for (const auto &genre : cutSettings->ignored) ignoredKeys.insert(genre);
     for (const auto &genre : survSettings->ignored) ignoredKeys.insert(genre);
     for (const auto &genre : ignoredKeys) {
@@ -3260,11 +3269,11 @@ void diffCoreGenreSettings(const std::optional<GenreSettings> &cutSettings,
         const bool inSurv = survSettings->ignored.contains(genre);
         if (!inCut && inSurv) {
             recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
-                SurvivorChangeKind::Added, "ignored-radio-genre", genre.toStdString(),
+                SurvivorChangeKind::Added, "ignored-radio-genre", genre,
                 "ignored in radio"});
         } else if (inCut && !inSurv) {
             recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
-                SurvivorChangeKind::Removed, "ignored-radio-genre", genre.toStdString(),
+                SurvivorChangeKind::Removed, "ignored-radio-genre", genre,
                 "unignored in radio"});
         }
     }

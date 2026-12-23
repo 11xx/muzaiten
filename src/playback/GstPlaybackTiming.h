@@ -1,8 +1,8 @@
 #pragma once
 
-#include <QtGlobal>
-#include <memory>
+#include <cstdint>
 #include <functional>
+#include <memory>
 
 using GstElement = struct _GstElement;
 using GstBus = struct _GstBus;
@@ -29,8 +29,8 @@ public:
         std::shared_ptr<Observation> m_observation;
     };
 
-    GstPlaybackTiming(quint64 attempt, GstElement *pipeline, GstElement *sink, bool network,
-                      std::function<void(quint64)> rendered = {});
+    GstPlaybackTiming(std::uint64_t attempt, GstElement *pipeline, GstElement *sink, bool network,
+                      std::function<void(std::uint64_t)> rendered = {});
     ~GstPlaybackTiming();
     GstPlaybackTiming(const GstPlaybackTiming &) = delete;
     GstPlaybackTiming &operator=(const GstPlaybackTiming &) = delete;

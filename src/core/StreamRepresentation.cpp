@@ -1,12 +1,13 @@
 #include "core/StreamRepresentation.h"
 
+#include "native/Utf8.h"
+
 #include <charconv>
-#include <string>
 #include <string_view>
 
 namespace {
 
-bool parseUnsignedInt64(std::string_view s, qint64 &out) noexcept
+bool parseUnsignedInt64(std::string_view s, std::int64_t &out) noexcept
 {
     if (s.empty()) {
         return false;
@@ -16,7 +17,7 @@ bool parseUnsignedInt64(std::string_view s, qint64 &out) noexcept
             return false;
         }
     }
-    qint64 value = 0;
+    std::int64_t value = 0;
     const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
     if (ec != std::errc{} || ptr != s.data() + s.size()) {
         return false;
@@ -25,10 +26,9 @@ bool parseUnsignedInt64(std::string_view s, qint64 &out) noexcept
     return true;
 }
 
-bool parseContentRange(const QString &contentRange, qint64 &first, qint64 &last, qint64 &total)
+bool parseContentRange(std::string_view contentRange, std::int64_t &first, std::int64_t &last, std::int64_t &total)
 {
-    const std::string trimmed = contentRange.trimmed().toStdString();
-    std::string_view sv(trimmed);
+    std::string_view sv = muzaiten::native::trim(contentRange);
     constexpr std::string_view kPrefix = "bytes ";
     if (!sv.starts_with(kPrefix)) {
         return false;
@@ -52,25 +52,25 @@ bool parseContentRange(const QString &contentRange, qint64 &first, qint64 &last,
 
 } // namespace
 
-bool StreamRepresentation::acceptsInitialResponse(int status, qint64 responseContentLength,
-                                                  const QString &contentRange,
-                                                  const QString &responseEtag,
-                                                  const QString &responseIdentity) const
+bool StreamRepresentation::acceptsInitialResponse(int status, std::int64_t responseContentLength,
+                                                  std::string_view contentRange,
+                                                  std::string_view responseEtag,
+                                                  std::string_view responseIdentity) const
 {
     if (mode == Mode::Sequential) {
         return status == 200;
     }
     if (contentLength <= 0) return false;
     const auto validatorMatches = [&]() {
-        if (!etag.isEmpty()) return responseEtag == etag;
-        return !identity.isEmpty() && responseIdentity == identity;
+        if (!etag.empty()) return responseEtag == etag;
+        return !identity.empty() && responseIdentity == identity;
     };
     if (status == 200) {
         if (responseContentLength >= 0 && responseContentLength != contentLength) return false;
         return validatorMatches();
     }
     if (status == 206) {
-        qint64 first = 0, last = 0, total = 0;
+        std::int64_t first = 0, last = 0, total = 0;
         if (!parseContentRange(contentRange, first, last, total)) return false;
         if (first != 0 || total != contentLength) return false;
         return validatorMatches();
@@ -78,13 +78,13 @@ bool StreamRepresentation::acceptsInitialResponse(int status, qint64 responseCon
     return false;
 }
 
-bool StreamRepresentation::acceptsContinuation(qint64 start, int status, const QString &contentRange,
-                                               const QString &responseEtag,
-                                               const QString &responseIdentity) const
+bool StreamRepresentation::acceptsContinuation(std::int64_t start, int status, std::string_view contentRange,
+                                               std::string_view responseEtag,
+                                               std::string_view responseIdentity) const
 {
     if (mode != Mode::Ranged || start <= 0 || start >= contentLength || status != 206) return false;
-    qint64 first = 0, last = 0, total = 0;
+    std::int64_t first = 0, last = 0, total = 0;
     if (!parseContentRange(contentRange, first, last, total)) return false;
     if (first != start || total != contentLength) return false;
-    return !etag.isEmpty() ? responseEtag == etag : (!identity.isEmpty() && responseIdentity == identity);
+    return !etag.empty() ? responseEtag == etag : (!identity.empty() && responseIdentity == identity);
 }

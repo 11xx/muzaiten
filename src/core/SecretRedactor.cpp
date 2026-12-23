@@ -1,57 +1,60 @@
 #include "core/SecretRedactor.h"
 
-#include "core/JsonQt.h"
 #include "native/Fs.h"
-
-#include <QSet>
+#include "native/Utf8.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <regex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace muzaiten {
 
 namespace {
 
 constexpr int kMaxJsonDepth = 32;
-constexpr qsizetype kMinSecretLength = 6;
+constexpr std::size_t kMinSecretLength = 6;
 
-QString normalizeKey(QStringView key)
+std::string normalizeKey(std::string_view key)
 {
-    QString out;
+    std::string out;
     out.reserve(key.size());
-    for (const QChar ch : key) {
-        if (ch == QLatin1Char('-') || ch == QLatin1Char('.') || ch == QLatin1Char(' ')) {
-            out.append(QLatin1Char('_'));
+    for (const unsigned char ch : key) {
+        if (ch == '-' || ch == '.' || ch == ' ') {
+            out.push_back('_');
+        } else if (ch >= 'A' && ch <= 'Z') {
+            out.push_back(static_cast<char>(ch - 'A' + 'a'));
         } else {
-            out.append(ch.toLower());
+            out.push_back(static_cast<char>(ch));
         }
     }
     return out;
 }
 
-bool isMetadataAllowlistedKey(const QString &normalized)
+bool isMetadataAllowlistedKey(std::string_view normalized)
 {
-    if (normalized == QLatin1String("secret_storage")
-        || normalized == QLatin1String("credential_fingerprint")
-        || normalized == QLatin1String("has_secret")
-        || normalized == QLatin1String("has_password")
-        || normalized == QLatin1String("has_token")) {
+    if (normalized == "secret_storage"
+        || normalized == "credential_fingerprint"
+        || normalized == "has_secret"
+        || normalized == "has_password"
+        || normalized == "has_token") {
         return true;
     }
-    if (normalized.startsWith(QLatin1String("credential_cleanup_"))) {
+    if (normalized.starts_with("credential_cleanup_")) {
         return true;
     }
-    if (normalized.endsWith(QLatin1String("_count"))
-        || normalized.endsWith(QLatin1String("_available"))
-        || normalized.endsWith(QLatin1String("_enabled"))
-        || normalized.endsWith(QLatin1String("_backend"))
-        || normalized.endsWith(QLatin1String("_state"))
-        || normalized.endsWith(QLatin1String("_mode"))) {
+    if (normalized.ends_with("_count")
+        || normalized.ends_with("_available")
+        || normalized.ends_with("_enabled")
+        || normalized.ends_with("_backend")
+        || normalized.ends_with("_state")
+        || normalized.ends_with("_mode")) {
         return true;
     }
     return false;
@@ -59,26 +62,75 @@ bool isMetadataAllowlistedKey(const QString &normalized)
 
 bool isProtectedContainerObject(const native::Json &obj)
 {
-    return jsonqt::boolField(obj, "protected", false)
-        || jsonqt::boolField(obj, "sensitive", false)
-        || jsonqt::boolField(obj, "is_secret", false)
-        || jsonqt::qstr(obj, "echo_mode").compare(QStringLiteral("password"), Qt::CaseInsensitive) == 0;
+    return native::getBool(obj, "protected", false)
+        || native::getBool(obj, "sensitive", false)
+        || native::getBool(obj, "is_secret", false)
+        || native::toLowerAscii(native::getString(obj, "echo_mode")) == "password";
 }
 
-bool isProtectedContentField(const QString &normalized)
+bool isProtectedContentField(std::string_view normalized)
 {
-    return normalized == QLatin1String("value")
-        || normalized == QLatin1String("text")
-        || normalized == QLatin1String("content")
-        || normalized == QLatin1String("input")
-        || normalized == QLatin1String("raw")
-        || normalized == QLatin1String("payload")
-        || normalized == QLatin1String("buffer");
+    return normalized == "value"
+        || normalized == "text"
+        || normalized == "content"
+        || normalized == "input"
+        || normalized == "raw"
+        || normalized == "payload"
+        || normalized == "buffer";
 }
 
 bool isPemLabelChar(char ch) noexcept
 {
     return (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ';
+}
+
+std::string encodeBase64NoPad(std::string_view input, bool urlSafe)
+{
+    static constexpr char kStdAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static constexpr char kUrlAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const char *alphabet = urlSafe ? kUrlAlphabet : kStdAlphabet;
+
+    std::string out;
+    out.reserve(((input.size() + 2) / 3) * 4);
+    std::size_t i = 0;
+    while (i + 3 <= input.size()) {
+        const std::uint32_t triple =
+            (static_cast<std::uint32_t>(static_cast<unsigned char>(input[i])) << 16)
+            | (static_cast<std::uint32_t>(static_cast<unsigned char>(input[i + 1])) << 8)
+            | static_cast<std::uint32_t>(static_cast<unsigned char>(input[i + 2]));
+        out.push_back(alphabet[(triple >> 18) & 0x3Fu]);
+        out.push_back(alphabet[(triple >> 12) & 0x3Fu]);
+        out.push_back(alphabet[(triple >> 6) & 0x3Fu]);
+        out.push_back(alphabet[triple & 0x3Fu]);
+        i += 3;
+    }
+    const std::size_t rem = input.size() - i;
+    if (rem == 1) {
+        const std::uint32_t b0 = static_cast<unsigned char>(input[i]);
+        out.push_back(alphabet[(b0 >> 2) & 0x3Fu]);
+        out.push_back(alphabet[(b0 & 0x03u) << 4]);
+    } else if (rem == 2) {
+        const std::uint32_t b0 = static_cast<unsigned char>(input[i]);
+        const std::uint32_t b1 = static_cast<unsigned char>(input[i + 1]);
+        out.push_back(alphabet[(b0 >> 2) & 0x3Fu]);
+        out.push_back(alphabet[((b0 & 0x03u) << 4) | ((b1 >> 4) & 0x0Fu)]);
+        out.push_back(alphabet[(b1 & 0x0Fu) << 2]);
+    }
+    return out;
+}
+
+void replaceAllInPlace(std::string &text, std::string_view needle, std::string_view replacement)
+{
+    if (needle.empty()) {
+        return;
+    }
+    std::size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+        text.replace(pos, needle.size(), replacement);
+        pos += replacement.size();
+    }
 }
 
 std::string redactPemPrivateKeys(std::string input)
@@ -156,13 +208,11 @@ std::string redactPemPrivateKeys(std::string input)
     return out.empty() ? input : out;
 }
 
-QString redactPatterns(QString text)
+std::string redactPatterns(std::string utf8)
 {
-    if (text.isEmpty()) {
-        return text;
+    if (utf8.empty()) {
+        return utf8;
     }
-
-    std::string utf8 = text.toStdString();
 
     // PEM private key blocks.
     utf8 = redactPemPrivateKeys(std::move(utf8));
@@ -209,12 +259,12 @@ QString redactPatterns(QString text)
         std::regex::ECMAScript | std::regex::icase);
     utf8 = std::regex_replace(utf8, secretAssignments, "$1$2[redacted]");
 
-    return QString::fromStdString(utf8);
+    return utf8;
 }
 
 } // namespace
 
-SecretRedactor::ScopedSecret::ScopedSecret(SecretRedactor &redactor, QByteArrayView value)
+SecretRedactor::ScopedSecret::ScopedSecret(SecretRedactor &redactor, std::string_view value)
     : m_redactor(&redactor)
     , m_handle(redactor.registerProtectedValue(value))
 {
@@ -253,8 +303,9 @@ void SecretRedactor::ScopedSecret::reset()
 SecretRedactor::~SecretRedactor()
 {
     std::scoped_lock lock(m_mutex);
-    for (auto it = m_secrets.begin(); it != m_secrets.end(); ++it) {
-        wipeEntry(it.value());
+    for (auto &[id, entry] : m_secrets) {
+        (void)id;
+        wipeEntry(entry);
     }
     m_secrets.clear();
     m_handleToEntry.clear();
@@ -266,24 +317,11 @@ SecretRedactor &SecretRedactor::global()
     return instance;
 }
 
-void SecretRedactor::wipeBytes(QByteArray &bytes)
+void SecretRedactor::wipeString(std::string &text)
 {
-    if (!bytes.isEmpty()) {
-        volatile char *ptr = bytes.data();
-        for (qsizetype i = 0; i < bytes.size(); ++i) {
-            ptr[i] = 0;
-        }
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-    }
-    bytes.clear();
-}
-
-void SecretRedactor::wipeString(QString &text)
-{
-    if (!text.isEmpty()) {
-        auto *ptr = reinterpret_cast<volatile unsigned char *>(text.data());
-        const qsizetype byteCount = text.size() * static_cast<qsizetype>(sizeof(QChar));
-        for (qsizetype i = 0; i < byteCount; ++i) {
+    if (!text.empty()) {
+        volatile char *ptr = text.data();
+        for (std::size_t i = 0; i < text.size(); ++i) {
             ptr[i] = 0;
         }
         std::atomic_signal_fence(std::memory_order_seq_cst);
@@ -293,20 +331,19 @@ void SecretRedactor::wipeString(QString &text)
 
 void SecretRedactor::wipeEntry(RegisteredSecret &entry)
 {
-    wipeBytes(entry.raw);
-    wipeString(entry.utf8);
+    wipeString(entry.raw);
     wipeString(entry.percentEncoded);
     wipeString(entry.base64);
     wipeString(entry.base64Url);
 }
 
-quint64 SecretRedactor::registerProtectedValue(QByteArrayView value)
+std::uint64_t SecretRedactor::registerProtectedValue(std::string_view value)
 {
     if (value.size() < kMinSecretLength) {
         return 0;
     }
-    qsizetype first = 0;
-    qsizetype last = value.size();
+    std::size_t first = 0;
+    std::size_t last = value.size();
     while (first < last && std::isspace(static_cast<unsigned char>(value[first])) != 0) {
         ++first;
     }
@@ -319,46 +356,29 @@ quint64 SecretRedactor::registerProtectedValue(QByteArrayView value)
 
     {
         std::scoped_lock lock(m_mutex);
-        for (auto it = m_secrets.begin(); it != m_secrets.end(); ++it) {
-            if (QByteArrayView(it.value().raw) == value) {
-                ++it.value().refCount;
-                const quint64 handle = ++m_nextHandle;
-                m_handleToEntry.insert(handle, it.key());
+        for (auto &[entryId, entry] : m_secrets) {
+            if (entry.raw == value) {
+                ++entry.refCount;
+                const std::uint64_t handle = ++m_nextHandle;
+                m_handleToEntry.emplace(handle, entryId);
                 return handle;
             }
         }
     }
 
     RegisteredSecret entry;
-    entry.raw = value.toByteArray();
-    entry.utf8 = QString::fromUtf8(entry.raw);
+    entry.raw.assign(value.data(), value.size());
 
-    QByteArray utf8ForPercent = entry.utf8.toUtf8();
-    std::string percentStr = muzaiten::native::urlEncodeComponent(
-        std::string_view(utf8ForPercent.constData(), static_cast<size_t>(utf8ForPercent.size())));
-    wipeBytes(utf8ForPercent);
-    QString encoded = QString::fromLatin1(percentStr.data(), static_cast<qsizetype>(percentStr.size()));
-    if (!percentStr.empty()) {
-        volatile char *ptr = percentStr.data();
-        for (size_t i = 0; i < percentStr.size(); ++i) {
-            ptr[i] = 0;
-        }
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-        percentStr.clear();
-    }
-    if (encoded != entry.utf8 && encoded.size() >= kMinSecretLength) {
+    std::string encoded = native::urlEncodeComponent(entry.raw);
+    if (encoded != entry.raw && encoded.size() >= kMinSecretLength) {
         entry.percentEncoded = std::move(encoded);
     } else {
         wipeString(encoded);
     }
 
-    QByteArray b64Bytes = entry.raw.toBase64(QByteArray::OmitTrailingEquals);
-    entry.base64 = QString::fromLatin1(b64Bytes);
-    wipeBytes(b64Bytes);
+    entry.base64 = encodeBase64NoPad(entry.raw, false);
 
-    QByteArray b64UrlBytes = entry.raw.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
-    QString b64Url = QString::fromLatin1(b64UrlBytes);
-    wipeBytes(b64UrlBytes);
+    std::string b64Url = encodeBase64NoPad(entry.raw, true);
     if (b64Url != entry.base64) {
         entry.base64Url = std::move(b64Url);
     } else {
@@ -366,23 +386,23 @@ quint64 SecretRedactor::registerProtectedValue(QByteArrayView value)
     }
 
     std::scoped_lock lock(m_mutex);
-    for (auto it = m_secrets.begin(); it != m_secrets.end(); ++it) {
-        if (it.value().raw == entry.raw) {
+    for (auto &[entryId, existing] : m_secrets) {
+        if (existing.raw == entry.raw) {
             wipeEntry(entry);
-            ++it.value().refCount;
-            const quint64 handle = ++m_nextHandle;
-            m_handleToEntry.insert(handle, it.key());
+            ++existing.refCount;
+            const std::uint64_t handle = ++m_nextHandle;
+            m_handleToEntry.emplace(handle, entryId);
             return handle;
         }
     }
-    const quint64 entryId = ++m_nextEntryId;
-    const quint64 handle = ++m_nextHandle;
-    m_secrets.insert(entryId, std::move(entry));
-    m_handleToEntry.insert(handle, entryId);
+    const std::uint64_t entryId = ++m_nextEntryId;
+    const std::uint64_t handle = ++m_nextHandle;
+    m_secrets.emplace(entryId, std::move(entry));
+    m_handleToEntry.emplace(handle, entryId);
     return handle;
 }
 
-void SecretRedactor::unregisterProtectedValue(quint64 handle)
+void SecretRedactor::unregisterProtectedValue(std::uint64_t handle)
 {
     if (handle == 0) {
         return;
@@ -392,13 +412,13 @@ void SecretRedactor::unregisterProtectedValue(quint64 handle)
     if (handleIt == m_handleToEntry.end()) {
         return;
     }
-    const quint64 entryId = handleIt.value();
+    const std::uint64_t entryId = handleIt->second;
     m_handleToEntry.erase(handleIt);
     auto secretIt = m_secrets.find(entryId);
     if (secretIt != m_secrets.end()) {
-        --secretIt.value().refCount;
-        if (secretIt.value().refCount <= 0) {
-            wipeEntry(secretIt.value());
+        --secretIt->second.refCount;
+        if (secretIt->second.refCount <= 0) {
+            wipeEntry(secretIt->second);
             m_secrets.erase(secretIt);
         }
     }
@@ -410,113 +430,111 @@ int SecretRedactor::registeredCount() const
     return static_cast<int>(m_handleToEntry.size());
 }
 
-bool SecretRedactor::isSensitiveKey(QStringView key)
+bool SecretRedactor::isSensitiveKey(std::string_view key)
 {
-    const QString normalized = normalizeKey(key);
-    if (normalized.isEmpty() || isMetadataAllowlistedKey(normalized)) {
+    const std::string normalized = normalizeKey(key);
+    if (normalized.empty() || isMetadataAllowlistedKey(normalized)) {
         return false;
     }
-    static const QSet<QString> exactKeys{
-        QStringLiteral("token"),
-        QStringLiteral("access_token"),
-        QStringLiteral("refresh_token"),
-        QStringLiteral("id_token"),
-        QStringLiteral("oauth_token"),
-        QStringLiteral("bearer_token"),
-        QStringLiteral("auth_token"),
-        QStringLiteral("session_token"),
-        QStringLiteral("csrf_token"),
-        QStringLiteral("api_token"),
-        QStringLiteral("authorization"),
-        QStringLiteral("proxy_authorization"),
-        QStringLiteral("cookie"),
-        QStringLiteral("cookies"),
-        QStringLiteral("set_cookie"),
-        QStringLiteral("api_key"),
-        QStringLiteral("apikey"),
-        QStringLiteral("x_api_key"),
-        QStringLiteral("shared_secret"),
-        QStringLiteral("client_secret"),
-        QStringLiteral("secret"),
-        QStringLiteral("secret_value"),
-        QStringLiteral("secret_payload"),
-        QStringLiteral("password"),
-        QStringLiteral("passwd"),
-        QStringLiteral("passphrase"),
-        QStringLiteral("vault_passphrase"),
-        QStringLiteral("private_key"),
-        QStringLiteral("signing_key"),
-        QStringLiteral("master_key"),
-        QStringLiteral("vault_key"),
-        QStringLiteral("vault_payload"),
-        QStringLiteral("keyring_payload"),
-        QStringLiteral("session_key"),
-        QStringLiteral("session_secret"),
-        QStringLiteral("session_memory_value"),
-        QStringLiteral("session_memory_secret"),
-        QStringLiteral("credentials"),
-        QStringLiteral("credential"),
-        QStringLiteral("credential_value"),
-        QStringLiteral("protected_field"),
-        QStringLiteral("protected_text"),
-        QStringLiteral("protected_value"),
-        QStringLiteral("sensitive_value"),
+    static const std::unordered_set<std::string_view> exactKeys{
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "oauth_token",
+        "bearer_token",
+        "auth_token",
+        "session_token",
+        "csrf_token",
+        "api_token",
+        "authorization",
+        "proxy_authorization",
+        "cookie",
+        "cookies",
+        "set_cookie",
+        "api_key",
+        "apikey",
+        "x_api_key",
+        "shared_secret",
+        "client_secret",
+        "secret",
+        "secret_value",
+        "secret_payload",
+        "password",
+        "passwd",
+        "passphrase",
+        "vault_passphrase",
+        "private_key",
+        "signing_key",
+        "master_key",
+        "vault_key",
+        "vault_payload",
+        "keyring_payload",
+        "session_key",
+        "session_secret",
+        "session_memory_value",
+        "session_memory_secret",
+        "credentials",
+        "credential",
+        "credential_value",
+        "protected_field",
+        "protected_text",
+        "protected_value",
+        "sensitive_value",
     };
     if (exactKeys.contains(normalized)) {
         return true;
     }
-    static const QStringList sensitiveSuffixes{
-        QStringLiteral("_secret"),
-        QStringLiteral("_password"),
-        QStringLiteral("_passphrase"),
-        QStringLiteral("_api_key"),
-        QStringLiteral("_access_token"),
-        QStringLiteral("_refresh_token"),
-        QStringLiteral("_oauth_token"),
-        QStringLiteral("_bearer_token"),
-        QStringLiteral("_auth_token"),
-        QStringLiteral("_cookie"),
-        QStringLiteral("_cookies"),
-        QStringLiteral("_private_key"),
-        QStringLiteral("_auth_header"),
-        QStringLiteral("_session_key"),
-        QStringLiteral("_vault_payload"),
-        QStringLiteral("_keyring_payload"),
+    static constexpr std::array<std::string_view, 16> sensitiveSuffixes{
+        "_secret",
+        "_password",
+        "_passphrase",
+        "_api_key",
+        "_access_token",
+        "_refresh_token",
+        "_oauth_token",
+        "_bearer_token",
+        "_auth_token",
+        "_cookie",
+        "_cookies",
+        "_private_key",
+        "_auth_header",
+        "_session_key",
+        "_vault_payload",
+        "_keyring_payload",
     };
-    for (const QString &suffix : sensitiveSuffixes) {
-        if (normalized.endsWith(suffix)) {
+    for (const std::string_view suffix : sensitiveSuffixes) {
+        if (normalized.ends_with(suffix)) {
             return true;
         }
     }
     return false;
 }
 
-QString SecretRedactor::redactString(QString text) const
+std::string SecretRedactor::redactString(std::string text) const
 {
-    if (text.isEmpty()) {
+    if (text.empty()) {
         return text;
     }
-    const QString placeholder = QStringLiteral("[redacted]");
+    constexpr std::string_view kPlaceholder = "[redacted]";
     {
-        QVector<QString> tokens;
+        std::vector<std::string> tokens;
         {
             std::scoped_lock lock(m_mutex);
             tokens.reserve(m_secrets.size() * 4);
-            for (auto it = m_secrets.constBegin(); it != m_secrets.constEnd(); ++it) {
-                const RegisteredSecret &entry = it.value();
-                if (!entry.utf8.isEmpty()) tokens.push_back(entry.utf8);
-                if (!entry.percentEncoded.isEmpty()) tokens.push_back(entry.percentEncoded);
-                if (!entry.base64.isEmpty()) tokens.push_back(entry.base64);
-                if (!entry.base64Url.isEmpty()) tokens.push_back(entry.base64Url);
+            for (const auto &[entryId, entry] : m_secrets) {
+                (void)entryId;
+                if (!entry.raw.empty()) tokens.push_back(entry.raw);
+                if (!entry.percentEncoded.empty()) tokens.push_back(entry.percentEncoded);
+                if (!entry.base64.empty()) tokens.push_back(entry.base64);
+                if (!entry.base64Url.empty()) tokens.push_back(entry.base64Url);
             }
         }
-        std::sort(tokens.begin(), tokens.end(), [](const QString &a, const QString &b) {
+        std::sort(tokens.begin(), tokens.end(), [](const std::string &a, const std::string &b) {
             return a.size() > b.size();
         });
-        for (const QString &token : tokens) {
-            if (text.contains(token)) {
-                text.replace(token, placeholder);
-            }
+        for (const std::string &token : tokens) {
+            replaceAllInPlace(text, token, kPlaceholder);
         }
     }
     return redactPatterns(std::move(text));
@@ -528,7 +546,7 @@ native::Json SecretRedactor::redactValue(const native::Json &value, int depth) c
         return std::string("[redacted]");
     }
     if (value.is_string()) {
-        return jsonqt::jstr(redactString(jsonqt::qstrVal(value)));
+        return redactString(value.get<std::string>());
     }
     if (value.is_object()) {
         return redactJson(value, depth);
@@ -550,11 +568,11 @@ native::Json SecretRedactor::redactJson(const native::Json &object, int depth) c
     const bool protectedContainer = isProtectedContainerObject(object);
     native::Json sanitized = native::Json::object();
     for (auto it = object.begin(); it != object.end(); ++it) {
-        const QString key = QString::fromStdString(it.key());
-        const QString normalized = normalizeKey(key);
-        const std::string safeKey = jsonqt::jstr(redactString(key));
+        const std::string &key = it.key();
+        const std::string normalized = normalizeKey(key);
+        const std::string safeKey = redactString(key);
         const bool allowBoolMetadata = it.value().is_boolean()
-            && normalized == QLatin1String("prompt_secret");
+            && normalized == "prompt_secret";
         if ((!allowBoolMetadata && isSensitiveKey(key))
             || (protectedContainer && isProtectedContentField(normalized))) {
             sanitized[safeKey] = "[redacted]";

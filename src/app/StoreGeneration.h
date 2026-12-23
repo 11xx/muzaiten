@@ -4,13 +4,32 @@
 #include "app/StoreFile.h"
 #include "app/StorePathChecks.h"
 
-#include <QStringList>
-
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace muzaiten::domain { class CorePath; class HistoryPath; }
-namespace LegacySource { class ProfileLease; }
+
+class StoreGeneration;
+
+namespace LegacySource {
+
+// Native owners take a shared lease before opening stores. A source cut
+// excludes those owners and takes SQLite's file locks as well.
+class ProfileLease {
+public:
+    ProfileLease(const StoreGeneration &generation, bool create);
+    ~ProfileLease();
+    ProfileLease(const ProfileLease &) = delete;
+    ProfileLease &operator=(const ProfileLease &) = delete;
+
+private:
+    int m_fd = -1;
+};
+
+} // namespace LegacySource
 
 // File handles and checked domain paths carry the selection across
 // threads; the adapters still open their connections on the calling thread.
@@ -21,7 +40,7 @@ public:
     // Call at the executable's profile boundary, after parsing path overrides
     // and before any I/O. Both success and refusal are fixed for the process.
     enum class DomainSelection { Enabled, Unavailable, LegacyBridge };
-    static StoreGeneration process(const QStringList &explicitStorePaths = {},
+    static StoreGeneration process(const std::vector<std::string> &explicitStorePaths = {},
                                    DomainSelection domain = DomainSelection::Enabled);
 
     // In-process fixtures with independently managed profiles.
@@ -29,11 +48,11 @@ public:
     void checkIsolatedProfile() const;
     void checkAdoptionProfile() const;
     static bool interruptedLegacyAdoption(const AppPaths::Profile &profile);
-    static QString legacyAdoptionAnchor(const AppPaths::Profile &profile, const QString &generation);
-    static AppPaths::Profile bridgeRuntimeProfile(const AppPaths::Profile &profile, const QString &anchor);
+    static std::string legacyAdoptionAnchor(const AppPaths::Profile &profile, std::string_view generation);
+    static AppPaths::Profile bridgeRuntimeProfile(const AppPaths::Profile &profile, std::string_view anchor);
     std::optional<AppPaths::Profile> legacyContinuityProfile() const;
-    QString legacySourceIdentity() const;
-    bool matchesLegacySourceIdentity(const QString &expected) const;
+    std::string legacySourceIdentity() const;
+    bool matchesLegacySourceIdentity(std::string_view expected) const;
 
     std::shared_ptr<const muzaiten::domain::CorePath> selectedCore() const;
     std::shared_ptr<const muzaiten::domain::HistoryPath> selectedHistory() const { return m_selected; }
@@ -44,15 +63,15 @@ public:
     StoreFile settings(bool create = true) const;
     StoreFile scrobbleDelivery() const;
     // Standalone tools can open database inputs explicitly named on their CLI.
-    StoreFile inputFile(QString path) const { return StoreFile(std::move(path)); }
-    QString features(bool create = true) const;
-    QString artwork(bool create = true) const;
+    StoreFile inputFile(std::string path) const { return StoreFile(std::move(path)); }
+    std::string features(bool create = true) const;
+    std::string artwork(bool create = true) const;
     const AppPaths::Profile &profile() const { return m_profile; }
     const AppPaths::Profile &runtimeProfile() const { return m_bridgeRuntime ? *m_bridgeRuntime : m_profile; }
     bool legacyBridge() const { return m_bridgeRuntime.has_value(); }
 
 private:
-    static StoreGeneration select(const QStringList &explicitStorePaths, DomainSelection domain);
+    static StoreGeneration select(const std::vector<std::string> &explicitStorePaths, DomainSelection domain);
     explicit StoreGeneration(AppPaths::Profile profile) : m_profile(std::move(profile)) {}
     AppPaths::Profile m_profile;
     std::optional<AppPaths::Profile> m_bridgeRuntime;

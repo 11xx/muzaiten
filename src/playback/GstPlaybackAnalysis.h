@@ -3,6 +3,7 @@
 #include "playback/PlaybackBackend.h"
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 
 using GstBuffer = struct _GstBuffer;
@@ -28,6 +29,6 @@ public:
 private:
     struct Analyzer;
     std::unique_ptr<Analyzer> m_analyzer;
-    std::atomic<qint64> m_until{0};
-    std::atomic<quint64> m_generation{1};
+    std::atomic<std::int64_t> m_until{0};
+    std::atomic<std::uint64_t> m_generation{1};
 };

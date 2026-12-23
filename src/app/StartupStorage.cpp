@@ -5,7 +5,7 @@
 #include "app/StoreGeneration.h"
 #include "app/LegacySource.h"
 #include "core/JsonQt.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "native/SqliteDb.h"
 
@@ -225,39 +225,49 @@ Report inspect(const StoreGeneration &generation, bool legacyStores,
     std::unique_ptr<FeatureStore> *openedFeatures)
 {
     using LegacySource::Store;
-    QString runtimeDataError;
-    QString profileDataError;
-    QString runtimeStateError;
-    QString profileCacheError;
-    QString profileConfigError;
-    QString runtimeConfigError;
-    const QString profileConfigPath = AppPaths::configDir(generation.profile(), true, &profileConfigError);
+    std::string runtimeDataErrorStd;
+    std::string profileDataErrorStd;
+    std::string runtimeStateErrorStd;
+    std::string profileCacheErrorStd;
+    std::string profileConfigErrorStd;
+    std::string runtimeConfigErrorStd;
+    const QString profileConfigPath = QString::fromStdString(
+        AppPaths::configDir(generation.profile(), true, &profileConfigErrorStd));
     QString runtimeConfigPath;
     if (generation.legacyBridge() && generation.runtimeProfile().config != generation.profile().config) {
-        runtimeConfigPath = AppPaths::configDir(generation.runtimeProfile(), true, &runtimeConfigError);
+        runtimeConfigPath = QString::fromStdString(
+            AppPaths::configDir(generation.runtimeProfile(), true, &runtimeConfigErrorStd));
     }
-    (void)AppPaths::dataDir(generation.runtimeProfile(), true, &runtimeDataError);
+    (void)AppPaths::dataDir(generation.runtimeProfile(), true, &runtimeDataErrorStd);
     if (generation.legacyBridge()) {
-        (void)AppPaths::dataDir(generation.profile(), true, &profileDataError);
+        (void)AppPaths::dataDir(generation.profile(), true, &profileDataErrorStd);
     } else {
-        profileDataError = runtimeDataError;
+        profileDataErrorStd = runtimeDataErrorStd;
     }
-    (void)AppPaths::stateDir(generation.runtimeProfile(), true, &runtimeStateError);
-    (void)AppPaths::cacheDir(generation.profile(), true, &profileCacheError);
+    (void)AppPaths::stateDir(generation.runtimeProfile(), true, &runtimeStateErrorStd);
+    (void)AppPaths::cacheDir(generation.profile(), true, &profileCacheErrorStd);
+
+    const QString runtimeDataError = QString::fromStdString(runtimeDataErrorStd);
+    const QString profileDataError = QString::fromStdString(profileDataErrorStd);
+    const QString runtimeStateError = QString::fromStdString(runtimeStateErrorStd);
+    const QString profileCacheError = QString::fromStdString(profileCacheErrorStd);
+    QString profileConfigError = QString::fromStdString(profileConfigErrorStd);
+    QString runtimeConfigError = QString::fromStdString(runtimeConfigErrorStd);
 
     const QVector<StorageProbe> stores{
-        {QStringLiteral("library"), generation.library(false).path(), {}, {}, 0, Store::Library, true, runtimeDataError},
-        {QStringLiteral("playlists"), generation.playlists(false).path(), {}, {}, 0, Store::Playlists, true, profileDataError},
-        {QStringLiteral("state"), generation.settings(false).path(), {}, {}, 0, Store::State, true, runtimeStateError},
-        {QStringLiteral("history"), generation.history(false).path(), {}, {}, 0, Store::History, true, profileDataError},
-        {QStringLiteral("artwork"), generation.artwork(false), {}, {}, 0, std::nullopt, true, profileCacheError},
-        {QStringLiteral("features"), generation.features(false), QStringLiteral("meta"), QStringLiteral("schema_version"),
+        {QStringLiteral("library"), QString::fromStdString(generation.library(false).path()), {}, {}, 0, Store::Library, true, runtimeDataError},
+        {QStringLiteral("playlists"), QString::fromStdString(generation.playlists(false).path()), {}, {}, 0, Store::Playlists, true, profileDataError},
+        {QStringLiteral("state"), QString::fromStdString(generation.settings(false).path()), {}, {}, 0, Store::State, true, runtimeStateError},
+        {QStringLiteral("history"), QString::fromStdString(generation.history(false).path()), {}, {}, 0, Store::History, true, profileDataError},
+        {QStringLiteral("artwork"), QString::fromStdString(generation.artwork(false)), {}, {}, 0, std::nullopt, true, profileCacheError},
+        {QStringLiteral("features"), QString::fromStdString(generation.features(false)), QStringLiteral("meta"), QStringLiteral("schema_version"),
             FeatureStore::maximumSchemaVersion, std::nullopt, false, profileDataError},
     };
     Report report;
+    const QString cacheDir = QString::fromStdString(generation.profile().cache);
     for (const auto &store : stores) {
         if (!legacyStores && (store.owner == Store::Playlists || store.owner == Store::History)) continue;
-        const QString error = inspectStore(store, generation.profile().cache, legacyStores,
+        const QString error = inspectStore(store, cacheDir, legacyStores,
             store.name == QStringLiteral("features") ? openedFeatures : nullptr);
         if (StartupTiming::recording() || StartupTiming::enabled) StartupTiming::mark(
             (QByteArrayLiteral("preflight_") + store.name.toLatin1()).constData(), error.isEmpty());

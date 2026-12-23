@@ -1,6 +1,6 @@
 #include "projections/FeaturesProjection.h"
 
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/AnalysisSource.h"
 #include "indexer/DspVersion.h"
 #include "native/SqliteDb.h"
@@ -246,14 +246,14 @@ QString FeaturesProjection::defaultIndexPath(const QString &featuresDbPath, cons
 {
     if (featuresDbPath.isEmpty()) return {};
     if (!cacheDir.isEmpty()) {
-        return projectionCachePath(cacheDir, QStringLiteral("features"), featuresDbPath);
+        return QString::fromStdString(projectionCachePath(cacheDir.toStdString(), "features", featuresDbPath.toStdString()));
     }
     return featuresDbPath + QStringLiteral(".idx");
 }
 
 std::string FeaturesProjection::computeStamp(const QString &featuresDbPath, bool qualifiedMode)
 {
-    const std::string dbStamp = sqliteFileStamp(featuresDbPath);
+    const std::string dbStamp = sqliteFileStamp(featuresDbPath.toStdString());
     if (dbStamp.empty()) return {};
     return dbStamp + "|dsp:" + std::string(Dsp::kDspVersion) + (qualifiedMode ? "|q1" : "|q0");
 }
@@ -727,7 +727,10 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
         {kSecStrings, 1, asBytes(strings.bytes)},
     }};
 
-    return writeMappedProjection(indexPath, kMagic, kFormatVersion, stampBefore, sections, errorOut);
+    std::string writeErr;
+    const bool ok = writeMappedProjection(indexPath.toStdString(), kMagic, kFormatVersion, stampBefore, sections, &writeErr);
+    if (!ok && errorOut) *errorOut = QString::fromStdString(writeErr);
+    return ok;
 }
 
 std::shared_ptr<const FeaturesProjection> FeaturesProjection::open(const QString &featuresDbPath,
@@ -747,7 +750,7 @@ std::shared_ptr<const FeaturesProjection> FeaturesProjection::open(const QString
         effective.expectedStamp = computedStamp;
     }
 
-    auto opened = openMappedProjection(indexPath, kMagic, kFormatVersion, effective);
+    auto opened = openMappedProjection(indexPath.toStdString(), kMagic, kFormatVersion, effective);
     if (!opened) {
         if (failureOut) *failureOut = opened.failure;
         return nullptr;
@@ -840,7 +843,7 @@ std::shared_ptr<const FeaturesProjection> FeaturesProjection::openOrBuild(const 
     if (failure == OpenFailure::DisabledByEnv || failure == OpenFailure::NonLocalFilesystem) {
         return nullptr;
     }
-    if (!isPathMmapSafe(indexPath)) {
+    if (!isPathMmapSafe(indexPath.toStdString())) {
         return nullptr;
     }
     if (!build(featuresDbPath, indexPath, qualifiedMode, errorOut)) {

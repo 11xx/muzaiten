@@ -3,8 +3,7 @@
 #include "db/SqlUtil.h"
 #include "native/EventLoop.h"
 #include "native/SqliteDb.h"
-
-#include <QHash>
+#include "native/Utf8.h"
 
 #include <algorithm>
 #include <atomic>
@@ -31,9 +30,9 @@ namespace {
 struct WatchSlot {
     std::mutex mutex;
     std::condition_variable cv;
-    quint64 requestedEpoch = 0;
-    quint64 attemptEpoch = 0;
-    quint64 checkpointedEpoch = 0;
+    std::uint64_t requestedEpoch = 0;
+    std::uint64_t attemptEpoch = 0;
+    std::uint64_t checkpointedEpoch = 0;
     int lastLogFrames = 0;
     int lastCheckpointedFrames = 0;
     WalCheckpointer::CommitOutcome lastOutcome = WalCheckpointer::CommitOutcome::BelowThreshold;
@@ -50,8 +49,8 @@ struct WatchSlot {
 
 struct WatchRegistry {
     std::mutex mutex;
-    QHash<QString, std::vector<std::shared_ptr<WatchSlot>>> byPath;
-    std::function<void(const QString &, bool)> afterCheckpointHook;
+    std::unordered_map<std::string, std::vector<std::shared_ptr<WatchSlot>>> byPath;
+    std::function<void(const std::string &, bool)> afterCheckpointHook;
 };
 
 WatchRegistry &watchRegistry()
@@ -60,9 +59,9 @@ WatchRegistry &watchRegistry()
     return registry;
 }
 
-void invokeAfterCheckpointHook(const QString &canonicalPath, bool fromPoll)
+void invokeAfterCheckpointHook(const std::string &canonicalPath, bool fromPoll)
 {
-    std::function<void(const QString &, bool)> hook;
+    std::function<void(const std::string &, bool)> hook;
     {
         auto &registry = watchRegistry();
         std::lock_guard lock(registry.mutex);
@@ -71,43 +70,43 @@ void invokeAfterCheckpointHook(const QString &canonicalPath, bool fromPoll)
     if (hook) hook(canonicalPath, fromPoll);
 }
 
-QString canonicalDbPath(const QString &path)
+std::string canonicalDbPath(std::string_view path)
 {
-    const std::filesystem::path raw = SqlUtil::fsPath(path);
+    const std::filesystem::path raw(path);
     std::error_code ec;
     std::filesystem::path resolved = std::filesystem::canonical(raw, ec);
     if (ec) {
         ec.clear();
         resolved = std::filesystem::absolute(raw, ec).lexically_normal();
     }
-    return SqlUtil::fromUtf8((ec ? raw : resolved).string());
+    return (ec ? raw : resolved).string();
 }
 
-void registerWatchSlot(const QString &canonicalPath, const std::shared_ptr<WatchSlot> &slot)
+void registerWatchSlot(const std::string &canonicalPath, const std::shared_ptr<WatchSlot> &slot)
 {
     auto &registry = watchRegistry();
     std::lock_guard lock(registry.mutex);
     registry.byPath[canonicalPath].push_back(slot);
 }
 
-void unregisterWatchSlot(const QString &canonicalPath, const std::shared_ptr<WatchSlot> &slot)
+void unregisterWatchSlot(const std::string &canonicalPath, const std::shared_ptr<WatchSlot> &slot)
 {
     auto &registry = watchRegistry();
     std::lock_guard lock(registry.mutex);
     const auto it = registry.byPath.find(canonicalPath);
     if (it == registry.byPath.end()) return;
-    auto &entries = it.value();
+    auto &entries = it->second;
     entries.erase(std::remove(entries.begin(), entries.end(), slot), entries.end());
     if (entries.empty()) registry.byPath.erase(it);
 }
 
-std::shared_ptr<WatchSlot> findWatchSlot(const QString &canonicalPath)
+std::shared_ptr<WatchSlot> findWatchSlot(const std::string &canonicalPath)
 {
     auto &registry = watchRegistry();
     std::lock_guard lock(registry.mutex);
-    const auto it = registry.byPath.constFind(canonicalPath);
-    if (it == registry.byPath.cend() || it.value().empty()) return {};
-    return it.value().back();
+    const auto it = registry.byPath.find(canonicalPath);
+    if (it == registry.byPath.end() || it->second.empty()) return {};
+    return it->second.back();
 }
 
 } // namespace
@@ -139,7 +138,7 @@ public:
         closeInotify();
     }
 
-    bool watch(const QString &path)
+    bool watch(const std::string &path)
     {
         using muzaiten::native::SqliteDb;
         using muzaiten::native::SqliteOpenOptions;
@@ -153,7 +152,7 @@ public:
         // No busy timeout: a checkpoint never waits, and a WAL restart
         // that finds a writer leaves the restart to that writer.
         opts.busyTimeoutMs = 0;
-        auto opened = SqliteDb::open(SqlUtil::fsPath(path), opts);
+        auto opened = SqliteDb::open(std::filesystem::path(path), opts);
         bool ready = opened.has_value();
         if (ready) {
             watched.db = std::move(*opened);
@@ -168,7 +167,7 @@ public:
                 } else {
                     auto row = jm->step();
                     ready = row.has_value() && *row
-                        && SqlUtil::columnString(*jm, 0).compare(QLatin1String("wal"), Qt::CaseInsensitive) == 0;
+                        && muzaiten::native::toLowerAscii(jm->columnTextView(0)) == "wal";
                 }
             }
             if (ready) {
@@ -182,13 +181,13 @@ public:
             }
             ready = ready && watched.frameBytes > 24;
         }
-        const std::optional<qint64> version = ready ? dataVersion(watched.db) : std::nullopt;
+        const std::optional<std::int64_t> version = ready ? dataVersion(watched.db) : std::nullopt;
         if (!version) {
             watched.db.close();
             return false;
         }
         watched.canonicalPath = canonicalDbPath(path);
-        watched.walPath = std::filesystem::path(SqlUtil::toUtf8(path) + "-wal");
+        watched.walPath = std::filesystem::path(path + "-wal");
         watched.dataVersion = *version;
         watched.slot = std::make_shared<WatchSlot>();
         watched.slot->worker = this;
@@ -213,7 +212,7 @@ public:
     void checkpointSlot(const std::shared_ptr<WatchSlot> &slot)
     {
         for (;;) {
-            quint64 epochToServe = 0;
+            std::uint64_t epochToServe = 0;
             {
                 std::lock_guard lock(slot->mutex);
                 if (slot->stopped) {
@@ -267,10 +266,10 @@ private:
 
     struct Watched {
         muzaiten::native::SqliteDb db;
-        QString canonicalPath;
+        std::string canonicalPath;
         std::filesystem::path walPath;
-        qint64 frameBytes = 0;
-        qint64 dataVersion = 0;
+        std::int64_t frameBytes = 0;
+        std::int64_t dataVersion = 0;
         std::shared_ptr<WatchSlot> slot;
     };
 
@@ -292,10 +291,10 @@ private:
         }
         if (target == nullptr || !target->db.isOpen()) return {};
         const CheckpointResult res = checkpoint(target->db);
-        if (const std::optional<qint64> version = dataVersion(target->db)) {
+        if (const std::optional<std::int64_t> version = dataVersion(target->db)) {
             target->dataVersion = *version;
         }
-        if (!target->canonicalPath.isEmpty()) invokeAfterCheckpointHook(target->canonicalPath, fromPoll);
+        if (!target->canonicalPath.empty()) invokeAfterCheckpointHook(target->canonicalPath, fromPoll);
         return res;
     }
 
@@ -304,7 +303,7 @@ private:
         if (!m_retryTimer.isActive()) m_retryTimer.start();
     }
 
-    bool publishCheckpointResult(const std::shared_ptr<WatchSlot> &slot, quint64 epochToServe,
+    bool publishCheckpointResult(const std::shared_ptr<WatchSlot> &slot, std::uint64_t epochToServe,
                                  const CheckpointResult &res, bool armRetryOnBlock,
                                  bool clearWakeIfDone = false)
     {
@@ -349,7 +348,7 @@ private:
         for (Watched &watched : m_watched) {
             const auto &slot = watched.slot;
             if (!slot) continue;
-            quint64 epochToServe = 0;
+            std::uint64_t epochToServe = 0;
             {
                 std::lock_guard lock(slot->mutex);
                 if (slot->stopped || !slot->retryPending) continue;
@@ -365,7 +364,7 @@ private:
         }
     }
 
-    static std::optional<qint64> dataVersion(const muzaiten::native::SqliteDb &db)
+    static std::optional<std::int64_t> dataVersion(const muzaiten::native::SqliteDb &db)
     {
         auto stmt = db.prepare("PRAGMA data_version;");
         if (!stmt) return std::nullopt;
@@ -374,12 +373,12 @@ private:
         return stmt->columnInt64(0);
     }
 
-    static qint64 walFrames(const Watched &watched)
+    static std::int64_t walFrames(const Watched &watched)
     {
         std::error_code ec;
         const auto sz = std::filesystem::file_size(watched.walPath, ec);
-        const qint64 walBytes = ec ? 0 : static_cast<qint64>(sz);
-        return std::max<qint64>(0, walBytes - 32) / watched.frameBytes;
+        const std::int64_t walBytes = ec ? 0 : static_cast<std::int64_t>(sz);
+        return std::max<std::int64_t>(0, walBytes - 32) / watched.frameBytes;
     }
 
     void closeInotify()
@@ -493,21 +492,21 @@ private:
     {
         if (m_idleTimerActive) m_idleTimerActive->store(false, std::memory_order_release);
         for (Watched &watched : m_watched) {
-            const qint64 frames = walFrames(watched);
+            const std::int64_t frames = walFrames(watched);
             if (frames < WalCheckpointer::kIdleCheckpointFrames) continue;
             if (!watched.db.isOpen()) continue;
-            const std::optional<qint64> version = dataVersion(watched.db);
+            const std::optional<std::int64_t> version = dataVersion(watched.db);
             if (!version) continue;
             const bool paused = *version == watched.dataVersion;
             watched.dataVersion = *version;
             if (paused || frames >= WalCheckpointer::kForcedCheckpointFrames) {
-                quint64 epochBefore = 0;
+                std::uint64_t epochBefore = 0;
                 if (watched.slot) {
                     std::lock_guard lock(watched.slot->mutex);
                     epochBefore = watched.slot->requestedEpoch;
                 }
                 const CheckpointResult res = checkpoint(watched.db);
-                if (const std::optional<qint64> updatedVersion = dataVersion(watched.db)) {
+                if (const std::optional<std::int64_t> updatedVersion = dataVersion(watched.db)) {
                     watched.dataVersion = *updatedVersion;
                 }
                 invokeAfterCheckpointHook(watched.canonicalPath, /*fromPoll=*/true);
@@ -565,9 +564,9 @@ struct WalCheckpointer::State {
     std::jthread thread;
 };
 
-WalCheckpointer::CommitOutcome WalCheckpointer::notifyWalCommit(const QString &databasePath, int walFrames)
+WalCheckpointer::CommitOutcome WalCheckpointer::notifyWalCommit(std::string_view databasePath, int walFrames)
 {
-    if (walFrames < kForcedCheckpointFrames || databasePath.isEmpty()) return CommitOutcome::BelowThreshold;
+    if (walFrames < kForcedCheckpointFrames || databasePath.empty()) return CommitOutcome::BelowThreshold;
     const std::shared_ptr<WatchSlot> slot = findWatchSlot(canonicalDbPath(databasePath));
     if (!slot) return CommitOutcome::Unavailable;
     {
@@ -578,7 +577,7 @@ WalCheckpointer::CommitOutcome WalCheckpointer::notifyWalCommit(const QString &d
     const bool waitForCheckpoint = walFrames >= kMaxWalFrames && !onGui;
     std::unique_lock lock(slot->mutex);
     if (slot->stopped || slot->worker == nullptr || slot->workerLoop == nullptr) return CommitOutcome::Unavailable;
-    const quint64 targetEpoch = ++slot->requestedEpoch;
+    const std::uint64_t targetEpoch = ++slot->requestedEpoch;
     if (!slot->wakePosted) {
         slot->wakePosted = true;
         WalCheckpointWorker *worker = slot->worker;
@@ -624,7 +623,7 @@ WalCheckpointer::CommitOutcome WalCheckpointer::notifyWalCommit(const QString &d
         : CommitOutcome::BlockedByReader;
 }
 
-void WalCheckpointer::setAfterCheckpointHookForTest(std::function<void(const QString &databasePath, bool fromPoll)> hook)
+void WalCheckpointer::setAfterCheckpointHookForTest(std::function<void(const std::string &databasePath, bool fromPoll)> hook)
 {
     auto &registry = watchRegistry();
     std::lock_guard lock(registry.mutex);
@@ -634,7 +633,7 @@ void WalCheckpointer::setAfterCheckpointHookForTest(std::function<void(const QSt
 WalCheckpointer::SlotStatus WalCheckpointer::slotStatus(const StoreFile &file)
 {
     SlotStatus status;
-    if (file.path().isEmpty()) return status;
+    if (file.path().empty()) return status;
     const std::shared_ptr<WatchSlot> slot = findWatchSlot(canonicalDbPath(file.path()));
     if (!slot) return status;
     std::lock_guard lock(slot->mutex);
@@ -733,7 +732,7 @@ bool WalCheckpointer::watch(const StoreFile &file)
     if (m_shutdownRequested || isStopped()) return false;
     std::promise<bool> promise;
     auto future = promise.get_future();
-    const QString path = file.path();
+    const std::string path = file.path();
     auto state = m_state;
     m_state->workerLoop.post([state, path, promise = std::move(promise)]() mutable {
         promise.set_value(state->worker->watch(path));

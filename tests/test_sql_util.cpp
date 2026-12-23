@@ -1,4 +1,4 @@
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 
 #include <QTest>
 
@@ -13,10 +13,10 @@ private slots:
         auto &db = *opened;
         QString error;
         {
-            SqlUtil::Savepoint outer(db, &error);
+            SqlUtil::SavepointQt outer(db, &error);
             QVERIFY(outer.active());
             QVERIFY(SqlUtil::exec(db, "CREATE TABLE probe(value INTEGER)"));
-            SqlUtil::Savepoint inner(db, &error);
+            SqlUtil::SavepointQt inner(db, &error);
             QVERIFY(inner.active());
             QVERIFY(SqlUtil::exec(db, "INSERT INTO probe VALUES(1)"));
             QVERIFY(inner.commit());

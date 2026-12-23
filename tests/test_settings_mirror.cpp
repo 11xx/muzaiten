@@ -1,7 +1,7 @@
 #include "native/EventLoop.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 
 #include <QEventLoop>
 #include <QTemporaryDir>

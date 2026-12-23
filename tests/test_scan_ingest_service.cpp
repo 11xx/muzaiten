@@ -1,6 +1,6 @@
 #include "StoreFixtureFile.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "scanner/LegacyScanStore.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"

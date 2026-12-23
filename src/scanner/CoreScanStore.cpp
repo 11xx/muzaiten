@@ -1,4 +1,5 @@
 #include "scanner/CoreScanStore.h"
+#include "scanner/FileTagCaptureQt.h"
 
 #include "native/EventLoop.h"
 #include "core/ScanReadWitness.h"
@@ -539,8 +540,8 @@ void CoreScanStore::admit(quint64 run, const std::shared_ptr<ScanDelivery> &deli
 {
     if (delivery->state().closed) { delivery->release(); return; }
     if (!witness) { defer(run, delivery, std::move(file.target)); return; }
-    CoreCommand command{commandId(), CompleteFileCapture{file.target, *witness, FileTagCapture(*track),
-        std::move(content), rootIdentity}, {}};
+    CoreCommand command{commandId(), CompleteFileCapture{file.target, *witness,
+        muzaiten::scanner::fileTagCaptureFromTrack(*track), std::move(content), rootIdentity}, {}};
     send(run, std::move(command),
         [this, run, delivery, file = std::move(file), track = std::move(track)](auto outcome) {
             if (outcome) {

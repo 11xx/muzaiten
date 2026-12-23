@@ -308,7 +308,7 @@ std::shared_ptr<const CatalogueSnapshot> CatalogueSnapshot::open(const QString &
                                                                  OpenFailure *failureOut)
 {
     if (!expectedStamp.empty()) options.expectedStamp = expectedStamp;
-    auto opened = openMappedProjection(path, kCatalogueMagic, kCatalogueFormatVersion, options);
+    auto opened = openMappedProjection(path.toStdString(), kCatalogueMagic, kCatalogueFormatVersion, options);
     if (failureOut) *failureOut = opened.failure;
     if (!opened) return nullptr;
 
@@ -819,8 +819,11 @@ bool CatalogueSnapshot::writeUpdatedRatings(const QString &destPath,
         {CatSecBrowseSources, 8, existingSection(CatSecBrowseSources)},
         {CatSecBlobPool, 8, existingSection(CatSecBlobPool)},
     }};
-    return writeMappedProjection(destPath, kCatalogueMagic, kCatalogueFormatVersion,
-                                 m_snapshot->stamp(), sections, errorOut);
+    std::string writeErr;
+    const bool ok = writeMappedProjection(destPath.toStdString(), kCatalogueMagic, kCatalogueFormatVersion,
+                                          m_snapshot->stamp(), sections, &writeErr);
+    if (!ok && errorOut) *errorOut = QString::fromStdString(writeErr);
+    return ok;
 }
 
 // ---- writeCatalogueProjection ----------------------------------------------
@@ -1239,7 +1242,10 @@ bool writeCatalogueProjection(const QString &destPath,
         {CatSecBrowseSources, 8, asBytes(browseSources)},
         {CatSecBlobPool, 8, asBytes(blobs)},
     }};
-    return writeMappedProjection(destPath, kCatalogueMagic, kCatalogueFormatVersion, stamp, sections, errorOut);
+    std::string writeErr;
+    const bool ok = writeMappedProjection(destPath.toStdString(), kCatalogueMagic, kCatalogueFormatVersion, stamp, sections, &writeErr);
+    if (!ok && errorOut) *errorOut = QString::fromStdString(writeErr);
+    return ok;
 }
 
 } // namespace muzaiten::projections

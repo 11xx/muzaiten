@@ -118,29 +118,20 @@ ProbeContext currentContext()
     ProbeContext ctx;
     std::lock_guard lock(testHooksMutex);
     if (testHooks) {
-        if (!testHooks->sysfsRoot.isEmpty()) {
-            ctx.sysfsRoot = testHooks->sysfsRoot.toUtf8().toStdString();
+        if (!testHooks->sysfsRoot.empty()) {
+            ctx.sysfsRoot = testHooks->sysfsRoot;
         }
-        if (!testHooks->mountInfoPath.isEmpty()) {
-            ctx.mountInfoPath = testHooks->mountInfoPath.toUtf8().toStdString();
+        if (!testHooks->mountInfoPath.empty()) {
+            ctx.mountInfoPath = testHooks->mountInfoPath;
         }
         if (testHooks->statFn) {
-            auto fn = testHooks->statFn;
-            ctx.statFn = [fn](const std::string &p, struct stat *out) {
-                return fn(QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size())), out);
-            };
+            ctx.statFn = testHooks->statFn;
         }
         if (testHooks->fsTypeFn) {
-            auto fn = testHooks->fsTypeFn;
-            ctx.fsTypeFn = [fn](const std::string &p, unsigned long *out) {
-                return fn(QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size())), out);
-            };
+            ctx.fsTypeFn = testHooks->fsTypeFn;
         }
         if (testHooks->btrfsUuidFn) {
-            auto fn = testHooks->btrfsUuidFn;
-            ctx.btrfsUuidFn = [fn](const std::string &p) {
-                return fn(QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size()))).toUtf8().toStdString();
-            };
+            ctx.btrfsUuidFn = testHooks->btrfsUuidFn;
         }
     }
     if (!ctx.statFn) {
@@ -460,11 +451,6 @@ Class classify(std::string_view path)
     return classifyWithContext(std::string(path), currentContext(), 0);
 }
 
-Class classify(const QString &path)
-{
-    return classifyWithContext(path.toUtf8().toStdString(), currentContext(), 0);
-}
-
 bool seekSensitive(Class value)
 {
     return value == Class::Rotational || value == Class::Network;
@@ -483,10 +469,9 @@ std::string_view nameView(Class value)
     return "fast";
 }
 
-QString name(Class value)
+std::string name(Class value)
 {
-    const std::string_view view = nameView(value);
-    return QString::fromLatin1(view.data(), static_cast<qsizetype>(view.size()));
+    return std::string(nameView(value));
 }
 
 void setProbeHooksForTesting(std::optional<ProbeHooksForTesting> hooks)

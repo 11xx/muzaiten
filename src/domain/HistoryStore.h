@@ -3,7 +3,8 @@
 #include "domain/CoreStore.h"
 #include "musicdata/ViewTime.h"
 
-#include <QByteArray>
+#include <string>
+#include <string_view>
 
 namespace muzaiten::domain {
 
@@ -40,7 +41,7 @@ struct FreshRestoreSelectionReceipt {
 class HistoryPath {
 public:
     static CoreResult<HistoryPath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
-        const QString &explicitFile = {});
+        std::string_view explicitFile = {});
     // Internal helper for restore activation staging inside a dot-prefixed
     // directory (.muzaiten-stage-<generation>) outside the GenerationId namespace.
     static CoreResult<HistoryPath> forStagingDirectory(const AppPaths::Profile &profile,
@@ -84,7 +85,7 @@ public:
         std::string_view expectedGeneration, bool requireHistory);
     bool storesExist() const;
     const CorePath &corePath() const { return core; }
-    QString filePath() const;
+    std::string filePath() const;
 
 private:
     friend class HistoryStore;
@@ -151,18 +152,18 @@ struct NativeListen {
     musicdata::ByteView source = {};
     musicdata::ByteView display = {};
     std::string_view occurrence = {};
-    QByteArray snapshot = {};
+    std::string snapshot = {};
     std::optional<NativeListenAssociation> association = {};
 };
 
 struct HistoryRuntimeRecord {
     std::string id, kind;
-    QByteArray body;
+    std::string body;
 };
 
 struct NativeHistoryRow {
     Holding listen;
-    QByteArray snapshot;
+    std::string snapshot;
 };
 
 struct HistoryDisplayRow {
@@ -223,7 +224,7 @@ public:
     CoreResult<void> visitRadioEvidence(std::string_view kind,
         const std::function<void(const musicdata::Value &evidence)> &visit) const;
     CoreResult<void> visitRuntimeRecords(std::string_view kind,
-        const std::function<void(QByteArrayView body)> &visit) const;
+        const std::function<void(std::string_view body)> &visit) const;
     CoreResult<std::vector<Holding>> evidenceFor(std::string_view subject, std::string_view kind,
         unsigned limit) const;
     // Model heads for the original key, before trust or alias grouping.

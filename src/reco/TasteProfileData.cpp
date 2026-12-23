@@ -30,10 +30,8 @@ bool fromLibrary(const StoreFile &libraryFile, const QString &featuresPath, bool
 bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath,
                        QVector<TrackScorer::Candidate> *candidates, QString *error, const muzaiten::domain::CorePath *selected)
 {
-    const QByteArray libUtf8 = libraryFile.path().toUtf8();
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(
-            std::filesystem::path(std::string(libUtf8.constData(), static_cast<std::size_t>(libUtf8.size()))), ec)) {
+    if (!std::filesystem::is_regular_file(std::filesystem::path(libraryFile.path()), ec)) {
         *error = QStringLiteral("No local library is available for taste export.");
         return false;
     }
@@ -47,7 +45,7 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
             *error = QStringLiteral("Could not read taste aggregates from the local library: %1.").arg(reason);
             return false;
         };
-        if (!library.openReadOnly(libraryFile.path())) {
+        if (!library.openReadOnly(QString::fromStdString(libraryFile.path()))) {
             return unreadable(library.lastError());
         }
         QVector<RadioCandidateRow> rows;
@@ -116,9 +114,9 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
             track.songKey = FoldKey::songKey(row.mbRecordingId, row.artistName, row.title);
             track.year = row.year;
             for (const QString &raw : row.genresFolded) {
-                const QString genre = GenreTags::canonical(GenreTags::folded(raw), aliases);
-                if (!ignored.contains(genre) && !GenreTags::isNonGenre(genre)) {
-                    track.genresFolded.append(genre);
+                const std::string genreStd = GenreTags::canonical(GenreTags::folded(raw.toStdString()), aliases);
+                if (!ignored.contains(genreStd) && !GenreTags::isNonGenre(genreStd)) {
+                    track.genresFolded.append(QString::fromStdString(genreStd));
                 }
             }
             tracks.append(track);

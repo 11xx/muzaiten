@@ -235,17 +235,19 @@ OutputController::OutputController(PlayerCore *player, PlaybackBackend *backend,
     m_nativeConns.push_back(backend->stateChanged.connectScoped(
         alive, [this](PlaybackBackend::State state) { handlePlaybackState(state); }));
     m_nativeConns.push_back(backend->errorOccurred.connectScoped(
-        alive, [this](QString message) { handlePlaybackError(message); }));
+        alive, [this](std::string message) { handlePlaybackError(QString::fromStdString(message)); }));
     m_nativeConns.push_back(backend->outputStatusChanged.connectScoped(alive, [this]() {
         outputStatusChanged(m_backend->outputStatus());
     }));
     m_nativeConns.push_back(backend->sharedEndpointChosenExternally.connectScoped(
-        alive, [this](const QString &name, const QString &label) {
+        alive, [this](const std::string &name, const std::string &label) {
         m_profile.sharedEndpoint = name;
         m_profile.sharedEndpointLabel = label;
         saveProfile();
+        const QString qName = QString::fromStdString(name);
+        const QString qLabel = QString::fromStdString(label);
         notice(m_profileSaveError.isEmpty()
-                        ? QStringLiteral("Output set to %1, as chosen in a mixer").arg(label.isEmpty() ? name : label)
+                        ? QStringLiteral("Output set to %1, as chosen in a mixer").arg(qLabel.isEmpty() ? qName : qLabel)
                         : QStringLiteral("Output changed for this session; could not save it: %1").arg(m_profileSaveError), 6000);
     }));
 }
@@ -319,7 +321,7 @@ void OutputController::initializeProfile(const PlaybackProfile &profile)
 {
     assertOwner();
     m_profile = profile;
-    if (m_directDevices != nullptr && profile.mode == QStringLiteral("bit-perfect") && !profile.deviceId.isEmpty()) {
+    if (m_directDevices != nullptr && profile.mode == "bit-perfect" && !profile.deviceId.empty()) {
         const auto target = m_directDevices->resolve(profile.deviceId, profile.device);
         if (target.status == AudioDeviceControl::DirectTarget::Status::Resolved)
             m_profile.device = target.hwPath;
@@ -356,7 +358,7 @@ PlayerCore::PlaybackStartPlan OutputController::playbackStartPlan(const Track &t
     const auto support = m_backend->dsdSupport();
     if (track.codec.compare(QStringLiteral("dff"), Qt::CaseInsensitive) == 0)
         return skip(QStringLiteral("DFF/DSDIFF playback isn't supported by the installed GStreamer plugins (DSF only)"));
-    if (m_profile.mode != QStringLiteral("bit-perfect") && m_profile.allowResample) {
+    if (m_profile.mode != "bit-perfect" && m_profile.allowResample) {
         if (support.pcmDecode)
             return plan;
         return skip(QStringLiteral("DSD PCM playback needs gst-plugins-bad and gst-libav"));
@@ -387,26 +389,27 @@ PlayerCore::PlaybackStartPlan OutputController::playbackStartPlan(const Track &t
         plan.action = PlayerCore::PlaybackStartPlan::Action::NativeDsd;
         return plan;
     }
-    QString device = m_profile.device;
-    if (m_profile.mode != QStringLiteral("bit-perfect")) {
-        if (m_profile.deviceId.isEmpty())
+    QString device = QString::fromStdString(m_profile.device);
+    if (m_profile.mode != "bit-perfect") {
+        if (m_profile.deviceId.empty())
             return skip(QStringLiteral("Choose a direct output device in Playback > Output profile before native DSD playback"));
         const auto dev = AudioDeviceControl::findByStableId(m_profile.deviceId);
-        if (!dev || dev->hwPath.isEmpty())
+        if (!dev || dev->hwPath.empty())
             return skip(QStringLiteral("The configured native DSD device is no longer available"));
         if (dev->heldByPipeWire() && !m_frontendAvailable && m_frontendSeen)
             return skip(QStringLiteral("Open the window to approve native DSD device takeover"));
-        plan.device = dev->hwPath;
+        plan.device = QString::fromStdString(dev->hwPath);
         plan.action = dev->heldByPipeWire() ? PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover
                                           : PlayerCore::PlaybackStartPlan::Action::NativeDsd;
         return plan;
     }
-    if (device.isEmpty() && m_profile.deviceId.isEmpty())
+    if (device.isEmpty() && m_profile.deviceId.empty())
         return skip(QStringLiteral("Choose a bit-perfect output device before native DSD playback"));
-    const auto target = m_directDevices != nullptr ? m_directDevices->resolve(m_profile.deviceId, device)
-                                                  : AudioDeviceControl::resolveDirect(m_profile.deviceId, device);
+    const std::string deviceStd = device.toStdString();
+    const auto target = m_directDevices != nullptr ? m_directDevices->resolve(m_profile.deviceId, deviceStd)
+                                                  : AudioDeviceControl::resolveDirect(m_profile.deviceId, deviceStd);
     plan.action = PlayerCore::PlaybackStartPlan::Action::NativeDsd;
-    plan.device = target.hwPath.isEmpty() ? device : target.hwPath;
+    plan.device = target.hwPath.empty() ? device : QString::fromStdString(target.hwPath);
     return plan;
 }
 
@@ -422,7 +425,7 @@ void OutputController::applyProfile(const PlaybackProfile &profile, const QStrin
     const qint64 position = m_backend->position();
     const bool playing = priorState == PlaybackBackend::State::Playing || priorState == PlaybackBackend::State::Buffering;
     const bool active = index >= 0 && (playing || priorState == PlaybackBackend::State::Paused);
-    if (profile.mode == QStringLiteral("bit-perfect") && active) {
+    if (profile.mode == "bit-perfect" && active) {
         m_profileResumePending = true;
         m_profileTrackPath = m_player->currentTrack().path;
         m_profilePositionMs = position;
@@ -430,10 +433,10 @@ void OutputController::applyProfile(const PlaybackProfile &profile, const QStrin
     }
     QString releasedId;
     QString releasedHw = releaseDeviceForProfileSwitch(previous, profile, &previousSinkNodeId, &releasedId);
-    if (releasedHw.isEmpty() && profile.mode == QStringLiteral("shared")
-        && !manuallyReleasedHw.isEmpty() && manuallyReleasedHw == previous.device) {
+    if (releasedHw.isEmpty() && profile.mode == "shared"
+        && !manuallyReleasedHw.isEmpty() && manuallyReleasedHw.toStdString() == previous.device) {
         releasedHw = manuallyReleasedHw;
-        releasedId = previous.deviceId;
+        releasedId = QString::fromStdString(previous.deviceId);
     }
     applyOutputProfile(profile, releasedHw, previousSinkNodeId, index, position, active, playing, releasedId);
 }
@@ -443,8 +446,8 @@ void OutputController::applyOutputProfile(const PlaybackProfile &profile, const 
                                           bool active, bool playing, const QString &releasedId)
 {
     PlaybackProfile applied = profile;
-    if (!releasedHw.isEmpty() && applied.mode == QStringLiteral("shared"))
-        applied.device = releasedHw;
+    if (!releasedHw.isEmpty() && applied.mode == "shared")
+        applied.device = releasedHw.toStdString();
     const quint64 transition = ++m_transition;
     invalidatePendingResume();
     const quint64 transport = m_transportGeneration;
@@ -454,8 +457,8 @@ void OutputController::applyOutputProfile(const PlaybackProfile &profile, const 
         if (transition != m_transition || m_shuttingDown)
             return;
         PlaybackProfile target = applied;
-        if (!releasedId.isEmpty() && !target.device.isEmpty()) {
-            const auto dev = AudioDeviceControl::findByStableId(releasedId);
+        if (!releasedId.isEmpty() && !target.device.empty()) {
+            const auto dev = AudioDeviceControl::findByStableId(releasedId.toStdString());
             if (!dev || dev->hwPath != target.device)
                 target.device.clear();
         }
@@ -471,10 +474,10 @@ void OutputController::applyOutputProfile(const PlaybackProfile &profile, const 
     QString waitHw = releasedHw;
     QString waitId = releasedId;
     bool wantHeld = !releasedHw.isEmpty();
-    if (waitHw.isEmpty() && profile.mode == QStringLiteral("bit-perfect") && !profile.device.isEmpty()) {
+    if (waitHw.isEmpty() && profile.mode == "bit-perfect" && !profile.device.empty()) {
         if (const auto dev = AudioDeviceControl::findSelected(profile.deviceId, profile.device); dev && !dev->heldByPipeWire()) {
-            waitHw = dev->hwPath;
-            waitId = profile.deviceId;
+            waitHw = QString::fromStdString(dev->hwPath);
+            waitId = QString::fromStdString(profile.deviceId);
         }
     }
     if (waitHw.isEmpty()) {
@@ -489,12 +492,14 @@ void OutputController::waitForDeviceOwnership(const QString &hw, const QString &
                                               int previousSinkNodeId, std::function<void()> done)
 {
     const quint64 transition = m_transition;
-    const auto ready = [hw, stableId, wantHeld, previousSinkNodeId](const AudioDeviceControl::Snapshot &graph) {
-        const auto dev = AudioDeviceControl::findSelected(graph, stableId, hw);
+    const std::string hwStd = hw.toStdString();
+    const std::string stableIdStd = stableId.toStdString();
+    const auto ready = [hwStd, stableIdStd, wantHeld, previousSinkNodeId](const AudioDeviceControl::Snapshot &graph) {
+        const auto dev = AudioDeviceControl::findSelected(graph, stableIdStd, hwStd);
         if (wantHeld) {
-            if (!stableId.isEmpty() && !dev)
+            if (!stableIdStd.empty() && !dev)
                 return true;
-            const int node = AudioDeviceControl::sinkNodeId(graph, dev ? dev->hwPath : hw);
+            const int node = AudioDeviceControl::sinkNodeId(graph, dev ? dev->hwPath : hwStd);
             return node >= 0 && (previousSinkNodeId < 0 || node != previousSinkNodeId);
         }
         return !dev || (!dev->heldByPipeWire() && !AudioDeviceControl::sinkNodeReady(graph, dev->hwPath));
@@ -511,32 +516,32 @@ QString OutputController::releaseDeviceForProfileSwitch(const PlaybackProfile &p
     QString hw = m_takenOverDevice;
     QString id = m_takenOverDeviceId;
     int restore = m_restoreProfile;
-    if (hw.isEmpty() && previous.mode == QStringLiteral("bit-perfect")) {
-        hw = previous.device;
-        id = previous.deviceId;
+    if (hw.isEmpty() && previous.mode == "bit-perfect") {
+        hw = QString::fromStdString(previous.device);
+        id = QString::fromStdString(previous.deviceId);
         restore = -1;
     }
-    if (hw.isEmpty() || (next.mode == QStringLiteral("bit-perfect")
-                        && (id.isEmpty() ? next.device == hw : next.deviceId == id)))
+    if (hw.isEmpty() || (next.mode == "bit-perfect"
+                        && (id.isEmpty() ? next.device == hw.toStdString() : next.deviceId == id.toStdString())))
         return {};
-    const auto dev = AudioDeviceControl::findSelected(id, hw);
+    const auto dev = AudioDeviceControl::findSelected(id.toStdString(), hw.toStdString());
     if (dev)
-        hw = dev->hwPath;
+        hw = QString::fromStdString(dev->hwPath);
     bool released = false;
-    const bool alreadyReleased = dev && dev->heldByPipeWire() && next.mode == QStringLiteral("shared");
+    const bool alreadyReleased = dev && dev->heldByPipeWire() && next.mode == "shared";
     if (dev && (!dev->heldByPipeWire() || alreadyReleased)) {
         if (m_backend->state() == PlaybackBackend::State::Playing || m_backend->state() == PlaybackBackend::State::Paused)
             m_backend->stop();
         if (!dev->heldByPipeWire()) {
             if (previousSinkNodeId != nullptr && *previousSinkNodeId < 0)
-                *previousSinkNodeId = AudioDeviceControl::sinkNodeId(hw);
-            QString error;
+                *previousSinkNodeId = AudioDeviceControl::sinkNodeId(hw.toStdString());
+            std::string error;
             if (!AudioDeviceControl::release(*dev, restore, &error)) {
-                notice(QStringLiteral("Could not release %1: %2").arg(hw, error), 6000);
+                notice(QStringLiteral("Could not release %1: %2").arg(hw, QString::fromStdString(error)), 6000);
                 return {};
             }
             released = true;
-            notice(QStringLiteral("Released %1 back to PipeWire").arg(dev->description), 3000);
+            notice(QStringLiteral("Released %1 back to PipeWire").arg(QString::fromStdString(dev->description)), 3000);
         }
     }
     if (!m_takenOverDevice.isEmpty() && (m_takenOverDeviceId.isEmpty() ? m_takenOverDevice == hw : m_takenOverDeviceId == id)) {
@@ -546,7 +551,7 @@ QString OutputController::releaseDeviceForProfileSwitch(const PlaybackProfile &p
         m_restoreProfile = -1;
         publishActions();
     }
-    if (next.mode != QStringLiteral("shared") || (!released && !alreadyReleased))
+    if (next.mode != "shared" || (!released && !alreadyReleased))
         return {};
     if (releasedId != nullptr)
         *releasedId = id;
@@ -565,14 +570,14 @@ void OutputController::attemptDeviceTakeover()
         notice(QStringLiteral("That device is no longer available"), 5000);
         return;
     }
-    QString error;
+    std::string error;
     if (!AudioDeviceControl::takeOver(*dev, &error)) {
-        notice(QStringLiteral("Takeover failed: %1").arg(error), 8000);
+        notice(QStringLiteral("Takeover failed: %1").arg(QString::fromStdString(error)), 8000);
         return;
     }
     m_takeoverAvailable = false;
     publishActions();
-    notice(QStringLiteral("Took over %1, retrying playback").arg(dev->description), 4000);
+    notice(QStringLiteral("Took over %1, retrying playback").arg(QString::fromStdString(dev->description)), 4000);
     const int index = m_player->queueIndex();
     const QString path = m_player->currentTrack().path;
     const bool profileTrack = m_profileResumePending && index >= 0 && path == m_profileTrackPath;
@@ -580,7 +585,7 @@ void OutputController::attemptDeviceTakeover()
     const bool playing = profileTrack ? m_profileWasPlaying : true;
     const quint64 transport = m_transportGeneration;
     const quint64 requests = m_backend->transportRequests();
-    waitForDeviceOwnership(dev->hwPath, m_profile.deviceId, false, -1,
+    waitForDeviceOwnership(QString::fromStdString(dev->hwPath), QString::fromStdString(m_profile.deviceId), false, -1,
                            [this, index, position, playing, path, transport, requests]() {
         if (transport == m_transportGeneration && requests == m_backend->transportRequests()
             && index == m_player->queueIndex() && path == m_player->currentTrack().path)
@@ -601,15 +606,15 @@ void OutputController::showDsdTakeoverPrompt(const Track &, const QString &devic
     }
     m_promptId = ++m_nextPromptId;
     m_promptDevice = device;
-    m_promptDeviceId = m_profile.deviceId;
-    const auto dev = AudioDeviceControl::findSelected(m_promptDeviceId, device);
-    m_promptLabel = dev ? dev->description : device;
+    m_promptDeviceId = QString::fromStdString(m_profile.deviceId);
+    const auto dev = AudioDeviceControl::findSelected(m_profile.deviceId, device.toStdString());
+    m_promptLabel = dev ? QString::fromStdString(dev->description) : device;
     m_promptIssuedMs = monotonicNowMs();
     m_promptDeadlineMs = m_promptIssuedMs + m_promptTimeoutMs;
     m_activePrompt = muzaiten::RuntimePrompt{
         m_promptId,
         muzaiten::RuntimePrompt::Kind::DsdTakeover,
-        m_promptLabel,
+        m_promptLabel.toStdString(),
         m_promptIssuedMs,
         m_promptDeadlineMs,
         muzaiten::RuntimePrompt::Action::Decline,
@@ -656,34 +661,34 @@ muzaiten::PromptReplyResult OutputController::resolveDsdTakeover(
     assertOwner();
     if (requestId == 0) {
         return {muzaiten::PromptReplyStatus::AlreadyResolved,
-                QStringLiteral("already-resolved"),
-                QStringLiteral("DSD takeover prompt is not active"),
+                "already-resolved",
+                "DSD takeover prompt is not active",
                 requestId};
     }
     if (requestId != m_promptId) {
         const auto recorded = m_resolvedPrompts.value(requestId, muzaiten::PromptReplyStatus::AlreadyResolved);
         if (recorded == muzaiten::PromptReplyStatus::Expired) {
             return {muzaiten::PromptReplyStatus::Expired,
-                    QStringLiteral("prompt-expired"),
-                    QStringLiteral("DSD takeover prompt expired before a response arrived"),
+                    "prompt-expired",
+                    "DSD takeover prompt expired before a response arrived",
                     requestId};
         }
         return {muzaiten::PromptReplyStatus::AlreadyResolved,
-                QStringLiteral("already-resolved"),
-                QStringLiteral("DSD takeover prompt has already been resolved"),
+                "already-resolved",
+                "DSD takeover prompt has already been resolved",
                 requestId};
     }
     if (monotonicNowMs() >= m_promptDeadlineMs) {
         pollPromptDeadline();
         return {muzaiten::PromptReplyStatus::Expired,
-                QStringLiteral("prompt-expired"),
-                QStringLiteral("DSD takeover prompt deadline elapsed and safe default was applied"),
+                "prompt-expired",
+                "DSD takeover prompt deadline elapsed and safe default was applied",
                 requestId};
     }
     if (!m_activePrompt || !m_activePrompt->allowsTier(tier)) {
         return {muzaiten::PromptReplyStatus::Unauthorized,
-                QStringLiteral("unauthorized-tier"),
-                QStringLiteral("Client access tier is not authorized to respond to this prompt"),
+                "unauthorized-tier",
+                "Client access tier is not authorized to respond to this prompt",
                 requestId};
     }
     const QString hw = m_promptDevice;
@@ -695,7 +700,7 @@ muzaiten::PromptReplyResult OutputController::resolveDsdTakeover(
         m_player->resolveDsdTakeover(false);
         return acceptedReply;
     }
-    const auto dev = AudioDeviceControl::findSelected(id, hw);
+    const auto dev = AudioDeviceControl::findSelected(id.toStdString(), hw.toStdString());
     if (!dev) {
         notice(QStringLiteral("The requested DSD device is no longer available"), 8000);
         m_player->resolveDsdTakeover(false);
@@ -712,20 +717,20 @@ muzaiten::PromptReplyResult OutputController::resolveDsdTakeover(
     const quint64 transport = m_transportGeneration;
     bool tookOver = false;
     if (dev->heldByPipeWire()) {
-        QString error;
+        std::string error;
         if (!AudioDeviceControl::takeOver(*dev, &error)) {
-            notice(QStringLiteral("DSD takeover failed: %1").arg(error), 8000);
+            notice(QStringLiteral("DSD takeover failed: %1").arg(QString::fromStdString(error)), 8000);
             m_player->resolveDsdTakeover(false);
             return acceptedReply;
         }
         tookOver = true;
-        m_takenOverDevice = dev->hwPath;
-        m_takenOverDeviceId = dev->stableId;
+        m_takenOverDevice = QString::fromStdString(dev->hwPath);
+        m_takenOverDeviceId = QString::fromStdString(dev->stableId);
         m_restoreProfile = dev->currentProfileIndex;
-        notice(QStringLiteral("Took over %1 for native DSD playback").arg(dev->description), 4000);
-        if (m_profile.mode != QStringLiteral("bit-perfect")) {
-            m_profile.mode = QStringLiteral("bit-perfect");
-            m_profile.sink = QStringLiteral("alsa");
+        notice(QStringLiteral("Took over %1 for native DSD playback").arg(QString::fromStdString(dev->description)), 4000);
+        if (m_profile.mode != "bit-perfect") {
+            m_profile.mode = "bit-perfect";
+            m_profile.sink = "alsa";
             m_profile.device = dev->hwPath;
             m_profile.deviceId = dev->stableId;
             m_profile.deviceLabel = dev->description;
@@ -762,7 +767,7 @@ muzaiten::PromptReplyResult OutputController::resolveDsdTakeover(
 
 bool OutputController::canReleaseOutputDevice() const
 {
-    return !m_takenOverDevice.isEmpty() || (m_profile.mode == QStringLiteral("bit-perfect") && !m_profile.device.isEmpty());
+    return !m_takenOverDevice.isEmpty() || (m_profile.mode == "bit-perfect" && !m_profile.device.empty());
 }
 
 bool OutputController::releaseTakenOverDsdDevice()
@@ -770,16 +775,16 @@ bool OutputController::releaseTakenOverDsdDevice()
     if (m_takenOverDevice.isEmpty())
         return true;
     m_releaseTimer.stop();
-    const auto dev = AudioDeviceControl::findSelected(m_takenOverDeviceId, m_takenOverDevice);
+    const auto dev = AudioDeviceControl::findSelected(m_takenOverDeviceId.toStdString(), m_takenOverDevice.toStdString());
     if (dev) {
         if (m_backend->state() == PlaybackBackend::State::Playing || m_backend->state() == PlaybackBackend::State::Paused)
             m_backend->stop();
-        QString error;
+        std::string error;
         if (!AudioDeviceControl::release(*dev, m_restoreProfile, &error)) {
-            notice(QStringLiteral("Could not release %1: %2").arg(dev->description, error), 8000);
+            notice(QStringLiteral("Could not release %1: %2").arg(QString::fromStdString(dev->description), QString::fromStdString(error)), 8000);
             return false;
         }
-        notice(QStringLiteral("Released %1 back to PipeWire").arg(dev->description), 4000);
+        notice(QStringLiteral("Released %1 back to PipeWire").arg(QString::fromStdString(dev->description)), 4000);
     } else {
         notice(QStringLiteral("The taken-over DSD device is no longer available"), 8000);
     }
@@ -799,13 +804,13 @@ void OutputController::releaseHeldOutputDevice()
         releaseTakenOverDsdDevice();
         return;
     }
-    if (m_profile.mode == QStringLiteral("bit-perfect"))
+    if (m_profile.mode == "bit-perfect")
         applyProfile(m_profile.toSharedMode());
 }
 
 void OutputController::releaseDsdDeviceForPcmTrack(const Track &track)
 {
-    if (m_takenOverDevice.isEmpty() || isDsdTrack(track) || m_profile.mode == QStringLiteral("bit-perfect"))
+    if (m_takenOverDevice.isEmpty() || isDsdTrack(track) || m_profile.mode == "bit-perfect")
         return;
     const QString hw = m_takenOverDevice;
     const QString id = m_takenOverDeviceId;
@@ -931,7 +936,7 @@ void OutputController::handlePlaybackState(PlaybackBackend::State state)
 void OutputController::handlePlaybackError(const QString &message)
 {
     m_takeoverAvailable = false;
-    if (m_profile.mode == QStringLiteral("bit-perfect") && !m_profile.device.isEmpty() && deviceErrorLooksLikeBusy(message)) {
+    if (m_profile.mode == "bit-perfect" && !m_profile.device.empty() && deviceErrorLooksLikeBusy(message)) {
         const auto dev = AudioDeviceControl::findSelected(m_profile.deviceId, m_profile.device);
         m_takeoverAvailable = dev && dev->heldByPipeWire();
     }
@@ -964,7 +969,8 @@ void OutputController::setFrontendAvailable(bool available)
 void OutputController::querySharedEndpoints(quint64 requestId, const QString &sinkChoice)
 {
     assertOwner();
-    sharedEndpointsReady(requestId, m_backend->sharedEndpoints(sinkChoice),
+    const auto nativeEps = m_backend->sharedEndpoints(sinkChoice.toStdString());
+    sharedEndpointsReady(requestId, QVector<OutputEndpoint>(nativeEps.begin(), nativeEps.end()),
                               m_backend->supportsSharedEndpoint(), m_backend->outputStatus());
 }
 

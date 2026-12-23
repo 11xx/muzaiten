@@ -400,8 +400,14 @@ std::string_view tipGeneration(const std::optional<CheckpointManifest> &manifest
 
 std::string pointLabel(const BundleRecoveryPoint &point)
 {
-    const QByteArray digest(reinterpret_cast<const char *>(point.digest.data()), point.digest.size());
-    return point.generation + " (SHA-256 " + digest.toHex().toStdString() + ")";
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(point.digest.size() * 2);
+    for (const std::uint8_t b : point.digest) {
+        hex.push_back(kHex[b >> 4]);
+        hex.push_back(kHex[b & 0x0Fu]);
+    }
+    return point.generation + " (SHA-256 " + hex + ")";
 }
 
 class PendingPublication {

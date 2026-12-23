@@ -1,50 +1,76 @@
 #include "mpd/MpdClient.h"
 
+#include "native/Utf8.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace {
 
-int leadingNumber(const QString &value)
+int leadingNumber(std::string_view value)
 {
-    const QStringList parts = value.split(QLatin1Char('/'));
-    bool ok = false;
-    const int number = parts.value(0).toInt(&ok);
-    return ok ? number : 0;
+    const std::size_t slash = value.find('/');
+    const std::string_view first = (slash == std::string_view::npos) ? value : value.substr(0, slash);
+    const std::string trimmed(muzaiten::native::trim(first));
+    int number = 0;
+    const auto res = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), number);
+    return (res.ec == std::errc{} && res.ptr == trimmed.data() + trimmed.size()) ? number : 0;
 }
 
-void applyField(MpdTrack *track, const QString &key, const QString &value)
+double parseDouble(std::string_view value)
 {
-    const QString lower = key.toLower();
-    if (lower == QStringLiteral("file")) {
-        track->uri = value;
-    } else if (lower == QStringLiteral("title")) {
-        track->title = value;
-    } else if (lower == QStringLiteral("artist")) {
-        track->artistName = value;
-    } else if (lower == QStringLiteral("albumartist") || lower == QStringLiteral("album artist")) {
-        track->albumArtistName = value;
-    } else if (lower == QStringLiteral("album")) {
-        track->albumTitle = value;
-    } else if (lower == QStringLiteral("track")) {
+    const std::string trimmed(muzaiten::native::trim(value));
+    if (trimmed.empty()) return 0.0;
+    char *end = nullptr;
+    const double out = std::strtod(trimmed.c_str(), &end);
+    return (end != nullptr && *end == '\0') ? out : 0.0;
+}
+
+std::int64_t parseInt64(std::string_view value)
+{
+    const std::string trimmed(muzaiten::native::trim(value));
+    std::int64_t out = 0;
+    const auto res = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), out);
+    return (res.ec == std::errc{} && res.ptr == trimmed.data() + trimmed.size()) ? out : 0;
+}
+
+void applyField(MpdTrack *track, std::string_view key, std::string_view value)
+{
+    const std::string lower = muzaiten::native::toLowerAscii(key);
+    if (lower == "file") {
+        track->uri = std::string(value);
+    } else if (lower == "title") {
+        track->title = std::string(value);
+    } else if (lower == "artist") {
+        track->artistName = std::string(value);
+    } else if (lower == "albumartist" || lower == "album artist") {
+        track->albumArtistName = std::string(value);
+    } else if (lower == "album") {
+        track->albumTitle = std::string(value);
+    } else if (lower == "track") {
         track->trackNumber = leadingNumber(value);
-    } else if (lower == QStringLiteral("disc")) {
+    } else if (lower == "disc") {
         track->discNumber = leadingNumber(value);
-    } else if (lower == QStringLiteral("duration")) {
-        track->durationMs = static_cast<qint64>(value.toDouble() * 1000.0);
-    } else if (lower == QStringLiteral("time") && track->durationMs <= 0) {
-        track->durationMs = static_cast<qint64>(value.toLongLong() * 1000);
-    } else if (lower == QStringLiteral("date")) {
-        track->date = value;
-    } else if (lower == QStringLiteral("musicbrainz_artistid")) {
-        track->musicBrainz.artistId = value;
-    } else if (lower == QStringLiteral("musicbrainz_albumartistid")) {
-        track->musicBrainz.albumArtistId = value;
-    } else if (lower == QStringLiteral("musicbrainz_albumid")) {
-        track->musicBrainz.releaseId = value;
-    } else if (lower == QStringLiteral("musicbrainz_trackid")) {
-        track->musicBrainz.recordingId = value;
-    } else if (lower == QStringLiteral("musicbrainz_releasetrackid")) {
-        track->musicBrainz.trackId = value;
+    } else if (lower == "duration") {
+        track->durationMs = static_cast<std::int64_t>(parseDouble(value) * 1000.0);
+    } else if (lower == "time" && track->durationMs <= 0) {
+        track->durationMs = parseInt64(value) * 1000;
+    } else if (lower == "date") {
+        track->date = std::string(value);
+    } else if (lower == "musicbrainz_artistid") {
+        track->musicBrainz.artistId = std::string(value);
+    } else if (lower == "musicbrainz_albumartistid") {
+        track->musicBrainz.albumArtistId = std::string(value);
+    } else if (lower == "musicbrainz_albumid") {
+        track->musicBrainz.releaseId = std::string(value);
+    } else if (lower == "musicbrainz_trackid") {
+        track->musicBrainz.recordingId = std::string(value);
+    } else if (lower == "musicbrainz_releasetrackid") {
+        track->musicBrainz.trackId = std::string(value);
     }
 }
 
@@ -54,66 +80,72 @@ MpdClient::MpdClient() = default;
 
 MpdClient::~MpdClient() = default;
 
-bool MpdClient::isReadOnlyCommand(const QString &command)
+bool MpdClient::isReadOnlyCommand(std::string_view command)
 {
-    static const QStringList allowed = {
-        QStringLiteral("listallinfo"),
-        QStringLiteral("listplaylists"),
-        QStringLiteral("listplaylistinfo"),
-        QStringLiteral("lsinfo"),
-        QStringLiteral("search"),
-        QStringLiteral("find"),
+    static constexpr std::string_view allowed[] = {
+        "listallinfo",
+        "listplaylists",
+        "listplaylistinfo",
+        "lsinfo",
+        "search",
+        "find",
     };
-    return allowed.contains(command.toLower());
+    const std::string lower = muzaiten::native::toLowerAscii(command);
+    return std::find(std::begin(allowed), std::end(allowed), lower) != std::end(allowed);
 }
 
-bool MpdClient::connectToServer(const QString &host, quint16 port, int timeoutMs, QString *error)
+bool MpdClient::connectToServer(std::string_view host, std::uint16_t port, int timeoutMs, std::string *error)
 {
-    const QByteArray hostUtf8 = host.toUtf8();
-    if (!m_socket.connect(std::string_view(hostUtf8.constData(), static_cast<size_t>(hostUtf8.size())),
-                          port, timeoutMs)) {
+    if (!m_socket.connect(host, port, timeoutMs)) {
         if (error != nullptr) {
-            *error = QString::fromStdString(m_socket.lastErrorString());
+            *error = m_socket.lastErrorString();
         }
         return false;
     }
 
     const auto line = readLine(timeoutMs, error);
     if (!line) return false;
-    const QString greeting = QString::fromUtf8(*line);
-    if (!greeting.startsWith(QStringLiteral("OK MPD"))) {
-        if (error != nullptr && error->isEmpty()) {
-            *error = QStringLiteral("Invalid MPD greeting");
+    if (!std::string_view(*line).starts_with("OK MPD")) {
+        if (error != nullptr && error->empty()) {
+            *error = "Invalid MPD greeting";
         }
         return false;
     }
     return true;
 }
 
-bool MpdClient::authenticate(const QString &password, int timeoutMs, QString *error)
+bool MpdClient::authenticate(std::string_view password, int timeoutMs, std::string *error)
 {
-    if (password.isEmpty()) return true;
+    if (password.empty()) return true;
     const auto fail = [error] {
-        if (error) *error = QStringLiteral("MPD authentication failed");
+        if (error) *error = "MPD authentication failed";
         return false;
     };
-    if (password.contains(QLatin1Char('\r')) || password.contains(QLatin1Char('\n')) || password.contains(QChar::Null)) {
+    if (password.find('\r') != std::string_view::npos
+        || password.find('\n') != std::string_view::npos
+        || password.find('\0') != std::string_view::npos) {
         return fail();
     }
-    auto escaped = password.toUtf8();
-    escaped.replace("\\", "\\\\").replace("\"", "\\\"");
-    const auto request = "password \"" + escaped + "\"\n";
-    m_sentCommands.push_back(QStringLiteral("password"));
-    if (!m_socket.writeAll(std::string_view(request.constData(), static_cast<size_t>(request.size())), timeoutMs)) {
+    std::string escaped;
+    escaped.reserve(password.size());
+    for (const char ch : password) {
+        if (ch == '\\' || ch == '"') {
+            escaped.push_back('\\');
+        }
+        escaped.push_back(ch);
+    }
+    const std::string request = "password \"" + escaped + "\"\n";
+    m_sentCommands.push_back("password");
+    if (!m_socket.writeAll(request, timeoutMs)) {
         return fail();
     }
     const auto response = readLine(timeoutMs, nullptr);
     return response && *response == "OK" ? true : fail();
 }
 
-QVector<MpdTrack> MpdClient::listAllInfo(QString *error)
+std::vector<MpdTrack> MpdClient::listAllInfo(std::string *error)
 {
-    QVector<MpdTrack> tracks;
+    std::vector<MpdTrack> tracks;
     if (!streamListAllInfo([&](MpdTrack track) {
             tracks.push_back(std::move(track));
             return true;
@@ -122,55 +154,54 @@ QVector<MpdTrack> MpdClient::listAllInfo(QString *error)
     return tracks;
 }
 
-bool MpdClient::streamListAllInfo(const std::function<bool(MpdTrack)> &receive, QString *error)
+bool MpdClient::streamListAllInfo(const std::function<bool(MpdTrack)> &receive, std::string *error)
 {
-    m_sentCommands.push_back(QStringLiteral("listallinfo"));
+    m_sentCommands.push_back("listallinfo");
     if (!m_socket.writeAll("listallinfo\n", 3000)) {
-        if (error) *error = QString::fromStdString(m_socket.lastErrorString());
+        if (error) *error = m_socket.lastErrorString();
         return false;
     }
 
     MpdTrack track;
-    const auto flush = [&] { return track.uri.isEmpty() || receive(std::exchange(track, {})); };
+    const auto flush = [&] { return track.uri.empty() || receive(std::exchange(track, {})); };
     while (const auto raw = readLine(5000, error)) {
         if (*raw == "OK") return flush();
-        if (raw->startsWith("ACK ")) {
-            if (error) *error = QString::fromUtf8(*raw);
+        if (std::string_view(*raw).starts_with("ACK ")) {
+            if (error) *error = *raw;
             return false;
         }
-        const QString line = QString::fromUtf8(*raw);
-        const qsizetype colon = line.indexOf(QStringLiteral(": "));
-        if (colon < 0) continue;
-        const QString key = line.left(colon);
-        if (key.compare(QStringLiteral("file"), Qt::CaseInsensitive) == 0) {
+        const std::size_t colon = raw->find(": ");
+        if (colon == std::string::npos) continue;
+        const std::string_view key = std::string_view(*raw).substr(0, colon);
+        if (muzaiten::native::toLowerAscii(key) == "file") {
             if (!flush()) return false;
-        } else if (track.uri.isEmpty()) {
+        } else if (track.uri.empty()) {
             continue;
         }
-        applyField(&track, key, line.mid(colon + 2));
+        applyField(&track, key, std::string_view(*raw).substr(colon + 2));
     }
     return false;
 }
 
-QStringList MpdClient::sentCommands() const
+std::vector<std::string> MpdClient::sentCommands() const
 {
     return m_sentCommands;
 }
 
-std::optional<QByteArray> MpdClient::readLine(int timeoutMs, QString *error)
+std::optional<std::string> MpdClient::readLine(int timeoutMs, std::string *error)
 {
-    constexpr size_t maxLine = 128 * 1024;
+    constexpr std::size_t maxLine = 128 * 1024;
     const auto line = m_socket.readLine(maxLine, timeoutMs);
     if (line.has_value()) {
-        return QByteArray(line->data(), static_cast<qsizetype>(line->size()));
+        return *line;
     }
     if (error != nullptr) {
         if (m_socket.lastError() == muzaiten::native::SocketError::Cancelled || isCancelled()) {
-            *error = QStringLiteral("MPD import cancelled");
+            *error = "MPD import cancelled";
         } else if (m_socket.lastError() == muzaiten::native::SocketError::LineTooLong) {
-            *error = QStringLiteral("MPD response line exceeds the size limit");
+            *error = "MPD response line exceeds the size limit";
         } else {
-            *error = QString::fromStdString(m_socket.lastErrorString());
+            *error = m_socket.lastErrorString();
         }
     }
     return {};

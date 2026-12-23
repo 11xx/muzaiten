@@ -23,52 +23,54 @@ static QString fileUrl(const QString &path)
 class FakeBackend final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
-    void play(const QString &url) override
+    void setTimingAttempt(std::uint64_t attempt) override { m_timingAttempt = attempt; }
+    void play(const std::string &url) override
     {
         noteTransportRequest();
-        m_source = url;
+        m_source = QString::fromStdString(url);
         m_state = State::Playing;
-        playedUrls.push_back(url);
+        playedUrls.push_back(m_source);
         emit firstAudioRendered(std::exchange(m_timingAttempt, 0));
     }
-    void loadPaused(const QString &url) override
+    void loadPaused(const std::string &url) override
     {
         noteTransportRequest();
-        m_source = url;
+        m_source = QString::fromStdString(url);
         m_state = loadPausedLeavesStopped ? State::Stopped : State::Paused;
         positionMs = 0;
-        loadedPausedUrls.push_back(url);
+        loadedPausedUrls.push_back(m_source);
         loadedPausedPositions.push_back(positionMs);
     }
-    void prepareNext(const QString &url) override { preparedUrls.push_back(url); }
-    void prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool) override
+    void prepareNext(const std::string &url) override { preparedUrls.push_back(QString::fromStdString(url)); }
+    void prepareServiceOpening(const std::string &url, const ServiceStreamInfo &info, bool) override
     {
         if (simulateOpenings) {
-            preparedOpeningUrl = url;
-            preparedOpeningKey = info.openingKey;
+            preparedOpeningUrl = QString::fromStdString(url);
+            preparedOpeningKey = QString::fromStdString(info.openingKey);
         }
         if (info.readFinished) info.readFinished();
     }
-    bool preparedServiceOpeningUsable(const QString &url, const QString &openingKey = {}) const override
+    bool preparedServiceOpeningUsable(const std::string &url, const std::string &openingKey = {}) const override
     {
-        return simulateOpenings && url == preparedOpeningUrl
-            && (openingKey.isEmpty() || openingKey == preparedOpeningKey);
+        return simulateOpenings && QString::fromStdString(url) == preparedOpeningUrl
+            && (openingKey.empty() || QString::fromStdString(openingKey) == preparedOpeningKey);
     }
     void discardPreparedServiceOpening() override
     {
         preparedOpeningUrl.clear();
         preparedOpeningKey.clear();
     }
-    void fetchSpeculativeOpening(const QString &, const ServiceStreamInfo &info, SpeculativeDone done) override
+    void fetchSpeculativeOpening(const std::string &, const ServiceStreamInfo &info, SpeculativeDone done) override
     {
         if (info.readFinished) info.readFinished();
         if (done) done(true);
     }
-    void purgeServiceOpenings(const QString &extensionId, const QString &connectionId,
-                              const QString &leaseId) override
+    void purgeServiceOpenings(const std::string &extensionId, const std::string &connectionId,
+                              const std::string &leaseId) override
     {
-        purgedOpenings.push_back({extensionId, connectionId, leaseId});
+        purgedOpenings.push_back({QString::fromStdString(extensionId),
+                                  QString::fromStdString(connectionId),
+                                  QString::fromStdString(leaseId)});
     }
     void setGaplessStopPending(bool pending) override
     {
@@ -93,21 +95,21 @@ public:
         m_state = State::Stopped;
         ++stopCalls;
     }
-    void seek(qint64 positionMs) override { noteTransportRequest(); lastSeekMs = positionMs; }
+    void seek(std::int64_t positionMs) override { noteTransportRequest(); lastSeekMs = positionMs; }
     void setVolume(double volume0To1) override { lastVolume = volume0To1; }
-    void setOutputMode(OutputMode mode, const QString &device = QString()) override
+    void setOutputMode(OutputMode mode, const std::string &device = {}) override
     {
         outputModes.push_back(mode);
-        outputDevices.push_back(device);
+        outputDevices.push_back(QString::fromStdString(device));
     }
-    void setSourceIdentity(const QString &stableMediaUri, const QString &streamUrl) override
+    void setSourceIdentity(const std::string &stableMediaUri, const std::string &streamUrl) override
     {
-        sourceIdentities.push_back({stableMediaUri, streamUrl});
+        sourceIdentities.push_back({QString::fromStdString(stableMediaUri), QString::fromStdString(streamUrl)});
     }
     State state() const override { return m_state; }
     bool hasSource() const override { return !m_source.isEmpty(); }
-    qint64 position() const override { return positionMs; }
-    qint64 duration() const override { return durationMs; }
+    std::int64_t position() const override { return positionMs; }
+    std::int64_t duration() const override { return durationMs; }
     void fail() { m_state = State::Error; }
     void waitForOutput() { m_state = State::Buffering; }
     void onGaplessTrackAdvanced() override
@@ -1824,7 +1826,7 @@ void PlayerCoreTest::preparedQueueEditAndDeeperPushback()
             source.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
             source.representation.mode = StreamRepresentation::Mode::Ranged;
             source.representation.contentLength = 100000;
-            source.representation.etag = QStringLiteral("\"v1\"");
+            source.representation.etag = "\"v1\"";
             source.lease = {source.extensionId, QStringLiteral("lease-%1").arg(id),
                             track.queueOccurrenceId, QStringLiteral("acct"), 1, 1, source.expiresAtMs};
             source.connectionId = QStringLiteral("acct");
@@ -1858,10 +1860,10 @@ void PlayerCoreTest::preparedQueueEditAndDeeperPushback()
     const QString oldLease = resolver.issued.first();
     const QString openingKey = m_backend->preparedOpeningKey;
     QVERIFY(!openingKey.isEmpty());
-    emit m_backend->serviceOpeningReady(openingKey);
+    emit m_backend->serviceOpeningReady(openingKey.toStdString());
     QTRY_COMPARE_WITH_TIMEOUT(resolver.depths.size(), 1, 1000);
     QCOMPARE(resolver.depths.first(), 2);
-    emit m_backend->serviceOpeningReady(openingKey);
+    emit m_backend->serviceOpeningReady(openingKey.toStdString());
     QCoreApplication::processEvents();
     QCOMPARE(resolver.depths.size(), 1);
 
@@ -1869,7 +1871,7 @@ void PlayerCoreTest::preparedQueueEditAndDeeperPushback()
     m_core->insertTracksAt(1, {ext(QStringLiteral("replacement"))});
     QVERIFY(resolver.released.contains(oldLease));
     QVERIFY(m_backend->preparedOpeningKey != openingKey);
-    emit m_backend->serviceOpeningReady(m_backend->preparedOpeningKey);
+    emit m_backend->serviceOpeningReady(m_backend->preparedOpeningKey.toStdString());
     QCoreApplication::processEvents();
     QCOMPARE(resolver.depths.size(), 1);
 

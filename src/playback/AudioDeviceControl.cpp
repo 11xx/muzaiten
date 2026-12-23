@@ -1,11 +1,12 @@
 #include "playback/AudioDeviceControl.h"
 
-#include "core/JsonQt.h"
 #include "core/ThreadGuard.h"
 #include "native/Process.h"
 #include "native/ThreadPool.h"
+#include "native/Utf8.h"
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -28,7 +30,7 @@ struct GraphCache {
     std::mutex mutex;
     Snapshot graph;
     bool valid = false;
-    quint64 revision = 0;
+    std::uint64_t revision = 0;
     std::chrono::steady_clock::time_point expires;
 };
 
@@ -47,7 +49,7 @@ std::optional<Snapshot> cachedSnapshot()
     return std::nullopt;
 }
 
-void cacheSnapshot(const Snapshot &graph, quint64 revision)
+void cacheSnapshot(const Snapshot &graph, std::uint64_t revision)
 {
     auto &cache = graphCache();
     const std::scoped_lock lock(cache.mutex);
@@ -72,9 +74,9 @@ bool hasExecutableInPath(std::string_view executable)
     const std::string_view pathEnv = (envPath != nullptr && envPath[0] != '\0')
         ? std::string_view(envPath)
         : std::string_view("/usr/bin:/bin");
-    size_t start = 0;
+    std::size_t start = 0;
     while (start <= pathEnv.size()) {
-        const size_t colon = pathEnv.find(':', start);
+        const std::size_t colon = pathEnv.find(':', start);
         const std::string_view dir = (colon == std::string_view::npos)
             ? pathEnv.substr(start)
             : pathEnv.substr(start, colon - start);
@@ -107,109 +109,128 @@ int propToInt(const muzaiten::native::Json &value, int fallback = -1)
     if (value.is_number())
         return static_cast<int>(value.get<double>());
     if (value.is_string()) {
-        bool ok = false;
-        const int n = muzaiten::jsonqt::qstrVal(value).toInt(&ok);
-        return ok ? n : fallback;
+        const std::string &s = value.get_ref<const std::string &>();
+        const std::string_view sv = muzaiten::native::trim(s);
+        int n = 0;
+        const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), n);
+        return (res.ec == std::errc{} && res.ptr == sv.data() + sv.size()) ? n : fallback;
     }
     return fallback;
 }
 
 // Run a short-lived helper and capture stdout. Returns false (with *error set)
 // on missing binary, timeout, or non-zero exit.
-bool run(const QString &program, const QStringList &args, QByteArray *out, QString *error)
+bool run(std::string_view program, const std::vector<std::string> &args, std::string *out, std::string *error)
 {
     MUZAITEN_ASSERT_NOT_GUI("AudioDeviceControl::run");
-    const std::string progUtf8 = program.toStdString();
+    const std::string progUtf8(program);
     if (!hasExecutableInPath(progUtf8)) {
         if (error != nullptr)
-            *error = QStringLiteral("%1 is not installed").arg(program);
+            *error = progUtf8 + " is not installed";
         return false;
     }
 
     muzaiten::native::ProcessSpec spec;
     spec.executable = progUtf8;
-    spec.args.reserve(static_cast<size_t>(args.size()));
-    for (const QString &arg : args) {
-        spec.args.push_back(arg.toStdString());
-    }
+    spec.args = args;
     const auto result = muzaiten::native::runSync(spec, std::chrono::milliseconds(kProcessTimeoutMs));
     if (result.timedOut) {
         if (error != nullptr)
-            *error = QStringLiteral("%1 timed out").arg(program);
+            *error = progUtf8 + " timed out";
         return false;
     }
     if (!result.ok()) {
         if (error != nullptr) {
-            const QString stderrText = QString::fromUtf8(
-                result.stderrData.data(), static_cast<qsizetype>(result.stderrData.size())).trimmed();
-            *error = stderrText.isEmpty()
-                ? QStringLiteral("%1 failed").arg(program)
-                : stderrText;
+            const std::string_view trimmed = muzaiten::native::trim(result.stderrData);
+            *error = trimmed.empty() ? (progUtf8 + " failed") : std::string(trimmed);
         }
         return false;
     }
     if (out != nullptr) {
-        *out = QByteArray(result.stdoutData.data(), static_cast<qsizetype>(result.stdoutData.size()));
+        *out = result.stdoutData;
     }
     return true;
+}
+
+const muzaiten::native::Json &emptyObject()
+{
+    static const muzaiten::native::Json obj = muzaiten::native::Json::object();
+    return obj;
+}
+
+const muzaiten::native::Json &emptyArray()
+{
+    static const muzaiten::native::Json arr = muzaiten::native::Json::array();
+    return arr;
+}
+
+const muzaiten::native::Json &fieldObject(const muzaiten::native::Json &obj, std::string_view key)
+{
+    const auto *v = muzaiten::native::getObject(obj, key);
+    return v != nullptr ? *v : emptyObject();
+}
+
+const muzaiten::native::Json &fieldArray(const muzaiten::native::Json &obj, std::string_view key)
+{
+    const auto *v = muzaiten::native::getArray(obj, key);
+    return v != nullptr ? *v : emptyArray();
 }
 
 // Parse one pw-dump Device object into a DeviceState. Returns nullopt for
 // non-ALSA devices or entries without a hw: path.
 std::optional<DeviceState> parseDevice(const muzaiten::native::Json &obj)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
-    if (!obj.is_object() || jsonqt::qstr(obj, "type") != QStringLiteral("PipeWire:Interface:Device"))
+    if (!obj.is_object() || muzaiten::native::getString(obj, "type") != "PipeWire:Interface:Device")
         return std::nullopt;
 
-    const Json info  = jsonqt::fieldObject(obj, "info");
-    const Json props = jsonqt::fieldObject(info, "props");
-    if (jsonqt::qstr(props, "device.api") != QStringLiteral("alsa"))
+    const Json &info = fieldObject(obj, "info");
+    const Json &props = fieldObject(info, "props");
+    if (muzaiten::native::getString(props, "device.api") != "alsa")
         return std::nullopt;
 
-    const QString hwPath = jsonqt::qstr(props, "api.alsa.path");
-    if (hwPath.isEmpty())
+    const std::string hwPath = muzaiten::native::getString(props, "api.alsa.path");
+    if (hwPath.empty())
         return std::nullopt;
 
     DeviceState dev;
-    dev.pwId        = propToInt(jsonqt::fieldValue(obj, "id"));
-    dev.cardIndex   = propToInt(jsonqt::fieldValue(props, "api.alsa.card"));
+    dev.pwId        = propToInt(muzaiten::native::getValue(obj, "id"));
+    dev.cardIndex   = propToInt(muzaiten::native::getValue(props, "api.alsa.card"));
     dev.hwPath      = hwPath;
-    dev.stableId    = jsonqt::qstr(props, "device.name");
-    dev.description = jsonqt::qstr(props, "device.description");
-    if (dev.description.isEmpty())
-        dev.description = jsonqt::qstr(props, "device.nick");
-    if (dev.description.isEmpty())
+    dev.stableId    = muzaiten::native::getString(props, "device.name");
+    dev.description = muzaiten::native::getString(props, "device.description");
+    if (dev.description.empty())
+        dev.description = muzaiten::native::getString(props, "device.nick");
+    if (dev.description.empty())
         dev.description = hwPath;
 
-    const Json params = jsonqt::fieldObject(info, "params");
+    const Json &params = fieldObject(info, "params");
 
     // The active profile is reported as a single-element Profile array.
-    const Json profile = jsonqt::fieldArray(params, "Profile");
+    const Json &profile = fieldArray(params, "Profile");
     if (!profile.empty() && profile.front().is_object()) {
         const Json &cur = profile.front();
-        dev.currentProfileIndex = propToInt(jsonqt::fieldValue(cur, "index"));
-        dev.currentProfileName  = jsonqt::qstr(cur, "name");
+        dev.currentProfileIndex = propToInt(muzaiten::native::getValue(cur, "index"));
+        dev.currentProfileName  = muzaiten::native::getString(cur, "name");
     }
 
     // EnumProfile lists every selectable profile; pick out "off" and the
     // highest-priority available audio profile for restore.
     int bestPriority = -1;
-    for (const Json &p : jsonqt::fieldArray(params, "EnumProfile")) {
+    for (const Json &p : fieldArray(params, "EnumProfile")) {
         if (!p.is_object())
             continue;
-        const int index    = propToInt(jsonqt::fieldValue(p, "index"));
-        const QString name = jsonqt::qstr(p, "name");
-        if (name == QStringLiteral("off")) {
+        const int index = propToInt(muzaiten::native::getValue(p, "index"));
+        const std::string name = muzaiten::native::getString(p, "name");
+        if (name == "off") {
             dev.offProfileIndex = index;
             continue;
         }
         // "available" is the string "yes"/"no"/"unknown"; treat anything but a
         // hard "no" as a restore candidate.
-        if (jsonqt::qstr(p, "available") == QStringLiteral("no"))
+        if (muzaiten::native::getString(p, "available") == "no")
             continue;
-        const int priority = propToInt(jsonqt::fieldValue(p, "priority"), 0);
+        const int priority = propToInt(muzaiten::native::getValue(p, "priority"), 0);
         if (priority > bestPriority) {
             bestPriority = priority;
             dev.bestAudioProfileIndex = index;
@@ -221,7 +242,7 @@ std::optional<DeviceState> parseDevice(const muzaiten::native::Json &obj)
 
 // pw-dump without waiting for it: the answer arrives through |done| once the
 // process exits, fails or times out, unless |guard| (when non-empty) expires first.
-void dumpWithoutBlocking(muzaiten::native::AliveToken guard, std::function<void(std::optional<QByteArray>)> done)
+void dumpWithoutBlocking(muzaiten::native::AliveToken guard, std::function<void(std::optional<std::string>)> done)
 {
     if (!hasExecutableInPath("pw-dump")) {
         done(std::nullopt);
@@ -229,7 +250,7 @@ void dumpWithoutBlocking(muzaiten::native::AliveToken guard, std::function<void(
     }
     const bool hasGuard = !guard.isEmpty();
     auto *callerLoop = &muzaiten::native::EventLoop::requireCurrent();
-    auto answer = std::make_shared<std::function<void(std::optional<QByteArray>)>>(std::move(done));
+    auto answer = std::make_shared<std::function<void(std::optional<std::string>)>>(std::move(done));
 
     muzaiten::native::ThreadPool::global().submitDetached([callerLoop, guard, hasGuard, answer]() {
         muzaiten::native::ProcessSpec spec;
@@ -241,9 +262,9 @@ void dumpWithoutBlocking(muzaiten::native::AliveToken guard, std::function<void(
             16 * 1024 * 1024,
             [guard, hasGuard]() { return hasGuard && !guard.alive(); });
 
-        std::optional<QByteArray> payload;
+        std::optional<std::string> payload;
         if (res.ok() && (!hasGuard || guard.alive())) {
-            payload = QByteArray(res.stdoutData.data(), static_cast<qsizetype>(res.stdoutData.size()));
+            payload = res.stdoutData;
         }
 
         if (hasGuard) {
@@ -274,15 +295,15 @@ Tooling systemTooling()
         [] {
             return hasExecutableInPath("pw-dump") && hasExecutableInPath("wpctl");
         },
-        []() -> std::optional<QByteArray> {
-            QByteArray out;
-            if (!run(QStringLiteral("pw-dump"), {}, &out, nullptr))
+        []() -> std::optional<std::string> {
+            std::string out;
+            if (!run("pw-dump", {}, &out, nullptr))
                 return std::nullopt;
             return out;
         },
-        [](int pwId, int profileIndex, QString *error) {
-            return run(QStringLiteral("wpctl"),
-                       {QStringLiteral("set-profile"), QString::number(pwId), QString::number(profileIndex)},
+        [](int pwId, int profileIndex, std::string *error) {
+            return run("wpctl",
+                       {"set-profile", std::to_string(pwId), std::to_string(profileIndex)},
                        nullptr, error);
         },
         dumpWithoutBlocking,
@@ -307,34 +328,34 @@ Tooling currentTooling()
     return toolingStorage();
 }
 
-Snapshot parseSnapshot(const std::optional<QByteArray> &out)
+Snapshot parseSnapshot(const std::optional<std::string> &out)
 {
     if (!out)
         return {};
-    auto parsed = muzaiten::jsonqt::parseJsonArray(*out);
-    return {parsed ? std::move(*parsed) : muzaiten::native::Json::array()};
+    auto parsed = muzaiten::native::parseJson(*out);
+    return {(parsed && parsed->is_array()) ? std::move(*parsed) : muzaiten::native::Json::array()};
 }
 
 bool setProfile(const DeviceState &dev, const std::function<int(const DeviceState &)> &selectProfile,
-                const QString &missingProfileError, QString *error)
+                std::string_view missingProfileError, std::string *error)
 {
     if (dev.pwId < 0) {
         if (error != nullptr)
-            *error = QStringLiteral("Device or profile is unknown");
+            *error = "Device or profile is unknown";
         return false;
     }
     // Cached graph ids are unsuitable authority for a hardware-changing action.
     invalidateSnapshot();
     const auto current = findSelected(snapshot(), dev.stableId, dev.hwPath);
-    if (!current || (dev.stableId.isEmpty() && current->pwId != dev.pwId)) {
+    if (!current || (dev.stableId.empty() && current->pwId != dev.pwId)) {
         if (error != nullptr)
-            *error = QStringLiteral("The selected audio device is no longer available");
+            *error = "The selected audio device is no longer available";
         return false;
     }
     const int profileIndex = selectProfile(*current);
     if (profileIndex < 0) {
         if (error != nullptr)
-            *error = missingProfileError;
+            *error = std::string(missingProfileError);
         return false;
     }
     const bool changed = currentTooling().setProfile(current->pwId, profileIndex, error);
@@ -345,14 +366,13 @@ bool setProfile(const DeviceState &dev, const std::function<int(const DeviceStat
 
 struct SinkNode {
     int id = -1;
-    QString name;
+    std::string name;
 };
 
-std::optional<SinkNode> findSinkNode(const Snapshot &graph, const QString &hwPath)
+std::optional<SinkNode> findSinkNode(const Snapshot &graph, std::string_view hwPath)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
-    if (hwPath.isEmpty() || !graph.objects.is_array())
+    if (hwPath.empty() || !graph.objects.is_array())
         return std::nullopt;
     const Json &arr = graph.objects;
 
@@ -369,13 +389,13 @@ std::optional<SinkNode> findSinkNode(const Snapshot &graph, const QString &hwPat
     for (const Json &obj : arr) {
         if (!obj.is_object())
             continue;
-        if (jsonqt::qstr(obj, "type") != QStringLiteral("PipeWire:Interface:Node"))
+        if (muzaiten::native::getString(obj, "type") != "PipeWire:Interface:Node")
             continue;
-        const Json props = jsonqt::fieldObject(jsonqt::fieldObject(obj, "info"), "props");
-        if (jsonqt::qstr(props, "media.class") == QStringLiteral("Audio/Sink")
-            && propToInt(jsonqt::fieldValue(props, "device.id"), -1) == deviceId) {
-            return SinkNode{propToInt(jsonqt::fieldValue(obj, "id")),
-                            jsonqt::qstr(props, "node.name")};
+        const Json &props = fieldObject(fieldObject(obj, "info"), "props");
+        if (muzaiten::native::getString(props, "media.class") == "Audio/Sink"
+            && propToInt(muzaiten::native::getValue(props, "device.id"), -1) == deviceId) {
+            return SinkNode{propToInt(muzaiten::native::getValue(obj, "id")),
+                            muzaiten::native::getString(props, "node.name")};
         }
     }
     return std::nullopt;
@@ -403,7 +423,7 @@ void invalidateSnapshot()
     ++cache.revision;
 }
 
-quint64 snapshotRevision()
+std::uint64_t snapshotRevision()
 {
     auto &cache = graphCache();
     const std::scoped_lock lock(cache.mutex);
@@ -413,7 +433,7 @@ quint64 snapshotRevision()
 Snapshot snapshot()
 {
     MUZAITEN_ASSERT_NOT_GUI("AudioDeviceControl::snapshot");
-    const quint64 revision = snapshotRevision();
+    const std::uint64_t revision = snapshotRevision();
     if (const auto graph = cachedSnapshot())
         return *graph;
     const Snapshot graph = parseSnapshot(currentTooling().dump());
@@ -423,7 +443,7 @@ Snapshot snapshot()
 
 void readSnapshot(muzaiten::native::AliveToken guard, std::function<void(const Snapshot &)> done)
 {
-    const quint64 revision = snapshotRevision();
+    const std::uint64_t revision = snapshotRevision();
     if (const auto graph = cachedSnapshot()) {
         auto &loop = muzaiten::native::EventLoop::requireCurrent();
         if (!guard.isEmpty()) {
@@ -439,7 +459,7 @@ void readSnapshot(muzaiten::native::AliveToken guard, std::function<void(const S
         return;
     }
     const bool hasGuard = !guard.isEmpty();
-    current.dumpAsync(guard, [guard, hasGuard, revision, done = std::move(done)](std::optional<QByteArray> out) {
+    current.dumpAsync(guard, [guard, hasGuard, revision, done = std::move(done)](std::optional<std::string> out) {
         const Snapshot graph = parseSnapshot(out);
         cacheSnapshot(graph, revision);
         if (!hasGuard || guard.alive())
@@ -447,63 +467,63 @@ void readSnapshot(muzaiten::native::AliveToken guard, std::function<void(const S
     });
 }
 
-QVector<DeviceState> enumerate(const Snapshot &graph)
+std::vector<DeviceState> enumerate(const Snapshot &graph)
 {
-    QVector<DeviceState> devices;
+    std::vector<DeviceState> devices;
     if (!graph.objects.is_array())
         return devices;
     for (const muzaiten::native::Json &value : graph.objects) {
         if (auto dev = parseDevice(value))
-            devices.append(*dev);
+            devices.push_back(std::move(*dev));
     }
     return devices;
 }
 
-QVector<DeviceState> enumerate()
+std::vector<DeviceState> enumerate()
 {
     return enumerate(snapshot());
 }
 
-std::optional<DeviceState> findByHwPath(const QString &hwPath)
+std::optional<DeviceState> findByHwPath(std::string_view hwPath)
 {
-    if (hwPath.isEmpty())
+    if (hwPath.empty())
         return std::nullopt;
-    return findSelected(snapshot(), QString(), hwPath);
+    return findSelected(snapshot(), {}, hwPath);
 }
 
-std::optional<DeviceState> findByStableId(const QString &stableId)
+std::optional<DeviceState> findByStableId(std::string_view stableId)
 {
-    if (stableId.isEmpty())
+    if (stableId.empty())
         return std::nullopt;
-    return findSelected(snapshot(), stableId, QString());
+    return findSelected(snapshot(), stableId, {});
 }
 
-std::optional<DeviceState> findSelected(const QString &stableId, const QString &hwPath)
+std::optional<DeviceState> findSelected(std::string_view stableId, std::string_view hwPath)
 {
-    return stableId.isEmpty() ? findByHwPath(hwPath) : findByStableId(stableId);
+    return stableId.empty() ? findByHwPath(hwPath) : findByStableId(stableId);
 }
 
-std::optional<DeviceState> findSelected(const Snapshot &graph, const QString &stableId, const QString &hwPath)
+std::optional<DeviceState> findSelected(const Snapshot &graph, std::string_view stableId, std::string_view hwPath)
 {
-    if (stableId.isEmpty() && hwPath.isEmpty())
+    if (stableId.empty() && hwPath.empty())
         return std::nullopt;
     for (const DeviceState &dev : enumerate(graph)) {
-        if (stableId.isEmpty() ? dev.hwPath == hwPath : dev.stableId == stableId)
+        if (stableId.empty() ? dev.hwPath == hwPath : dev.stableId == stableId)
             return dev;
     }
     return std::nullopt;
 }
 
-DirectTarget resolveDirect(const QString &stableId, const QString &savedDevice)
+DirectTarget resolveDirect(std::string_view stableId, std::string_view savedDevice)
 {
     DirectTarget target;
-    if (stableId.isEmpty()) {
-        target.status = savedDevice.isEmpty() ? DirectTarget::Status::Unavailable : DirectTarget::Status::Manual;
-        target.hwPath = savedDevice;
-        target.description = savedDevice;
+    if (stableId.empty()) {
+        target.status = savedDevice.empty() ? DirectTarget::Status::Unavailable : DirectTarget::Status::Manual;
+        target.hwPath = std::string(savedDevice);
+        target.description = std::string(savedDevice);
         return target;
     }
-    if (const auto dev = findByStableId(stableId); dev && !dev->hwPath.isEmpty()) {
+    if (const auto dev = findByStableId(stableId); dev && !dev->hwPath.empty()) {
         target.status = DirectTarget::Status::Resolved;
         target.hwPath = dev->hwPath;
         target.description = dev->description;
@@ -511,54 +531,54 @@ DirectTarget resolveDirect(const QString &stableId, const QString &savedDevice)
     return target;
 }
 
-bool takeOver(const DeviceState &dev, QString *error)
+bool takeOver(const DeviceState &dev, std::string *error)
 {
     return setProfile(
         dev,
         [](const DeviceState &current) { return current.offProfileIndex; },
-        QStringLiteral("No off profile is available for %1").arg(dev.description),
+        "No off profile is available for " + dev.description,
         error);
 }
 
-bool release(const DeviceState &dev, int restoreProfileIndex, QString *error)
+bool release(const DeviceState &dev, int restoreProfileIndex, std::string *error)
 {
     return setProfile(
         dev,
         [restoreProfileIndex](const DeviceState &current) {
             return restoreProfileIndex >= 0 ? restoreProfileIndex : current.bestAudioProfileIndex;
         },
-        QStringLiteral("No audio profile to restore for %1").arg(dev.description),
+        "No audio profile to restore for " + dev.description,
         error);
 }
 
-QString sinkNodeName(const QString &hwPath)
+std::string sinkNodeName(std::string_view hwPath)
 {
-    if (hwPath.isEmpty())
+    if (hwPath.empty())
         return {};
     const auto sink = findSinkNode(snapshot(), hwPath);
-    return sink ? sink->name : QString();
+    return sink ? sink->name : std::string{};
 }
 
-int sinkNodeId(const QString &hwPath)
+int sinkNodeId(std::string_view hwPath)
 {
-    return hwPath.isEmpty() ? -1 : sinkNodeId(snapshot(), hwPath);
+    return hwPath.empty() ? -1 : sinkNodeId(snapshot(), hwPath);
 }
 
-int sinkNodeId(const Snapshot &graph, const QString &hwPath)
+int sinkNodeId(const Snapshot &graph, std::string_view hwPath)
 {
     const auto sink = findSinkNode(graph, hwPath);
     return sink ? sink->id : -1;
 }
 
-bool sinkNodeReady(const QString &hwPath)
+bool sinkNodeReady(std::string_view hwPath)
 {
-    return !hwPath.isEmpty() && sinkNodeReady(snapshot(), hwPath);
+    return !hwPath.empty() && sinkNodeReady(snapshot(), hwPath);
 }
 
-bool sinkNodeReady(const Snapshot &graph, const QString &hwPath)
+bool sinkNodeReady(const Snapshot &graph, std::string_view hwPath)
 {
     const auto sink = findSinkNode(graph, hwPath);
-    return sink && !sink->name.isEmpty();
+    return sink && !sink->name.empty();
 }
 
 } // namespace AudioDeviceControl

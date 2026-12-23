@@ -1,8 +1,8 @@
 #pragma once
 
-#include <QString>
+#include "core/ScanFile.h"
 
-enum class ScanRootAvailability { Unobserved, Available, Unavailable };
+#include <QString>
 
 struct ScanRoot {
     int id = 0;

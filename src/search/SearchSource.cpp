@@ -52,9 +52,8 @@ CacheSignature buildSelectedSignature(const Database &profile, const CorePath &p
     muzaiten::native::BinaryWriter scope;
     scope.writeU8(roots ? 1u : 0u);
     {
-        const QByteArray mpdBytes = mpdRevision->toUtf8();
-        scope.writeBe32(static_cast<uint32_t>(mpdBytes.size()));
-        scope.writeBytes(mpdBytes.constData(), static_cast<std::size_t>(mpdBytes.size()));
+        scope.writeBe32(static_cast<uint32_t>(mpdRevision->size()));
+        scope.writeBytes(mpdRevision->data(), mpdRevision->size());
     }
     if (roots) {
         std::ranges::sort(*roots);
@@ -67,7 +66,7 @@ CacheSignature buildSelectedSignature(const Database &profile, const CorePath &p
     scope.writeBe32(static_cast<uint32_t>(excludedKey.size()));
     scope.writeBytes(excludedKey);
     CacheSignature signature = IndexCache::sourceSignature(QString::fromStdString(revision->writerOrigin),
-        AppPaths::dataDir(path.profilePaths(), false), 0);
+        QString::fromStdString(AppPaths::dataDir(path.profilePaths(), false)), 0);
     signature.coreGeneration = QString::fromStdString(revision->localGeneration);
     signature.coreWriterOrigin = QString::fromStdString(revision->writerOrigin);
     signature.coreScopeDigest = QString::fromStdString(muzaiten::native::sha256Hex(scope.bytes()));
@@ -158,11 +157,10 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
         bool decodedFallback = false;
         const auto ensureFallback = [&] {
             if (decodedFallback) return;
-            const auto archive = QByteArray::fromRawData(
-                reinterpret_cast<const char *>(row.archive.data()),
-                static_cast<qsizetype>(row.archive.size()));
             constexpr qint64 maxCaptureBytes = 256 * 1024;
-            auto decoded = MetadataBlob::decodeChecked(archive, row.archiveSize, maxCaptureBytes);
+            auto decoded = MetadataBlob::decodeChecked(
+                std::span<const std::uint8_t>(row.archive.data(), row.archive.size()),
+                row.archiveSize, maxCaptureBytes);
             if (!decoded) {
                 Async::Error err;
                 err.kind = Async::ErrorKind::MalformedData;
@@ -172,7 +170,7 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
                 err.message = QStringLiteral("Invalid local file capture");
                 throw AsyncStoreRejection(std::move(err));
             }
-            fallbackSummary = MetadataBlob::summarizeCaptured(*decoded, filename);
+            fallbackSummary = MetadataBlob::summarizeCaptured(*decoded, filename.toStdString());
             decodedFallback = true;
         };
 
@@ -215,20 +213,20 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
                 fileRating = row.fileRating;
             } else {
                 ensureFallback();
-                record.title = fallbackSummary.title;
-                record.artistName = intern(fallbackSummary.artistName);
-                record.date = intern(fallbackSummary.date);
-                record.titleSort = fallbackSummary.titleSort;
-                record.artistSort = fallbackSummary.artistSort;
-                record.albumArtistSort = fallbackSummary.albumArtistSort;
-                record.albumSort = fallbackSummary.albumSort;
+                record.title = fromUtf8(fallbackSummary.title);
+                record.artistName = intern(fromUtf8(fallbackSummary.artistName));
+                record.date = intern(fromUtf8(fallbackSummary.date));
+                record.titleSort = fromUtf8(fallbackSummary.titleSort);
+                record.artistSort = fromUtf8(fallbackSummary.artistSort);
+                record.albumArtistSort = fromUtf8(fallbackSummary.albumArtistSort);
+                record.albumSort = fromUtf8(fallbackSummary.albumSort);
                 record.trackNumber = fallbackSummary.trackNumber;
                 record.discNumber = fallbackSummary.discNumber;
                 record.sampleRateHz = fallbackSummary.sampleRateHz;
                 record.bitrateKbps = fallbackSummary.bitrateKbps;
                 record.channels = fallbackSummary.channels;
                 record.bitDepth = fallbackSummary.bitDepth;
-                record.codec = intern(fallbackSummary.codec.isEmpty() ? suffix : fallbackSummary.codec);
+                record.codec = intern(fallbackSummary.codec.empty() ? suffix : fromUtf8(fallbackSummary.codec));
                 fileRating = fallbackSummary.rating0To100;
             }
 
@@ -266,11 +264,28 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
     browse = {};
     activeRatings->clear();
 
-    const auto mpd = m_core->visitMpdTracks([&](const Track &track) {
+    const auto mpd = m_core->visitMpdTracks([&](const CoreMpdTrack &row) {
         if (cancelled()) return false;
         const qsizetype observed = records.size() + batch.size() + 1;
         if (observed > m_budgets.maxRecords)
             throw AsyncStoreRejection(searchRecordBudgetError(m_budgets.maxRecords, observed));
+        Track track;
+        track.path = fromUtf8(row.path);
+        track.parentDir = fromUtf8(row.parentDir);
+        track.filename = fromUtf8(row.filename);
+        track.title = fromUtf8(row.title);
+        track.artistName = fromUtf8(row.artistName);
+        track.albumArtistName = fromUtf8(row.albumArtistName);
+        track.albumTitle = fromUtf8(row.albumTitle);
+        track.trackNumber = row.trackNumber;
+        track.discNumber = row.discNumber;
+        track.durationMs = row.durationMs;
+        track.date = fromUtf8(row.date);
+        track.musicBrainz.artistId = fromUtf8(row.mbArtistId);
+        track.musicBrainz.albumArtistId = fromUtf8(row.mbAlbumArtistId);
+        track.musicBrainz.releaseId = fromUtf8(row.mbReleaseId);
+        track.musicBrainz.recordingId = fromUtf8(row.mbRecordingId);
+        track.musicBrainz.trackId = fromUtf8(row.mbTrackId);
         auto record = recordFromTrack(track);
         record.source = TrackSource::Mpd;
         batch.push_back(std::move(record));
@@ -287,9 +302,7 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
 QString scopedCachePath(const CorePath *path)
 {
     if (!path) return IndexCache::defaultPath();
-    const QByteArray dirUtf8 = AppPaths::cacheDir(path->profilePaths(), true).toUtf8();
-    const std::filesystem::path p = std::filesystem::path(
-        std::string(dirUtf8.constData(), static_cast<std::size_t>(dirUtf8.size())))
+    const std::filesystem::path p = std::filesystem::path(AppPaths::cacheDir(path->profilePaths(), true))
         / ("search-index-" + path->generationId().text() + ".cache");
     const std::string s = p.string();
     return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));

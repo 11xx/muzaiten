@@ -29,18 +29,18 @@ namespace {
 class FakePlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void setOutputMode(OutputMode mode, const QString &device = {}) override
+    void setOutputMode(OutputMode mode, const std::string &device = {}) override
     {
         outputMode = mode;
-        outputDevice = device;
+        outputDevice = QString::fromStdString(device);
     }
-    void play(const QString &url) override
+    void play(const std::string &url) override
     {
-        m_source = url;
+        m_source = QString::fromStdString(url);
         m_state = State::Playing;
         emit stateChanged(m_state);
     }
-    void prepareNext(const QString &) override {}
+    void prepareNext(const std::string &) override {}
     void pause() override
     {
         m_state = State::Paused;
@@ -57,12 +57,12 @@ public:
         m_state = State::Stopped;
         emit stateChanged(m_state);
     }
-    void seek(qint64) override {}
+    void seek(std::int64_t) override {}
     void setVolume(double) override {}
     State state() const override { return m_state; }
     bool hasSource() const override { return !m_source.isEmpty(); }
-    qint64 position() const override { return 0; }
-    qint64 duration() const override { return 180000; }
+    std::int64_t position() const override { return 0; }
+    std::int64_t duration() const override { return 180000; }
 
     OutputMode outputMode = OutputMode::Normal;
     QString outputDevice;

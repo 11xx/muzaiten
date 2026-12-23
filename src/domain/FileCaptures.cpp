@@ -1,7 +1,6 @@
 #include "domain/FileCapturesSql.h"
 
 #include "core/ScanReadWitness.h"
-#include "core/Track.h"
 #include "domain/CoreViewsInternal.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/binding/BindingWriter.h"
@@ -16,18 +15,6 @@
 #include <limits>
 #include <map>
 #include <set>
-
-namespace muzaiten::domain {
-
-FileTagCapture::FileTagCapture(const Track &completed)
-    : path(completed.path), codec(completed.codec), size(completed.fileSize), modified(completed.fileMtime),
-      duration(completed.durationMs), bitrate(completed.bitrateKbps), sampleRate(completed.sampleRateHz),
-      channels(completed.channels), bitDepth(completed.bitDepth), archive(completed.fullMetadataBlob),
-      archiveSize(completed.fullMetadataRawSize)
-{
-}
-
-}
 
 namespace muzaiten::domain::detail {
 namespace {
@@ -78,9 +65,9 @@ RowId settle(const Database &db, RowId file, RowId version)
     return version + 1;
 }
 
-ByteView bytes(const QByteArray &array)
+ByteView bytes(const std::vector<std::uint8_t> &array)
 {
-    return {reinterpret_cast<const std::uint8_t *>(array.constData()), static_cast<std::size_t>(array.size())};
+    return {array.data(), array.size()};
 }
 
 Value reference(std::string_view id)
@@ -745,12 +732,12 @@ std::optional<std::string> recordingMbid(const Value &fields)
     return result;
 }
 
-Value streamParameters(const Track &track)
+Value streamParameters(const FileTagCapture &tags)
 {
     auto fields = object();
-    setMember(fields, "codec_hint", stringValue(track.codec.toUtf8().toStdString()));
-    for (const auto &[key, number] : {std::pair{"sample_rate_hz", track.sampleRateHz},
-             {"channels", track.channels}, {"bit_depth", track.bitDepth}}) {
+    setMember(fields, "codec_hint", stringValue(tags.codec));
+    for (const auto &[key, number] : {std::pair{"sample_rate_hz", tags.sampleRate},
+             {"channels", tags.channels}, {"bit_depth", tags.bitDepth}}) {
         if (number > 0) setMember(fields, key, Value{static_cast<std::uint64_t>(number)});
     }
     return fields;
@@ -879,11 +866,11 @@ auto credits(const Database &db, Value &assignments, std::string_view role,
     const auto &prior = saved ? items(saved) : legacy;
     std::vector<std::string> names;
     names.reserve(list.credits.size());
-    for (const auto &credit : list.credits) names.push_back(credit.name.toUtf8().toStdString());
+    for (const auto &credit : list.credits) names.push_back(credit.name);
     const bool exactList = std::ranges::equal(list.credits, prior, [](const auto &credit, const auto &witness) {
         const auto *join = get<std::string>(member(witness, "join"));
-        return credit.name.toUtf8().toStdString() == textMember(witness, "name")
-            && (credit.join ? join && credit.join->toUtf8().toStdString() == *join : !join);
+        return credit.name == textMember(witness, "name")
+            && (credit.join ? join && *credit.join == *join : !join);
     });
     const auto currentCode = list.statedIdentifier.value_or("");
     const auto sameCode = [&](const auto &witness) { return textMember(witness, "code") == currentCode; };
@@ -908,7 +895,7 @@ auto credits(const Database &db, Value &assignments, std::string_view role,
         auto witness = reference(id);
         setMember(witness, "name", stringValue(name));
         if (const auto &join = list.credits[i].join)
-            setMember(witness, "join", stringValue(join->toUtf8().toStdString()));
+            setMember(witness, "join", stringValue(*join));
         if (!code.empty()) setMember(witness, "code", stringValue(code));
         witnesses.push_back(std::move(witness));
         result.emplace_back(scanner::FileArtistIds{std::move(id),
@@ -968,31 +955,19 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     const auto file = locate(db, target);
     verifyFileRead(db, command);
     const auto &tags = command.tags;
-    if (tags.path.toUtf8().toStdString() != file.path || QString::fromStdString(file.path) != tags.path
-        || tags.size != target.signature.size || tags.modified != target.signature.mtimeSeconds || tags.archive.isEmpty() || tags.duration < 0)
+    if (tags.path != file.path
+        || tags.size != target.signature.size || tags.modified != target.signature.mtimeSeconds || tags.archive.empty() || tags.duration < 0)
         fail(CoreErrorCode::Rejected, "Capture does not describe the selected file");
-    Track track;
-    track.path = tags.path;
-    track.fileSize = tags.size;
-    track.fileMtime = tags.modified;
-    track.durationMs = tags.duration;
-    track.bitrateKbps = tags.bitrate;
-    track.sampleRateHz = tags.sampleRate;
-    track.channels = tags.channels;
-    track.bitDepth = tags.bitDepth;
-    track.codec = tags.codec;
-    track.fullMetadataBlob = tags.archive;
-    track.fullMetadataRawSize = tags.archiveSize;
-    const auto prepared = scanner::prepareFileObservation(track);
+    const auto prepared = scanner::prepareFileObservation(tags);
     if (!prepared) fail(CoreErrorCode::Rejected, "Invalid completed file observation");
 
     Query old(db, R"(SELECT assignments,recording,track,evidence,archive,archive_size,comparable,observed_at,subject_evidence
         FROM ops_file_capture WHERE file_rid=?1)", file.rid);
     const bool held = old.next();
     const auto priorComparison = held ? decodeRecord(old.bytes(6)) : object();
-    auto stream = streamParameters(track);
-    const bool sameArchive = held && std::ranges::equal(old.bytes(4), bytes(track.fullMetadataBlob))
-        && old.integer(5) == track.fullMetadataRawSize;
+    auto stream = streamParameters(tags);
+    const bool sameArchive = held && std::ranges::equal(old.bytes(4), bytes(tags.archive))
+        && old.integer(5) == tags.archiveSize;
     const auto oldTrack = held && !old.null(2) ? std::optional<std::string_view>(old.text(2)) : std::nullopt;
     const bool reconciling = recordingPolicy == CaptureRecordingPolicy::Reconcile;
     const auto targetTrack = reconciling && reconcile->track
@@ -1012,7 +987,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     auto assignments = retained ? std::move(oldAssignments) : object();
     auto deferredSlots = retained ? loadDeferredSlots(assignments) : DeferredSlots{};
     auto comparable = object();
-    setMember(comparable, "duration", Value{static_cast<std::uint64_t>(track.durationMs)});
+    setMember(comparable, "duration", Value{static_cast<std::uint64_t>(tags.duration)});
     setMember(comparable, "stream", std::move(stream));
     const auto comparison = encodeRecord(comparable);
     const auto installation = readInstallation(db);
@@ -1029,7 +1004,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     write(db, "DELETE FROM ops_binding_failed WHERE file_rid=?1", file.rid);
     wakeBindingRoot(db, target.scan.root);
     const auto *priorDuration = get<std::uint64_t>(member(priorComparison, "duration"));
-    if (retained && sameArchive && priorDuration && *priorDuration == static_cast<std::uint64_t>(track.durationMs)) {
+    if (retained && sameArchive && priorDuration && *priorDuration == static_cast<std::uint64_t>(tags.duration)) {
         commit.frontier = installation.frontier;
         AdmitCatalogue batch;
         batch.origin = ids.origin;
@@ -1047,7 +1022,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
                 currentProof = *observedProof;
             }
             if (scanWitnessMatchesPersisted(retired->witness, command.witness)
-                || adHocContentMatches(*retired, currentProof, track.durationMs, file.path)) {
+                || adHocContentMatches(*retired, currentProof, tags.duration, file.path)) {
                 appendAdHocSameAsLink(db, batch, ids.origin, ids.at, retired->recording, old.text(1),
                     binding::adHocPromotionRule, retired->evidence, old.text(3));
             }
@@ -1070,8 +1045,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
             Query bumpSummary(db, "UPDATE ops_file_summary SET version=?2 WHERE file_rid=?1", file.rid, version);
             bumpSummary.next();
             if (bumpSummary.changes() == 0) {
-                upsertFileSummary(db, file.rid, version, file.path, track.durationMs,
-                    bytes(track.fullMetadataBlob), track.fullMetadataRawSize);
+                upsertFileSummary(db, file.rid, version, file.path, tags.duration,
+                    bytes(tags.archive), tags.archiveSize);
             }
         }
         saveBindingContent(db, file.rid, version, command);
@@ -1179,7 +1154,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
             currentProof = *observedProof;
         }
         if (scanWitnessMatchesPersisted(retired->witness, command.witness)
-            || adHocContentMatches(*retired, currentProof, track.durationMs, file.path)) {
+            || adHocContentMatches(*retired, currentProof, tags.duration, file.path)) {
             appendAdHocSameAsLink(db, *batch, ids.origin, ids.at, retired->recording, ids.recording.subject,
                 binding::adHocPromotionRule, retired->evidence, ids.recording.evidence);
         }
@@ -1224,9 +1199,9 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         subject_evidence=excluded.subject_evidence,observed_at=excluded.observed_at)",
         file.rid, version, signature.size, signature.mtimeSeconds, *signature.mtimeNanoseconds,
         ids.recording.subject, slot, ByteView(assigned), ids.recording.evidence,
-        bytes(track.fullMetadataBlob), track.fullMetadataRawSize, ByteView(comparison), ByteView(references), ids.at);
-    upsertFileSummary(db, file.rid, version, file.path, track.durationMs,
-        bytes(track.fullMetadataBlob), track.fullMetadataRawSize);
+        bytes(tags.archive), tags.archiveSize, ByteView(comparison), ByteView(references), ids.at);
+    upsertFileSummary(db, file.rid, version, file.path, tags.duration,
+        bytes(tags.archive), tags.archiveSize);
     saveBindingContent(db, file.rid, version, command);
     indexBindingCapture(db, file.rid);
     commit.changedLocalFiles.push_back(target.handle.file);

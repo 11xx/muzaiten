@@ -1,6 +1,6 @@
 #include "db/PlaylistDatabase.h"
 #include "core/ThreadGuard.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "native/Fs.h"
 #include "native/Json.h"
 
@@ -249,7 +249,7 @@ bool PlaylistDatabase::migrate()
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::migrate");
     if (!SqlUtil::validateSchemaVersion(m_db, QStringLiteral("schema_migrations"), {}, currentSchemaVersion, &m_lastError)) return false;
-    SqlUtil::Savepoint migration(m_db, &m_lastError);
+    SqlUtil::SavepointQt migration(m_db, &m_lastError);
     if (!migration.active()) return false;
 
     const char *const statements[] = {
@@ -477,7 +477,7 @@ QHash<qint64, QVector<PlaylistItem>> PlaylistDatabase::itemsForPlaylists(const Q
             "SELECT id, playlist_id, ordinal, track_path, title_snapshot, artist_snapshot, "
             "album_snapshot, duration_ms, added_at, modified_at, comment, query, status, candidates, external_id, source_text "
             "FROM playlist_items WHERE playlist_id IN (%1) ORDER BY playlist_id,ordinal,id")
-            .arg(SqlUtil::sqlPlaceholders(count));
+            .arg(SqlUtil::sqlPlaceholdersQt(count));
         auto stmt = SqlUtil::prepare(m_db, sql, &m_lastError);
         if (!stmt) return {};
         for (qsizetype i = 0; i < count; ++i) {
@@ -532,8 +532,8 @@ QVector<PlaylistItem> PlaylistDatabase::appendItemsWithRows(qint64 playlistId, c
     if (items.isEmpty()) return {};
     // Outside a batch this is the outermost transaction, so it takes the write
     // lock up front instead of upgrading after the ordinal read.
-    SqlUtil::Savepoint transaction(m_db, &m_lastError,
-        m_batchActive ? SqlUtil::Savepoint::Lock::Deferred : SqlUtil::Savepoint::Lock::Immediate);
+    SqlUtil::SavepointQt transaction(m_db, &m_lastError,
+        m_batchActive ? SqlUtil::SavepointQt::Lock::Deferred : SqlUtil::SavepointQt::Lock::Immediate);
     if (!transaction.active()) return {};
     int ordinal = 0;
     {
@@ -639,7 +639,7 @@ bool PlaylistDatabase::updateItem(const PlaylistItem &item)
 bool PlaylistDatabase::removeItem(qint64 itemId)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::removeItem");
-    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    SqlUtil::SavepointQt transaction(m_db, &m_lastError);
     if (!transaction.active()) {
         return false;
     }
@@ -763,14 +763,14 @@ int PlaylistDatabase::updateAvailability(const QStringList &paths, Availability 
     }
     constexpr qsizetype chunkSize = 500;
     int changed = 0;
-    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    SqlUtil::SavepointQt transaction(m_db, &m_lastError);
     if (!transaction.active()) return -1;
     for (qsizetype start = 0; start < paths.size(); start += chunkSize) {
         const auto count = std::min(chunkSize, paths.size() - start);
         auto stmt = SqlUtil::prepare(
             m_db,
             QStringLiteral("UPDATE playlist_items SET %1, modified_at = ? WHERE %2 AND track_path IN (%3)")
-                .arg(update, predicate, SqlUtil::sqlPlaceholders(count)),
+                .arg(update, predicate, SqlUtil::sqlPlaceholdersQt(count)),
             &m_lastError);
         if (!stmt) return -1;
         stmt->bind(1, nowSecs());
@@ -786,7 +786,7 @@ int PlaylistDatabase::updateAvailability(const QStringList &paths, Availability 
 bool PlaylistDatabase::reorderItems(qint64 playlistId, const QVector<qint64> &orderedItemIds)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::reorderItems");
-    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    SqlUtil::SavepointQt transaction(m_db, &m_lastError);
     if (!transaction.active()) return false;
     {
         auto stmt = SqlUtil::prepare(

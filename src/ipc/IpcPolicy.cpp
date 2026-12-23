@@ -1,8 +1,10 @@
 #include "ipc/IpcPolicy.h"
 
-#include "core/JsonQt.h"
+#include "native/Utf8.h"
 
-#include <QSet>
+#include <string>
+#include <string_view>
+#include <unordered_set>
 
 namespace muzaiten::ipc {
 
@@ -97,7 +99,7 @@ ClientAccessTier ClientCapabilities::promptAccessTier() const
 muzaiten::native::Json ClientCapabilities::toJson() const
 {
     return {
-        {"tier", muzaiten::jsonqt::jstr(accessTierName(tier))},
+        {"tier", std::string(accessTierName(tier))},
         {"semantic_read", semanticRead},
         {"semantic_write", semanticWrite},
         {"interactive", interactivePrompt},
@@ -106,272 +108,274 @@ muzaiten::native::Json ClientCapabilities::toJson() const
     };
 }
 
-CommandCategory classifyRuntimeCommand(const QString &command, const muzaiten::native::Json &args)
+CommandCategory classifyRuntimeCommand(std::string_view command, const muzaiten::native::Json &args)
 {
-    if (command == QLatin1String("hello")
-        || command == QLatin1String("subscribe")
-        || command == QLatin1String("unsubscribe")
-        || command == QLatin1String("ack")
-        || command == QLatin1String("sync")) {
+    if (command == "hello"
+        || command == "subscribe"
+        || command == "unsubscribe"
+        || command == "ack"
+        || command == "sync") {
         return CommandCategory::SessionHandshake;
     }
 
-    if (command == QLatin1String("prompt-resolve")
-        || command == QLatin1String("resolve-dsd-takeover")) {
+    if (command == "prompt-resolve"
+        || command == "resolve-dsd-takeover") {
         return CommandCategory::PrivilegedPrompt;
     }
 
-    if (command == QLatin1String("diagnostic-status")
-        || command == QLatin1String("playback-timing")
-        || command == QLatin1String("ipc-diagnostics")
-        || command == QLatin1String("extensions-log")
-        || command == QLatin1String("extensions-status")
-        || command == QLatin1String("extensions-list")
-        || command == QLatin1String("debug-telemetry-status")
-        || command == QLatin1String("debug-telemetry-explain-artwork")) {
+    if (command == "diagnostic-status"
+        || command == "playback-timing"
+        || command == "ipc-diagnostics"
+        || command == "extensions-log"
+        || command == "extensions-status"
+        || command == "extensions-list"
+        || command == "debug-telemetry-status"
+        || command == "debug-telemetry-explain-artwork") {
         return CommandCategory::DiagnosticRead;
     }
 
-    if (command == QLatin1String("files-list")) {
-        const QString mode = muzaiten::jsonqt::qstr(args, "mode").trimmed().toLower();
-        if (mode == QLatin1String("system")) {
+    if (command == "files-list") {
+        const std::string mode = muzaiten::native::toLowerAscii(
+            muzaiten::native::trim(muzaiten::native::getString(args, "mode")));
+        if (mode == "system") {
             return CommandCategory::Administrative;
         }
         return CommandCategory::SemanticRead;
     }
 
-    if (command == QLatin1String("library-scan-start")) {
-        const QString root = muzaiten::jsonqt::qstr(args, "root").trimmed();
-        if (!root.isEmpty()) {
+    if (command == "library-scan-start") {
+        const std::string rawRoot = muzaiten::native::getString(args, "root");
+        if (!muzaiten::native::trim(rawRoot).empty()) {
             return CommandCategory::Administrative;
         }
         return CommandCategory::SemanticWrite;
     }
 
-    if (command == QLatin1String("scrobble-backfill")) {
-        const QString service = muzaiten::jsonqt::qstr(args, "service").trimmed().toLower();
-        if (service == QLatin1String("status")) {
+    if (command == "scrobble-backfill") {
+        const std::string service = muzaiten::native::toLowerAscii(
+            muzaiten::native::trim(muzaiten::native::getString(args, "service")));
+        if (service == "status") {
             return CommandCategory::DiagnosticRead;
         }
         return CommandCategory::Administrative;
     }
 
-    static const QSet<QString> semanticReads{
-        QStringLiteral("status"),
-        QStringLiteral("queue"),
-        QStringLiteral("queue-slice"),
-        QStringLiteral("queue-history"),
-        QStringLiteral("runtime-info"),
-        QStringLiteral("search"),
-        QStringLiteral("search-query"),
-        QStringLiteral("search-status"),
-        QStringLiteral("library-artists"),
-        QStringLiteral("library-albums"),
-        QStringLiteral("library-tracks"),
-        QStringLiteral("library-track-details"),
-        QStringLiteral("library-roots-list"),
-        QStringLiteral("library-link-roots-list"),
-        QStringLiteral("library-scan-status"),
-        QStringLiteral("artwork-resolve"),
-        QStringLiteral("artwork-sync"),
-        QStringLiteral("artwork-cache-status"),
-        QStringLiteral("playback-spectrum"),
-        QStringLiteral("audio-profile-status"),
-        QStringLiteral("playback-resume-status"),
-        QStringLiteral("stop-after-status"),
-        QStringLiteral("playlists-list"),
-        QStringLiteral("playlist-tracks"),
-        QStringLiteral("queue-playlist-diff"),
-        QStringLiteral("queue-snapshots-list"),
-        QStringLiteral("queue-snapshot-tracks"),
-        QStringLiteral("files-roots"),
-        QStringLiteral("history-list"),
-        QStringLiteral("history-stats"),
-        QStringLiteral("scrobblers-status"),
-        QStringLiteral("rating-review-list"),
-        QStringLiteral("personal-annotation-inspect"),
-        QStringLiteral("duplicate-copies-list"),
-        QStringLiteral("track-flags-get"),
-        QStringLiteral("extension-catalogue-open"),
-        QStringLiteral("extension-catalogue-browse"),
-        QStringLiteral("extension-catalogue-search"),
-        QStringLiteral("extension-catalogue-detail"),
-        QStringLiteral("extension-catalogue-close"),
-        QStringLiteral("extension-accounts-list"),
-        QStringLiteral("radio-status"),
-        QStringLiteral("radio-profiles-list"),
-        QStringLiteral("radio-reasons"),
-        QStringLiteral("taste-profile-status"),
-        QStringLiteral("ranking-config-get"),
-        QStringLiteral("genre-curation-status"),
-        QStringLiteral("analysis-status"),
-        QStringLiteral("semantic-search-status"),
-        QStringLiteral("semantic-search-query"),
-        QStringLiteral("checkpoints-list"),
-        QStringLiteral("legacy-adoption-status"),
-        QStringLiteral("ui-legacy-settings-export"),
-        QStringLiteral("prompt-status"),
+    static const std::unordered_set<std::string_view> semanticReads{
+        "status",
+        "queue",
+        "queue-slice",
+        "queue-history",
+        "runtime-info",
+        "search",
+        "search-query",
+        "search-status",
+        "library-artists",
+        "library-albums",
+        "library-tracks",
+        "library-track-details",
+        "library-roots-list",
+        "library-link-roots-list",
+        "library-scan-status",
+        "artwork-resolve",
+        "artwork-sync",
+        "artwork-cache-status",
+        "playback-spectrum",
+        "audio-profile-status",
+        "playback-resume-status",
+        "stop-after-status",
+        "playlists-list",
+        "playlist-tracks",
+        "queue-playlist-diff",
+        "queue-snapshots-list",
+        "queue-snapshot-tracks",
+        "files-roots",
+        "history-list",
+        "history-stats",
+        "scrobblers-status",
+        "rating-review-list",
+        "personal-annotation-inspect",
+        "duplicate-copies-list",
+        "track-flags-get",
+        "extension-catalogue-open",
+        "extension-catalogue-browse",
+        "extension-catalogue-search",
+        "extension-catalogue-detail",
+        "extension-catalogue-close",
+        "extension-accounts-list",
+        "radio-status",
+        "radio-profiles-list",
+        "radio-reasons",
+        "taste-profile-status",
+        "ranking-config-get",
+        "genre-curation-status",
+        "analysis-status",
+        "semantic-search-status",
+        "semantic-search-query",
+        "checkpoints-list",
+        "legacy-adoption-status",
+        "ui-legacy-settings-export",
+        "prompt-status",
     };
     if (semanticReads.contains(command)) {
         return CommandCategory::SemanticRead;
     }
 
-    static const QSet<QString> semanticWrites{
-        QStringLiteral("play"),
-        QStringLiteral("pause"),
-        QStringLiteral("play-pause"),
-        QStringLiteral("stop"),
-        QStringLiteral("next"),
-        QStringLiteral("prev"),
-        QStringLiteral("seek"),
-        QStringLiteral("volume"),
-        QStringLiteral("repeat"),
-        QStringLiteral("shuffle"),
-        QStringLiteral("shuffle-percent"),
-        QStringLiteral("stop-after-set"),
-        QStringLiteral("playback-resume-apply"),
-        QStringLiteral("queue-jump"),
-        QStringLiteral("play-file"),
-        QStringLiteral("enqueue"),
-        QStringLiteral("play-extension"),
-        QStringLiteral("queue-append"),
-        QStringLiteral("queue-insert"),
-        QStringLiteral("queue-play-next"),
-        QStringLiteral("queue-deduplicate"),
-        QStringLiteral("queue-collapse-play-next"),
-        QStringLiteral("queue-set-autoplay"),
-        QStringLiteral("queue-set-autoplay-source"),
-        QStringLiteral("queue-play-config"),
-        QStringLiteral("queue-set-live-mirror"),
-        QStringLiteral("queue-load-more"),
-        QStringLiteral("queue-playlist-sync"),
-        QStringLiteral("queue-playlist-edit-diff"),
-        QStringLiteral("queue-move"),
-        QStringLiteral("queue-remove"),
-        QStringLiteral("queue-clear"),
-        QStringLiteral("queue-replace"),
-        QStringLiteral("queue-undo"),
-        QStringLiteral("queue-redo"),
-        QStringLiteral("library-scan-cancel"),
-        QStringLiteral("library-scan-resume"),
-        QStringLiteral("library-scan-discard"),
-        QStringLiteral("search-rebuild"),
-        QStringLiteral("playlist-create"),
-        QStringLiteral("playlist-rename"),
-        QStringLiteral("playlist-delete"),
-        QStringLiteral("playlist-add-items"),
-        QStringLiteral("playlist-remove-items"),
-        QStringLiteral("playlist-reorder-items"),
-        QStringLiteral("playlist-move-items"),
-        QStringLiteral("playlist-insert-items"),
-        QStringLiteral("playlist-play"),
-        QStringLiteral("playlist-enqueue"),
-        QStringLiteral("playlist-import-file"),
-        QStringLiteral("playlist-edit-match"),
-        QStringLiteral("playlist-edit-comment"),
-        QStringLiteral("playlist-resolve-multi-matches"),
-        QStringLiteral("playlist-remove-missing"),
-        QStringLiteral("playlist-remove-duplicates"),
-        QStringLiteral("playlist-undo"),
-        QStringLiteral("playlist-redo"),
-        QStringLiteral("playlist-export"),
-        QStringLiteral("queue-snapshot-restore"),
-        QStringLiteral("queue-snapshot-merge"),
-        QStringLiteral("queue-snapshot-save-as"),
-        QStringLiteral("queue-snapshots-remove"),
-        QStringLiteral("scrobblers-set-offline"),
-        QStringLiteral("history-scrobble-selected"),
-        QStringLiteral("history-forget-behavior"),
-        QStringLiteral("scrobbler-retry-pending"),
-        QStringLiteral("scrobbler-clear-backlog"),
-        QStringLiteral("rate"),
-        QStringLiteral("prefer"),
-        QStringLiteral("rate-album"),
-        QStringLiteral("track-flags-set"),
-        QStringLiteral("extension-catalogue-action"),
-        QStringLiteral("extension-catalogue-direct-action"),
-        QStringLiteral("extension-account-switch"),
-        QStringLiteral("start-radio"),
-        QStringLiteral("start-artist-radio"),
-        QStringLiteral("start-taste-radio"),
-        QStringLiteral("start-mix"),
-        QStringLiteral("stop-radio"),
-        QStringLiteral("radio-toggle"),
-        QStringLiteral("extension-radio-start"),
-        QStringLiteral("radio-refresh"),
-        QStringLiteral("radio-config-set"),
-        QStringLiteral("radio-profile-select"),
-        QStringLiteral("radio-profile-edit"),
-        QStringLiteral("rating-tags-sync"),
-        QStringLiteral("rating-review-resolve"),
-        QStringLiteral("personal-annotation-resolve"),
-        QStringLiteral("personal-annotation-clear-rating"),
-        QStringLiteral("duplicate-copy-pin"),
-        QStringLiteral("radio-profile-undo"),
-        QStringLiteral("radio-profile-redo"),
-        QStringLiteral("taste-profile-exclude"),
-        QStringLiteral("ranking-config-set"),
-        QStringLiteral("genre-curation-set"),
+    static const std::unordered_set<std::string_view> semanticWrites{
+        "play",
+        "pause",
+        "play-pause",
+        "stop",
+        "next",
+        "prev",
+        "seek",
+        "volume",
+        "repeat",
+        "shuffle",
+        "shuffle-percent",
+        "stop-after-set",
+        "playback-resume-apply",
+        "queue-jump",
+        "play-file",
+        "enqueue",
+        "play-extension",
+        "queue-append",
+        "queue-insert",
+        "queue-play-next",
+        "queue-deduplicate",
+        "queue-collapse-play-next",
+        "queue-set-autoplay",
+        "queue-set-autoplay-source",
+        "queue-play-config",
+        "queue-set-live-mirror",
+        "queue-load-more",
+        "queue-playlist-sync",
+        "queue-playlist-edit-diff",
+        "queue-move",
+        "queue-remove",
+        "queue-clear",
+        "queue-replace",
+        "queue-undo",
+        "queue-redo",
+        "library-scan-cancel",
+        "library-scan-resume",
+        "library-scan-discard",
+        "search-rebuild",
+        "playlist-create",
+        "playlist-rename",
+        "playlist-delete",
+        "playlist-add-items",
+        "playlist-remove-items",
+        "playlist-reorder-items",
+        "playlist-move-items",
+        "playlist-insert-items",
+        "playlist-play",
+        "playlist-enqueue",
+        "playlist-import-file",
+        "playlist-edit-match",
+        "playlist-edit-comment",
+        "playlist-resolve-multi-matches",
+        "playlist-remove-missing",
+        "playlist-remove-duplicates",
+        "playlist-undo",
+        "playlist-redo",
+        "playlist-export",
+        "queue-snapshot-restore",
+        "queue-snapshot-merge",
+        "queue-snapshot-save-as",
+        "queue-snapshots-remove",
+        "scrobblers-set-offline",
+        "history-scrobble-selected",
+        "history-forget-behavior",
+        "scrobbler-retry-pending",
+        "scrobbler-clear-backlog",
+        "rate",
+        "prefer",
+        "rate-album",
+        "track-flags-set",
+        "extension-catalogue-action",
+        "extension-catalogue-direct-action",
+        "extension-account-switch",
+        "start-radio",
+        "start-artist-radio",
+        "start-taste-radio",
+        "start-mix",
+        "stop-radio",
+        "radio-toggle",
+        "extension-radio-start",
+        "radio-refresh",
+        "radio-config-set",
+        "radio-profile-select",
+        "radio-profile-edit",
+        "rating-tags-sync",
+        "rating-review-resolve",
+        "personal-annotation-resolve",
+        "personal-annotation-clear-rating",
+        "duplicate-copy-pin",
+        "radio-profile-undo",
+        "radio-profile-redo",
+        "taste-profile-exclude",
+        "ranking-config-set",
+        "genre-curation-set",
     };
     if (semanticWrites.contains(command)) {
         return CommandCategory::SemanticWrite;
     }
 
-    if (command == QLatin1String("raise")) {
+    if (command == "raise") {
         return CommandCategory::InteractiveUi;
     }
 
-    if (command == QLatin1String("runtime-shutdown")
-        || command == QLatin1String("artwork-cache-set-budget")
-        || command == QLatin1String("artwork-cache-clear")
-        || command == QLatin1String("scrobblers-set-threshold")
-        || command == QLatin1String("scrobbler-set-enabled")
-        || command == QLatin1String("scrobbler-add")
-        || command == QLatin1String("scrobbler-remove")
-        || command == QLatin1String("scrobbler-credentials-set")
-        || command == QLatin1String("scrobbler-test")
-        || command == QLatin1String("scrobbler-lastfm-auth-begin")
-        || command == QLatin1String("scrobbler-backfill-start")
-        || command == QLatin1String("scrobbler-backfill-cancel")
-        || command == QLatin1String("scrobbler-backfill-reset")
-        || command == QLatin1String("library-roots-add")
-        || command == QLatin1String("library-roots-remove")
-        || command == QLatin1String("library-link-roots-apply")
-        || command == QLatin1String("files-import-directory")
-        || command == QLatin1String("audio-profile-set")
-        || command == QLatin1String("audio-device-takeover")
-        || command == QLatin1String("audio-device-release")
-        || command == QLatin1String("analysis-start")
-        || command == QLatin1String("analysis-semantic-config")
-        || command == QLatin1String("library-scan-config")
-        || command == QLatin1String("library-remove-missing")
-        || command == QLatin1String("library-mpd")
-        || command == QLatin1String("queue-playlist-remote")
-        || command == QLatin1String("observed-playlists")
-        || command == QLatin1String("observed-diff")
-        || command == QLatin1String("extensions-reports")
-        || command == QLatin1String("semantic-provider-status")
-        || command == QLatin1String("semantic-model-download")
-        || command == QLatin1String("radio-profile-exchange")
-        || command == QLatin1String("scrobbler-credential-action")
-        || command == QLatin1String("analysis-cancel")
-        || command == QLatin1String("checkpoint-restore")
-        || command == QLatin1String("recovery-folder-set")
-        || command == QLatin1String("legacy-adoption-run")
-        || command == QLatin1String("extension-management-options")
-        || command == QLatin1String("extension-capability-grant")
-        || command == QLatin1String("extension-settings-get")
-        || command == QLatin1String("extension-settings-set")
-        || command == QLatin1String("extension-credentials-copy")
-        || command == QLatin1String("extension-signin-begin")
-        || command == QLatin1String("extension-signin-view")
-        || command == QLatin1String("extension-signin-answer")
-        || command == QLatin1String("extension-signin-launch")
-        || command == QLatin1String("extension-signin-cancel")
-        || command == QLatin1String("extension-vault-status")
-        || command == QLatin1String("extension-vault-select-backend")
-        || command == QLatin1String("extension-vault-open")
-        || command == QLatin1String("extension-vault-lock")) {
+    if (command == "runtime-shutdown"
+        || command == "artwork-cache-set-budget"
+        || command == "artwork-cache-clear"
+        || command == "scrobblers-set-threshold"
+        || command == "scrobbler-set-enabled"
+        || command == "scrobbler-add"
+        || command == "scrobbler-remove"
+        || command == "scrobbler-credentials-set"
+        || command == "scrobbler-test"
+        || command == "scrobbler-lastfm-auth-begin"
+        || command == "scrobbler-backfill-start"
+        || command == "scrobbler-backfill-cancel"
+        || command == "scrobbler-backfill-reset"
+        || command == "library-roots-add"
+        || command == "library-roots-remove"
+        || command == "library-link-roots-apply"
+        || command == "files-import-directory"
+        || command == "audio-profile-set"
+        || command == "audio-device-takeover"
+        || command == "audio-device-release"
+        || command == "analysis-start"
+        || command == "analysis-semantic-config"
+        || command == "library-scan-config"
+        || command == "library-remove-missing"
+        || command == "library-mpd"
+        || command == "queue-playlist-remote"
+        || command == "observed-playlists"
+        || command == "observed-diff"
+        || command == "extensions-reports"
+        || command == "semantic-provider-status"
+        || command == "semantic-model-download"
+        || command == "radio-profile-exchange"
+        || command == "scrobbler-credential-action"
+        || command == "analysis-cancel"
+        || command == "checkpoint-restore"
+        || command == "recovery-folder-set"
+        || command == "legacy-adoption-run"
+        || command == "extension-management-options"
+        || command == "extension-capability-grant"
+        || command == "extension-settings-get"
+        || command == "extension-settings-set"
+        || command == "extension-credentials-copy"
+        || command == "extension-signin-begin"
+        || command == "extension-signin-view"
+        || command == "extension-signin-answer"
+        || command == "extension-signin-launch"
+        || command == "extension-signin-cancel"
+        || command == "extension-vault-status"
+        || command == "extension-vault-select-backend"
+        || command == "extension-vault-open"
+        || command == "extension-vault-lock") {
         return CommandCategory::Administrative;
     }
 
@@ -382,31 +386,30 @@ CommandCategory classifyRuntimeCommand(const QString &command, const muzaiten::n
     return CommandCategory::Administrative;
 }
 
-CommandCategory classifyDesktopCommand(const QString &command, const muzaiten::native::Json &args)
+CommandCategory classifyDesktopCommand(std::string_view command, const muzaiten::native::Json &)
 {
-    Q_UNUSED(args);
-    if (command == QLatin1String("hello")) {
+    if (command == "hello") {
         return CommandCategory::SessionHandshake;
     }
-    if (command == QLatin1String("instance")
-        || command == QLatin1String("ui-state")
-        || command == QLatin1String("startup")
-        || command == QLatin1String("playback-timing")) {
+    if (command == "instance"
+        || command == "ui-state"
+        || command == "startup"
+        || command == "playback-timing") {
         return CommandCategory::DiagnosticRead;
     }
-    if (command == QLatin1String("raise")
-        || command == QLatin1String("navigate")
-        || command == QLatin1String("quit")) {
+    if (command == "raise"
+        || command == "navigate"
+        || command == "quit") {
         return CommandCategory::InteractiveUi;
     }
     return CommandCategory::Administrative;
 }
 
-bool isCategoryAllowed(const ClientCapabilities &caps, CommandCategory category, QString *denialReason)
+bool isCategoryAllowed(const ClientCapabilities &caps, CommandCategory category, std::string *denialReason)
 {
-    const auto deny = [denialReason](const QString &reason) {
+    const auto deny = [denialReason](std::string_view reason) {
         if (denialReason != nullptr) {
-            *denialReason = reason;
+            *denialReason = std::string(reason);
         }
         return false;
     };
@@ -414,31 +417,31 @@ bool isCategoryAllowed(const ClientCapabilities &caps, CommandCategory category,
     case CommandCategory::SessionHandshake:
         return true;
     case CommandCategory::SemanticRead:
-        return caps.semanticRead ? true : deny(QStringLiteral("Client tier is not authorized for semantic reads"));
+        return caps.semanticRead ? true : deny("Client tier is not authorized for semantic reads");
     case CommandCategory::SemanticWrite:
-        return caps.semanticWrite ? true : deny(QStringLiteral("Diagnostic or read-only client tier cannot mutate playback or queue state"));
+        return caps.semanticWrite ? true : deny("Diagnostic or read-only client tier cannot mutate playback or queue state");
     case CommandCategory::PrivilegedPrompt:
-        return caps.interactivePrompt ? true : deny(QStringLiteral("Client access tier is not authorized to respond to privileged runtime prompts"));
+        return caps.interactivePrompt ? true : deny("Client access tier is not authorized to respond to privileged runtime prompts");
     case CommandCategory::DiagnosticRead:
-        return caps.diagnostic ? true : deny(QStringLiteral("Client access tier is not authorized for diagnostic inspection"));
+        return caps.diagnostic ? true : deny("Client access tier is not authorized for diagnostic inspection");
     case CommandCategory::InteractiveUi:
         return (caps.interactivePrompt || caps.administrative)
             ? true
-            : deny(QStringLiteral("Client access tier is not authorized for interactive desktop control"));
+            : deny("Client access tier is not authorized for interactive desktop control");
     case CommandCategory::Administrative:
-        return caps.administrative ? true : deny(QStringLiteral("Client access tier is not authorized for administrative commands"));
+        return caps.administrative ? true : deny("Client access tier is not authorized for administrative commands");
     }
-    return deny(QStringLiteral("Client access tier is not authorized for this command"));
+    return deny("Client access tier is not authorized for this command");
 }
 
-bool isRuntimeCommandAllowed(const ClientCapabilities &caps, const QString &command, const muzaiten::native::Json &args,
-                             QString *denialReason)
+bool isRuntimeCommandAllowed(const ClientCapabilities &caps, std::string_view command, const muzaiten::native::Json &args,
+                             std::string *denialReason)
 {
     return isCategoryAllowed(caps, classifyRuntimeCommand(command, args), denialReason);
 }
 
-bool isDesktopCommandAllowed(const ClientCapabilities &caps, const QString &command, const muzaiten::native::Json &args,
-                             QString *denialReason)
+bool isDesktopCommandAllowed(const ClientCapabilities &caps, std::string_view command, const muzaiten::native::Json &args,
+                             std::string *denialReason)
 {
     return isCategoryAllowed(caps, classifyDesktopCommand(command, args), denialReason);
 }

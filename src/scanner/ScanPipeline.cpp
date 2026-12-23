@@ -44,7 +44,7 @@ ThreadCounts resolveThreads(const QString &root, const ScanPipeline::Options &op
     // Network mounts start as conservatively as spinning disks: neither
     // rewards concurrent seeks, and the runtime latency controller raises
     // the worker count again when the medium turns out to be fast.
-    if (MediaProbe::seekSensitive(MediaProbe::classify(root))) {
+    if (MediaProbe::seekSensitive(MediaProbe::classify(root.toStdString()))) {
         if (walkers <= 0) {
             walkers = 2;
         }
@@ -527,7 +527,8 @@ qint64 ScanPipeline::processFileReads(FileReadList &files, qint64 enumerated, qi
         auto witness = reader.readObserved(file.absolutePath, file.target.signature, *track, metadata);
         if (witness) {
             const auto encoded = MetadataBlob::encode(metadata);
-            track->fullMetadataBlob = encoded.data;
+            track->fullMetadataBlob = QByteArray(reinterpret_cast<const char *>(encoded.data.data()),
+                                                 static_cast<qsizetype>(encoded.data.size()));
             track->fullMetadataRawSize = encoded.rawSize;
         }
         const auto content = witness && m_contentBudget
@@ -649,7 +650,8 @@ qint64 ScanPipeline::processPaths(const std::vector<std::string> &paths, qint64 
             Track track = reader.read(QString::fromStdString(paths[i]), &full);
             if (!MetadataBlob::isEmpty(full)) {
                 const MetadataBlob::Encoded encoded = MetadataBlob::encode(full);
-                track.fullMetadataBlob = encoded.data;
+                track.fullMetadataBlob = QByteArray(reinterpret_cast<const char *>(encoded.data.data()),
+                                                    static_cast<qsizetype>(encoded.data.size()));
                 track.fullMetadataRawSize = encoded.rawSize;
             }
             recordLatency(std::chrono::duration<double, std::milli>(

@@ -28,7 +28,7 @@ private:
 class HistoryStores final {
 public:
     HistoryStores(const StoreFile &file, const StoreFile &bridgedDeliveries)
-        : history(file.path()), bridged(bridgedDeliveries) {}
+        : history(QString::fromStdString(file.path())), bridged(bridgedDeliveries) {}
     bool open(QString &error)
     {
         if (ready)
@@ -38,7 +38,7 @@ public:
             return false;
         }
         if (!bridged.isEmpty())
-            history.setBridgedDeliveriesPath(bridged.path());
+            history.setBridgedDeliveriesPath(QString::fromStdString(bridged.path()));
         ready = true;
         return true;
     }

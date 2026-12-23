@@ -1,7 +1,7 @@
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/AnalysisSource.h"
 #include "features/AudioFingerprint.h"
 #include "features/FeatureStoreIndexes.h"
@@ -340,7 +340,7 @@ std::string sqliteImmutableFileUri(std::string_view canonicalPath)
 
 QString readStateSetting(const StoreFile &state, const QString &key, const QString &fallback = {})
 {
-    const QString &statePath = state.path();
+    const QString statePath = QString::fromStdString(state.path());
     std::error_code ec;
     if (!std::filesystem::exists(SqlUtil::fsPath(statePath), ec)) {
         return fallback;
@@ -965,7 +965,7 @@ void initSchema(SqliteDb &database)
 
 std::vector<Candidate> loadCandidates(const StoreFile &library, int limit)
 {
-    const QString &libraryPath = library.path();
+    const QString libraryPath = QString::fromStdString(library.path());
     SqliteOpenOptions opts;
     opts.readOnly = true;
     opts.createIfMissing = false;
@@ -3491,7 +3491,7 @@ Json runNativeRefresh(const RefreshOptions &options)
     // media_class stays in the terminal JSON for observability.
     const MediaProbe::Class mediaClass = pending.empty()
         ? MediaProbe::Class::Fast
-        : MediaProbe::classify(pending.front().path);
+        : MediaProbe::classify(toStdString(pending.front().path));
     DecodeGate gate(effective.jobs, 1, effective.jobs, limits.budgetBytes);
     std::unique_ptr<Staging> staging;
     if (stagingBytes > 0) {
@@ -3500,7 +3500,7 @@ Json runNativeRefresh(const RefreshOptions &options)
     analyzePending(pending, effective.jobs, gate, limits, staging.get(), completion);
     const auto decodeAdaptationJson = [&]() {
         return Json{
-            {"media_class", toStdString(MediaProbe::name(mediaClass))},
+            {"media_class", MediaProbe::name(mediaClass)},
             {"initial", gate.initialTarget()},
             {"final", gate.target()},
         };
@@ -3624,9 +3624,9 @@ int runRefresh(const RefreshOptions &options)
         options.statePath, QStringLiteral("analysis.semantic.enabled"), QStringLiteral("false"))));
     const auto refreshProjection = [&] {
         if (stopRequested()) return;
-        const QString cacheDir = AppPaths::resolveProfile().cache;
+        const QString cacheDir = QString::fromStdString(AppPaths::resolveProfile().cache);
         const QString idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(options.featuresPath, cacheDir);
-        if (!idxPath.isEmpty() && muzaiten::projections::isPathMmapSafe(idxPath)) {
+        if (!idxPath.isEmpty() && muzaiten::projections::isPathMmapSafe(toStdString(idxPath))) {
             (void)muzaiten::projections::FeaturesProjection::build(options.featuresPath, idxPath, /*qualifiedMode=*/true);
         }
     };
@@ -4020,9 +4020,9 @@ IndexesOptions parseIndexes(QStringList arguments)
         }
     }
     // The store must already exist, so resolving the default creates no directory.
-    const auto generation = StoreGeneration::process({options.featuresPath});
+    const auto generation = StoreGeneration::process({toStdString(options.featuresPath)});
     if (options.featuresPath.isEmpty()) {
-        options.featuresPath = generation.features(false);
+        options.featuresPath = QString::fromStdString(generation.features(false));
     }
     return options;
 }
@@ -4077,9 +4077,9 @@ ProviderOptions parseProviderOptions(QStringList arguments, bool queryCommand)
         failWithCode(2, QStringLiteral("query needs non-empty text"));
     }
     const auto domain = queryCommand ? StoreGeneration::DomainSelection::Enabled : StoreGeneration::DomainSelection::Unavailable;
-    const auto generation = StoreGeneration::process({options.featuresPath, statePath}, domain);
-    if (options.featuresPath.isEmpty()) options.featuresPath = generation.features(false);
-    options.statePath = statePath.isEmpty() ? generation.settings() : generation.inputFile(statePath);
+    const auto generation = StoreGeneration::process({toStdString(options.featuresPath), toStdString(statePath)}, domain);
+    if (options.featuresPath.isEmpty()) options.featuresPath = QString::fromStdString(generation.features(false));
+    options.statePath = statePath.isEmpty() ? generation.settings() : generation.inputFile(toStdString(statePath));
     return options;
 }
 
@@ -4353,10 +4353,12 @@ RefreshOptions parseRefresh(QStringList arguments)
     if (options.json && options.progress) {
         failWithCode(2, QStringLiteral("refresh accepts only one of --json and --progress=jsonl"));
     }
-    const auto generation = StoreGeneration::process({options.featuresPath, libraryPath, statePath}, StoreGeneration::DomainSelection::Unavailable);
-    if (options.featuresPath.isEmpty()) options.featuresPath = generation.features();
-    options.libraryPath = libraryPath.isEmpty() ? generation.library() : generation.inputFile(libraryPath);
-    options.statePath = statePath.isEmpty() ? generation.settings() : generation.inputFile(statePath);
+    const auto generation = StoreGeneration::process(
+        {toStdString(options.featuresPath), toStdString(libraryPath), toStdString(statePath)},
+        StoreGeneration::DomainSelection::Unavailable);
+    if (options.featuresPath.isEmpty()) options.featuresPath = QString::fromStdString(generation.features());
+    options.libraryPath = libraryPath.isEmpty() ? generation.library() : generation.inputFile(toStdString(libraryPath));
+    options.statePath = statePath.isEmpty() ? generation.settings() : generation.inputFile(toStdString(statePath));
     return options;
 }
 
@@ -4395,11 +4397,13 @@ StatusOptions parseStatus(QStringList arguments, bool semanticOnlyAllowed)
         failWithCode(2, QStringLiteral("status --semantic-only does not read a feature store; omit --features"));
     }
     // Diagnostics only read, so resolving their defaults creates no directory.
-    const auto generation = StoreGeneration::process({options.featuresPath, statePath}, StoreGeneration::DomainSelection::Unavailable);
+    const auto generation = StoreGeneration::process(
+        {toStdString(options.featuresPath), toStdString(statePath)},
+        StoreGeneration::DomainSelection::Unavailable);
     if (options.featuresPath.isEmpty() && !options.semanticOnly) {
-        options.featuresPath = generation.features(false);
+        options.featuresPath = QString::fromStdString(generation.features(false));
     }
-    options.statePath = statePath.isEmpty() ? generation.settings(false) : generation.inputFile(statePath);
+    options.statePath = statePath.isEmpty() ? generation.settings(false) : generation.inputFile(toStdString(statePath));
     return options;
 }
 
@@ -4466,7 +4470,7 @@ int runFeatures(int argc, char **argv)
         std::fprintf(stderr, "muzaiten features: %s\n", error.what());
         return error.code();
     } catch (const StoreGeneration::Refusal &error) {
-        const QString suffix = error.path.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(error.path);
+        const QString suffix = error.path.empty() ? QString() : QStringLiteral(" (%1)").arg(QString::fromStdString(error.path));
         std::fprintf(stderr, "muzaiten features: %s%s\n", error.what(), qPrintable(suffix));
         return 2;
     } catch (const std::exception &error) {

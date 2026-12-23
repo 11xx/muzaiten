@@ -108,7 +108,7 @@ public:
     CoreResult<DomainRequest> submit(muzaiten::native::AliveToken requester, CrossStoreCommand command, CrossReply reply);
 
     CoreResult<DomainRequest> submit(muzaiten::native::AliveToken requester, GenreSettingsEdit edit,
-    std::function<void(CoreResult<QString>)> reply);
+        std::function<void(CoreResult<std::string>)> reply);
 
     CoreResult<DomainRequest> submitMpdImport(muzaiten::native::AliveToken requester, MpdCatalogue::Step step,
         std::shared_ptr<const std::atomic_bool> cancelled, std::function<void(CoreResult<bool>)> reply);
@@ -116,7 +116,7 @@ public:
     using SettlementReply = std::function<void(CoreResult<RatingPublicationSettlement>)>;
     CoreResult<DomainRequest> finishRatingRetirement(muzaiten::native::AliveToken requester, std::int64_t intent, std::string attempt, Ready reply);
     CoreResult<DomainRequest> finishRatingCleanup(muzaiten::native::AliveToken requester, std::int64_t intent, std::string attempt, Ready reply);
-    CoreResult<DomainRequest> recordRatingJournal(muzaiten::native::AliveToken requester, RatingMirrorClaim claim, QByteArray manifest, Ready reply);
+    CoreResult<DomainRequest> recordRatingJournal(muzaiten::native::AliveToken requester, RatingMirrorClaim claim, std::string manifest, Ready reply);
     CoreResult<DomainRequest> fenceRatingPublication(muzaiten::native::AliveToken requester, RatingMirrorClaim claim,
         std::function<void()> publish, Ready reply);
     CoreResult<DomainRequest> settleRatingPublication(muzaiten::native::AliveToken requester, std::int64_t intent, std::string attempt,

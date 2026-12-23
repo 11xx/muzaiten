@@ -100,7 +100,7 @@ private slots:
         GStreamerPlaybackBackend backend(GStreamerPlaybackBackend::InitPolicy::Lazy);
         QVERIFY(empty(backend.audioAnalysis()));
         QVERIFY(!backend.isOutputInitialized());
-        backend.play(url);
+        backend.play(url.toStdString());
         QTRY_COMPARE(backend.state(), State::Playing);
         QVERIFY(empty(backend.audioAnalysis()));
         const auto bass = nextFrame(backend);
@@ -148,8 +148,8 @@ private slots:
         QVERIFY(!first.isEmpty() && !next.isEmpty());
         GStreamerPlaybackBackend backend;
         muzaiten::test::NativeSignalSpy started(backend.preparedTrackStarted);
-        backend.play(first);
-        backend.prepareNext(next);
+        backend.play(first.toStdString());
+        backend.prepareNext(next.toStdString());
         const auto bass = nextFrame(backend);
         QVERIFY(bass.available && strongest(bass) < 10);
         QElapsedTimer wait;
@@ -256,9 +256,9 @@ private slots:
         const QString url = QStringLiteral("http://127.0.0.1:%1/audio.wav").arg(server.serverPort());
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(host ? StreamFetcherMode::Host : StreamFetcherMode::GStreamer);
-        backend.setServiceSourceCheck([](const QString &) { return true; });
-        backend.setSourceIdentity(QStringLiteral("muzaiten-ext:test/tone"), url);
-        backend.play(url);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        backend.setSourceIdentity("muzaiten-ext:test/tone", url.toStdString());
+        backend.play(url.toStdString());
         const auto frame = nextFrame(backend);
         QVERIFY(frame.available && strongest(frame) >= 16 && strongest(frame) <= 18);
         QCOMPARE(backend.activeHostStreamStats().has_value(), host);

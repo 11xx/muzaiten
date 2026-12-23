@@ -1,7 +1,7 @@
 #include "features/QueryVectorCache.h"
 
 #include "app/AppPaths.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "native/Fs.h"
 
 #include "native/BinaryStream.h"
@@ -121,7 +121,7 @@ bool QueryVectorCache::ensureSchema()
 
 QString QueryVectorCache::defaultPath()
 {
-    const std::string p = (SqlUtil::fsPath(AppPaths::cacheDir()) / "semantic-query.sqlite").string();
+    const std::string p = (std::filesystem::path(AppPaths::cacheDir()) / "semantic-query.sqlite").string();
     return QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size()));
 }
 

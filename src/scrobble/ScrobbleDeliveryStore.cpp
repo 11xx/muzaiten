@@ -31,12 +31,6 @@ const QString sessionListenPrefix = QStringLiteral("session-listen/");
 const QString pendingAckPrefix = QStringLiteral("pending-ack/");
 const QString queueEpochPrefix = QStringLiteral("queue-epoch/");
 
-std::filesystem::path toFsPath(const QString &path)
-{
-    const QByteArray encoded = path.toUtf8();
-    return std::filesystem::path(std::string(encoded.constData(), static_cast<size_t>(encoded.size())));
-}
-
 QString fromUtf8(std::string_view view)
 {
     return QString::fromUtf8(view.data(), static_cast<qsizetype>(view.size()));
@@ -240,8 +234,8 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
 {
     if (path.isEmpty() || m_generation.isEmpty()) return;
     // Set the file mode before SQLite opens it and derives its sidecar modes.
-    const QByteArray native = path.file.path().toUtf8();
-    const int created = ::open(native.constData(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    const std::string &native = path.file.path();
+    const int created = ::open(native.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (created >= 0) ::close(created);
     else if (errno != EEXIST) {
         m_error = QStringLiteral("Cannot create private scrobble delivery store");
@@ -255,7 +249,7 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
-    auto opened = SqliteDb::open(toFsPath(path.file.path()), opts);
+    auto opened = SqliteDb::open(std::filesystem::path(path.file.path()), opts);
     if (!opened) {
         m_error = fromUtf8(opened.error());
         return;
@@ -1164,7 +1158,7 @@ void ScrobbleQueue::select(const StoreFile &legacy, const ScrobbleDeliveryPath &
     m_legacyFile = legacy;
     m_deliveryPath = delivery;
     m_destination = destination;
-    m_legacy = legacy.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(legacy.path());
+    m_legacy = legacy.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(QString::fromStdString(legacy.path()));
     m_delivery = delivery.isEmpty() || delivery.generation.isEmpty()
         ? nullptr : std::make_unique<ScrobbleDeliveryStore>(delivery);
     m_bridge = delivery.legacyBridge
@@ -1177,9 +1171,9 @@ void ScrobbleQueue::select(const StoreFile &legacy, const ScrobbleDeliveryPath &
     } else if (!m_legacy) {
         m_bridgeReady = true;
     } else if (!m_destination.isEmpty()) {
-        m_bridgeReady = m_legacy->bindBridgedDeliveries(delivery.file.path(), m_destination);
+        m_bridgeReady = m_legacy->bindBridgedDeliveries(QString::fromStdString(delivery.file.path()), m_destination);
     } else {
-        m_bridgeReady = m_legacy->bindBridgedDeliveries(delivery.file.path(), {}, &m_isolatedDestinations);
+        m_bridgeReady = m_legacy->bindBridgedDeliveries(QString::fromStdString(delivery.file.path()), {}, &m_isolatedDestinations);
     }
 }
 

@@ -7,32 +7,34 @@
 #include "domain/PairProtocol.h"
 #include "domain/PortableStage.h"
 #include "musicdata/TransformRecords.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
+#include <vector>
 
 namespace muzaiten::domain::detail {
 namespace {
 
 using namespace musicdata;
 
-constexpr qsizetype maxEntries = 1024;
-constexpr qsizetype maxGenreBytes = 256;
+constexpr std::size_t maxEntries = 1024;
+constexpr std::size_t maxGenreBytes = 256;
 
-QString checkedGenre(QString genre)
+std::string checkedGenre(std::string genre)
 {
-    if (genre.isEmpty() || genre.contains(QChar::Null) || !genre.isValidUtf16())
+    if (genre.empty() || genre.find('\0') != std::string::npos || !native::isValidUtf8(genre))
         fail(CoreErrorCode::Rejected, "Genre settings require valid nonempty text");
-    if (genre.toUtf8().size() > maxGenreBytes)
+    if (genre.size() > maxGenreBytes)
         fail(CoreErrorCode::ResourceRefused, "Genre text exceeds its limit");
     return genre;
 }
 
-QString decodeGenre(const Value &value)
+std::string decodeGenre(const Value &value)
 {
     const auto raw = asText(value);
-    if (raw.size() > std::size_t(maxGenreBytes))
+    if (raw.size() > maxGenreBytes)
         fail(CoreErrorCode::ResourceRefused, "Genre text exceeds its limit");
-    const auto genre = checkedGenre(QString::fromUtf8(raw.data(), static_cast<qsizetype>(raw.size())));
+    const auto genre = checkedGenre(std::string(raw));
     if (genre != GenreTags::folded(genre))
         fail(CoreErrorCode::Rejected, "Invalid normalized genre settings");
     return genre;
@@ -42,7 +44,7 @@ const Value::Array &genreList(const Value &body, std::string_view key)
 {
     const auto *array = get<Value::Array>(member(body, key));
     if (!array) fail(CoreErrorCode::Rejected, "Genre settings require both lists");
-    if (array->size() > std::size_t(maxEntries))
+    if (array->size() > maxEntries)
         fail(CoreErrorCode::ResourceRefused, "Genre settings exceed their entry limit");
     return *array;
 }
@@ -53,7 +55,7 @@ GenreSettings decodeSettings(const Value &body)
     if (!fields || fields->size() != 2)
         fail(CoreErrorCode::Rejected, "Invalid checkpoint genre settings");
     GenreSettings settings;
-    QString previous;
+    std::string previous;
     for (const auto &entry : genreList(body, "aliases")) {
         const auto &pair = items(&entry);
         if (pair.size() != 2) fail(CoreErrorCode::Rejected, "Invalid genre alias entry");
@@ -61,7 +63,7 @@ GenreSettings decodeSettings(const Value &body)
         const auto canonical = decodeGenre(pair[1]);
         if (alias <= previous || alias == canonical)
             fail(CoreErrorCode::Rejected, "Invalid genre alias ordering or target");
-        settings.aliases.insert(alias, canonical);
+        settings.aliases.emplace(alias, canonical);
         previous = alias;
     }
     previous.clear();
@@ -78,18 +80,23 @@ Value encodeSettings(const GenreSettings &settings)
 {
     if (settings.aliases.size() > maxEntries || settings.ignored.size() > maxEntries)
         fail(CoreErrorCode::ResourceRefused, "Genre settings exceed their entry limit");
-    auto aliasKeys = settings.aliases.keys();
-    auto ignoredKeys = settings.ignored.values();
+    std::vector<std::string> aliasKeys;
+    aliasKeys.reserve(settings.aliases.size());
+    for (const auto &[k, v] : settings.aliases) {
+        (void)v;
+        aliasKeys.push_back(k);
+    }
+    std::vector<std::string> ignoredKeys(settings.ignored.begin(), settings.ignored.end());
     std::ranges::sort(aliasKeys);
     std::ranges::sort(ignoredKeys);
     Value::Array aliases, ignored;
     for (const auto &alias : aliasKeys) {
         Value::Array pair;
-        pair.push_back(stringValue(alias.toStdString()));
-        pair.push_back(stringValue(settings.aliases.value(alias).toStdString()));
+        pair.push_back(stringValue(alias));
+        pair.push_back(stringValue(settings.aliases.at(alias)));
         aliases.push_back(Value{std::move(pair)});
     }
-    for (const auto &genre : ignoredKeys) ignored.push_back(stringValue(genre.toStdString()));
+    for (const auto &genre : ignoredKeys) ignored.push_back(stringValue(genre));
     auto data = object();
     setMember(data, "aliases", Value{std::move(aliases)});
     setMember(data, "ignored", Value{std::move(ignored)});
@@ -103,26 +110,26 @@ void save(const Database &db, const Value &body)
         ON CONFLICT(singleton) DO UPDATE SET body=excluded.body)", ByteView(bytes));
 }
 
-QString apply(GenreSettings &settings, const EditGenreAlias &edit)
+std::string apply(GenreSettings &settings, const EditGenreAlias &edit)
 {
     const auto alias = checkedGenre(GenreTags::folded(edit.alias));
     if (!edit.canonical) {
-        settings.aliases.remove(alias);
+        settings.aliases.erase(alias);
         return alias;
     }
     const auto canonical = checkedGenre(GenreTags::folded(*edit.canonical));
     if (alias == canonical) fail(CoreErrorCode::Rejected, "Genre alias must point at a different canonical genre");
-    if (!edit.previousAlias.isEmpty()) settings.aliases.remove(checkedGenre(GenreTags::folded(edit.previousAlias)));
-    settings.aliases.insert(alias, canonical);
+    if (!edit.previousAlias.empty()) settings.aliases.erase(checkedGenre(GenreTags::folded(edit.previousAlias)));
+    settings.aliases[alias] = canonical;
     return alias;
 }
 
-QString apply(GenreSettings &settings, const EditIgnoredRadioGenre &edit)
+std::string apply(GenreSettings &settings, const EditIgnoredRadioGenre &edit)
 {
     auto genre = checkedGenre(GenreTags::folded(edit.genre));
     if (edit.resolveAlias) genre = GenreTags::canonical(genre, settings.aliases);
     if (edit.ignored) settings.ignored.insert(genre);
-    else settings.ignored.remove(genre);
+    else settings.ignored.erase(genre);
     return genre;
 }
 
@@ -140,7 +147,7 @@ std::optional<GenreSettings> readGenreSettings(const Database &db)
 
 void boundGenreSettingsEdit(const GenreSettingsEdit &edit)
 {
-    const auto bounded = [](const QString &text) {
+    const auto bounded = [](const std::string &text) {
         if (text.size() > maxGenreBytes)
             fail(CoreErrorCode::ResourceRefused, "Genre text exceeds its limit");
     };
@@ -153,7 +160,7 @@ void boundGenreSettingsEdit(const GenreSettingsEdit &edit)
     }
 }
 
-QString editGenreSettings(const Database &db, const GenreSettingsEdit &edit)
+std::string editGenreSettings(const Database &db, const GenreSettingsEdit &edit)
 {
     const auto before = readGenreSettings(db).value_or(GenreSettings{});
     auto after = before;

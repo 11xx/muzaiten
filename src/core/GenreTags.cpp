@@ -1,86 +1,125 @@
 #include "core/GenreTags.h"
 
-#include <QSet>
+#include "native/Utf8.h"
+
+#include <unordered_set>
 
 namespace GenreTags {
 
-QString folded(const QString &genre)
+namespace {
+
+bool isAsciiSpace(char ch) noexcept
 {
-    return genre.simplified().toCaseFolded();
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f';
 }
 
-QString canonical(const QString &folded, const QHash<QString, QString> &aliases)
+std::string simplifyWhitespace(std::string_view input)
 {
-    return aliases.value(folded, folded);
+    std::string out;
+    out.reserve(input.size());
+    bool inSpace = true;
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(input[i]);
+        bool space = isAsciiSpace(static_cast<char>(c));
+        std::size_t step = 1;
+        if (!space && c == 0xC2u && i + 1 < input.size() && static_cast<unsigned char>(input[i + 1]) == 0xA0u) {
+            space = true;
+            step = 2;
+        }
+        if (space) {
+            if (!inSpace) {
+                out.push_back(' ');
+                inSpace = true;
+            }
+            i += step - 1;
+        } else {
+            out.push_back(input[i]);
+            inSpace = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
 }
 
-QStringList fromMetadata(const MetadataBlob::FullMetadata &metadata)
-{
-    QStringList genres;
+} // namespace
 
-    const auto it = metadata.tags.constFind(QStringLiteral("GENRE"));
-    if (it == metadata.tags.constEnd()) {
+std::string folded(std::string_view genre)
+{
+    return muzaiten::native::caseFold(simplifyWhitespace(genre));
+}
+
+std::string canonical(const std::string &foldedValue, const std::unordered_map<std::string, std::string> &aliases)
+{
+    const auto it = aliases.find(foldedValue);
+    return it != aliases.end() ? it->second : foldedValue;
+}
+
+std::vector<std::string> fromMetadata(const MetadataBlob::FullMetadata &metadata)
+{
+    std::vector<std::string> genres;
+
+    const auto it = metadata.tags.find("GENRE");
+    if (it == metadata.tags.end()) {
         return genres;
     }
 
     // Some taggers pack multiple genres into a single tag value separated by
     // ';', ',', '/', '|' or NUL, on top of GENRE itself being a repeatable tag.
-    const auto isGenreSep = [](QChar ch) noexcept {
-        return ch == QLatin1Char(';') || ch == QLatin1Char(',')
-            || ch == QLatin1Char('/') || ch == QLatin1Char('|')
-            || ch == QChar(0);
+    const auto isGenreSep = [](char ch) noexcept {
+        return ch == ';' || ch == ',' || ch == '/' || ch == '|' || ch == '\0';
     };
 
-    QSet<QString> seenFolded;
-    for (const QString &value : *it) {
-        qsizetype start = 0;
-        const qsizetype n = value.size();
+    std::unordered_set<std::string> seenFolded;
+    for (const std::string &value : it->second) {
+        std::size_t start = 0;
+        const std::size_t n = value.size();
         while (start <= n) {
-            qsizetype end = start;
+            std::size_t end = start;
             while (end < n && !isGenreSep(value[end])) {
                 ++end;
             }
-            const QString trimmed = value.mid(start, end - start).simplified();
+            std::string trimmed = simplifyWhitespace(std::string_view(value).substr(start, end - start));
             start = end + 1;
-            if (trimmed.isEmpty()) {
+            if (trimmed.empty()) {
                 continue;
             }
-            const QString key = folded(trimmed);
-            if (seenFolded.contains(key)) {
+            std::string key = folded(trimmed);
+            if (!seenFolded.insert(std::move(key)).second) {
                 continue;
             }
-            seenFolded.insert(key);
-            genres.append(trimmed);
+            genres.push_back(std::move(trimmed));
         }
     }
     return genres;
 }
 
-bool isNonGenre(const QString &folded)
+bool isNonGenre(std::string_view foldedValue)
 {
     // Tagger placeholders, not genres: seen in the wild standing in for an
     // absent GENRE tag rather than the tag being left empty. Keeping this list
-    // here (instead of, say, an empty-string check) is deliberate — it is the
+    // here (instead of, say, an empty-string check) is deliberate: it is the
     // one place the "junk genre" vocabulary is allowed to grow.
-    static const QSet<QString> nonGenres = {
-        QStringLiteral("other"),
-        QStringLiteral("unknown"),
-        QStringLiteral("misc"),
-        QStringLiteral("none"),
-        QStringLiteral("undefined"),
-        QStringLiteral("no genre"),
-        QStringLiteral("unclassifiable"),
-        QStringLiteral("various"),
-        QStringLiteral("genre"),
+    static const std::unordered_set<std::string_view> nonGenres = {
+        "other",
+        "unknown",
+        "misc",
+        "none",
+        "undefined",
+        "no genre",
+        "unclassifiable",
+        "various",
+        "genre",
     };
-    return nonGenres.contains(folded);
+    return nonGenres.contains(foldedValue);
 }
 
-QStringList informative(const QStringList &foldedGenres)
+std::vector<std::string> informative(const std::vector<std::string> &foldedGenres)
 {
-    QStringList result;
+    std::vector<std::string> result;
     result.reserve(foldedGenres.size());
-    for (const QString &genre : foldedGenres) {
+    for (const std::string &genre : foldedGenres) {
         if (!isNonGenre(genre)) {
             result.push_back(genre);
         }

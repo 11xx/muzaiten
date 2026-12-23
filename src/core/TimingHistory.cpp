@@ -1,12 +1,11 @@
 #include "core/TimingHistory.h"
-#include "core/JsonQt.h"
 #include "core/PlaybackTiming.h"
 #include "core/SecretRedactor.h"
+
 #include <algorithm>
 #include <cstring>
 
 using muzaiten::native::Json;
-namespace jsonqt = muzaiten::jsonqt;
 
 TimingHistory &TimingHistory::instance()
 {
@@ -14,7 +13,7 @@ TimingHistory &TimingHistory::instance()
     return history;
 }
 
-void TimingHistory::startup(const char *phase, qint64 us, bool ok)
+void TimingHistory::startup(const char *phase, std::int64_t us, bool ok)
 {
     {
         const std::lock_guard lock(m_mutex);
@@ -34,8 +33,8 @@ Json TimingHistory::timeline() const
     return m_startup;
 }
 
-void TimingHistory::host(quint64 attempt, qint64 us, const QByteArray &correlation, const char *stage, bool ok,
-                         const char *reason, std::optional<qint64> gapNs)
+void TimingHistory::host(std::uint64_t attempt, std::int64_t us, std::string_view correlation,
+                         const char *stage, bool ok, const char *reason, std::optional<std::int64_t> gapNs)
 {
     {
         const std::lock_guard lock(m_mutex);
@@ -50,25 +49,25 @@ void TimingHistory::host(quint64 attempt, qint64 us, const QByteArray &correlati
         Json row{
             {"ms", static_cast<double>(us) / 1000.0},
             {"process", "host"},
-            {"correlation", jsonqt::jstr(correlation)},
+            {"correlation", std::string(correlation)},
             {"stage", stage ? std::string(stage) : std::string{}},
             {"ok", ok},
         };
-        if (reason) row["reason"] = jsonqt::jstr(muzaiten::SecretRedactor::global().redactString(QString::fromLatin1(reason)));
+        if (reason) row["reason"] = muzaiten::SecretRedactor::global().redactString(std::string(reason));
         if (gapNs) row["gap_ns"] = *gapNs;
         play->rows.push_back(std::move(row));
     }
     changed.fire();
 }
 
-void TimingHistory::bind(quint64 attempt, quint64 helperRun, const QByteArray &token)
+void TimingHistory::bind(std::uint64_t attempt, std::uint64_t helperRun, std::string_view token)
 {
     {
         const std::lock_guard lock(m_mutex);
         const auto play = std::ranges::find(m_plays, attempt, &Play::id);
         if (play == m_plays.end() || play->bindings.size() >= 32) return;
-        play->bindings.append({helperRun, token});
-        const std::string tokenStr = jsonqt::jstr(token);
+        std::string tokenStr(token);
+        play->bindings.push_back({helperRun, tokenStr});
         std::erase_if(m_earlyGateway, [&](const auto &pending) {
             if (pending.first != helperRun || muzaiten::native::getString(pending.second, "correlation") != tokenStr)
                 return false;
@@ -79,10 +78,10 @@ void TimingHistory::bind(quint64 attempt, quint64 helperRun, const QByteArray &t
     changed.fire();
 }
 
-void TimingHistory::helper(quint64 helperRun, const Json &row)
+void TimingHistory::helper(std::uint64_t helperRun, const Json &row)
 {
     const Json sanitized = muzaiten::SecretRedactor::global().redactJson(row);
-    const QByteArray token = jsonqt::qbytes(sanitized, "correlation");
+    const std::string token = muzaiten::native::getString(sanitized, "correlation");
     {
         const std::lock_guard lock(m_mutex);
         const auto play = std::find_if(m_plays.rbegin(), m_plays.rend(), [&](const Play &p) {
@@ -92,7 +91,7 @@ void TimingHistory::helper(quint64 helperRun, const Json &row)
         });
         if (play == m_plays.rend()) {
             // A gateway can open before the resolve reply supplies its lease identity.
-            if (token.startsWith("lease-")) {
+            if (token.starts_with("lease-")) {
                 if (m_earlyGateway.size() == 64) m_earlyGateway.pop_front();
                 m_earlyGateway.emplace_back(helperRun, sanitized);
             }
@@ -104,16 +103,16 @@ void TimingHistory::helper(quint64 helperRun, const Json &row)
     changed.fire();
 }
 
-Json TimingHistory::playback(QString correlation, bool last) const
+Json TimingHistory::playback(std::string correlation, bool last) const
 {
     const std::lock_guard lock(m_mutex);
-    if (correlation.isEmpty() && last && !m_plays.empty())
-        correlation = QString::fromLatin1(PlaybackTiming::attemptToken(m_plays.back().id));
+    if (correlation.empty() && last && !m_plays.empty())
+        correlation = PlaybackTiming::attemptToken(m_plays.back().id);
     Json plays = Json::array();
     for (const auto &play : m_plays) {
-        const auto id = QString::fromLatin1(PlaybackTiming::attemptToken(play.id));
-        if (!correlation.isEmpty() && correlation != id) continue;
-        plays.push_back(Json{{"correlation", jsonqt::jstr(id)}, {"rows", play.rows}});
+        const auto id = PlaybackTiming::attemptToken(play.id);
+        if (!correlation.empty() && correlation != id) continue;
+        plays.push_back(Json{{"correlation", id}, {"rows", play.rows}});
     }
     return muzaiten::SecretRedactor::global().redactJson(Json{{"plays", std::move(plays)}});
 }

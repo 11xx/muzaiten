@@ -110,8 +110,9 @@ bool document(const QByteArray &bytes, Json *object, QString *error)
 
 bool genreLabel(const QString &label)
 {
-    if (label.isEmpty() || label.size() > 100 || label != GenreTags::folded(label)
-        || GenreTags::isNonGenre(label)) {
+    const std::string labelStd = label.toStdString();
+    if (label.isEmpty() || label.size() > 100 || labelStd != GenreTags::folded(labelStd)
+        || GenreTags::isNonGenre(labelStd)) {
         return false;
     }
     // Letters, numbers and combining marks (Thai, Indic and decomposed
@@ -649,8 +650,13 @@ TasteProfile withAliases(const TasteProfile &profile, const QHash<QString, QStri
     canonical.genres.clear();
     double retained = 0.0;
     bool dropped = false;
+    std::unordered_map<std::string, std::string> nativeAliases;
+    nativeAliases.reserve(static_cast<std::size_t>(aliases.size()));
+    for (auto it = aliases.cbegin(); it != aliases.cend(); ++it) {
+        nativeAliases.emplace(it.key().toStdString(), it.value().toStdString());
+    }
     for (auto it = profile.genres.begin(); it != profile.genres.end(); ++it) {
-        const QString label = GenreTags::canonical(it.key(), aliases);
+        const QString label = QString::fromStdString(GenreTags::canonical(it.key().toStdString(), nativeAliases));
         if (genreLabel(label)) {
             canonical.genres[label] += it.value();
             retained += it.value();
@@ -690,7 +696,7 @@ double similarity(const TasteProfile &profile, const TrackScorer::Candidate &can
 
 QString storagePath()
 {
-    const std::filesystem::path p = std::filesystem::path(toStdString(AppPaths::configDir()))
+    const std::filesystem::path p = std::filesystem::path(AppPaths::configDir())
         / "radio-taste-seeds.json";
     return toQString(p.string());
 }

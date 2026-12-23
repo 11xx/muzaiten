@@ -668,4 +668,113 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
         return std::unexpected(ObservationError{ObservationError::RecordTooLarge});
     return batch;
 }
+
+std::vector<muzaiten::domain::ObservationIdentity> PreparedObservation::domainRequiredIdentities() const
+{
+    std::vector<muzaiten::domain::ObservationIdentity> out;
+    out.reserve(static_cast<std::size_t>(required.size()));
+    for (const auto &id : required) out.push_back(static_cast<muzaiten::domain::ObservationIdentity>(id));
+    return out;
+}
+
+muzaiten::domain::ObservationScope PreparedObservation::domainEffectiveScope() const
+{
+    return static_cast<muzaiten::domain::ObservationScope>(scope);
+}
+
+std::optional<muzaiten::domain::ObservationScope> PreparedObservation::domainListingScope() const
+{
+    if (!listingEffectiveScope) return std::nullopt;
+    return static_cast<muzaiten::domain::ObservationScope>(*listingEffectiveScope);
+}
+
+muzaiten::domain::ObservationIdentity PreparedObservation::domainSubjectIdentity() const
+{
+    return static_cast<muzaiten::domain::ObservationIdentity>(subjectIdentity());
+}
+
+bool PreparedObservation::domainHasListing() const
+{
+    return hasListing();
+}
+
+std::optional<muzaiten::domain::ObservationIdentity> PreparedObservation::domainListingIdentity() const
+{
+    const auto id = listingIdentity();
+    if (!id) return std::nullopt;
+    return static_cast<muzaiten::domain::ObservationIdentity>(*id);
+}
+
+bool PreparedObservation::domainEmitsListingOf() const
+{
+    return emitsListingOf();
+}
+
+bool PreparedObservation::domainAllowsLegacyMediaReuse() const
+{
+    return allowsLegacyMediaReuse();
+}
+
+std::vector<muzaiten::domain::ObservationLocalCreditSlot> PreparedObservation::domainLocalCreditSlots() const
+{
+    std::vector<muzaiten::domain::ObservationLocalCreditSlot> out;
+    out.reserve(static_cast<std::size_t>(localCredits.size()));
+    for (const auto &slot : localCredits) {
+        out.push_back({static_cast<std::size_t>(slot.slotIndex), slot.name.toStdString()});
+    }
+    return out;
+}
+
+std::vector<muzaiten::domain::ObservationDesiredIdentifiedBy> PreparedObservation::domainDesiredIdentifiedBy() const
+{
+    const auto desired = desiredIdentifiedBy();
+    std::vector<muzaiten::domain::ObservationDesiredIdentifiedBy> out;
+    out.reserve(desired.size());
+    for (const auto &d : desired) {
+        out.push_back({static_cast<muzaiten::domain::ObservationIdentity>(d.from), d.key});
+    }
+    return out;
+}
+
+muzaiten::musicdata::Bytes PreparedObservation::domainEncodeAct() const
+{
+    return encodeAct();
+}
+
+std::optional<muzaiten::domain::AdmitCatalogue> PreparedObservation::domainMaterialize(
+    const muzaiten::domain::ObservationAssignments &assignments,
+    const muzaiten::domain::ObservationFact &fact) const
+{
+    ObservationAssignments qtAssignments;
+    for (const auto &[k, v] : assignments) {
+        ObservationIdentity id;
+        id.scope = static_cast<ObservationScope>(k.scope);
+        id.extension = QString::fromStdString(k.extension);
+        id.account = QString::fromStdString(k.account);
+        id.ref.service = QString::fromStdString(k.service);
+        id.ref.item = QString::fromStdString(k.item);
+        id.ref.key = QString::fromStdString(k.key);
+        id.recordKind = k.recordKind;
+        qtAssignments.insert(std::move(id), v);
+    }
+    ObservationFact qtFact;
+    qtFact.evidence = fact.evidence;
+    qtFact.origin = fact.origin;
+    qtFact.at = fact.at;
+    for (const auto &[idx, artistId] : fact.localCreditArtists) {
+        qtFact.localCreditArtists.insert(static_cast<qsizetype>(idx), artistId);
+    }
+    if (fact.listingOfLink) {
+        qtFact.listingOfLink = ObservationLinkAssignment{fact.listingOfLink->id, fact.listingOfLink->supersedes};
+    }
+    qtFact.identifiedByLinks.reserve(fact.identifiedByLinks.size());
+    for (const auto &link : fact.identifiedByLinks) {
+        qtFact.identifiedByLinks.push_back(ObservationIdentifiedByAssignment{link.from, link.key, link.linkId});
+    }
+    qtFact.reuseExistingListing = fact.reuseExistingListing;
+    qtFact.omitListing = fact.omitListing;
+    auto res = materialize(qtAssignments, qtFact);
+    if (!res) return std::nullopt;
+    return std::move(*res);
+}
 }

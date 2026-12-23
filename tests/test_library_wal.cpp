@@ -5,7 +5,7 @@
 #include "app/AppCore.h"
 #include "RuntimeFixture.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "db/WalCheckpointer.h"
 #include "playback/PlaybackBackend.h"
 #include "scanner/ScanDelivery.h"
@@ -36,17 +36,17 @@ namespace {
 class FakePlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QString &url) override { m_source = url; m_state = State::Playing; }
-    void prepareNext(const QString &) override {}
+    void play(const std::string &url) override { m_source = QString::fromStdString(url); m_state = State::Playing; }
+    void prepareNext(const std::string &) override {}
     void pause() override { m_state = State::Paused; }
     void resume() override { m_state = State::Playing; }
     void stop() override { m_source.clear(); m_state = State::Stopped; }
-    void seek(qint64) override {}
+    void seek(std::int64_t) override {}
     void setVolume(double) override {}
     State state() const override { return m_state; }
     bool hasSource() const override { return !m_source.isEmpty(); }
-    qint64 position() const override { return 0; }
-    qint64 duration() const override { return 180000; }
+    std::int64_t position() const override { return 0; }
+    std::int64_t duration() const override { return 180000; }
 
 private:
     QString m_source;

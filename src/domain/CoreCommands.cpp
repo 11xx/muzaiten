@@ -1,8 +1,9 @@
 #include "domain/DomainCommands.h"
 
 #include "app/StorePathChecks.h"
+#include "core/GenreTags.h"
 #include "core/ScanReadWitness.h"
-#include "core/Track.h"
+#include "domain/CatalogueObservationInterface.h"
 #include "domain/CoreViewsInternal.h"
 #include "domain/CorePlaylists.h"
 #include "domain/FileCapturesSql.h"
@@ -14,7 +15,6 @@
 #include "domain/PublicListingIdentity.h"
 #include "domain/RatingIntentsSql.h"
 #include "domain/SourceIndexWriter.h"
-#include "extensions/CatalogueObservation.h"
 #include "features/ArtworkPdq.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
@@ -401,12 +401,6 @@ public:
         hash.update(bytes);
     }
 
-    template <std::same_as<QByteArray> T>
-    void add(const T &bytes)
-    {
-        add(std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
-    }
-
     Bytes result(std::optional<HashedAct> act = {}) const
     {
         auto copy = hash;
@@ -449,9 +443,9 @@ Bytes fingerprint(const AdmitCatalogue &batch, const std::function<bool()> &canc
     return body.result();
 }
 
-Bytes fingerprint(const ExtensionCatalogue::PreparedObservation &observation)
+Bytes fingerprint(const PreparedCatalogueObservation &observation)
 {
-    const auto act = observation.encodeAct();
+    const auto act = observation.domainEncodeAct();
     CommandFingerprint hash;
     hash.add(std::span<const std::uint8_t>(act));
     return hash.result(HashedAct::Observation);
@@ -466,11 +460,11 @@ std::string mintUnused(const Database &db, std::string_view kind)
 }
 
 struct ObservationCoordinate {
-    explicit ObservationCoordinate(const ExtensionCatalogue::ObservationIdentity &key)
+    explicit ObservationCoordinate(const ObservationIdentity &key)
         : raw(key),
           scope(static_cast<RowId>(key.scope)),
-          extension(key.extension.toStdString()), account(key.account.toStdString()),
-          service(key.ref.service.toStdString()), item(key.ref.item.toStdString()), opaqueKey(key.ref.key.toStdString()),
+          extension(key.extension), account(key.account),
+          service(key.service), item(key.item), opaqueKey(key.key),
           recordKind(recordName(key.recordKind))
     {}
 
@@ -480,7 +474,7 @@ struct ObservationCoordinate {
             WHERE scope=?1 AND extension=?2 AND account=?3 AND service=?4 AND item=?5 AND opaque_key=?6
                 AND record_kind=?7)", scope, extension, account, service, item, opaqueKey, recordKind);
         if (row.next()) return std::string(row.text(0));
-        if (raw.scope == ExtensionCatalogue::ObservationScope::Account) {
+        if (raw.scope == ObservationScope::Account) {
             return lookupActiveV29Observation(
                 db, raw, "admit", true, extension, account, service, item, opaqueKey, recordKind);
         }
@@ -495,7 +489,7 @@ struct ObservationCoordinate {
             scope, extension, account, service, item, opaqueKey, recordKind, id);
     }
 
-    ExtensionCatalogue::ObservationIdentity raw;
+    ObservationIdentity raw;
     RowId scope;
     std::string extension, account, service, item, opaqueKey;
     std::string_view recordKind;
@@ -531,10 +525,10 @@ std::set<std::string> acceptedListingOfRecordings(const Database &db, std::strin
     return targets;
 }
 
-CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue::PreparedObservation &observation,
+CoreCommandOutcome admitObservation(const Database &db, const PreparedCatalogueObservation &observation,
     const std::function<bool()> &cancelled, CatalogueCommit &commit, bool &listingOnly)
 {
-    ExtensionCatalogue::ObservationAssignments assignments;
+    ObservationAssignments assignments;
     std::vector<std::pair<ObservationCoordinate, std::string>> fresh;
     std::set<std::string> mintedInBatch;
     const auto mintDistinct = [&](std::string_view kind) {
@@ -545,10 +539,10 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     };
 
     GraphBudget budget(cancelled);
-    const auto &keys = observation.requiredIdentities();
-    if (keys.isEmpty()) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
-    const auto &subjectKey = observation.subjectIdentity();
-    const auto listingKey = observation.listingIdentity();
+    const auto keys = observation.domainRequiredIdentities();
+    if (keys.empty()) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
+    const auto subjectKey = observation.domainSubjectIdentity();
+    const auto listingKey = observation.domainListingIdentity();
 
     std::optional<std::string> legacySubjectId;
     std::optional<std::string> legacyListingId;
@@ -557,7 +551,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     bool skipListingOf = false;
     std::optional<std::string> reusedListingId;
     std::optional<std::string> existingSubjectId;
-    if (observation.emitsListingOf() && listingKey && subjectKey.recordKind == RecordKind::Recording) {
+    if (observation.domainEmitsListingOf() && listingKey && subjectKey.recordKind == RecordKind::Recording) {
         checkCancelled(cancelled);
         if (!listingKey->valid() || !subjectKey.valid())
             fail(CoreErrorCode::Rejected, "Invalid observation coordinate");
@@ -583,22 +577,22 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
                     } else {
                         reusedListingId = *existingListing;
                         existingSubjectId = *existingSubject;
-                        assignments.insert(*listingKey, std::move(*existingListing));
-                        assignments.insert(subjectKey, *existingSubject);
+                        assignments[*listingKey] = std::move(*existingListing);
+                        assignments[subjectKey] = *existingSubject;
                         skipListingOf = true;
                     }
                 } else {
                     reusedListingId = *existingListing;
                     existingSubjectId = heldCanon;
-                    if (subjectKey.scope == ExtensionCatalogue::ObservationScope::Public)
+                    if (subjectKey.scope == ObservationScope::Public)
                         fresh.emplace_back(std::move(subjectCoordinate), heldCanon);
-                    assignments.insert(*listingKey, std::move(*existingListing));
-                    assignments.insert(subjectKey, heldCanon);
+                    assignments[*listingKey] = std::move(*existingListing);
+                    assignments[subjectKey] = heldCanon;
                     skipListingOf = true;
                 }
             }
-        } else if (observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Public
-                   && listingKey->scope == ExtensionCatalogue::ObservationScope::Public) {
+        } else if (observation.domainEffectiveScope() == ObservationScope::Public
+                   && listingKey->scope == ObservationScope::Public) {
             const auto foundPair = findUniquePublicListingPair(
                 db, listingCoordinate.service, listingCoordinate.opaqueKey, budget);
             if (foundPair.status == PublicPairLookupStatus::Ambiguous) {
@@ -618,8 +612,8 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
                         reusedListingId = pair.listingId;
                         existingSubjectId = *existingSubject;
                         fresh.emplace_back(std::move(listingCoordinate), pair.listingId);
-                        assignments.insert(*listingKey, pair.listingId);
-                        assignments.insert(subjectKey, *existingSubject);
+                        assignments[*listingKey] = pair.listingId;
+                        assignments[subjectKey] = *existingSubject;
                         skipListingOf = true;
                     }
                 } else {
@@ -627,8 +621,8 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
                     existingSubjectId = pair.recordingId;
                     fresh.emplace_back(std::move(listingCoordinate), pair.listingId);
                     fresh.emplace_back(std::move(subjectCoordinate), pair.recordingId);
-                    assignments.insert(*listingKey, pair.listingId);
-                    assignments.insert(subjectKey, pair.recordingId);
+                    assignments[*listingKey] = pair.listingId;
+                    assignments[subjectKey] = pair.recordingId;
                     skipListingOf = true;
                 }
             }
@@ -636,8 +630,8 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     }
 
     if (!assignments.contains(subjectKey)
-        && observation.allowsLegacyMediaReuse()
-        && observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Account
+        && observation.domainAllowsLegacyMediaReuse()
+        && observation.domainEffectiveScope() == ObservationScope::Account
         && subjectKey.recordKind == RecordKind::Recording
         && subjectKey.valid()) {
         checkCancelled(cancelled);
@@ -646,20 +640,18 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
             // A v29 playback pair is keyed by what played: the delivering listing's key
             // when the observation names one, otherwise the subject's own key. Lookup
             // resolves migrated pairs by the same key.
-            const QString legacyKey = (listingKey && listingKey->valid() && !listingKey->ref.key.isEmpty())
-                ? listingKey->ref.key
-                : subjectKey.ref.key;
-            const ExtensionCatalogue::Reference legacyRef{
-                subjectKey.extension, QStringLiteral("recording"), legacyKey};
-            const auto legacySubCoord = ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                subjectKey.extension, QStringLiteral("media"), legacyRef, RecordKind::Recording);
+            const std::string &legacyKey = (listingKey && listingKey->valid() && !listingKey->key.empty())
+                ? listingKey->key
+                : subjectKey.key;
+            const auto legacySubCoord = ObservationIdentity::accountCoordinate(
+                subjectKey.extension, "media", subjectKey.extension, "recording", legacyKey, RecordKind::Recording);
             if (auto foundRec = ObservationCoordinate(legacySubCoord).find(db)) {
                 legacySubjectId = std::move(*foundRec);
                 if (!omitListing && listingKey && listingKey->valid()) {
                     const auto existingListing = ObservationCoordinate(*listingKey).find(db);
                     if (!existingListing) {
-                        const auto legacyLstCoord = ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                            subjectKey.extension, QStringLiteral("media"), legacyRef, RecordKind::Listing);
+                        const auto legacyLstCoord = ObservationIdentity::accountCoordinate(
+                            subjectKey.extension, "media", subjectKey.extension, "recording", legacyKey, RecordKind::Listing);
                         if (auto foundLst = ObservationCoordinate(legacyLstCoord).find(db)) {
                             legacyListingId = std::move(*foundLst);
                             reuseExistingListing = true;
@@ -673,18 +665,18 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     if (!assignments.contains(subjectKey)
         && !existingSubjectId
         && !legacySubjectId
-        && observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Account
+        && observation.domainEffectiveScope() == ObservationScope::Account
         && subjectKey.valid()) {
         checkCancelled(cancelled);
         if (!ObservationCoordinate(subjectKey).find(db)) {
-            const auto publicSubCoord = ExtensionCatalogue::ObservationIdentity::publicCoordinate(
-                subjectKey.ref, subjectKey.recordKind);
+            const auto publicSubCoord = ObservationIdentity::publicCoordinate(
+                subjectKey.service, subjectKey.item, subjectKey.key, subjectKey.recordKind);
             if (publicSubCoord.valid()) {
                 if (auto foundPubRec = ObservationCoordinate(publicSubCoord).find(db)) {
                     existingSubjectId = std::move(*foundPubRec);
                     if (!omitListing && listingKey && listingKey->valid()) {
-                        const auto publicLstCoord = ExtensionCatalogue::ObservationIdentity::publicCoordinate(
-                            listingKey->ref, RecordKind::Listing);
+                        const auto publicLstCoord = ObservationIdentity::publicCoordinate(
+                            listingKey->service, listingKey->item, listingKey->key, RecordKind::Listing);
                         // Only the delivering service can supply the listing. A
                         // recording can have the same item key on other services.
                         if (publicLstCoord.valid()) {
@@ -711,7 +703,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     // Account observations write metadata only onto subjects owned by that account.
     // When the reachable subject is public or owned elsewhere, reuse the held IDs
     // without storing private-metadata/1, local credits, or candidate identifiers.
-    if (observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Account) {
+    if (observation.domainEffectiveScope() == ObservationScope::Account) {
         if (!existingSubjectId) {
             if (!subjectKey.valid()) fail(CoreErrorCode::Rejected, "Invalid observation coordinate");
             ObservationCoordinate subjectCoordinate(subjectKey);
@@ -720,10 +712,10 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
         }
         const std::optional<std::string> &targetSubjectId = existingSubjectId ? existingSubjectId : legacySubjectId;
         const std::string checkAccount = existingSubjectId
-            ? subjectKey.account.toStdString()
+            ? subjectKey.account
             : std::string("media");
         if (targetSubjectId
-            && !accountOwnsSubject(db, subjectKey.extension.toStdString(),
+            && !accountOwnsSubject(db, subjectKey.extension,
                                    checkAccount, *targetSubjectId, budget)) {
             std::string listingId = reusedListingId.value_or(legacyListingId.value_or(std::string{}));
             if (listingId.empty() && !omitListing && listingKey && listingKey->valid()) {
@@ -743,21 +735,22 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
         if (assignments.contains(key)) continue;
         if (!key.valid()) fail(CoreErrorCode::Rejected, "Invalid observation coordinate");
         if (legacySubjectId && key == subjectKey) {
-            assignments.insert(key, *legacySubjectId);
+            assignments[key] = *legacySubjectId;
             continue;
         }
         if (legacyListingId && listingKey && key == *listingKey) {
-            assignments.insert(key, *legacyListingId);
+            assignments[key] = *legacyListingId;
             continue;
         }
         ObservationCoordinate coordinate(key);
         auto id = coordinate.find(db);
-        if (!id && key.scope == ExtensionCatalogue::ObservationScope::Account) {
-            const auto publicCoord = ExtensionCatalogue::ObservationIdentity::publicCoordinate(key.ref, key.recordKind);
+        if (!id && key.scope == ObservationScope::Account) {
+            const auto publicCoord = ObservationIdentity::publicCoordinate(
+                key.service, key.item, key.key, key.recordKind);
             if (publicCoord.valid()) {
                 if (auto pubId = ObservationCoordinate(publicCoord).find(db)) {
                     if (listingKey && key == *listingKey) reuseExistingListing = true;
-                    assignments.insert(key, std::move(*pubId));
+                    assignments[key] = std::move(*pubId);
                     continue;
                 }
             }
@@ -766,32 +759,33 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
             id = mintDistinct(coordinate.recordKind);
             fresh.emplace_back(std::move(coordinate), *id);
         }
-        assignments.insert(key, std::move(*id));
+        assignments[key] = std::move(*id);
     }
 
-    const std::string &subjectId = assignments.value(subjectKey);
-    const std::string listingId = (!omitListing && listingKey) ? assignments.value(*listingKey) : std::string{};
+    const std::string &subjectId = assignments.at(subjectKey);
+    const std::string listingId = (!omitListing && listingKey && assignments.contains(*listingKey))
+        ? assignments.at(*listingKey) : std::string{};
 
-    QHash<qsizetype, std::string> localCreditArtists;
+    std::unordered_map<std::size_t, std::string> localCreditArtists;
     std::vector<std::tuple<std::string, RowId, std::string, std::string>> freshLocalCredits;
-    for (const auto &slot : observation.localCreditSlots()) {
+    const auto localSlots = observation.domainLocalCreditSlots();
+    for (const auto &slot : localSlots) {
         checkCancelled(cancelled);
-        const std::string nameUtf8 = slot.name.toUtf8().toStdString();
         Query existing(db, R"(SELECT artist_id FROM ops_local_credit_artist
             WHERE subject_id=?1 AND slot_index=?2 AND credit_name=?3)",
-            subjectId, static_cast<RowId>(slot.slotIndex), nameUtf8);
+            subjectId, static_cast<RowId>(slot.slotIndex), slot.name);
         std::string artistId;
         if (existing.next()) {
             artistId = std::string(existing.text(0));
         } else {
             artistId = mintDistinct("artist");
-            freshLocalCredits.emplace_back(subjectId, static_cast<RowId>(slot.slotIndex), nameUtf8, artistId);
+            freshLocalCredits.emplace_back(subjectId, static_cast<RowId>(slot.slotIndex), slot.name, artistId);
         }
-        localCreditArtists.insert(slot.slotIndex, std::move(artistId));
+        localCreditArtists[slot.slotIndex] = std::move(artistId);
     }
 
-    std::optional<ExtensionCatalogue::ObservationLinkAssignment> listingOfLink;
-    if (!skipListingOf && observation.emitsListingOf() && !listingId.empty()) {
+    std::optional<ObservationLinkAssignment> listingOfLink;
+    if (!skipListingOf && observation.domainEmitsListingOf() && !listingId.empty()) {
         const LinkKey listKey{listingId, "listing-of", EntityTarget{subjectId}};
         bool linkPresent = false;
         std::vector<std::string> parents;
@@ -812,39 +806,39 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
         }
         if (!linkPresent) {
             std::ranges::sort(parents);
-            listingOfLink = ExtensionCatalogue::ObservationLinkAssignment{
+            listingOfLink = ObservationLinkAssignment{
                 mintDistinct("link"), std::move(parents)};
         }
     }
 
-    std::vector<ExtensionCatalogue::ObservationIdentifiedByAssignment> identifiedByLinks;
-    if (observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Public) {
-        for (const auto &desired : observation.desiredIdentifiedBy()) {
+    std::vector<ObservationIdentifiedByAssignment> identifiedByLinks;
+    if (observation.domainEffectiveScope() == ObservationScope::Public) {
+        for (const auto &desired : observation.domainDesiredIdentifiedBy()) {
             checkCancelled(cancelled);
             if (omitListing && listingKey && desired.from == *listingKey) continue;
-            const auto fromIt = assignments.constFind(desired.from);
-            if (fromIt == assignments.cend()) continue;
-            const LinkKey key{*fromIt, "identified-by", LiteralTarget{desired.key}};
+            const auto fromIt = assignments.find(desired.from);
+            if (fromIt == assignments.end()) continue;
+            const LinkKey key{fromIt->second, "identified-by", LiteralTarget{desired.key}};
             if (const auto keyRow = exactLinkKey(db, key)) {
                 if (!storedHeads(db, {Link, *keyRow}, budget).empty()) continue;
             }
-            identifiedByLinks.push_back(ExtensionCatalogue::ObservationIdentifiedByAssignment{
-                *fromIt, desired.key, mintDistinct("link")});
+            identifiedByLinks.push_back(ObservationIdentifiedByAssignment{
+                fromIt->second, desired.key, mintDistinct("link")});
         }
     }
 
     const auto evidence = mintDistinct("evidence");
     const auto at = nowEpochMilliseconds();
     const auto installation = readInstallation(db);
-    ExtensionCatalogue::ObservationFact fact{
+    ObservationFact fact{
         evidence, installation.writerOrigin, at,
         localCreditArtists, std::move(listingOfLink), std::move(identifiedByLinks), reuseExistingListing, omitListing};
-    const auto batch = observation.materialize(assignments, fact);
+    const auto batch = observation.domainMaterialize(assignments, fact);
     if (!batch) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
     // Browse credits can fall back to the held artist name. Reused named
     // artists must already have the exact body supplied by this observation.
     listingOnly = subjectKey.recordKind == RecordKind::Recording && !listingId.empty()
-        && observation.emitsListingOf() && !reuseExistingListing
+        && observation.domainEmitsListingOf() && !reuseExistingListing
         && std::ranges::all_of(batch->records, [&](const CatalogueItem &item) {
             if (item.kind != RecordKind::Artist)
                 return item.kind == RecordKind::Recording || item.kind == RecordKind::Listing
@@ -866,12 +860,17 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
 
     ObservationAdmission result{subjectId, listingId, evidence, {}};
     for (const auto &key : keys) {
-        if (key == observation.subjectIdentity()) continue;
+        if (key == subjectKey) continue;
         if (listingKey && key == *listingKey) continue;
-        result.artists.push_back(assignments.value(key));
+        if (const auto it = assignments.find(key); it != assignments.end()) {
+            result.artists.push_back(it->second);
+        }
     }
-    for (const auto &slot : observation.localCreditSlots())
-        result.artists.push_back(localCreditArtists.value(slot.slotIndex));
+    for (const auto &slot : localSlots) {
+        if (const auto it = localCreditArtists.find(slot.slotIndex); it != localCreditArtists.end()) {
+            result.artists.push_back(it->second);
+        }
+    }
     return {commit.frontier, commit.changed, false, {}, std::move(result)};
 }
 
@@ -909,7 +908,7 @@ Bytes fingerprint(const CompleteFileCapture &command)
     body.add(command.witness.ctimeSeconds);
     body.add(static_cast<std::uint64_t>(command.witness.ctimeNanoseconds));
     const auto &tags = command.tags;
-    body.add(tags.path.toUtf8());
+    body.add(std::string_view(tags.path));
     body.add(tags.size);
     body.add(tags.modified);
     body.add(tags.duration);
@@ -917,8 +916,8 @@ Bytes fingerprint(const CompleteFileCapture &command)
     body.add(static_cast<std::uint64_t>(tags.sampleRate));
     body.add(static_cast<std::uint64_t>(tags.channels));
     body.add(static_cast<std::uint64_t>(tags.bitDepth));
-    body.add(tags.codec.toUtf8());
-    body.add(tags.archive);
+    body.add(std::string_view(tags.codec));
+    body.add(ByteView(tags.archive.data(), tags.archive.size()));
     body.add(tags.archiveSize);
     if (const auto &proof = command.content) {
         body.add(proof->root().device);
@@ -962,7 +961,7 @@ Bytes fingerprint(const AdmitAdHocLocalFile &command)
     body.add(static_cast<std::uint64_t>(command.witness.ctimeSeconds));
     body.add(static_cast<std::uint64_t>(command.witness.ctimeNanoseconds));
     const auto &tags = command.tags;
-    body.add(tags.path.toUtf8());
+    body.add(std::string_view(tags.path));
     body.add(static_cast<std::uint64_t>(tags.size));
     body.add(static_cast<std::uint64_t>(tags.modified));
     body.add(static_cast<std::uint64_t>(tags.duration));
@@ -970,8 +969,8 @@ Bytes fingerprint(const AdmitAdHocLocalFile &command)
     body.add(static_cast<std::uint64_t>(tags.sampleRate));
     body.add(static_cast<std::uint64_t>(tags.channels));
     body.add(static_cast<std::uint64_t>(tags.bitDepth));
-    body.add(tags.codec.toUtf8());
-    body.add(tags.archive);
+    body.add(std::string_view(tags.codec));
+    body.add(ByteView(tags.archive.data(), tags.archive.size()));
     body.add(static_cast<std::uint64_t>(tags.archiveSize));
     body.add(command.enabledRoots.has_value());
     if (command.enabledRoots) {
@@ -2169,33 +2168,20 @@ CoreCommandOutcome admitAdHocLocalFile(const Database &db, const AdmitAdHocLocal
         fail(CoreErrorCode::Rejected, "Invalid ad-hoc file witness");
 
     const auto &tags = command.tags;
-    constexpr qsizetype maxArchiveBytes = 256 * 1024;
-    if (!tags.path.isValidUtf16() || !tags.codec.isValidUtf16()
-        || tags.path.toUtf8().toStdString() != command.nativePath
-        || QString::fromStdString(command.nativePath) != tags.path
+    constexpr std::size_t maxArchiveBytes = 256 * 1024;
+    if (!native::isValidUtf8(tags.path) || !native::isValidUtf8(tags.codec)
+        || tags.path != command.nativePath
         || tags.size != command.witness.signature.size
         || tags.modified != command.witness.signature.mtimeSeconds
         || tags.duration < 0
         || (tags.sampleRate <= 0 && tags.channels <= 0)
         || tags.archiveSize < 0
         || tags.archive.size() > maxArchiveBytes
-        || tags.archiveSize > maxArchiveBytes
-        || tags.archive.isEmpty() != (tags.archiveSize == 0))
+        || tags.archiveSize > static_cast<std::int64_t>(maxArchiveBytes)
+        || tags.archive.empty() != (tags.archiveSize == 0))
         fail(CoreErrorCode::Rejected, "Invalid ad-hoc file tag capture");
 
-    Track track;
-    track.path = tags.path;
-    track.fileSize = tags.size;
-    track.fileMtime = tags.modified;
-    track.durationMs = tags.duration;
-    track.bitrateKbps = tags.bitrate;
-    track.sampleRateHz = tags.sampleRate;
-    track.channels = tags.channels;
-    track.bitDepth = tags.bitDepth;
-    track.codec = tags.codec;
-    track.fullMetadataBlob = tags.archive;
-    track.fullMetadataRawSize = tags.archiveSize;
-    const auto prepared = scanner::prepareFileObservation(track);
+    const auto prepared = scanner::prepareFileObservation(tags);
     if (!prepared) fail(CoreErrorCode::Rejected, "Invalid ad-hoc file observation");
 
     verifyAdHocDiskWitness(command.nativePath, command.witness, false);
@@ -2366,9 +2352,7 @@ CoreCommandOutcome admitAdHocLocalFile(const Database &db, const AdmitAdHocLocal
     commit = acceptBatch(db, *batch, cancelled);
     const auto fileRid = identityRow(db, ids.file);
     if (!fileRid) fail(CoreErrorCode::Storage, "Missing admitted ad-hoc file identity");
-    const ByteView archiveBytes(
-        reinterpret_cast<const std::uint8_t *>(tags.archive.constData()),
-        static_cast<std::size_t>(tags.archive.size()));
+    const ByteView archiveBytes(tags.archive.data(), tags.archive.size());
     write(db, R"(INSERT INTO ops_adhoc_file(
             file_rid,native_path,version,byte_size,mtime_seconds,mtime_nanoseconds,
             file_device,file_inode,ctime_seconds,ctime_nanoseconds,
@@ -2569,8 +2553,7 @@ std::optional<StoredChromaprintProof> verifyChromaprintEvidence(
 
 std::string normalizeComparisonText(std::string_view input)
 {
-    return QString::fromUtf8(input.data(), static_cast<qsizetype>(input.size()))
-        .simplified().toCaseFolded().toStdString();
+    return GenreTags::folded(input);
 }
 
 struct RecordingGuardMetadata {
@@ -4116,8 +4099,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         if (intent->intent <= 0 || (intent->action != ChangeRatingIntent::Action::Claim
             && intent->action != ChangeRatingIntent::Action::Cancel && intent->action != ChangeRatingIntent::Action::Apply)
             || (intent->action == ChangeRatingIntent::Action::Apply
-                ? intent->observedVersion.value_or(0) <= 0 || (!intent->observedBasis.isEmpty() && intent->observedBasis.size() != 32)
-                : intent->observedVersion.has_value() || !intent->observedBasis.isEmpty()))
+                ? intent->observedVersion.value_or(0) <= 0 || (!intent->observedBasis.empty() && intent->observedBasis.size() != 32)
+                : intent->observedVersion.has_value() || !intent->observedBasis.empty()))
             fail(CoreErrorCode::Rejected, "Invalid rating intent operation");
         CommandFingerprint hash;
         hash.add(intent->intent);
@@ -4128,7 +4111,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             hash.add(std::string_view(*intent->previousAttempt));
         }
         if (intent->observedVersion) hash.add(*intent->observedVersion);
-        if (!intent->observedBasis.isEmpty()) hash.add(intent->observedBasis);
+        if (!intent->observedBasis.empty()) hash.add(intent->observedBasis);
         body = hash.result(HashedAct::RatingIntent);
     } else if (split) {
         checkIdentity(command.id, "link");
@@ -4159,7 +4142,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = fingerprint(*observation->selection());
         if (observationEdit) {
             checkIdentity(command.id, "edit");
-            if (observation->selection()->subjectIdentity().recordKind != RecordKind::Recording)
+            if (observation->selection()->domainSubjectIdentity().recordKind != RecordKind::Recording)
                 fail(CoreErrorCode::Rejected, "Select an accepted Core recording");
             const auto installation = readInstallation(db);
             const EditAnnotation pending{installation.listener, {}, observationEdit->at, observationEdit->value};

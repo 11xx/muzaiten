@@ -1,9 +1,8 @@
 #pragma once
 
-#include <QString>
-
 #include <functional>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <sys/stat.h>
 
@@ -21,20 +20,19 @@ enum class Class {
 };
 
 Class classify(std::string_view path);
-Class classify(const QString &path);
 bool seekSensitive(Class value);
 std::string_view nameView(Class value);
-QString name(Class value);
+std::string name(Class value);
 
 // Test seams that production code never installs. Allows unit tests to
 // exercise anonymous st_dev resolution (Btrfs, overlayfs, ZFS, mountinfo,
 // and stacked block devices) without requiring kernel mounts.
 struct ProbeHooksForTesting {
-    QString sysfsRoot;
-    QString mountInfoPath;
-    std::function<bool(const QString &, struct stat *)> statFn;
-    std::function<bool(const QString &, unsigned long *)> fsTypeFn;
-    std::function<QString(const QString &)> btrfsUuidFn;
+    std::string sysfsRoot;
+    std::string mountInfoPath;
+    std::function<bool(const std::string &, struct stat *)> statFn;
+    std::function<bool(const std::string &, unsigned long *)> fsTypeFn;
+    std::function<std::string(const std::string &)> btrfsUuidFn;
 };
 
 void setProbeHooksForTesting(std::optional<ProbeHooksForTesting> hooks);

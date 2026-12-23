@@ -1,7 +1,7 @@
 #include "scanner/ArtworkCache.h"
 
 #include "native/EventLoop.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "extensions/ExtensionArtwork.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"

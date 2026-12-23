@@ -1,8 +1,8 @@
 #pragma once
 
-#include <QString>
-#include <QStringList>
-#include <QVector>
+#include <string>
+#include <string_view>
+#include <vector>
 
 enum class PathUse {
     Read,
@@ -11,9 +11,9 @@ enum class PathUse {
 
 struct LinkRoot {
     int id = 0;
-    QString name;
-    QString sourcePrefix;
-    QString targetPrefix;
+    std::string name;
+    std::string sourcePrefix;
+    std::string targetPrefix;
     int priority = 0;
     bool readable = true;
     bool writable = false;
@@ -21,10 +21,10 @@ struct LinkRoot {
 };
 
 struct PathResolution {
-    QString sourceUri;
-    QString preferredPath;
-    QStringList candidates;
-    QString failureReason;
+    std::string sourceUri;
+    std::string preferredPath;
+    std::vector<std::string> candidates;
+    std::string failureReason;
     bool exists = false;
     bool readable = false;
     bool writable = false;
@@ -32,15 +32,15 @@ struct PathResolution {
 
 class PathResolver final {
 public:
-    explicit PathResolver(QVector<LinkRoot> linkRoots = {});
+    explicit PathResolver(std::vector<LinkRoot> linkRoots = {});
 
-    void setLinkRoots(QVector<LinkRoot> linkRoots);
-    PathResolution resolveLocalPath(const QString &path, PathUse use) const;
-    PathResolution resolveMpdUri(const QString &uri, const QString &musicDirectory, PathUse use) const;
+    void setLinkRoots(std::vector<LinkRoot> linkRoots);
+    PathResolution resolveLocalPath(std::string_view path, PathUse use) const;
+    PathResolution resolveMpdUri(std::string_view uri, std::string_view musicDirectory, PathUse use) const;
 
 private:
-    PathResolution resolveSourcePath(const QString &sourceUri, const QString &sourcePath, PathUse use) const;
-    QStringList candidatesForSourcePath(const QString &sourcePath, PathUse use) const;
+    PathResolution resolveSourcePath(std::string_view sourceUri, std::string_view sourcePath, PathUse use) const;
+    std::vector<std::string> candidatesForSourcePath(std::string_view sourcePath, PathUse use) const;
 
-    QVector<LinkRoot> m_linkRoots;
+    std::vector<LinkRoot> m_linkRoots;
 };

@@ -7,6 +7,8 @@
 #include <QVariant>
 #include <QVariantList>
 
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -20,6 +22,10 @@ QVariant toSpyVariant(const T &value)
     using Decayed = std::decay_t<T>;
     if constexpr (std::is_same_v<Decayed, const char *> || std::is_same_v<Decayed, char *>) {
         return QVariant::fromValue(value != nullptr ? QString::fromUtf8(value) : QString{});
+    } else if constexpr (std::is_same_v<Decayed, std::string>) {
+        return QVariant::fromValue(QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size())));
+    } else if constexpr (std::is_same_v<Decayed, std::string_view>) {
+        return QVariant::fromValue(QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size())));
     } else {
         return QVariant::fromValue(value);
     }

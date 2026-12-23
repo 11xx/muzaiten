@@ -19,16 +19,16 @@ class WriteStores final {
 public:
     explicit WriteStores(LibraryWriter::Paths storePaths)
         : paths(std::move(storePaths)), library(QString::fromStdString(muzaiten::native::randomUuidV4())),
-          playlists(QString::fromStdString(muzaiten::native::randomUuidV4())), history(this->paths.history.path()) {}
+          playlists(QString::fromStdString(muzaiten::native::randomUuidV4())), history(QString::fromStdString(this->paths.history.path())) {}
     bool open(QString &error)
     {
         if (ready) return true;
-        if (!library.open(paths.library.path())) { error = library.lastError(); return false; }
+        if (!library.open(QString::fromStdString(paths.library.path()))) { error = library.lastError(); return false; }
         if (paths.selectedHistory) library.setRejectContentGroupPinWrites(true);
-        if (!paths.playlists.isEmpty() && !playlists.open(paths.playlists.path())) { error = playlists.lastError(); return false; }
+        if (!paths.playlists.isEmpty() && !playlists.open(QString::fromStdString(paths.playlists.path()))) { error = playlists.lastError(); return false; }
         if (!paths.history.isEmpty() && !history.isOpen()) { error = history.lastError(); return false; }
         if (paths.delivery.legacyBridge && !paths.history.isEmpty()) {
-            history.setBridgedDeliveriesPath(paths.delivery.file.path());
+            history.setBridgedDeliveriesPath(QString::fromStdString(paths.delivery.file.path()));
         }
         ready = true;
         return true;
@@ -58,7 +58,7 @@ public:
             }
             delivery = std::move(selected);
         }
-        const auto rootsLock = (writesLibrary && !paths.library.path().isEmpty())
+        const auto rootsLock = (writesLibrary && !paths.library.path().empty())
             ? StorePaths::lockLibraryRoots(StorePaths::absolute(paths.library.path()))
             : StorePaths::LibraryRootsLock{};
         const auto rollback = [&] {

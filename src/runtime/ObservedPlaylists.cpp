@@ -67,17 +67,17 @@ void schema(const Db &db, bool writable)
 }
 
 template<class F>
-auto accessStore(const QString &data, bool write, QString *error, F call,
+auto accessStore(const std::string &data, bool write, QString *error, F call,
                  decltype(call(std::declval<const Db &>())) fallback = {})
     -> decltype(call(std::declval<const Db &>()))
 {
     using Result = decltype(call(std::declval<const Db &>()));
     if (error) error->clear();
     const auto result = sql::storeResult([&]() -> Result {
-        require(data.startsWith(u'/'), "Missing playlist data directory");
+        require(!data.empty() && data.front() == '/', "Missing playlist data directory");
         const auto root = StorePaths::resolvedPath(data);
         const auto path = root / "observed-playlists.sqlite";
-        StorePaths::checkDatabase(QString::fromUtf8(path.c_str()), root, true);
+        StorePaths::checkDatabase(path.string(), root, true);
         if (!sql::privateFileExists(path)) {
             if (!write) return fallback;
             sql::createPrivateDirectories(root);

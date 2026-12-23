@@ -3,7 +3,7 @@
 #include "core/JsonQt.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "features/QualityRank.h"
 #include "features/SongIdentity.h"
@@ -3596,13 +3596,18 @@ Track makeDbTrack(const QTemporaryDir &dir, const QString &filename, const QStri
     if (!genres.isEmpty() || !mediaTags.isEmpty()) {
         MetadataBlob::FullMetadata meta;
         if (!genres.isEmpty()) {
-            meta.tags.insert(QStringLiteral("GENRE"), genres);
+            std::vector<std::string> gs;
+            for (const QString &g : genres) gs.push_back(g.toStdString());
+            meta.tags.emplace("GENRE", std::move(gs));
         }
         if (!mediaTags.isEmpty()) {
-            meta.tags.insert(QStringLiteral("MEDIA"), mediaTags);
+            std::vector<std::string> ms;
+            for (const QString &m : mediaTags) ms.push_back(m.toStdString());
+            meta.tags.emplace("MEDIA", std::move(ms));
         }
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
-        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataBlob = QByteArray(
+            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
         track.fullMetadataRawSize = encoded.rawSize;
     }
     return track;
@@ -3860,9 +3865,9 @@ QStringList mediaTagsFromFixtureDb(Database &db, const QString &path)
 {
     QStringList media;
     const MetadataBlob::FullMetadata metadata = db.fullMetadata(path);
-    for (auto it = metadata.tags.cbegin(); it != metadata.tags.cend(); ++it) {
-        if (it.key().compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
-            media.append(it.value());
+    for (const auto &[key, values] : metadata.tags) {
+        if (QString::fromStdString(key).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
+            for (const auto &v : values) media.append(QString::fromStdString(v));
         }
     }
     return media;
@@ -3936,7 +3941,7 @@ void RadioTest::radioCandidatesJoinsGenresAndFallback()
     QVERIFY(db.setUserTrackRating(rockPop.path, 80));
 
     const QVector<RadioCandidateRow> rockRows =
-        db.radioCandidates({GenreTags::folded(QStringLiteral("Rock"))});
+        db.radioCandidates({QString::fromStdString(GenreTags::folded("Rock"))});
     QCOMPARE(rockRows.size(), 1);
     QCOMPARE(rockRows.first().path, rockPop.path);
     QCOMPARE(rockRows.first().title, rockPop.title);
@@ -3946,11 +3951,11 @@ void RadioTest::radioCandidatesJoinsGenresAndFallback()
     QVERIFY(rockRows.first().hasUserRating);
     QCOMPARE(rockRows.first().effectiveRating0To100, 80);
     // The row carries the track's FULL folded genre set, not just the match.
-    QVERIFY(rockRows.first().genresFolded.contains(GenreTags::folded(QStringLiteral("Rock"))));
-    QVERIFY(rockRows.first().genresFolded.contains(GenreTags::folded(QStringLiteral("Pop"))));
+    QVERIFY(rockRows.first().genresFolded.contains(QString::fromStdString(GenreTags::folded("Rock"))));
+    QVERIFY(rockRows.first().genresFolded.contains(QString::fromStdString(GenreTags::folded("Pop"))));
 
     // A genre nobody has returns nothing.
-    QVERIFY(db.radioCandidates({GenreTags::folded(QStringLiteral("Techno"))}).isEmpty());
+    QVERIFY(db.radioCandidates({QString::fromStdString(GenreTags::folded("Techno"))}).isEmpty());
 
     // Fallback samples every scanned track regardless of genre.
     const QVector<RadioCandidateRow> fallback = db.radioFallbackCandidates();
@@ -3995,7 +4000,7 @@ void RadioTest::unplayableTracksAreNeverRadioCandidates()
     QStringList kept{good.path, lengthless.path};
     kept.sort();
 
-    QCOMPARE(paths(db.radioCandidates({GenreTags::folded(QStringLiteral("Rock"))})), kept);
+    QCOMPARE(paths(db.radioCandidates({QString::fromStdString(GenreTags::folded("Rock"))})), kept);
     QCOMPARE(paths(db.radioFallbackCandidates()), kept);
 
     // Neighbour augmentation resolves specific paths and must apply the same
@@ -4045,7 +4050,7 @@ void RadioTest::neighborCandidateRowsAugmentTagPoorPoolAndRespectFlags()
 
     const QHash<QString, QString> resolvedSongKeys = resolvedSongKeysFromFixture(db, features);
     QVector<TrackScorer::Candidate> pool;
-    for (const RadioCandidateRow &row : db.radioCandidates({GenreTags::folded(QStringLiteral("Rock"))})) {
+    for (const RadioCandidateRow &row : db.radioCandidates({QString::fromStdString(GenreTags::folded("Rock"))})) {
         pool.push_back(candidateFromFixtureRow(row, resolvedSongKeys));
     }
     QVERIFY(containsCandidatePath(pool, seed.path));
@@ -4107,15 +4112,15 @@ void RadioTest::featureStoreV3ScalarsFeedTempoEnergyScoring()
 
     TrackScorer::Candidate candidate = makeCandidate(candidateTrack.path,
                                                      FoldKey::fold(candidateTrack.artistName),
-                                                     {GenreTags::folded(QStringLiteral("Rock"))},
+                                                     {QString::fromStdString(GenreTags::folded("Rock"))},
                                                      2004);
     candidate.contentGroupId = groups.value(candidateTrack.path, -1);
     candidate.tempoBpm = scalars.value(candidate.contentGroupId).tempoBpm;
     candidate.energy = scalars.value(candidate.contentGroupId).energy;
 
     TrackScorer::SeedContext context;
-    context.genresFolded = {GenreTags::folded(QStringLiteral("Rock"))};
-    context.genreIdf.insert(GenreTags::folded(QStringLiteral("Rock")), 1.0);
+    context.genresFolded = {QString::fromStdString(GenreTags::folded("Rock"))};
+    context.genreIdf.insert(QString::fromStdString(GenreTags::folded("Rock")), 1.0);
     context.year = 2004;
     context.contextTempoBpm = scalars.value(groups.value(seed.path)).tempoBpm;
     context.contextEnergy = scalars.value(groups.value(seed.path)).energy;
@@ -4150,9 +4155,12 @@ void RadioTest::genreAliasesExpandCandidatesAndMergeCounts()
     int taggedTrackTotal = 0;
     const QHash<QString, int> rawCounts = db.genreTrackCounts(&taggedTrackTotal);
     const QHash<QString, QString> aliases = db.genreAliases();
+    std::unordered_map<std::string, std::string> aliasesStd;
+    for (auto it = aliases.cbegin(); it != aliases.cend(); ++it)
+        aliasesStd.emplace(it.key().toStdString(), it.value().toStdString());
     QHash<QString, int> canonicalCounts;
     for (auto it = rawCounts.cbegin(); it != rawCounts.cend(); ++it) {
-        canonicalCounts[GenreTags::canonical(it.key(), aliases)] += it.value();
+        canonicalCounts[QString::fromStdString(GenreTags::canonical(it.key().toStdString(), aliasesStd))] += it.value();
     }
     QCOMPARE(canonicalCounts.value(QStringLiteral("classical")), 2);
     QCOMPARE(taggedTrackTotal, 2);
@@ -4211,13 +4219,13 @@ void RadioTest::ignoredRadioGenresRoundTripAndSuppressCandidateJoins()
     QVERIFY2(db.upsertTrack(rock), qPrintable(db.lastError()));
     QVERIFY2(db.upsertTrack(metal), qPrintable(db.lastError()));
 
-    const QString rockFolded = GenreTags::folded(QStringLiteral("Rock"));
+    const QString rockFolded = QString::fromStdString(GenreTags::folded("Rock"));
     QCOMPARE(db.radioCandidates({rockFolded}).size(), 1);
 
     QVERIFY2(db.setRadioGenreIgnored(rockFolded, true), qPrintable(db.lastError()));
     QVERIFY(db.ignoredRadioGenres().contains(rockFolded));
     QVERIFY(db.radioCandidates({rockFolded}).isEmpty());
-    QCOMPARE(db.radioCandidates({GenreTags::folded(QStringLiteral("Metal"))}).size(), 1);
+    QCOMPARE(db.radioCandidates({QString::fromStdString(GenreTags::folded("Metal"))}).size(), 1);
 
     QVERIFY2(db.setRadioGenreIgnored(rockFolded, false), qPrintable(db.lastError()));
     QVERIFY(!db.ignoredRadioGenres().contains(rockFolded));
@@ -4241,16 +4249,19 @@ void RadioTest::ignoredRadioGenresCanonicalizeAliasesAndPreserveVisibility()
     QVERIFY2(db.setGenreAlias(QStringLiteral("Alt Rock"), QStringLiteral("Rock")), qPrintable(db.lastError()));
 
     const QHash<QString, QString> aliases = db.genreAliases();
-    const QString canonical = GenreTags::canonical(GenreTags::folded(QStringLiteral("Alt Rock")), aliases);
+    std::unordered_map<std::string, std::string> aliasesStd;
+    for (auto it = aliases.cbegin(); it != aliases.cend(); ++it)
+        aliasesStd.emplace(it.key().toStdString(), it.value().toStdString());
+    const QString canonical = QString::fromStdString(GenreTags::canonical(GenreTags::folded("Alt Rock"), aliasesStd));
     QCOMPARE(canonical, QStringLiteral("rock"));
     QVERIFY2(db.setRadioGenreIgnored(canonical, true), qPrintable(db.lastError()));
 
-    QVERIFY(db.radioCandidates({GenreTags::folded(QStringLiteral("Alt Rock"))}).isEmpty());
-    const QVector<RadioCandidateRow> metalRows = db.radioCandidates({GenreTags::folded(QStringLiteral("Metal"))});
+    QVERIFY(db.radioCandidates({QString::fromStdString(GenreTags::folded("Alt Rock"))}).isEmpty());
+    const QVector<RadioCandidateRow> metalRows = db.radioCandidates({QString::fromStdString(GenreTags::folded("Metal"))});
     QCOMPARE(metalRows.size(), 1);
     QCOMPARE(metalRows.first().path, mixed.path);
-    QVERIFY(metalRows.first().genresFolded.contains(GenreTags::folded(QStringLiteral("Alt Rock"))));
-    QVERIFY(metalRows.first().genresFolded.contains(GenreTags::folded(QStringLiteral("Metal"))));
+    QVERIFY(metalRows.first().genresFolded.contains(QString::fromStdString(GenreTags::folded("Alt Rock"))));
+    QVERIFY(metalRows.first().genresFolded.contains(QString::fromStdString(GenreTags::folded("Metal"))));
 
     QCOMPARE(db.genresForTrack(aliasOnly.path), QStringList{QStringLiteral("Alt Rock")});
 }
@@ -4276,9 +4287,9 @@ void RadioTest::genreTrackCountsAggregatesAcrossLibrary()
 
     int taggedTrackTotal = 0;
     const QHash<QString, int> counts = db.genreTrackCounts(&taggedTrackTotal);
-    QCOMPARE(counts.value(GenreTags::folded(QStringLiteral("Rock"))), 1);
-    QCOMPARE(counts.value(GenreTags::folded(QStringLiteral("Pop"))), 1);
-    QCOMPARE(counts.value(GenreTags::folded(QStringLiteral("Jazz"))), 1);
+    QCOMPARE(counts.value(QString::fromStdString(GenreTags::folded("Rock"))), 1);
+    QCOMPARE(counts.value(QString::fromStdString(GenreTags::folded("Pop"))), 1);
+    QCOMPARE(counts.value(QString::fromStdString(GenreTags::folded("Jazz"))), 1);
     QCOMPARE(taggedTrackTotal, 2);
 }
 
@@ -4306,7 +4317,7 @@ void RadioTest::artistSeedGenresAggregateFrequencyAliasesIgnoresAndCap()
         QVERIFY2(db.upsertTrack(track), qPrintable(db.lastError()));
     }
     QVERIFY2(db.setGenreAlias(QStringLiteral("Alt Rock"), QStringLiteral("Rock")), qPrintable(db.lastError()));
-    QVERIFY2(db.setRadioGenreIgnored(GenreTags::folded(QStringLiteral("Pop")), true), qPrintable(db.lastError()));
+    QVERIFY2(db.setRadioGenreIgnored(QString::fromStdString(GenreTags::folded("Pop")), true), qPrintable(db.lastError()));
 
     const QStringList seedGenres = ArtistRadio::aggregateSeedGenres(
         db.genreCountsForArtist(QStringLiteral("Artist Radio")), db.genreAliases(), db.ignoredRadioGenres());
@@ -4676,9 +4687,9 @@ void RadioTest::sampleArtistsForGenreReturnsDeterministicNames()
     QVERIFY2(db.upsertTrack(alpha), qPrintable(db.lastError()));
     QVERIFY2(db.upsertTrack(jazz), qPrintable(db.lastError()));
 
-    QCOMPARE(db.sampleArtistsForGenre(GenreTags::folded(QStringLiteral("Rock")), 3),
+    QCOMPARE(db.sampleArtistsForGenre(QString::fromStdString(GenreTags::folded("Rock")), 3),
              QStringList({QStringLiteral("Alpha Artist"), QStringLiteral("Beta Artist")}));
-    QCOMPARE(db.sampleArtistsForGenre(GenreTags::folded(QStringLiteral("Rock")), 1),
+    QCOMPARE(db.sampleArtistsForGenre(QString::fromStdString(GenreTags::folded("Rock")), 1),
              QStringList({QStringLiteral("Alpha Artist")}));
 }
 
@@ -4957,70 +4968,69 @@ void RadioTest::contentGroupResolverQueuesBestOrPinnedCopy()
 void RadioTest::genreTagsSplitPipeSeparators()
 {
     MetadataBlob::FullMetadata metadata;
-    metadata.tags.insert(QStringLiteral("GENRE"), {
-        QStringLiteral("Alternative|Other"),
-        QStringLiteral("Dream Pop | Shoegaze"),
-        QStringLiteral("Jazz/Fusion;Soul,Neo Soul"),
+    metadata.tags.emplace("GENRE", std::vector<std::string>{
+        "Alternative|Other",
+        "Dream Pop | Shoegaze",
+        "Jazz/Fusion;Soul,Neo Soul",
     });
 
     QCOMPARE(GenreTags::fromMetadata(metadata),
-             QStringList({QStringLiteral("Alternative"), QStringLiteral("Other"),
-                          QStringLiteral("Dream Pop"), QStringLiteral("Shoegaze"),
-                          QStringLiteral("Jazz"), QStringLiteral("Fusion"),
-                          QStringLiteral("Soul"), QStringLiteral("Neo Soul")}));
+             (std::vector<std::string>{"Alternative", "Other",
+                                       "Dream Pop", "Shoegaze",
+                                       "Jazz", "Fusion",
+                                       "Soul", "Neo Soul"}));
 }
 
 void RadioTest::genreCanonicalIdentityAndMapping()
 {
-    const QHash<QString, QString> aliases{
-        {QString::fromUtf8("clássica"), QStringLiteral("classical")},
+    const std::unordered_map<std::string, std::string> aliases{
+        {"clássica", "classical"},
     };
 
-    QCOMPARE(GenreTags::canonical(QStringLiteral("rock"), aliases), QStringLiteral("rock"));
-    QCOMPARE(GenreTags::canonical(QString::fromUtf8("clássica"), aliases), QStringLiteral("classical"));
+    QCOMPARE(GenreTags::canonical("rock", aliases), std::string("rock"));
+    QCOMPARE(GenreTags::canonical("clássica", aliases), std::string("classical"));
 }
 
 void RadioTest::genreCanonicalStoplistAfterMapping()
 {
-    const QHash<QString, QString> aliases{
-        {QStringLiteral("miscellaneous"), QStringLiteral("misc")},
+    const std::unordered_map<std::string, std::string> aliases{
+        {"miscellaneous", "misc"},
     };
 
-    const QString canonical = GenreTags::canonical(QStringLiteral("miscellaneous"), aliases);
-    QCOMPARE(canonical, QStringLiteral("misc"));
+    const std::string canonical = GenreTags::canonical("miscellaneous", aliases);
+    QCOMPARE(canonical, std::string("misc"));
     QVERIFY(GenreTags::isNonGenre(canonical));
 }
 
 void RadioTest::nonGenrePlaceholdersAreStoplisted()
 {
-    const QStringList placeholders = {
-        QStringLiteral("other"),      QStringLiteral("unknown"), QStringLiteral("misc"),
-        QStringLiteral("none"),       QStringLiteral("undefined"), QStringLiteral("no genre"),
-        QStringLiteral("unclassifiable"), QStringLiteral("various"), QStringLiteral("genre"),
+    const std::vector<std::string> placeholders = {
+        "other",      "unknown", "misc",
+        "none",       "undefined", "no genre",
+        "unclassifiable", "various", "genre",
     };
-    for (const QString &placeholder : placeholders) {
-        QVERIFY2(GenreTags::isNonGenre(placeholder), qPrintable(placeholder));
+    for (const std::string &placeholder : placeholders) {
+        QVERIFY2(GenreTags::isNonGenre(placeholder), placeholder.c_str());
     }
     // Case/whitespace variation is handled by folding upstream (see folded());
     // isNonGenre itself compares already-folded input.
-    QVERIFY(GenreTags::isNonGenre(GenreTags::folded(QStringLiteral("  Other  "))));
+    QVERIFY(GenreTags::isNonGenre(GenreTags::folded("  Other  ")));
 
-    QVERIFY(!GenreTags::isNonGenre(QStringLiteral("rock")));
-    QVERIFY(!GenreTags::isNonGenre(QStringLiteral("dream pop")));
-    QVERIFY(!GenreTags::isNonGenre(QStringLiteral("")));
+    QVERIFY(!GenreTags::isNonGenre("rock"));
+    QVERIFY(!GenreTags::isNonGenre("dream pop"));
+    QVERIFY(!GenreTags::isNonGenre(""));
 }
 
 void RadioTest::informativeFiltersStoplistedGenres()
 {
-    const QStringList mixed = {QStringLiteral("rock"), QStringLiteral("other"), QStringLiteral("shoegaze"),
-                               QStringLiteral("unknown")};
-    QCOMPARE(GenreTags::informative(mixed), QStringList({QStringLiteral("rock"), QStringLiteral("shoegaze")}));
+    const std::vector<std::string> mixed = {"rock", "other", "shoegaze", "unknown"};
+    QCOMPARE(GenreTags::informative(mixed), (std::vector<std::string>{"rock", "shoegaze"}));
 
     // Junk-only input filters down to nothing (the seed's whole genre list, in
     // the bug this fix addresses).
-    QVERIFY(GenreTags::informative({QStringLiteral("other")}).isEmpty());
+    QVERIFY(GenreTags::informative({"other"}).empty());
 
-    QVERIFY(GenreTags::informative({}).isEmpty());
+    QVERIFY(GenreTags::informative({}).empty());
 }
 
 void RadioTest::foldKeyArtistTokensHandlesMultiArtistFeaturedAndBands()

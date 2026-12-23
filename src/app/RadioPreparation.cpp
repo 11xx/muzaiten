@@ -92,15 +92,58 @@ int trackYear(const Track &track)
     return ok ? year : 0;
 }
 
+QString canonicalGenreQt(const QString &genre, const QHash<QString, QString> &aliases)
+{
+    std::unordered_map<std::string, std::string> stdAliases;
+    stdAliases.reserve(static_cast<std::size_t>(aliases.size()));
+    for (auto it = aliases.cbegin(); it != aliases.cend(); ++it) {
+        stdAliases.emplace(it.key().toStdString(), it.value().toStdString());
+    }
+    return QString::fromStdString(GenreTags::canonical(genre.toStdString(), stdAliases));
+}
+
+QStringList informativeGenresQt(const QStringList &genres)
+{
+    std::vector<std::string> stdGenres;
+    stdGenres.reserve(static_cast<std::size_t>(genres.size()));
+    for (const QString &g : genres) stdGenres.push_back(g.toStdString());
+    QStringList out;
+    for (const std::string &g : GenreTags::informative(stdGenres)) {
+        out.push_back(QString::fromStdString(g));
+    }
+    return out;
+}
+
+std::pair<QHash<QString, QString>, QSet<QString>> qtGenreSettings(const muzaiten::domain::GenreSettings &s)
+{
+    QHash<QString, QString> aliases;
+    aliases.reserve(static_cast<qsizetype>(s.aliases.size()));
+    for (const auto &[k, v] : s.aliases) {
+        aliases.insert(QString::fromStdString(k), QString::fromStdString(v));
+    }
+    QSet<QString> ignored;
+    ignored.reserve(static_cast<qsizetype>(s.ignored.size()));
+    for (const auto &g : s.ignored) {
+        ignored.insert(QString::fromStdString(g));
+    }
+    return {std::move(aliases), std::move(ignored)};
+}
+
 QStringList canonicalRadioGenres(const QStringList &foldedGenres, const QHash<QString, QString> &aliases,
                                  const QSet<QString> &ignored)
 {
     QStringList genres;
     QSet<QString> seen;
     genres.reserve(foldedGenres.size());
+    std::unordered_map<std::string, std::string> stdAliases;
+    stdAliases.reserve(static_cast<std::size_t>(aliases.size()));
+    for (auto it = aliases.cbegin(); it != aliases.cend(); ++it) {
+        stdAliases.emplace(it.key().toStdString(), it.value().toStdString());
+    }
     for (const QString &genre : foldedGenres) {
-        const QString canonical = GenreTags::canonical(genre, aliases);
-        if (canonical.isEmpty() || GenreTags::isNonGenre(canonical) || ignored.contains(canonical)
+        const std::string canonicalStd = GenreTags::canonical(genre.toStdString(), stdAliases);
+        const QString canonical = QString::fromStdString(canonicalStd);
+        if (canonical.isEmpty() || GenreTags::isNonGenre(canonicalStd) || ignored.contains(canonical)
             || seen.contains(canonical)) {
             continue;
         }
@@ -130,9 +173,9 @@ QStringList mediaTagsForPath(const Database &db, const QString &path)
 {
     QStringList media;
     const MetadataBlob::FullMetadata metadata = db.fullMetadata(path);
-    for (auto it = metadata.tags.cbegin(); it != metadata.tags.cend(); ++it) {
-        if (it.key().compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
-            media.append(it.value());
+    for (const auto &[k, vals] : metadata.tags) {
+        if (QString::fromStdString(k).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
+            for (const auto &v : vals) media.append(QString::fromStdString(v));
         }
     }
     return media;
@@ -588,7 +631,7 @@ QVector<RadioCandidateRow> RadioSources::localCandidateRows(int limit, const QSt
         if (!genres.isEmpty()) {
             QSet<QString> targets;
             for (const auto &genre : genres) {
-                const auto canonical = GenreTags::canonical(genre, aliases);
+                const auto canonical = canonicalGenreQt(genre, aliases);
                 if (!canonical.isEmpty() && !ignored.contains(canonical)) targets.insert(canonical);
             }
             if (targets.isEmpty()) return rows;
@@ -596,7 +639,7 @@ QVector<RadioCandidateRow> RadioSources::localCandidateRows(int limit, const QSt
             targetGenreIds.assign(table.size(), 0);
             bool anyMatch = false;
             for (std::size_t gid = 0; gid < table.size(); ++gid) {
-                const QString canonical = GenreTags::canonical(snap.qstring(table[gid]), aliases);
+                const QString canonical = canonicalGenreQt(snap.qstring(table[gid]), aliases);
                 if (targets.contains(canonical)) {
                     targetGenreIds[gid] = 1;
                     anyMatch = true;
@@ -654,13 +697,13 @@ QVector<RadioCandidateRow> RadioSources::localCandidateRows(int limit, const QSt
     }
     QSet<QString> targets;
     for (const auto &genre : genres) {
-        const auto canonical = GenreTags::canonical(genre, aliases);
+        const auto canonical = canonicalGenreQt(genre, aliases);
         if (!canonical.isEmpty() && !ignored.contains(canonical)) targets.insert(canonical);
     }
     if (!genres.isEmpty() && targets.isEmpty()) return rows;
     for (const auto &file : files) {
         if (genres.isEmpty() || std::ranges::any_of(file.foldedGenres, [&](const QString &genre) {
-            return targets.contains(GenreTags::canonical(genre, aliases));
+            return targets.contains(canonicalGenreQt(genre, aliases));
         })) rows.push_back(SelectedRadioLibrary::candidateRow(file));
     }
     if (limit > 0 && rows.size() > limit) {
@@ -682,7 +725,7 @@ QStringList RadioSources::foldedGenresForTrack(const QString &path, const QHash<
         return genresFolded;
     }
     for (const QString &genre : m_library->genresForTrack(path)) {
-        genresFolded.push_back(GenreTags::folded(genre));
+        genresFolded.push_back(QString::fromStdString(GenreTags::folded(genre.toStdString())));
     }
     return canonicalRadioGenres(genresFolded, genreAliases, ignoredRadioGenres);
 }
@@ -1160,8 +1203,8 @@ QHash<QString, double> RadioSources::genreIdf(const QHash<QString, QString> &gen
     }
     QHash<QString, int> canonicalDf;
     for (auto it = genreDf.cbegin(); it != genreDf.cend(); ++it) {
-        const QString canonical = GenreTags::canonical(it.key(), genreAliases);
-        if (canonical.isEmpty() || GenreTags::isNonGenre(canonical) || ignoredRadioGenres.contains(canonical)) {
+        const QString canonical = canonicalGenreQt(it.key(), genreAliases);
+        if (canonical.isEmpty() || GenreTags::isNonGenre(canonical.toStdString()) || ignoredRadioGenres.contains(canonical)) {
             continue;
         }
         canonicalDf[canonical] += it.value();
@@ -1441,7 +1484,7 @@ RadioWorkerStores::RadioWorkerStores(const RadioStorePaths &paths)
 {
     const QString connectionId = QString::fromStdString(muzaiten::native::randomUuidV4());
     m_library = std::make_unique<Database>(QStringLiteral("radio-preparation-%1").arg(connectionId));
-    if (!m_library->openReadOnly(paths.library.path())) {
+    if (!m_library->openReadOnly(QString::fromStdString(paths.library.path()))) {
         m_error = m_library->lastError();
         return;
     }
@@ -1461,7 +1504,7 @@ RadioWorkerStores::RadioWorkerStores(const RadioStorePaths &paths)
         return;
     }
     if (paths.history.isEmpty()) return;
-    m_history = std::make_unique<ListenHistoryStore>(paths.history.path(), ListenHistoryStore::Access::ReadOnly);
+    m_history = std::make_unique<ListenHistoryStore>(QString::fromStdString(paths.history.path()), ListenHistoryStore::Access::ReadOnly);
     if (!m_history->isOpen()) {
         m_error = m_history->lastError();
     }
@@ -1510,14 +1553,14 @@ SeededRadioInputs prepareSeededRadio(const RadioSources &sources, const QStringL
 
     const auto settings = sources.genreSettings();
     if (!settings) return {};
-    const auto &[genreAliases, ignoredRadioGenres] = *settings;
+    const auto [genreAliases, ignoredRadioGenres] = qtGenreSettings(*settings);
     const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
     QStringList informativeGenres;
     QSet<QString> seenGenres;
     inputs.anchors.reserve(seedTracks.size());
     for (const Track &seed : seedTracks) {
         const QStringList seedGenresFolded = sources.foldedGenresForTrack(seed.path, genreAliases, ignoredRadioGenres);
-        for (const QString &genre : GenreTags::informative(seedGenresFolded)) {
+        for (const QString &genre : informativeGenresQt(seedGenresFolded)) {
             if (!seenGenres.contains(genre)) {
                 seenGenres.insert(genre);
                 informativeGenres.push_back(genre);
@@ -1546,7 +1589,7 @@ PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequ
 
     const auto settings = sources.genreSettings();
     if (!settings) return {};
-    const auto &[genreAliases, ignoredRadioGenres] = *settings;
+    const auto [genreAliases, ignoredRadioGenres] = qtGenreSettings(*settings);
     const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
     QVector<TrackScorer::Candidate> pool = sources.fallbackPool(5000, genreAliases, ignoredRadioGenres, resolvedSongKeys);
     QHash<QString, TrackScorer::Affinity> affinities = sources.affinities(resolvedSongKeys);
@@ -1705,7 +1748,7 @@ ArtistRadioPrepared prepareArtistRadioCore(
     ArtistRadioPrepared prepared;
     const QStringList seedGenresFolded = ArtistRadio::aggregateSeedGenres(
         sources.genreCountsForArtist(artistName), genreAliases, ignoredRadioGenres);
-    const QStringList informativeGenres = GenreTags::informative(seedGenresFolded);
+    const QStringList informativeGenres = informativeGenresQt(seedGenresFolded);
 
     prepared.genreIdf = sources.genreIdf(genreAliases, ignoredRadioGenres);
     prepared.affinities = sources.affinities(resolvedSongKeys);
@@ -1750,7 +1793,7 @@ ArtistRadioInputs prepareArtistRadio(const RadioSources &sources, const QString 
     }
     const auto settings = sources.genreSettings();
     if (!settings) return {};
-    const auto &[genreAliases, ignoredRadioGenres] = *settings;
+    const auto [genreAliases, ignoredRadioGenres] = qtGenreSettings(*settings);
     const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
 
     ArtistRadioPrepared prepared = prepareArtistRadioCore(
@@ -1778,14 +1821,14 @@ ShuffleRadioInputs prepareShuffleRadio(const RadioSources &sources, const QStrin
     }
     const auto settings = sources.genreSettings();
     if (!settings) return {};
-    const auto &[genreAliases, ignoredRadioGenres] = *settings;
+    const auto [genreAliases, ignoredRadioGenres] = qtGenreSettings(*settings);
     const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
     inputs.seed = currentPath.isEmpty() ? Track{} : sources.trackForPath(currentPath);
     const Track &seed = inputs.seed;
     const QStringList seedGenresFolded = seed.path.isEmpty()
         ? QStringList{}
         : sources.foldedGenresForTrack(seed.path, genreAliases, ignoredRadioGenres);
-    inputs.pool = sources.candidatePool(GenreTags::informative(seedGenresFolded), genreAliases, ignoredRadioGenres,
+    inputs.pool = sources.candidatePool(informativeGenresQt(seedGenresFolded), genreAliases, ignoredRadioGenres,
                                         resolvedSongKeys, seed.path.isEmpty() ? QStringList{} : QStringList{seed.path});
     if (!seed.path.isEmpty() && (!seed.localFile || !sources.trackFlag(seed, Database::TrackFlag::NeverRadio))) {
         TrackScorer::Candidate currentCandidate = sources.seedCandidate(seed, seedGenresFolded, resolvedSongKeys);
@@ -1824,7 +1867,7 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
     const qint64 nowSecs = request.nowSecs;
     const auto settings = sources.genreSettings();
     if (!settings) return {};
-    const auto &[genreAliases, ignoredRadioGenres] = *settings;
+    const auto [genreAliases, ignoredRadioGenres] = qtGenreSettings(*settings);
     const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
     std::shared_ptr<RadioSession> session;
 
@@ -1881,7 +1924,7 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
         anchors.reserve(seedTracks.size());
         for (const Track &seed : seedTracks) {
             const QStringList seedGenresFolded = sources.foldedGenresForTrack(seed.path, genreAliases, ignoredRadioGenres);
-            for (const QString &genre : GenreTags::informative(seedGenresFolded)) {
+            for (const QString &genre : informativeGenresQt(seedGenresFolded)) {
                 if (!seenGenres.contains(genre)) {
                     seenGenres.insert(genre);
                     informativeGenres.push_back(genre);

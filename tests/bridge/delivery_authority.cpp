@@ -54,10 +54,10 @@ private slots:
         QVERIFY(QDir::isAbsolutePath(fixture));
         QVERIFY(QFileInfo(fixture).isDir());
         if (qEnvironmentVariableIsEmpty("MUZAITEN_STATE_ROOT")) {
-            const auto fixtureRoot = StorePaths::resolvedPath(fixture);
+            const auto fixtureRoot = StorePaths::resolvedPath(fixture.toStdString());
             const auto strictlyUnderFixture = [&fixtureRoot](const QString &path) {
                 if (path.isEmpty() || !QDir::isAbsolutePath(path)) return false;
-                const auto resolved = StorePaths::resolvedPath(path);
+                const auto resolved = StorePaths::resolvedPath(path.toStdString());
                 return StorePaths::within(resolved, fixtureRoot) && resolved != fixtureRoot;
             };
             for (const char *overrideVar : {"MUZAITEN_DEV_STATE", "MUZAITEN_DATA_DIR", "MUZAITEN_STATE_DIR",
@@ -70,11 +70,11 @@ private slots:
             }
             const auto resolved = AppPaths::resolveProfile();
             const auto ordinary = AppPaths::ordinaryProfile();
-            QVERIFY(resolved.root.isEmpty());
-            QVERIFY(ordinary.root.isEmpty());
+            QVERIFY(resolved.root.empty());
+            QVERIFY(ordinary.root.empty());
             for (const auto &path : {resolved.data, resolved.state, resolved.config, resolved.cache,
                                      ordinary.data, ordinary.state, ordinary.config, ordinary.cache}) {
-                QVERIFY2(strictlyUnderFixture(path), qPrintable(path));
+                QVERIFY2(strictlyUnderFixture(QString::fromStdString(path)), path.c_str());
             }
         } else {
             QCOMPARE(fixture, qEnvironmentVariable("MUZAITEN_STATE_ROOT"));
@@ -131,7 +131,7 @@ private slots:
         RuntimeFixture runtime;
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         auto &core = runtime.core();
-        QVERIFY(!core.stores().profile().root.isEmpty());
+        QVERIFY(!core.stores().profile().root.empty());
         QVERIFY(core.stores().legacyBridge());
         QVERIFY(&core.scrobbleSecrets() != &core.extensionHost()->nativeSecrets());
         QCOMPARE(credential(core), Result::Locked);
@@ -178,7 +178,7 @@ private slots:
         RuntimeFixture runtime;
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         auto &core = runtime.core();
-        QVERIFY(core.stores().profile().root.isEmpty());
+        QVERIFY(core.stores().profile().root.empty());
         QVERIFY(core.stores().legacyBridge());
         QCOMPARE(&core.scrobbleSecrets(), &core.extensionHost()->nativeSecrets());
 

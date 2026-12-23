@@ -2,7 +2,7 @@
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
 #include "db/Schema.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "search/IndexCache.h"
 #include "search/SearchRecord.h"
 #include "FingerprintCursorFixture.h"
@@ -741,9 +741,9 @@ void SchemaTest::linkRootRoundTrips()
     QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
 
     LinkRoot root;
-    root.name = QStringLiteral("Writable mirror");
-    root.sourcePrefix = QStringLiteral("/gak/music");
-    root.targetPrefix = QStringLiteral("/gak/turak/music");
+    root.name = "Writable mirror";
+    root.sourcePrefix = "/gak/music";
+    root.targetPrefix = "/gak/turak/music";
     root.priority = 100;
     root.readable = true;
     root.writable = true;
@@ -751,9 +751,9 @@ void SchemaTest::linkRootRoundTrips()
 
     const QVector<LinkRoot> roots = database.linkRoots();
     QCOMPARE(roots.size(), 1);
-    QCOMPARE(roots.first().name, QStringLiteral("Writable mirror"));
-    QCOMPARE(roots.first().sourcePrefix, QStringLiteral("/gak/music"));
-    QCOMPARE(roots.first().targetPrefix, QStringLiteral("/gak/turak/music"));
+    QCOMPARE(QString::fromStdString(roots.first().name), QStringLiteral("Writable mirror"));
+    QCOMPARE(QString::fromStdString(roots.first().sourcePrefix), QStringLiteral("/gak/music"));
+    QCOMPARE(QString::fromStdString(roots.first().targetPrefix), QStringLiteral("/gak/turak/music"));
     QCOMPARE(roots.first().priority, 100);
     QVERIFY(roots.first().readable);
     QVERIFY(roots.first().writable);
@@ -861,14 +861,14 @@ void SchemaTest::mpdTracksRoundTrip()
     QVERIFY2(sourceId > 0, qPrintable(database.lastError()));
 
     MpdTrack track;
-    track.uri = QStringLiteral("Artist/Album/01.flac");
-    track.title = QStringLiteral("Track");
-    track.artistName = QStringLiteral("Artist");
-    track.albumArtistName = QStringLiteral("Album Artist");
-    track.albumTitle = QStringLiteral("Album");
+    track.uri = "Artist/Album/01.flac";
+    track.title = "Track";
+    track.artistName = "Artist";
+    track.albumArtistName = "Album Artist";
+    track.albumTitle = "Album";
     track.trackNumber = 1;
     track.durationMs = 123000;
-    track.musicBrainz.recordingId = QStringLiteral("recording-id");
+    track.musicBrainz.recordingId = "recording-id";
     QVERIFY2(database.upsertMpdTrack(sourceId, track), qPrintable(database.lastError()));
     QCOMPARE(database.mpdTrackCount(sourceId), 1);
     QCOMPARE(database.mpdSourceId(), sourceId);
@@ -889,7 +889,7 @@ void SchemaTest::mpdTracksRoundTrip()
     QCOMPARE(tracks.first().title, QStringLiteral("Track"));
     QCOMPARE(tracks.first().durationMs, 123000);
 
-    track.title = QStringLiteral("Updated Track");
+    track.title = "Updated Track";
     QVERIFY2(database.upsertMpdTrack(sourceId, track), qPrintable(database.lastError()));
     QCOMPARE(database.mpdTrackCount(sourceId), 1);
     QVERIFY2(database.clearMpdTracksForSource(sourceId), qPrintable(database.lastError()));
@@ -1144,8 +1144,8 @@ void SchemaTest::searchRevisionSnapshotsAndRollback()
     QVERIFY(writer.upsertTrack(track));
     const auto source = writer.upsertMediaSource(QStringLiteral("mpd"), QStringLiteral("fixture"), {}, {});
     MpdTrack mpd;
-    mpd.uri = QStringLiteral("remote.flac");
-    mpd.title = QStringLiteral("Remote original");
+    mpd.uri = "remote.flac";
+    mpd.title = "Remote original";
     QVERIFY(writer.upsertMpdTrack(source, mpd));
     QVERIFY(reader.open(path));
     QVERIFY(reader.beginTransaction());
@@ -1157,7 +1157,7 @@ void SchemaTest::searchRevisionSnapshotsAndRollback()
     QVERIFY(Search::IndexCache::currentSignature(writer) == original);
     QVERIFY(writer.beginTransaction());
     QVERIFY(writer.upsertTrack(track));
-    mpd.title = QStringLiteral("Remote changed");
+    mpd.title = "Remote changed";
     QVERIFY(writer.upsertMpdTrack(source, mpd));
     QVERIFY(writer.commitTransaction());
     QVERIFY(Search::IndexCache::currentSignature(reader) == original);
@@ -1252,13 +1252,14 @@ void SchemaTest::trackGenresPopulatedOnUpsert()
     Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
     {
         MetadataBlob::FullMetadata meta;
-        meta.tags.insert(QStringLiteral("GENRE"), {
-            QStringLiteral("Dream Pop; Shoegaze"),
-            QStringLiteral("dream pop"),
-            QStringLiteral("Rock/Post-Rock"),
+        meta.tags.emplace("GENRE", std::vector<std::string>{
+            "Dream Pop; Shoegaze",
+            "dream pop",
+            "Rock/Post-Rock",
         });
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
-        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataBlob = QByteArray(
+            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
         track.fullMetadataRawSize = encoded.rawSize;
     }
     QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
@@ -1276,9 +1277,10 @@ void SchemaTest::trackGenresPopulatedOnUpsert()
     // merge with, the previous genre set (delete-then-insert).
     {
         MetadataBlob::FullMetadata meta;
-        meta.tags.insert(QStringLiteral("GENRE"), {QStringLiteral("Ambient")});
+        meta.tags.emplace("GENRE", std::vector<std::string>{"Ambient"});
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
-        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataBlob = QByteArray(
+            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
         track.fullMetadataRawSize = encoded.rawSize;
     }
     QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
@@ -1296,9 +1298,10 @@ void SchemaTest::trackGenresBackfillOnceFromBlobs()
     Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
     {
         MetadataBlob::FullMetadata meta;
-        meta.tags.insert(QStringLiteral("GENRE"), {QStringLiteral("Ambient")});
+        meta.tags.emplace("GENRE", std::vector<std::string>{"Ambient"});
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
-        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataBlob = QByteArray(
+            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
         track.fullMetadataRawSize = encoded.rawSize;
     }
 
@@ -1351,9 +1354,10 @@ void SchemaTest::trackGenresCascadeOnTrackDelete()
     Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
     {
         MetadataBlob::FullMetadata meta;
-        meta.tags.insert(QStringLiteral("GENRE"), {QStringLiteral("Ambient")});
+        meta.tags.emplace("GENRE", std::vector<std::string>{"Ambient"});
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
-        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataBlob = QByteArray(
+            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
         track.fullMetadataRawSize = encoded.rawSize;
     }
     QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
@@ -1407,30 +1411,33 @@ void SchemaTest::genreAliasesRoundTripAndMigrationIsIdempotent()
 void SchemaTest::genreTagsSplitsAndFolds()
 {
     MetadataBlob::FullMetadata meta;
-    meta.tags.insert(QStringLiteral("GENRE"), {
-        QStringLiteral("Dream Pop; Shoegaze"),
-        QStringLiteral("dream pop"),
-        QStringLiteral("Rock/Post-Rock,Ambient"),
-        QStringLiteral("Noise") + QChar(u'\0') + QStringLiteral("Drone"),
-        QStringLiteral("   "),
+    meta.tags.emplace("GENRE", std::vector<std::string>{
+        "Dream Pop; Shoegaze",
+        "dream pop",
+        "Rock/Post-Rock,Ambient",
+        std::string("Noise\0Drone", 11),
+        "   ",
     });
 
-    const QStringList genres = GenreTags::fromMetadata(meta);
+    const std::vector<std::string> genres = GenreTags::fromMetadata(meta);
     // 7 unique genres: the lowercase "dream pop" duplicate and the
     // all-whitespace value are both dropped.
-    QCOMPARE(genres.size(), 7);
-    QVERIFY(genres.contains(QStringLiteral("Dream Pop")));
-    QVERIFY(genres.contains(QStringLiteral("Shoegaze")));
-    QVERIFY(genres.contains(QStringLiteral("Rock")));
-    QVERIFY(genres.contains(QStringLiteral("Post-Rock")));
-    QVERIFY(genres.contains(QStringLiteral("Ambient")));
-    QVERIFY(genres.contains(QStringLiteral("Noise")));
-    QVERIFY(genres.contains(QStringLiteral("Drone")));
+    QCOMPARE(genres.size(), std::size_t{7});
+    auto has = [&](const char *name) {
+        return std::find(genres.begin(), genres.end(), name) != genres.end();
+    };
+    QVERIFY(has("Dream Pop"));
+    QVERIFY(has("Shoegaze"));
+    QVERIFY(has("Rock"));
+    QVERIFY(has("Post-Rock"));
+    QVERIFY(has("Ambient"));
+    QVERIFY(has("Noise"));
+    QVERIFY(has("Drone"));
 
-    QCOMPARE(GenreTags::folded(QStringLiteral("  Dream   Pop ")), QStringLiteral("dream pop"));
-    QVERIFY(GenreTags::folded(QStringLiteral("   ")).isEmpty());
+    QCOMPARE(QString::fromStdString(GenreTags::folded("  Dream   Pop ")), QStringLiteral("dream pop"));
+    QVERIFY(GenreTags::folded("   ").empty());
 
-    QVERIFY(GenreTags::fromMetadata(MetadataBlob::FullMetadata{}).isEmpty());
+    QVERIFY(GenreTags::fromMetadata(MetadataBlob::FullMetadata{}).empty());
 }
 
 void SchemaTest::contentGroupPinsRoundTrip()

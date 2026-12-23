@@ -3,12 +3,19 @@
 #include "core/FileRatingObservation.h"
 #include "core/GenreTags.h"
 #include "native/Json.h"
+#include "native/Utf8.h"
 
 #include <zstd.h>
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstdlib>
+#include <initializer_list>
 #include <limits>
 #include <memory>
+#include <string>
+#include <string_view>
 
 namespace {
 
@@ -23,17 +30,66 @@ constexpr auto kChannelsKey = "channels";
 constexpr auto kBitDepthKey = "bitDepth";
 constexpr auto kCodecKey = "codec";
 
-QByteArray toJson(const MetadataBlob::FullMetadata &metadata)
+bool equalsAsciiCaseInsensitive(std::string_view a, std::string_view b) noexcept
+{
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool parseStrictInt(std::string_view sv, int &out) noexcept
+{
+    sv = muzaiten::native::trim(sv);
+    if (sv.empty()) {
+        return false;
+    }
+    int parsed = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+bool parseStrictDouble(std::string_view sv, double &out)
+{
+    sv = muzaiten::native::trim(sv);
+    if (sv.empty()) {
+        return false;
+    }
+    std::string copy(sv);
+    char *end = nullptr;
+    errno = 0;
+    const double parsed = std::strtod(copy.c_str(), &end);
+    if (errno != 0 || end != copy.c_str() + copy.size() || !std::isfinite(parsed)) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+std::string toJson(const MetadataBlob::FullMetadata &metadata)
 {
     using muzaiten::native::Json;
 
     Json tags = Json::object();
-    for (auto it = metadata.tags.constBegin(); it != metadata.tags.constEnd(); ++it) {
+    for (const auto &[key, list] : metadata.tags) {
         Json values = Json::array();
-        for (const QString &value : it.value()) {
-            values.push_back(value.toStdString());
+        for (const std::string &value : list) {
+            values.push_back(value);
         }
-        tags[it.key().toStdString()] = std::move(values);
+        tags[key] = std::move(values);
     }
 
     Json tech = Json::object();
@@ -41,7 +97,7 @@ QByteArray toJson(const MetadataBlob::FullMetadata &metadata)
     tech[kSampleRateKey] = metadata.sampleRateHz;
     tech[kChannelsKey] = metadata.channels;
     tech[kBitDepthKey] = metadata.bitDepth;
-    tech[kCodecKey] = metadata.codec.toStdString();
+    tech[kCodecKey] = metadata.codec;
 
     Json root = Json::object();
     root[kTagsKey] = std::move(tags);
@@ -49,11 +105,10 @@ QByteArray toJson(const MetadataBlob::FullMetadata &metadata)
     if (metadata.rawRatingFields)
         root[kRawRatingsKey] = true;
     if (metadata.ratingStream) {
-        root["ratingStream"] = static_cast<int64_t>(*metadata.ratingStream);
+        root["ratingStream"] = static_cast<std::int64_t>(*metadata.ratingStream);
         root["ratingWholeStreamFile"] = metadata.ratingWholeStreamFile;
     }
-    const std::string dumped = muzaiten::native::dumpJson(root);
-    return QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size()));
+    return muzaiten::native::dumpJson(root);
 }
 
 MetadataBlob::FullMetadata fromJson(const muzaiten::native::Json &root)
@@ -65,18 +120,18 @@ MetadataBlob::FullMetadata fromJson(const muzaiten::native::Json &root)
 
     if (const auto *tags = muzaiten::native::getObject(root, kTagsKey)) {
         for (auto it = tags->begin(); it != tags->end(); ++it) {
-            QStringList values;
+            std::vector<std::string> values;
             if (it.value().is_array()) {
-                values.reserve(static_cast<qsizetype>(it.value().size()));
+                values.reserve(it.value().size());
                 for (const auto &value : it.value()) {
                     if (value.is_string()) {
-                        values.append(QString::fromStdString(value.get<std::string>()));
+                        values.push_back(value.get<std::string>());
                     } else {
-                        values.append(QString{});
+                        values.emplace_back();
                     }
                 }
             }
-            metadata.tags.insert(QString::fromStdString(it.key()), std::move(values));
+            metadata.tags.emplace(it.key(), std::move(values));
         }
     }
 
@@ -85,12 +140,12 @@ MetadataBlob::FullMetadata fromJson(const muzaiten::native::Json &root)
         metadata.sampleRateHz = static_cast<int>(muzaiten::native::getInt64(*tech, kSampleRateKey, 0));
         metadata.channels = static_cast<int>(muzaiten::native::getInt64(*tech, kChannelsKey, 0));
         metadata.bitDepth = static_cast<int>(muzaiten::native::getInt64(*tech, kBitDepthKey, 0));
-        metadata.codec = QString::fromStdString(muzaiten::native::getString(*tech, kCodecKey));
+        metadata.codec = muzaiten::native::getString(*tech, kCodecKey);
     }
     metadata.rawRatingFields = muzaiten::native::getBool(root, kRawRatingsKey, false);
-    const int64_t stream = muzaiten::native::getInt64(root, "ratingStream", -1);
-    if (stream >= 0 && stream <= static_cast<int64_t>(std::numeric_limits<quint32>::max())) {
-        metadata.ratingStream = static_cast<quint32>(stream);
+    const std::int64_t stream = muzaiten::native::getInt64(root, "ratingStream", -1);
+    if (stream >= 0 && stream <= static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
+        metadata.ratingStream = static_cast<std::uint32_t>(stream);
         metadata.ratingWholeStreamFile = muzaiten::native::getBool(root, "ratingWholeStreamFile", false);
     }
     return metadata;
@@ -102,8 +157,8 @@ namespace MetadataBlob {
 
 bool isEmpty(const FullMetadata &metadata)
 {
-    return metadata.tags.isEmpty() && metadata.bitrateKbps == 0 && metadata.sampleRateHz == 0
-        && metadata.channels == 0 && metadata.bitDepth == 0 && metadata.codec.isEmpty();
+    return metadata.tags.empty() && metadata.bitrateKbps == 0 && metadata.sampleRateHz == 0
+        && metadata.channels == 0 && metadata.bitDepth == 0 && metadata.codec.empty();
 }
 
 namespace {
@@ -122,39 +177,39 @@ ZSTD_DCtx *threadDCtx()
 
 Encoded encode(const FullMetadata &metadata)
 {
-    const QByteArray json = toJson(metadata);
+    const std::string json = toJson(metadata);
 
     Encoded encoded;
-    encoded.rawSize = json.size();
+    encoded.rawSize = static_cast<std::int64_t>(json.size());
 
-    const size_t bound = ZSTD_compressBound(static_cast<size_t>(json.size()));
+    const size_t bound = ZSTD_compressBound(json.size());
     if (bound == 0 || bound > static_cast<size_t>(std::numeric_limits<int>::max())) {
         return {};
     }
-    QByteArray compressed(static_cast<int>(bound), Qt::Uninitialized);
+    std::vector<std::uint8_t> compressed(bound);
     ZSTD_CCtx *cctx = threadCCtx();
     const size_t written = cctx
-        ? ZSTD_compressCCtx(cctx, compressed.data(), bound, json.constData(),
-                            static_cast<size_t>(json.size()), kCompressionLevel)
-        : ZSTD_compress(compressed.data(), bound, json.constData(),
-                        static_cast<size_t>(json.size()), kCompressionLevel);
+        ? ZSTD_compressCCtx(cctx, compressed.data(), bound, json.data(),
+                            json.size(), kCompressionLevel)
+        : ZSTD_compress(compressed.data(), bound, json.data(),
+                        json.size(), kCompressionLevel);
     if (ZSTD_isError(written)) {
         return {};
     }
-    compressed.resize(static_cast<int>(written));
-    encoded.data = compressed;
+    compressed.resize(written);
+    encoded.data = std::move(compressed);
     return encoded;
 }
 
 namespace {
 
-std::expected<QByteArray, DecodeError> decompress(const QByteArray &blob, qint64 rawSize,
-                                                 qint64 maxDecodedBytes)
+std::expected<std::string, DecodeError> decompress(std::span<const std::uint8_t> blob, std::int64_t rawSize,
+                                                   std::int64_t maxDecodedBytes)
 {
-    if (blob.isEmpty())
+    if (blob.empty())
         return std::unexpected(DecodeError::InvalidArchive);
 
-    unsigned long long contentSize = ZSTD_getFrameContentSize(blob.constData(), static_cast<size_t>(blob.size()));
+    unsigned long long contentSize = ZSTD_getFrameContentSize(blob.data(), blob.size());
     if (contentSize == ZSTD_CONTENTSIZE_ERROR)
         return std::unexpected(DecodeError::InvalidArchive);
     if (contentSize == ZSTD_CONTENTSIZE_UNKNOWN) {
@@ -166,56 +221,47 @@ std::expected<QByteArray, DecodeError> decompress(const QByteArray &blob, qint64
         || contentSize > static_cast<unsigned long long>(std::numeric_limits<int>::max()))
         return std::unexpected(DecodeError::TooLarge);
 
-    // Use a single value for both the allocation and the decompress capacity so
-    // the two can never disagree (the source of the truncation/overflow risk).
-    const int dstSize = static_cast<int>(contentSize);
-    QByteArray json(dstSize, Qt::Uninitialized);
+    const std::size_t dstSize = static_cast<std::size_t>(contentSize);
+    std::string json(dstSize, '\0');
     ZSTD_DCtx *dctx = threadDCtx();
     const size_t written = dctx
-        ? ZSTD_decompressDCtx(dctx, json.data(), static_cast<size_t>(dstSize),
-                              blob.constData(), static_cast<size_t>(blob.size()))
-        : ZSTD_decompress(json.data(), static_cast<size_t>(dstSize),
-                          blob.constData(), static_cast<size_t>(blob.size()));
+        ? ZSTD_decompressDCtx(dctx, json.data(), dstSize, blob.data(), blob.size())
+        : ZSTD_decompress(json.data(), dstSize, blob.data(), blob.size());
     if (ZSTD_isError(written))
         return std::unexpected(DecodeError::InvalidArchive);
-    json.resize(static_cast<int>(written));
+    json.resize(written);
     return json;
 }
 
 } // namespace
 
-FullMetadata decode(const QByteArray &blob, qint64 rawSize)
+FullMetadata decode(std::span<const std::uint8_t> blob, std::int64_t rawSize)
 {
-    constexpr qint64 maxDecodedBytes = 64 * 1024 * 1024;
+    constexpr std::int64_t maxDecodedBytes = 64 * 1024 * 1024;
     const auto json = decompress(blob, rawSize, maxDecodedBytes);
     if (!json) {
         return FullMetadata{};
     }
-    const auto parsed = muzaiten::native::parseJson(
-        std::string_view(json->constData(), static_cast<size_t>(json->size())),
-        static_cast<size_t>(maxDecodedBytes));
+    const auto parsed = muzaiten::native::parseJson(*json, static_cast<size_t>(maxDecodedBytes));
     return (parsed && parsed->is_object()) ? fromJson(*parsed) : FullMetadata{};
 }
 
-std::expected<FullMetadata, DecodeError> decodeChecked(const QByteArray &blob, qint64 rawSize,
-                                                      qint64 maxDecodedBytes)
+std::expected<FullMetadata, DecodeError> decodeChecked(std::span<const std::uint8_t> blob, std::int64_t rawSize,
+                                                       std::int64_t maxDecodedBytes)
 {
     if (maxDecodedBytes <= 0 || maxDecodedBytes > std::numeric_limits<int>::max()
         || rawSize > maxDecodedBytes
-        || static_cast<size_t>(blob.size()) > ZSTD_compressBound(static_cast<size_t>(maxDecodedBytes)))
+        || blob.size() > ZSTD_compressBound(static_cast<size_t>(maxDecodedBytes)))
         return std::unexpected(DecodeError::TooLarge);
-    if (rawSize < 0 || ZSTD_findFrameCompressedSize(blob.constData(), static_cast<size_t>(blob.size()))
-        != static_cast<size_t>(blob.size()))
+    if (rawSize < 0 || ZSTD_findFrameCompressedSize(blob.data(), blob.size()) != blob.size())
         return std::unexpected(DecodeError::InvalidArchive);
     const auto json = decompress(blob, rawSize, maxDecodedBytes);
     if (!json)
         return std::unexpected(json.error());
-    if (rawSize > 0 && rawSize != json->size())
+    if (rawSize > 0 && static_cast<std::size_t>(rawSize) != json->size())
         return std::unexpected(DecodeError::InvalidArchive);
 
-    const auto parsed = muzaiten::native::parseJson(
-        std::string_view(json->constData(), static_cast<size_t>(json->size())),
-        static_cast<size_t>(maxDecodedBytes));
+    const auto parsed = muzaiten::native::parseJson(*json, static_cast<size_t>(maxDecodedBytes));
     if (!parsed || !parsed->is_object())
         return std::unexpected(DecodeError::InvalidArchive);
     const auto &root = *parsed;
@@ -229,7 +275,7 @@ std::expected<FullMetadata, DecodeError> decodeChecked(const QByteArray &blob, q
         const auto serial = stream != nullptr ? muzaiten::native::getInt64(*stream) : std::nullopt;
         const bool hasRawRatings = rawRatings != nullptr && rawRatings->is_boolean() && rawRatings->get<bool>();
         if (!hasRawRatings || !serial.has_value() || *serial < 0
-            || *serial > static_cast<int64_t>(std::numeric_limits<quint32>::max())
+            || *serial > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())
             || whole == nullptr || !whole->is_boolean())
             return std::unexpected(DecodeError::InvalidArchive);
     }
@@ -243,163 +289,156 @@ std::expected<FullMetadata, DecodeError> decodeChecked(const QByteArray &blob, q
     return fromJson(root);
 }
 
-CapturedSummary summarizeCaptured(const FullMetadata &capture, QStringView filename)
+CapturedSummary summarizeCaptured(const FullMetadata &capture, std::string_view filename)
 {
-    const auto findValues = [&](QLatin1StringView key) -> const QStringList * {
-        const auto exact = capture.tags.constFind(QString(key));
-        if (exact != capture.tags.constEnd()) return &exact.value();
-        for (auto it = capture.tags.constBegin(); it != capture.tags.constEnd(); ++it) {
-            if (it.key().compare(key, Qt::CaseInsensitive) == 0) return &it.value();
+    const auto findValues = [&](std::string_view key) -> const std::vector<std::string> * {
+        const auto exact = capture.tags.find(std::string(key));
+        if (exact != capture.tags.end()) return &exact->second;
+        for (const auto &[tagKey, list] : capture.tags) {
+            if (equalsAsciiCaseInsensitive(tagKey, key)) return &list;
         }
         return nullptr;
     };
-    const auto firstOf = [&](std::initializer_list<QLatin1StringView> keys) -> QString {
+    const auto firstOf = [&](std::initializer_list<std::string_view> keys) -> std::string {
         for (const auto key : keys) {
-            if (const auto *values = findValues(key); values && !values->isEmpty()) {
-                const QString value = values->front().trimmed();
-                if (!value.isEmpty()) return value;
+            if (const auto *values = findValues(key); values && !values->empty()) {
+                const std::string_view trimmed = muzaiten::native::trim(values->front());
+                if (!trimmed.empty()) return std::string(trimmed);
             }
         }
         return {};
     };
-    const auto joinOf = [&](std::initializer_list<QLatin1StringView> keys, QStringView separator) -> QString {
+    const auto joinList = [](const std::vector<std::string> &values, std::string_view separator) -> std::string {
+        std::string out;
+        for (const std::string &entry : values) {
+            const std::string_view trimmed = muzaiten::native::trim(entry);
+            if (trimmed.empty()) continue;
+            if (!out.empty()) out.append(separator);
+            out.append(trimmed);
+        }
+        return out;
+    };
+    const auto joinOf = [&](std::initializer_list<std::string_view> keys, std::string_view separator) -> std::string {
         for (const auto key : keys) {
             if (const auto *values = findValues(key)) {
-                QStringList nonEmpty;
-                nonEmpty.reserve(values->size());
-                for (const QString &entry : *values) {
-                    const QString trimmed = entry.trimmed();
-                    if (!trimmed.isEmpty()) nonEmpty.append(trimmed);
-                }
-                if (!nonEmpty.isEmpty()) return nonEmpty.join(separator);
+                std::string joined = joinList(*values, separator);
+                if (!joined.empty()) return joined;
             }
         }
         return {};
     };
-    const auto rawExact = [&](QLatin1StringView key, QStringView separator) -> QString {
-        const auto it = capture.tags.constFind(QString(key));
-        if (it == capture.tags.constEnd()) return {};
-        QStringList nonEmpty;
-        nonEmpty.reserve(it.value().size());
-        for (const QString &entry : it.value()) {
-            const QString trimmed = entry.trimmed();
-            if (!trimmed.isEmpty()) nonEmpty.append(trimmed);
-        }
-        return nonEmpty.join(separator);
+    const auto rawExact = [&](std::string_view key, std::string_view separator) -> std::string {
+        const auto it = capture.tags.find(std::string(key));
+        if (it == capture.tags.end()) return {};
+        return joinList(it->second, separator);
     };
-    const auto firstInt = [&](std::initializer_list<QLatin1StringView> keys) -> int {
-        const QString value = firstOf(keys);
-        bool ok = false;
-        const int parsed = value.toInt(&ok);
-        return ok ? parsed : 0;
+    const auto firstInt = [&](std::initializer_list<std::string_view> keys) -> int {
+        const std::string value = firstOf(keys);
+        int parsed = 0;
+        return parseStrictInt(value, parsed) ? parsed : 0;
     };
-    const auto firstTrackPart = [&](std::initializer_list<QLatin1StringView> keys) -> int {
-        const QString value = firstOf(keys);
-        const qsizetype slash = value.indexOf(u'/');
-        const QStringView first = slash >= 0 ? QStringView(value).left(slash) : QStringView(value);
-        bool ok = false;
-        const int parsed = first.toInt(&ok);
-        return ok ? parsed : 0;
+    const auto firstTrackPart = [&](std::initializer_list<std::string_view> keys) -> int {
+        const std::string value = firstOf(keys);
+        const std::size_t slash = value.find('/');
+        const std::string_view first = slash != std::string::npos ? std::string_view(value).substr(0, slash)
+                                                                  : std::string_view(value);
+        int parsed = 0;
+        return parseStrictInt(first, parsed) ? parsed : 0;
     };
-    const auto sortName = [&](QLatin1StringView primaryKey, QLatin1StringView latinKey) -> QString {
-        const QString primary = firstOf({primaryKey});
-        const QString latin = firstOf({latinKey});
-        if (latin.isEmpty() || latin == primary) return primary;
-        return primary.isEmpty() ? latin : primary + u' ' + latin;
+    const auto sortName = [&](std::string_view primaryKey, std::string_view latinKey) -> std::string {
+        const std::string primary = firstOf({primaryKey});
+        const std::string latin = firstOf({latinKey});
+        if (latin.empty() || latin == primary) return primary;
+        return primary.empty() ? latin : (primary + ' ' + latin);
     };
 
-    const qsizetype lastDot = filename.lastIndexOf(u'.');
-    const QString suffix = lastDot > 0 ? filename.mid(lastDot + 1).toString().toLower() : QString{};
-    const QString baseName = lastDot >= 0 ? filename.left(lastDot).toString() : filename.toString();
+    const std::size_t lastDot = filename.rfind('.');
+    const std::string suffix = (lastDot != std::string_view::npos && lastDot > 0)
+        ? muzaiten::native::toLowerAscii(filename.substr(lastDot + 1))
+        : std::string{};
+    const std::string baseName = (lastDot != std::string_view::npos)
+        ? std::string(filename.substr(0, lastDot))
+        : std::string(filename);
 
-    const bool mp4 = capture.codec == QLatin1String("alac") || capture.codec == QLatin1String("aac")
-        || suffix == QLatin1String("mp4") || suffix == QLatin1String("m4a") || suffix == QLatin1String("m4b");
-    const QStringView separator = mp4 ? QStringView(u", ") : QStringView(u"; ");
+    const bool mp4 = capture.codec == "alac" || capture.codec == "aac"
+        || suffix == "mp4" || suffix == "m4a" || suffix == "m4b";
+    const std::string_view separator = mp4 ? ", " : "; ";
 
     CapturedSummary out;
-    out.title = rawExact(QLatin1String("TITLE"), separator);
-    out.artistName = rawExact(QLatin1String("ARTIST"), u"; ");
-    out.albumTitle = rawExact(QLatin1String("ALBUM"), separator);
-    out.date = firstOf({QLatin1String("DATE")});
+    out.title = rawExact("TITLE", separator);
+    out.artistName = rawExact("ARTIST", "; ");
+    out.albumTitle = rawExact("ALBUM", separator);
+    out.date = firstOf({"DATE"});
     out.sampleRateHz = capture.sampleRateHz;
     out.bitrateKbps = capture.bitrateKbps;
     out.channels = capture.channels;
     out.bitDepth = capture.bitDepth;
-    out.codec = !capture.codec.isEmpty() ? capture.codec : suffix;
+    out.codec = !capture.codec.empty() ? capture.codec : suffix;
 
-    out.albumArtistName = joinOf({
-        QLatin1String("ALBUMARTIST"),
-        QLatin1String("ALBUM ARTIST"),
-        QLatin1String("ALBUM_ARTIST"),
-    }, u"; ");
-    if (out.albumArtistName.isEmpty()) out.albumArtistName = out.artistName;
+    out.albumArtistName = joinOf({"ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST"}, "; ");
+    if (out.albumArtistName.empty()) out.albumArtistName = out.artistName;
 
-    out.titleSort = sortName(QLatin1String("TITLESORT"), QLatin1String("TITLESORTEN"));
-    out.artistSort = sortName(QLatin1String("ARTISTSORT"), QLatin1String("ARTISTSORTEN"));
-    out.albumArtistSort = sortName(QLatin1String("ALBUMARTISTSORT"), QLatin1String("ALBUMARTISTSORTEN"));
-    out.albumSort = sortName(QLatin1String("ALBUMSORT"), QLatin1String("ALBUMSORTEN"));
+    out.titleSort = sortName("TITLESORT", "TITLESORTEN");
+    out.artistSort = sortName("ARTISTSORT", "ARTISTSORTEN");
+    out.albumArtistSort = sortName("ALBUMARTISTSORT", "ALBUMARTISTSORTEN");
+    out.albumSort = sortName("ALBUMSORT", "ALBUMSORTEN");
 
     if (const auto exact = muzaiten::observeFileRating(capture).value) {
         out.rating0To100 = *exact;
         out.ratingSource = Rating::Source::MusicBeeCompatible;
     } else {
-        const QString rating = firstOf({QLatin1String("RATING")});
-        bool parsedRating = false;
-        if (!rating.isEmpty()) {
-            const int value = rating.toInt(&parsedRating);
-            if (parsedRating) {
-                out.rating0To100 = Rating::normalized0To100(value);
-                out.ratingSource = Rating::Source::MusicBeeCompatible;
-            }
+        const std::string rating = firstOf({"RATING"});
+        int parsedVal = 0;
+        const bool parsedRating = !rating.empty() && parseStrictInt(rating, parsedVal);
+        if (parsedRating) {
+            out.rating0To100 = Rating::normalized0To100(parsedVal);
+            out.ratingSource = Rating::Source::MusicBeeCompatible;
         }
         if (!parsedRating) {
-            const QString fmps = firstOf({QLatin1String("FMPS_RATING")});
-            if (!fmps.isEmpty()) {
-                bool ok = false;
-                const double value = fmps.toDouble(&ok);
-                if (ok) {
-                    out.rating0To100 = Rating::normalized0To100(static_cast<int>(std::lround(value * 100.0)));
-                    out.ratingSource = Rating::Source::VorbisRating;
-                }
+            const std::string fmps = firstOf({"FMPS_RATING"});
+            double fmpsVal = 0.0;
+            if (!fmps.empty() && parseStrictDouble(fmps, fmpsVal)) {
+                out.rating0To100 = Rating::normalized0To100(static_cast<int>(std::lround(fmpsVal * 100.0)));
+                out.ratingSource = Rating::Source::VorbisRating;
             }
         }
     }
 
-    out.trackNumber = firstTrackPart({QLatin1String("TRACKNUMBER"), QLatin1String("TRACK")});
-    out.trackTotal = firstInt({QLatin1String("TRACKTOTAL"), QLatin1String("TOTALTRACKS")});
-    out.discNumber = firstTrackPart({QLatin1String("DISCNUMBER"), QLatin1String("DISC")});
-    out.discTotal = firstInt({QLatin1String("DISCTOTAL"), QLatin1String("TOTALDISCS")});
-    out.originalDate = firstOf({QLatin1String("ORIGINALDATE"), QLatin1String("ORIGINALYEAR")});
+    out.trackNumber = firstTrackPart({"TRACKNUMBER", "TRACK"});
+    out.trackTotal = firstInt({"TRACKTOTAL", "TOTALTRACKS"});
+    out.discNumber = firstTrackPart({"DISCNUMBER", "DISC"});
+    out.discTotal = firstInt({"DISCTOTAL", "TOTALDISCS"});
+    out.originalDate = firstOf({"ORIGINALDATE", "ORIGINALYEAR"});
 
-    out.mbArtistId = firstOf({QLatin1String("MUSICBRAINZ_ARTISTID")});
-    out.mbAlbumArtistId = firstOf({QLatin1String("MUSICBRAINZ_ALBUMARTISTID")});
-    out.mbReleaseId = firstOf({QLatin1String("MUSICBRAINZ_ALBUMID"), QLatin1String("MUSICBRAINZ_RELEASEID")});
-    out.mbReleaseGroupId = firstOf({QLatin1String("MUSICBRAINZ_RELEASEGROUPID")});
-    out.mbRecordingId = firstOf({QLatin1String("MUSICBRAINZ_TRACKID"), QLatin1String("MUSICBRAINZ_RECORDINGID")});
-    out.mbTrackId = firstOf({QLatin1String("MUSICBRAINZ_RELEASETRACKID")});
-    out.mbWorkId = firstOf({QLatin1String("MUSICBRAINZ_WORKID")});
+    out.mbArtistId = firstOf({"MUSICBRAINZ_ARTISTID"});
+    out.mbAlbumArtistId = firstOf({"MUSICBRAINZ_ALBUMARTISTID"});
+    out.mbReleaseId = firstOf({"MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_RELEASEID"});
+    out.mbReleaseGroupId = firstOf({"MUSICBRAINZ_RELEASEGROUPID"});
+    out.mbRecordingId = firstOf({"MUSICBRAINZ_TRACKID", "MUSICBRAINZ_RECORDINGID"});
+    out.mbTrackId = firstOf({"MUSICBRAINZ_RELEASETRACKID"});
+    out.mbWorkId = firstOf({"MUSICBRAINZ_WORKID"});
 
-    const QStringList displayGenres = GenreTags::fromMetadata(capture);
+    const std::vector<std::string> displayGenres = GenreTags::fromMetadata(capture);
     out.foldedGenres.reserve(displayGenres.size());
-    for (const QString &genre : displayGenres) {
-        const QString folded = GenreTags::folded(genre);
-        if (!folded.isEmpty() && !out.foldedGenres.contains(folded)) {
-            out.foldedGenres.append(folded);
+    for (const std::string &genre : displayGenres) {
+        const std::string folded = GenreTags::folded(genre);
+        if (!folded.empty() && std::ranges::find(out.foldedGenres, folded) == out.foldedGenres.end()) {
+            out.foldedGenres.push_back(folded);
         }
     }
-    for (auto it = capture.tags.cbegin(); it != capture.tags.cend(); ++it) {
-        if (it.key().compare(QLatin1String("MEDIA"), Qt::CaseInsensitive) == 0) {
-            for (const QString &entry : it.value()) {
-                const QString trimmed = entry.trimmed();
-                if (!trimmed.isEmpty()) out.mediaTags.append(trimmed);
+    for (const auto &[tagKey, list] : capture.tags) {
+        if (equalsAsciiCaseInsensitive(tagKey, "MEDIA")) {
+            for (const std::string &entry : list) {
+                const std::string_view trimmed = muzaiten::native::trim(entry);
+                if (!trimmed.empty()) out.mediaTags.emplace_back(trimmed);
             }
         }
     }
 
-    if (out.title.isEmpty()) out.title = baseName;
-    if (out.albumTitle.isEmpty()) out.albumTitle = QStringLiteral("[unknown album]");
-    if (out.artistName.isEmpty()) out.artistName = QStringLiteral("[unknown artist]");
-    if (out.albumArtistName.isEmpty()) out.albumArtistName = out.artistName;
+    if (out.title.empty()) out.title = baseName;
+    if (out.albumTitle.empty()) out.albumTitle = "[unknown album]";
+    if (out.artistName.empty()) out.artistName = "[unknown artist]";
+    if (out.albumArtistName.empty()) out.albumArtistName = out.artistName;
     return out;
 }
 

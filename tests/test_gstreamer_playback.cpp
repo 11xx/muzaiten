@@ -25,6 +25,10 @@ static QString fileUrl(const QString &path)
 {
     return QString::fromUtf8(QUrl::fromLocalFile(path).toEncoded());
 }
+static std::string fileUrlStd(const QString &path)
+{
+    return fileUrl(path).toStdString();
+}
 #include <QtTest/QtTest>
 
 #include <algorithm>
@@ -188,7 +192,7 @@ private slots:
         QVERIFY(server.listen());
         const QString url(QStringLiteral("http://127.0.0.1:%1/drip").arg(server.serverPort()));
         GStreamerPlaybackBackend backend;
-        backend.setServiceSourceCheck([](const QString &) { return true; });
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
         const auto previousCollecting = PlaybackTiming::collecting;
         PlaybackTiming::collecting = true;
         const auto restore = qScopeGuard([previousCollecting] { PlaybackTiming::collecting = previousCollecting; });
@@ -196,8 +200,9 @@ private slots:
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
         backend.setContinuationStallTimeoutMs(350);
         backend.setTimingAttempt(attempt);
-        backend.setSourceIdentity(MediaRef{QStringLiteral("example.drip"), QStringLiteral("song")}.toUri(), url);
-        backend.play(url);
+        backend.setSourceIdentity(MediaRef{QStringLiteral("example.drip"), QStringLiteral("song")}.toUri().toStdString(),
+                                  url.toStdString());
+        backend.play(url.toStdString());
         QTRY_VERIFY(server.hasPendingConnections());
         auto *socket = server.nextPendingConnection();
         QTRY_VERIFY(socket->canReadLine());
@@ -207,7 +212,7 @@ private slots:
         socket->flush();
         const auto hasStage = [attempt](QStringView stage) {
             const auto plays = muzaiten::jsonqt::fieldArray(TimingHistory::instance().playback(
-                QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false), "plays");
+                PlaybackTiming::attemptToken(attempt), false), "plays");
             if (plays.empty()) return false;
             for (const auto &row : muzaiten::jsonqt::fieldArray(plays.front(), "rows"))
                 if (muzaiten::jsonqt::qstr(row, "stage") == stage) return true;
@@ -286,9 +291,10 @@ private slots:
         const auto url = fileUrl(dir.filePath(QStringLiteral("audio.wav")));
         QVERIFY(writeToneWav(QUrl(url).toLocalFile(), 440.0, 4000));
         GStreamerPlaybackBackend backend;
-        backend.setServiceSourceCheck([](const QString &) { return true; });
-        backend.setSourceIdentity(MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri(), url);
-        backend.play(url);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        backend.setSourceIdentity(MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri().toStdString(),
+                                  url.toStdString());
+        backend.play(url.toStdString());
         backend.m_pollTimer.stop();
         GstState current = GST_STATE_NULL;
         gst_element_get_state(backend.m_playbin, &current, nullptr, 2 * GST_SECOND);
@@ -379,7 +385,7 @@ private slots:
         resolver.connectionId = QStringLiteral("fixture-account");
         resolver.original = QStringLiteral("http://127.0.0.1:%1/audio").arg(server.serverPort());
         resolver.representation = {StreamRepresentation::Mode::Ranged, wavBytes.size(),
-                                   QStringLiteral("\"range-v1\""), {}};
+                                   "\"range-v1\"", {}};
         auto *backend = new GStreamerPlaybackBackend;
         if (waitBeforeSeekMs > 0) {
             // Allow the pre-seek stall gap to elapse without auto-reopening so the
@@ -510,7 +516,7 @@ private slots:
             observedPipelines.append({pipeline, handler});
         };
         observePipeline();
-        backend->technicalInfoChanged.connect([observePipeline](QString) { observePipeline(); });
+        backend->technicalInfoChanged.connect([observePipeline](const std::string &) { observePipeline(); });
         PlayerCore player(backend);
         const auto disconnectSource = qScopeGuard([&] {
             for (const auto &[pipeline, handler] : observedPipelines) {
@@ -606,7 +612,7 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
@@ -617,7 +623,7 @@ private slots:
         QCOMPARE(state, GST_STATE_READY);
         // The silent sink exercises transport ordering without a sound server.
         if (native) {
-            backend.m_sinkFactory = QStringLiteral("pipewiresink");
+            backend.m_sinkFactory = "pipewiresink";
         }
         observation.pipeline = backend.m_playbin;
         GstPad *pad = gst_element_get_static_pad(backend.m_audioSink, "sink");
@@ -669,9 +675,9 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = release;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+        backend.m_sinkFactory = "pipewiresink";
         muzaiten::test::NativeSignalSpy positions(backend.positionChanged);
         backend.reloadCurrentAtPosition(5000, PlaybackBackend::State::Playing);
         backend.seek(6000);
@@ -704,20 +710,20 @@ private slots:
         QVERIFY(writeToneWav(tone, 440.0, 30'000));
         QVERIFY(writeToneWav(next, 660.0, 30'000));
         GStreamerPlaybackBackend backend;
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        backend.prepareNext(fileUrl(next));
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+        backend.prepareNext(fileUrlStd(next));
+        backend.m_sinkFactory = "pipewiresink";
         backend.reloadCurrentAtPosition(5000, PlaybackBackend::State::Paused);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Paused, 3000);
         QVERIFY(std::abs(backend.position() - 5000) < 250);
-        QVERIFY(backend.m_preparedUri.endsWith(QStringLiteral("next.wav")));
+        QVERIFY(backend.m_preparedUri.ends_with("next.wav"));
         backend.resume();
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         backend.pause();
         backend.resume();
         backend.stop();
-        backend.play(fileUrl(next));
+        backend.play(fileUrlStd(next));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() > 300, 3000);
         QVERIFY(backend.position() < 3000);
@@ -739,11 +745,11 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+        backend.m_sinkFactory = "pipewiresink";
         muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.seek(5000);
         backend.resume();
@@ -804,15 +810,15 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+        backend.m_sinkFactory = "pipewiresink";
         backend.stateChanged.connect([&log](PlaybackBackend::State state) {
             log << QStringLiteral("state:%1").arg(static_cast<int>(state));
         });
-        backend.errorOccurred.connect([&backend, &log, stopInCallback](const QString &) {
+        backend.errorOccurred.connect([&backend, &log, stopInCallback](const std::string &) {
             log << QStringLiteral("error");
             if (stopInCallback) {
                 backend.stop();
@@ -862,15 +868,15 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+        backend.m_sinkFactory = "pipewiresink";
         backend.stateChanged.connect([&log](PlaybackBackend::State state) {
             log << QStringLiteral("state:%1").arg(static_cast<int>(state));
         });
-        backend.errorOccurred.connect([&log](const QString &) {
+        backend.errorOccurred.connect([&log](const std::string &) {
             log << QStringLiteral("error");
         });
         muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
@@ -954,19 +960,19 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = releaseOnPause;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
 
         qint64 expectedOwed = 0;
         if (pauseDuringRestore) {
-            backend.m_sinkFactory = QStringLiteral("pipewiresink");
+            backend.m_sinkFactory = "pipewiresink";
             backend.reloadCurrentAtPosition(5000, PlaybackBackend::State::Playing);
             expectedOwed = 5000;
         } else {
             backend.pause();
-            backend.m_sinkFactory = QStringLiteral("pipewiresink");
+            backend.m_sinkFactory = "pipewiresink";
             backend.seek(5000);
             backend.resume();
             expectedOwed = 6500;
@@ -1052,10 +1058,10 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         backend.pause();
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+        backend.m_sinkFactory = "pipewiresink";
 
         // Pre-seek EOS: mute and restore state must be cleared before finished() fires.
         backend.seek(900);
@@ -1092,10 +1098,10 @@ private slots:
         // track finishes cleanly with mute lifted and restore flags cleared.
         conn.disconnect();
         finished.clear();
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         backend.pause();
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+        backend.m_sinkFactory = "pipewiresink";
         backend.seek(5000);
         backend.resume();
         QVERIFY(backend.m_nativePositionRestore);
@@ -1128,7 +1134,7 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
@@ -1137,7 +1143,7 @@ private slots:
         backend.stateChanged.connect([&log](PlaybackBackend::State state) {
             log << QStringLiteral("state:%1").arg(static_cast<int>(state));
         });
-        backend.errorOccurred.connect([&log](const QString &) {
+        backend.errorOccurred.connect([&log](const std::string &) {
             log << QStringLiteral("error");
         });
         muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
@@ -1182,11 +1188,11 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+        backend.m_sinkFactory = "pipewiresink";
         muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.seek(5000);
         backend.resume();
@@ -1227,11 +1233,11 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+        backend.m_sinkFactory = "pipewiresink";
         const qint64 held = backend.m_resumePositionMs;
         muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         muzaiten::test::NativeSignalSpy technical(backend.technicalInfoChanged);
@@ -1247,7 +1253,7 @@ private slots:
         QCOMPARE(errors.count(), 1);
         QCOMPARE(backend.state(), PlaybackBackend::State::Error);
         // No recovery is on record, so nothing else declines the late error.
-        QVERIFY(backend.m_lastRecoveryUri.isEmpty());
+        QVERIFY(backend.m_lastRecoveryUri.empty());
 
         // The same failed preroll also left a pipeline error on the bus.
         GError *error = g_error_new_literal(GST_CORE_ERROR, GST_CORE_ERROR_FAILED, "late failure");
@@ -1293,20 +1299,20 @@ private slots:
         QTemporaryDir dir;
         const QString tone = dir.filePath(QStringLiteral("endpoint-failure.wav"));
         QVERIFY(writeToneWav(tone, 440.0, 30'000));
-        const QString endpoint = QStringLiteral("muzaiten-test-sink");
+        const std::string endpoint = "muzaiten-test-sink";
         GStreamerPlaybackBackend backend;
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
         const qint64 held = backend.m_resumePositionMs;
         // A preferred shared endpoint without fallback. The endpoint monitor never
         // runs here, so the endpoint counts as present until it is removed below.
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
-        backend.m_profile.mode = QStringLiteral("shared");
+        backend.m_sinkFactory = "pipewiresink";
+        backend.m_profile.mode = "shared";
         backend.m_profile.sharedEndpoint = endpoint;
         backend.m_profile.sharedEndpointFallback = false;
         muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
@@ -1365,17 +1371,17 @@ private slots:
         QTemporaryDir dir;
         const QString tone = dir.filePath(QStringLiteral("endpoint-resume.wav"));
         QVERIFY(writeToneWav(tone, 440.0, 30'000));
-        const QString endpoint = QStringLiteral("muzaiten-test-sink");
+        const std::string endpoint = "muzaiten-test-sink";
         GStreamerPlaybackBackend backend;
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
-        backend.m_profile.mode = QStringLiteral("shared");
+        backend.m_sinkFactory = "pipewiresink";
+        backend.m_profile.mode = "shared";
         backend.m_profile.sharedEndpoint = endpoint;
         backend.m_profile.sharedEndpointFallback = false;
         backend.resume();
@@ -1406,7 +1412,7 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
@@ -1446,7 +1452,7 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
@@ -1498,7 +1504,7 @@ private slots:
         QCOMPARE(backend.m_pendingSeekMs, qint64{-1});
 
         // An explicit Play starts the track from its beginning, without another error.
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QCOMPARE(errors.count(), 1);
         backend.stop();
@@ -1516,11 +1522,11 @@ private slots:
         PlaybackProfile profile;
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
-        backend.play(fileUrl(tone));
+        backend.play(fileUrlStd(tone));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
         backend.pause();
-        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+        backend.m_sinkFactory = "pipewiresink";
         muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
         backend.resume();
         QVERIFY(backend.m_nativePositionRestore);
@@ -1540,26 +1546,26 @@ private slots:
     // PipeWire's own device provider. Auto never claims a missing plugin.
     void transportsNameEndpointsTheirOwnWay()
     {
-        QCOMPARE(QByteArray(GStreamerPlaybackBackend::streamTargetProperty(QStringLiteral("pipewiresink"))),
+        QCOMPARE(QByteArray(GStreamerPlaybackBackend::streamTargetProperty("pipewiresink")),
                  QByteArray("target-object"));
-        QCOMPARE(QByteArray(GStreamerPlaybackBackend::streamTargetProperty(QStringLiteral("pulsesink"))),
+        QCOMPARE(QByteArray(GStreamerPlaybackBackend::streamTargetProperty("pulsesink")),
                  QByteArray("device"));
-        QVERIFY(GStreamerPlaybackBackend::streamTargetProperty(QStringLiteral("alsasink")) == nullptr);
-        QCOMPARE(OutputEndpointMonitor::providerFor(QStringLiteral("pipewiresink")),
-                 QStringLiteral("pipewiredeviceprovider"));
-        QCOMPARE(OutputEndpointMonitor::providerFor(QStringLiteral("pulsesink")),
-                 QStringLiteral("pulsedeviceprovider"));
-        QVERIFY(OutputEndpointMonitor::providerFor(QStringLiteral("alsasink")).isEmpty());
+        QVERIFY(GStreamerPlaybackBackend::streamTargetProperty("alsasink") == nullptr);
+        QCOMPARE(OutputEndpointMonitor::providerFor("pipewiresink"),
+                 std::string("pipewiredeviceprovider"));
+        QCOMPARE(OutputEndpointMonitor::providerFor("pulsesink"),
+                 std::string("pulsedeviceprovider"));
+        QVERIFY(OutputEndpointMonitor::providerFor("alsasink").empty());
 
         gst_init(nullptr, nullptr);
         GstElementFactory *native = gst_element_factory_find("pipewiresink");
-        const QString autoFactory = GStreamerPlaybackBackend::sharedSinkFactory(QStringLiteral("auto"));
+        const std::string autoFactory = GStreamerPlaybackBackend::sharedSinkFactory("auto");
         if (native != nullptr) {
             gst_object_unref(native);
-            QCOMPARE(autoFactory, QStringLiteral("pipewiresink"));
+            QCOMPARE(autoFactory, std::string("pipewiresink"));
         } else {
-            QVERIFY(GStreamerPlaybackBackend::sharedSinkFactory(QStringLiteral("pipewire")).isEmpty());
-            QVERIFY(autoFactory != QStringLiteral("pipewiresink"));
+            QVERIFY(GStreamerPlaybackBackend::sharedSinkFactory("pipewire").empty());
+            QVERIFY(autoFactory != "pipewiresink");
         }
     }
 
@@ -1571,12 +1577,12 @@ private slots:
         PlaybackProfile profile;
         backend.setProfile(profile);
         QCOMPARE(backend.outputStatus().route, OutputStatus::Route::System);
-        QCOMPARE(backend.outputStatus().transport, QStringLiteral("silent"));
-        profile.sharedEndpoint = QStringLiteral("some_sink");
-        profile.sharedEndpointLabel = QStringLiteral("Some sink");
+        QCOMPARE(backend.outputStatus().transport, std::string("silent"));
+        profile.sharedEndpoint = "some_sink";
+        profile.sharedEndpointLabel = "Some sink";
         backend.setProfile(profile);
         QCOMPARE(backend.outputStatus().route, OutputStatus::Route::Unsupported);
-        QCOMPARE(backend.outputStatus().preferredLabel, QStringLiteral("Some sink"));
+        QCOMPARE(backend.outputStatus().preferredLabel, std::string("Some sink"));
     }
 
     // A direct open asks which card is selected right now and waits while
@@ -1590,29 +1596,29 @@ private slots:
 
         GStreamerPlaybackBackend backend;
         PlaybackProfile profile;
-        profile.mode = QStringLiteral("bit-perfect");
-        profile.sink = QStringLiteral("alsa");
-        profile.device = QStringLiteral("hw:2");
-        profile.deviceId = QStringLiteral("alsa_card.a");
+        profile.mode = "bit-perfect";
+        profile.sink = "alsa";
+        profile.device = "hw:2";
+        profile.deviceId = "alsa_card.a";
         backend.setProfile(profile);
         bool present = false;
         int checks = 0;
-        backend.setDirectDeviceCheck([&](const QString &stableId, const QString &) {
-            if (stableId != QStringLiteral("alsa_card.a")) {
+        backend.setDirectDeviceCheck([&](const std::string &stableId, const std::string &) {
+            if (stableId != "alsa_card.a") {
                 return PlaybackBackend::DirectDevice{};
             }
             ++checks;
             PlaybackBackend::DirectDevice device;
             device.available = present;
-            device.hwPath = present ? QStringLiteral("hw:3") : QString();
-            device.label = QStringLiteral("Card A");
+            device.hwPath = present ? "hw:3" : std::string();
+            device.label = "Card A";
             return device;
         });
 
-        backend.play(fileUrl(path));
+        backend.play(fileUrlStd(path));
         QCOMPARE(backend.state(), PlaybackBackend::State::Buffering);
         QCOMPARE(backend.outputStatus().route, OutputStatus::Route::Waiting);
-        QCOMPARE(backend.outputStatus().preferredLabel, QStringLiteral("Card A"));
+        QCOMPARE(backend.outputStatus().preferredLabel, std::string("Card A"));
         backend.retryDirectDevice();
         QCOMPARE(backend.state(), PlaybackBackend::State::Buffering);
 
@@ -1654,16 +1660,16 @@ private slots:
         QTemporaryDir dir;
         const auto path = dir.filePath(QStringLiteral("tone.wav"));
         QVERIFY(writeToneWav(path, 440, 8000));
-        const auto url = fileUrl(path);
+        const auto url = fileUrlStd(path);
         GStreamerPlaybackBackend backend;
         PlaybackProfile profile;
-        profile.mode = QStringLiteral("bit-perfect");
+        profile.mode = "bit-perfect";
         backend.setProfile(profile);
         backend.play(url);
         QTRY_COMPARE(backend.state(), PlaybackBackend::State::Playing);
         if (native) {
             backend.setOutputMode(PlaybackBackend::OutputMode::NativeDsd);
-            backend.setDirectDeviceCheck([available](const QString &, const QString &) {
+            backend.setDirectDeviceCheck([available](const std::string &, const std::string &) {
                 PlaybackBackend::DirectDevice device;
                 device.available = available;
                 return device;
@@ -1671,7 +1677,7 @@ private slots:
         }
         QElapsedTimer timer;
         timer.start();
-        if (native) backend.loadPaused(fileUrl(dir.filePath(QStringLiteral("missing.dsf"))));
+        if (native) backend.loadPaused(fileUrlStd(dir.filePath(QStringLiteral("missing.dsf"))));
         else backend.play(url);
         QVERIFY2(timer.elapsed() < 700, "source replacement blocked the runtime thread");
         if (!native) {
@@ -1689,13 +1695,13 @@ private slots:
     {
         GStreamerPlaybackBackend backend;
         PlaybackProfile profile;
-        profile.deviceId = QStringLiteral("alsa_card.a");
+        profile.deviceId = "alsa_card.a";
         backend.setProfile(profile);
-        backend.setDirectDeviceCheck([](const QString &, const QString &) {
+        backend.setDirectDeviceCheck([](const std::string &, const std::string &) {
             return PlaybackBackend::DirectDevice{};
         });
-        backend.setOutputMode(PlaybackBackend::OutputMode::NativeDsd, QStringLiteral("hw:2"));
-        backend.play(fileUrl(QStringLiteral("/nonexistent/track.dsf")));
+        backend.setOutputMode(PlaybackBackend::OutputMode::NativeDsd, "hw:2");
+        backend.play(fileUrlStd(QStringLiteral("/nonexistent/track.dsf")));
         QCOMPARE(backend.state(), PlaybackBackend::State::Buffering);
         QVERIFY(backend.hasSource());
         QCOMPARE(backend.outputStatus().route, OutputStatus::Route::Waiting);
@@ -1727,8 +1733,8 @@ private slots:
             positionAtAdvance = backend.position();
         });
         elapsed.start();
-        backend.play(fileUrl(firstPath));
-        backend.prepareNext(fileUrl(secondPath));
+        backend.play(fileUrlStd(firstPath));
+        backend.prepareNext(fileUrlStd(secondPath));
 
         QTRY_COMPARE_WITH_TIMEOUT(advanced.count(), 1, 5000);
         QVERIFY2(advanceAtMs >= 800,
@@ -1766,7 +1772,7 @@ private slots:
         player.trackFinished.connect([&](const Track &track) { finishedTracks.push_back(track.path); });
 
         player.playAt(0);
-        backend->prepareNext(fileUrl(secondPath));
+        backend->prepareNext(fileUrlStd(secondPath));
 
         QTRY_VERIFY_WITH_TIMEOUT(suppressionArmed, 5000);
         QTRY_VERIFY_WITH_TIMEOUT(!finishedTracks.isEmpty(), 8000);
@@ -1781,7 +1787,7 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
 
-        QVector<QString> urls;
+        QVector<std::string> urls;
         for (const auto [name, frequency] : {
                  std::pair{QStringLiteral("one.wav"), 440.0},
                  std::pair{QStringLiteral("two.wav"), 660.0},
@@ -1789,7 +1795,7 @@ private slots:
             }) {
             const QString path = dir.filePath(name);
             QVERIFY(writeToneWav(path, frequency, 2500));
-            urls.push_back(fileUrl(path));
+            urls.push_back(fileUrlStd(path));
         }
 
         GStreamerPlaybackBackend backend;
@@ -1829,8 +1835,8 @@ private slots:
         GStreamerPlaybackBackend backend;
         muzaiten::test::NativeSignalSpy needNext(backend.aboutToNeedNext);
         muzaiten::test::NativeSignalSpy advanced(backend.preparedTrackStarted);
-        backend.play(fileUrl(firstPath));
-        backend.prepareNext(fileUrl(secondPath));
+        backend.play(fileUrlStd(firstPath));
+        backend.prepareNext(fileUrlStd(secondPath));
         QTRY_VERIFY_WITH_TIMEOUT(needNext.count() >= 1, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() > 0, 1000);
 
@@ -1859,8 +1865,8 @@ private slots:
         backend.preparedTrackStarted.connect([&]() {
             positionAtAdvance = backend.position();
         });
-        backend.play(fileUrl(firstPath));
-        backend.prepareNext(fileUrl(secondPath));
+        backend.play(fileUrlStd(firstPath));
+        backend.prepareNext(fileUrlStd(secondPath));
         QTRY_VERIFY_WITH_TIMEOUT(needNext.count() >= 1, 3000);
 
         backend.pause();
@@ -1998,18 +2004,18 @@ private slots:
             });
 
             GStreamerPlaybackBackend backend;
-            backend.setServiceSourceCheck([](const QString &) { return true; });
-            const QString url(QStringLiteral("http://127.0.0.1:%1/short").arg(server.serverPort()));
+            backend.setServiceSourceCheck([](const std::string &) { return true; });
+            const std::string url = QStringLiteral("http://127.0.0.1:%1/short").arg(server.serverPort()).toStdString();
             const auto attempt = PlaybackTiming::request();
             backend.setTimingAttempt(attempt);
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.host"), QStringLiteral("short")}.toUri(), url);
+            backend.setSourceIdentity(MediaRef{QStringLiteral("example.host"), QStringLiteral("short")}.toUri().toStdString(), url);
             muzaiten::test::NativeSignalSpy finished(backend.finished);
             backend.play(url);
             QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 5000);
 
             const auto hasOkStage = [attempt](QStringView stage) {
                 const auto plays = muzaiten::jsonqt::fieldArray(TimingHistory::instance().playback(
-                    QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false), "plays");
+                    PlaybackTiming::attemptToken(attempt), false), "plays");
                 if (plays.empty()) return false;
                 for (const auto &row : muzaiten::jsonqt::fieldArray(plays.front(), "rows")) {
                     if (muzaiten::jsonqt::qstr(row, "stage") == stage
@@ -2176,7 +2182,7 @@ private slots:
                     source.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
                     source.representation.mode = StreamRepresentation::Mode::Ranged;
                     source.representation.contentLength = total;
-                    source.representation.etag = revalidated ? QStringLiteral("\"v2\"") : QStringLiteral("\"v1\"");
+                    source.representation.etag = revalidated ? "\"v2\"" : "\"v1\"";
                     source.lease = {source.extensionId, QStringLiteral("lease-%1").arg(id),
                                     track.queueOccurrenceId, {}, 0, 1, source.expiresAtMs};
                     done({id, 0, Async::Status::Ok, source, {}});
@@ -2210,7 +2216,7 @@ private slots:
         QVERIFY(dir.isValid());
         const QString wavPath = dir.filePath(QStringLiteral("preroll-retire.wav"));
         QVERIFY(writeToneWav(wavPath, 440.0, 2000));
-        const QString wavUrl = fileUrl(wavPath);
+        const std::string wavUrl = fileUrlStd(wavPath);
 
         // Warm GStreamer plugin registry initialization before timing teardown cycles.
         {
@@ -2265,8 +2271,8 @@ private slots:
                     backend.pause();
                 });
 
-                backend.play(fileUrl(firstPath));
-                backend.prepareNext(fileUrl(secondPath));
+                backend.play(fileUrlStd(firstPath));
+                backend.prepareNext(fileUrlStd(secondPath));
                 QTRY_VERIFY_WITH_TIMEOUT(pausedOnSignal, 4000);
                 QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Paused, 4000);
                 QTest::qWait(300);
@@ -2506,7 +2512,7 @@ private slots:
 
         // Default shared profile has software volume enabled and ReplayGain disabled.
         PlaybackProfile shared;
-        shared.mode = QStringLiteral("shared");
+        shared.mode = "shared";
         shared.softwareVolume = true;
         shared.replayGain = false;
         backend.setProfile(shared);
@@ -2532,7 +2538,7 @@ private slots:
 
         // Bit-perfect mode clears GST_PLAY_FLAG_SOFT_VOLUME and never attaches rgvolume.
         PlaybackProfile bitPerfect = withRg;
-        bitPerfect.mode = QStringLiteral("bit-perfect");
+        bitPerfect.mode = "bit-perfect";
         backend.setProfile(bitPerfect);
         QVERIFY(!backend.playbinSoftVolumeEnabled());
         QVERIFY(!backend.playbinReplayGainActive());
@@ -2547,12 +2553,12 @@ private slots:
 
         GStreamerPlaybackBackend backend;
         PlaybackProfile profile;
-        profile.mode = QStringLiteral("shared");
+        profile.mode = "shared";
         profile.releaseSinkOnPause = true;
         backend.setProfile(profile);
 
         muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
-        backend.play(fileUrl(wavPath));
+        backend.play(fileUrlStd(wavPath));
         QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing
                                      && backend.position() >= 250,
                                  5000);

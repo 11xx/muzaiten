@@ -368,7 +368,7 @@ std::shared_ptr<const HistoryAffinitySnapshot> HistoryAffinitySnapshot::open(con
                                                                              OpenFailure *failureOut)
 {
     if (!expectedStamp.empty()) options.expectedStamp = expectedStamp;
-    auto opened = openMappedProjection(path, kHistoryAffinityMagic, kHistoryAffinityFormatVersion, options);
+    auto opened = openMappedProjection(path.toStdString(), kHistoryAffinityMagic, kHistoryAffinityFormatVersion, options);
     if (failureOut) *failureOut = opened.failure;
     if (!opened) return nullptr;
 
@@ -800,7 +800,7 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
 
 QString historyAffinityProjectionPath(const HistoryPath &path)
 {
-    const QString cacheDir = AppPaths::cacheDir(path.corePath().profilePaths(), true);
+    const QString cacheDir = QString::fromStdString(AppPaths::cacheDir(path.corePath().profilePaths(), true));
     const std::filesystem::path dest = std::filesystem::path(toUtf8(cacheDir))
         / "projections"
         / ("history-affinity-" + path.corePath().generationId().text() + ".idx");
@@ -1116,7 +1116,7 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
     // Close history.sqlite promptly before packing & writing mmap projection.
     historyOpt.reset();
 
-    if (writeProjectionFile && !out.stamp.empty() && isPathMmapSafe(destPath)) {
+    if (writeProjectionFile && !out.stamp.empty() && isPathMmapSafe(destPath.toStdString())) {
         HistStringPool strings;
         const auto packMap = [&](const std::unordered_map<std::string, AffinityAccum> &src,
                                  bool includeCanonical) {
@@ -1177,7 +1177,7 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
                 {HistSecPathEntries, 8, asBytes(pathEntries)},
                 {HistSecCutoffs, 8, asBytes(cutoffs)},
             }};
-            if (writeMappedProjection(destPath, kHistoryAffinityMagic, kHistoryAffinityFormatVersion,
+            if (writeMappedProjection(destPath.toStdString(), kHistoryAffinityMagic, kHistoryAffinityFormatVersion,
                                       out.stamp, sections)) {
                 auto mapped = HistoryAffinitySnapshot::open(destPath, out.stamp);
                 if (mapped) {

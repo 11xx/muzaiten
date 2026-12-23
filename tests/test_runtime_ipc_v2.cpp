@@ -10,7 +10,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "domain/CoreSql.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
@@ -343,8 +343,8 @@ bool writeSelectedCoreFixture(const AppPaths::Profile &profile,
     selected.emplace_back(Value{std::string("version")}, Value{std::uint64_t{1}});
     selected.emplace_back(Value{std::string("operation")}, Value{operation});
     selected.emplace_back(Value{std::string("generation")}, Value{identity.installation});
-    return writePrivate(QDir(profile.root).filePath(QStringLiteral("checkpoint-restore.cbor")), Value{std::move(receipt)})
-        && writePrivate(QDir(profile.data).filePath(QStringLiteral("generations/selected.cbor")), Value{std::move(selected)});
+    return writePrivate(QDir(QString::fromStdString(profile.root)).filePath(QStringLiteral("checkpoint-restore.cbor")), Value{std::move(receipt)})
+        && writePrivate(QDir(QString::fromStdString(profile.data)).filePath(QStringLiteral("generations/selected.cbor")), Value{std::move(selected)});
 }
 
 bool waitForExtensionCatalogueReady(JsonIpcClient &client, const QString &extensionId)
@@ -456,15 +456,16 @@ struct RuntimeFixture {
             t.fileSize = QFileInfo(path).size();
             t.fileMtime = QFileInfo(path).lastModified().toSecsSinceEpoch();
             MetadataBlob::FullMetadata meta;
-            meta.codec = t.codec;
+            meta.codec = t.codec.toStdString();
             meta.sampleRateHz = t.sampleRateHz;
             meta.bitrateKbps = t.bitrateKbps;
             meta.bitDepth = t.bitDepth;
             meta.channels = t.channels;
-            meta.tags.insert(QStringLiteral("GENRE"), {genre});
-            meta.tags.insert(QStringLiteral("TITLE"), {title});
+            meta.tags.emplace("GENRE", std::vector<std::string>{genre.toStdString()});
+            meta.tags.emplace("TITLE", std::vector<std::string>{title.toStdString()});
             const auto encoded = MetadataBlob::encode(meta);
-            t.fullMetadataBlob = encoded.data;
+            t.fullMetadataBlob = QByteArray(
+                reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
             t.fullMetadataRawSize = encoded.rawSize;
             return t;
         };
@@ -653,16 +654,17 @@ struct RuntimeFixture {
             t.fileSize = QFileInfo(path).size();
             t.fileMtime = mtime;
             MetadataBlob::FullMetadata meta;
-            meta.codec = t.codec;
+            meta.codec = t.codec.toStdString();
             meta.sampleRateHz = t.sampleRateHz;
             meta.bitrateKbps = t.bitrateKbps;
             meta.bitDepth = t.bitDepth;
             meta.channels = t.channels;
-            meta.tags.insert(QStringLiteral("GENRE"), {genre});
-            meta.tags.insert(QStringLiteral("COMPOSER"), {composer});
-            meta.tags.insert(QStringLiteral("TITLE"), {title});
+            meta.tags.emplace("GENRE", std::vector<std::string>{genre.toStdString()});
+            meta.tags.emplace("COMPOSER", std::vector<std::string>{composer.toStdString()});
+            meta.tags.emplace("TITLE", std::vector<std::string>{title.toStdString()});
             const auto encoded = MetadataBlob::encode(meta);
-            t.fullMetadataBlob = encoded.data;
+            t.fullMetadataBlob = QByteArray(
+                reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
             t.fullMetadataRawSize = encoded.rawSize;
             return t;
         };
@@ -807,7 +809,7 @@ struct RuntimeFixture {
         hasPrevRuntimeDir = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
         prevRuntimeDir = qgetenv("XDG_RUNTIME_DIR");
         qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runDir));
-        socketPath = IpcSocket::serverPath(stateDir);
+        socketPath = QString::fromStdString(IpcSocket::serverPath(stateDir.toStdString()));
     }
 
     bool start(bool useSelectedGeneration = false)
@@ -1322,18 +1324,18 @@ void RuntimeIpcV2Test::playbackSpectrum()
             return frame;
         }
         void setProfile(const PlaybackProfile &) override {}
-        void setTimingAttempt(quint64 value) override { attempt = value; }
-        void play(const QString &) override { resume(); emit firstAudioRendered(attempt); }
-        void prepareNext(const QString &) override {}
+        void setTimingAttempt(std::uint64_t value) override { attempt = value; }
+        void play(const std::string &) override { resume(); emit firstAudioRendered(attempt); }
+        void prepareNext(const std::string &) override {}
         void pause() override { current = State::Paused; emit stateChanged(current); }
         void resume() override { current = State::Playing; emit stateChanged(current); }
         void stop() override { current = State::Stopped; emit stateChanged(current); }
-        void seek(qint64) override {}
+        void seek(std::int64_t) override {}
         void setVolume(double) override {}
         State state() const override { return current; }
         bool hasSource() const override { return current != State::Stopped; }
-        qint64 position() const override { return 0; }
-        qint64 duration() const override { return 2000; }
+        std::int64_t position() const override { return 0; }
+        std::int64_t duration() const override { return 2000; }
     };
 
     RuntimeFixture fx;
@@ -1358,13 +1360,13 @@ void RuntimeIpcV2Test::playbackSpectrum()
     QVERIFY(client.request(u"queue-jump"_s, {{u"index"_s, 0}}).value(u"ok"_s).toBool());
     auto *player = runtime.inlineRuntime()->player();
     QTRY_VERIFY(player->timebaseSnapshot().rate > 0);
-    QCOMPARE(muzaiten::ipc::classifyRuntimeCommand(u"playback-spectrum"_s, {}),
+    QCOMPARE(muzaiten::ipc::classifyRuntimeCommand("playback-spectrum", {}),
              muzaiten::ipc::CommandCategory::SemanticRead);
     const auto occurrence = player->currentOccurrenceId();
     const auto instance = player->playInstanceId();
     QCOMPARE(player->queue().size(), 2);
-    QVERIFY(!occurrence.isEmpty() && !instance.isEmpty());
-    const QJsonObject owner{{u"occurrence_id"_s, occurrence}, {u"play_instance_id"_s, instance},
+    QVERIFY(!occurrence.isEmpty() && !instance.empty());
+    const QJsonObject owner{{u"occurrence_id"_s, occurrence}, {u"play_instance_id"_s, QString::fromStdString(instance)},
                             {u"store_generation"_s, hello.value(u"generation"_s).toString()},
                             {u"incarnation"_s, hello.value(u"incarnation"_s)}};
     const auto query = [&](const QJsonObject &args) {
@@ -3244,8 +3246,8 @@ void RuntimeIpcV2Test::importedPlaylistLifecycle()
         using namespace muzaiten::musicdata;
         const auto generation = GenerationId::parse(fx.coreGeneration.toStdString());
         QVERIFY(generation.has_value());
-        const AppPaths::Profile profile{fx.stateRoot, fx.dataDir, fx.stateDir,
-                                      QDir(fx.stateRoot).filePath(u"cache"_s), QDir(fx.stateRoot).filePath(u"config"_s)};
+        const AppPaths::Profile profile{fx.stateRoot.toStdString(), fx.dataDir.toStdString(), fx.stateDir.toStdString(),
+                                      QDir(fx.stateRoot).filePath(u"cache"_s).toStdString(), QDir(fx.stateRoot).filePath(u"config"_s).toStdString()};
         const auto pair = HistoryPath::checked(profile, *generation);
         QVERIFY(pair.has_value());
         std::optional<CoreResult<void>> opened;
@@ -10111,7 +10113,7 @@ void RuntimeIpcV2Test::artworkColdLocalBeatsWarmCoreAndBatchHardening()
 
     // Verify no record body anywhere in Core contains the signed CDN URL or token!
     {
-        auto qdb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(fx.corePath->filePath()));
+        auto qdb = muzaiten::native::SqliteDb::open(std::filesystem::path(fx.corePath->filePath()));
         QVERIFY(qdb.has_value());
         auto q = qdb->prepare("SELECT body FROM record WHERE kind='evidence'");
         QVERIFY(q.has_value());
@@ -14166,7 +14168,7 @@ for raw in sys.stdin:
         submitCore(u"obs-art-seed"_s, std::move(batch));
     }
     {
-        detail::Database writer(fx.corePath->filePath().toStdString(), true);
+        detail::Database writer(fx.corePath->filePath(), true);
         detail::write(writer,
                       "INSERT INTO ops_observation_identity VALUES(1,?,?,'obsvc','track','trk-receipt','listing',?)",
                       extId.toStdString(), accountPin.toStdString(), listingId);

@@ -16,7 +16,7 @@ int runStorageCheck()
     } catch (const StoreGeneration::Refusal &failure) {
         StartupTiming::mark("generation_selected", false);
         report.phase = QStringLiteral("selection");
-        report.issues.append({QStringLiteral("generation"), failure.path, QString::fromUtf8(failure.what()), true});
+        report.issues.append({QStringLiteral("generation"), QString::fromStdString(failure.path), QString::fromUtf8(failure.what()), true});
     } catch (const StartupStorage::Failure &failure) {
         report = failure.report;
     }

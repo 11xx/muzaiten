@@ -146,7 +146,7 @@ ListenCommand makeListen(std::uint64_t utc, std::string id = {}, std::string occ
     setMember(at, "anchor", stringValue("start"));
     return {.id = id.empty() ? TypeId::mint("listen").format() : std::move(id),
         .recording = recordingA, .at = encodeRecord(at), .source = {}, .expectedFrontier = {},
-        .display = {}, .occurrence = std::move(occ), .snapshot = QByteArrayLiteral(R"({"title":"Synthetic"})"),
+        .display = {}, .occurrence = std::move(occ), .snapshot = std::string(R"({"title":"Synthetic"})"),
         .association = std::move(assoc)};
 }
 
@@ -406,7 +406,7 @@ int run(int argc, char **argv)
         require(cross.historyChanged && !cross.quarantine, "Failed to seed withheld listen");
 
         submit<void>(*owner, HistoryRuntimeRecord{"seed-play-event", "play-event/1",
-            QByteArrayLiteral(R"({"started_at":100,"track":{"title":"Seeded"}})")});
+            std::string(R"({"started_at":100,"track":{"title":"Seeded"}})")});
 
         printJson(QJsonObject{
             {"active_playlist", QString::fromStdString(*active.playlistId)},
@@ -530,7 +530,7 @@ int run(int argc, char **argv)
 
         // 3) New checkpointed runtime event
         submit<void>(*owner, HistoryRuntimeRecord{"post-cut-play-event", "play-event/1",
-            QByteArrayLiteral(R"({"started_at":250,"track":{"title":"Post-cut play"}})")});
+            std::string(R"({"started_at":250,"track":{"title":"Post-cut play"}})")});
 
         printJson(QJsonObject{{"new_listen", QString::fromStdString(newer.id)},
             {"applied_seq", qint64(cross.sequence)}});

@@ -179,7 +179,7 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
         const QString connName = QStringLiteral("search-worker-%1")
                                      .arg(QString::fromStdString(muzaiten::native::randomUuidV4()));
         m_db = new Database(connName);
-        if (!m_db->open(m_dbPath.path())) {
+        if (!m_db->open(QString::fromStdString(m_dbPath.path()))) {
             const QString err = m_db->lastError();
             delete m_db;
             m_db = nullptr;
@@ -388,7 +388,7 @@ void SearchWorker::startSelectedBuild(quint64 generation, const CacheSignature &
                     const QString connName = QStringLiteral("search-build-%1")
                         .arg(QString::fromStdString(muzaiten::native::randomUuidV4()));
                     Database bgDb(connName);
-                    if (!bgDb.openReadOnly(dbPath)) {
+                    if (!bgDb.openReadOnly(QString::fromStdString(dbPath))) {
                         outcome->error = Async::classifyStorageMessage(bgDb.lastError(), QStringLiteral("search_index"));
                     } else if (!bgDb.beginTransaction()) {
                         outcome->error = Async::classifyStorageMessage(bgDb.lastError(), QStringLiteral("search_index"));

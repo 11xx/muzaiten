@@ -51,7 +51,7 @@ namespace domain = muzaiten::domain;
 namespace md = muzaiten::musicdata;
 
 struct StoreFixtureFile {
-    static StoreFile at(const QString &path) { return StoreFile(path); }
+    static StoreFile at(const QString &path) { return StoreFile(path.toStdString()); }
 };
 
 namespace {
@@ -550,11 +550,11 @@ struct IsolatedPair {
         QDir().mkpath(runtimeDir);
         QFile::setPermissions(runtimeDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         profile = AppPaths::Profile{
-            root.path(),
-            root.filePath(u"data"_s),
-            root.filePath(u"state"_s),
-            root.filePath(u"cache"_s),
-            root.filePath(u"config"_s),
+            root.path().toStdString(),
+            root.filePath(u"data"_s).toStdString(),
+            root.filePath(u"state"_s).toStdString(),
+            root.filePath(u"cache"_s).toStdString(),
+            root.filePath(u"config"_s).toStdString(),
         };
         auto cp = domain::CorePath::checked(profile, generation);
         auto hp = domain::HistoryPath::checked(profile, generation);
@@ -861,7 +861,7 @@ private slots:
         }));
 
         // Seed ops_observation_identity coordinates matching legacy media/ytm + scope=0 proofs.
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         const QString seedCoords = QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
@@ -891,7 +891,7 @@ private slots:
             .arg(QString::fromStdString(artMedia), QString::fromStdString(recFix), QString::fromStdString(lstFix));
         runSql(dbFile, seedCoords);
 
-        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
+        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
 
         // Dry-run via CLI.
         const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
@@ -931,7 +931,7 @@ private slots:
         QCOMPARE(applied.json.value(u"replayed"_s).toBool(), false);
 
         // Byte-level immutability: zero pre-existing rows edited or deleted.
-        const auto afterSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
+        const auto afterSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
         assertNoPreExistingRowMutated(beforeSnap, afterSnap);
 
         // Verify post-conversion graph, personal state preservation, and OLAK / fixture retention.
@@ -1013,7 +1013,7 @@ private slots:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-r1", std::move(batch), {}});
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
@@ -1137,7 +1137,7 @@ private slots:
         }));
 
         // Downgrade to exact v29 layout with all three collision groups, then upgrade cleanly to v34.
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         const QString v29Sql = QStringLiteral(
             "DROP TABLE IF EXISTS ops_retired_listing_owner;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
@@ -1194,7 +1194,7 @@ private slots:
             QVERIFY(!chkC && chkC.error().detail == "observation_identity_collision");
         }
 
-        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
+        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
         const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
             {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
         QVERIFY2(dry.exitCode == 0, dry.diag().constData());
@@ -1204,7 +1204,7 @@ private slots:
             {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
              u"--apply"_s, u"--confirm-digest"_s, dry.json.value(u"plan_digest"_s).toString(), u"--extensions-path"_s, extDir});
         QVERIFY2(apply.exitCode == 0, apply.stderrBytes.constData());
-        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath()));
+        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath())));
 
         // Zero observation_identity_collision errors afterward, including on retired v29 account lookups!
         {
@@ -1292,7 +1292,7 @@ private slots:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-v29-map", std::move(batch), {}});
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         const QString v29Sql = QStringLiteral(
             "DROP TABLE IF EXISTS ops_retired_listing_owner;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
@@ -1376,13 +1376,13 @@ private slots:
         QCOMPARE(staleApply.json.value(u"code"_s).toString(), u"StaleRevision"_s);
 
         // Apply with current digest succeeds and retains EVERY v29 row with exact swapped subject_kind -> public_id.
-        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
+        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
         QVERIFY2(beforeSnap.ok(), beforeSnap.error.c_str());
         const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
             {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
              u"--apply"_s, u"--confirm-digest"_s, finalDigest, u"--extensions-path"_s, extDir});
         QVERIFY2(apply.exitCode == 0, apply.diag().constData());
-        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath()));
+        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath())));
 
         QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), qint64(12));
         QCOMPARE(queryInt(dbFile, QStringLiteral(
@@ -1506,7 +1506,7 @@ private slots:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-unrel", std::move(batch), {}});
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
@@ -1529,13 +1529,13 @@ private slots:
         QCOMPARE(counts.value(u"mahaf_account_listings_linked"_s).toInt(), 0);
         QCOMPARE(counts.value(u"skipped_unmapped"_s).toInt(), 1); // recWrongSvc (service_mismatch)
 
-        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
+        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
         QVERIFY2(beforeSnap.ok(), beforeSnap.error.c_str());
         const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
             {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
              u"--apply"_s, u"--confirm-digest"_s, dry.json.value(u"plan_digest"_s).toString(), u"--extensions-path"_s, extDir});
         QVERIFY2(apply.exitCode == 0, apply.diag().constData());
-        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath()));
+        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath())));
 
         // Neither keyOrd nor keyCol nor keyMahaf promoted to scope=0; only keyShared promoted.
         QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='12345678901'"), qint64(0));
@@ -1672,7 +1672,7 @@ private slots:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-xgrp", std::move(batch), {}});
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
@@ -1707,13 +1707,13 @@ private slots:
         QCOMPARE(counts.value(u"releases_remapped"_s).toInt(), 0);
         QCOMPARE(counts.value(u"collision_groups_resolved"_s).toInt(), 0);
 
-        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
+        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
         QVERIFY2(beforeSnap.ok(), beforeSnap.error.c_str());
         const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
             {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
              u"--apply"_s, u"--confirm-digest"_s, dry.json.value(u"plan_digest"_s).toString(), u"--extensions-path"_s, extDir});
         QVERIFY2(apply.exitCode == 0, apply.diag().constData());
-        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath()));
+        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath())));
 
         // All 8 overlapping groups remain untouched; vidOk converted cleanly.
         QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key IN ('XGrpA000001','XGrpC000002')"), qint64(4));
@@ -1794,8 +1794,8 @@ private slots:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-immut-pl", domain::PlaylistCommand{pl}, {}});
         }));
 
-        const QString coreDb = pair.corePath->filePath();
-        const QString histDb = pair.historyPath->filePath();
+        const QString coreDb = QString::fromStdString(pair.corePath->filePath());
+        const QString histDb = QString::fromStdString(pair.historyPath->filePath());
 
         // Confirm 2 anonymous records exist with NULL public_id and History has non-listen history_record rows.
         QCOMPARE(queryInt(coreDb, "SELECT count(*) FROM ext x JOIN identity i ON i.rid=x.rid WHERE i.public_id IS NULL"), qint64(2));
@@ -1926,7 +1926,7 @@ private slots:
             return true;
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
@@ -2065,7 +2065,7 @@ private slots:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-extown", std::move(batch), {}});
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','@extension','youtube','video','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','@extension','youtube-music','video','%1','listing','%3');"
@@ -2141,7 +2141,7 @@ private slots:
                 return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-safe", std::move(batch), {}});
             }));
 
-            const QString dbFile = pair.corePath->filePath();
+            const QString dbFile = QString::fromStdString(pair.corePath->filePath());
             runSql(dbFile, QStringLiteral(
                 "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
                 "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
@@ -2156,7 +2156,7 @@ private slots:
             QFile::remove(lockPath);
 
             // Capture hashes of Core/History/WAL/SHM before dry-run.
-            const QString histFile = pair.historyPath->filePath();
+            const QString histFile = QString::fromStdString(pair.historyPath->filePath());
             const QStringList storeFiles{dbFile, dbFile + u"-wal"_s, dbFile + u"-shm"_s,
                                          histFile, histFile + u"-wal"_s, histFile + u"-shm"_s};
             QMap<QString, QByteArray> hashesBefore;
@@ -2248,7 +2248,7 @@ private slots:
             const QString extDir = pair.root.filePath(u"manifests"_s);
             QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
 
-            const QString dbFile = pair.corePath->filePath();
+            const QString dbFile = QString::fromStdString(pair.corePath->filePath());
             runSql(dbFile, QStringLiteral(
                 "DROP TABLE IF EXISTS ops_retired_listing_owner;"
                 "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
@@ -2343,7 +2343,7 @@ private slots:
                                .arg(QString::fromStdString(s.key), QString::fromStdString(s.lstOld));
                 }
                 sql += u"COMMIT;"_s;
-                runSql(pair.corePath->filePath(), sql);
+                runSql(QString::fromStdString(pair.corePath->filePath()), sql);
             }
 
             const std::vector<domain::ExtensionConversionManifest> manifests{ytmConversionManifest()};
@@ -2486,7 +2486,7 @@ private slots:
             return true;
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
@@ -2650,7 +2650,7 @@ private slots:
             return true;
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','recording','%1','listing','%3');")
@@ -2693,7 +2693,7 @@ private slots:
         const StoreFile libFile = StoreFixtureFile::at(pair.root.filePath(u"library.sqlite"_s));
         {
             Database initDb(u"s1-3c-rb-lib"_s);
-            QVERIFY(initDb.open(libFile.path()));
+            QVERIFY(initDb.open(QString::fromStdString(libFile.path())));
         }
         LibraryReader::Paths readerPaths{libFile, {}, {}, {}};
         LibraryReader reader(readerPaths, std::make_shared<const domain::CorePath>(*pair.corePath));
@@ -2762,7 +2762,7 @@ private slots:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-v33-mig", std::move(batch), {}});
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         // Seed v33 rows and downgrade cleanly to exact v33 schema (without v34 retirement/conversion tables).
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
@@ -2893,14 +2893,14 @@ private slots:
             const auto futureGen = domain::GenerationId::mint();
             const auto futureCore = domain::CorePath::checked(stores.profile(), futureGen);
             QVERIFY(futureCore.has_value());
-            QVERIFY(QDir().mkpath(QFileInfo(futureCore->filePath()).dir().absolutePath()));
-            QVERIFY(QFile::copy(dbFile, futureCore->filePath()));
-            runSql(futureCore->filePath(), u"PRAGMA user_version = 35; PRAGMA wal_checkpoint(TRUNCATE);"_s);
-            const QByteArray futureHash = sha256File(futureCore->filePath());
+            QVERIFY(QDir().mkpath(QFileInfo(QString::fromStdString(futureCore->filePath())).dir().absolutePath()));
+            QVERIFY(QFile::copy(dbFile, QString::fromStdString(futureCore->filePath())));
+            runSql(QString::fromStdString(futureCore->filePath()), u"PRAGMA user_version = 35; PRAGMA wal_checkpoint(TRUNCATE);"_s);
+            const QByteArray futureHash = sha256File(QString::fromStdString(futureCore->filePath()));
             const auto refused = domain::CoreStore::open(*futureCore);
             QVERIFY(!refused.has_value());
             QCOMPARE(refused.error().code, domain::CoreErrorCode::UnknownSchema);
-            QCOMPARE(sha256File(futureCore->filePath()), futureHash);
+            QCOMPARE(sha256File(QString::fromStdString(futureCore->filePath())), futureHash);
         }
     }
 
@@ -2927,7 +2927,7 @@ private slots:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-big-chunk", std::move(batch), {}});
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         // Seed 7,000 non-playable v29 collision groups (14,000 v29 rows, ~5.5 MiB report JSON > 4 MiB chunk target).
         constexpr int kGroups = 7000;
         runSql(dbFile, QStringLiteral(
@@ -3143,7 +3143,7 @@ for raw in sys.stdin:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-r7", std::move(batch), {}});
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
@@ -3412,7 +3412,7 @@ for raw in sys.stdin:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-multi-neg", std::move(batch), {}});
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-a','youtube','video','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-a','youtube-music','video','%1','listing','%3');"
@@ -3465,7 +3465,7 @@ for raw in sys.stdin:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-malformed-rcpt", std::move(batch), {}});
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','artist','%1','artist','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','artist','%1','listing','%3');")
@@ -3687,7 +3687,7 @@ for raw in sys.stdin:
             return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-proj-pub", std::move(batch), {}});
         }));
 
-        const QString dbFile = pair.corePath->filePath();
+        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
         // Account-scoped observation coordinate points to a distinct held scope="public" listing.
         runSql(dbFile, QStringLiteral(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-a','youtube','video','%1','recording','%2');"

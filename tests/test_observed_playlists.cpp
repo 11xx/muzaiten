@@ -115,7 +115,7 @@ void verifyArtwork()
     check(root.isValid(), "Fixture directory");
     const auto profileFor = [&](QString sub) {
         AppPaths::Profile profile;
-        profile.root = root.filePath(sub);
+        profile.root = root.filePath(sub).toStdString();
         profile.data = profile.root + "/data";
         profile.state = profile.root + "/state";
         profile.config = profile.root + "/config";
@@ -131,7 +131,7 @@ void verifyArtwork()
     setMember(pointer, "generation", stringValue(generation.text()));
     setMember(pointer, "version", Value{std::uint64_t{1}});
     const auto raw = encodeRecord(pointer);
-    QFile selected(profile.data + "/generations/selected.cbor");
+    QFile selected(QString::fromStdString(profile.data + "/generations/selected.cbor"));
     check(selected.open(QIODevice::NewOnly | QIODevice::WriteOnly)
           && selected.setPermissions(QFile::ReadOwner | QFile::WriteOwner)
           && selected.write(reinterpret_cast<const char *>(raw.data()), qint64(raw.size())) == qint64(raw.size()),
@@ -168,7 +168,7 @@ void verifyArtwork()
         setMember(body, "key", stringValue("T"));
         seed(RecordKind::Listing, body);
         link(id, "listing-of", rec);
-        d::detail::Database writer(path.filePath().toStdString(), true);
+        d::detail::Database writer(path.filePath(), true);
         d::detail::write(writer, "INSERT INTO ops_observation_identity VALUES(?,?,?,'music','track','T','listing',?)",
                          id == pub ? 0 : 1, id == pub ? "" : "extension", id == pub ? "" : "one", id);
     }
@@ -358,7 +358,7 @@ int main(int argc, char **argv)
     QTemporaryDir temp;
     CHECK(temp.isValid());
     AppPaths::Profile profile;
-    profile.data = temp.filePath("data");
+    profile.data = temp.filePath("data").toStdString();
     auto first = track("first");
     first["added_at_ms"] = 1711111111234LL;
     auto second = track("second");
@@ -370,10 +370,10 @@ int main(int argc, char **argv)
     {
         ObservedPlaylists store(profile);
         CHECK(store.list(&error).empty() && error.isEmpty());
-        CHECK(!QFile::exists(profile.data));
+        CHECK(!QFile::exists(QString::fromStdString(profile.data)));
         auto card = detail(all, 3);
         card["kind"] = "page";
-        CHECK(store.observe(card).empty() && !QFile::exists(profile.data));
+        CHECK(store.observe(card).empty() && !QFile::exists(QString::fromStdString(profile.data)));
         const auto seen = store.observe(detail(Array::array({first}), 3, true), &error);
         CHECK(!seen.empty() && !jsonqt::boolField(seen, "complete"));
         id = jsonqt::qstr(seen, "id");
@@ -612,13 +612,13 @@ int main(int argc, char **argv)
     // A schema 1 payload is a compressed array with no saved-head boundary.
     // A subsequent write must not manufacture a boundary for the older row.
     AppPaths::Profile old;
-    old.data = temp.filePath("legacy");
+    old.data = temp.filePath("legacy").toStdString();
     ObservedPlaylists legacy(old);
     const auto original = legacy.observe(detail(Array::array({first}), 1));
     const auto oldId = jsonqt::qstr(original, "id");
     const auto array = qCompress(jsonqt::toJsonBytes(jsonqt::fieldArray(original, "items")), 1);
     sqlite3 *db = nullptr;
-    CHECK(sqlite3_open_v2(QFile::encodeName(old.data + "/observed-playlists.sqlite"_L1).constData(),
+    CHECK(sqlite3_open_v2((old.data + "/observed-playlists.sqlite").c_str(),
                           &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
     const auto downgrade = "PRAGMA user_version=1; UPDATE versions SET items=x'" + array.toHex() + "'";
     CHECK(sqlite3_exec(db, downgrade.constData(), nullptr, nullptr, nullptr) == SQLITE_OK);

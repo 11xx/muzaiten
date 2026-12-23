@@ -108,7 +108,9 @@ namespace {
 class ReadStores final {
 public:
     ReadStores(LibraryReader::Paths storePaths, const QString &coreFile)
-        : importLane(coreFile.isEmpty() && storePaths.selectedHistory ? storePaths.selectedHistory->corePath().filePath() : coreFile,
+        : importLane(coreFile.isEmpty() && storePaths.selectedHistory
+                         ? storePaths.selectedHistory->corePath().filePath()
+                         : coreFile.toStdString(),
                      [this] { core.store.reset(); }), paths(std::move(storePaths)),
           library(QString::fromStdString(muzaiten::native::randomUuidV4())),
           playlists(QString::fromStdString(muzaiten::native::randomUuidV4())), m_featuresStamp(featureStamp(this->paths.features))
@@ -117,7 +119,7 @@ public:
     bool open(QString &error)
     {
         if (libraryReady) return true;
-        if (!library.openReadOnly(paths.library.path())) {
+        if (!library.openReadOnly(QString::fromStdString(paths.library.path()))) {
             error = library.lastError();
             return false;
         }
@@ -129,15 +131,15 @@ public:
     {
         refreshFeatures();
         if (ready) return;
-        if (!paths.playlists.isEmpty() && !playlists.openReadOnly(paths.playlists.path())) {
+        if (!paths.playlists.isEmpty() && !playlists.openReadOnly(QString::fromStdString(paths.playlists.path()))) {
             throw std::runtime_error(playlists.lastError().toStdString());
         }
-        history = std::make_unique<ListenHistoryStore>(paths.history.path(), ListenHistoryStore::Access::ReadOnly);
+        history = std::make_unique<ListenHistoryStore>(QString::fromStdString(paths.history.path()), ListenHistoryStore::Access::ReadOnly);
         if (!paths.history.isEmpty() && !history->isOpen()) {
             throw std::runtime_error(history->lastError().toStdString());
         }
         if (!paths.selectedHistory && paths.delivery.legacyBridge && !paths.history.isEmpty() &&
-            !history->bindBridgedDeliveries(paths.delivery.file.path()))
+            !history->bindBridgedDeliveries(QString::fromStdString(paths.delivery.file.path())))
             throw std::runtime_error("Could not read the legacy delivery ledger");
         ready = true;
     }
@@ -328,7 +330,7 @@ public:
                     return;
                 }
                 if (failure == OpenFailure::DisabledByEnv
-                    || failure == OpenFailure::NotRegularFile || !muzaiten::projections::isPathMmapSafe(dest))
+                    || failure == OpenFailure::NotRegularFile || !muzaiten::projections::isPathMmapSafe(dest.toStdString()))
                     return;
                 const auto outcome = muzaiten::projections::compileCatalogueProjection(
                     owned.library, *path, core, {}, cancelled, true, &payload.browse, payload.excludedKey);
@@ -369,7 +371,7 @@ LibraryReader::LibraryReader(Paths paths)
 LibraryReader::LibraryReader(Paths paths, std::shared_ptr<const muzaiten::domain::CorePath> catalogue)
     : m_catalogue(std::move(catalogue))
     , m_impl(std::make_unique<Impl>(muzaiten::native::EventLoop::requireCurrent(), m_alive.token(), std::move(paths),
-                                    m_catalogue ? m_catalogue->filePath() : QString()))
+                                    m_catalogue ? QString::fromStdString(m_catalogue->filePath()) : QString()))
 {
 }
 
@@ -480,10 +482,11 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
             row.timeKnown = seconds.has_value();
             row.listenId = QString::fromStdString(*entry.listen.id);
             row.listenedAtSecs = seconds.value_or(0);
-            const auto parsedSnap = muzaiten::jsonqt::parseJsonObject(entry.snapshot);
+            const auto parsedSnap = muzaiten::jsonqt::parseJsonObject(
+                QByteArray::fromRawData(entry.snapshot.data(), static_cast<qsizetype>(entry.snapshot.size())));
             row.track = ListenHistoryStore::trackFromSnapshot(
                 parsedSnap ? *parsedSnap : muzaiten::native::Json::object());
-            if (entry.snapshot.isEmpty()) {
+            if (entry.snapshot.empty()) {
                 const auto *display = musicdata::member(body, "display");
                 const auto text = [display](const char *name) {
                     const auto *value = musicdata::get<std::string>(musicdata::member(display, name));
@@ -2133,10 +2136,13 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                         if (row.hasSummary) {
                             ref.title = QString::fromUtf8(row.title.data(), static_cast<qsizetype>(row.title.size()));
                         } else if (!row.archive.empty()) {
-                            const auto bytes = QByteArray::fromRawData(reinterpret_cast<const char *>(row.archive.data()),
-                                static_cast<qsizetype>(row.archive.size()));
-                            const auto decoded = MetadataBlob::decodeChecked(bytes, row.archiveSize, 256 * 1024);
-                            if (decoded) ref.title = MetadataBlob::summarizeCaptured(*decoded, ref.filename).title;
+                            const auto decoded = MetadataBlob::decodeChecked(
+                                std::span<const std::uint8_t>(row.archive.data(), row.archive.size()),
+                                row.archiveSize, 256 * 1024);
+                            if (decoded) {
+                                ref.title = QString::fromStdString(
+                                    MetadataBlob::summarizeCaptured(*decoded, ref.filename.toStdString()).title);
+                            }
                         }
                     }
                 }, cancelled));
@@ -2375,7 +2381,16 @@ QVector<Artist> LibraryReader::Stores::mpdAlbumArtists() const
 {
     if (!selectedCatalogue) return library.mpdAlbumArtists();
     return readCoreStore(coreCache, *selectedCatalogue, [](const CoreStore &core) {
-        return requireRead(core.mpdAlbumArtists());
+        const auto rows = requireRead(core.mpdAlbumArtists());
+        QVector<Artist> out;
+        out.reserve(static_cast<qsizetype>(rows.size()));
+        for (const auto &r : rows) {
+            Artist a;
+            a.name = QString::fromStdString(r.name);
+            a.albumCount = r.albumCount;
+            out.push_back(std::move(a));
+        }
+        return out;
     });
 }
 
@@ -2383,7 +2398,19 @@ QVector<Album> LibraryReader::Stores::mpdAlbumsForArtist(const QString &artist, 
 {
     if (!selectedCatalogue) return library.mpdAlbumsForArtist(artist, musicDirectory);
     return readCoreStore(coreCache, *selectedCatalogue, [&](const CoreStore &core) {
-        return requireRead(core.mpdAlbumsForArtist(artist));
+        const auto rows = requireRead(core.mpdAlbumsForArtist(artist.toStdString()));
+        QVector<Album> out;
+        out.reserve(static_cast<qsizetype>(rows.size()));
+        for (const auto &r : rows) {
+            Album a;
+            a.title = QString::fromStdString(r.title);
+            a.albumArtistName = QString::fromStdString(r.albumArtistName);
+            a.date = QString::fromStdString(r.date);
+            a.representativeDir = QString::fromStdString(r.representativeDir);
+            a.trackCount = r.trackCount;
+            out.push_back(std::move(a));
+        }
+        return out;
     });
 }
 
@@ -2391,8 +2418,34 @@ QVector<Track> LibraryReader::Stores::mpdTracksForArtist(const QString &artist, 
     const QStringList &albums) const
 {
     if (!selectedCatalogue) return library.mpdTracksForArtist(artist, musicDirectory, albums);
+    std::vector<std::string> stdAlbums;
+    stdAlbums.reserve(static_cast<std::size_t>(albums.size()));
+    for (const QString &a : albums) stdAlbums.push_back(a.toStdString());
     return readCoreStore(coreCache, *selectedCatalogue, [&](const CoreStore &core) {
-        return requireRead(core.mpdTracksForArtist(artist, albums));
+        const auto rows = requireRead(core.mpdTracksForArtist(artist.toStdString(), stdAlbums));
+        QVector<Track> out;
+        out.reserve(static_cast<qsizetype>(rows.size()));
+        for (const auto &r : rows) {
+            Track t;
+            t.path = QString::fromStdString(r.path);
+            t.parentDir = QString::fromStdString(r.parentDir);
+            t.filename = QString::fromStdString(r.filename);
+            t.title = QString::fromStdString(r.title);
+            t.artistName = QString::fromStdString(r.artistName);
+            t.albumArtistName = QString::fromStdString(r.albumArtistName);
+            t.albumTitle = QString::fromStdString(r.albumTitle);
+            t.trackNumber = r.trackNumber;
+            t.discNumber = r.discNumber;
+            t.durationMs = r.durationMs;
+            t.date = QString::fromStdString(r.date);
+            t.musicBrainz.artistId = QString::fromStdString(r.mbArtistId);
+            t.musicBrainz.albumArtistId = QString::fromStdString(r.mbAlbumArtistId);
+            t.musicBrainz.releaseId = QString::fromStdString(r.mbReleaseId);
+            t.musicBrainz.recordingId = QString::fromStdString(r.mbRecordingId);
+            t.musicBrainz.trackId = QString::fromStdString(r.mbTrackId);
+            out.push_back(std::move(t));
+        }
+        return out;
     });
 }
 

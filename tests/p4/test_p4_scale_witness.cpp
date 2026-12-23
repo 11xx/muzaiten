@@ -261,27 +261,27 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
         listenerId = inst->listener;
     }
 
-    const QString coreFile = pair->corePath().filePath();
+    const QString coreFile = QString::fromStdString(pair->corePath().filePath());
 
     // Pre-encode a small pool of genuine zstd-compressed MetadataBlobs so backfill decoding is real.
     constexpr int kArchivePoolSize = 64;
     std::array<MetadataBlob::Encoded, kArchivePoolSize> archivePool;
     for (int p = 0; p < kArchivePoolSize; ++p) {
         MetadataBlob::FullMetadata meta;
-        meta.codec = QStringLiteral("flac");
+        meta.codec = "flac";
         meta.sampleRateHz = 44100;
         meta.bitrateKbps = 900;
         meta.channels = 2;
         meta.bitDepth = 16;
-        meta.tags.insert(QStringLiteral("TITLE"), {QStringLiteral("Scale Track %1").arg(p)});
-        meta.tags.insert(QStringLiteral("ARTIST"), {QStringLiteral("Scale Artist %1").arg(p % 16)});
-        meta.tags.insert(QStringLiteral("ALBUMARTIST"), {QStringLiteral("Scale Artist %1").arg(p % 16)});
-        meta.tags.insert(QStringLiteral("ALBUM"), {QStringLiteral("Scale Album %1").arg(p % 8)});
-        meta.tags.insert(QStringLiteral("DATE"), {QStringLiteral("2025")});
-        meta.tags.insert(QStringLiteral("TRACKNUMBER"), {QString::number((p % 12) + 1)});
-        meta.tags.insert(QStringLiteral("DISCNUMBER"), {QStringLiteral("1")});
-        meta.tags.insert(QStringLiteral("GENRE"), {QStringLiteral("Electronic")});
-        meta.tags.insert(QStringLiteral("RATING"), {QString::number(20 + (p % 5) * 20)});
+        meta.tags.emplace("TITLE", std::vector<std::string>{"Scale Track " + std::to_string(p)});
+        meta.tags.emplace("ARTIST", std::vector<std::string>{"Scale Artist " + std::to_string(p % 16)});
+        meta.tags.emplace("ALBUMARTIST", std::vector<std::string>{"Scale Artist " + std::to_string(p % 16)});
+        meta.tags.emplace("ALBUM", std::vector<std::string>{"Scale Album " + std::to_string(p % 8)});
+        meta.tags.emplace("DATE", std::vector<std::string>{"2025"});
+        meta.tags.emplace("TRACKNUMBER", std::vector<std::string>{std::to_string((p % 12) + 1)});
+        meta.tags.emplace("DISCNUMBER", std::vector<std::string>{"1"});
+        meta.tags.emplace("GENRE", std::vector<std::string>{"Electronic"});
+        meta.tags.emplace("RATING", std::vector<std::string>{std::to_string(20 + (p % 5) * 20)});
         archivePool[static_cast<std::size_t>(p)] = MetadataBlob::encode(meta);
     }
 
@@ -438,7 +438,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             sqlite3_bind_text(insCapture, 2, recId.c_str(), static_cast<int>(recId.size()), SQLITE_TRANSIENT);
             sqlite3_bind_blob(insCapture, 3, emptyMapBytes.data(), static_cast<int>(emptyMapBytes.size()), SQLITE_STATIC);
             sqlite3_bind_text(insCapture, 4, evId.c_str(), static_cast<int>(evId.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_blob(insCapture, 5, enc.data.constData(), static_cast<int>(enc.data.size()), SQLITE_STATIC);
+            sqlite3_bind_blob(insCapture, 5, enc.data.data(), static_cast<int>(enc.data.size()), SQLITE_STATIC);
             sqlite3_bind_int64(insCapture, 6, enc.rawSize);
             sqlite3_bind_blob(insCapture, 7, comparableBytes.data(), static_cast<int>(comparableBytes.size()), SQLITE_STATIC);
             sqlite3_bind_blob(insCapture, 8, emptyMapBytes.data(), static_cast<int>(emptyMapBytes.size()), SQLITE_STATIC);
@@ -586,18 +586,18 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
     {
         const auto stores = StoreGeneration::select();
         Database libDb(QStringLiteral("scale-seed-lib"));
-        if (!libDb.open(stores.library(true).path())) {
+        if (!libDb.open(QString::fromStdString(stores.library(true).path()))) {
             if (errorOut) *errorOut = QStringLiteral("Failed to open library.sqlite for seeding");
             return false;
         }
         ScanRoot root;
-        root.name = QStringLiteral("Synthetic Scale");
-        root.path = QStringLiteral("/synthetic-scale-lib");
+        root.name = "Synthetic Scale";
+        root.path = "/synthetic-scale-lib";
         root.scanEnabled = true;
         root.libraryEnabled = true;
         (void)libDb.saveScanRoot(root);
 
-        SettingsStore stateStore(stores.settings(true).path());
+        SettingsStore stateStore(QString::fromStdString(stores.settings(true).path()));
         (void)stateStore.setSetting(QStringLiteral("scrobble.offline"), QStringLiteral("true"));
         (void)stateStore.setSetting(QStringLiteral("extensions/secret-backend"), QStringLiteral("session-memory"));
     }
@@ -654,7 +654,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
     }
 
     // 6. Write a CatalogueSnapshot mapped projection (.idx) matching the scale (capped at 100K entries if 1M to keep fixture disk modest, or full N).
-    const QString catalogueIdxPath = QDir(AppPaths::cacheDir(profile, true)).filePath(QStringLiteral("scale-catalogue.idx"));
+    const QString catalogueIdxPath = QDir(QString::fromStdString(AppPaths::cacheDir(profile, true))).filePath(QStringLiteral("scale-catalogue.idx"));
     {
         CatalogueBuildInput input;
         input.searchCacheFormatVersion = 1;
@@ -772,7 +772,7 @@ bool loadScaleFixtureInfo(const QString &rootPath, ScaleFixtureInfo &info, QStri
         if (errorOut) *errorOut = QString::fromStdString(corePath.error().detail);
         return false;
     }
-    info.coreFile = corePath->filePath();
+    info.coreFile = QString::fromStdString(corePath->filePath());
     return true;
 }
 

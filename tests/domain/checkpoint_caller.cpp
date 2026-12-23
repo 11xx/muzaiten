@@ -160,7 +160,7 @@ ListenCommand listen(std::uint64_t t)
     setMember(at, "anchor", stringValue("start"));
     return {.id = TypeId::mint("listen").format(), .recording = recordingId,
         .at = encodeRecord(at), .source = {}, .expectedFrontier = {}, .display = {}, .occurrence = {},
-        .snapshot = QByteArrayLiteral(R"({"path":"https://synthetic.invalid/play?credential=unsafe","token":"scratch-token"})")};
+        .snapshot = std::string(R"({"path":"https://synthetic.invalid/play?credential=unsafe","token":"scratch-token"})")};
 }
 
 void seed(DomainCoordinator &owner)
@@ -205,7 +205,7 @@ void seed(DomainCoordinator &owner)
         .history = {{History, encodeRecord(lineage)}, {Listen, encodeRecord(archived)}}}});
     require(stored.historyChanged && !stored.quarantine, "Cannot seed held occurrence witness");
     submit<void>(owner, HistoryRuntimeRecord{"fixture-play-event", "play-event/1",
-        QByteArrayLiteral(R"({"started_at":10,"track":{"title":"Retained","path":"https://synthetic.invalid/live?token=redacted"},"token":"fixture-live-token"})")});
+        std::string(R"({"started_at":10,"track":{"title":"Retained","path":"https://synthetic.invalid/live?token=redacted"},"token":"fixture-live-token"})")});
     std::cout << *retired.playlistId << '\n' << *active.playlistId << '\n'
         << *current.playlistId << '\n' << *saved.playlistId << '\n';
 }

@@ -510,8 +510,10 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
     RawFdReader media(fd);
     if (media.isValid() && media.seek(0)) {
         if (const auto header = readRatingContainer(media, suffix, false)) {
-            const auto compatible = [&](const QString &key, const std::optional<QStringList> &raw) {
-                const auto mapped = metadata.tags.value(key);
+            const auto compatible = [&](const std::string &key, const std::optional<std::vector<std::string>> &raw) {
+                const auto it = metadata.tags.find(key);
+                const std::vector<std::string> empty;
+                const auto &mapped = it != metadata.tags.end() ? it->second : empty;
                 if (!raw) return mapped.empty();
                 auto cursor = raw->cbegin();
                 for (const auto &value : mapped) {
@@ -521,11 +523,11 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
                 }
                 return true;
             };
-            const auto ratingKey = QStringLiteral("RATING"), fmpsKey = QStringLiteral("FMPS_RATING");
+            const std::string ratingKey("RATING"), fmpsKey("FMPS_RATING");
             if (compatible(ratingKey, header->fields.rating) && compatible(fmpsKey, header->fields.fmps)) {
-                const auto set = [&](const QString &key, const std::optional<QStringList> &values) {
-                    if (values) metadata.tags.insert(key, *values);
-                    else metadata.tags.remove(key);
+                const auto set = [&](const std::string &key, const std::optional<std::vector<std::string>> &values) {
+                    if (values) metadata.tags[key] = *values;
+                    else metadata.tags.erase(key);
                 };
                 set(ratingKey, header->fields.rating);
                 set(fmpsKey, header->fields.fmps);
@@ -628,14 +630,14 @@ Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, Metad
     track.codec = readCodec(audio, suffix);
     if (fullMetadata != nullptr) {
         for (auto it = properties.begin(); it != properties.end(); ++it) {
-            QStringList values;
-            values.reserve(static_cast<int>(it->second.size()));
+            std::vector<std::string> values;
+            values.reserve(it->second.size());
             for (const auto &value : it->second) {
-                values.append(toQString(value));
+                values.push_back(toQString(value).toStdString());
             }
-            fullMetadata->tags.insert(toQString(it->first), values);
+            fullMetadata->tags[toQString(it->first).toStdString()] = std::move(values);
         }
-        fullMetadata->codec = track.codec;
+        fullMetadata->codec = track.codec.toStdString();
     }
     applyProperties(track, properties);
     return track;
@@ -643,17 +645,18 @@ Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, Metad
 
 void TagReader::applyCapturedTags(Track &track, const MetadataBlob::FullMetadata &capture)
 {
-    const auto summary = MetadataBlob::summarizeCaptured(capture, track.filename);
-    track.title = summary.title;
-    track.artistName = summary.artistName;
-    track.albumArtistName = summary.albumArtistName;
-    track.albumTitle = summary.albumTitle;
-    track.titleSort = summary.titleSort;
-    track.artistSort = summary.artistSort;
-    track.albumArtistSort = summary.albumArtistSort;
-    track.albumSort = summary.albumSort;
-    track.date = summary.date;
-    track.originalDate = summary.originalDate;
+    const auto summary = MetadataBlob::summarizeCaptured(capture, track.filename.toStdString());
+    const auto q = [](const std::string &s) { return QString::fromStdString(s); };
+    track.title = q(summary.title);
+    track.artistName = q(summary.artistName);
+    track.albumArtistName = q(summary.albumArtistName);
+    track.albumTitle = q(summary.albumTitle);
+    track.titleSort = q(summary.titleSort);
+    track.artistSort = q(summary.artistSort);
+    track.albumArtistSort = q(summary.albumArtistSort);
+    track.albumSort = q(summary.albumSort);
+    track.date = q(summary.date);
+    track.originalDate = q(summary.originalDate);
     track.trackNumber = summary.trackNumber;
     track.trackTotal = summary.trackTotal;
     track.discNumber = summary.discNumber;
@@ -662,17 +665,17 @@ void TagReader::applyCapturedTags(Track &track, const MetadataBlob::FullMetadata
     track.bitrateKbps = summary.bitrateKbps;
     track.channels = summary.channels;
     track.bitDepth = summary.bitDepth;
-    if (!summary.codec.isEmpty()) track.codec = summary.codec;
+    if (!summary.codec.empty()) track.codec = q(summary.codec);
     if (summary.rating0To100 >= 0) {
         track.rating0To100 = summary.rating0To100;
         track.ratingSource = summary.ratingSource;
     }
-    track.musicBrainz.artistId = summary.mbArtistId;
-    track.musicBrainz.albumArtistId = summary.mbAlbumArtistId;
-    track.musicBrainz.releaseId = summary.mbReleaseId;
-    track.musicBrainz.releaseGroupId = summary.mbReleaseGroupId;
-    track.musicBrainz.recordingId = summary.mbRecordingId;
-    track.musicBrainz.trackId = summary.mbTrackId;
-    track.musicBrainz.workId = summary.mbWorkId;
+    track.musicBrainz.artistId = q(summary.mbArtistId);
+    track.musicBrainz.albumArtistId = q(summary.mbAlbumArtistId);
+    track.musicBrainz.releaseId = q(summary.mbReleaseId);
+    track.musicBrainz.releaseGroupId = q(summary.mbReleaseGroupId);
+    track.musicBrainz.recordingId = q(summary.mbRecordingId);
+    track.musicBrainz.trackId = q(summary.mbTrackId);
+    track.musicBrainz.workId = q(summary.mbWorkId);
     track.effectiveRating0To100 = track.rating0To100;
 }

@@ -81,7 +81,8 @@ QString plainText(const QString &text)
             pos = afterSep;
         }
     }
-    return muzaiten::SecretRedactor::global().redactString(out.isEmpty() ? std::move(safe) : std::move(out));
+    return QString::fromStdString(
+        muzaiten::SecretRedactor::global().redactString((out.isEmpty() ? safe : out).toStdString()));
 }
 
 } // namespace muzaiten::extension_host_detail
@@ -2835,15 +2836,16 @@ void ExtensionHost::Impl::checkShutdown()
 ExtensionHost::Paths ExtensionHost::defaultPaths(const AppPaths::Profile &profile)
 {
     Paths paths;
-    const QString &root = profile.root;
+    const QString root = QString::fromStdString(profile.root);
     paths.profileRoot = root;
-    paths.configRoot = profile.config;
-    paths.dataRoot = joinFsPath(AppPaths::dataDir(profile, true), QStringLiteral("extensions-data"));
-    paths.stateRoot = joinFsPath(AppPaths::stateDir(profile, true), QStringLiteral("extensions"));
-    paths.cacheRoot = joinFsPath(AppPaths::cacheDir(profile, true), QStringLiteral("extensions"));
-    paths.outboxPath = joinFsPath(AppPaths::stateDir(profile, true), QStringLiteral("extensions.sqlite"));
-    paths.manifestDirs.append(root.isEmpty() ? joinFsPath(AppPaths::dataDir(profile, true), QStringLiteral("extensions"))
-                                            : joinFsPath(root, QStringLiteral("data/extensions")));
+    paths.configRoot = QString::fromStdString(profile.config);
+    paths.dataRoot = joinFsPath(QString::fromStdString(AppPaths::dataDir(profile, true)), QStringLiteral("extensions-data"));
+    paths.stateRoot = joinFsPath(QString::fromStdString(AppPaths::stateDir(profile, true)), QStringLiteral("extensions"));
+    paths.cacheRoot = joinFsPath(QString::fromStdString(AppPaths::cacheDir(profile, true)), QStringLiteral("extensions"));
+    paths.outboxPath = joinFsPath(QString::fromStdString(AppPaths::stateDir(profile, true)), QStringLiteral("extensions.sqlite"));
+    paths.manifestDirs.append(root.isEmpty()
+        ? joinFsPath(QString::fromStdString(AppPaths::dataDir(profile, true)), QStringLiteral("extensions"))
+        : joinFsPath(root, QStringLiteral("data/extensions")));
     if (root.isEmpty()) {
         const QString system = qEnvironmentVariable("XDG_DATA_DIRS", QStringLiteral("/usr/local/share:/usr/share"));
         for (const auto &dir : system.split(QLatin1Char(':'), Qt::SkipEmptyParts))

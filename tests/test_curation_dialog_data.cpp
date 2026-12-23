@@ -2,7 +2,7 @@
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "indexer/DspVersion.h"
 #include "reco/GenreCuration.h"
@@ -50,9 +50,10 @@ Track makeTrack(const QString &path, const QString &title, const QString &artist
     track.bitrateKbps = bitrateKbps;
     if (!genre.isEmpty()) {
         MetadataBlob::FullMetadata metadata;
-        metadata.tags.insert(QStringLiteral("GENRE"), {genre});
+        metadata.tags.emplace("GENRE", std::vector<std::string>{genre.toStdString()});
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(metadata);
-        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataBlob = QByteArray(
+            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
         track.fullMetadataRawSize = encoded.rawSize;
     }
     return track;
@@ -181,7 +182,7 @@ void createFeatureDb(const QString &path, const QVector<QPair<QString, qint64>> 
 
 const GenreCuration::ReportRow *findGenre(const QVector<GenreCuration::ReportRow> &rows, const QString &genre)
 {
-    const QString folded = GenreTags::folded(genre);
+    const QString folded = QString::fromStdString(GenreTags::folded(genre.toStdString()));
     for (const GenreCuration::ReportRow &row : rows) {
         if (row.genre == folded) {
             return &row;

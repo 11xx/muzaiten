@@ -15,6 +15,7 @@
 #include "features/AudioFingerprint.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "scanner/FileTagCaptureQt.h"
 #include "scanner/FileTagObservation.h"
 
 #define private public
@@ -132,19 +133,19 @@ QByteArray fileSha256(const QString &path)
 
 QString coreDbFile(const AppPaths::Profile &profile, const domain::GenerationId &generation)
 {
-    return profile.data + u"/generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s;
+    return QString::fromStdString(profile.data) + u"/generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s;
 }
 
 bool initializePair(const AppPaths::Profile &profile, const domain::GenerationId &generation)
 {
-    QDir().mkpath(profile.data);
-    QDir().mkpath(profile.state);
-    QDir().mkpath(profile.cache);
-    QDir().mkpath(profile.config);
-    ::chmod(QFile::encodeName(profile.data).constData(), 0700);
-    ::chmod(QFile::encodeName(profile.state).constData(), 0700);
-    ::chmod(QFile::encodeName(profile.cache).constData(), 0700);
-    ::chmod(QFile::encodeName(profile.config).constData(), 0700);
+    QDir().mkpath(QString::fromStdString(profile.data));
+    QDir().mkpath(QString::fromStdString(profile.state));
+    QDir().mkpath(QString::fromStdString(profile.cache));
+    QDir().mkpath(QString::fromStdString(profile.config));
+    ::chmod(profile.data.c_str(), 0700);
+    ::chmod(profile.state.c_str(), 0700);
+    ::chmod(profile.cache.c_str(), 0700);
+    ::chmod(profile.config.c_str(), 0700);
     const auto path = domain::HistoryPath::checked(profile, generation);
     if (!path) return false;
     std::optional<domain::CoreResult<void>> ready;
@@ -264,14 +265,15 @@ void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
         track.codec = u"FLAC"_s;
 
         MetadataBlob::FullMetadata full;
-        full.tags.insert(u"TITLE"_s, {u"Acoust Track"_s});
-        full.tags.insert(u"ARTIST"_s, {u"Acoust Artist"_s});
-        full.tags.insert(u"ACOUSTID_ID"_s, {u"  A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D "_s});
+        full.tags.emplace("TITLE", std::vector<std::string>{"Acoust Track"});
+        full.tags.emplace("ARTIST", std::vector<std::string>{"Acoust Artist"});
+        full.tags.emplace("ACOUSTID_ID", std::vector<std::string>{"  A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D "});
         const auto encoded = MetadataBlob::encode(full);
-        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataBlob = QByteArray(
+            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
         track.fullMetadataRawSize = encoded.rawSize;
 
-        const auto prepared = scanner::prepareFileObservation(track);
+        const auto prepared = scanner::prepareFileObservation(scanner::fileTagCaptureFromTrack(track));
         QVERIFY(prepared.has_value());
         const auto *ids = md::member(prepared->recordingFields(), "identifiers");
         QVERIFY(ids != nullptr);
@@ -295,17 +297,18 @@ void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
         track.codec = u"FLAC"_s;
 
         MetadataBlob::FullMetadata full;
-        full.tags.insert(u"TITLE"_s, {u"Bad Acoust"_s});
-        full.tags.insert(u"ACOUSTID_ID"_s, {
-            u"00000000-0000-0000-0000-000000000000"_s,
-            u"not-a-valid-uuid"_s,
-            u"22222222-3333-4444-8555-666666666666"_s,
+        full.tags.emplace("TITLE", std::vector<std::string>{"Bad Acoust"});
+        full.tags.emplace("ACOUSTID_ID", std::vector<std::string>{
+            "00000000-0000-0000-0000-000000000000",
+            "not-a-valid-uuid",
+            "22222222-3333-4444-8555-666666666666",
         });
         const auto encoded = MetadataBlob::encode(full);
-        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataBlob = QByteArray(
+            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
         track.fullMetadataRawSize = encoded.rawSize;
 
-        const auto prepared = scanner::prepareFileObservation(track);
+        const auto prepared = scanner::prepareFileObservation(scanner::fileTagCaptureFromTrack(track));
         QVERIFY(prepared.has_value());
         const auto *arr = md::get<md::Value::Array>(md::member(prepared->recordingFields(), "identifiers"));
         QVERIFY(arr != nullptr);
@@ -1275,7 +1278,7 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
     //    - catalogue-image/1 ev3 with signatures: {"pdq": <33 bytes>}
     //    - depicted-by link relId -> art1
     //    - similar-cover link art1 -> art2 with rule: "pdq-close/1"
-    const QString coreDb = pair->corePath().filePath();
+    const QString coreDb = QString::fromStdString(pair->corePath().filePath());
     const std::string relId = md::TypeId::mint("release").format();
     const std::string listingId = md::TypeId::mint("listing").format();
     std::string artA = md::TypeId::mint("artwork").format();
@@ -1632,11 +1635,11 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
     const auto restoredGen = domain::GenerationId::parse(restored->installed.installation);
     QVERIFY(restoredGen.has_value());
     AppPaths::Profile restoredProfile;
-    restoredProfile.root = QString::fromStdString(restoreDest.string());
-    restoredProfile.data = QDir(restoredProfile.root).filePath(u"data"_s);
-    restoredProfile.state = QDir(restoredProfile.root).filePath(u"state"_s);
-    restoredProfile.cache = QDir(restoredProfile.root).filePath(u"cache"_s);
-    restoredProfile.config = QDir(restoredProfile.root).filePath(u"config"_s);
+    restoredProfile.root = restoreDest.string();
+    restoredProfile.data = (restoreDest / "data").string();
+    restoredProfile.state = (restoreDest / "state").string();
+    restoredProfile.cache = (restoreDest / "cache").string();
+    restoredProfile.config = (restoreDest / "config").string();
     const auto restoredPair = domain::HistoryPath::checked(restoredProfile, *restoredGen);
     QVERIFY(restoredPair.has_value());
 

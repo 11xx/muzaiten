@@ -3,6 +3,8 @@
 #include "core/FileRatingObservation.h"
 #include "core/ScanFile.h"
 
+#include <QByteArray>
+
 #include <variant>
 
 namespace muzaiten::scanner {

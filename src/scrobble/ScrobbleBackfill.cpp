@@ -157,7 +157,7 @@ bool ScrobbleBackfill::beginJob(Job job, const StoreFile &history)
     m_rateLimitRetries = 0;
     m_lbTotalListens = 0;
     if (!m_deliveryPath.isEmpty()) m_delivery = std::make_unique<ScrobbleDeliveryStore>(m_deliveryPath);
-    else m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(history.path());
+    else m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(QString::fromStdString(history.path()));
     return true;
 }
 

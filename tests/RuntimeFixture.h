@@ -18,23 +18,23 @@ namespace RuntimeTest {
 class InertPlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QString &url) override { m_source = url; setState(State::Playing); }
-    void loadPaused(const QString &url) override { m_source = url; setState(State::Paused); }
-    void prepareNext(const QString &) override {}
+    void play(const std::string &url) override { m_source = QString::fromStdString(url); setState(State::Playing); }
+    void loadPaused(const std::string &url) override { m_source = QString::fromStdString(url); setState(State::Paused); }
+    void prepareNext(const std::string &) override {}
     void pause() override { setState(State::Paused); }
     void resume() override { setState(State::Playing); }
     void stop() override { m_source.clear(); setState(State::Stopped); }
-    void seek(qint64 positionMs) override { m_position = positionMs; emit positionChanged(positionMs); }
+    void seek(std::int64_t positionMs) override { m_position = positionMs; positionChanged(positionMs); }
     void setVolume(double) override {}
     State state() const override { return m_state; }
     bool hasSource() const override { return !m_source.isEmpty(); }
-    qint64 position() const override { return m_position; }
-    qint64 duration() const override { return 180000; }
+    std::int64_t position() const override { return m_position; }
+    std::int64_t duration() const override { return 180000; }
 private:
-    void setState(State state) { m_state = state; emit stateChanged(state); }
+    void setState(State state) { m_state = state; stateChanged(state); }
     QString m_source;
     State m_state = State::Stopped;
-    qint64 m_position = 0;
+    std::int64_t m_position = 0;
 };
 }
 

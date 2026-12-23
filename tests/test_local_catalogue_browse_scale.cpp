@@ -168,7 +168,7 @@ bool seedHighMetadataCore(const QString &stateRoot, const SeedConfig &cfg, SeedS
             if (!inst) { if (errOut) *errOut = QString::fromStdString(inst.error().detail); return false; }
             originId = inst->writerOrigin;
         }
-        out.coreFile = corePath->filePath();
+        out.coreFile = QString::fromStdString(corePath->filePath());
         detail::Database db(std::filesystem::path(QFile::encodeName(out.coreFile).toStdString()), true);
         db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=OFF; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY;");
         detail::Transaction tx(db);
@@ -231,12 +231,12 @@ bool seedHighMetadataCore(const QString &stateRoot, const SeedConfig &cfg, SeedS
         std::array<MetadataBlob::Encoded, kArchivePool> archivePool;
         for (int p = 0; p < kArchivePool; ++p) {
             MetadataBlob::FullMetadata meta;
-            meta.codec = QStringLiteral("flac"); meta.sampleRateHz = 44100; meta.bitrateKbps = 920; meta.channels = 2; meta.bitDepth = 16;
-            meta.tags.insert(QStringLiteral("TITLE"), {QStringLiteral("Track %1").arg(p)});
-            meta.tags.insert(QStringLiteral("ARTIST"), {QStringLiteral("Artist %1").arg(p % 16)});
-            meta.tags.insert(QStringLiteral("ALBUM"), {QStringLiteral("Album %1").arg(p % 8)});
-            meta.tags.insert(QStringLiteral("COMMENT"), {syntheticText(static_cast<std::uint64_t>(p + 1), std::max(16, cfg.residualTagBytes))});
-            meta.tags.insert(QStringLiteral("LYRICS"), {syntheticText(static_cast<std::uint64_t>(p + 101), std::max(16, cfg.residualTagBytes))});
+            meta.codec = "flac"; meta.sampleRateHz = 44100; meta.bitrateKbps = 920; meta.channels = 2; meta.bitDepth = 16;
+            meta.tags.emplace("TITLE", std::vector<std::string>{"Track " + std::to_string(p)});
+            meta.tags.emplace("ARTIST", std::vector<std::string>{"Artist " + std::to_string(p % 16)});
+            meta.tags.emplace("ALBUM", std::vector<std::string>{"Album " + std::to_string(p % 8)});
+            meta.tags.emplace("COMMENT", std::vector<std::string>{syntheticText(static_cast<std::uint64_t>(p + 1), std::max(16, cfg.residualTagBytes)).toStdString()});
+            meta.tags.emplace("LYRICS", std::vector<std::string>{syntheticText(static_cast<std::uint64_t>(p + 101), std::max(16, cfg.residualTagBytes)).toStdString()});
             archivePool[static_cast<std::size_t>(p)] = MetadataBlob::encode(meta);
         }
         auto compObj = object(); setMember(compObj, "duration", Value{std::uint64_t{210000}});
@@ -422,7 +422,7 @@ bool seedHighMetadataCore(const QString &stateRoot, const SeedConfig &cfg, SeedS
             auto subjEv = object(); setMember(subjEv, releaseId, stringValue(relEvId)); setMember(subjEv, recId, stringValue(recEvId));
             const Bytes subjBytes = encodeRecord(subjEv);
             const auto &arc = archivePool[static_cast<std::size_t>(i % kArchivePool)];
-            const ByteView arcView(reinterpret_cast<const std::uint8_t *>(arc.data.constData()), static_cast<std::size_t>(arc.data.size()));
+            const ByteView arcView(arc.data.data(), arc.data.size());
             out.totalArchiveRawBytes += arc.rawSize;
             if (trackId.empty()) execStmt(qCapBare, fileRid, std::string_view(recId), emptyMapBytes, std::string_view(recEvId), arcView, detail::RowId(arc.rawSize), comparableBytes, subjBytes);
             else execStmt(qCapSlot, fileRid, std::string_view(recId), std::string_view(trackId), emptyMapBytes, std::string_view(recEvId), arcView, detail::RowId(arc.rawSize), comparableBytes, subjBytes);

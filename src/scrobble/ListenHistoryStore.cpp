@@ -1062,7 +1062,7 @@ bool ListenHistoryStore::disableAutoCheckpoint()
     if (!execChecked(m_db, "PRAGMA wal_autocheckpoint=0", &m_lastError)) return false;
     return m_db.setWalHook([](std::string_view file, int nFrame) {
         if (nFrame < WalCheckpointer::kForcedCheckpointFrames) return;
-        WalCheckpointer::notifyWalCommit(fromUtf8(file), nFrame);
+        WalCheckpointer::notifyWalCommit(file, nFrame);
     });
 }
 

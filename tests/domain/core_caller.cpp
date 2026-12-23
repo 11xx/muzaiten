@@ -168,7 +168,8 @@ int run(int argc, char **argv)
     const auto localGeneration = take(GenerationId::parse(argv[2]));
     const std::string_view operation(argv[3]);
     if (operation.starts_with("history-")) return runHistoryFixture(localGeneration, argc, argv);
-    const auto path = take(CorePath::checked(AppPaths::resolveProfile(), localGeneration, qEnvironmentVariable("I47_EXPLICIT")));
+    const auto path = take(CorePath::checked(AppPaths::resolveProfile(), localGeneration,
+        qEnvironmentVariable("I47_EXPLICIT").toStdString()));
     if (operation == "check") return 0;
     if (operation == "view-bench") installViewBenchmark();
     if (operation == "writer-upgrade-reject")

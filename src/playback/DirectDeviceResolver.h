@@ -4,6 +4,9 @@
 #include "native/Signal.h"
 #include "playback/AudioDeviceControl.h"
 
+#include <string>
+#include <string_view>
+
 // Resolves the direct card right before it is used. Card numbers change only
 // when a sound card appears or disappears. A found card is reused until then;
 // an absent one is looked for again at every use, since PipeWire may register
@@ -18,7 +21,7 @@ public:
 
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
-    AudioDeviceControl::DirectTarget resolve(const QString &stableId, const QString &savedDevice);
+    AudioDeviceControl::DirectTarget resolve(std::string_view stableId, std::string_view savedDevice);
     // Forget the reused answer.
     void invalidate();
 
@@ -37,6 +40,6 @@ private:
     bool m_fdWatched = false;
     muzaiten::native::NativeTimer m_settle;
     bool m_watching = false;
-    QString m_cachedId;
+    std::string m_cachedId;
     AudioDeviceControl::DirectTarget m_cached;
 };

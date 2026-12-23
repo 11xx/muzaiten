@@ -5,7 +5,7 @@
 #include "core/ScanReadWitness.h"
 #include "core/Track.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
@@ -16,6 +16,7 @@
 #include "musicdata/Cbor.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "scanner/FileTagCaptureQt.h"
 
 #include <QDataStream>
 #include <QDateTime>
@@ -87,9 +88,9 @@ bool writeToneWav(const QString &path, std::int16_t sampleValue = 1200)
 domain::FileTagCapture makeWavTagCapture(const QString &path, const QString &title, const ScanReadWitness &witness)
 {
     MetadataBlob::FullMetadata metadata;
-    metadata.tags.insert(u"TITLE"_s, {title});
-    metadata.tags.insert(u"ARTIST"_s, {u"Reboot Test Artist"_s});
-    metadata.tags.insert(u"ALBUM"_s, {u"Reboot Test Album"_s});
+    metadata.tags.emplace("TITLE", std::vector<std::string>{title.toStdString()});
+    metadata.tags.emplace("ARTIST", std::vector<std::string>{"Reboot Test Artist"});
+    metadata.tags.emplace("ALBUM", std::vector<std::string>{"Reboot Test Album"});
     metadata.rawRatingFields = true;
     const auto encoded = MetadataBlob::encode(metadata);
 
@@ -103,9 +104,10 @@ domain::FileTagCapture makeWavTagCapture(const QString &path, const QString &tit
     track.sampleRateHz = 44100;
     track.channels = 2;
     track.bitDepth = 16;
-    track.fullMetadataBlob = encoded.data;
+    track.fullMetadataBlob = QByteArray(
+        reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
     track.fullMetadataRawSize = encoded.rawSize;
-    return domain::FileTagCapture(track);
+    return muzaiten::scanner::fileTagCaptureFromTrack(track);
 }
 
 void execSqlite(const QString &dbPath, const char *sql)
@@ -127,11 +129,11 @@ void execSqlite(const QString &dbPath, const char *sql)
 AppPaths::Profile makeIsolatedProfile(const QString &root)
 {
     return AppPaths::Profile{
-        root,
-        QDir(root).filePath(u"data"_s),
-        QDir(root).filePath(u"state"_s),
-        QDir(root).filePath(u"cache"_s),
-        QDir(root).filePath(u"config"_s),
+        root.toStdString(),
+        QDir(root).filePath(u"data"_s).toStdString(),
+        QDir(root).filePath(u"state"_s).toStdString(),
+        QDir(root).filePath(u"cache"_s).toStdString(),
+        QDir(root).filePath(u"config"_s).toStdString(),
     };
 }
 
@@ -316,7 +318,7 @@ void RebootFsIdentityTest::coreInstallationHydrationAndRatingSurviveAnonymousDev
         });
 
         // Verify ops_binding_installation stores a reboot-stable fsid token on Btrfs/tmpfs.
-        const QString coreDbPath = profile.data + u"/generations/"_s
+        const QString coreDbPath = QString::fromStdString(profile.data) + u"/generations/"_s
             + QString::fromStdString(gen.text()) + u"/core.sqlite"_s;
         const QString storedInstallDev = querySingleText(coreDbPath, "SELECT device FROM ops_binding_installation WHERE singleton=1");
         QVERIFY2(storedInstallDev.startsWith(u"fsid:"_s), qPrintable(storedInstallDev));
@@ -367,7 +369,7 @@ void RebootFsIdentityTest::coreInstallationHydrationAndRatingSurviveAnonymousDev
     }
 
     // Simulate a Btrfs reboot with legacy pre-upgrade decimal anonymous st_dev values.
-    const QString coreDbPath = profile.data + u"/generations/"_s
+    const QString coreDbPath = QString::fromStdString(profile.data) + u"/generations/"_s
         + QString::fromStdString(gen.text()) + u"/core.sqlite"_s;
     const std::uint64_t shiftedDev1 = shiftedAnonymousDev(managedWitness->device);
     const std::uint64_t shiftedDev2 = shiftedAnonymousDevAlt(managedWitness->device);

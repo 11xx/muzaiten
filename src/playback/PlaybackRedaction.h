@@ -1,104 +1,112 @@
 #pragma once
 
-#include <QString>
-#include <QStringList>
+#include "native/Utf8.h"
+
+#include <cctype>
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace PlaybackRedaction {
 
-inline bool isAsciiAlpha(char16_t u) noexcept
+inline bool isAsciiAlpha(char c) noexcept
 {
-    return (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z');
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
-inline bool isSchemeChar(char16_t u) noexcept
+inline bool isSchemeChar(char c) noexcept
 {
-    return isAsciiAlpha(u) || (u >= u'0' && u <= u'9') || u == u'+' || u == u'-' || u == u'.';
+    return isAsciiAlpha(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
 }
 
-inline bool isRemote(const QString &uri)
+inline bool isRemote(std::string_view uri)
 {
-    if (uri.isEmpty() || !isAsciiAlpha(uri[0].unicode())) {
+    if (uri.empty() || !isAsciiAlpha(uri[0])) {
         return false;
     }
-    qsizetype colon = -1;
-    for (qsizetype i = 1; i < uri.size(); ++i) {
-        const char16_t u = uri[i].unicode();
-        if (u == u':') {
+    std::size_t colon = std::string_view::npos;
+    for (std::size_t i = 1; i < uri.size(); ++i) {
+        const char c = uri[i];
+        if (c == ':') {
             colon = i;
             break;
         }
-        if (!isSchemeChar(u)) {
+        if (!isSchemeChar(c)) {
             return false;
         }
     }
-    if (colon <= 0) {
+    if (colon == std::string_view::npos || colon == 0) {
         return false;
     }
-    const QStringView scheme = QStringView(uri).left(colon);
-    return scheme.compare(QLatin1StringView("file"), Qt::CaseInsensitive) != 0;
+    return muzaiten::native::toLowerAscii(uri.substr(0, colon)) != "file";
 }
 
 // GStreamer and transport helpers can embed resolved URLs in error strings.
-inline QString text(QString message)
+inline std::string text(std::string_view message)
 {
-    QString out;
-    qsizetype pos = 0;
-    const qsizetype len = message.size();
+    std::string out;
+    std::size_t pos = 0;
+    const std::size_t len = message.size();
     while (pos < len) {
-        const qsizetype sep = message.indexOf(QLatin1StringView("://"), pos);
-        if (sep < 0) {
-            if (!out.isEmpty()) {
-                out.append(QStringView(message).mid(pos));
+        const std::size_t sep = message.find("://", pos);
+        if (sep == std::string_view::npos) {
+            if (!out.empty()) {
+                out.append(message.substr(pos));
             }
             break;
         }
-        qsizetype start = sep;
-        while (start > pos && isSchemeChar(message[start - 1].unicode())) {
+        std::size_t start = sep;
+        while (start > pos && isSchemeChar(message[start - 1])) {
             --start;
         }
         // Trim leading non-alpha scheme characters (RFC 3986 scheme starts with ALPHA).
-        while (start < sep && !isAsciiAlpha(message[start].unicode())) {
+        while (start < sep && !isAsciiAlpha(message[start])) {
             ++start;
         }
-        const qsizetype afterSep = sep + 3;
-        qsizetype end = afterSep;
+        const std::size_t afterSep = sep + 3;
+        std::size_t end = afterSep;
         while (end < len) {
-            const QChar ch = message[end];
-            if (ch.isSpace() || ch == u'<' || ch == u'>' || ch == u'"' || ch == u'\'') {
+            const char ch = message[end];
+            if (std::isspace(static_cast<unsigned char>(ch)) != 0
+                || ch == '<' || ch == '>' || ch == '"' || ch == '\'') {
                 break;
             }
             ++end;
         }
         if (start < sep && end > afterSep) {
-            if (out.isEmpty()) {
+            if (out.empty()) {
                 out.reserve(len);
             }
-            out.append(QStringView(message).mid(pos, start - pos));
-            out.append(QStringLiteral("[media URL]"));
+            out.append(message.substr(pos, start - pos));
+            out.append("[media URL]");
             pos = end;
         } else {
-            if (!out.isEmpty()) {
-                out.append(QStringView(message).mid(pos, afterSep - pos));
+            if (!out.empty()) {
+                out.append(message.substr(pos, afterSep - pos));
             }
             pos = afterSep;
         }
     }
-    return out.isEmpty() ? message : out;
+    return out.empty() ? std::string(message) : out;
 }
 
-inline QString error(const QString &message, const QStringList &sourceUris, bool privateSource = false)
+inline std::string error(std::string_view message, const std::vector<std::string> &sourceUris, bool privateSource = false)
 {
     bool sensitive = privateSource;
-    for (const QString &uri : sourceUris)
-        sensitive = sensitive || (!uri.isEmpty() && isRemote(uri));
+    for (const std::string &uri : sourceUris) {
+        sensitive = sensitive || (!uri.empty() && isRemote(uri));
+    }
     if (sensitive) {
+        const std::string lower = muzaiten::native::toLowerAscii(message);
         for (const char *marker : {"internal data stream", "could not open audio device", "device is being used",
                                    "resource busy", "device or resource busy", "failed to open"}) {
-            if (message.contains(QLatin1String(marker), Qt::CaseInsensitive))
-                return QStringLiteral("Could not open audio device (it may be busy)");
+            if (lower.find(marker) != std::string::npos) {
+                return "Could not open audio device (it may be busy)";
+            }
         }
         // Partial URLs, query fragments and credentials are not safe to retain.
-        return QStringLiteral("Stream playback failed");
+        return "Stream playback failed";
     }
     return text(message);
 }

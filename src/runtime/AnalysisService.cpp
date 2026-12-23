@@ -200,7 +200,7 @@ void AnalysisService::start(const QString &binary, int power)
         retireProcess(process);
     };
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("features"), QStringLiteral("refresh"), QStringLiteral("--library"), m_database.path(), QStringLiteral("--state"), m_settings.path(), QStringLiteral("--features"), m_featuresPath,
+    process->setArguments({QStringLiteral("features"), QStringLiteral("refresh"), QStringLiteral("--library"), QString::fromStdString(m_database.path()), QStringLiteral("--state"), QString::fromStdString(m_settings.path()), QStringLiteral("--features"), m_featuresPath,
                            QStringLiteral("--power"), m_status.power, QStringLiteral("--progress=jsonl")});
     statusChanged(status());
     notice(QStringLiteral("Starting audio analysis..."), 0);
@@ -380,7 +380,7 @@ bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
             QStringLiteral("Semantic provider status check timed out after 45 seconds"));
     });
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("features"), QStringLiteral("status"), QStringLiteral("--semantic-only"), QStringLiteral("--state"), m_settings.path(), QStringLiteral("--json")});
+    process->setArguments({QStringLiteral("features"), QStringLiteral("status"), QStringLiteral("--semantic-only"), QStringLiteral("--state"), QString::fromStdString(m_settings.path()), QStringLiteral("--json")});
     m_semanticTimeout.start(45'000);
     process->start();
     return true;
@@ -447,7 +447,7 @@ void AnalysisService::downloadSemanticModel(const QString &binary, const QString
         retireProcess(process);
     };
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("features"), QStringLiteral("model"), QStringLiteral("download"), QStringLiteral("--state"), m_settings.path(),
+    process->setArguments({QStringLiteral("features"), QStringLiteral("model"), QStringLiteral("download"), QStringLiteral("--state"), QString::fromStdString(m_settings.path()),
                            QStringLiteral("--features"), m_featuresPath, QStringLiteral("--components"), components, QStringLiteral("--progress=jsonl")});
     statusChanged(status());
     notice(QStringLiteral("Starting semantic model download..."), 0);

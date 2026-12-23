@@ -665,14 +665,22 @@ Track::PersistedDisplayFields sharedExtensionDisplayFields(
                 const auto refs = routing->derivePlaybackRefs(ref->extensionId, ref->item);
                 if (effectiveExtensionScope(*routing, ref->extensionId, ReportedScope::Public,
                                             refs.subjectRef, refs.listingRef.service)
-                    == ObservationScope::Public) {
+                    == ExtensionCatalogue::ObservationScope::Public) {
                     const auto lstObs = core->observationIdentity(
-                        ObservationIdentity::publicCoordinate(refs.listingRef, RecordKind::Listing));
+                        muzaiten::domain::ObservationIdentity::publicCoordinate(
+                            refs.listingRef.service.toStdString(),
+                            refs.listingRef.item.toStdString(),
+                            refs.listingRef.key.toStdString(),
+                            RecordKind::Listing));
                     if (lstObs && *lstObs && !(*lstObs)->empty())
                         publicListingId = **lstObs;
                     if (resolvedRecId.empty()) {
                         const auto recObs = core->observationIdentity(
-                            ObservationIdentity::publicCoordinate(refs.subjectRef, RecordKind::Recording));
+                            muzaiten::domain::ObservationIdentity::publicCoordinate(
+                                refs.subjectRef.service.toStdString(),
+                                refs.subjectRef.item.toStdString(),
+                                refs.subjectRef.key.toStdString(),
+                                RecordKind::Recording));
                         if (recObs && *recObs && !(*recObs)->empty())
                             resolvedRecId = **recObs;
                     }

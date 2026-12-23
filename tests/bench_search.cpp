@@ -9,7 +9,7 @@
 //        bench_search --append-capacity
 
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "search/IndexCache.h"
 #include "search/SearchIndex.h"
 #include "search/SearchMatcher.h"

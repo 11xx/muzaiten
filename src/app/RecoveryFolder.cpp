@@ -99,7 +99,7 @@ QString parentDirPath(const QString &p)
 bool overlapsProfile(const fs::path &folder, const AppPaths::Profile &profile)
 {
     for (const auto &path : {profile.root, profile.data, profile.state, profile.cache, profile.config}) {
-        if (path.isEmpty()) continue;
+        if (path.empty()) continue;
         const auto storage = StorePaths::resolvedPath(path);
         if (StorePaths::within(folder, storage) || StorePaths::within(storage, folder)) return true;
     }
@@ -109,19 +109,20 @@ bool overlapsProfile(const fs::path &folder, const AppPaths::Profile &profile)
 CheckpointDirectoryIdentity directoryIdentity(const fs::path &folder, bool writable)
 {
     const auto name = nativeName(folder);
+    const std::string nameStd = name.toStdString();
     struct stat info {};
     if (::lstat(folder.c_str(), &info) != 0)
-        throw StorePaths::Refusal(name, u"The recovery directory at %1 is unavailable. "
-            "Reconnect its volume or choose another location."_s.arg(name));
-    if (S_ISLNK(info.st_mode) || !folder.is_absolute() || StorePaths::resolvedPath(name) != folder)
-        throw StorePaths::Refusal(name, u"The recovery directory path %1 uses a symbolic link. "
-            "Choose another location."_s.arg(name));
+        throw StorePaths::Refusal(nameStd, u"The recovery directory at %1 is unavailable. "
+            "Reconnect its volume or choose another location."_s.arg(name).toStdString());
+    if (S_ISLNK(info.st_mode) || !folder.is_absolute() || StorePaths::resolvedPath(nameStd) != folder)
+        throw StorePaths::Refusal(nameStd, u"The recovery directory path %1 uses a symbolic link. "
+            "Choose another location."_s.arg(name).toStdString());
     if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
-        throw StorePaths::Refusal(name, u"%1 must be a private directory owned by you. "
-            "Check its type, ownership and permissions or choose another location."_s.arg(name));
+        throw StorePaths::Refusal(nameStd, u"%1 must be a private directory owned by you. "
+            "Check its type, ownership and permissions or choose another location."_s.arg(name).toStdString());
     if (writable && (::access(folder.c_str(), W_OK | X_OK) != 0 || isReadOnlyMount(folder)))
-        throw StorePaths::Refusal(name, u"The recovery directory at %1 is read-only. "
-            "Check its permissions or choose a writable location."_s.arg(name));
+        throw StorePaths::Refusal(nameStd, u"The recovery directory at %1 is read-only. "
+            "Check its permissions or choose a writable location."_s.arg(name).toStdString());
     return {info.st_dev, info.st_ino};
 }
 
@@ -131,8 +132,8 @@ std::optional<struct stat> recoveryMarkerFile(const fs::path &path)
         return StorePaths::privateFile(path);
     } catch (const StorePaths::Refusal &) {
         const auto name = nativeName(path);
-        throw StorePaths::Refusal(name, u"Cannot safely read the recovery identity file at %1. "
-            "Check its type, ownership and permissions or choose another location."_s.arg(name));
+        throw StorePaths::Refusal(name.toStdString(), u"Cannot safely read the recovery identity file at %1. "
+            "Check its type, ownership and permissions or choose another location."_s.arg(name).toStdString());
     }
 }
 
@@ -140,6 +141,7 @@ QString folderMarker(const fs::path &folder, bool create)
 {
     const auto path = folder / ".muzaiten-recovery-folder";
     const auto name = nativeName(path);
+    const std::string nameStd = name.toStdString();
     auto info = recoveryMarkerFile(path);
     if (!info && create) {
         const std::string identity = muzaiten::native::randomUuidV4();
@@ -150,15 +152,15 @@ QString folderMarker(const fs::path &folder, bool create)
             ::close(fd);
             if (!saved) {
                 ::unlink(path.c_str());
-                throw StorePaths::Refusal(name, u"Cannot record the recovery directory identity."_s);
+                throw StorePaths::Refusal(nameStd, "Cannot record the recovery directory identity.");
             }
             const int parent = ::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
             const bool synced = parent >= 0 && ::fsync(parent) == 0;
             if (parent >= 0) ::close(parent);
             if (!synced)
-                throw StorePaths::Refusal(name, u"Cannot sync the recovery directory identity."_s);
+                throw StorePaths::Refusal(nameStd, "Cannot sync the recovery directory identity.");
         } else if (errno != EEXIST) {
-            throw StorePaths::Refusal(name, u"Cannot record the recovery directory identity."_s);
+            throw StorePaths::Refusal(nameStd, "Cannot record the recovery directory identity.");
         }
         info = recoveryMarkerFile(path);
     }
@@ -168,8 +170,8 @@ QString folderMarker(const fs::path &folder, bool create)
             if (isValidNonNullUuid36(identity)) return identity;
         }
     }
-    throw StorePaths::Refusal(name, u"The recovery directory identity is missing or invalid at %1. "
-        "Reconnect the original volume or choose another location."_s.arg(name));
+    throw StorePaths::Refusal(nameStd, u"The recovery directory identity is missing or invalid at %1. "
+        "Reconnect the original volume or choose another location."_s.arg(name).toStdString());
 }
 
 bool outsideAppStorage(const fs::path &path, const AppPaths::Profile &profile)
@@ -367,7 +369,7 @@ bool validateRecoveryRoot(const QString &recoveryFolder, bool writable, fs::path
     if (hasUnsafeRawPath(recoveryFolder))
         return failUiConfig(error, u"The recovery directory path contains unsafe traversal components."_s);
     const QString trimmed = stripTrailingSlashes(recoveryFolder);
-    const fs::path folder = StorePaths::absolute(trimmed);
+    const fs::path folder = StorePaths::absolute(trimmed.toStdString());
     try {
         (void)directoryIdentity(folder, writable);
     } catch (const StorePaths::Refusal &failure) {
@@ -387,11 +389,11 @@ bool validateProfileCategoryDir(const QString &rawPath, const char *label, fs::p
     if (hasUnsafeRawPath(rawPath))
         return failUiConfig(error, u"The %1 directory path contains unsafe traversal components."_s.arg(labelText));
     const QString trimmed = stripTrailingSlashes(rawPath);
-    const fs::path absPath = StorePaths::absolute(trimmed);
+    const fs::path absPath = StorePaths::absolute(trimmed.toStdString());
     if (!absPath.is_absolute())
         return failUiConfig(error, u"The %1 directory path must be absolute."_s.arg(labelText));
     try {
-        if (StorePaths::resolvedPath(trimmed) != absPath)
+        if (StorePaths::resolvedPath(trimmed.toStdString()) != absPath)
             return failUiConfig(error, u"The %1 directory path uses a symbolic link or alias."_s.arg(labelText));
     } catch (const StorePaths::Refusal &failure) {
         return failUiConfig(error, QString::fromUtf8(failure.what()));
@@ -671,7 +673,11 @@ bool publishPrivateFile(int parentFd, const char *leafName, const fs::path &full
         return failUiConfig(error, u"Cannot inspect destination file %1."_s.arg(nativeName(fullPath)));
     }
 
-    if (FilePublish::publish(nativeName(fullPath), bytes, /*replace=*/true) != FilePublish::Outcome::Published)
+    if (FilePublish::publish(
+            fullPath.string(),
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.constData()),
+                                          static_cast<std::size_t>(bytes.size())),
+            /*replace=*/true) != FilePublish::Outcome::Published)
         return failUiConfig(error, u"Cannot atomically publish %1."_s.arg(nativeName(fullPath)));
 
     const ScopedFd written(::openat(parentFd, leafName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
@@ -851,7 +857,7 @@ struct RecoveryFolder::SleepMonitor {
 
 RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profile)
     : m_owner(owner), m_profile(std::move(profile)),
-      m_choiceFile(nativeName(fs::path(m_profile.state.toStdString()) / ("recovery-" + owner.identity()->installation + ".json"))),
+      m_choiceFile(nativeName(fs::path(m_profile.state) / ("recovery-" + owner.identity()->installation + ".json"))),
       m_live(owner.currentCut()),
       m_loop(&muzaiten::native::EventLoop::requireCurrent()),
       m_timer(*m_loop)
@@ -878,16 +884,16 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
         }
     }
     try {
-        if (StorePaths::privateFile(StorePaths::absolute(m_choiceFile))) {
+        if (StorePaths::privateFile(StorePaths::absolute(m_choiceFile.toStdString()))) {
             const auto content = muzaiten::native::readFile(fs::path(m_choiceFile.toStdString()), 16384);
             if (!content)
-                throw StorePaths::Refusal(m_choiceFile, u"Cannot read the saved recovery choice."_s);
+                throw StorePaths::Refusal(m_choiceFile.toStdString(), "Cannot read the saved recovery choice.");
             m_choice = jsonqt::parseJsonObject(QByteArray(reinterpret_cast<const char *>(content->data()),
                 static_cast<qsizetype>(content->size()))).value_or(Json::object());
             const QString decision = jsonqt::qstr(m_choice, "decision");
             if (decision != u"declined"_s
                 && (decision != u"enabled"_s || pathOf(m_choice).isEmpty()))
-                throw StorePaths::Refusal(m_choiceFile, u"The saved recovery choice is invalid."_s);
+                throw StorePaths::Refusal(m_choiceFile.toStdString(), "The saved recovery choice is invalid.");
             if (decision == u"enabled"_s
                 && jsonqt::qstr(m_choice, "stateDirectory") != nativeName(StorePaths::resolvedPath(m_profile.state)))
                 m_choice = Json::object();
@@ -936,7 +942,7 @@ Json RecoveryFolder::status() const
 bool RecoveryFolder::save(const Json &choice)
 {
     try {
-        (void)StorePaths::privateFile(StorePaths::absolute(m_choiceFile));
+        (void)StorePaths::privateFile(StorePaths::absolute(m_choiceFile.toStdString()));
     } catch (const StorePaths::Refusal &) {
         return false;
     }
@@ -952,7 +958,7 @@ QString RecoveryFolder::choose(const QString &parent)
     if (m_stopped || m_job) return u"Wait for the current recovery operation to finish."_s;
     if (parent.isEmpty()) return u"Choose an existing directory for Muzaiten Recovery."_s;
     std::error_code error;
-    const auto location = fs::canonical(StorePaths::absolute(parent), error);
+    const auto location = fs::canonical(StorePaths::absolute(parent.toStdString()), error);
     if (error || !fs::is_directory(location, error))
         return u"Cannot open %1 as a directory. "
             "Reconnect its volume or choose another existing directory."_s.arg(parent);
@@ -1141,7 +1147,7 @@ void RecoveryFolder::watchDestination()
 
 CoreResult<CheckpointDirectoryIdentity> RecoveryFolder::destination() const
 {
-    const auto folder = StorePaths::absolute(pathOf(m_choice));
+    const auto folder = StorePaths::absolute(pathOf(m_choice).toStdString());
     try {
         const auto identity = directoryIdentity(folder, true);
         if (!outsideAppStorage(folder, m_profile))
@@ -1258,7 +1264,7 @@ void RecoveryFolder::start()
     }
     m_cancelled = false;
     m_error.clear();
-    const auto folder = StorePaths::absolute(pathOf(m_choice));
+    const auto folder = StorePaths::absolute(pathOf(m_choice).toStdString());
     auto sent = checkpoint(m_owner, m_alive.token(), folder, CheckpointMode::Rollover,
         [this](auto result) { finish(std::move(result)); }, {}, {}, *selected);
     if (sent) m_job = std::move(*sent);
@@ -1351,13 +1357,13 @@ void RecoveryFolder::retry()
 QString RecoveryFolder::exportFile(const QString &path)
 {
     if (m_stopped || m_job) return u"Wait for the current recovery operation to finish."_s;
-    const auto file = StorePaths::absolute(path);
+    const auto file = StorePaths::absolute(path.toStdString());
     try {
-        const auto canonical = StorePaths::resolvedPath(path);
+        const auto canonical = StorePaths::resolvedPath(path.toStdString());
         if (!outsideAppStorage(canonical, m_profile))
             return u"Choose an export location outside application data, cache, state and configuration."_s;
         const auto folder = pathOf(m_choice);
-        if (!folder.isEmpty() && StorePaths::within(canonical, StorePaths::absolute(folder)))
+        if (!folder.isEmpty() && StorePaths::within(canonical, StorePaths::absolute(folder.toStdString())))
             return u"Choose an export location outside the automatic recovery directory."_s;
     } catch (const StorePaths::Refusal &failure) {
         return QString::fromUtf8(failure.what());
@@ -1421,12 +1427,12 @@ bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, co
 
     fs::path configPath;
     bool configExists = false;
-    if (!validateProfileCategoryDir(sourceProfile.config, "configuration", configPath, configExists, error))
+    if (!validateProfileCategoryDir(QString::fromStdString(sourceProfile.config), "configuration", configPath, configExists, error))
         return false;
 
     fs::path statePath;
     bool stateExists = false;
-    if (!validateProfileCategoryDir(sourceProfile.state, "state", statePath, stateExists, error))
+    if (!validateProfileCategoryDir(QString::fromStdString(sourceProfile.state), "state", statePath, stateExists, error))
         return false;
 
     if (StorePaths::within(folder, configPath) || StorePaths::within(configPath, folder)
@@ -1562,13 +1568,13 @@ bool RecoveryFolder::restoreUiConfigSnapshot(const QString &recoveryFolder, cons
 
     fs::path targetConfig;
     bool targetConfigExists = false;
-    if (!validateProfileCategoryDir(targetProfile.config, "target configuration", targetConfig, targetConfigExists,
+    if (!validateProfileCategoryDir(QString::fromStdString(targetProfile.config), "target configuration", targetConfig, targetConfigExists,
                                     error))
         return false;
 
     fs::path targetState;
     bool targetStateExists = false;
-    if (!validateProfileCategoryDir(targetProfile.state, "target state", targetState, targetStateExists, error))
+    if (!validateProfileCategoryDir(QString::fromStdString(targetProfile.state), "target state", targetState, targetStateExists, error))
         return false;
     Q_UNUSED(targetConfigExists);
     Q_UNUSED(targetStateExists);

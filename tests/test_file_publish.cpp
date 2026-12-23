@@ -13,6 +13,17 @@
 
 using namespace ExportPublicationFixture;
 
+namespace {
+FilePublish::Outcome publishBytes(const QString &path, const QByteArray &bytes, bool replaceExisting)
+{
+    return FilePublish::publish(
+        path.toStdString(),
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.constData()),
+                                      static_cast<std::size_t>(bytes.size())),
+        replaceExisting);
+}
+} // namespace
+
 class FilePublishTest final : public QObject {
     Q_OBJECT
 
@@ -52,7 +63,7 @@ void FilePublishTest::publishesCompleteFile()
 {
     const QString directory = freshDirectory(QStringLiteral("publish"));
     const QString path = QDir(directory).filePath(QStringLiteral("export.json"));
-    QVERIFY(FilePublish::publish(path, exportContent, false) == FilePublish::Outcome::Published);
+    QVERIFY(publishBytes(path, exportContent, false) == FilePublish::Outcome::Published);
     QCOMPARE(contents(path), exportContent);
     QCOMPARE(permissionBits(path), referencePermissionBits(freshDirectory(QStringLiteral("reference"))));
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
@@ -63,7 +74,7 @@ void FilePublishTest::refusesExistingFile()
     const QString directory = freshDirectory(QStringLiteral("existing"));
     const QString path = QDir(directory).filePath(QStringLiteral("export.json"));
     writeFile(path, foreignContent);
-    QVERIFY(FilePublish::publish(path, exportContent, false) == FilePublish::Outcome::Exists);
+    QVERIFY(publishBytes(path, exportContent, false) == FilePublish::Outcome::Exists);
     QCOMPARE(contents(path), foreignContent);
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
 }
@@ -74,7 +85,7 @@ void FilePublishTest::refusesDestinationAppearingBeforePublication()
     const QString path = QDir(directory).filePath(QStringLiteral("export.json"));
     SeamReset reset;
     FilePublish::setBeforePublishHookForTesting([path] { writeFile(path, foreignContent); });
-    QVERIFY(FilePublish::publish(path, exportContent, false) == FilePublish::Outcome::Exists);
+    QVERIFY(publishBytes(path, exportContent, false) == FilePublish::Outcome::Exists);
     QCOMPARE(contents(path), foreignContent);
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
 }
@@ -87,7 +98,7 @@ void FilePublishTest::refusesSymlinkAppearingBeforePublication()
     writeFile(target, foreignContent);
     SeamReset reset;
     FilePublish::setBeforePublishHookForTesting([path, target] { QVERIFY(makeSymlink(target, path)); });
-    QVERIFY(FilePublish::publish(path, exportContent, false) == FilePublish::Outcome::Exists);
+    QVERIFY(publishBytes(path, exportContent, false) == FilePublish::Outcome::Exists);
     QVERIFY(QFileInfo(path).isSymLink());
     QCOMPARE(contents(target), foreignContent);
     QCOMPARE(entries(directory), (QStringList{QStringLiteral("export.json"), QStringLiteral("target.bin")}));
@@ -99,7 +110,7 @@ void FilePublishTest::replacesExplicitlyAfterDestinationAppeared()
     const QString path = QDir(directory).filePath(QStringLiteral("export.json"));
     SeamReset reset;
     FilePublish::setBeforePublishHookForTesting([path] { writeFile(path, foreignContent); });
-    QVERIFY(FilePublish::publish(path, exportContent, true) == FilePublish::Outcome::Published);
+    QVERIFY(publishBytes(path, exportContent, true) == FilePublish::Outcome::Published);
     QCOMPARE(contents(path), exportContent);
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
 }
@@ -113,7 +124,7 @@ void FilePublishTest::replacementKeepsExistingPermissions()
         | QFileDevice::ReadGroup;
     QVERIFY(QFile::setPermissions(path, restricted));
     const int before = permissionBits(path);
-    QVERIFY(FilePublish::publish(path, exportContent, true) == FilePublish::Outcome::Published);
+    QVERIFY(publishBytes(path, exportContent, true) == FilePublish::Outcome::Published);
     QCOMPARE(contents(path), exportContent);
     QCOMPARE(permissionBits(path), before);
 }
@@ -124,7 +135,7 @@ void FilePublishTest::fallbackPublishesWithoutHardLinks()
     const QString path = QDir(directory).filePath(QStringLiteral("export.json"));
     SeamReset reset;
     FilePublish::setLinkFunctionForTesting(linkWithoutHardLinks);
-    QVERIFY(FilePublish::publish(path, exportContent, false) == FilePublish::Outcome::Published);
+    QVERIFY(publishBytes(path, exportContent, false) == FilePublish::Outcome::Published);
     QCOMPARE(contents(path), exportContent);
     QCOMPARE(permissionBits(path), referencePermissionBits(freshDirectory(QStringLiteral("reference"))));
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
@@ -137,7 +148,7 @@ void FilePublishTest::fallbackRefusesDestinationAppearingBeforePublication()
     SeamReset reset;
     FilePublish::setLinkFunctionForTesting(linkWithoutHardLinks);
     FilePublish::setBeforePublishHookForTesting([path] { writeFile(path, foreignContent); });
-    QVERIFY(FilePublish::publish(path, exportContent, false) == FilePublish::Outcome::Exists);
+    QVERIFY(publishBytes(path, exportContent, false) == FilePublish::Outcome::Exists);
     QCOMPARE(contents(path), foreignContent);
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
 }
@@ -157,7 +168,7 @@ void FilePublishTest::fallbackFailureKeepsForeignReplacement()
         errno = EIO;
         return -1;
     });
-    QVERIFY(FilePublish::publish(path, exportContent, false) == FilePublish::Outcome::Failed);
+    QVERIFY(publishBytes(path, exportContent, false) == FilePublish::Outcome::Failed);
     QCOMPARE(contents(path), foreignContent);
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
 }
@@ -174,11 +185,11 @@ void FilePublishTest::fallbackFailureLeavesOwnEntry()
         errno = EIO;
         return -1;
     });
-    QVERIFY(FilePublish::publish(path, exportContent, false) == FilePublish::Outcome::Failed);
+    QVERIFY(publishBytes(path, exportContent, false) == FilePublish::Outcome::Failed);
     QCOMPARE(contents(path), exportContent);
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
     FilePublish::setFallbackSyncForTesting(nullptr);
-    QVERIFY(FilePublish::publish(path, exportContent, false) == FilePublish::Outcome::Exists);
+    QVERIFY(publishBytes(path, exportContent, false) == FilePublish::Outcome::Exists);
     QCOMPARE(contents(path), exportContent);
 }
 
@@ -188,7 +199,7 @@ void FilePublishTest::unexpectedLinkFailureRemovesTemporary()
     const QString path = QDir(directory).filePath(QStringLiteral("export.json"));
     SeamReset reset;
     FilePublish::setLinkFunctionForTesting(linkFailingUnexpectedly);
-    QVERIFY(FilePublish::publish(path, exportContent, false) == FilePublish::Outcome::Failed);
+    QVERIFY(publishBytes(path, exportContent, false) == FilePublish::Outcome::Failed);
     QVERIFY(!QFileInfo::exists(path));
     QCOMPARE(entries(directory), QStringList{});
 }

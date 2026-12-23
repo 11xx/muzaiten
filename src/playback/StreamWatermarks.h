@@ -1,8 +1,7 @@
 #pragma once
 
-#include <QByteArray>
-#include <QString>
-#include <QtGlobal>
+#include <cstdint>
+#include <string_view>
 
 // Computes time-based low/high watermarks (in seconds of playable audio) from
 // container/handle bitrate and observed decoder progress, adapting to observed
@@ -16,28 +15,28 @@ public:
         double maxLowSec = 10.0;
         double minHighSec = 6.0;
         double maxHighSec = 30.0;
-        qint64 capacityBytes = 16 * 1024 * 1024;
+        std::int64_t capacityBytes = 16 * 1024 * 1024;
     };
 
     StreamWatermarks();
     explicit StreamWatermarks(Config config);
 
     const Config &config() const { return m_config; }
-    void setCapacityBytes(qint64 capacityBytes);
+    void setCapacityBytes(std::int64_t capacityBytes);
 
     void setHandleHint(int bitrateKbps, int sampleRateHz, int bitDepth, int channels,
-                       const QString &codec, qint64 contentLength, qint64 durationMs);
-    void observeWavHeader(const QByteArray &opening);
+                       std::string_view codec, std::int64_t contentLength, std::int64_t durationMs);
+    void observeWavHeader(std::string_view opening);
     void observeContainerBitrate(double bytesPerSec);
-    void observeDurationAndLength(qint64 contentLength, qint64 durationMs);
-    void observeDecoderProgress(qint64 consumedBytes, qint64 positionMs);
+    void observeDurationAndLength(std::int64_t contentLength, std::int64_t durationMs);
+    void observeDecoderProgress(std::int64_t consumedBytes, std::int64_t positionMs);
 
-    void noteReadResumed(qint64 nowMs);
-    void noteNetworkChunk(qint64 bytes, qint64 nowMs);
-    void noteUnderrun(qint64 nowMs);
+    void noteReadResumed(std::int64_t nowMs);
+    void noteNetworkChunk(std::int64_t bytes, std::int64_t nowMs);
+    void noteUnderrun(std::int64_t nowMs);
 
     double bytesPerSecond() const;
-    double bufferedSeconds(qint64 bufferedAheadBytes) const;
+    double bufferedSeconds(std::int64_t bufferedAheadBytes) const;
     double capacitySeconds() const;
     double lowWatermarkSec() const;
     double highWatermarkSec() const;
@@ -45,9 +44,9 @@ public:
     double meanGapSec() const { return m_meanGapSec; }
     double deliveryBytesPerSecond() const { return m_deliveryBytesPerSec; }
 
-    bool shouldPauseReading(qint64 bufferedAheadBytes) const;
-    bool shouldResumeReading(qint64 bufferedAheadBytes) const;
-    bool crossedLowWatermark(qint64 bufferedAheadBytes, bool eof) const;
+    bool shouldPauseReading(std::int64_t bufferedAheadBytes) const;
+    bool shouldResumeReading(std::int64_t bufferedAheadBytes) const;
+    bool crossedLowWatermark(std::int64_t bufferedAheadBytes, bool eof) const;
 
 private:
     void recomputeTargets();
@@ -57,10 +56,10 @@ private:
     double m_containerBytesPerSec = 0.0;
     double m_observedBytesPerSec = 0.0;
 
-    qint64 m_lastDecoderBytes = -1;
-    qint64 m_lastDecoderPosMs = -1;
+    std::int64_t m_lastDecoderBytes = -1;
+    std::int64_t m_lastDecoderPosMs = -1;
 
-    qint64 m_lastChunkMs = -1;
+    std::int64_t m_lastChunkMs = -1;
     bool m_hasGapSample = false;
     double m_meanGapSec = 0.0;
     double m_jitterSec = 0.0;

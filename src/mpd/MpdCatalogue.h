@@ -2,27 +2,28 @@
 
 #include "mpd/MpdTrack.h"
 
-#include <QString>
-#include <QVector>
-
+#include <cstddef>
+#include <cstdint>
+#include <string>
 #include <tuple>
 #include <variant>
+#include <vector>
 
 namespace MpdCatalogue {
 
-inline constexpr qsizetype batchRows = 512;
-inline constexpr qsizetype batchBytes = 1024 * 1024;
+inline constexpr std::size_t batchRows = 512;
+inline constexpr std::size_t batchBytes = 1024 * 1024;
 
 struct Stage {
-    QString batch;
-    QVector<MpdTrack> tracks;
+    std::string batch;
+    std::vector<MpdTrack> tracks;
 };
 
 struct Publish {
-    QString batch;
-    QString source;
-    QString musicDirectory;
-    QString configPath;
+    std::string batch;
+    std::string source;
+    std::string musicDirectory;
+    std::string configPath;
 };
 
 struct Prune {};
@@ -37,11 +38,11 @@ inline auto fields(const MpdTrack &track)
         track.musicBrainz.trackId);
 }
 
-// A UTF-16 code unit needs at most three bytes when stored as UTF-8.
-inline qsizetype fieldBytes(const QString &value) { return value.size() * 3; }
-inline qsizetype fieldBytes(qint64) { return sizeof(qint64); }
+inline std::size_t fieldBytes(const std::string &value) { return value.size(); }
+inline std::size_t fieldBytes(std::int64_t) { return sizeof(std::int64_t); }
+inline std::size_t fieldBytes(int) { return sizeof(std::int64_t); }
 
-inline qsizetype bytes(const MpdTrack &track)
+inline std::size_t bytes(const MpdTrack &track)
 {
     return std::apply([](const auto &...field) { return (fieldBytes(field) + ...); }, fields(track));
 }

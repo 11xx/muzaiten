@@ -7,7 +7,7 @@
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
@@ -108,36 +108,36 @@ class FakeBackend final : public PlaybackBackend {
 public:
     FakeBackend() = default;
     void setProfile(const PlaybackProfile &) override {}
-    void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
-    void play(const QString &url) override
+    void setTimingAttempt(std::uint64_t attempt) override { m_timingAttempt = attempt; }
+    void play(const std::string &url) override
     {
         noteTransportRequest();
-        m_current = url;
-        m_hasSource = !url.isEmpty();
+        m_current = QString::fromStdString(url);
+        m_hasSource = !url.empty();
         m_position = 0;
-        playUrls.append(url);
+        playUrls.append(m_current);
         setState(State::Playing);
         emit positionChanged(0);
     }
-    void loadPaused(const QString &url) override
+    void loadPaused(const std::string &url) override
     {
         noteTransportRequest();
-        m_current = url;
-        m_hasSource = !url.isEmpty();
+        m_current = QString::fromStdString(url);
+        m_hasSource = !url.empty();
         m_position = 0;
-        playUrls.append(url);
+        playUrls.append(m_current);
         setState(State::Paused);
     }
-    void prepareNext(const QString &url) override
+    void prepareNext(const std::string &url) override
     {
-        m_prepared = url;
+        m_prepared = QString::fromStdString(url);
     }
-    void setServiceStreamInfo(const QString &, const ServiceStreamInfo &info) override
+    void setServiceStreamInfo(const std::string &, const ServiceStreamInfo &info) override
     {
         if (allowServiceHandoff && info.readFinished) info.readFinished();
     }
     bool canArmServiceHandoff() const override { return allowServiceHandoff; }
-    bool armServiceHandoff(quint64 generation, quint64 attempt) override
+    bool armServiceHandoff(std::uint64_t generation, std::uint64_t attempt) override
     {
         if (!allowServiceHandoff) return false;
         m_handoffArmed = true;
@@ -151,19 +151,19 @@ public:
         m_armedGeneration = 0;
         m_armedAttempt = 0;
     }
-    void prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool) override
+    void prepareServiceOpening(const std::string &url, const ServiceStreamInfo &info, bool) override
     {
         if (allowServiceHandoff) {
-            m_preparedOpeningUrl = url;
-            m_preparedOpeningKey = info.openingKey;
+            m_preparedOpeningUrl = QString::fromStdString(url);
+            m_preparedOpeningKey = QString::fromStdString(info.openingKey);
             if (info.readFinished) info.readFinished();
-            if (!info.openingKey.isEmpty()) emit serviceOpeningReady(info.openingKey);
+            if (!info.openingKey.empty()) emit serviceOpeningReady(info.openingKey);
         }
     }
-    bool preparedServiceOpeningUsable(const QString &url, const QString &openingKey) const override
+    bool preparedServiceOpeningUsable(const std::string &url, const std::string &openingKey) const override
     {
-        return allowServiceHandoff && url == m_preparedOpeningUrl
-            && (openingKey.isEmpty() || openingKey == m_preparedOpeningKey);
+        return allowServiceHandoff && QString::fromStdString(url) == m_preparedOpeningUrl
+            && (openingKey.empty() || QString::fromStdString(openingKey) == m_preparedOpeningKey);
     }
     void discardPreparedServiceOpening() override
     {
@@ -187,7 +187,7 @@ public:
         m_position = 0;
         setState(State::Stopped);
     }
-    void seek(qint64 positionMs) override
+    void seek(std::int64_t positionMs) override
     {
         noteTransportRequest();
         m_position = std::max<qint64>(0, positionMs);
@@ -197,8 +197,8 @@ public:
     void setVolume(double) override {}
     State state() const override { return m_state; }
     bool hasSource() const override { return m_hasSource; }
-    qint64 position() const override { return m_position; }
-    qint64 duration() const override { return 180000; }
+    std::int64_t position() const override { return m_position; }
+    std::int64_t duration() const override { return 180000; }
 
     void advancePosition(qint64 posMs)
     {
@@ -327,7 +327,7 @@ QVariant outboxQuery(const QString &path, const QString &statement, const QVaria
 
 QString selectedDatabase(const AppPaths::Profile &profile, const GenerationId &generation, const QString &name)
 {
-    return QDir(profile.data).filePath(u"generations/"_s + QString::fromStdString(generation.text()) + u'/' + name);
+    return QDir(QString::fromStdString(profile.data)).filePath(u"generations/"_s + QString::fromStdString(generation.text()) + u'/' + name);
 }
 
 class WitnessFault {
@@ -864,7 +864,7 @@ void ExtensionLeasesReportingTest::streamModeContract()
     auto result = resolve(ResolvePurpose::Play);
     QVERIFY(result.ok());
     QCOMPARE(result.value->representation.mode, StreamRepresentation::Mode::Sequential);
-    QVERIFY(!result.value->representation.acceptsContinuation(4, 206, u"bytes 4-7/8"_s, u"\"v1\""_s, {}));
+    QVERIFY(!result.value->representation.acceptsContinuation(4, 206, "bytes 4-7/8", "\"v1\"", {}));
 
     handle.insert(u"stream_mode"_s, u"ranged"_s);
     handle.insert(u"content_length"_s, 8);
@@ -875,10 +875,10 @@ void ExtensionLeasesReportingTest::streamModeContract()
     QVERIFY(result.ok());
     const auto &representation = result.value->representation;
     QCOMPARE(representation.mode, StreamRepresentation::Mode::Ranged);
-    QVERIFY(representation.acceptsContinuation(4, 206, u"bytes 4-7/8"_s, u"\"v1\""_s, {}));
-    QVERIFY(!representation.acceptsContinuation(4, 206, u"bytes 4-7/8"_s, u"\"v2\""_s, {}));
-    QVERIFY(!representation.acceptsContinuation(4, 206, u"bytes 4-7/9"_s, u"\"v1\""_s, {}));
-    QVERIFY(!representation.acceptsContinuation(4, 200, u"bytes 4-7/8"_s, u"\"v1\""_s, {}));
+    QVERIFY(representation.acceptsContinuation(4, 206, "bytes 4-7/8", "\"v1\"", {}));
+    QVERIFY(!representation.acceptsContinuation(4, 206, "bytes 4-7/8", "\"v2\"", {}));
+    QVERIFY(!representation.acceptsContinuation(4, 206, "bytes 4-7/9", "\"v1\"", {}));
+    QVERIFY(!representation.acceptsContinuation(4, 200, "bytes 4-7/8", "\"v1\"", {}));
 
     handle.insert(u"etag"_s, u"W/\"weak\""_s);
     result = resolve(ResolvePurpose::Play);
@@ -888,8 +888,8 @@ void ExtensionLeasesReportingTest::streamModeContract()
     handle.insert(u"representation_id"_s, u"fixture-identity"_s);
     result = resolve(ResolvePurpose::Play);
     QVERIFY(result.ok());
-    QVERIFY(result.value->representation.acceptsContinuation(4, 206, u"bytes 4-7/8"_s, {}, u"fixture-identity"_s));
-    QVERIFY(!result.value->representation.acceptsContinuation(4, 206, u"bytes 4-7/8"_s, {}, u"other"_s));
+    QVERIFY(result.value->representation.acceptsContinuation(4, 206, "bytes 4-7/8", {}, "fixture-identity"));
+    QVERIFY(!result.value->representation.acceptsContinuation(4, 206, "bytes 4-7/8", {}, "other"));
 
     handle.remove(u"representation_id"_s);
     handle.remove(u"content_length"_s);
@@ -1567,10 +1567,10 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     const bool startsInPreroll = outputAvailable;
     auto *backend = new GStreamerPlaybackBackend;
     PlaybackProfile profile;
-    profile.mode = u"bit-perfect"_s;
+    profile.mode = "bit-perfect";
     backend->setProfile(profile);
     backend->setDirectDeviceCheck([&](const auto &, const auto &) {
-        return PlaybackBackend::DirectDevice{outputAvailable, u"hw:0"_s, u"Fixture"_s};
+        return PlaybackBackend::DirectDevice{outputAvailable, "hw:0", "Fixture"};
     });
     qint64 clock = QDateTime::currentMSecsSinceEpoch();
     PlayerCore player(backend);
@@ -1590,12 +1590,12 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
         QCOMPARE(backend->state(), PlaybackBackend::State::Buffering);
         QVERIFY(opened.isEmpty());
     }
-    const auto endpoint = u"fixture-shared-endpoint"_s;
+    const std::string endpoint = "fixture-shared-endpoint";
     if (sharedEndpointLoss) {
         // Send the endpoint transition through the production callbacks while
         // the real playbin uses the silent test sink.
-        backend->m_sinkFactory = u"pipewiresink"_s;
-        backend->m_profile.mode = u"shared"_s;
+        backend->m_sinkFactory = "pipewiresink";
+        backend->m_profile.mode = "shared";
         backend->m_profile.sharedEndpoint = endpoint;
         backend->m_profile.sharedEndpointFallback = false;
         backend->handleEndpointRemoved(endpoint);
@@ -2006,7 +2006,7 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
         runtime.start(stores, generation);
         QTRY_VERIFY(runtime.isReady());
         deliveryPath = environment.first().first().value<RuntimeEnvironment>().scrobbleDelivery;
-        deliveryFile = deliveryPath.file.path();
+        deliveryFile = QString::fromStdString(deliveryPath.file.path());
         auto *app = runtime.inlineRuntime();
         QVERIFY(app);
         auto *host = app->extensionHost();
@@ -2159,7 +2159,7 @@ void ExtensionLeasesReportingTest::selectedHistoryOwnsTheListen()
         muzaiten::test::NativeSignalSpy stopped(runtime.stopped);
         runtime.start(stores, generation);
         QTRY_VERIFY(runtime.isReady());
-        delivery = environment.first().first().value<RuntimeEnvironment>().scrobbleDelivery.file.path();
+        delivery = QString::fromStdString(environment.first().first().value<RuntimeEnvironment>().scrobbleDelivery.file.path());
         auto *app = runtime.inlineRuntime();
         auto *host = app->extensionHost();
         QTRY_VERIFY(host->isStorageHealthy());
@@ -2438,14 +2438,15 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
     QVERIFY(fx.start());
 
     auto profile = AppPaths::Profile{};
-    profile.root = QFileInfo(fx.dir.path()).canonicalFilePath();
-    profile.data = fx.dir.filePath(u"core-data"_s);
-    profile.state = fx.dir.filePath(u"core-state"_s);
-    profile.cache = fx.dir.filePath(u"core-cache"_s);
-    profile.config = fx.dir.filePath(u"core-config"_s);
+    profile.root = QFileInfo(fx.dir.path()).canonicalFilePath().toStdString();
+    profile.data = fx.dir.filePath(u"core-data"_s).toStdString();
+    profile.state = fx.dir.filePath(u"core-state"_s).toStdString();
+    profile.cache = fx.dir.filePath(u"core-cache"_s).toStdString();
+    profile.config = fx.dir.filePath(u"core-config"_s).toStdString();
     for (const auto &d : {profile.data, profile.state, profile.cache, profile.config}) {
-        QVERIFY(QDir().mkpath(d));
-        QVERIFY(QFile::setPermissions(d, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const QString qd = QString::fromStdString(d);
+        QVERIFY(QDir().mkpath(qd));
+        QVERIFY(QFile::setPermissions(qd, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
     }
     const auto gen = GenerationId::mint();
     const auto corePath = CorePath::checked(profile, gen);
@@ -2572,7 +2573,7 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
         bool flushed = false;
         coordinator.flush(coordinator.aliveToken(), [&](bool) { flushed = true; });
         QTRY_VERIFY(flushed);
-        const auto dbFile = corePath->filePath();
+        const auto dbFile = QString::fromStdString(corePath->filePath());
         const auto insertObs = [&](const QString &acct, const QString &key, const std::string &lid) {
             return outboxQuery(dbFile,
                 u"INSERT INTO ops_observation_identity(scope,extension,account,service,item,opaque_key,record_kind,public_id) "
@@ -2920,14 +2921,15 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     // Initialize an isolated Core + History DomainCoordinator pair in fx.dir.
     const QString canonicalRoot = QFileInfo(fx.dir.path()).canonicalFilePath();
     AppPaths::Profile profile;
-    profile.root = canonicalRoot;
-    profile.data = QDir(canonicalRoot).filePath(u"core-data"_s);
-    profile.state = QDir(canonicalRoot).filePath(u"core-state"_s);
-    profile.cache = QDir(canonicalRoot).filePath(u"core-cache"_s);
-    profile.config = QDir(canonicalRoot).filePath(u"core-config"_s);
+    profile.root = canonicalRoot.toStdString();
+    profile.data = QDir(canonicalRoot).filePath(u"core-data"_s).toStdString();
+    profile.state = QDir(canonicalRoot).filePath(u"core-state"_s).toStdString();
+    profile.cache = QDir(canonicalRoot).filePath(u"core-cache"_s).toStdString();
+    profile.config = QDir(canonicalRoot).filePath(u"core-config"_s).toStdString();
     for (const auto &d : {profile.data, profile.state, profile.cache, profile.config}) {
-        QVERIFY(QDir().mkpath(d));
-        QVERIFY(QFile::setPermissions(d, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const QString qd = QString::fromStdString(d);
+        QVERIFY(QDir().mkpath(qd));
+        QVERIFY(QFile::setPermissions(qd, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
     }
     const auto gen = GenerationId::mint();
     const auto corePathRes = CorePath::checked(profile, gen);
@@ -3473,14 +3475,15 @@ void ExtensionLeasesReportingTest::libraryReadRetiresQueuedAndRunningWork()
     QVERIFY(fx.addE1b(id));
     QVERIFY(fx.start());
     auto profile = AppPaths::Profile{};
-    profile.root = QFileInfo(fx.dir.path()).canonicalFilePath();
-    profile.data = fx.dir.filePath(u"core-data"_s);
-    profile.state = fx.dir.filePath(u"core-state"_s);
-    profile.cache = fx.dir.filePath(u"core-cache"_s);
-    profile.config = fx.dir.filePath(u"core-config"_s);
+    profile.root = QFileInfo(fx.dir.path()).canonicalFilePath().toStdString();
+    profile.data = fx.dir.filePath(u"core-data"_s).toStdString();
+    profile.state = fx.dir.filePath(u"core-state"_s).toStdString();
+    profile.cache = fx.dir.filePath(u"core-cache"_s).toStdString();
+    profile.config = fx.dir.filePath(u"core-config"_s).toStdString();
     for (const auto &dir : {profile.data, profile.state, profile.cache, profile.config}) {
-        QVERIFY(QDir().mkpath(dir));
-        QVERIFY(QFile::setPermissions(dir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const QString qdir = QString::fromStdString(dir);
+        QVERIFY(QDir().mkpath(qdir));
+        QVERIFY(QFile::setPermissions(qdir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
     }
     const auto path = HistoryPath::checked(profile, GenerationId::mint());
     QVERIFY(path);
@@ -4845,27 +4848,27 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
     public:
         HandoffBackend() = default;
         void setProfile(const PlaybackProfile &) override {}
-        void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
-        void play(const QString &url) override
+        void setTimingAttempt(std::uint64_t attempt) override { m_timingAttempt = attempt; }
+        void play(const std::string &url) override
         {
             noteTransportRequest();
-            m_current = url;
-            m_hasSource = !url.isEmpty();
+            m_current = QString::fromStdString(url);
+            m_hasSource = !url.empty();
             m_position = 0;
-            playUrls.append(url);
+            playUrls.append(m_current);
             setState(State::Playing);
             emit positionChanged(0);
         }
-        void loadPaused(const QString &url) override
+        void loadPaused(const std::string &url) override
         {
             noteTransportRequest();
-            m_current = url;
-            m_hasSource = !url.isEmpty();
+            m_current = QString::fromStdString(url);
+            m_hasSource = !url.empty();
             m_position = 0;
-            playUrls.append(url);
+            playUrls.append(m_current);
             setState(State::Paused);
         }
-        void prepareNext(const QString &url) override { m_prepared = url; }
+        void prepareNext(const std::string &url) override { m_prepared = QString::fromStdString(url); }
         void pause() override { if (m_hasSource) setState(State::Paused); }
         void resume() override { if (m_hasSource) setState(State::Playing); }
         void stop() override
@@ -4880,7 +4883,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             discardPreparedServiceOpening();
             setState(State::Stopped);
         }
-        void seek(qint64 positionMs) override
+        void seek(std::int64_t positionMs) override
         {
             noteTransportRequest();
             m_position = std::max<qint64>(0, positionMs);
@@ -4889,11 +4892,11 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         void setVolume(double) override {}
         State state() const override { return m_state; }
         bool hasSource() const override { return m_hasSource; }
-        qint64 position() const override { return m_position; }
-        qint64 duration() const override { return m_duration; }
+        std::int64_t position() const override { return m_position; }
+        std::int64_t duration() const override { return m_duration; }
 
         bool canArmServiceHandoff() const override { return m_state == State::Playing && !m_boundaryClosed; }
-        bool armServiceHandoff(quint64 generation, quint64) override
+        bool armServiceHandoff(std::uint64_t generation, std::uint64_t) override
         {
             if (m_armedGen != 0 || !canArmServiceHandoff() || m_preparedOpeningUrl.isEmpty()) return false;
             m_armedGen = generation;
@@ -4907,18 +4910,18 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
                 ++withdrawCalls;
             }
         }
-        void prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool) override
+        void prepareServiceOpening(const std::string &url, const ServiceStreamInfo &info, bool) override
         {
             discardPreparedServiceOpening();
-            m_preparedOpeningUrl = url;
-            m_preparedOpeningKey = info.openingKey;
+            m_preparedOpeningUrl = QString::fromStdString(url);
+            m_preparedOpeningKey = QString::fromStdString(info.openingKey);
             m_preparedReadFinished = info.readFinished;
             emit serviceOpeningReady(info.openingKey);
         }
-        bool preparedServiceOpeningUsable(const QString &url, const QString &openingKey = {}) const override
+        bool preparedServiceOpeningUsable(const std::string &url, const std::string &openingKey = {}) const override
         {
-            return !m_preparedOpeningUrl.isEmpty() && url == m_preparedOpeningUrl
-                && (openingKey.isEmpty() || openingKey == m_preparedOpeningKey);
+            return !m_preparedOpeningUrl.isEmpty() && QString::fromStdString(url) == m_preparedOpeningUrl
+                && (openingKey.empty() || QString::fromStdString(openingKey) == m_preparedOpeningKey);
         }
         void discardPreparedServiceOpening() override
         {
@@ -4926,7 +4929,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             m_preparedOpeningKey.clear();
             if (auto cb = std::exchange(m_preparedReadFinished, {})) cb();
         }
-        void purgeServiceOpenings(const QString &, const QString &, const QString &) override
+        void purgeServiceOpenings(const std::string &, const std::string &, const std::string &) override
         {
             discardPreparedServiceOpening();
         }

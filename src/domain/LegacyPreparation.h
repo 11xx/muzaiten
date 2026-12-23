@@ -28,8 +28,8 @@ struct LegacyPreparedRecords {
 };
 
 using PrepareLegacyRecords = std::function<LegacyPreparedRecords()>;
-using LegacyPairFence = std::function<void(const HistoryPath &, const std::function<void(const QString &)> &)>;
-using LegacyRecheck = std::function<void(const QString &mediaDigest)>;
+using LegacyPairFence = std::function<void(const HistoryPath &, const std::function<void(const std::string &)> &)>;
+using LegacyRecheck = std::function<void(const std::string &mediaDigest)>;
 using PrepareLegacyRuntime = std::function<void(const AppPaths::Profile &)>;
 using LegacyMatchVisitor = std::function<void(std::string_view playlist, std::int64_t row,
     std::int64_t ordinal, const musicdata::Value &evidence)>;
@@ -40,7 +40,7 @@ enum class LegacyCutover { Confirm, Rollback, Resume, RecoverMatches };
 CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &request,
     const PrepareLegacyRecords &records, const LegacyPairFence &fence, const detail::PortableStop &stop);
 CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &request, LegacyCutover action,
-    const QString &preparationDigest, const std::filesystem::path &publicationScratch,
+    const std::string &preparationDigest, const std::filesystem::path &publicationScratch,
     const LegacyPairFence &fence, const LegacyRecheck &recheck,
     const PrepareLegacyRuntime &initializeRuntime, const PrepareLegacyRuntime &retainPlayback,
     const ReadLegacyPlaylistMatches &playlistMatches, const detail::PortableStop &stop);

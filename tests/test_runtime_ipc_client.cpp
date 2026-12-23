@@ -106,7 +106,7 @@ struct IsolatedRuntimeFixture {
         hasPrevRuntimeDir = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
         prevRuntimeDir = qgetenv("XDG_RUNTIME_DIR");
         qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runDir));
-        socketPath = IpcSocket::serverPath(stateDir);
+        socketPath = QString::fromStdString(IpcSocket::serverPath(stateDir.toStdString()));
 
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         const QStringList keys = env.keys();
@@ -157,11 +157,11 @@ struct IsolatedRuntimeFixture {
             }
             RuntimeIpcClient probe;
             RuntimeIpcClient::Options opts;
-            opts.clientId = QStringLiteral("readiness-probe");
+            opts.clientId = "readiness-probe";
             opts.autoSubscribe = false;
             probe.setOptions(opts);
             std::optional<muzaiten::native::Json> info;
-            probe.connectToRuntime(stateDir);
+            probe.connectToRuntime(stateDir.toStdString());
             if (!QTest::qWaitFor([&] { return probe.isReady() || probe.state() == RuntimeIpcClient::State::Disconnected; }, 1000)) {
                 return false;
             }
@@ -206,7 +206,7 @@ std::optional<muzaiten::native::Json> waitCommand(RuntimeIpcClient &client,
                                                   int timeoutMs = 5000)
 {
     std::optional<muzaiten::native::Json> out;
-    if (!client.sendCommand(command, args, [&](const muzaiten::native::Json &reply) { out.emplace(reply); })) {
+    if (!client.sendCommand(command.toStdString(), args, [&](const muzaiten::native::Json &reply) { out.emplace(reply); })) {
         (void)QTest::qWaitFor([&] { return out.has_value(); }, 500);
         return out;
     }
@@ -233,11 +233,11 @@ private slots:
         QVERIFY(writeSilentWav(wav, 4000));
 
         RuntimeIpcClient::Options opts;
-        opts.clientId = QStringLiteral("qt-client-main");
-        opts.actorId = QStringLiteral("actor-main");
+        opts.clientId = "qt-client-main";
+        opts.actorId = "actor-main";
         opts.accessTier = muzaiten::AccessTier::Administrative;
         opts.autoSubscribe = true;
-        opts.subscribeDomains = {QStringLiteral("queue"), QStringLiteral("playback"), QStringLiteral("milestones")};
+        opts.subscribeDomains = {"queue", "playback", "milestones"};
         RuntimeIpcClient client(opts);
 
         using muzaiten::native::Json;
@@ -250,13 +250,13 @@ private slots:
 
         // Queue a command before ready to verify queued-during-handshake flushing.
         std::optional<Json> earlyInfo;
-        client.connectToRuntime(fx.stateDir);
+        client.connectToRuntime(fx.stateDir.toStdString());
         QVERIFY(client.requestRuntimeInfo([&](const Json &reply) { earlyInfo.emplace(reply); }));
 
         QTRY_VERIFY_WITH_TIMEOUT(client.isReady(), 5000);
         QVERIFY(client.isSubscribed());
-        QCOMPARE(client.clientId(), QStringLiteral("qt-client-main"));
-        QCOMPARE(client.actorId(), QStringLiteral("actor-main"));
+        QCOMPARE(QString::fromStdString(client.clientId()), QStringLiteral("qt-client-main"));
+        QCOMPARE(QString::fromStdString(client.actorId()), QStringLiteral("actor-main"));
         QVERIFY(client.incarnation() >= 1);
 
         QTRY_VERIFY_WITH_TIMEOUT(earlyInfo.has_value(), 5000);
@@ -279,11 +279,11 @@ private slots:
                     {"duration_ms", 4000},
                 });
             }
-            QVERIFY(client.sendCommand(QStringLiteral("queue-append"),
+            QVERIFY(client.sendCommand("queue-append",
                                        Json{{"tracks", batch}},
                                        [&](const Json &reply) { pipelinedReplies.append(reply); }));
         }
-        QVERIFY(client.sendCommand(QStringLiteral("queue-jump"),
+        QVERIFY(client.sendCommand("queue-jump",
                                    Json{{"index", 125}},
                                    [&](const Json &reply) { pipelinedReplies.append(reply); }));
 
@@ -381,14 +381,14 @@ private slots:
         QVERIFY(writeSilentWav(wav, 3000));
 
         RuntimeIpcClient::Options optsA;
-        optsA.clientId = QStringLiteral("shell-alpha");
-        optsA.actorId = QStringLiteral("actor-alpha");
+        optsA.clientId = "shell-alpha";
+        optsA.actorId = "actor-alpha";
         optsA.accessTier = muzaiten::AccessTier::Interactive;
         RuntimeIpcClient clientA(optsA);
 
         RuntimeIpcClient::Options optsB;
-        optsB.clientId = QStringLiteral("shell-beta");
-        optsB.actorId = QStringLiteral("actor-beta");
+        optsB.clientId = "shell-beta";
+        optsB.actorId = "actor-beta";
         optsB.accessTier = muzaiten::AccessTier::Interactive;
         RuntimeIpcClient clientB(optsB);
 
@@ -400,8 +400,8 @@ private slots:
             eventsB.append(ev);
         });
 
-        clientA.connectToRuntime(fx.stateDir);
-        clientB.connectToRuntime(fx.stateDir);
+        clientA.connectToRuntime(fx.stateDir.toStdString());
+        clientB.connectToRuntime(fx.stateDir.toStdString());
         QTRY_VERIFY_WITH_TIMEOUT(clientA.isReady() && clientB.isReady(), 5000);
 
         // Non-admin tier must be refused on runtime-shutdown.
@@ -433,13 +433,13 @@ private slots:
         clientA.disconnectFromRuntime();
         QCOMPARE(clientA.state(), RuntimeIpcClient::State::Disconnected);
         QCOMPARE(disconnectedCount, 1);
-        QCOMPARE(clientA.clientId(), QStringLiteral("shell-alpha"));
-        QCOMPARE(clientA.actorId(), QStringLiteral("actor-alpha"));
+        QCOMPARE(QString::fromStdString(clientA.clientId()), QStringLiteral("shell-alpha"));
+        QCOMPARE(QString::fromStdString(clientA.actorId()), QStringLiteral("actor-alpha"));
 
         QVERIFY(clientA.reconnect());
         QTRY_VERIFY_WITH_TIMEOUT(clientA.isReady(), 5000);
-        QCOMPARE(clientA.clientId(), QStringLiteral("shell-alpha"));
-        QCOMPARE(clientA.actorId(), QStringLiteral("actor-alpha"));
+        QCOMPARE(QString::fromStdString(clientA.clientId()), QStringLiteral("shell-alpha"));
+        QCOMPARE(QString::fromStdString(clientA.actorId()), QStringLiteral("actor-alpha"));
         QVERIFY(clientA.isSubscribed());
 
         // Reconnected clientA undoes ONLY its own edit (AlphaSong), leaving BetaSong intact (I12).
@@ -478,25 +478,25 @@ private slots:
         QVERIFY(writeSilentWav(wav, 2000));
 
         RuntimeIpcClient::Options writerOpts;
-        writerOpts.clientId = QStringLiteral("writer-cli");
+        writerOpts.clientId = "writer-cli";
         writerOpts.accessTier = muzaiten::AccessTier::Administrative;
         writerOpts.autoSubscribe = false;
         RuntimeIpcClient writer(writerOpts);
 
         RuntimeIpcClient::Options slowOpts;
-        slowOpts.clientId = QStringLiteral("slow-subscriber");
-        slowOpts.actorId = QStringLiteral("slow-subscriber");
+        slowOpts.clientId = "slow-subscriber";
+        slowOpts.actorId = "slow-subscriber";
         slowOpts.accessTier = muzaiten::AccessTier::Interactive;
         slowOpts.autoSubscribe = true;
-        slowOpts.subscribeDomains = {QStringLiteral("queue"), QStringLiteral("playback"), QStringLiteral("milestones")};
+        slowOpts.subscribeDomains = {"queue", "playback", "milestones"};
         slowOpts.autoAckEvents = false;
         slowOpts.autoRebaseOnRequired = true;
         slowOpts.rebaseSliceLimit = 15;
         slowOpts.rebaseSliceAroundCurrent = true;
         RuntimeIpcClient slowClient(slowOpts);
 
-        writer.connectToRuntime(fx.stateDir);
-        slowClient.connectToRuntime(fx.stateDir);
+        writer.connectToRuntime(fx.stateDir.toStdString());
+        slowClient.connectToRuntime(fx.stateDir.toStdString());
         QTRY_VERIFY_WITH_TIMEOUT(writer.isReady() && slowClient.isReady(), 5000);
 
         using muzaiten::native::Json;
@@ -530,7 +530,7 @@ private slots:
         const int mutationBurst = std::max(45, maxBacklog);
         int completedWrites = 0;
         for (int i = 0; i < mutationBurst; ++i) {
-            QVERIFY(writer.sendCommand(QStringLiteral("volume"),
+            QVERIFY(writer.sendCommand("volume",
                                        Json{{"percent", 20 + (i % 60)}},
                                        [&](const Json &r) {
                                            if (jsonqt::boolField(r, "ok")) {
@@ -605,10 +605,10 @@ private slots:
         QVERIFY(writeSilentWav(wav, 6000));
 
         RuntimeIpcClient::Options opts;
-        opts.clientId = QStringLiteral("lazy-play-client");
+        opts.clientId = "lazy-play-client";
         opts.accessTier = muzaiten::AccessTier::Administrative;
         RuntimeIpcClient client(opts);
-        client.connectToRuntime(fx.stateDir);
+        client.connectToRuntime(fx.stateDir.toStdString());
         QTRY_VERIFY_WITH_TIMEOUT(client.isReady(), 5000);
 
         const auto playRep = waitCommand(client, QStringLiteral("play-file"),
@@ -643,12 +643,12 @@ private slots:
         QVERIFY(fx.waitReady());
 
         RuntimeIpcClient::Options adminOpts;
-        adminOpts.clientId = QStringLiteral("repeat-shuffle-admin");
+        adminOpts.clientId = "repeat-shuffle-admin";
         adminOpts.accessTier = muzaiten::AccessTier::Administrative;
         adminOpts.autoSubscribe = true;
         adminOpts.autoAckEvents = true;
         RuntimeIpcClient admin(adminOpts);
-        admin.connectToRuntime(fx.stateDir);
+        admin.connectToRuntime(fx.stateDir.toStdString());
         QTRY_VERIFY_WITH_TIMEOUT(admin.isReady(), 5000);
 
         using muzaiten::native::Json;
@@ -668,7 +668,7 @@ private slots:
         // 2. Valid repeat and shuffle modes update status and publish playback deltas.
         for (const QString &mode : {QStringLiteral("one"), QStringLiteral("all"), QStringLiteral("off")}) {
             std::optional<Json> rep;
-            QVERIFY(admin.setRepeatMode(mode, [&](const Json &r) { rep.emplace(r); }));
+            QVERIFY(admin.setRepeatMode(mode.toStdString(), [&](const Json &r) { rep.emplace(r); }));
             QTRY_VERIFY_WITH_TIMEOUT(rep.has_value(), 5000);
             QVERIFY(jsonqt::boolField(*rep, "ok"));
             QCOMPARE(jsonqt::qstr(jsonqt::fieldObject(jsonqt::fieldObject(*rep, "status"), "playback"), "repeat"),
@@ -676,7 +676,7 @@ private slots:
         }
         for (const QString &mode : {QStringLiteral("queue"), QStringLiteral("library"), QStringLiteral("radio"), QStringLiteral("off")}) {
             std::optional<Json> rep;
-            QVERIFY(admin.setShuffleMode(mode, [&](const Json &r) { rep.emplace(r); }));
+            QVERIFY(admin.setShuffleMode(mode.toStdString(), [&](const Json &r) { rep.emplace(r); }));
             QTRY_VERIFY_WITH_TIMEOUT(rep.has_value(), 5000);
             QVERIFY(jsonqt::boolField(*rep, "ok"));
             QCOMPARE(jsonqt::qstr(jsonqt::fieldObject(jsonqt::fieldObject(*rep, "status"), "playback"), "shuffle"),
@@ -690,13 +690,13 @@ private slots:
         // 3. Invalid repeat and shuffle modes fail with coded error invalid-mode.
         {
             std::optional<Json> badRepeat;
-            QVERIFY(admin.setRepeatMode(QStringLiteral("bogus"), [&](const Json &r) { badRepeat.emplace(r); }));
+            QVERIFY(admin.setRepeatMode("bogus", [&](const Json &r) { badRepeat.emplace(r); }));
             QTRY_VERIFY_WITH_TIMEOUT(badRepeat.has_value(), 5000);
             QCOMPARE(jsonqt::boolField(*badRepeat, "ok"), false);
             QCOMPARE(jsonqt::qstr(*badRepeat, "code"), QStringLiteral("invalid-mode"));
 
             std::optional<Json> badShuffle;
-            QVERIFY(admin.setShuffleMode(QStringLiteral("bogus"), [&](const Json &r) { badShuffle.emplace(r); }));
+            QVERIFY(admin.setShuffleMode("bogus", [&](const Json &r) { badShuffle.emplace(r); }));
             QTRY_VERIFY_WITH_TIMEOUT(badShuffle.has_value(), 5000);
             QCOMPARE(jsonqt::boolField(*badShuffle, "ok"), false);
             QCOMPARE(jsonqt::qstr(*badShuffle, "code"), QStringLiteral("invalid-mode"));
@@ -704,21 +704,21 @@ private slots:
 
         // 4. Diagnostic-tier client is denied repeat and shuffle writes.
         RuntimeIpcClient::Options diagOpts;
-        diagOpts.clientId = QStringLiteral("repeat-shuffle-diag");
+        diagOpts.clientId = "repeat-shuffle-diag";
         diagOpts.accessTier = muzaiten::AccessTier::Diagnostic;
         diagOpts.autoSubscribe = false;
         RuntimeIpcClient diag(diagOpts);
-        diag.connectToRuntime(fx.stateDir);
+        diag.connectToRuntime(fx.stateDir.toStdString());
         QTRY_VERIFY_WITH_TIMEOUT(diag.isReady(), 5000);
 
         std::optional<Json> deniedRepeat;
-        QVERIFY(diag.setRepeatMode(QStringLiteral("one"), [&](const Json &r) { deniedRepeat.emplace(r); }));
+        QVERIFY(diag.setRepeatMode("one", [&](const Json &r) { deniedRepeat.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(deniedRepeat.has_value(), 5000);
         QCOMPARE(jsonqt::boolField(*deniedRepeat, "ok"), false);
         QCOMPARE(jsonqt::qstr(*deniedRepeat, "code"), QStringLiteral("unauthorized-tier"));
 
         std::optional<Json> deniedShuffle;
-        QVERIFY(diag.setShuffleMode(QStringLiteral("queue"), [&](const Json &r) { deniedShuffle.emplace(r); }));
+        QVERIFY(diag.setShuffleMode("queue", [&](const Json &r) { deniedShuffle.emplace(r); }));
         QTRY_VERIFY_WITH_TIMEOUT(deniedShuffle.has_value(), 5000);
         QCOMPARE(jsonqt::boolField(*deniedShuffle, "ok"), false);
         QCOMPARE(jsonqt::qstr(*deniedShuffle, "code"), QStringLiteral("unauthorized-tier"));

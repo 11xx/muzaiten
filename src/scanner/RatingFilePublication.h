@@ -13,7 +13,7 @@ public:
 
     static std::expected<RatingFilePublication, QString> prepare(const CoreRatingStage &stage,
         domain::RatingPublicationProof::DirectoryMountStatFn statNode = nullptr);
-    static std::expected<RatingFilePublication, QString> restore(const QByteArray &manifest);
+    static std::expected<RatingFilePublication, QString> restore(std::string_view manifest);
 
     using RatingPublicationProof::manifest;
     using RatingPublicationProof::observeConflictWitness;
@@ -23,7 +23,7 @@ public:
     const std::string &path() const { return sourcePath; }
     bool hasStage() const { return !sideName.empty(); }
     const ScanReadWitness &preparedFile() const { return output; }
-    const QByteArray &outputDigest() const { return outputHash; }
+    const std::string &outputDigest() const { return outputHash; }
     const FileRatingFields &expectedFields() const { return intendedFields; }
 
     // Only the fenced writer may substitute a stage. This does no streaming.

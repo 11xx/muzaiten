@@ -3,7 +3,7 @@
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/QualityRank.h"
 #include "native/SqliteDb.h"
 #include "reco/SelectedRadioLibrary.h"
@@ -21,9 +21,9 @@ QStringList mediaTagsForPath(const Database &db, const QString &path)
 {
     QStringList media;
     const MetadataBlob::FullMetadata metadata = db.fullMetadata(path);
-    for (auto it = metadata.tags.cbegin(); it != metadata.tags.cend(); ++it) {
-        if (it.key().compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
-            media.append(it.value());
+    for (const auto &[key, vals] : metadata.tags) {
+        if (QString::fromStdString(key).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
+            for (const auto &v : vals) media.append(QString::fromStdString(v));
         }
     }
     return media;

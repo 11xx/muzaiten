@@ -1,7 +1,7 @@
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
 #include "core/ThreadGuard.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "native/Fs.h"
 
 #include <QHash>
@@ -35,7 +35,7 @@ SettingsStore::SettingsStore(const QString &path)
                                         currentSchemaVersion, &m_lastError)) {
         return;
     }
-    SqlUtil::Savepoint migration(m_db, &m_lastError);
+    SqlUtil::SavepointQt migration(m_db, &m_lastError);
     if (!migration.active()) return;
 
     if (!SqlUtil::exec(m_db,

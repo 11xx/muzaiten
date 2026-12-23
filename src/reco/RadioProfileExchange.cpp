@@ -321,7 +321,11 @@ bool write(const QString &path, const RadioProfile &profile, bool allowLearned, 
     if (!replace && existsOrLink) {
         return reject(error, QStringLiteral("Export file already exists. Explicit replace is required."));
     }
-    const FilePublish::Outcome outcome = FilePublish::publish(path, bytes, replace);
+    const FilePublish::Outcome outcome = FilePublish::publish(
+        toStdString(path),
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.constData()),
+                                      static_cast<std::size_t>(bytes.size())),
+        replace);
     if (outcome == FilePublish::Outcome::Exists) {
         return reject(error, QStringLiteral("Export file already exists. Explicit replace is required."));
     }

@@ -3,7 +3,7 @@
 #include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "db/WalCheckpointer.h"
 #include "scrobble/ListenHistoryStore.h"
 
@@ -456,7 +456,7 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
                                 .arg(blocked.lastLogFrames)));
 
         const WalCheckpointer::CommitOutcome directBlocked =
-            WalCheckpointer::notifyWalCommit(path, blocked.lastLogFrames);
+            WalCheckpointer::notifyWalCommit(path.toStdString(), blocked.lastLogFrames);
         QCOMPARE(directBlocked, WalCheckpointer::CommitOutcome::BlockedByReader);
 
         // Release the reader snapshot: the checkpointer must drain and restart
@@ -581,8 +581,8 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
         };
         auto hookState = std::make_shared<PollHookState>();
         hookState->canonicalPath = canonicalPollPath;
-        WalCheckpointer::setAfterCheckpointHookForTest([hookState](const QString &dbPath, bool fromPoll) {
-            if (fromPoll && dbPath == hookState->canonicalPath && hookState->interceptPoll.exchange(false)) {
+        WalCheckpointer::setAfterCheckpointHookForTest([hookState](const std::string &dbPath, bool fromPoll) {
+            if (fromPoll && QString::fromStdString(dbPath) == hookState->canonicalPath && hookState->interceptPoll.exchange(false)) {
                 hookState->pollPaused.release();
                 if (!hookState->pollResume.tryAcquire(1, 5000)) {
                     hookState->timedOut.store(true);
@@ -654,7 +654,7 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
                 if (notifyThread.joinable()) notifyThread.join();
             });
             notifyThread = std::thread([&] {
-                pinnedPollOutcome = WalCheckpointer::notifyWalCommit(pollPath, pinnedFrames);
+                pinnedPollOutcome = WalCheckpointer::notifyWalCommit(pollPath.toStdString(), pinnedFrames);
             });
             QTRY_VERIFY_WITH_TIMEOUT(
                 WalCheckpointer::slotStatus(pollStoreFile).requestedEpoch > epochBeforeNotify, 5000);
@@ -778,8 +778,8 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
             // Confirm lastOutcome is still Checkpointed before Writer A begins.
             QCOMPARE(WalCheckpointer::slotStatus(supStoreFile).lastOutcome, WalCheckpointer::CommitOutcome::Checkpointed);
 
-            WalCheckpointer::setAfterCheckpointHookForTest([hookState](const QString &dbPath, bool fromPoll) {
-                if (fromPoll || dbPath != hookState->canonicalPath) return;
+            WalCheckpointer::setAfterCheckpointHookForTest([hookState](const std::string &dbPath, bool fromPoll) {
+                if (fromPoll || QString::fromStdString(dbPath) != hookState->canonicalPath) return;
                 const int call = hookState->callCount.fetch_add(1);
                 if (call == 0) {
                     hookState->firstPaused.release();
@@ -806,13 +806,13 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
                 if (writerB.joinable()) writerB.join();
             });
             writerA = std::thread([&] {
-                outcomeA = WalCheckpointer::notifyWalCommit(supPath, supFrames);
+                outcomeA = WalCheckpointer::notifyWalCommit(supPath.toStdString(), supFrames);
             });
             QVERIFY2(hookState->firstPaused.tryAcquire(1, 5000), "Writer A did not hit blocked PASSIVE pause");
 
             const quint64 epochAfterA = WalCheckpointer::slotStatus(supStoreFile).requestedEpoch;
             writerB = std::thread([&] {
-                outcomeB = WalCheckpointer::notifyWalCommit(supPath, supFrames);
+                outcomeB = WalCheckpointer::notifyWalCommit(supPath.toStdString(), supFrames);
             });
             QTRY_VERIFY_WITH_TIMEOUT(
                 WalCheckpointer::slotStatus(supStoreFile).requestedEpoch > epochAfterA, 5000);
@@ -906,7 +906,7 @@ void TestWalCheckpointer::guiThreadNeverBlocksOnWalCommitHook()
             hookSawGuiThread = ThreadGuard::onGuiThread();
             QElapsedTimer timer;
             timer.start();
-            WalCheckpointer::notifyWalCommit(path, WalCheckpointer::kMaxWalFrames);
+            WalCheckpointer::notifyWalCommit(path.toStdString(), WalCheckpointer::kMaxWalFrames);
             guiNotifyMs = timer.elapsed();
         }));
         fakeGui->start();
@@ -921,7 +921,7 @@ void TestWalCheckpointer::guiThreadNeverBlocksOnWalCommitHook()
 
     // Triggering again after the reader releases restarts and truncates the WAL
     // on the checkpointer thread without waiting for the 10-second poll timer.
-    WalCheckpointer::notifyWalCommit(path, WalCheckpointer::kForcedCheckpointFrames);
+    WalCheckpointer::notifyWalCommit(path.toStdString(), WalCheckpointer::kForcedCheckpointFrames);
     QTRY_VERIFY_WITH_TIMEOUT(walHeader(path)->checkpointSequence != before->checkpointSequence
                                  && walHeader(path)->frames == 1, 5000);
 

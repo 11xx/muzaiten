@@ -4,7 +4,7 @@
 #include "domain/CoreSchema.h"
 #include "domain/CoreSql.h"
 #include "domain/DomainCommands.h"
-#include "extensions/CatalogueObservation.h"
+#include "domain/CatalogueObservationInterface.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
@@ -75,7 +75,7 @@ constexpr std::string_view kMintListingPrefix = "$mint:listing:";
 constexpr std::string_view kOlakPrefix = "OLAK5uy_";
 constexpr std::string_view kNameHashPrefix = "name-";
 constexpr std::string_view kMediaAccount = "media";
-constexpr std::string_view kExtensionOwnerAccount = ExtensionCatalogue::extensionOwnerAccountTokenUtf8;
+constexpr std::string_view kExtensionOwnerAccount = extensionOwnerAccountTokenUtf8;
 
 void checkCancelled(const std::function<bool()> &cancelled)
 {
@@ -3440,7 +3440,7 @@ CoreCommandOutcome executeExtensionObservationConversion(
 
 std::optional<std::string> lookupActiveV29Observation(
     const Database &db,
-    const ExtensionCatalogue::ObservationIdentity &key,
+    const ObservationIdentity &key,
     const char *context,
     bool hasRetirementTable,
     std::string_view extension,

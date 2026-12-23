@@ -157,7 +157,7 @@ int runResolve(QStringList arguments, bool json)
     }
 
     if (config.cacheDir.empty()) {
-        config.cacheDir = (std::filesystem::path(AppPaths::cacheDir(generation.profile(), true).toStdString()) / "authority").string();
+        config.cacheDir = (std::filesystem::path(AppPaths::cacheDir(generation.profile(), true)) / "authority").string();
     }
 
     std::vector<std::string> targets = explicitKeys;

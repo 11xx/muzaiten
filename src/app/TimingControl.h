@@ -68,7 +68,7 @@ inline muzaiten::native::Json handle(IpcServer &server, const QString &command, 
             rows = history.timeline();
             result["phases"] = rows;
         } else {
-            result = history.playback(*id, last);
+            result = history.playback(id->toStdString(), last);
             const auto plays = jsonqt::fieldArray(result, "plays");
             if (!plays.empty()) {
                 const auto &play = plays.back();

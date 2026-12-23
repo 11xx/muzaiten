@@ -1,6 +1,6 @@
 #include "app/AppPaths.h"
 #include "core/ScanReadWitness.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/AnalysisSource.h"
 #include "features/FeatureStore.h"
 #include "features/FeatureStoreProvenance.h"
@@ -417,7 +417,8 @@ private slots:
         }
 
         // 2. Build features.idx (unqualified) and verify mapped rankSemantic
-        const QString idxPath = FeaturesProjection::defaultIndexPath(dbPath, AppPaths::resolveProfile().cache);
+        const QString idxPath = FeaturesProjection::defaultIndexPath(
+            dbPath, QString::fromStdString(AppPaths::resolveProfile().cache));
         QString buildErr;
         QVERIFY2(FeaturesProjection::build(dbPath, idxPath, /*qualifiedMode=*/false, &buildErr), qPrintable(buildErr));
         {

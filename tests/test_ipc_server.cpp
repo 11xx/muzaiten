@@ -97,21 +97,21 @@ void IpcServerTest::init()
     m_server = new IpcServer();
     m_path = m_dir.filePath(QStringLiteral("ipc.sock"));
     m_deferred = {};
-    m_server->setHandler([this](const QString &command, const muzaiten::native::Json &args) -> muzaiten::native::Json {
-        if (command == QLatin1String("echo")) {
+    m_server->setHandler([this](const std::string &command, const muzaiten::native::Json &args) -> muzaiten::native::Json {
+        if (command == "echo") {
             return muzaiten::native::Json{{"echoed", args}};
         }
-        if (command == QLatin1String("later")) {
+        if (command == "later") {
             m_deferred = m_server->deferReply();
             return muzaiten::native::Json{{"answered", "too early"}};
         }
-        return muzaiten::native::Json{{"error", muzaiten::jsonqt::jstr(QStringLiteral("unknown command \"%1\"").arg(command))}};
+        return muzaiten::native::Json{{"error", "unknown command \"" + command + "\""}};
     });
-    if (!m_server->listen(m_path)) {
+    if (!m_server->listen(m_path.toStdString())) {
         if (localSocketBindBlocked(m_dir.filePath(QStringLiteral("probe.sock")))) {
             QSKIP("local socket binding is blocked by this sandbox");
         }
-        QVERIFY2(false, qPrintable(m_server->lastError()));
+        QVERIFY2(false, m_server->lastError().c_str());
     }
 }
 
@@ -191,8 +191,8 @@ void IpcServerTest::handlesMultipleRequestsPerConnection()
 void IpcServerTest::secondServerCannotStealLiveSocket()
 {
     IpcServer second;
-    QVERIFY(!second.listen(m_path));
-    QVERIFY(!second.lastError().isEmpty());
+    QVERIFY(!second.listen(m_path.toStdString()));
+    QVERIFY(!second.lastError().empty());
 
     const QJsonObject reply = roundTrip(R"({"command":"echo","args":{"still":true}})");
     QVERIFY(reply.value("ok").toBool());
@@ -230,7 +230,7 @@ void IpcServerTest::recoversFreshDeadPidLockFile()
     stale.close();
 
     IpcServer recovered;
-    QVERIFY2(recovered.listen(path), qPrintable(recovered.lastError()));
+    QVERIFY2(recovered.listen(path.toStdString()), recovered.lastError().c_str());
 }
 
 void IpcServerTest::refusesLockFileOwnedByLiveProcess()
@@ -269,8 +269,8 @@ void IpcServerTest::refusesLockFileOwnedByLiveProcess()
     lockFile.close();
 
     IpcServer contender;
-    QVERIFY(!contender.listen(path));
-    QVERIFY(contender.lastError().contains(lockPath));
+    QVERIFY(!contender.listen(path.toStdString()));
+    QVERIFY(QString::fromStdString(contender.lastError()).contains(lockPath));
 }
 
 void IpcServerTest::recoversAgedIncompleteLockFile()
@@ -290,7 +290,7 @@ void IpcServerTest::recoversAgedIncompleteLockFile()
     QVERIFY(QFileInfo(lockPath).lastModified().secsTo(QDateTime::currentDateTimeUtc()) >= 240);
 
     IpcServer recovered;
-    QVERIFY2(recovered.listen(path), qPrintable(recovered.lastError()));
+    QVERIFY2(recovered.listen(path.toStdString()), recovered.lastError().c_str());
 }
 
 // Claim: a handler that defers its reply answers the request through the
@@ -327,8 +327,8 @@ void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
     int disconnects = 0;
     quint64 requester = 0;
     IpcServer::Reply deferred;
-    m_server->setHandler([&](const QString &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
-        if (command == QLatin1String("later")) {
+    m_server->setHandler([&](const std::string &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
+        if (command == "later") {
             requester = m_server->requester();
             deferred = m_server->deferReply([&disconnects]() { ++disconnects; });
             return muzaiten::native::Json::object();
@@ -381,15 +381,15 @@ void IpcServerTest::multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo()
 {
     QHash<QString, IpcServer::Reply> held;
     int disconnects = 0;
-    m_server->setHandler([&](const QString &command, const muzaiten::native::Json &args) -> muzaiten::native::Json {
-        if (command == QLatin1String("hold")) {
+    m_server->setHandler([&](const std::string &command, const muzaiten::native::Json &args) -> muzaiten::native::Json {
+        if (command == "hold") {
             const QString tag = muzaiten::jsonqt::qstr(args, "tag");
             auto r = m_server->deferReply([&disconnects]() { ++disconnects; });
             if (!r) return muzaiten::native::Json{{"error", "refused"}};
             held.insert(tag, std::move(r));
             return muzaiten::native::Json::object();
         }
-        if (command == QLatin1String("echo")) {
+        if (command == "echo") {
             return muzaiten::native::Json{{"echoed", args}};
         }
         return muzaiten::native::Json{{"error", "unknown command"}};
@@ -536,12 +536,12 @@ void IpcServerTest::headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvic
     m_server->setLimits(tight);
 
     IpcServer::Reply held;
-    m_server->setHandler([&](const QString &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
-        if (command == QLatin1String("hold")) {
+    m_server->setHandler([&](const std::string &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
+        if (command == "hold") {
             held = m_server->deferReply();
             return muzaiten::native::Json::object();
         }
-        if (command == QLatin1String("big")) {
+        if (command == "big") {
             return muzaiten::native::Json{{"blob", std::string(4096, 'Z')}};
         }
         return muzaiten::native::Json{{"ok_ping", true}};
@@ -559,7 +559,7 @@ void IpcServerTest::headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvic
     QVERIFY(QTest::qWaitFor([&] { return ooSocket.isConnected(); }, 2000));
     ooSocket.write(R"({"command":"hold"})" "\n" R"({"command":"big"})" "\n");
     QVERIFY(QTest::qWaitFor([&] { return m_server->stats().evictedSlowClients == 1; }, 2000));
-    QCOMPARE(m_server->stats().lastEvictionReason, QStringLiteral("ready-reply-buffer-exceeded"));
+    QCOMPARE(QString::fromStdString(m_server->stats().lastEvictionReason), QStringLiteral("ready-reply-buffer-exceeded"));
 }
 
 void IpcServerTest::refusedDeferReplyReturnsEmptyCallable()
@@ -570,8 +570,8 @@ void IpcServerTest::refusedDeferReplyReturnsEmptyCallable()
 
     QVector<IpcServer::Reply> replies;
     int sideEffects = 0;
-    m_server->setHandler([&](const QString &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
-        if (command == QLatin1String("defer")) {
+    m_server->setHandler([&](const std::string &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
+        if (command == "defer") {
             auto r = m_server->deferReply();
             if (!r) {
                 return muzaiten::native::Json{{"error", "refused"}};
@@ -615,14 +615,14 @@ void IpcServerTest::bulkArtworkDeferCapReservesInteractiveSlots()
 
     QVector<IpcServer::Reply> artReplies;
     QVector<IpcServer::Reply> interactiveReplies;
-    m_server->setHandler([this, &artReplies, &interactiveReplies](const QString &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
-        if (command == QLatin1String("art")) {
+    m_server->setHandler([this, &artReplies, &interactiveReplies](const std::string &command, const muzaiten::native::Json &) -> muzaiten::native::Json {
+        if (command == "art") {
             auto reply = m_server->deferReply(IpcServer::DeferCategory::BulkArtwork);
             if (!reply) return muzaiten::native::Json::object();
             artReplies.push_back(std::move(reply));
             return muzaiten::native::Json::object();
         }
-        if (command == QLatin1String("interactive")) {
+        if (command == "interactive") {
             auto reply = m_server->deferReply(IpcServer::DeferCategory::Interactive);
             if (!reply) return muzaiten::native::Json::object();
             interactiveReplies.push_back(std::move(reply));
@@ -695,23 +695,23 @@ void IpcServerTest::profileLockCoordinatesWithRuntimeListener()
         else qputenv("XDG_RUNTIME_DIR", prevRuntime.toUtf8());
     });
 
-    const QString stateDir = stateRoot.path();
+    const std::string stateDir = stateRoot.path().toStdString();
     IpcServer::ProfileLock owner;
-    QVERIFY2(owner.acquire(stateDir), qPrintable(owner.lastError()));
+    QVERIFY2(owner.acquire(stateDir), owner.lastError().c_str());
     QVERIFY(owner.isHeld());
 
     IpcServer::ProfileLock contender;
     QVERIFY(!contender.acquire(stateDir));
-    QVERIFY(!contender.lastError().isEmpty());
+    QVERIFY(!contender.lastError().empty());
 
     // Runtime socket in the same owning process succeeds while ProfileLock holds muzaiten.lock.
     IpcServer runtimeServer;
-    QVERIFY2(runtimeServer.listenForRuntime(stateDir), qPrintable(runtimeServer.lastError()));
+    QVERIFY2(runtimeServer.listenForRuntime(stateDir), runtimeServer.lastError().c_str());
     QCOMPARE(runtimeServer.serverPath(), IpcSocket::serverPath(stateDir));
 
     owner.release();
     QVERIFY(!owner.isHeld());
-    QVERIFY2(contender.acquire(stateDir), qPrintable(contender.lastError()));
+    QVERIFY2(contender.acquire(stateDir), contender.lastError().c_str());
 }
 
 void IpcServerTest::desktopRemoteLockCoexistsWithProfileLockAndBlocksSecondDesktop()
@@ -725,18 +725,18 @@ void IpcServerTest::desktopRemoteLockCoexistsWithProfileLockAndBlocksSecondDeskt
         else qputenv("XDG_RUNTIME_DIR", prevRuntime.toUtf8());
     });
 
-    const QString stateDir = stateRoot.path();
+    const std::string stateDir = stateRoot.path().toStdString();
 
     // 1. Standalone runtime owns ProfileLock + runtime socket; remote desktop
     //    acquires desktop.lock + desktop control socket without colliding.
     {
         IpcServer::ProfileLock runtimeLock;
-        QVERIFY2(runtimeLock.acquire(stateDir), qPrintable(runtimeLock.lastError()));
+        QVERIFY2(runtimeLock.acquire(stateDir), runtimeLock.lastError().c_str());
         IpcServer runtimeServer;
-        QVERIFY2(runtimeServer.listenForRuntime(stateDir), qPrintable(runtimeServer.lastError()));
+        QVERIFY2(runtimeServer.listenForRuntime(stateDir), runtimeServer.lastError().c_str());
 
         IpcServer remoteDesktop;
-        QVERIFY2(remoteDesktop.listenForDesktopRemote(stateDir), qPrintable(remoteDesktop.lastError()));
+        QVERIFY2(remoteDesktop.listenForDesktopRemote(stateDir), remoteDesktop.lastError().c_str());
         QCOMPARE(remoteDesktop.serverPath(), IpcSocket::controlPath(stateDir));
 
         // A second remote desktop or in-process desktop is blocked.
@@ -750,7 +750,7 @@ void IpcServerTest::desktopRemoteLockCoexistsWithProfileLockAndBlocksSecondDeskt
     //    preventing a remote desktop from stealing desktop.sock.
     {
         IpcServer inProcessDesktop;
-        QVERIFY2(inProcessDesktop.listenForDesktop(stateDir), qPrintable(inProcessDesktop.lastError()));
+        QVERIFY2(inProcessDesktop.listenForDesktop(stateDir), inProcessDesktop.lastError().c_str());
         IpcServer remoteContender;
         QVERIFY(!remoteContender.listenForDesktopRemote(stateDir));
         IpcServer::ProfileLock runtimeContender;
@@ -775,15 +775,16 @@ void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
         qputenv("XDG_RUNTIME_DIR", shortRun.toUtf8());
 
         const QString stateDir = shortRoot.filePath(QStringLiteral("state"));
+        const std::string stateDirStd = stateDir.toStdString();
         const QString sha1Hex = QString::fromLatin1(
             QCryptographicHash::hash(stateDir.toUtf8(), QCryptographicHash::Sha1).toHex().left(8));
         const QString expectedServer = QDir(shortRun).filePath(QStringLiteral("muzaiten-%1.sock").arg(sha1Hex));
         const QString expectedControl = QDir(shortRun).filePath(
-            QStringLiteral("mzt-ctl-") + IpcSocket::profileId(stateDir).left(24));
+            QStringLiteral("mzt-ctl-") + QString::fromStdString(IpcSocket::profileId(stateDirStd).substr(0, 24)));
         QVERIFY(QFile::encodeName(expectedServer).size() <= IpcSocket::kMaxAutoSocketPathBytes);
         QVERIFY(QFile::encodeName(expectedControl).size() <= IpcSocket::kMaxAutoSocketPathBytes);
-        QCOMPARE(IpcSocket::serverPath(stateDir), expectedServer);
-        QCOMPARE(IpcSocket::controlPath(stateDir), expectedControl);
+        QCOMPARE(QString::fromStdString(IpcSocket::serverPath(stateDirStd)), expectedServer);
+        QCOMPARE(QString::fromStdString(IpcSocket::controlPath(stateDirStd)), expectedControl);
     }
 
     // (b) Long profile/runtime root whose natural socket paths exceed 115 bytes
@@ -794,6 +795,7 @@ void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
         const QString longSegment = QStringLiteral("very-long-profile-runtime-segment-0123456789abcdef");
         const QString longRun = QDir(base.path()).filePath(longSegment + QLatin1Char('/') + longSegment);
         const QString longState = QDir(base.path()).filePath(longSegment + QStringLiteral("/profile/state"));
+        const std::string longStateStd = longState.toStdString();
         QVERIFY(QDir().mkpath(longRun));
         QVERIFY(QDir().mkpath(longState));
         qputenv("XDG_RUNTIME_DIR", longRun.toUtf8());
@@ -803,9 +805,9 @@ void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
 
         const QString expectedPrefix = QStringLiteral("/tmp/mzt-%1-%2")
             .arg(QString::number(static_cast<qulonglong>(::geteuid())),
-                 IpcSocket::profileId(longState).left(16));
-        const QString runtimeSock = IpcSocket::serverPath(longState);
-        const QString controlSock = IpcSocket::controlPath(longState);
+                 QString::fromStdString(IpcSocket::profileId(longStateStd).substr(0, 16)));
+        const QString runtimeSock = QString::fromStdString(IpcSocket::serverPath(longStateStd));
+        const QString controlSock = QString::fromStdString(IpcSocket::controlPath(longStateStd));
         QCOMPARE(runtimeSock, expectedPrefix + QStringLiteral("/r.sock"));
         QCOMPARE(controlSock, expectedPrefix + QStringLiteral("/c.sock"));
         QVERIFY(QFile::encodeName(runtimeSock).size() <= IpcSocket::kMaxAutoSocketPathBytes);
@@ -818,11 +820,11 @@ void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
         });
 
         IpcServer runtimeServer;
-        runtimeServer.setHandler([](const QString &cmd, const muzaiten::native::Json &) -> muzaiten::native::Json {
-            return muzaiten::native::Json{{"cmd", muzaiten::jsonqt::jstr(cmd)}};
+        runtimeServer.setHandler([](const std::string &cmd, const muzaiten::native::Json &) -> muzaiten::native::Json {
+            return muzaiten::native::Json{{"cmd", cmd}};
         });
-        QVERIFY2(runtimeServer.listenForRuntime(longState), qPrintable(runtimeServer.lastError()));
-        QCOMPARE(runtimeServer.serverPath(), runtimeSock);
+        QVERIFY2(runtimeServer.listenForRuntime(longStateStd), runtimeServer.lastError().c_str());
+        QCOMPARE(QString::fromStdString(runtimeServer.serverPath()), runtimeSock);
 
         struct stat st {};
         QCOMPARE(::lstat(QFile::encodeName(expectedPrefix).constData(), &st), 0);
@@ -831,8 +833,8 @@ void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
         QCOMPARE(st.st_mode & 0777, mode_t{0700});
 
         IpcServer desktopServer;
-        QVERIFY2(desktopServer.listenForDesktopRemote(longState), qPrintable(desktopServer.lastError()));
-        QCOMPARE(desktopServer.serverPath(), controlSock);
+        QVERIFY2(desktopServer.listenForDesktopRemote(longStateStd), desktopServer.lastError().c_str());
+        QCOMPARE(QString::fromStdString(desktopServer.serverPath()), controlSock);
 
         muzaiten::test::NativeTestSocket client;
         client.connectToServer(runtimeSock);
@@ -854,34 +856,35 @@ void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
         const QString fakeState = base.filePath(QStringLiteral("symlink-target-state"));
         const QString fallbackDir = QStringLiteral("/tmp/mzt-%1-%2")
             .arg(QString::number(static_cast<qulonglong>(::geteuid())),
-                 IpcSocket::profileId(fakeState).left(16));
+                 QString::fromStdString(IpcSocket::profileId(fakeState.toStdString()).substr(0, 16)));
         QFile::remove(fallbackDir);
         QCOMPARE(::symlink(QFile::encodeName(base.path()).constData(),
                            QFile::encodeName(fallbackDir).constData()), 0);
         const auto unlinkGuard = qScopeGuard([&] { ::unlink(QFile::encodeName(fallbackDir).constData()); });
 
-        QString err;
-        QVERIFY(!IpcSocket::ensureSocketDirectory(fallbackDir + QStringLiteral("/r.sock"), &err));
-        QVERIFY(!err.isEmpty());
+        std::string err;
+        QVERIFY(!IpcSocket::ensureSocketDirectory((fallbackDir + QStringLiteral("/r.sock")).toStdString(), &err));
+        QVERIFY(!err.empty());
     }
 
     // (c) Overlong explicit socket override returns an actionable error without aborting.
     {
         const QString overlong = QStringLiteral("/tmp/") + QString(120, QLatin1Char('x')) + QStringLiteral(".sock");
+        const std::string overlongStd = overlong.toStdString();
         QVERIFY(QFile::encodeName(overlong).size() > IpcSocket::kMaxUnixSocketPathBytes);
 
-        QString err;
-        QVERIFY(!IpcSocket::validateSocketPath(overlong, &err));
-        QVERIFY(err.contains(QStringLiteral("107")));
+        std::string err;
+        QVERIFY(!IpcSocket::validateSocketPath(overlongStd, &err));
+        QVERIFY(err.find("107") != std::string::npos);
 
         IpcServer srv;
-        QVERIFY(!srv.listen(overlong));
-        QVERIFY(srv.lastError().contains(QStringLiteral("107")));
+        QVERIFY(!srv.listen(overlongStd));
+        QVERIFY(srv.lastError().find("107") != std::string::npos);
 
         RuntimeIpcClient client;
         QStringList errors;
-        client.transportError.connect([&](const QString &e) { errors.append(e); });
-        client.connectToSocket(overlong);
+        client.transportError.connect([&](const std::string &e) { errors.append(QString::fromStdString(e)); });
+        client.connectToSocket(overlongStd);
         QCOMPARE(errors.count(), 1);
         QVERIFY(errors.first().contains(QStringLiteral("107")));
     }
@@ -889,10 +892,10 @@ void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
 
 void IpcServerTest::argsTierDoesNotCollideWithEnvelopeTierAndHashesDistinctly()
 {
-    QByteArray hash256;
-    QByteArray hash512;
-    m_server->setHandler([this, &hash256, &hash512](const QString &command, const muzaiten::native::Json &args) -> muzaiten::native::Json {
-        if (command == QLatin1String("explain")) {
+    std::vector<std::uint8_t> hash256;
+    std::vector<std::uint8_t> hash512;
+    m_server->setHandler([this, &hash256, &hash512](const std::string &command, const muzaiten::native::Json &args) -> muzaiten::native::Json {
+        if (command == "explain") {
             const int tier = muzaiten::jsonqt::intField(args, "tier", -1);
             if (const auto *req = m_server->currentRequest()) {
                 if (tier == 256) hash256 = req->canonicalPayloadHash;
@@ -900,7 +903,7 @@ void IpcServerTest::argsTierDoesNotCollideWithEnvelopeTierAndHashesDistinctly()
             }
             return muzaiten::native::Json{{"received_tier", tier}};
         }
-        return muzaiten::native::Json{{"cmd", muzaiten::jsonqt::jstr(command)}};
+        return muzaiten::native::Json{{"cmd", command}};
     });
 
     const QJsonObject rep256 = roundTrip("{\"command\":\"explain\",\"args\":{\"tier\":256}}\n");
@@ -912,8 +915,8 @@ void IpcServerTest::argsTierDoesNotCollideWithEnvelopeTierAndHashesDistinctly()
     QVERIFY2(rep512.value(QStringLiteral("ok")).toBool(),
              qPrintable(QJsonDocument(rep512).toJson(QJsonDocument::Compact)));
     QCOMPARE(rep512.value(QStringLiteral("received_tier")).toInt(), 512);
-    QVERIFY(!hash256.isEmpty());
-    QVERIFY(!hash512.isEmpty());
+    QVERIFY(!hash256.empty());
+    QVERIFY(!hash512.empty());
     QVERIFY(hash256 != hash512);
 
     // Top-level "tier" envelope still validates and rejects unknown access tiers.
@@ -933,12 +936,12 @@ void IpcServerTest::unsetXdgRuntimeDirUsesPrivateFallbackDirectory()
 
     QTemporaryDir stateRoot;
     QVERIFY(stateRoot.isValid());
-    const QString stateDir = stateRoot.filePath(QStringLiteral("state"));
+    const std::string stateDir = stateRoot.filePath(QStringLiteral("state")).toStdString();
     const QString expectedPrefix = QStringLiteral("/tmp/mzt-%1-%2")
         .arg(QString::number(static_cast<qulonglong>(::geteuid())),
-             IpcSocket::profileId(stateDir).left(16));
-    QCOMPARE(IpcSocket::serverPath(stateDir), expectedPrefix + QStringLiteral("/r.sock"));
-    QCOMPARE(IpcSocket::controlPath(stateDir), expectedPrefix + QStringLiteral("/c.sock"));
+             QString::fromStdString(IpcSocket::profileId(stateDir).substr(0, 16)));
+    QCOMPARE(QString::fromStdString(IpcSocket::serverPath(stateDir)), expectedPrefix + QStringLiteral("/r.sock"));
+    QCOMPARE(QString::fromStdString(IpcSocket::controlPath(stateDir)), expectedPrefix + QStringLiteral("/c.sock"));
 }
 
 QTEST_GUILESS_MAIN(IpcServerTest)

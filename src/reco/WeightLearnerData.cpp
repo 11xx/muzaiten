@@ -1,6 +1,6 @@
 #include "reco/WeightLearnerData.h"
 
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "native/Json.h"
 #include "native/SqliteDb.h"
 #include "reco/TrackScorer.h"
@@ -257,7 +257,7 @@ LoadResult loadSamples(const muzaiten::domain::HistoryStore &history)
 
 LoadResult loadSamplesFromFile(const StoreFile &file)
 {
-    const QString &path = file.path();
+    const std::string &path = file.path();
     LoadResult result;
     muzaiten::native::SqliteOpenOptions opts;
     opts.readOnly = false;
@@ -266,7 +266,7 @@ LoadResult loadSamplesFromFile(const StoreFile &file)
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
-    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts);
+    auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(path), opts);
     if (!opened) {
         result.error = SqlUtil::fromUtf8(opened.error());
         return result;

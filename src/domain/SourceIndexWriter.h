@@ -3,11 +3,10 @@
 #include "core/QueueRevision.h"
 #include "domain/SourceIndex.h"
 
-#include <QString>
-
 #include <atomic>
 #include <functional>
 #include <list>
+#include <string>
 
 namespace muzaiten::domain {
 struct CatalogueCommit;
@@ -32,7 +31,7 @@ public:
     ~SourceIndexWriter();
     static void backfill(const Database &db, const std::function<bool()> &cancelled, bool placementsOnly = false);
     void publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled,
-        const QString &cachePath = {}, const QString &dbPath = {});
+        const std::string &cachePath = {}, const std::string &dbPath = {});
     void commit(Transaction &tx, const CatalogueCommit &change, bool catalogueChanged, const std::function<bool()> &cancelled,
         const std::function<void()> &beforeCommit = {}, const QueueRevision::Fence *queueRevision = nullptr);
 

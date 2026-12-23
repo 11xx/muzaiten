@@ -262,9 +262,10 @@ std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const LocalDirecto
         QString::fromUtf8(file.id.data(), file.id.size()), file.placementVersion, file.observed, file.adHoc};
     MetadataBlob::FullMetadata tags;
     if (!file.archive.empty()) {
-        const auto archive = QByteArray::fromRawData(reinterpret_cast<const char *>(file.archive.data()), file.archive.size());
         constexpr qint64 maxCaptureBytes = 256 * 1024;
-        auto captured = MetadataBlob::decodeChecked(archive, file.archiveSize, maxCaptureBytes);
+        auto captured = MetadataBlob::decodeChecked(
+            std::span<const std::uint8_t>(file.archive.data(), file.archive.size()),
+            file.archiveSize, maxCaptureBytes);
         if (!captured) {
             Async::Error err;
             err.kind = Async::ErrorKind::MalformedData;
@@ -338,10 +339,10 @@ Track projectLocalSummary(const CoreStore::LocalFileSummaryRow &file, const QStr
 int capturedFileRating(muzaiten::musicdata::ByteView rawArchive, qint64 archiveSize)
 {
     if (rawArchive.empty() || archiveSize <= 0) return Rating::unset;
-    const auto archive = QByteArray::fromRawData(reinterpret_cast<const char *>(rawArchive.data()),
-        static_cast<qsizetype>(rawArchive.size()));
     constexpr qint64 maxCaptureBytes = 256 * 1024;
-    auto captured = MetadataBlob::decodeChecked(archive, archiveSize, maxCaptureBytes);
+    auto captured = MetadataBlob::decodeChecked(
+        std::span<const std::uint8_t>(rawArchive.data(), rawArchive.size()),
+        archiveSize, maxCaptureBytes);
     if (!captured) {
         Async::Error err;
         err.kind = Async::ErrorKind::MalformedData;

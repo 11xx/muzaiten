@@ -143,6 +143,9 @@ Json normalizeSnapshotEntry(const Json &snap, const QString &kind, int ordinal =
 
 QString reviewToken(const muzaiten::domain::RatingReviewRow &row)
 {
+    const auto toB64 = [](const std::string &s) {
+        return QByteArray(s.data(), static_cast<qsizetype>(s.size())).toBase64().toStdString();
+    };
     const Json identity = Json::array({
         static_cast<std::int64_t>(row.target.id),
         row.target.file,
@@ -151,8 +154,8 @@ QString reviewToken(const muzaiten::domain::RatingReviewRow &row)
         static_cast<std::int64_t>(row.version.value_or(0)),
         row.recording,
         row.edit,
-        row.observedBasis.toBase64().toStdString(),
-        row.difference ? row.difference->basis.toBase64().toStdString() : std::string{},
+        toB64(row.observedBasis),
+        row.difference ? toB64(row.difference->basis) : std::string{},
     });
     return sha256HexQ(muzaiten::native::dumpJsonSafe(identity));
 }
@@ -772,19 +775,19 @@ Json RuntimeIpcV2::audioProfileJson(const QVector<AudioDeviceControl::DeviceStat
     const PlaybackProfile profile = m_core.m_output != nullptr
         ? m_core.m_output->profile()
         : m_core.activePlaybackProfile();
-    const bool exclusive = profile.mode == QLatin1String("bit-perfect");
+    const bool exclusive = profile.mode == "bit-perfect";
 
-    const QString sharedSink = profile.mode == QLatin1String("bit-perfect")
-        ? (profile.sharedSink.isEmpty() ? QStringLiteral("auto") : profile.sharedSink)
-        : (profile.sink.isEmpty() ? QStringLiteral("auto") : profile.sink);
-    const QVector<OutputEndpoint> endpoints = m_core.m_playback != nullptr
+    const std::string sharedSink = exclusive
+        ? (profile.sharedSink.empty() ? std::string("auto") : profile.sharedSink)
+        : (profile.sink.empty() ? std::string("auto") : profile.sink);
+    const std::vector<OutputEndpoint> endpoints = m_core.m_playback != nullptr
         ? m_core.m_playback->sharedEndpoints(sharedSink)
-        : QVector<OutputEndpoint>{};
+        : std::vector<OutputEndpoint>{};
 
     Json devicesArr = Json::array();
     QSet<QString> seenIds;
 
-    const bool defaultActive = !exclusive && profile.sharedEndpoint.isEmpty();
+    const bool defaultActive = !exclusive && profile.sharedEndpoint.empty();
     devicesArr.push_back(Json{
         {"id", "default"},
         {"name", "System default"},
@@ -795,33 +798,34 @@ Json RuntimeIpcV2::audioProfileJson(const QVector<AudioDeviceControl::DeviceStat
     seenIds.insert(QStringLiteral("default"));
 
     for (const OutputEndpoint &ep : endpoints) {
-        if (ep.name.isEmpty() || seenIds.contains(ep.name)) continue;
-        seenIds.insert(ep.name);
+        const QString epName = QString::fromStdString(ep.name);
+        if (epName.isEmpty() || seenIds.contains(epName)) continue;
+        seenIds.insert(epName);
         devicesArr.push_back(Json{
-            {"id", jsonqt::jstr(ep.name)},
-            {"name", jsonqt::jstr(ep.label.isEmpty() ? ep.name : ep.label)},
+            {"id", ep.name},
+            {"name", ep.label.empty() ? ep.name : ep.label},
             {"active", !exclusive && profile.sharedEndpoint == ep.name},
-            {"description", jsonqt::jstr(ep.name)},
+            {"description", ep.name},
             {"kind", "shared"},
         });
     }
 
     if (!directDevices.isEmpty()) {
         for (const AudioDeviceControl::DeviceState &dev : directDevices) {
-            const QString id = !dev.stableId.isEmpty() ? dev.stableId : dev.hwPath;
+            const QString id = QString::fromStdString(!dev.stableId.empty() ? dev.stableId : dev.hwPath);
             if (id.isEmpty() || seenIds.contains(id)) continue;
             seenIds.insert(id);
             const bool isActive = exclusive
-                && ((!profile.deviceId.isEmpty() && profile.deviceId == dev.stableId)
-                    || (!profile.device.isEmpty() && profile.device == dev.hwPath));
-            const QString label = !dev.description.isEmpty() ? dev.description : dev.hwPath;
-            QString desc = dev.hwPath;
+                && ((!profile.deviceId.empty() && profile.deviceId == dev.stableId)
+                    || (!profile.device.empty() && profile.device == dev.hwPath));
+            const QString label = QString::fromStdString(!dev.description.empty() ? dev.description : dev.hwPath);
+            QString desc = QString::fromStdString(dev.hwPath);
             if (dev.heldByPipeWire()) {
                 desc += QStringLiteral(" (held by PipeWire)");
             }
             devicesArr.push_back(Json{
                 {"id", jsonqt::jstr(id)},
-                {"hw_path", jsonqt::jstr(dev.hwPath)},
+                {"hw_path", dev.hwPath},
                 {"name", jsonqt::jstr(label)},
                 {"active", isActive},
                 {"description", jsonqt::jstr(desc)},
@@ -833,7 +837,7 @@ Json RuntimeIpcV2::audioProfileJson(const QVector<AudioDeviceControl::DeviceStat
         for (const auto &[name, hw] : enumerateAlsaCardsFallback()) {
             if (hw.isEmpty() || seenIds.contains(hw)) continue;
             seenIds.insert(hw);
-            const bool isActive = exclusive && profile.device == hw;
+            const bool isActive = exclusive && profile.device == hw.toStdString();
             devicesArr.push_back(Json{
                 {"id", jsonqt::jstr(hw)},
                 {"hw_path", jsonqt::jstr(hw)},
@@ -847,10 +851,10 @@ Json RuntimeIpcV2::audioProfileJson(const QVector<AudioDeviceControl::DeviceStat
 
     QString activeDevice = QStringLiteral("default");
     if (exclusive) {
-        if (!profile.deviceId.isEmpty()) activeDevice = profile.deviceId;
-        else if (!profile.device.isEmpty()) activeDevice = profile.device;
-    } else if (!profile.sharedEndpoint.isEmpty()) {
-        activeDevice = profile.sharedEndpoint;
+        if (!profile.deviceId.empty()) activeDevice = QString::fromStdString(profile.deviceId);
+        else if (!profile.device.empty()) activeDevice = QString::fromStdString(profile.device);
+    } else if (!profile.sharedEndpoint.empty()) {
+        activeDevice = QString::fromStdString(profile.sharedEndpoint);
     }
 
     const int resampleRate = m_core.m_database != nullptr
@@ -883,18 +887,18 @@ Json RuntimeIpcV2::audioProfileJson(const QVector<AudioDeviceControl::DeviceStat
     const bool endpointsSupported = m_core.m_playback != nullptr && m_core.m_playback->supportsSharedEndpoint();
     const bool canReleaseDevice = m_core.m_output != nullptr && m_core.m_output->canReleaseOutputDevice();
 
-    const auto namedEndpoint = [](const QString &label, const QString &name) {
-        return label.isEmpty() ? name : label;
+    const auto namedEndpoint = [](const std::string &label, const std::string &name) {
+        return QString::fromStdString(label.empty() ? name : label);
     };
     QStringList statusLines;
     if (outStatus.route == OutputStatus::Route::Direct) {
         statusLines << QStringLiteral("Playing directly to an ALSA device.");
     } else {
-        QString tr = QStringLiteral("Using %1").arg(outStatus.transport.isEmpty()
+        QString tr = QStringLiteral("Using %1").arg(outStatus.transport.empty()
                                                         ? QStringLiteral("no transport")
-                                                        : outStatus.transport);
-        if (!outStatus.transportNote.isEmpty()) {
-            tr += QStringLiteral(" (%1)").arg(outStatus.transportNote);
+                                                        : QString::fromStdString(outStatus.transport));
+        if (!outStatus.transportNote.empty()) {
+            tr += QStringLiteral(" (%1)").arg(QString::fromStdString(outStatus.transportNote));
         }
         statusLines << tr + QLatin1Char('.');
         const QString preferred = namedEndpoint(outStatus.preferredLabel, outStatus.preferredEndpoint);
@@ -911,23 +915,23 @@ Json RuntimeIpcV2::audioProfileJson(const QVector<AudioDeviceControl::DeviceStat
         default:
             break;
         }
-        if (!outStatus.currentEndpoint.isEmpty()) {
+        if (!outStatus.currentEndpoint.empty()) {
             statusLines << QStringLiteral("Now playing to %1.").arg(namedEndpoint(outStatus.currentLabel, outStatus.currentEndpoint));
         }
     }
 
     return Json{
-        {"backend", jsonqt::jstr(profile.backend)},
-        {"mode", jsonqt::jstr(profile.mode)},
-        {"sink", jsonqt::jstr(profile.sink)},
-        {"shared_sink", jsonqt::jstr(sharedSink)},
-        {"shared_endpoint", jsonqt::jstr(profile.sharedEndpoint)},
-        {"shared_endpoint_label", jsonqt::jstr(profile.sharedEndpointLabel)},
+        {"backend", profile.backend},
+        {"mode", profile.mode},
+        {"sink", profile.sink},
+        {"shared_sink", sharedSink},
+        {"shared_endpoint", profile.sharedEndpoint},
+        {"shared_endpoint_label", profile.sharedEndpointLabel},
         {"shared_software_volume", profile.sharedSoftwareVolume},
         {"shared_allow_resample", profile.sharedAllowResample},
         {"shared_release_sink_on_pause", profile.sharedReleaseSinkOnPause},
-        {"device", jsonqt::jstr(profile.device)},
-        {"device_id", jsonqt::jstr(profile.deviceId)},
+        {"device", profile.device},
+        {"device_id", profile.deviceId},
         {"device_label", jsonqt::jstr(profile.deviceLabel)},
         {"devices", std::move(devicesArr)},
         {"active_device", jsonqt::jstr(activeDevice)},
@@ -977,7 +981,8 @@ Json RuntimeIpcV2::handleAudioProfileStatus()
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     AudioDeviceControl::readSnapshot(ctx->token(), [this, ctx, sharedReply](const AudioDeviceControl::Snapshot &snap) mutable {
         if (*sharedReply) {
-            (*sharedReply)(audioProfileJson(AudioDeviceControl::enumerate(snap)));
+            const auto devs = AudioDeviceControl::enumerate(snap);
+            (*sharedReply)(audioProfileJson(QVector<AudioDeviceControl::DeviceState>(devs.begin(), devs.end())));
         }
     });
     return Json::object();
@@ -1009,8 +1014,8 @@ Json RuntimeIpcV2::handleAudioProfileSet(const Json &args)
             ? jsonqt::qstr(args, "shared_sink")
             : jsonqt::qstr(args, "sink")).trimmed().toLower();
         if (!sink.isEmpty()) {
-            profile.sharedSink = sink;
-            if (!exclusive) profile.sink = sink;
+            profile.sharedSink = sink.toStdString();
+            if (!exclusive) profile.sink = sink.toStdString();
         }
     }
     if (jsonqt::hasField(args, "shared_software_volume") || jsonqt::hasField(args, "software_volume")) {
@@ -1055,12 +1060,13 @@ Json RuntimeIpcV2::handleAudioProfileSet(const Json &args)
             profile.sharedEndpoint.clear();
             profile.sharedEndpointLabel.clear();
         } else {
-            profile.sharedEndpoint = ep;
-            profile.sharedEndpointLabel = ep;
+            const std::string epStd = ep.toStdString();
+            profile.sharedEndpoint = epStd;
+            profile.sharedEndpointLabel = epStd;
             if (m_core.m_playback != nullptr) {
-                const QString qsink = profile.sharedSink.isEmpty() ? QStringLiteral("auto") : profile.sharedSink;
+                const std::string qsink = profile.sharedSink.empty() ? std::string("auto") : profile.sharedSink;
                 for (const OutputEndpoint &oep : m_core.m_playback->sharedEndpoints(qsink)) {
-                    if (oep.name == ep && !oep.label.isEmpty()) {
+                    if (oep.name == epStd && !oep.label.empty()) {
                         profile.sharedEndpointLabel = oep.label;
                         break;
                     }
@@ -1156,10 +1162,11 @@ Json RuntimeIpcV2::handleAudioProfileSet(const Json &args)
             ? requestedDirectDevice
             : (exclusive ? requestedDevice : QString{});
         if (!directTarget.isEmpty() && directTarget != QLatin1String("default")) {
+            const std::string directTargetStd = directTarget.toStdString();
             bool matched = false;
             for (const AudioDeviceControl::DeviceState &dev : directDevices) {
-                if ((!dev.stableId.isEmpty() && dev.stableId == directTarget)
-                    || dev.hwPath == directTarget) {
+                if ((!dev.stableId.empty() && dev.stableId == directTargetStd)
+                    || dev.hwPath == directTargetStd) {
                     profile.deviceId = dev.stableId;
                     profile.device = dev.hwPath;
                     profile.deviceLabel = dev.description;
@@ -1168,14 +1175,14 @@ Json RuntimeIpcV2::handleAudioProfileSet(const Json &args)
                 }
             }
             if (!matched) {
-                profile.device = directTarget;
-                profile.deviceId = directTarget.startsWith(QLatin1String("hw:")) ? QString{} : directTarget;
-                profile.deviceLabel = directTarget;
+                profile.device = directTargetStd;
+                profile.deviceId = directTarget.startsWith(QLatin1String("hw:")) ? std::string{} : directTargetStd;
+                profile.deviceLabel = directTargetStd;
             }
         }
         if (exclusive) {
-            profile.mode = QStringLiteral("bit-perfect");
-            profile.sink = QStringLiteral("alsa");
+            profile.mode = "bit-perfect";
+            profile.sink = "alsa";
             profile.softwareVolume = false;
             profile.allowResample = false;
             profile.releaseSinkOnPause = true;
@@ -1185,11 +1192,12 @@ Json RuntimeIpcV2::handleAudioProfileSet(const Json &args)
                 profile.sharedEndpoint.clear();
                 profile.sharedEndpointLabel.clear();
             } else if (!requestedDevice.isEmpty()) {
-                profile.sharedEndpoint = requestedDevice;
-                profile.sharedEndpointLabel = requestedDevice;
+                const std::string reqDevStd = requestedDevice.toStdString();
+                profile.sharedEndpoint = reqDevStd;
+                profile.sharedEndpointLabel = reqDevStd;
                 if (m_core.m_playback != nullptr) {
                     for (const OutputEndpoint &ep : m_core.m_playback->sharedEndpoints(profile.sink)) {
-                        if (ep.name == requestedDevice && !ep.label.isEmpty()) {
+                        if (ep.name == reqDevStd && !ep.label.empty()) {
                             profile.sharedEndpointLabel = ep.label;
                             break;
                         }
@@ -1222,7 +1230,8 @@ Json RuntimeIpcV2::handleAudioProfileSet(const Json &args)
     AudioDeviceControl::readSnapshot(
         ctx->token(), [ctx, sharedReply, applyAndRespond = std::move(applyAndRespond)](
                  const AudioDeviceControl::Snapshot &snap) mutable {
-            const Json out = applyAndRespond(AudioDeviceControl::enumerate(snap));
+            const auto devs = AudioDeviceControl::enumerate(snap);
+            const Json out = applyAndRespond(QVector<AudioDeviceControl::DeviceState>(devs.begin(), devs.end()));
             if (*sharedReply) (*sharedReply)(out);
         });
     return Json::object();
@@ -1248,21 +1257,25 @@ Json RuntimeIpcV2::handleAudioDeviceTakeover(const Json &args)
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     AudioDeviceControl::readSnapshot(ctx->token(), [this, ctx, sharedReply, target](const AudioDeviceControl::Snapshot &snap) mutable {
-        const auto dev = AudioDeviceControl::findSelected(snap, target, target);
+        const std::string targetStd = target.toStdString();
+        const auto dev = AudioDeviceControl::findSelected(snap, targetStd, targetStd);
         if (!dev) {
             if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("The selected audio device is unavailable."), QStringLiteral("not-found")));
             return;
         }
-        QString err;
+        std::string err;
         if (!AudioDeviceControl::takeOver(*dev, &err)) {
-            if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Could not take over audio device.") : err, QStringLiteral("device-error")));
+            if (*sharedReply) (*sharedReply)(makeError(err.empty() ? QStringLiteral("Could not take over audio device.") : QString::fromStdString(err), QStringLiteral("device-error")));
             return;
         }
         publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")},
                            Json{{"status", m_core.ipcStatus()}});
         auto ctx2 = std::make_shared<muzaiten::native::AliveGuard>();
         AudioDeviceControl::readSnapshot(ctx2->token(), [this, ctx2, sharedReply](const AudioDeviceControl::Snapshot &snap2) mutable {
-            if (*sharedReply) (*sharedReply)(audioProfileJson(AudioDeviceControl::enumerate(snap2)));
+            if (*sharedReply) {
+                const auto devs = AudioDeviceControl::enumerate(snap2);
+                (*sharedReply)(audioProfileJson(QVector<AudioDeviceControl::DeviceState>(devs.begin(), devs.end())));
+            }
         });
     });
     return Json::object();
@@ -1292,21 +1305,25 @@ Json RuntimeIpcV2::handleAudioDeviceRelease(const Json &args)
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
     auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
     AudioDeviceControl::readSnapshot(ctx->token(), [this, ctx, sharedReply, target](const AudioDeviceControl::Snapshot &snap) mutable {
-        const auto dev = AudioDeviceControl::findSelected(snap, target, target);
+        const std::string targetStd = target.toStdString();
+        const auto dev = AudioDeviceControl::findSelected(snap, targetStd, targetStd);
         if (!dev) {
             if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("The selected audio device is unavailable."), QStringLiteral("not-found")));
             return;
         }
-        QString err;
+        std::string err;
         if (!AudioDeviceControl::release(*dev, -1, &err)) {
-            if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Could not release audio device.") : err, QStringLiteral("device-error")));
+            if (*sharedReply) (*sharedReply)(makeError(err.empty() ? QStringLiteral("Could not release audio device.") : QString::fromStdString(err), QStringLiteral("device-error")));
             return;
         }
         publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")},
                            Json{{"status", m_core.ipcStatus()}});
         auto ctx2 = std::make_shared<muzaiten::native::AliveGuard>();
         AudioDeviceControl::readSnapshot(ctx2->token(), [this, ctx2, sharedReply](const AudioDeviceControl::Snapshot &snap2) mutable {
-            if (*sharedReply) (*sharedReply)(audioProfileJson(AudioDeviceControl::enumerate(snap2)));
+            if (*sharedReply) {
+                const auto devs = AudioDeviceControl::enumerate(snap2);
+                (*sharedReply)(audioProfileJson(QVector<AudioDeviceControl::DeviceState>(devs.begin(), devs.end())));
+            }
         });
     });
     return Json::object();
@@ -2801,14 +2818,16 @@ Json RuntimeIpcV2::handleTasteProfileStatus()
 
             QHash<QString, Track> trackByPath;
             QHash<QString, QStringList> genresByPath;
-            QHash<QString, QString> genreAliases;
+            std::unordered_map<std::string, std::string> genreAliases;
 
             if (stores.selectedCatalogue != nullptr) {
                 const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
                 if (core) {
                     if (const auto gs = core->genreSettings()) {
                         genreAliases = gs->aliases;
-                        snap.coreIgnoredGenres = gs->ignored.values();
+                        for (const auto &ig : gs->ignored) {
+                            snap.coreIgnoredGenres.push_back(QString::fromStdString(ig));
+                        }
                     }
                     if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
                         for (const auto &file : *files) {
@@ -2818,7 +2837,10 @@ Json RuntimeIpcV2::handleTasteProfileStatus()
                     }
                 }
             } else {
-                genreAliases = stores.library.genreAliases();
+                const auto legacyAliases = stores.library.genreAliases();
+                for (auto it = legacyAliases.cbegin(); it != legacyAliases.cend(); ++it) {
+                    genreAliases.emplace(it.key().toStdString(), it.value().toStdString());
+                }
                 const QVector<Track> all = stores.library.allTracks();
                 trackByPath.reserve(all.size());
                 for (const Track &t : all) {
@@ -2886,8 +2908,10 @@ Json RuntimeIpcV2::handleTasteProfileStatus()
                 const QStringList trackGenres = genresByPath.value(key);
                 QSet<QString> seenCanon;
                 for (const QString &g : trackGenres) {
-                    const QString canon = GenreTags::canonical(GenreTags::folded(g), genreAliases);
-                    if (canon.isEmpty() || GenreTags::isNonGenre(canon) || seenCanon.contains(canon)) continue;
+                    const std::string canonStd = GenreTags::canonical(GenreTags::folded(g.toStdString()), genreAliases);
+                    if (canonStd.empty() || GenreTags::isNonGenre(canonStd)) continue;
+                    const QString canon = QString::fromStdString(canonStd);
+                    if (seenCanon.contains(canon)) continue;
                     seenCanon.insert(canon);
                     auto &gAgg = genreMap[canon];
                     if (gAgg.name.isEmpty()) gAgg.name = canon;
@@ -2901,8 +2925,10 @@ Json RuntimeIpcV2::handleTasteProfileStatus()
                 for (auto it = genresByPath.cbegin(); it != genresByPath.cend(); ++it) {
                     QSet<QString> seenCanon;
                     for (const QString &g : it.value()) {
-                        const QString canon = GenreTags::canonical(GenreTags::folded(g), genreAliases);
-                        if (canon.isEmpty() || GenreTags::isNonGenre(canon) || seenCanon.contains(canon)) continue;
+                        const std::string canonStd = GenreTags::canonical(GenreTags::folded(g.toStdString()), genreAliases);
+                        if (canonStd.empty() || GenreTags::isNonGenre(canonStd)) continue;
+                        const QString canon = QString::fromStdString(canonStd);
+                        if (seenCanon.contains(canon)) continue;
                         seenCanon.insert(canon);
                         auto &gAgg = genreMap[canon];
                         if (gAgg.name.isEmpty()) gAgg.name = canon;
@@ -3069,11 +3095,12 @@ Json RuntimeIpcV2::handleTasteProfileExclude(const Json &args)
     }
 
     if (kind == QLatin1String("genre")) {
-        const QString folded = GenreTags::folded(value);
-        if (folded.isEmpty()) {
+        const std::string foldedStd = GenreTags::folded(value.toStdString());
+        if (foldedStd.empty()) {
             return makeError(QStringLiteral("Genre name cannot be empty"), QStringLiteral("invalid-request"));
         }
-        const muzaiten::domain::EditIgnoredRadioGenre edit{folded, !remove, !remove};
+        const QString folded = QString::fromStdString(foldedStd);
+        const muzaiten::domain::EditIgnoredRadioGenre edit{foldedStd, !remove, !remove};
         if (m_core.m_selectedHistory) {
             auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
             if (!reply) {
@@ -3333,8 +3360,12 @@ void RuntimeIpcV2::replyWithGenreCurationStatus(IpcServer::Reply reply)
                 snap.rows = GenreCuration::buildReportRows(stores.library, &snap.taggedTrackTotal);
                 settings = GenreCuration::legacySettings(stores.library);
             }
-            snap.aliases = std::move(settings.aliases);
-            snap.ignored = std::move(settings.ignored);
+            for (const auto &[k, v] : settings.aliases) {
+                snap.aliases.insert(QString::fromStdString(k), QString::fromStdString(v));
+            }
+            for (const auto &g : settings.ignored) {
+                snap.ignored.insert(QString::fromStdString(g));
+            }
             return snap;
         },
         [ctx, sharedReply](Async::Result<GenreSnapshot> res) mutable {
@@ -3413,25 +3444,26 @@ Json RuntimeIpcV2::handleGenreCurationSet(const Json &args)
         if (!valid.ok()) {
             return makeError(valid.error, QStringLiteral("invalid-request"));
         }
-        edits.push_back(muzaiten::domain::EditGenreAlias{valid.aliasFolded, valid.canonicalFolded, {}});
+        edits.push_back(muzaiten::domain::EditGenreAlias{
+            valid.aliasFolded.toStdString(), valid.canonicalFolded.toStdString(), {}});
     } else if (action == QLatin1String("unalias")) {
-        const QString folded = GenreTags::folded(genre);
-        if (folded.isEmpty()) {
+        const std::string folded = GenreTags::folded(genre.toStdString());
+        if (folded.empty()) {
             return makeError(QStringLiteral("genre-curation-set unalias requires \"genre\""),
                              QStringLiteral("invalid-request"));
         }
         edits.push_back(muzaiten::domain::EditGenreAlias{folded, std::nullopt, {}});
     } else if (action == QLatin1String("hide") || action == QLatin1String("unhide")) {
-        const QString folded = GenreTags::folded(genre);
-        if (folded.isEmpty()) {
+        const std::string folded = GenreTags::folded(genre.toStdString());
+        if (folded.empty()) {
             return makeError(QStringLiteral("genre-curation-set %1 requires \"genre\"").arg(action),
                              QStringLiteral("invalid-request"));
         }
         const bool hide = action == QLatin1String("hide");
         edits.push_back(muzaiten::domain::EditIgnoredRadioGenre{folded, hide, hide});
     } else if (action == QLatin1String("reset")) {
-        const QString folded = GenreTags::folded(genre);
-        if (!folded.isEmpty()) {
+        const std::string folded = GenreTags::folded(genre.toStdString());
+        if (!folded.empty()) {
             edits.push_back(muzaiten::domain::EditGenreAlias{folded, std::nullopt, {}});
             edits.push_back(muzaiten::domain::EditIgnoredRadioGenre{folded, false, false});
         }
@@ -3497,10 +3529,10 @@ Json RuntimeIpcV2::handleGenreCurationSet(const Json &args)
                         return;
                     }
                     QVector<muzaiten::domain::GenreSettingsEdit> clearEdits;
-                    for (auto it = res.value->aliases.cbegin(); it != res.value->aliases.cend(); ++it) {
-                        clearEdits.push_back(muzaiten::domain::EditGenreAlias{it.key(), std::nullopt, {}});
+                    for (const auto &[k, v] : res.value->aliases) {
+                        clearEdits.push_back(muzaiten::domain::EditGenreAlias{k, std::nullopt, {}});
                     }
-                    for (const QString &g : res.value->ignored) {
+                    for (const std::string &g : res.value->ignored) {
                         clearEdits.push_back(muzaiten::domain::EditIgnoredRadioGenre{g, false, false});
                     }
                     runCoreEdits(std::move(clearEdits), std::move(*sharedReply));
@@ -3517,10 +3549,10 @@ Json RuntimeIpcV2::handleGenreCurationSet(const Json &args)
     }
     if (action == QLatin1String("reset") && edits.isEmpty()) {
         const auto current = GenreCuration::legacySettings(*m_core.m_database);
-        for (auto it = current.aliases.cbegin(); it != current.aliases.cend(); ++it) {
-            edits.push_back(muzaiten::domain::EditGenreAlias{it.key(), std::nullopt, {}});
+        for (const auto &[k, v] : current.aliases) {
+            edits.push_back(muzaiten::domain::EditGenreAlias{k, std::nullopt, {}});
         }
-        for (const QString &g : current.ignored) {
+        for (const std::string &g : current.ignored) {
             edits.push_back(muzaiten::domain::EditIgnoredRadioGenre{g, false, false});
         }
     }

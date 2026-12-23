@@ -133,16 +133,15 @@ std::optional<int> exitStatus(int process, int statFd)
 QString connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, const QString &stateDir,
                               const muzaiten::native::Deadline &deadline, bool wait)
 {
-    const auto path = IpcSocket::controlPath(stateDir);
-    QString socketError;
-    if (!IpcSocket::validateSocketPath(path, &socketError)) return socketError;
-    const std::string encodedPath = path.toStdString();
+    const std::string encodedPath = IpcSocket::controlPath(stateDir.toStdString());
+    std::string socketError;
+    if (!IpcSocket::validateSocketPath(encodedPath, &socketError)) return QString::fromStdString(socketError);
     int inotifyFd = -1;
     const auto closeInotify = muzaiten::native::makeScopeGuard([&] {
         if (inotifyFd >= 0) ::close(inotifyFd);
     });
     if (wait) {
-        if (!IpcSocket::ensureSocketDirectory(path, &socketError)) return socketError;
+        if (!IpcSocket::ensureSocketDirectory(encodedPath, &socketError)) return QString::fromStdString(socketError);
         std::error_code ec;
         const auto watchDir = std::filesystem::absolute(std::filesystem::path(encodedPath), ec).parent_path();
         inotifyFd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -225,15 +224,15 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
     const auto generation = StoreGeneration::process();
     if (const auto core = generation.selectedCore())
         args["store_generation"] = core->generationId().text();
-    const auto stateDir = AppPaths::stateDir(generation.profile(), false);
+    const std::string stateDir = AppPaths::stateDir(generation.profile(), false);
     muzaiten::native::UnixClientSocket socket;
     const bool awaitOwner = wait && (command == u"instance" || command == u"startup");
     if (playback) {
-        args["profile"] = jsonqt::jstr(IpcSocket::profileId(stateDir));
-        const std::string encodedServer = IpcSocket::serverPath(stateDir).toStdString();
+        args["profile"] = IpcSocket::profileId(stateDir);
+        const std::string encodedServer = IpcSocket::serverPath(stateDir);
         if (!socket.connect(encodedServer, static_cast<int>(deadline.remainingTimeMs())))
             return fail(u"No running runtime owns this profile"_s);
-    } else if (const auto error = connectToDesktopOwner(socket, stateDir, deadline, awaitOwner); !error.isEmpty()) {
+    } else if (const auto error = connectToDesktopOwner(socket, QString::fromStdString(stateDir), deadline, awaitOwner); !error.isEmpty()) {
         return fail(error);
     }
     int statFd = -1;

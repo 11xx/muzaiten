@@ -19,7 +19,7 @@
 
 class StoreFixtureFile {
 public:
-    static StoreFile make(QString path) { return StoreFile(std::move(path)); }
+    static StoreFile make(const QString &path) { return StoreFile(path.toStdString()); }
 };
 
 namespace {
@@ -152,15 +152,15 @@ private slots:
 
         using namespace muzaiten::domain;
         AppPaths::Profile profile;
-        profile.root = temp.path();
-        profile.data = temp.filePath(QStringLiteral("data"));
-        profile.state = temp.filePath(QStringLiteral("state"));
-        profile.cache = temp.filePath(QStringLiteral("cache"));
-        profile.config = temp.filePath(QStringLiteral("config"));
-        QDir().mkpath(profile.data);
-        QDir().mkpath(profile.state);
-        QDir().mkpath(profile.cache);
-        QDir().mkpath(profile.config);
+        profile.root = temp.path().toStdString();
+        profile.data = temp.filePath(QStringLiteral("data")).toStdString();
+        profile.state = temp.filePath(QStringLiteral("state")).toStdString();
+        profile.cache = temp.filePath(QStringLiteral("cache")).toStdString();
+        profile.config = temp.filePath(QStringLiteral("config")).toStdString();
+        QDir().mkpath(QString::fromStdString(profile.data));
+        QDir().mkpath(QString::fromStdString(profile.state));
+        QDir().mkpath(QString::fromStdString(profile.cache));
+        QDir().mkpath(QString::fromStdString(profile.config));
 
         const auto generation = GenerationId::mint();
         const auto historyPath = HistoryPath::checked(profile, generation);
@@ -183,7 +183,7 @@ private slots:
         QVERIFY(ok);
 
         const QString historyFile = QStringLiteral("%1/generations/%2/history.sqlite")
-            .arg(profile.data, QString::fromStdString(generation.text()));
+            .arg(QString::fromStdString(profile.data), QString::fromStdString(generation.text()));
         const QString canonicalHistory = QFileInfo(historyFile).canonicalFilePath();
         QVERIFY(!canonicalHistory.isEmpty());
         QVERIFY2(!mapsContainPath(canonicalHistory), "history.sqlite should not be memory-mapped");
@@ -195,7 +195,7 @@ private slots:
         HistoryRuntimeRecord event{
             muzaiten::musicdata::TypeId::mint("play").format(),
             "play-event/1",
-            QByteArrayLiteral("{\"path\":\"/synthetic/a.flac\",\"outcome\":\"finished\",\"started\":1700000000,\"played_ms\":180000,\"duration_ms\":180000}")
+            std::string("{\"path\":\"/synthetic/a.flac\",\"outcome\":\"finished\",\"started\":1700000000,\"played_ms\":180000,\"duration_ms\":180000}")
         };
         bool wrote = false;
         bool writeOk = false;

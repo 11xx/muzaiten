@@ -124,15 +124,15 @@ void TestDecodeGate::ignoresNonDecodes()
 
 void TestDecodeGate::mediaProbeNames()
 {
-    QCOMPARE(MediaProbe::name(MediaProbe::Class::Fast), QStringLiteral("fast"));
-    QCOMPARE(MediaProbe::name(MediaProbe::Class::Rotational), QStringLiteral("rotational"));
-    QCOMPARE(MediaProbe::name(MediaProbe::Class::Network), QStringLiteral("network"));
+    QCOMPARE(QString::fromStdString(MediaProbe::name(MediaProbe::Class::Fast)), QStringLiteral("fast"));
+    QCOMPARE(QString::fromStdString(MediaProbe::name(MediaProbe::Class::Rotational)), QStringLiteral("rotational"));
+    QCOMPARE(QString::fromStdString(MediaProbe::name(MediaProbe::Class::Network)), QStringLiteral("network"));
     QVERIFY(!MediaProbe::seekSensitive(MediaProbe::Class::Fast));
     QVERIFY(MediaProbe::seekSensitive(MediaProbe::Class::Rotational));
     QVERIFY(MediaProbe::seekSensitive(MediaProbe::Class::Network));
     // classify() must never crash on ordinary paths; the concrete class
     // depends on the host running the tests.
-    const MediaProbe::Class root = MediaProbe::classify(QStringLiteral("/"));
+    const MediaProbe::Class root = MediaProbe::classify("/");
     QVERIFY(root == MediaProbe::Class::Fast || root == MediaProbe::Class::Rotational
             || root == MediaProbe::Class::Network);
 }

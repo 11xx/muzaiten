@@ -128,6 +128,16 @@ Json stringListToJson(const QStringList &strings)
 
 QStringList stringListFromJson(const Json *value);
 
+QStringList informativeGenres(const QStringList &genres)
+{
+    std::vector<std::string> raw;
+    raw.reserve(static_cast<std::size_t>(genres.size()));
+    for (const auto &g : genres) raw.push_back(g.toStdString());
+    QStringList out;
+    for (const auto &g : GenreTags::informative(raw)) out.append(QString::fromStdString(g));
+    return out;
+}
+
 Json candidateToJson(const TrackScorer::Candidate &candidate, const QString &sourcePath)
 {
     return Json{
@@ -136,7 +146,7 @@ Json candidateToJson(const TrackScorer::Candidate &candidate, const QString &sou
         {"songKey", toStdString(candidate.songKey)},
         {"artistFolded", toStdString(candidate.artistFolded)},
         {"albumKey", toStdString(candidate.albumKey)},
-        {"genresFolded", stringListToJson(GenreTags::informative(candidate.genresFolded))},
+        {"genresFolded", stringListToJson(informativeGenres(candidate.genresFolded))},
         {"year", candidate.year},
         {"tempoBpm", candidate.tempoBpm},
         {"energy", candidate.energy},
@@ -255,7 +265,7 @@ bool candidateFromJson(const Json &object, TrackScorer::Candidate *candidate,
             }
             genres.push_back(toQString(item.get<std::string>()));
         }
-        restored.genresFolded = GenreTags::informative(genres);
+        restored.genresFolded = informativeGenres(genres);
     }
 
     qint64 integer = 0;
@@ -324,7 +334,7 @@ QString anchorIdentity(const TrackScorer::Candidate &anchor)
         return QStringLiteral("song:") + anchor.songKey;
     }
 
-    QStringList genres = GenreTags::informative(anchor.genresFolded);
+    QStringList genres = informativeGenres(anchor.genresFolded);
     genres.sort();
     return QStringLiteral("value:%1\x1f%2\x1f%3\x1f%4\x1f%5\x1f%6\x1f%7\x1f%8\x1f%9")
         .arg(anchor.contentGroupId)
@@ -584,7 +594,7 @@ RadioSession::RadioSession(QVector<TrackScorer::Candidate> pool,
     // Stoplisted placeholder genres ("Other", "Unknown", ...) must never anchor
     // the rolling mood window — filter at the chokepoint where the seed's
     // genres enter it (notePlayed() filters the other entry point).
-    m_seed.genresFolded = GenreTags::informative(m_seed.genresFolded);
+    m_seed.genresFolded = informativeGenres(m_seed.genresFolded);
 
     m_byPath.reserve(m_pool.size() + 1);
     for (const TrackScorer::Candidate &candidate : m_pool) {
@@ -639,7 +649,7 @@ RadioSession::RadioSession(QVector<TrackScorer::Candidate> pool,
     , m_rng(rng)
 {
     for (TrackScorer::Candidate &anchor : m_anchors) {
-        anchor.genresFolded = GenreTags::informative(anchor.genresFolded);
+        anchor.genresFolded = informativeGenres(anchor.genresFolded);
         if (!anchor.path.isEmpty()) {
             m_anchorPaths.insert(anchor.path);
         }
@@ -842,7 +852,7 @@ TrackScorer::SeedContext RadioSession::movingContext(const TrackScorer::Candidat
         if (weight <= 0.0 || !std::isfinite(weight)) {
             return;
         }
-        const QStringList genres = GenreTags::informative(candidate.genresFolded);
+        const QStringList genres = informativeGenres(candidate.genresFolded);
         if (!genres.isEmpty()) {
             const double genreWeight = weight / static_cast<double>(genres.size());
             for (const QString &genre : genres) {
@@ -1456,7 +1466,7 @@ void RadioSession::notePlayed(const Track &track)
         // Filter here too: pool candidates already carry canonical genre keys,
         // and this is the other chokepoint genres enter the rolling context
         // through.
-        genres = GenreTags::informative(it->genresFolded);
+        genres = informativeGenres(it->genresFolded);
         scalars.tempoBpm = it->tempoBpm;
         scalars.energy = it->energy;
         contentGroupId = it->contentGroupId;

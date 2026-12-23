@@ -80,7 +80,7 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
     std::shared_ptr<const muzaiten::domain::CorePath> core)
 {
     LoadResult result;
-    const QString &path = library.path();
+    const QString path = QString::fromStdString(library.path());
     if (!fileExists(path)) {
         result.error = QStringLiteral("library database not found at %1").arg(path);
         return result;
@@ -183,7 +183,7 @@ LoadResult streamRecords(const StoreFile &library, const std::function<void(cons
         return result;
     }
     LoadResult result;
-    const QString &path = library.path();
+    const QString path = QString::fromStdString(library.path());
     if (!fileExists(path)) {
         result.error = QStringLiteral("library database not found at %1").arg(path);
         return result;

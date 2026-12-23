@@ -1,7 +1,7 @@
 #include "domain/CheckpointRestore.h"
 #include "app/StoreGeneration.h"
 #include "core/FileIdentity.h"
-#include "core/JsonQt.h"
+#include "native/Json.h"
 #include "domain/LegacyPreparation.h"
 
 #include "domain/CheckpointRestoreRecords.h"
@@ -74,10 +74,9 @@ void ioFailure(std::string message)
         std::move(message));
 }
 
-QString decodeNativePath(const fs::path &path)
+std::string decodeNativePath(const fs::path &path)
 {
-    const auto &native = path.native();
-    return QString::fromUtf8(native.data(), static_cast<qsizetype>(native.size()));
+    return path.native();
 }
 
 AppPaths::Profile profileAt(const fs::path &path)
@@ -108,40 +107,46 @@ struct stat ownedDirectory(int fd)
     return info;
 }
 
-QString directoryIdentity(int fd, const struct stat &info)
+std::string directoryIdentity(int fd, const struct stat &info)
 {
     struct statfs sfs{};
     if (fd >= 0 && ::fstatfs(fd, &sfs) == 0) {
         const auto hi = static_cast<std::uint64_t>(static_cast<std::uint32_t>(sfs.f_fsid.__val[0]));
         const auto lo = static_cast<std::uint64_t>(static_cast<std::uint32_t>(sfs.f_fsid.__val[1]));
         if (const auto fsid = (hi << 32) | lo; fsid != 0) {
-            return QStringLiteral("fsid:%1:%2")
-                .arg(qulonglong(fsid), 16, 16, QLatin1Char('0'))
-                .arg(qulonglong(info.st_ino));
+            char buf[64]{};
+            std::snprintf(buf, sizeof(buf), "fsid:%016llx:%llu",
+                static_cast<unsigned long long>(fsid), static_cast<unsigned long long>(info.st_ino));
+            return std::string(buf);
         }
     }
-    return QStringLiteral("%1:%2").arg(qulonglong(info.st_dev)).arg(qulonglong(info.st_ino));
+    return std::to_string(static_cast<unsigned long long>(info.st_dev))
+        + ":" + std::to_string(static_cast<unsigned long long>(info.st_ino));
 }
 
-bool directoryIdentityMatches(int fd, const struct stat &info, const QString &expected)
+bool directoryIdentityMatches(int fd, const struct stat &info, std::string_view expected)
 {
     if (expected == directoryIdentity(fd, info)) return true;
-    const auto sep = expected.indexOf(QLatin1Char(':'));
-    if (sep <= 0 || sep + 1 >= expected.size() || expected.indexOf(QLatin1Char(':'), sep + 1) >= 0) return false;
-    bool devOk = false;
-    bool inoOk = false;
-    const auto dev = expected.left(sep).toULongLong(&devOk, 10);
-    const auto ino = expected.mid(sep + 1).toULongLong(&inoOk, 10);
-    if (!devOk || !inoOk || ino != qulonglong(info.st_ino)) return false;
-    return dev == qulonglong(info.st_dev)
+    const auto sep = expected.find(':');
+    if (sep == std::string_view::npos || sep == 0 || sep + 1 >= expected.size()
+        || expected.find(':', sep + 1) != std::string_view::npos) return false;
+    unsigned long long dev = 0;
+    unsigned long long ino = 0;
+    const auto devStr = expected.substr(0, sep);
+    const auto inoStr = expected.substr(sep + 1);
+    const auto [p1, ec1] = std::from_chars(devStr.data(), devStr.data() + devStr.size(), dev, 10);
+    const auto [p2, ec2] = std::from_chars(inoStr.data(), inoStr.data() + inoStr.size(), ino, 10);
+    if (ec1 != std::errc{} || p1 != devStr.data() + devStr.size()
+        || ec2 != std::errc{} || p2 != inoStr.data() + inoStr.size()
+        || ino != static_cast<unsigned long long>(info.st_ino)) return false;
+    return dev == static_cast<unsigned long long>(info.st_dev)
         || (major(static_cast<dev_t>(dev)) == 0 && major(info.st_dev) == 0);
 }
 
 std::string legacyAnchor(const AppPaths::Profile &profile, std::string_view generation)
 {
     try {
-        return StoreGeneration::legacyAdoptionAnchor(profile,
-            QString::fromUtf8(generation.data(), static_cast<qsizetype>(generation.size()))).toStdString();
+        return StoreGeneration::legacyAdoptionAnchor(profile, generation);
     } catch (const StoreGeneration::Refusal &failure) {
         fail(CoreErrorCode::WrongOwner, failure.what());
     }
@@ -1242,11 +1247,11 @@ void checkIsolatedDestinationOnly(const fs::path &target, bool allowMatchingIsol
         || target.native() != resolvedPath(name).native())
         fail(CoreErrorCode::UnsafePath, "Restore destination must use an absolute, canonical path");
     const auto active = AppPaths::resolveProfile();
-    const bool matchesIsolated = allowMatchingIsolatedRoot && !active.root.isEmpty()
+    const bool matchesIsolated = allowMatchingIsolatedRoot && !active.root.empty()
         && resolvedPath(active.root) == target;
     if (!matchesIsolated) {
         for (const auto &path : {active.root, active.data, active.state, active.cache, active.config}) {
-            if (!path.isEmpty() && overlaps(target, resolvedPath(path)))
+            if (!path.empty() && overlaps(target, resolvedPath(path)))
                 fail(CoreErrorCode::UnsafePath, "Restore destination overlaps the caller's active profile");
         }
     }
@@ -1263,7 +1268,7 @@ void checkCheckpointSourceNotOverlapping(const fs::path &sourcePath, const AppPa
 {
     const auto source = StorePaths::resolvedPath(decodeNativePath(sourcePath));
     for (const auto &path : {profile.root, profile.data, profile.state, profile.cache, profile.config}) {
-        if (!path.isEmpty() && overlaps(StorePaths::resolvedPath(path), source))
+        if (!path.empty() && overlaps(StorePaths::resolvedPath(path), source))
             fail(CoreErrorCode::UnsafePath, "Restore destination overlaps the checkpoint source");
     }
 }
@@ -1271,7 +1276,7 @@ void checkCheckpointSourceNotOverlapping(const fs::path &sourcePath, const AppPa
 AppPaths::Profile resolveUsedDestination(const fs::path &destination,
     const std::optional<AppPaths::Profile> &targetProfile)
 {
-    if (targetProfile && targetProfile->root.isEmpty()) {
+    if (targetProfile && targetProfile->root.empty()) {
         if (!destination.empty())
             fail(CoreErrorCode::UnsafePath, "Ordinary installation target cannot be combined with a destination path");
         try {
@@ -2598,7 +2603,7 @@ CheckpointRestorePreview preview(const PreviewCheckpointRestore &command, Checkp
     const PortableStop &stop)
 {
     const auto profile = resolveUsedDestination(command.destination, command.targetProfile);
-    const bool ordinary = profile.root.isEmpty();
+    const bool ordinary = profile.root.empty();
     const auto selected = readOptionalSelected(profile);
     const auto dataDir = StorePaths::absolute(profile.data);
     const auto generationsDir = dataDir / "generations";
@@ -2695,7 +2700,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     const PortableStop &stop, const ActivationProgress &progress)
 {
     const auto profile = resolveUsedDestination(command.destination, command.targetProfile);
-    const bool ordinary = profile.root.isEmpty();
+    const bool ordinary = profile.root.empty();
     checkOperationId(command.operation);
     const auto priorGen = checkedResult(GenerationId::parse(command.priorGeneration));
     if (command.reconciliation == ListenerReconciliation::KeepSeparate && !command.listener.empty())
@@ -2901,7 +2906,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
 
     checkCancelled(stop);
     if (ordinary) {
-        const auto ensureOrdinaryCategory = [&](const QString &path, auto createDir) {
+        const auto ensureOrdinaryCategory = [&](const std::string &path, auto createDir) {
             const auto native = StorePaths::absolute(path);
             struct stat info{};
             if (::lstat(native.c_str(), &info) != 0) {
@@ -2997,9 +3002,9 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
         const native::Json successor{
             {"schema", "muzaiten-legacy-successor/1"},
             {"anchor", command.legacyAdoption},
-            {"home", profile.installationPath().toStdString()},
+            {"home", profile.installationPath()},
             {"generation", newGen.text()},
-            {"generation_identity", directoryIdentity(directory.fd, privateDirectory(directory.fd)).toStdString()},
+            {"generation_identity", directoryIdentity(directory.fd, privateDirectory(directory.fd))},
         };
         const std::string raw = native::dumpJson(successor);
         writePrivateFileAt(directory.fd, legacySuccessorName,
@@ -3029,25 +3034,24 @@ native::Json legacyInput(const LegacyPreparation &command, int workspaceFd, cons
         {"source_identity", command.sourceIdentity},
         {"source_digest", command.sourceDigest},
         {"media_root", command.mediaRoot},
-        {"home", jsonqt::jstr(command.home.installationPath())},
-        {"workspace_identity", jsonqt::jstr(directoryIdentity(workspaceFd, workspace))},
+        {"home", command.home.installationPath()},
+        {"workspace_identity", directoryIdentity(workspaceFd, workspace)},
     };
 }
 
-QByteArray legacyJson(const native::Json &body)
+std::string legacyJson(const native::Json &body)
 {
-    return jsonqt::toJsonBytes(body);
+    return native::dumpJson(body);
 }
 
-QString legacyDigest(ByteView raw)
+std::string legacyDigest(ByteView raw)
 {
-    const std::string hex = native::sha256Hex(std::span<const std::uint8_t>(raw.data(), raw.size()));
-    return QString::fromLatin1(hex.data(), static_cast<qsizetype>(hex.size()));
+    return native::sha256Hex(std::span<const std::uint8_t>(raw.data(), raw.size()));
 }
 
-ByteView bytesOf(const QByteArray &raw)
+ByteView bytesOf(std::string_view raw)
 {
-    return {reinterpret_cast<const std::uint8_t *>(raw.constData()), static_cast<std::size_t>(raw.size())};
+    return {reinterpret_cast<const std::uint8_t *>(raw.data()), raw.size()};
 }
 
 native::Json legacyReceipt(ByteView raw)
@@ -4015,8 +4019,8 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
         const auto input = legacyInput(command, parent.fd, workspaceOwner);
         const auto seal = [&](const HistoryPath &path) {
             const auto lease = GenerationLease::acquire(path.corePath(), false);
-            QString digest;
-            fence(path, [&](const QString &value) { digest = value; });
+            std::string digest;
+            fence(path, [&](const std::string &value) { digest = value; });
             return digest;
         };
         const auto complete = [&](const HistoryPath &path, native::Json result) {
@@ -4031,7 +4035,7 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
             const auto &coreSql = PairProtocol::sql(reopenedCore);
             const auto &historySql = PairProtocol::sql(store);
             const auto count = [](const Database &db, const char *query) {
-                return static_cast<qint64>(pragma(db, query));
+                return static_cast<std::int64_t>(pragma(db, query));
             };
             result["reopened_history"] = native::Json{
                 {"listens", count(historySql, "SELECT count(*) FROM history_listen")},
@@ -4059,7 +4063,7 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
                     {"recording", view.subject},
                     {"cleared", view.active.state == PersonalState::Cleared},
                     {"conflict", view.ratings.conflict()},
-                    {"heads", static_cast<qint64>(view.ratings.heads.size())},
+                    {"heads", static_cast<std::int64_t>(view.ratings.heads.size())},
                 };
                 if (view.active.score) row["value"] = static_cast<int>(*view.active.score);
                 const auto observations = checkedResult(reopenedCore.evidenceFor(view.subject,
@@ -4071,13 +4075,13 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
                         const auto original = textMember(*value, "path");
                         row["path"] = std::string(original);
                         if (const auto *score = get<std::uint64_t>(member(*value, "legacy_effective")))
-                            row["legacy_effective"] = static_cast<qint64>(*score);
+                            row["legacy_effective"] = static_cast<std::int64_t>(*score);
                     }
                 }
                 reviews.push_back(std::move(row));
             }
             result["rating_sample"] = std::move(reviews);
-            result["output"] = jsonqt::jstr(decodeNativePath(destination));
+            result["output"] = decodeNativePath(destination);
             result["ok"] = true;
             return result;
         };
@@ -4099,8 +4103,8 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
             auto result = complete(path, saved);
             result["replayed"] = true;
             result["reviewable"] = native::getString(saved, "prior_selector") == "legacy" &&
-                seal(path) == jsonqt::qstr(saved, "pair_seal");
-            result["preparation_digest"] = jsonqt::jstr(legacyDigest(*raw));
+                seal(path) == native::getString(saved, "pair_seal");
+            result["preparation_digest"] = legacyDigest(*raw);
             if (!reclaimed) sync(parent.fd);
             return result;
         }
@@ -4131,9 +4135,9 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
         const auto selected = readOptionalSelected(command.home);
         const auto generationDir = root / "data" / "generations" / generation.text();
         const Descriptor preparedDir(::open(generationDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-        receipt["generation_identity"] = jsonqt::jstr(directoryIdentity(preparedDir.fd, privateDirectory(preparedDir.fd)));
+        receipt["generation_identity"] = directoryIdentity(preparedDir.fd, privateDirectory(preparedDir.fd));
         receipt["prior_selector"] = selected ? selected->generation.text() : std::string("legacy");
-        receipt["pair_seal"] = jsonqt::jstr(seal(path));
+        receipt["pair_seal"] = seal(path);
         {
             const auto verifyCore = checkedResult(CoreStore::open(path.corePath()));
             const auto verifyHistory = checkedResult(HistoryStore::open(path));
@@ -4142,11 +4146,11 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
         const auto raw = legacyJson(receipt);
         for (const auto *key : {"generation_identity", "prior_selector", "pair_seal"}) result[key] = receipt[key];
         result["reviewable"] = !selected;
-        result["preparation_digest"] = jsonqt::jstr(legacyDigest(bytesOf(raw)));
+        result["preparation_digest"] = legacyDigest(bytesOf(raw));
         const Descriptor directory(::open(root.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         privateDirectory(directory.fd);
         writePrivateFileAt(directory.fd, legacyReceiptTempName,
-            {reinterpret_cast<const std::uint8_t *>(raw.constData()), static_cast<std::size_t>(raw.size())},
+            {reinterpret_cast<const std::uint8_t *>(raw.data()), raw.size()},
             "Cannot write legacy preparation receipt");
         if (::renameat2(directory.fd, legacyReceiptTempName, directory.fd, legacyReceiptName, RENAME_NOREPLACE) != 0)
             ioFailure("Cannot publish legacy preparation receipt");
@@ -4165,7 +4169,7 @@ CoreResult<native::Json> prepareLegacyPair(const LegacyPreparation &command,
 }
 
 CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, LegacyCutover action,
-    const QString &digest, const fs::path &publicationScratch, const LegacyPairFence &fence, const LegacyRecheck &recheck,
+    const std::string &digest, const fs::path &publicationScratch, const LegacyPairFence &fence, const LegacyRecheck &recheck,
     const PrepareLegacyRuntime &initializeRuntime, const PrepareLegacyRuntime &retainPlayback,
     const ReadLegacyPlaylistMatches &playlistMatches, const PortableStop &stop)
 {
@@ -4231,7 +4235,7 @@ CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, Lega
         const Descriptor held(::open((moved ? generationDir : original / generation.text()).c_str(),
             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         const auto heldStat = privateDirectory(held.fd);
-        if (!directoryIdentityMatches(held.fd, heldStat, jsonqt::qstr(receipt, "generation_identity")) ||
+        if (!directoryIdentityMatches(held.fd, heldStat, native::getString(receipt, "generation_identity")) ||
             homeStat.st_dev != heldStat.st_dev)
             fail(CoreErrorCode::WrongOwner, "Prepared generation changed or uses a different filesystem");
         const auto owner = GenerationLease::acquire(currentPath.corePath(), false);
@@ -4268,7 +4272,7 @@ CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, Lega
         const auto validateRuntimeProfile = [&](bool requireDeliveryLedger) {
             try {
                 const auto checked = StoreGeneration::bridgeRuntimeProfile(
-                    command.home, QString::fromStdString(generation.text()));
+                    command.home, generation.text());
                 for (const auto &path : {checked.root, checked.data, checked.state, checked.cache, checked.config}) {
                     if (StorePaths::resolvedPath(path) != StorePaths::absolute(path))
                         fail(CoreErrorCode::UnsafePath, "Bridge runtime uses an aliased directory");
@@ -4281,18 +4285,18 @@ CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, Lega
                 fail(CoreErrorCode::UnsafePath, failure.what());
             }
         };
-        const QString previewMediaDigest = jsonqt::qstr(native::getObjectOrEmpty(receipt, "preview"), "media_witness_digest");
+        const std::string previewMediaDigest = native::getString(native::getObjectOrEmpty(receipt, "preview"), "media_witness_digest");
         if (!replayed) {
             if (initial) {
                 checkPreparedFootprint(held.fd, moved);
                 validateRuntimeProfile(false);
             }
             const auto targetOwner = moved ? owner : GenerationLease::acquire(target.corePath(), true);
-            fence(currentPath, [&](const QString &actual) {
-                if (initial && actual != jsonqt::qstr(receipt, "pair_seal"))
+            fence(currentPath, [&](const std::string &actual) {
+                if (initial && actual != native::getString(receipt, "pair_seal"))
                     fail(CoreErrorCode::StaleRevision, "Prepared Core or History changed after review");
                 checkCancelled(stop);
-                recheck(publish ? previewMediaDigest : QString());
+                recheck(publish ? previewMediaDigest : std::string());
                 if (!adoption) publishLegacyFile(parent.fd, scratch.fd, legacyAdoptionName, *reviewed, stop);
                 if (!moved) {
                     const Descriptor from(::open(original.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
@@ -4323,7 +4327,7 @@ CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, Lega
                     retainPlayback(runtime);
                 }
                 checkCancelled(stop);
-                recheck(publish ? previewMediaDigest : QString());
+                recheck(publish ? previewMediaDigest : std::string());
                 if (initial) {
                     publishLegacyFile(parent.fd, scratch.fd, selectedName, selection, stop);
                 } else {
@@ -4353,7 +4357,7 @@ CoreResult<native::Json> selectLegacyPair(const LegacyPreparation &command, Lega
             {"ok", true},
             {"generation", native::getValue(receipt, "generation")},
             {"replayed", replayed},
-            {"playlist_match_evidence_added", static_cast<qint64>(addedMatches)},
+            {"playlist_match_evidence_added", static_cast<std::int64_t>(addedMatches)},
             {"prior_selector", "legacy"},
             {"selected", active ? native::getValue(receipt, "generation") : native::Json("legacy")},
             {"delivery", deliveryContinuity ? "local-ledger" : "dormant"},
@@ -4374,11 +4378,11 @@ CoreResult<native::Json> readLegacyFacts(const HistoryPath &path, std::string_vi
             WHERE subject.public_id=?1 AND e.kind IN (?2,?3) AND trust.basis='predecessor' AND i.public_id>?4
             ORDER BY i.public_id LIMIT 101)", installation.listener, legacyAlbumRatingKind, legacyPlaycountKind, after);
         native::Json facts = native::Json::array();
-        std::set<std::pair<QString, QString>> albumKeys;
-        QString next;
+        std::set<std::pair<std::string, std::string>> albumKeys;
+        std::string next;
         while (rows.next()) {
             if (facts.size() == 100) break;
-            next = QString::fromStdString(std::string(rows.text(0)));
+            next = std::string(rows.text(0));
             const auto twin = dumpTwinRecord(rows.bytes(1));
             const auto parsedFact = native::parseJson(twin);
             const auto fact = (parsedFact && parsedFact->is_object())
@@ -4386,21 +4390,20 @@ CoreResult<native::Json> readLegacyFacts(const HistoryPath &path, std::string_vi
                 : native::Json::object();
             if (native::getString(fact, "kind") == legacyAlbumRatingKind) {
                 const auto key = native::getObjectOrEmpty(fact, "value");
-                albumKeys.emplace(jsonqt::qstr(key, "album_artist"), jsonqt::qstr(key, "album"));
+                albumKeys.emplace(native::getString(key, "album_artist"), native::getString(key, "album"));
             }
             facts.push_back(fact);
         }
         native::Json editionCandidates = native::Json::array();
-        const auto display = [](std::string_view value) { return QString::fromUtf8(value.data(), value.size()); };
         if (!albumKeys.empty()) {
             auto listed = core.visitBridgedLocalFiles([&](auto file, auto, auto recording, const Value &columns) {
                 if (editionCandidates.size() >= 100) return;
-                const auto artist = display(textMember(columns, "album_artist_name"));
-                const auto title = display(textMember(columns, "album_title"));
+                const std::string artist(textMember(columns, "album_artist_name"));
+                const std::string title(textMember(columns, "album_title"));
                 if (!albumKeys.contains({artist, title})) return;
                 editionCandidates.push_back(native::Json{
-                    {"album_artist", jsonqt::jstr(artist)},
-                    {"album", jsonqt::jstr(title)},
+                    {"album_artist", artist},
+                    {"album", title},
                     {"file", std::string(file)},
                     {"path", std::string(textMember(columns, "path"))},
                     {"recording", std::string(recording)},
@@ -4413,7 +4416,7 @@ CoreResult<native::Json> readLegacyFacts(const HistoryPath &path, std::string_vi
             {"ok", true},
             {"facts", std::move(facts)},
             {"edition_candidates", std::move(editionCandidates)},
-            {"next", facts.size() == 100 ? jsonqt::jstr(next) : std::string{}},
+            {"next", facts.size() == 100 ? next : std::string{}},
         };
     });
 }

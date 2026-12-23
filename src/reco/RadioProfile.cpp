@@ -637,7 +637,7 @@ bool RadioProfileStore::importProfile(const RadioProfile &profile, bool replace,
 
 QString RadioProfileStore::storagePath()
 {
-    const std::filesystem::path p = std::filesystem::path(toStdString(AppPaths::configDir())) / "radio-profiles.json";
+    const std::filesystem::path p = std::filesystem::path(AppPaths::configDir()) / "radio-profiles.json";
     return toQString(p.string());
 }
 

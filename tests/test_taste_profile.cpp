@@ -3,7 +3,7 @@
 #include "core/FoldKey.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "indexer/DspVersion.h"
 #include "reco/RadioFilters.h"
@@ -94,9 +94,10 @@ Track libraryTrack(const QString &path, const QString &genre, const QString &dat
     track.durationMs = 180000;
     track.codec = QStringLiteral("flac");
     MetadataBlob::FullMetadata metadata;
-    metadata.tags.insert(QStringLiteral("GENRE"), {genre});
+    metadata.tags.emplace("GENRE", std::vector<std::string>{genre.toStdString()});
     const auto encoded = MetadataBlob::encode(metadata);
-    track.fullMetadataBlob = encoded.data;
+    track.fullMetadataBlob = QByteArray(
+        reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
     track.fullMetadataRawSize = encoded.rawSize;
     return track;
 }

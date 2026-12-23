@@ -23,12 +23,14 @@ Json error(const QString &message) { return Json{{"error", jsonqt::jstr(message)
 DesktopControl::DesktopControl(QString stateDir, QString generation)
     : m_stateDir(std::move(stateDir)), m_generation(std::move(generation))
 {
-    m_server.setHandler([this](const QString &cmd, const Json &args) { return handle(cmd, args); });
+    m_server.setHandler([this](const std::string &cmd, const Json &args) {
+        return handle(QString::fromStdString(cmd), args);
+    });
 }
 
 bool DesktopControl::listen()
 {
-    if (!m_server.listenForDesktop(m_stateDir)) return false;
+    if (!m_server.listenForDesktop(m_stateDir.toStdString())) return false;
     m_remoteRuntime = false;
     m_runtimeSocket.clear();
     return true;
@@ -36,7 +38,7 @@ bool DesktopControl::listen()
 
 bool DesktopControl::listenRemote(QString runtimeSocket)
 {
-    if (!m_server.listenForDesktopRemote(m_stateDir)) return false;
+    if (!m_server.listenForDesktopRemote(m_stateDir.toStdString())) return false;
     m_remoteRuntime = true;
     m_runtimeSocket = std::move(runtimeSocket);
     return true;
@@ -54,7 +56,7 @@ Json DesktopControl::handle(const QString &command, const Json &args)
             const QString tierText = jsonqt::hasField(args, "access_tier")
                 ? jsonqt::qstr(args, "access_tier")
                 : jsonqt::qstr(args, "tier");
-            const auto parsed = muzaiten::parseAccessTier(tierText);
+            const auto parsed = muzaiten::parseAccessTier(tierText.toStdString());
             if (!parsed.has_value()) {
                 return Json{{"code", "invalid-tier"}, {"error", "Unknown access tier"}};
             }
@@ -62,33 +64,33 @@ Json DesktopControl::handle(const QString &command, const Json &args)
             if (jsonqt::hasField(args, "interactive")) interactiveOpt = jsonqt::boolField(args, "interactive");
             requestedCaps = muzaiten::ipc::ClientCapabilities::forTier(*parsed, interactiveOpt);
         }
-        QString errCode, errMsg;
-        if (!m_server.configureCurrentClient(jsonqt::qstr(args, "client_id").trimmed(),
-                                             jsonqt::qstr(args, "actor_id").trimmed(),
+        std::string errCode, errMsg;
+        if (!m_server.configureCurrentClient(jsonqt::qstr(args, "client_id").trimmed().toStdString(),
+                                             jsonqt::qstr(args, "actor_id").trimmed().toStdString(),
                                              requestedCaps, std::nullopt, &errCode, &errMsg)) {
-            return Json{{"code", jsonqt::jstr(errCode)}, {"error", jsonqt::jstr(errMsg)}};
+            return Json{{"code", errCode}, {"error", errMsg}};
         }
         const auto *updated = m_server.currentRequest();
         const auto effective = updated ? updated->capabilities : caps;
         return Json{
-            {"client_id", jsonqt::jstr(updated ? updated->clientId : QString{})},
-            {"tier", jsonqt::jstr(muzaiten::accessTierName(effective.tier))},
+            {"client_id", updated ? updated->clientId : std::string{}},
+            {"tier", std::string(muzaiten::accessTierName(effective.tier))},
             {"capabilities", effective.toJson()},
             {"pid", static_cast<int64_t>(::getpid())},
-            {"profile", jsonqt::jstr(IpcSocket::profileId(m_stateDir))},
+            {"profile", IpcSocket::profileId(m_stateDir.toStdString())},
             {"generation", jsonqt::jstr(m_generation)},
         };
     }
 
-    QString denial;
-    if (!muzaiten::ipc::isDesktopCommandAllowed(caps, command, args, &denial)) {
-        return Json{{"code", "unauthorized-tier"}, {"error", jsonqt::jstr(denial)}};
+    std::string denial;
+    if (!muzaiten::ipc::isDesktopCommandAllowed(caps, command.toStdString(), args, &denial)) {
+        return Json{{"code", "unauthorized-tier"}, {"error", denial}};
     }
 
     if (jsonqt::hasField(args, "store_generation") && jsonqt::qstr(args, "store_generation") != m_generation)
         return Json{{"code", "wrong-generation"},
                     {"error", "The running instance has a different store generation"}};
-    if (command == u"raise") {
+    if (command == u"raise"_s) {
         raiseRequested();
         return Json{{"status", Json{{"generation", jsonqt::jstr(m_generation)}}}};
     }
@@ -96,7 +98,7 @@ Json DesktopControl::handle(const QString &command, const Json &args)
     if (command == u"instance") {
         Json out{
             {"pid", static_cast<int64_t>(::getpid())},
-            {"profile", jsonqt::jstr(IpcSocket::profileId(m_stateDir))},
+            {"profile", IpcSocket::profileId(m_stateDir.toStdString())},
             {"version", std::string(muzaiten::buildVersion)},
             {"startup_complete", TimingControl::reached(history.timeline(), "phase", u"runtime_ready"_s).value_or(false)},
             {"null_sink", clockedNullOutput()},

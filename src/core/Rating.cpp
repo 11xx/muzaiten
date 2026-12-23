@@ -12,7 +12,7 @@ int Rating::normalized0To100(int value)
     return ((clamped + 5) / 10) * 10;
 }
 
-QString Rating::displayText(int value0To100)
+std::string Rating::displayText(int value0To100)
 {
     const int normalized = normalized0To100(value0To100);
     if (normalized < 0) {
@@ -23,13 +23,13 @@ QString Rating::displayText(int value0To100)
     const int wholeStars = halfSteps / 2;
     const bool hasHalf = (halfSteps % 2) == 1;
 
-    QString text;
-    text.reserve(6);
+    std::string text;
+    text.reserve(static_cast<std::size_t>(wholeStars * 3 + (hasHalf ? 3 : 0)));
     for (int i = 0; i < wholeStars; ++i) {
-        text += QChar(0x2605);
+        text.append("\xE2\x98\x85");
     }
     if (hasHalf) {
-        text += QStringLiteral("1/2");
+        text.append("1/2");
     }
     return text;
 }

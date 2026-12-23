@@ -85,7 +85,7 @@ std::string pathKey(const QString &cachePath)
 
 QString catalogueProjectionPath(const CorePath &path)
 {
-    const QString cacheDir = AppPaths::cacheDir(path.profilePaths(), true);
+    const QString cacheDir = QString::fromStdString(AppPaths::cacheDir(path.profilePaths(), true));
     const std::filesystem::path dest = std::filesystem::path(pathKey(cacheDir))
         / "projections"
         / ("catalogue-" + path.generationId().text() + ".idx");
@@ -132,9 +132,8 @@ std::string buildCatalogueStamp(const Database &profile,
     muzaiten::native::BinaryWriter scope;
     scope.writeU8(roots ? 1u : 0u);
     {
-        const QByteArray mpdBytes = mpdRevision->toUtf8();
-        scope.writeBe32(static_cast<uint32_t>(mpdBytes.size()));
-        scope.writeBytes(mpdBytes.constData(), static_cast<std::size_t>(mpdBytes.size()));
+        scope.writeBe32(static_cast<uint32_t>(mpdRevision->size()));
+        scope.writeBytes(mpdRevision->data(), mpdRevision->size());
     }
     if (roots) {
         std::ranges::sort(*roots);
@@ -148,12 +147,12 @@ std::string buildCatalogueStamp(const Database &profile,
     scope.writeBytes(excludedKey);
     Search::CacheSignature sig = Search::IndexCache::sourceSignature(
         QString::fromStdString(revision->writerOrigin),
-        AppPaths::dataDir(path.profilePaths(), false), 0);
+        QString::fromStdString(AppPaths::dataDir(path.profilePaths(), false)), 0);
     sig.coreGeneration = QString::fromStdString(revision->localGeneration);
     sig.coreWriterOrigin = QString::fromStdString(revision->writerOrigin);
     sig.coreScopeDigest = QString::fromStdString(muzaiten::native::sha256Hex(scope.bytes()));
     sig.catalogueRevision = revision->revision;
-    if (mpdRevisionOut) *mpdRevisionOut = mpdRevision->toStdString();
+    if (mpdRevisionOut) *mpdRevisionOut = *mpdRevision;
     if (rootsOut) *rootsOut = std::move(roots);
     if (signatureOut) *signatureOut = sig;
     return catalogueStampFromSignature(sig);
@@ -437,11 +436,10 @@ CatalogueCompileResult compileCatalogueProjection(
         bool decodedFallback = false;
         const auto ensureFallback = [&] {
             if (decodedFallback) return;
-            const auto archive = QByteArray::fromRawData(
-                reinterpret_cast<const char *>(row.archive.data()),
-                static_cast<qsizetype>(row.archive.size()));
             constexpr qint64 maxCaptureBytes = 256 * 1024;
-            auto decoded = MetadataBlob::decodeChecked(archive, row.archiveSize, maxCaptureBytes);
+            auto decoded = MetadataBlob::decodeChecked(
+                std::span<const std::uint8_t>(row.archive.data(), row.archive.size()),
+                row.archiveSize, maxCaptureBytes);
             if (!decoded) {
                 Async::Error err;
                 err.kind = Async::ErrorKind::MalformedData;
@@ -451,7 +449,7 @@ CatalogueCompileResult compileCatalogueProjection(
                 err.message = QStringLiteral("Invalid local file capture");
                 throw AsyncStoreRejection(std::move(err));
             }
-            fallbackSummary = MetadataBlob::summarizeCaptured(*decoded, filename);
+            fallbackSummary = MetadataBlob::summarizeCaptured(*decoded, filename.toStdString());
             decodedFallback = true;
         };
 
@@ -516,41 +514,45 @@ CatalogueCompileResult compileCatalogueProjection(
                 } else if (!row.archive.empty()) {
                     ensureFallback();
                     extra.hasRadioSummary = true;
-                    extra.foldedGenres = fallbackSummary.foldedGenres;
-                    extra.mediaTags = fallbackSummary.mediaTags;
-                    extra.mbRecordingId = fallbackSummary.mbRecordingId;
-                    extra.mbReleaseGroupId = fallbackSummary.mbReleaseGroupId;
+                    extra.foldedGenres.clear();
+                    for (const auto &g : fallbackSummary.foldedGenres) extra.foldedGenres.push_back(fromUtf8(g));
+                    extra.mediaTags.clear();
+                    for (const auto &m : fallbackSummary.mediaTags) extra.mediaTags.push_back(fromUtf8(m));
+                    extra.mbRecordingId = fromUtf8(fallbackSummary.mbRecordingId);
+                    extra.mbReleaseGroupId = fromUtf8(fallbackSummary.mbReleaseGroupId);
                 }
             } else {
                 ensureFallback();
-                record.title = fallbackSummary.title;
-                record.artistName = intern(fallbackSummary.artistName);
-                record.date = intern(fallbackSummary.date);
-                extra.originalDate = intern(fallbackSummary.originalDate);
-                extra.fileTitle = fallbackSummary.title;
-                extra.fileAlbumArtist = intern(fallbackSummary.albumArtistName);
-                extra.fileAlbumTitle = intern(fallbackSummary.albumTitle);
+                record.title = fromUtf8(fallbackSummary.title);
+                record.artistName = intern(fromUtf8(fallbackSummary.artistName));
+                record.date = intern(fromUtf8(fallbackSummary.date));
+                extra.originalDate = intern(fromUtf8(fallbackSummary.originalDate));
+                extra.fileTitle = record.title;
+                extra.fileAlbumArtist = intern(fromUtf8(fallbackSummary.albumArtistName));
+                extra.fileAlbumTitle = intern(fromUtf8(fallbackSummary.albumTitle));
                 extra.fileDate = record.date;
                 extra.fileOriginalDate = extra.originalDate;
                 extra.fileTrackNumber = fallbackSummary.trackNumber;
                 extra.fileDiscNumber = fallbackSummary.discNumber;
-                record.titleSort = fallbackSummary.titleSort;
-                record.artistSort = fallbackSummary.artistSort;
-                record.albumArtistSort = fallbackSummary.albumArtistSort;
-                record.albumSort = fallbackSummary.albumSort;
+                record.titleSort = fromUtf8(fallbackSummary.titleSort);
+                record.artistSort = fromUtf8(fallbackSummary.artistSort);
+                record.albumArtistSort = fromUtf8(fallbackSummary.albumArtistSort);
+                record.albumSort = fromUtf8(fallbackSummary.albumSort);
                 record.trackNumber = fallbackSummary.trackNumber;
                 record.discNumber = fallbackSummary.discNumber;
                 record.sampleRateHz = fallbackSummary.sampleRateHz;
                 record.bitrateKbps = fallbackSummary.bitrateKbps;
                 record.channels = fallbackSummary.channels;
                 record.bitDepth = fallbackSummary.bitDepth;
-                record.codec = intern(fallbackSummary.codec.isEmpty() ? suffix : fallbackSummary.codec);
+                record.codec = intern(fallbackSummary.codec.empty() ? suffix : fromUtf8(fallbackSummary.codec));
                 fileRating = fallbackSummary.rating0To100;
                 extra.hasRadioSummary = true;
-                extra.foldedGenres = fallbackSummary.foldedGenres;
-                extra.mediaTags = fallbackSummary.mediaTags;
-                extra.mbRecordingId = fallbackSummary.mbRecordingId;
-                extra.mbReleaseGroupId = fallbackSummary.mbReleaseGroupId;
+                extra.foldedGenres.clear();
+                for (const auto &g : fallbackSummary.foldedGenres) extra.foldedGenres.push_back(fromUtf8(g));
+                extra.mediaTags.clear();
+                for (const auto &m : fallbackSummary.mediaTags) extra.mediaTags.push_back(fromUtf8(m));
+                extra.mbRecordingId = fromUtf8(fallbackSummary.mbRecordingId);
+                extra.mbReleaseGroupId = fromUtf8(fallbackSummary.mbReleaseGroupId);
             }
 
             auto identity = album.identity(source);
@@ -666,11 +668,28 @@ CatalogueCompileResult compileCatalogueProjection(
     }
     browse = {};
 
-    const auto mpd = core.visitMpdTracks([&](const Track &track) {
+    const auto mpd = core.visitMpdTracks([&](const CoreMpdTrack &row) {
         if (isCancelled()) return false;
         const qsizetype observed = static_cast<qsizetype>(buildInput.tracks.size()) + batchRecords.size() + 1;
         if (observed > budgets.maxRecords)
             throw AsyncStoreRejection(searchRecordBudgetError(budgets.maxRecords, observed));
+        Track track;
+        track.path = fromUtf8(row.path);
+        track.parentDir = fromUtf8(row.parentDir);
+        track.filename = fromUtf8(row.filename);
+        track.title = fromUtf8(row.title);
+        track.artistName = fromUtf8(row.artistName);
+        track.albumArtistName = fromUtf8(row.albumArtistName);
+        track.albumTitle = fromUtf8(row.albumTitle);
+        track.trackNumber = row.trackNumber;
+        track.discNumber = row.discNumber;
+        track.durationMs = row.durationMs;
+        track.date = fromUtf8(row.date);
+        track.musicBrainz.artistId = fromUtf8(row.mbArtistId);
+        track.musicBrainz.albumArtistId = fromUtf8(row.mbAlbumArtistId);
+        track.musicBrainz.releaseId = fromUtf8(row.mbReleaseId);
+        track.musicBrainz.recordingId = fromUtf8(row.mbRecordingId);
+        track.musicBrainz.trackId = fromUtf8(row.mbTrackId);
         auto record = Search::recordFromTrack(track);
         record.source = Search::TrackSource::Mpd;
         BatchExtra extra;
@@ -688,7 +707,7 @@ CatalogueCompileResult compileCatalogueProjection(
     if (isCancelled()) return out;
     flushBatch();
 
-    if (writeProjectionFile && !out.stamp.empty() && isPathMmapSafe(destPath)) {
+    if (writeProjectionFile && !out.stamp.empty() && isPathMmapSafe(destPath.toStdString())) {
         if (writeCatalogueProjection(destPath, out.stamp, buildInput, cancelled)) {
             auto mapped = CatalogueSnapshot::open(destPath, out.stamp);
             if (mapped) {

@@ -29,7 +29,10 @@ void require(bool condition, const char *message)
 QJsonObject fields(const FileRatingFields &raw)
 {
     const auto value = [](const auto &list) {
-        return list ? QJsonValue(QJsonArray::fromStringList(*list)) : QJsonValue(QJsonValue::Null);
+        if (!list) return QJsonValue(QJsonValue::Null);
+        QJsonArray arr;
+        for (const auto &item : *list) arr.append(QString::fromStdString(item));
+        return QJsonValue(arr);
     };
     return {{u"rating"_s, value(raw.rating)}, {u"fmps"_s, value(raw.fmps)}};
 }
@@ -156,7 +159,7 @@ int check(int argc, char **argv)
         ? FileRatingEdit(ClearFileRating{}) : FileRatingEdit(SetFileRating{std::stoi(argv[3])});
     const std::string stage(argv[4]);
     if (mode == "stale") {
-        archive.tags[u"TITLE"_s] = {u"Different selected archive"_s};
+        archive.tags["TITLE"] = {"Different selected archive"};
         const auto stale = captureRatingMirrorSource(native, *witness, archive);
         require(!stale && stale.error().code == Code::StaleSource, "Accepted an incomplete precondition");
         write(error(stale.error()));

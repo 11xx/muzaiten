@@ -17,7 +17,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "FingerprintCursorFixture.h"
 #include "player/PlayerCore.h"
 #include "native/EventLoop.h"

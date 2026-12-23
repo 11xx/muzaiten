@@ -24,16 +24,16 @@ class SilentBackend final : public PlaybackBackend {
 public:
     State state() const override { return State::Stopped; }
     bool hasSource() const override { return false; }
-    qint64 position() const override { return 0; }
-    qint64 duration() const override { return 0; }
+    std::int64_t position() const override { return 0; }
+    std::int64_t duration() const override { return 0; }
     void setProfile(const PlaybackProfile &) override {}
-    void prepareNext(const QString &) override {}
-    void play(const QString &) override {}
-    void loadPaused(const QString &) override {}
+    void prepareNext(const std::string &) override {}
+    void play(const std::string &) override {}
+    void loadPaused(const std::string &) override {}
     void pause() override {}
     void resume() override {}
     void stop() override {}
-    void seek(qint64) override {}
+    void seek(std::int64_t) override {}
     void setVolume(double) override {}
 };
 }
@@ -45,7 +45,7 @@ int main(int argc, char **argv)
     QTemporaryDir dir;
     CHECK(dir.isValid());
     AppPaths::Profile profile;
-    profile.data = dir.filePath("data");
+    profile.data = dir.filePath("data").toStdString();
     ObservedPlaylists store(profile);
     Object track{{"kind", "recording"}, {"title", "Song"}, {"playable", "playable"},
                  {"source", Object{{"service", "music"}, {"item", "recording"}, {"key", "subject"}}},

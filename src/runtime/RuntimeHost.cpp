@@ -109,7 +109,7 @@ StartupStorage::Issue catalogueIssue(const muzaiten::domain::CoreError &error,
     if (pair && error.operation != StoreOperation::None) {
         const bool core = error.operation == StoreOperation::OpenCore;
         issue.store = core ? QStringLiteral("Core") : QStringLiteral("History");
-        issue.path = core ? pair->corePath().filePath() : pair->filePath();
+        issue.path = QString::fromStdString(core ? pair->corePath().filePath() : pair->filePath());
         issue.error.prepend(error.operation == StoreOperation::InspectHistory
             ? QStringLiteral("Inspect existing database: ") : QStringLiteral("Open database: "));
     }
@@ -437,7 +437,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
 
     // I9: Track-targeted play_instance fence vs expressly global hardware transport.
     if (!command.globalTransport && !command.expectedPlayInstanceId.isEmpty()) {
-        const QString activePi = player->playInstanceId();
+        const QString activePi = QString::fromStdString(player->playInstanceId());
         const auto activeState = player->playInstanceState();
         const bool activeAddressable = !activePi.isEmpty()
             && activeState != muzaiten::PlayInstanceState::None
@@ -729,7 +729,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         const auto promptReply = output->resolveDsdTakeover(static_cast<quint64>(command.number), command.flag, tier);
         if (promptReply.status != muzaiten::PromptReplyStatus::Accepted) {
             result.status = Async::Status::Failed;
-            result.error = {promptReply.errorCode, promptReply.errorMessage};
+            result.error = {QString::fromStdString(promptReply.errorCode), QString::fromStdString(promptReply.errorMessage)};
         }
         break;
     }
@@ -1075,7 +1075,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
         try {
             generation.checkIsolatedProfile();
         } catch (const StoreGeneration::Refusal &failure) {
-            const StartupStorage::Report report{{{QStringLiteral("catalogue"), failure.path,
+            const StartupStorage::Report report{{{QStringLiteral("catalogue"), QString::fromStdString(failure.path),
                 QString::fromUtf8(failure.what()), true}}, QStringLiteral("initialize")};
             muzaiten::native::postGuarded(*hostLoop, hostAlive, [this, report] { startupFailed(report); });
             return;
@@ -1150,9 +1150,10 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             state->nativeConns.push_back(core.player()->playInstanceChanged.connectScoped(
                 runtimeAlive,
                 [runtimeLoop, runtimeAlive, state](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const QString &) {
-                    if (playInstanceId.isEmpty()) return;
+                    if (playInstanceId.empty()) return;
+                    const QString qId = QString::fromStdString(playInstanceId);
                     if (piState == muzaiten::PlayInstanceState::None) {
-                        state->trackedPlayInstances.remove(playInstanceId);
+                        state->trackedPlayInstances.remove(qId);
                         return;
                     }
                     if (piState == muzaiten::PlayInstanceState::Ended
@@ -1161,17 +1162,17 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         // after playInstanceChanged and erase the entry themselves. Defer
                         // fallback cleanup so terminal transitions that do not emit a milestone
                         // (such as Paused -> Ended) cannot leak tracked entries.
-                        muzaiten::native::postGuarded(*runtimeLoop, runtimeAlive, [state, playInstanceId] {
-                            state->trackedPlayInstances.remove(playInstanceId);
+                        muzaiten::native::postGuarded(*runtimeLoop, runtimeAlive, [state, qId] {
+                            state->trackedPlayInstances.remove(qId);
                         });
                         return;
                     }
                     if (!state->inExecuteCommand) return;
                     if ((piState == muzaiten::PlayInstanceState::Pending
                          || piState == muzaiten::PlayInstanceState::Audible)
-                        && state->activeMintedPlayInstanceId.isEmpty()) {
+                        && state->activeMintedPlayInstanceId.empty()) {
                         state->activeMintedPlayInstanceId = playInstanceId;
-                        state->trackedPlayInstances.insert(playInstanceId, RuntimeHost::State::TrackedPlayInstance{
+                        state->trackedPlayInstances.insert(qId, RuntimeHost::State::TrackedPlayInstance{
                             state->activeRequest,
                             state->activeCommandId,
                             state->activeActorId,
@@ -1184,7 +1185,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             state->nativeConns.push_back(core.player()->playInstanceDurable.connectScoped(
                 runtimeAlive,
                 [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId) {
-                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    auto it = state->trackedPlayInstances.find(QString::fromStdString(playInstanceId));
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted || it->durableEmitted) return;
                     it->durableEmitted = true;
                     CommandMilestone milestone{
@@ -1214,7 +1215,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             state->nativeConns.push_back(core.player()->playInstanceFirstAudible.connectScoped(
                 runtimeAlive,
                 [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId) {
-                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    auto it = state->trackedPlayInstances.find(QString::fromStdString(playInstanceId));
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
                     it->terminalEmitted = true;
                     CommandMilestone milestone{
@@ -1246,7 +1247,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 runtimeAlive,
                 [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId,
                                                        const muzaiten::PlayInstanceId &supersededByPlayInstanceId) {
-                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    auto it = state->trackedPlayInstances.find(QString::fromStdString(playInstanceId));
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
                     it->terminalEmitted = true;
                     CommandMilestone milestone{
@@ -1278,7 +1279,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 runtimeAlive,
                 [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId,
                                                        const QString &errorCode, const QString &errorMessage) {
-                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    auto it = state->trackedPlayInstances.find(QString::fromStdString(playInstanceId));
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
                     it->terminalEmitted = true;
                     CommandMilestone milestone{
@@ -1394,8 +1395,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     });
                 }));
             state->nativeConns.push_back(core.backend()->errorOccurred.connectScoped(
-                runtimeAlive, [receiver, postHost](QString reason) {
-                    postHost([receiver, reason = std::move(reason)] {
+                runtimeAlive, [receiver, postHost](std::string reason) {
+                    postHost([receiver, reason = QString::fromStdString(reason)] {
                         receiver->playerEvent(QStringLiteral("error"), {}, reason, {});
                     });
                 }));
@@ -1412,7 +1413,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             RuntimeEnvironment environment{core.settings()->mirror(), core.database()->settingsMirror(),
                 core.scrobbleSettings().settingsMirror(), std::move(retainedLastFm),
                 generation.library(false), pair ? StoreFile{} : generation.playlists(false), core.legacyHistoryFile(), generation.settings(false),
-                generation.features(false), generation.artwork(false), core.storageWarnings(),
+                QString::fromStdString(generation.features(false)), QString::fromStdString(generation.artwork(false)), core.storageWarnings(),
                 core.ratingSyncService()->isolated(),
                 pair ? std::make_shared<const CorePath>(pair->corePath()) : nullptr, core.m_selectedHistory, core.m_deliveryPath,
                 core.extensionHost()->serviceRouting(), activeGeneration};
@@ -1448,10 +1449,10 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         state->core->restoreQueueSession();
                         if (!state->core->publishExternalControls() && state->core->isHeadlessRuntime()) {
                             const QString err = state->core->ipc()
-                                ? state->core->ipc()->lastError()
+                                ? QString::fromStdString(state->core->ipc()->lastError())
                                 : QStringLiteral("IPC socket unavailable");
                             const StartupStorage::Report report{{{QStringLiteral("ipc"),
-                                IpcSocket::serverPath(AppPaths::stateDir(state->core->stores().profile(), false)),
+                                QString::fromStdString(IpcSocket::serverPath(AppPaths::stateDir(state->core->stores().profile(), false))),
                                 err, true}}, QStringLiteral("initialize")};
                             postHost([receiver, report] {
                                 if (receiver->m_stopping) return;

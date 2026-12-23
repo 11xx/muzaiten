@@ -129,7 +129,7 @@ int runFingerprint(QStringList arguments, bool json)
         return printError(QStringLiteral("Select an isolated Core library to fingerprint files"), json);
     }
     if (featuresPath.isEmpty()) {
-        featuresPath = generation.features(false);
+        featuresPath = QString::fromStdString(generation.features(false));
     }
 
     std::vector<CoreStore::LocalChromaprintCandidate> candidates;
@@ -698,9 +698,9 @@ std::vector<ExtensionConversionManifest> discoverConversionManifests(
             }
         }
     } else {
-        const QString &root = profile.root;
+        const QString root = QString::fromStdString(profile.root);
         dirs.append(root.isEmpty()
-            ? QString::fromStdString((std::filesystem::path(AppPaths::dataDir(profile, false).toStdString()) / "extensions").string())
+            ? QString::fromStdString((std::filesystem::path(AppPaths::dataDir(profile, false)) / "extensions").string())
             : QString::fromStdString((std::filesystem::path(root.toStdString()) / "data/extensions").string()));
         if (root.isEmpty()) {
             const QString system = qEnvironmentVariable("XDG_DATA_DIRS", QStringLiteral("/usr/local/share:/usr/share"));
@@ -737,11 +737,10 @@ std::vector<ExtensionConversionManifest> discoverConversionManifests(
 bool detectLiveInstanceReadOnly(const AppPaths::Profile &profile, const CorePath &corePath)
 {
     if (CoreStore::isGenerationLocked(corePath)) return true;
-    const QString stateDir = AppPaths::stateDir(profile, false);
-    if (stateDir.isEmpty()) return false;
-    const QString sockPath = IpcSocket::serverPath(stateDir);
+    const std::string stateDir = AppPaths::stateDir(profile, false);
+    if (stateDir.empty()) return false;
+    const std::string encoded = IpcSocket::serverPath(stateDir);
     std::error_code ec;
-    const std::string encoded = sockPath.toStdString();
     if (encoded.empty() || !std::filesystem::exists(std::filesystem::path(encoded), ec)) return false;
     muzaiten::native::UnixClientSocket probe;
     if (probe.connect(encoded, 50)) {

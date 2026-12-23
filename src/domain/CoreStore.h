@@ -2,6 +2,7 @@
 
 #include "app/AppPaths.h"
 #include "core/FileRatingObservation.h"
+#include "domain/CatalogueObservationInterface.h"
 #include "domain/CoreViews.h"
 #include "domain/GenreSettings.h"
 #include "domain/IdentityConversion.h"
@@ -12,6 +13,7 @@
 #include "mpd/MpdCatalogue.h"
 
 #include <atomic>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -21,16 +23,43 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
-struct Album;
-struct Artist;
-struct Track;
-
-namespace ExtensionCatalogue { struct ObservationIdentity; }
-
 namespace muzaiten::domain {
+
+struct CoreMpdArtist {
+    std::string name;
+    int albumCount = 0;
+};
+
+struct CoreMpdAlbum {
+    std::string title;
+    std::string albumArtistName;
+    std::string date;
+    std::string representativeDir;
+    int trackCount = 0;
+};
+
+struct CoreMpdTrack {
+    std::string path;
+    std::string parentDir;
+    std::string filename;
+    std::string title;
+    std::string artistName;
+    std::string albumArtistName;
+    std::string albumTitle;
+    int trackNumber = 0;
+    int discNumber = 0;
+    std::int64_t durationMs = 0;
+    std::string date;
+    std::string mbArtistId;
+    std::string mbAlbumArtistId;
+    std::string mbReleaseId;
+    std::string mbRecordingId;
+    std::string mbTrackId;
+};
 
 namespace binding { class LocalBindingRestore; struct RecordingBucket; struct RecordingPreview; }
 namespace detail { class GenerationLease; class LocalSnapshot; class Transaction; struct PairProtocol; }
@@ -90,11 +119,11 @@ class CorePath {
 public:
     const GenerationId &generationId() const { return generation; }
     const AppPaths::Profile &profilePaths() const { return profile; }
-    QString filePath() const;
+    std::string filePath() const;
 
     // An explicit path, when supplied, must name the selected Core file exactly.
     static CoreResult<CorePath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
-        const QString &explicitFile = {});
+        std::string_view explicitFile = {});
 
 private:
     friend class CoreStore;
@@ -552,7 +581,7 @@ public:
         std::string recordingId;
     };
     CoreResult<bool> hasOwnOriginTrust(std::string_view origin) const;
-    CoreResult<std::optional<std::string>> observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const;
+    CoreResult<std::optional<std::string>> observationIdentity(const ObservationIdentity &key) const;
     CoreResult<std::optional<PublicListingPairMatch>> publicListingPair(std::string_view service,
         std::string_view key, const CoreViewOptions &options = {}) const;
     CoreResult<std::optional<std::string>> recordingForHeldListing(std::string_view listing,
@@ -572,12 +601,13 @@ public:
     CoreResult<LocalCatalogueRevision> localCatalogueRevision() const;
     CoreResult<GenreSettings> genreSettings() const;
 
-    CoreResult<qint64> mpdSourceId() const;
-    CoreResult<QString> mpdCatalogueRevision() const;
-    CoreResult<QVector<Artist>> mpdAlbumArtists() const;
-    CoreResult<QVector<Album>> mpdAlbumsForArtist(const QString &artist) const;
-    CoreResult<QVector<Track>> mpdTracksForArtist(const QString &artist, const QStringList &albums) const;
-    CoreResult<void> visitMpdTracks(const std::function<bool(const Track &)> &visit) const;
+    CoreResult<std::int64_t> mpdSourceId() const;
+    CoreResult<std::string> mpdCatalogueRevision() const;
+    CoreResult<std::vector<CoreMpdArtist>> mpdAlbumArtists() const;
+    CoreResult<std::vector<CoreMpdAlbum>> mpdAlbumsForArtist(std::string_view artist) const;
+    CoreResult<std::vector<CoreMpdTrack>> mpdTracksForArtist(std::string_view artist,
+        const std::vector<std::string> &albums) const;
+    CoreResult<void> visitMpdTracks(const std::function<bool(const CoreMpdTrack &)> &visit) const;
 
     CoreResult<std::optional<CoreQueueDocument>> currentQueue() const;
     CoreResult<std::optional<std::vector<CorePlaylistOccurrence>>> currentQueuePage(
@@ -769,9 +799,9 @@ private:
         const std::function<bool()> &cancelled = {}, unsigned maxReadVmSteps = 0);
     CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled,
         bool &invalidated, CoreCommandOutcome *unpublishedEnqueue = nullptr);
-    CoreResult<QString> editGenreSettings(const GenreSettingsEdit &edit, const std::function<bool()> &cancelled);
+    CoreResult<std::string> editGenreSettings(const GenreSettingsEdit &edit, const std::function<bool()> &cancelled);
     CoreResult<bool> applyMpdImport(const MpdCatalogue::Step &step, const std::function<bool()> &cancelled);
-    CoreResult<void> recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest);
+    CoreResult<void> recordRatingJournal(const RatingMirrorClaim &claim, std::string_view manifest);
     CoreResult<bool> hasUnbackfilledFileSummaries() const;
     CoreResult<std::size_t> backfillFileSummaries(unsigned limit, const std::function<bool()> &cancelled = {});
     CoreResult<void> fenceRatingPublication(const RatingMirrorClaim &claim, const std::function<void()> &publish);

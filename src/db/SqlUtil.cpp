@@ -1,7 +1,6 @@
 #include "db/SqlUtil.h"
 #include "db/WalCheckpointer.h"
 
-#include <QStringList>
 #include "native/Crypto.h"
 
 #include <utility>
@@ -10,17 +9,17 @@ namespace SqlUtil {
 
 namespace {
 
-void recordError(std::string_view message, QString *error)
+void recordError(std::string_view message, std::string *error)
 {
     muzaiten::native::SqliteErrorCapture::record(message);
     if (error != nullptr) {
-        *error = fromUtf8(message);
+        error->assign(message.data(), message.size());
     }
 }
 
 } // namespace
 
-bool exec(muzaiten::native::SqliteDb &db, std::string_view sql, QString *error)
+bool exec(muzaiten::native::SqliteDb &db, std::string_view sql, std::string *error)
 {
     auto res = db.exec(sql);
     if (!res) {
@@ -30,14 +29,9 @@ bool exec(muzaiten::native::SqliteDb &db, std::string_view sql, QString *error)
     return true;
 }
 
-bool exec(muzaiten::native::SqliteDb &db, const QString &sql, QString *error)
-{
-    return exec(db, toUtf8(sql), error);
-}
-
 std::optional<muzaiten::native::SqliteStmt> prepare(const muzaiten::native::SqliteDb &db,
                                                     std::string_view sql,
-                                                    QString *error)
+                                                    std::string *error)
 {
     auto res = db.prepare(sql);
     if (!res) {
@@ -47,14 +41,7 @@ std::optional<muzaiten::native::SqliteStmt> prepare(const muzaiten::native::Sqli
     return std::move(*res);
 }
 
-std::optional<muzaiten::native::SqliteStmt> prepare(const muzaiten::native::SqliteDb &db,
-                                                    const QString &sql,
-                                                    QString *error)
-{
-    return prepare(db, toUtf8(sql), error);
-}
-
-bool step(muzaiten::native::SqliteStmt &stmt, QString *error)
+bool step(muzaiten::native::SqliteStmt &stmt, std::string *error)
 {
     auto res = stmt.step();
     if (!res) {
@@ -64,7 +51,7 @@ bool step(muzaiten::native::SqliteStmt &stmt, QString *error)
     return *res;
 }
 
-bool stepChecked(muzaiten::native::SqliteStmt &stmt, bool *hadError, QString *error)
+bool stepChecked(muzaiten::native::SqliteStmt &stmt, bool *hadError, std::string *error)
 {
     auto res = stmt.step();
     if (!res) {
@@ -75,7 +62,7 @@ bool stepChecked(muzaiten::native::SqliteStmt &stmt, bool *hadError, QString *er
     return *res;
 }
 
-bool execStmt(muzaiten::native::SqliteStmt &stmt, QString *error)
+bool execStmt(muzaiten::native::SqliteStmt &stmt, std::string *error)
 {
     auto res = stmt.exec();
     if (!res) {
@@ -85,7 +72,7 @@ bool execStmt(muzaiten::native::SqliteStmt &stmt, QString *error)
     return true;
 }
 
-Savepoint::Savepoint(muzaiten::native::SqliteDb &database, QString *error, Lock lock)
+Savepoint::Savepoint(muzaiten::native::SqliteDb &database, std::string *error, Lock lock)
     : m_database(database)
     , m_name("sp_" + muzaiten::native::randomHex(16))
     , m_error(error)
@@ -149,10 +136,10 @@ bool Savepoint::rollback()
     return true;
 }
 
-bool validateSchemaVersion(muzaiten::native::SqliteDb &database, const QString &table,
-                           const QString &key, int supported, QString *error)
+bool validateSchemaVersion(muzaiten::native::SqliteDb &database, std::string_view table,
+                           std::string_view key, int supported, std::string *error)
 {
-    auto res = database.validateSchemaVersion(toUtf8(table), toUtf8(key), supported);
+    auto res = database.validateSchemaVersion(table, key, supported);
     if (!res) {
         recordError(res.error(), error);
         return false;
@@ -160,7 +147,7 @@ bool validateSchemaVersion(muzaiten::native::SqliteDb &database, const QString &
     return true;
 }
 
-bool writeWalFrame(muzaiten::native::SqliteDb &database, QString *error)
+bool writeWalFrame(muzaiten::native::SqliteDb &database, std::string *error)
 {
     auto res = database.writeWalFrame();
     if (!res) {
@@ -170,14 +157,14 @@ bool writeWalFrame(muzaiten::native::SqliteDb &database, QString *error)
     return true;
 }
 
-bool disableAutoCheckpoint(muzaiten::native::SqliteDb &database, QString *error)
+bool disableAutoCheckpoint(muzaiten::native::SqliteDb &database, std::string *error)
 {
     if (!exec(database, "PRAGMA wal_autocheckpoint=0;", error)) {
         return false;
     }
     if (!database.setWalHook([](std::string_view file, int nFrame) {
             if (nFrame < WalCheckpointer::kForcedCheckpointFrames) return;
-            WalCheckpointer::notifyWalCommit(fromUtf8(file), nFrame);
+            WalCheckpointer::notifyWalCommit(file, nFrame);
         })) {
         recordError("SQLite connection handle is null", error);
         return false;
@@ -185,23 +172,28 @@ bool disableAutoCheckpoint(muzaiten::native::SqliteDb &database, QString *error)
     return true;
 }
 
-QString likeEscaped(QString value)
+std::string likeEscaped(std::string_view value)
 {
-    value.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-    value.replace(QLatin1Char('%'), QStringLiteral("\\%"));
-    value.replace(QLatin1Char('_'), QStringLiteral("\\_"));
-    return value;
+    std::string out;
+    out.reserve(value.size());
+    for (char ch : value) {
+        if (ch == '\\' || ch == '%' || ch == '_') {
+            out.push_back('\\');
+        }
+        out.push_back(ch);
+    }
+    return out;
 }
 
-bool tableHasColumn(const muzaiten::native::SqliteDb &database, const QString &table, const QString &column)
+bool tableHasColumn(const muzaiten::native::SqliteDb &database, std::string_view table, std::string_view column)
 {
-    return database.tableHasColumn(toUtf8(table), toUtf8(column));
+    return database.tableHasColumn(table, column);
 }
 
-bool ensureColumn(muzaiten::native::SqliteDb &database, const QString &table, const QString &column,
-                  const QString &definition, QString *error)
+bool ensureColumn(muzaiten::native::SqliteDb &database, std::string_view table, std::string_view column,
+                  std::string_view definition, std::string *error)
 {
-    auto res = database.ensureColumn(toUtf8(table), toUtf8(column), toUtf8(definition));
+    auto res = database.ensureColumn(table, column, definition);
     if (!res) {
         recordError(res.error(), error);
         return false;
@@ -209,14 +201,16 @@ bool ensureColumn(muzaiten::native::SqliteDb &database, const QString &table, co
     return true;
 }
 
-QString sqlPlaceholders(qsizetype count)
+std::string sqlPlaceholders(std::size_t count)
 {
-    QStringList marks;
-    marks.reserve(count);
-    for (qsizetype i = 0; i < count; ++i) {
-        marks << QStringLiteral("?");
+    if (count == 0) return {};
+    std::string out;
+    out.reserve(count * 3 - 2);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i > 0) out.append(", ");
+        out.push_back('?');
     }
-    return marks.join(QStringLiteral(", "));
+    return out;
 }
 
 } // namespace SqlUtil

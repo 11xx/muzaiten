@@ -1,5 +1,5 @@
 #include "db/SettingsMirror.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "native/EventLoop.h"
 #include "native/SqliteDb.h"
 

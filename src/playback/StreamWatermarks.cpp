@@ -1,8 +1,12 @@
 #include "playback/StreamWatermarks.h"
 
+#include "native/Utf8.h"
+
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <cstdint>
+#include <string>
+#include <string_view>
 
 namespace {
 
@@ -15,12 +19,12 @@ double clampBytesPerSec(double value)
     return std::clamp(value, kMinValidBytesPerSec, kMaxValidBytesPerSec);
 }
 
-quint32 readLe32(const char *p)
+std::uint32_t readLe32(const char *p)
 {
-    return static_cast<quint32>(static_cast<unsigned char>(p[0]))
-        | (static_cast<quint32>(static_cast<unsigned char>(p[1])) << 8)
-        | (static_cast<quint32>(static_cast<unsigned char>(p[2])) << 16)
-        | (static_cast<quint32>(static_cast<unsigned char>(p[3])) << 24);
+    return static_cast<std::uint32_t>(static_cast<unsigned char>(p[0]))
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(p[1])) << 8)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(p[2])) << 16)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(p[3])) << 24);
 }
 
 } // namespace
@@ -35,17 +39,17 @@ StreamWatermarks::StreamWatermarks(Config config)
     , m_targetLowSec(config.baseLowSec)
     , m_targetHighSec(config.baseHighSec)
 {
-    m_config.capacityBytes = std::max<qint64>(16 * 1024, m_config.capacityBytes);
+    m_config.capacityBytes = std::max<std::int64_t>(16 * 1024, m_config.capacityBytes);
     recomputeTargets();
 }
 
-void StreamWatermarks::setCapacityBytes(qint64 capacityBytes)
+void StreamWatermarks::setCapacityBytes(std::int64_t capacityBytes)
 {
-    m_config.capacityBytes = std::max<qint64>(16 * 1024, capacityBytes);
+    m_config.capacityBytes = std::max<std::int64_t>(16 * 1024, capacityBytes);
 }
 
 void StreamWatermarks::setHandleHint(int bitrateKbps, int sampleRateHz, int bitDepth, int channels,
-                                     const QString &codec, qint64 contentLength, qint64 durationMs)
+                                     std::string_view codec, std::int64_t contentLength, std::int64_t durationMs)
 {
     if (bitrateKbps > 0) {
         m_hintBytesPerSec = clampBytesPerSec(static_cast<double>(bitrateKbps) * 1000.0 / 8.0);
@@ -59,38 +63,37 @@ void StreamWatermarks::setHandleHint(int bitrateKbps, int sampleRateHz, int bitD
     if (sampleRateHz > 0 && channels > 0 && bitDepth > 0) {
         const double pcmBps = static_cast<double>(sampleRateHz) * static_cast<double>(channels)
             * (static_cast<double>(bitDepth) / 8.0);
-        const QString lower = codec.toLower();
-        if (lower == QLatin1String("pcm") || lower == QLatin1String("wav") || lower == QLatin1String("aiff")) {
+        const std::string lower = muzaiten::native::toLowerAscii(codec);
+        if (lower == "pcm" || lower == "wav" || lower == "aiff") {
             m_hintBytesPerSec = clampBytesPerSec(pcmBps);
-        } else if (lower == QLatin1String("flac") || lower == QLatin1String("alac")
-                   || lower == QLatin1String("ape") || lower == QLatin1String("wv")
-                   || lower == QLatin1String("wavpack")) {
+        } else if (lower == "flac" || lower == "alac"
+                   || lower == "ape" || lower == "wv"
+                   || lower == "wavpack") {
             m_hintBytesPerSec = clampBytesPerSec(pcmBps * 0.60);
         }
     }
 }
 
-void StreamWatermarks::observeWavHeader(const QByteArray &opening)
+void StreamWatermarks::observeWavHeader(std::string_view opening)
 {
     if (opening.size() < 44) return;
-    const QByteArrayView view(opening);
-    if (!view.startsWith("RIFF") || view.sliced(8, 4) != QByteArrayView("WAVE")) {
+    if (!opening.starts_with("RIFF") || opening.substr(8, 4) != "WAVE") {
         return;
     }
-    qsizetype pos = 12;
-    while (pos + 8 <= view.size()) {
-        const quint32 chunkSize = readLe32(view.data() + pos + 4);
-        if (view.sliced(pos, 4) == QByteArrayView("fmt ") && chunkSize >= 16
-            && pos + 8 + 16 <= view.size()) {
-            const quint32 byteRate = readLe32(view.data() + pos + 8 + 8);
-            if (byteRate >= static_cast<quint32>(kMinValidBytesPerSec)
-                && byteRate <= static_cast<quint32>(kMaxValidBytesPerSec)) {
+    std::size_t pos = 12;
+    while (pos + 8 <= opening.size()) {
+        const std::uint32_t chunkSize = readLe32(opening.data() + pos + 4);
+        if (opening.substr(pos, 4) == "fmt " && chunkSize >= 16
+            && pos + 8 + 16 <= opening.size()) {
+            const std::uint32_t byteRate = readLe32(opening.data() + pos + 8 + 8);
+            if (byteRate >= static_cast<std::uint32_t>(kMinValidBytesPerSec)
+                && byteRate <= static_cast<std::uint32_t>(kMaxValidBytesPerSec)) {
                 observeContainerBitrate(static_cast<double>(byteRate));
             }
             return;
         }
-        const qsizetype advance = 8 + static_cast<qsizetype>(chunkSize) + (chunkSize & 1u);
-        if (advance <= 8 || pos + advance > view.size()) return;
+        const std::size_t advance = 8 + static_cast<std::size_t>(chunkSize) + (chunkSize & 1u);
+        if (advance <= 8 || pos + advance > opening.size()) return;
         pos += advance;
     }
 }
@@ -101,13 +104,13 @@ void StreamWatermarks::observeContainerBitrate(double bytesPerSec)
     m_containerBytesPerSec = clampBytesPerSec(bytesPerSec);
 }
 
-void StreamWatermarks::observeDurationAndLength(qint64 contentLength, qint64 durationMs)
+void StreamWatermarks::observeDurationAndLength(std::int64_t contentLength, std::int64_t durationMs)
 {
     if (contentLength <= 0 || durationMs <= 0) return;
     observeContainerBitrate(static_cast<double>(contentLength) * 1000.0 / static_cast<double>(durationMs));
 }
 
-void StreamWatermarks::observeDecoderProgress(qint64 consumedBytes, qint64 positionMs)
+void StreamWatermarks::observeDecoderProgress(std::int64_t consumedBytes, std::int64_t positionMs)
 {
     if (consumedBytes < 0 || positionMs < 0) return;
     if (m_lastDecoderPosMs < 0 || positionMs < m_lastDecoderPosMs || consumedBytes < m_lastDecoderBytes) {
@@ -115,8 +118,8 @@ void StreamWatermarks::observeDecoderProgress(qint64 consumedBytes, qint64 posit
         m_lastDecoderPosMs = positionMs;
         return;
     }
-    const qint64 deltaPosMs = positionMs - m_lastDecoderPosMs;
-    const qint64 deltaBytes = consumedBytes - m_lastDecoderBytes;
+    const std::int64_t deltaPosMs = positionMs - m_lastDecoderPosMs;
+    const std::int64_t deltaBytes = consumedBytes - m_lastDecoderBytes;
     if (deltaPosMs < 400 || deltaBytes <= 0) return;
 
     const double sample = clampBytesPerSec(static_cast<double>(deltaBytes) * 1000.0
@@ -130,12 +133,12 @@ void StreamWatermarks::observeDecoderProgress(qint64 consumedBytes, qint64 posit
     m_lastDecoderPosMs = positionMs;
 }
 
-void StreamWatermarks::noteReadResumed(qint64 nowMs)
+void StreamWatermarks::noteReadResumed(std::int64_t nowMs)
 {
     m_lastChunkMs = nowMs;
 }
 
-void StreamWatermarks::noteNetworkChunk(qint64 bytes, qint64 nowMs)
+void StreamWatermarks::noteNetworkChunk(std::int64_t bytes, std::int64_t nowMs)
 {
     if (bytes <= 0) return;
     if (m_lastChunkMs >= 0 && nowMs >= m_lastChunkMs) {
@@ -171,7 +174,7 @@ void StreamWatermarks::noteNetworkChunk(qint64 bytes, qint64 nowMs)
     m_lastChunkMs = nowMs;
 }
 
-void StreamWatermarks::noteUnderrun(qint64 nowMs)
+void StreamWatermarks::noteUnderrun(std::int64_t nowMs)
 {
     m_stallBoostSec = std::min(6.0, m_stallBoostSec + 2.0);
     m_lastChunkMs = nowMs;
@@ -186,7 +189,7 @@ double StreamWatermarks::bytesPerSecond() const
     return kFallbackBytesPerSec;
 }
 
-double StreamWatermarks::bufferedSeconds(qint64 bufferedAheadBytes) const
+double StreamWatermarks::bufferedSeconds(std::int64_t bufferedAheadBytes) const
 {
     if (bufferedAheadBytes <= 0) return 0.0;
     return static_cast<double>(bufferedAheadBytes) / bytesPerSecond();
@@ -210,19 +213,19 @@ double StreamWatermarks::lowWatermarkSec() const
     return std::min(m_targetLowSec, high * 0.60);
 }
 
-bool StreamWatermarks::shouldPauseReading(qint64 bufferedAheadBytes) const
+bool StreamWatermarks::shouldPauseReading(std::int64_t bufferedAheadBytes) const
 {
     if (bufferedAheadBytes >= m_config.capacityBytes) return true;
     return bufferedSeconds(bufferedAheadBytes) >= highWatermarkSec();
 }
 
-bool StreamWatermarks::shouldResumeReading(qint64 bufferedAheadBytes) const
+bool StreamWatermarks::shouldResumeReading(std::int64_t bufferedAheadBytes) const
 {
     if (bufferedAheadBytes >= m_config.capacityBytes) return false;
     return bufferedSeconds(bufferedAheadBytes) <= lowWatermarkSec();
 }
 
-bool StreamWatermarks::crossedLowWatermark(qint64 bufferedAheadBytes, bool eof) const
+bool StreamWatermarks::crossedLowWatermark(std::int64_t bufferedAheadBytes, bool eof) const
 {
     return eof || bufferedSeconds(bufferedAheadBytes) >= lowWatermarkSec();
 }

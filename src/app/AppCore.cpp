@@ -166,7 +166,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     try {
         m_profileLease = std::make_unique<LegacySource::ProfileLease>(m_stores, true);
     } catch (const StoreGeneration::Refusal &failure) {
-        StartupStorage::fail(QStringLiteral("profile"), failure.path, QString::fromUtf8(failure.what()));
+        StartupStorage::fail(QStringLiteral("profile"), QString::fromStdString(failure.path), QString::fromUtf8(failure.what()));
     }
     StartupTiming::mark("profile_lease_ready");
     std::unique_ptr<FeatureStore> inspectedFeatures;
@@ -204,7 +204,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         StartupStorage::fail(QStringLiteral("playlists"), playlistDatabasePath(), m_playlistDb->lastError());
     }
 
-    const QString statePath = m_stores.settings(false).path();
+    const QString statePath = QString::fromStdString(m_stores.settings(false).path());
     m_state = std::make_unique<SettingsStore>(statePath);
     if (!m_state->isOpen()) StartupStorage::fail(QStringLiteral("state"), statePath, m_state->lastError());
     StartupTiming::mark("settings_open");
@@ -265,27 +265,30 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     // resolver lives as long as playback does, window or not.
     if (backend == nullptr) {
         m_directDevices = new DirectDeviceResolver();
-        m_playback->setDirectDeviceCheck([this](const QString &stableId, const QString &savedDevice) {
+        m_playback->setDirectDeviceCheck([this](const std::string &stableId, const std::string &savedDevice) {
             const AudioDeviceControl::DirectTarget target = m_directDevices->resolve(stableId, savedDevice);
             PlaybackBackend::DirectDevice device;
             device.available = target.status != AudioDeviceControl::DirectTarget::Status::Unavailable
-                && !target.hwPath.isEmpty();
+                && !target.hwPath.empty();
             device.hwPath = target.hwPath;
             device.label = target.status == AudioDeviceControl::DirectTarget::Status::Resolved
-                ? target.description : QString();
+                ? target.description : std::string();
             return device;
         });
         m_nativeConns.push_back(m_directDevices->cardsChanged.connectScoped(
             m_playback->aliveToken(), [this] { if (m_playback) m_playback->retryDirectDevice(); }));
     }
     m_nativeConns.push_back(m_playback->sharedEndpointChosenExternally.connectScoped(
-        m_alive.token(), [this](const QString &name, const QString &label) { saveAdoptedSharedEndpoint(name, label); }));
+        m_alive.token(), [this](const std::string &name, const std::string &label) {
+            saveAdoptedSharedEndpoint(QString::fromStdString(name), QString::fromStdString(label));
+        }));
     // Apply the saved output before anything can start playback (IPC, MPRIS,
     // a tray start): the window may not exist yet, or ever. The window loads
     // the same profile and finds nothing to change.
     {
-        PlaybackProfile profile = playbackProfileFromJson(m_database->setting(QStringLiteral("playback.profile")));
-        if (m_directDevices != nullptr && profile.mode == QStringLiteral("bit-perfect") && !profile.deviceId.isEmpty()) {
+        PlaybackProfile profile = playbackProfileFromJson(
+            m_database->setting(QStringLiteral("playback.profile")).toStdString());
+        if (m_directDevices != nullptr && profile.mode == "bit-perfect" && !profile.deviceId.empty()) {
             const AudioDeviceControl::DirectTarget target = m_directDevices->resolve(profile.deviceId, profile.device);
             if (target.status == AudioDeviceControl::DirectTarget::Status::Resolved) {
                 profile.device = target.hwPath;
@@ -312,16 +315,17 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     m_player->setPlaybackStartPlanner([this](const Track &track) {
         return m_output->playbackStartPlan(track);
     });
-    m_player->setPathResolver([this, coreMode = bool(scanner)](const Track &track) {
+    m_player->setPathResolver([this, coreMode = bool(scanner)](const Track &track) -> QString {
         if (coreMode) {
             return m_queueSession->corePlaybackPath(track);
         }
         if (track.path.isEmpty() || (track.localFile && track.sampleRateHz <= 0 && track.channels <= 0)) {
             return QString();
         }
-        const PathResolver resolver(track.localFile ? QVector<LinkRoot>{} : m_database->linkRoots());
-        const PathResolution resolution = resolver.resolveLocalPath(track.path, PathUse::Read);
-        return resolution.preferredPath;
+        const QVector<LinkRoot> qtRoots = track.localFile ? QVector<LinkRoot>{} : m_database->linkRoots();
+        const PathResolver resolver(std::vector<LinkRoot>(qtRoots.begin(), qtRoots.end()));
+        const PathResolution resolution = resolver.resolveLocalPath(track.path.toStdString(), PathUse::Read);
+        return QString::fromStdString(resolution.preferredPath);
     });
     if (scanner) {
         m_player->setTrackGuard(admittedCoreTrack);
@@ -442,9 +446,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     m_nativeConns.push_back(m_analysisService->statusChanged.connectScoped(m_alive.token(), [this](const AnalysisStatus &status) {
         m_analysisRunning = status.running;
     }));
-    auto extensionPaths = ExtensionHost::defaultPaths(m_stores.profile().root.isEmpty() ? m_stores.profile() : m_stores.runtimeProfile());
-    const auto releaseData = AppPaths::dataDir(m_stores.profile(), false);
-    if (!releaseData.isEmpty()) extensionPaths.managedRoot = joinPath(releaseData, QStringLiteral("managed-extensions"));
+    auto extensionPaths = ExtensionHost::defaultPaths(m_stores.profile().root.empty() ? m_stores.profile() : m_stores.runtimeProfile());
+    const std::string releaseData = AppPaths::dataDir(m_stores.profile(), false);
+    if (!releaseData.empty()) extensionPaths.managedRoot = joinPath(QString::fromStdString(releaseData), QStringLiteral("managed-extensions"));
     m_extensions = new ExtensionHost(std::move(extensionPaths), *m_state, ExtensionHost::Timing{},
                                      nullptr, ExtensionHost::ApprovalStart::AfterRecovery);
     StartupTiming::mark("extension_host_constructed");
@@ -506,8 +510,12 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     m_player->setMediaResolver(&m_extensions->resolver());
     m_extensions->bindPlaybackArtwork(*m_player);
     m_nativeConns.push_back(m_playback->playbackFingerprintReady.connectScoped(
-        m_alive.token(), [this](const QString &mediaUri, quint32 alg, quint64 durMs, const QByteArray &raw) {
-            admitPlaybackFingerprintEvidence(mediaUri, alg, durMs, raw);
+        m_alive.token(), [this](const std::string &mediaUri, std::uint32_t alg, std::uint64_t durMs, const std::string &raw) {
+            admitPlaybackFingerprintEvidence(
+                QString::fromStdString(mediaUri),
+                alg,
+                durMs,
+                QByteArray(raw.data(), static_cast<qsizetype>(raw.size())));
         }));
     m_extensions->setQueueBridge({
         .currentQueue = [this]() { return m_player ? m_player->queue() : QVector<Track>{}; },
@@ -874,8 +882,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     }
     updateMprisCapabilities();
     if (!selected && !publishExternalControls() && isHeadlessRuntime()) {
-        StartupStorage::fail(QStringLiteral("ipc"), IpcSocket::serverPath(m_ipcStateDir),
-                             m_ipc ? m_ipc->lastError() : QStringLiteral("IPC socket unavailable"));
+        StartupStorage::fail(QStringLiteral("ipc"),
+                             QString::fromStdString(IpcSocket::serverPath(m_ipcStateDir.toStdString())),
+                             m_ipc ? QString::fromStdString(m_ipc->lastError()) : QStringLiteral("IPC socket unavailable"));
     }
 
     // Eagerly resume an interrupted ListenBrainz backfill, but not immediately:
@@ -1435,40 +1444,45 @@ void AppCore::initializeScrobbleDelivery()
         ? QString::fromStdString(m_selectedHistory->corePath().generationId().text()) : QString();
     try {
         if (const auto bridge = m_stores.legacyContinuityProfile()) {
-            const auto lockPath = joinPath(bridge->state, QStringLiteral(".legacy-delivery.lock"));
-            StorePaths::privateFile(StorePaths::absolute(lockPath));
+            const QString bridgeState = QString::fromStdString(bridge->state);
+            const QString bridgeData = QString::fromStdString(bridge->data);
+            const QString bridgeCache = QString::fromStdString(bridge->cache);
+            const auto lockPath = joinPath(bridgeState, QStringLiteral(".legacy-delivery.lock"));
+            StorePaths::privateFile(StorePaths::absolute(lockPath.toStdString()));
             m_bridgeDeliveryLease = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(lockPath.toStdString()));
             m_bridgeDeliveryLease->setStaleLockTimeMs(0);
             if (!m_bridgeDeliveryLease->tryLock())
                 StartupStorage::fail(QStringLiteral("scrobble delivery"), lockPath,
                     QStringLiteral("Another runtime owns the installation's legacy delivery ledger"));
-            const auto file = m_stores.inputFile(joinPath(bridge->state, QStringLiteral("scrobble-delivery.sqlite")));
+            const auto file = m_stores.inputFile(joinPath(bridgeState, QStringLiteral("scrobble-delivery.sqlite")).toStdString());
+            const QString filePath = QString::fromStdString(file.path());
             const ScrobbleDeliveryStore ledger({file, ScrobbleDeliveryStore::legacyGeneration});
             if (!ledger.isOpen())
-                StartupStorage::fail(QStringLiteral("scrobble delivery"), file.path(), ledger.lastError());
+                StartupStorage::fail(QStringLiteral("scrobble delivery"), filePath, ledger.lastError());
             const auto original = ledger.metaValue(QStringLiteral("source"));
             if (original.isEmpty())
-                StartupStorage::fail(QStringLiteral("scrobble delivery"), file.path(),
+                StartupStorage::fail(QStringLiteral("scrobble delivery"), filePath,
                     QStringLiteral("The delivery ledger has no verified legacy source"));
-            if (!m_stores.matchesLegacySourceIdentity(original))
-                StartupStorage::fail(QStringLiteral("scrobble delivery"), file.path(),
+            if (!m_stores.matchesLegacySourceIdentity(original.toStdString()))
+                StartupStorage::fail(QStringLiteral("scrobble delivery"), filePath,
                     QStringLiteral("The legacy installation does not own this delivery ledger"));
             m_deliveryPath = {file, generation, true};
             const auto &home = m_stores.profile();
             if (m_selectedHistory) {
-                const auto source = joinPath(home.data, QStringLiteral("library.sqlite"));
-                const auto settingsCache = joinPath(bridge->state, QStringLiteral(".legacy-scrobble-settings.cache"));
-                m_retainedScrobbles = LegacySource::readOriginalScrobbleSettings(source, bridge->cache, settingsCache);
+                const auto source = joinPath(QString::fromStdString(home.data), QStringLiteral("library.sqlite"));
+                const auto settingsCache = joinPath(bridgeState, QStringLiteral(".legacy-scrobble-settings.cache"));
+                m_retainedScrobbles = LegacySource::readOriginalScrobbleSettings(source, bridgeCache, settingsCache);
                 // On ordinary adopted profiles, ExtensionHost runs on home and owns the
                 // shared ExtensionSecrets instance; only isolated roots need a separate one.
-                if (!home.root.isEmpty()) {
-                    const auto state = AppPaths::stateDir(home, false);
-                    const auto data = joinPath(AppPaths::dataDir(home, false), QStringLiteral("extensions-data"));
+                if (!home.root.empty()) {
+                    const QString state = QString::fromStdString(AppPaths::stateDir(home, false));
+                    const QString data = joinPath(QString::fromStdString(AppPaths::dataDir(home, false)), QStringLiteral("extensions-data"));
                     m_bridgeSecrets = std::make_unique<ExtensionSecrets>(
-                        QStringList{home.root, home.config, state, data}, state, ExtensionSecretBackend::Keyring);
+                        QStringList{QString::fromStdString(home.root), QString::fromStdString(home.config), state, data},
+                        state, ExtensionSecretBackend::Keyring);
                 }
             } else {
-                m_scrobbleSettingsPath = joinPath(bridge->data, QStringLiteral("library.sqlite"));
+                m_scrobbleSettingsPath = joinPath(bridgeData, QStringLiteral("library.sqlite"));
                 m_operationalScrobbles = std::make_unique<Database>(
                     QStringLiteral("shared-scrobble-routes-%1").arg(QString::fromStdString(muzaiten::native::randomHex(16))));
                 if (!m_operationalScrobbles->open(m_scrobbleSettingsPath))
@@ -1477,13 +1491,13 @@ void AppCore::initializeScrobbleDelivery()
             }
         }
     } catch (const StoreGeneration::Refusal &failure) {
-        StartupStorage::fail(QStringLiteral("scrobble delivery"), failure.path, QString::fromUtf8(failure.what()));
+        StartupStorage::fail(QStringLiteral("scrobble delivery"), QString::fromStdString(failure.path), QString::fromUtf8(failure.what()));
     }
     if (!m_selectedHistory) return;
     if (m_deliveryPath.isEmpty()) m_deliveryPath = {m_stores.scrobbleDelivery(), generation};
     m_delivery = std::make_unique<ScrobbleDeliveryStore>(m_deliveryPath);
     if (!m_delivery->isOpen())
-        StartupStorage::fail(QStringLiteral("scrobble delivery"), m_deliveryPath.file.path(), m_delivery->lastError());
+        StartupStorage::fail(QStringLiteral("scrobble delivery"), QString::fromStdString(m_deliveryPath.file.path()), m_delivery->lastError());
 }
 
 Database &AppCore::scrobbleSettings() const
@@ -1954,17 +1968,17 @@ LastFmScrobbler *AppCore::lastFmScrobbler() const { return m_lastFmScrobbler; }
 
 QString AppCore::databasePath() const
 {
-    return m_stores.library(false).path();
+    return QString::fromStdString(m_stores.library(false).path());
 }
 
 QString AppCore::playlistDatabasePath() const
 {
-    return m_stores.playlists(false).path();
+    return QString::fromStdString(m_stores.playlists(false).path());
 }
 
 QString AppCore::featuresPath() const
 {
-    return m_stores.features(false);
+    return QString::fromStdString(m_stores.features(false));
 }
 
 QString AppCore::featuresBinary()
@@ -2074,7 +2088,7 @@ void AppCore::finishFeatureIndexMaintenance(const QString &failure)
 
 QString AppCore::listenHistoryPath() const
 {
-    return legacyHistoryFile().path();
+    return QString::fromStdString(legacyHistoryFile().path());
 }
 
 bool AppCore::scrobbleOffline() const
@@ -2178,9 +2192,9 @@ void AppCore::pumpFileSummaryBackfill()
 void AppCore::scheduleFeaturesProjectionMaintenance()
 {
     if (m_shutdownStarted || m_featuresMaintenanceRunning || !m_selectedHistory) return;
-    const QString featuresPath = m_stores.features(false);
+    const QString featuresPath = QString::fromStdString(m_stores.features(false));
     if (featuresPath.isEmpty() || !pathExists(featuresPath)) return;
-    const QString cacheDir = m_stores.profile().cache;
+    const QString cacheDir = QString::fromStdString(m_stores.profile().cache);
     const QString idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(featuresPath, cacheDir);
     const auto corePath = m_selectedHistory->corePath();
 
@@ -2210,7 +2224,7 @@ void AppCore::scheduleFeaturesProjectionMaintenance()
                     }
                 }
             }
-            if (!cancel->load(std::memory_order_acquire) && !idxPath.isEmpty() && muzaiten::projections::isPathMmapSafe(idxPath)) {
+            if (!cancel->load(std::memory_order_acquire) && !idxPath.isEmpty() && muzaiten::projections::isPathMmapSafe(idxPath.toStdString())) {
                 if (!muzaiten::projections::FeaturesProjection::open(featuresPath, idxPath, /*qualifiedMode=*/true)) {
                     (void)muzaiten::projections::FeaturesProjection::build(featuresPath, idxPath, /*qualifiedMode=*/true);
                 }
@@ -2352,8 +2366,8 @@ void AppCore::setupMprisWiring()
             const auto capture = core->currentFileCapture(track.localFile->id.toStdString());
             if (capture && *capture && (*capture)->version == track.localFile->placementVersion) {
                 const auto &archive = (*capture)->archive;
-                const auto bytes = QByteArray::fromRawData(reinterpret_cast<const char *>(archive.data()), archive.size());
-                auto tags = MetadataBlob::decodeChecked(bytes, (*capture)->archiveSize, 256 * 1024);
+                auto tags = MetadataBlob::decodeChecked(
+                    std::span<const std::uint8_t>(archive.data(), archive.size()), (*capture)->archiveSize, 256 * 1024);
                 if (tags) metadata = std::move(*tags);
             }
         }
@@ -2654,7 +2668,7 @@ void AppCore::armPlaybackFingerprintIfNeeded(const Track &track,
     const QString targetUri = ref->toUri();
     m_armedFingerprintUri = targetUri;
     m_armedFingerprintTrack = track;
-    m_playback->setPlaybackFingerprintTarget(targetUri);
+    m_playback->setPlaybackFingerprintTarget(targetUri.toStdString());
 }
 
 void AppCore::admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 algorithm,
@@ -3037,8 +3051,8 @@ void AppCore::restoreSavedPlayback()
 void AppCore::saveAdoptedSharedEndpoint(const QString &name, const QString &label)
 {
     PlaybackProfile profile = m_activePlaybackProfile;
-    profile.sharedEndpoint = name;
-    profile.sharedEndpointLabel = label;
+    profile.sharedEndpoint = name.toStdString();
+    profile.sharedEndpointLabel = label.toStdString();
     if (!saveActivePlaybackProfile(profile)) {
         muzaiten::native::logWarnf("muzaiten: could not save mixer-chosen output: %s", qPrintable(m_playbackProfileSaveError));
     }
@@ -3049,7 +3063,7 @@ bool AppCore::saveActivePlaybackProfile(const PlaybackProfile &profile)
     // Playback and the next DSD start use the current choice even if the store
     // cannot save it for a future process.
     m_activePlaybackProfile = profile;
-    if (!m_database->setSetting(QStringLiteral("playback.profile"), playbackProfileToJson(profile))) {
+    if (!m_database->setSetting(QStringLiteral("playback.profile"), QString::fromStdString(playbackProfileToJson(profile)))) {
         m_playbackProfileSaveError = m_database->lastError();
         return false;
     }

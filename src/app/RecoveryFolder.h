@@ -7,6 +7,8 @@
 #include "native/Json.h"
 #include "native/Signal.h"
 
+#include <QString>
+
 #include <map>
 #include <memory>
 #include <string>

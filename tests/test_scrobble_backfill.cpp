@@ -3,7 +3,7 @@
 #include "StoreFixtureFile.h"
 #include "runtime/AnalysisService.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
 #include "musicdata/ReaderRules.h"
@@ -577,7 +577,7 @@ void TestScrobbleBackfill::nativeBackfill()
     QVERIFY(profile.isValid());
     qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(profile.path()));
     const auto stores = StoreGeneration::select();
-    const auto legacy = stores.history(false).path();
+    const auto legacy = QString::fromStdString(stores.history(false).path());
     const auto generation = domain::GenerationId::mint();
     std::optional<domain::HistoryPath> historyPath;
     if (selected) {

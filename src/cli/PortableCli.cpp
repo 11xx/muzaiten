@@ -146,7 +146,7 @@ int runPortableImport(QStringList arguments, bool json)
         return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
             "Select an isolated library to import portable data"}), json);
 
-    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)).toStdString();
+    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true));
     muzaiten::native::UnixClientSocket socket;
     if (socket.connect(encodedSock, 2000))
         return printResult(live(socket, *selected, input), json);
@@ -201,7 +201,7 @@ int runPortableExport(QStringList arguments, bool json)
     const auto selected = generation.selectedHistory();
     if (!selected) return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
         "Select an isolated library to export portable data"}), json);
-    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)).toStdString();
+    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true));
     muzaiten::native::UnixClientSocket socket;
     if (socket.connect(encodedSock, 2000)) {
         const Json args{
@@ -263,7 +263,7 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
             "Usage: muzaiten matches RECORDING or muzaiten match accept|withdraw RECORDING OTHER BASIS"}), json);
 
     const bool withdraw = arguments.front() == QLatin1String("withdraw");
-    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)).toStdString();
+    const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true));
     muzaiten::native::UnixClientSocket socket;
     if (socket.connect(encodedSock, 2000)) {
         const Json args{

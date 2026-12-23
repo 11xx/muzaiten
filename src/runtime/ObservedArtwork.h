@@ -87,8 +87,8 @@ struct Snapshot {
     Db db;
     explicit Snapshot(const domain::CorePath &path)
         : guard(sql::checkedResult(domain::CoreStore::open(path))),
-          db(std::filesystem::path(path.filePath().toStdString()), false,
-             sql::privateFileExists(std::filesystem::path(path.filePath().toStdString())
+          db(std::filesystem::path(path.filePath()), false,
+             sql::privateFileExists(std::filesystem::path(path.filePath())
                                     .parent_path() / "history.sqlite"))
     {
         db.exec("BEGIN");

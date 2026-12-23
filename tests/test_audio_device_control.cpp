@@ -26,10 +26,10 @@ private slots:
     {
         FakeAudioGraph graph;
         graph.cards = {{41, 2, QStringLiteral("alsa_card.b"), QStringLiteral("Card B")}};
-        const auto target = AudioDeviceControl::resolveDirect(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2"));
+        const auto target = AudioDeviceControl::resolveDirect("alsa_card.a", "hw:2");
         QCOMPARE(target.status, Status::Unavailable);
-        QVERIFY(!AudioDeviceControl::findSelected(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2")));
-        QVERIFY(AudioDeviceControl::findByHwPath(QStringLiteral("hw:2")).has_value());
+        QVERIFY(!AudioDeviceControl::findSelected("alsa_card.a", "hw:2"));
+        QVERIFY(AudioDeviceControl::findByHwPath("hw:2").has_value());
     }
 
     void identityFollowsTheCardToItsNewNumber()
@@ -37,11 +37,11 @@ private slots:
         FakeAudioGraph graph;
         graph.cards = {{41, 2, QStringLiteral("alsa_card.b"), QStringLiteral("Card B")},
                        {42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
-        const auto target = AudioDeviceControl::resolveDirect(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2"));
+        const auto target = AudioDeviceControl::resolveDirect("alsa_card.a", "hw:2");
         QCOMPARE(target.status, Status::Resolved);
-        QCOMPARE(target.hwPath, QStringLiteral("hw:3"));
-        QCOMPARE(target.description, QStringLiteral("Card A"));
-        QCOMPARE(AudioDeviceControl::findSelected(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2"))->pwId, 42);
+        QCOMPARE(QString::fromStdString(target.hwPath), QStringLiteral("hw:3"));
+        QCOMPARE(QString::fromStdString(target.description), QStringLiteral("Card A"));
+        QCOMPARE(AudioDeviceControl::findSelected("alsa_card.a", "hw:2")->pwId, 42);
     }
 
     // An entry without a stable id (typed by hand, or saved before ids were
@@ -49,10 +49,10 @@ private slots:
     void manualEntryKeepsItsDeviceString()
     {
         FakeAudioGraph graph;
-        const auto target = AudioDeviceControl::resolveDirect(QString(), QStringLiteral("hw:CARD=Example,DEV=0"));
+        const auto target = AudioDeviceControl::resolveDirect("", "hw:CARD=Example,DEV=0");
         QCOMPARE(target.status, Status::Manual);
-        QCOMPARE(target.hwPath, QStringLiteral("hw:CARD=Example,DEV=0"));
-        QCOMPARE(AudioDeviceControl::resolveDirect(QString(), QString()).status, Status::Unavailable);
+        QCOMPARE(QString::fromStdString(target.hwPath), QStringLiteral("hw:CARD=Example,DEV=0"));
+        QCOMPARE(AudioDeviceControl::resolveDirect("", "").status, Status::Unavailable);
         QCOMPARE(graph.dumps, 0);
     }
 
@@ -71,11 +71,11 @@ private slots:
         QVERIFY(!answer);
         QTRY_VERIFY(answer.has_value());
         QCOMPARE(graph.dumps, 1);
-        const auto card = AudioDeviceControl::findSelected(*answer, QStringLiteral("alsa_card.a"), QString());
+        const auto card = AudioDeviceControl::findSelected(*answer, "alsa_card.a", "");
         QVERIFY(card.has_value());
-        QCOMPARE(card->hwPath, QStringLiteral("hw:3"));
-        QCOMPARE(AudioDeviceControl::sinkNodeId(*answer, QStringLiteral("hw:3")), 1042);
-        QVERIFY(AudioDeviceControl::sinkNodeReady(*answer, QStringLiteral("hw:3")));
+        QCOMPARE(QString::fromStdString(card->hwPath), QStringLiteral("hw:3"));
+        QCOMPARE(AudioDeviceControl::sinkNodeId(*answer, "hw:3"), 1042);
+        QVERIFY(AudioDeviceControl::sinkNodeReady(*answer, "hw:3"));
         QCOMPARE(graph.dumps, 1);
 
         // No answer reaches a caller that is gone.
@@ -115,21 +115,21 @@ private slots:
         std::optional<AudioDeviceControl::Snapshot> answer;
         QElapsedTimer clock;
         clock.start();
-        fixture.replaced().dumpAsync(context.token(), [&answer](std::optional<QByteArray> out) {
-            const auto parsed = out ? muzaiten::native::parseJson(std::string_view(out->constData(), static_cast<size_t>(out->size())))
+        fixture.replaced().dumpAsync(context.token(), [&answer](std::optional<std::string> out) {
+            const auto parsed = out ? muzaiten::native::parseJson(*out)
                                     : std::expected<muzaiten::native::Json, std::string>(std::unexpected("empty"));
             answer = AudioDeviceControl::Snapshot{(parsed && parsed->is_array()) ? *parsed : muzaiten::native::Json::array()};
         });
         QVERIFY(clock.elapsed() < 200);
         QVERIFY(!answer);
         QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 5000);
-        QVERIFY(AudioDeviceControl::findSelected(*answer, QStringLiteral("alsa_card.a"), QString()).has_value());
+        QVERIFY(AudioDeviceControl::findSelected(*answer, "alsa_card.a", "").has_value());
 
         writeTool("#!/bin/sh\nexec sleep 30\n");
         answer.reset();
         clock.restart();
-        fixture.replaced().dumpAsync(context.token(), [&answer](std::optional<QByteArray> out) {
-            const auto parsed = out ? muzaiten::native::parseJson(std::string_view(out->constData(), static_cast<size_t>(out->size())))
+        fixture.replaced().dumpAsync(context.token(), [&answer](std::optional<std::string> out) {
+            const auto parsed = out ? muzaiten::native::parseJson(*out)
                                     : std::expected<muzaiten::native::Json, std::string>(std::unexpected("empty"));
             answer = AudioDeviceControl::Snapshot{(parsed && parsed->is_array()) ? *parsed : muzaiten::native::Json::array()};
         });
@@ -142,7 +142,7 @@ private slots:
         writeTool("#!/bin/sh\nsleep 1\necho '[]'\n");
         bool answered = false;
         auto leaving = std::make_unique<muzaiten::native::AliveGuard>();
-        fixture.replaced().dumpAsync(leaving->token(), [&answered](std::optional<QByteArray>) { answered = true; });
+        fixture.replaced().dumpAsync(leaving->token(), [&answered](std::optional<std::string>) { answered = true; });
         clock.restart();
         leaving.reset();
         QVERIFY(clock.elapsed() < 200);
@@ -154,7 +154,7 @@ private slots:
         writeTool("#!/bin/sh\nexec sleep 30\n");
         auto ending = std::make_unique<muzaiten::native::AliveGuard>();
         qint64 deleteMs = -1;
-        fixture.replaced().dumpAsync(ending->token(), [&ending, &deleteMs](std::optional<QByteArray>) {
+        fixture.replaced().dumpAsync(ending->token(), [&ending, &deleteMs](std::optional<std::string>) {
             QElapsedTimer deleting;
             deleting.start();
             ending.reset();
@@ -169,7 +169,7 @@ private slots:
     {
         FakeAudioGraph graph;
         graph.cards = {{41, 2, QStringLiteral("alsa_card.b"), QStringLiteral("Card B")}};
-        const auto card = AudioDeviceControl::findSelected(QStringLiteral("alsa_card.b"), QString());
+        const auto card = AudioDeviceControl::findSelected("alsa_card.b", "");
         QVERIFY(card.has_value());
         QVERIFY(AudioDeviceControl::takeOver(*card));
         QVERIFY(AudioDeviceControl::release(*card));
@@ -184,16 +184,16 @@ private slots:
         FakeAudioGraph graph;
         graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
         DirectDeviceResolver resolver;
-        QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QString()).hwPath, QStringLiteral("hw:3"));
+        QCOMPARE(QString::fromStdString(resolver.resolve("alsa_card.a", "").hwPath), QStringLiteral("hw:3"));
         const int afterFirst = graph.dumps;
-        resolver.resolve(QStringLiteral("alsa_card.a"), QString());
+        resolver.resolve("alsa_card.a", "");
         QCOMPARE(graph.dumps, resolver.m_watching ? afterFirst : afterFirst + 1);
 
         graph.cards.clear();
         resolver.invalidate();
-        QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")).status, Status::Unavailable);
+        QCOMPARE(resolver.resolve("alsa_card.a", "hw:3").status, Status::Unavailable);
         const int afterAbsent = graph.dumps;
-        resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3"));
+        resolver.resolve("alsa_card.a", "hw:3");
         QCOMPARE(graph.dumps, afterAbsent + 1);
 
         // A device-node change forgets the reused answer at once and
@@ -201,7 +201,7 @@ private slots:
         graph.cards = {{42, 5, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
         muzaiten::test::NativeSignalSpy changed(resolver.cardsChanged);
         resolver.handleDeviceNodesChanged();
-        QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QString()).hwPath, QStringLiteral("hw:5"));
+        QCOMPARE(QString::fromStdString(resolver.resolve("alsa_card.a", "").hwPath), QStringLiteral("hw:5"));
         QTRY_COMPARE_WITH_TIMEOUT(changed.count(), 1, 3000);
     }
 
@@ -211,9 +211,9 @@ private slots:
     {
         FakeAudioGraph graph;
         DirectDeviceResolver resolver;
-        QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")).status, Status::Unavailable);
+        QCOMPARE(resolver.resolve("alsa_card.a", "hw:3").status, Status::Unavailable);
         graph.cards = {{42, 7, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
-        QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")).hwPath, QStringLiteral("hw:7"));
+        QCOMPARE(QString::fromStdString(resolver.resolve("alsa_card.a", "hw:3").hwPath), QStringLiteral("hw:7"));
         QVERIFY(graph.profileSwitches.isEmpty());
     }
 
@@ -227,7 +227,7 @@ private slots:
             answer = snap;
         });
         QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 2000);
-        QVERIFY(AudioDeviceControl::findSelected(*answer, QStringLiteral("alsa_card.a"), QString()).has_value());
+        QVERIFY(AudioDeviceControl::findSelected(*answer, "alsa_card.a", "").has_value());
 
         // Cached snapshot path with null context must also deliver.
         std::optional<AudioDeviceControl::Snapshot> cachedAnswer;
@@ -235,7 +235,7 @@ private slots:
             cachedAnswer = snap;
         });
         QTRY_VERIFY_WITH_TIMEOUT(cachedAnswer.has_value(), 2000);
-        QVERIFY(AudioDeviceControl::findSelected(*cachedAnswer, QStringLiteral("alsa_card.a"), QString()).has_value());
+        QVERIFY(AudioDeviceControl::findSelected(*cachedAnswer, "alsa_card.a", "").has_value());
     }
 
     void takeOverAndReleaseUseLiveProfileIndicesAndRejectMissingOffProfile()
@@ -246,7 +246,7 @@ private slots:
         int liveAudioIdx = 9;
         const auto prev = AudioDeviceControl::setTooling({
             [] { return true; },
-            [&]() -> std::optional<QByteArray> {
+            [&]() -> std::optional<std::string> {
                 QJsonArray profiles;
                 if (includeOff) {
                     profiles.append(QJsonObject{{QStringLiteral("index"), liveOffIdx},
@@ -276,9 +276,9 @@ private slots:
                     {QStringLiteral("type"), QStringLiteral("PipeWire:Interface:Device")},
                     {QStringLiteral("info"), QJsonObject{{QStringLiteral("props"), props}, {QStringLiteral("params"), params}}},
                 }};
-                return QJsonDocument(arr).toJson(QJsonDocument::Compact);
+                return QJsonDocument(arr).toJson(QJsonDocument::Compact).toStdString();
             },
-            [&](int pwId, int profileIndex, QString *) {
+            [&](int pwId, int profileIndex, std::string *) {
                 switches.append({pwId, profileIndex});
                 return true;
             },
@@ -290,13 +290,13 @@ private slots:
         AudioDeviceControl::DeviceState stale;
         stale.pwId = 55;
         stale.cardIndex = 4;
-        stale.hwPath = QStringLiteral("hw:4");
-        stale.stableId = QStringLiteral("alsa_card.live");
-        stale.description = QStringLiteral("Live DAC");
+        stale.hwPath = "hw:4";
+        stale.stableId = "alsa_card.live";
+        stale.description = "Live DAC";
         stale.offProfileIndex = 0;
         stale.bestAudioProfileIndex = 1;
 
-        QString err;
+        std::string err;
         QVERIFY(AudioDeviceControl::takeOver(stale, &err));
         QVERIFY(AudioDeviceControl::release(stale, -1, &err));
         const QVector<QPair<int, int>> expected{{55, 7}, {55, 9}};
@@ -306,7 +306,7 @@ private slots:
         includeOff = false;
         switches.clear();
         QVERIFY(!AudioDeviceControl::takeOver(stale, &err));
-        QVERIFY(!err.isEmpty());
+        QVERIFY(!err.empty());
         QVERIFY(switches.isEmpty());
     }
 };

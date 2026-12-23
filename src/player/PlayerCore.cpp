@@ -22,6 +22,9 @@
 #include <utility>
 
 namespace {
+std::string toStd(const QString &s) { return s.toStdString(); }
+QString toQStr(std::string_view s) { return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size())); }
+
 struct PlayerCoreGuard {
     PlayerCore *ptr = nullptr;
     muzaiten::native::AliveToken alive;
@@ -67,7 +70,7 @@ void recordAcceptedHandle(const PlayableSource &source)
             std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
         PlaybackTiming::record(source.timingAttempt,
                                PlaybackTiming::attemptToken(source.timingAttempt) + "/lease-"
-                                   + QByteArray(hex.data(), 16),
+                                   + hex.substr(0, 16),
                                "lease-link", true);
     }
     PlaybackTiming::mark(source.timingAttempt, "handle-accepted");
@@ -170,7 +173,7 @@ void PlayerCore::setSessionClock(std::function<qint64()> monotonicClock, std::fu
 
 bool PlayerCore::isPlayInstanceActive() const
 {
-    return !m_playInstanceId.isEmpty()
+    return !m_playInstanceId.empty()
         && m_playInstanceState != muzaiten::PlayInstanceState::None
         && m_playInstanceState != muzaiten::PlayInstanceState::Ended
         && m_playInstanceState != muzaiten::PlayInstanceState::Refused;
@@ -180,7 +183,7 @@ muzaiten::TimebaseSnapshot PlayerCore::timebaseSnapshot() const
 {
     muzaiten::TimebaseSnapshot snapshot;
     snapshot.playInstanceId = m_playInstanceId;
-    snapshot.occurrenceId = m_playInstanceOccurrenceId;
+    snapshot.occurrenceId = toStd(m_playInstanceOccurrenceId);
     snapshot.state = m_playInstanceState;
     snapshot.monotonicAtMs = m_playInstanceMonotonicAtMs;
     if (m_playInstanceState == muzaiten::PlayInstanceState::Pending) {
@@ -204,10 +207,10 @@ muzaiten::PlayInstanceId PlayerCore::mintPlayInstance(
     muzaiten::PlayInstanceState initialState,
     qint64 initialPositionMs)
 {
-    const QString previousId = m_playInstanceId;
+    const muzaiten::PlayInstanceId previousId = m_playInstanceId;
     const auto previousState = m_playInstanceState;
-    const QString minted = QString::fromStdString(
-        muzaiten::musicdata::TypeId::mint("play_instance").format());
+    const muzaiten::PlayInstanceId minted =
+        muzaiten::musicdata::TypeId::mint("play_instance").format();
     ++m_playInstanceMintCount;
     m_activePlaybackDetachedByReset = false;
     m_playInstanceId = minted;
@@ -217,7 +220,7 @@ muzaiten::PlayInstanceId PlayerCore::mintPlayInstance(
     m_playInstancePositionMs = std::max<qint64>(0, initialPositionMs);
     m_playInstanceRate = (initialState == muzaiten::PlayInstanceState::Audible) ? 1.0 : 0.0;
     m_playInstanceMonotonicAtMs = monotonicNowMs();
-    if (!previousId.isEmpty() && previousState == muzaiten::PlayInstanceState::Pending) {
+    if (!previousId.empty() && previousState == muzaiten::PlayInstanceState::Pending) {
         playInstanceSuperseded(previousId, minted);
     }
     playInstanceChanged(m_playInstanceId, m_playInstanceState, m_playInstanceOccurrenceId);
@@ -230,7 +233,7 @@ void PlayerCore::transitionPlayInstanceState(
     const QString &errorCode,
     const QString &errorMessage)
 {
-    if (m_playInstanceId.isEmpty()) return;
+    if (m_playInstanceId.empty()) return;
     const auto previous = m_playInstanceState;
     if (previous == newState && newState != muzaiten::PlayInstanceState::Refused) return;
     m_playInstanceState = newState;
@@ -260,7 +263,7 @@ void PlayerCore::transitionPlayInstanceState(
 
 void PlayerCore::publishTimebaseSnapshot(qint64 positionMs, double rate)
 {
-    if (m_playInstanceId.isEmpty()) return;
+    if (m_playInstanceId.empty()) return;
     m_playInstancePositionMs = std::max<qint64>(0, positionMs);
     m_playInstanceRate = rate;
     m_playInstanceMonotonicAtMs = monotonicNowMs();
@@ -279,8 +282,8 @@ PlaybackBackend::ServiceStreamInfo makeServiceStreamInfo(const Track &track, con
 {
     PlaybackBackend::ServiceStreamInfo info;
     info.representation = source.representation;
-    info.deliveryKind = source.deliveryKind;
-    info.codec = source.actualRendition.codec.isEmpty() ? track.codec : source.actualRendition.codec;
+    info.deliveryKind = toStd(source.deliveryKind);
+    info.codec = toStd(source.actualRendition.codec.isEmpty() ? track.codec : source.actualRendition.codec);
     info.bitrateKbps = source.actualRendition.bitrateKbps > 0 ? source.actualRendition.bitrateKbps : track.bitrateKbps;
     info.sampleRateHz = source.actualRendition.sampleRateHz > 0 ? source.actualRendition.sampleRateHz : track.sampleRateHz;
     info.bitDepth = source.actualRendition.bitDepth > 0 ? source.actualRendition.bitDepth : track.bitDepth;
@@ -288,24 +291,24 @@ PlaybackBackend::ServiceStreamInfo makeServiceStreamInfo(const Track &track, con
     info.durationMs = source.metadata.durationMs > 0 ? source.metadata.durationMs : track.durationMs;
     info.expiresAtMs = source.expiresAtMs;
     info.restoringPosition = restoringPosition;
-    info.extensionId = source.extensionId.isEmpty() ? source.lease.extensionId : source.extensionId;
-    info.connectionId = source.connectionId.isEmpty() ? source.lease.connectionId : source.connectionId;
-    info.leaseId = source.lease.leaseId;
+    info.extensionId = toStd(source.extensionId.isEmpty() ? source.lease.extensionId : source.extensionId);
+    info.connectionId = toStd(source.connectionId.isEmpty() ? source.lease.connectionId : source.connectionId);
+    info.leaseId = toStd(source.lease.leaseId);
     namespace jsonqt = muzaiten::jsonqt;
     const muzaiten::native::Json key = muzaiten::native::Json::array({
-        jsonqt::jstr(info.extensionId),
-        jsonqt::jstr(info.connectionId),
+        info.extensionId,
+        info.connectionId,
         source.connectionGeneration,
         static_cast<qint64>(source.processGeneration),
         jsonqt::jstr(source.mediaPath.isEmpty() ? track.path : source.mediaPath),
-        jsonqt::jstr(source.representation.etag),
-        jsonqt::jstr(source.representation.identity),
+        source.representation.etag,
+        source.representation.identity,
         source.representation.contentLength,
         source.representation.mode == StreamRepresentation::Mode::Ranged ? "ranged" : "sequential",
         muzaiten::native::dumpJson(source.requestedRendition.toJson()),
         muzaiten::native::dumpJson(source.actualRendition.toJson()),
     });
-    info.openingKey = jsonqt::toJsonQString(key);
+    info.openingKey = muzaiten::native::dumpJson(key);
     return info;
 }
 
@@ -320,19 +323,20 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
 {
     Q_ASSERT(m_backend != nullptr);
     const auto alive = m_alive.token();
-    m_backend->setServiceSourceCheck([this](const QString &url) { return canOpenServiceSource(url); });
+    m_backend->setServiceSourceCheck([this](const std::string &url) { return canOpenServiceSource(toQStr(url)); });
     m_backend->setServiceReadHooks(
-        [this](const QString &url) -> std::optional<quint64> {
-            if (!m_mediaResolver || url != m_activeSource.url) return std::nullopt;
+        [this](const std::string &url) -> std::optional<std::uint64_t> {
+            if (!m_mediaResolver || toQStr(url) != m_activeSource.url) return std::nullopt;
             const QString extId = !m_activeSource.extensionId.isEmpty()
                 ? m_activeSource.extensionId : m_activeSource.lease.extensionId;
             if (extId.isEmpty()) return std::nullopt;
             const auto token = m_mediaResolver->beginRead(m_activeSource, /*speculative=*/false);
             if (token.has_value()) m_activeReadReservations.insert(*token, extId);
-            return token;
+            if (!token.has_value()) return std::nullopt;
+            return static_cast<std::uint64_t>(*token);
         },
-        [this](quint64 token) {
-            endReadReservation(token);
+        [this](std::uint64_t token) {
+            endReadReservation(static_cast<quint64>(token));
         });
     m_backend->setServiceClock([this]() { return nowMs(); });
     m_internalConns.push_back(m_backend->serviceSourceOpenBlocked.connectScoped(
@@ -345,8 +349,8 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
         alive, [this](PlaybackBackend::State state) { m_sessionTracker->stateChanged(state); }));
     m_internalConns.push_back(m_backend->positionChanged.connectScoped(
         alive, [this](qint64 pos) { m_sessionTracker->sample(pos); }));
-    m_internalConns.push_back(m_backend->positionChanged.connectScoped(alive, [this](qint64 pos) {
-        if (m_playInstanceId.isEmpty() || m_inOutputSwitch || m_pendingServiceResume
+    m_internalConns.push_back(m_backend->positionChanged.connectScoped(alive, [this](std::int64_t pos) {
+        if (m_playInstanceId.empty() || m_inOutputSwitch || m_pendingServiceResume
             || !playbackStallReason().isEmpty()) {
             return;
         }
@@ -359,11 +363,13 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
             m_playInstanceMonotonicAtMs = monotonicNowMs();
         }
     }));
-    m_internalConns.push_back(m_backend->errorOccurred.connectScoped(alive, [this](const QString &error) {
+    m_internalConns.push_back(m_backend->errorOccurred.connectScoped(alive, [this](const std::string &errorStd) {
         clearServiceArtworkSource();
-        const QString code = m_backend->lastErrorCode().isEmpty()
+        const QString error = toQStr(errorStd);
+        const std::string lastCode = m_backend->lastErrorCode();
+        const QString code = lastCode.empty()
             ? QStringLiteral("playback_error")
-            : m_backend->lastErrorCode();
+            : toQStr(lastCode);
         const QString occId = !m_currentTrack.queueOccurrenceId.isEmpty()
             ? m_currentTrack.queueOccurrenceId
             : currentOccurrenceId();
@@ -423,15 +429,15 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
         alive, [this]() { onPreparedTrackStarted(); }));
     m_internalConns.push_back(m_backend->finished.connectScoped(
         alive, [this]() { onFinished(); }));
-    m_internalConns.push_back(m_backend->firstAudioRendered.connectScoped(alive, [this](quint64 attempt) {
+    m_internalConns.push_back(m_backend->firstAudioRendered.connectScoped(alive, [this](std::uint64_t attempt) {
         if (attempt != m_firstAudioAttempt || m_currentFirstAudioRendered) return;
         m_currentFirstAudioRendered = true;
-        if (!m_playInstanceId.isEmpty() && m_playInstanceState == muzaiten::PlayInstanceState::Pending) {
+        if (!m_playInstanceId.empty() && m_playInstanceState == muzaiten::PlayInstanceState::Pending) {
             m_playInstanceHasRenderedAudio = true;
             m_playInstancePositionMs = std::max<qint64>(0, m_backend->position());
             transitionPlayInstanceState(muzaiten::PlayInstanceState::Audible);
             playInstanceFirstAudible(m_playInstanceId);
-        } else if (!m_playInstanceId.isEmpty() && !m_playInstanceHasRenderedAudio) {
+        } else if (!m_playInstanceId.empty() && !m_playInstanceHasRenderedAudio) {
             m_playInstanceHasRenderedAudio = true;
             if (m_backend->state() == PlaybackBackend::State::Playing && playbackStallReason().isEmpty()) {
                 m_playInstancePositionMs = std::max<qint64>(0, m_backend->position());
@@ -441,8 +447,8 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
         }
         if (!m_startInProgress) prepareNext();
     }));
-    m_internalConns.push_back(m_backend->serviceOpeningReady.connectScoped(alive, [this](const QString &key) {
-        if (key == m_preparedOpeningKey) {
+    m_internalConns.push_back(m_backend->serviceOpeningReady.connectScoped(alive, [this](const std::string &key) {
+        if (toQStr(key) == m_preparedOpeningKey) {
             maybeArmServiceHandoff();
             if (!m_deeperBlocked) startDeeperPrefetch(2);
         }
@@ -454,7 +460,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
             m_skipDsdTakeoverBlock = false;
             m_pausedAtMs = 0;
             clearPlaybackError();
-            if (!m_inOutputSwitch && !m_playInstanceId.isEmpty()
+            if (!m_inOutputSwitch && !m_playInstanceId.empty()
                 && !m_pendingServiceResume && playbackStallReason().isEmpty()) {
                 if (m_playInstanceHasRenderedAudio) {
                     const qint64 pos = std::max<qint64>(0, m_backend->position());
@@ -473,7 +479,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
             maybeArmServiceHandoff();
         } else if (state == PlaybackBackend::State::Paused) {
             if (m_pausedAtMs == 0) m_pausedAtMs = nowMs();
-            if (!m_inOutputSwitch && !m_playInstanceId.isEmpty()) {
+            if (!m_inOutputSwitch && !m_playInstanceId.empty()) {
                 if (m_playInstanceState == muzaiten::PlayInstanceState::Audible) {
                     m_playInstancePositionMs = std::max<qint64>(0, m_backend->position());
                     transitionPlayInstanceState(muzaiten::PlayInstanceState::Paused);
@@ -484,7 +490,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
                 }
             }
         } else if (state == PlaybackBackend::State::Buffering) {
-            if (!m_playInstanceId.isEmpty() && isPlayInstanceActive()) {
+            if (!m_playInstanceId.empty() && isPlayInstanceActive()) {
                 const qint64 frozenPos = m_playInstanceHasRenderedAudio
                     ? std::max<qint64>(0, m_backend->position())
                     : m_playInstancePositionMs;
@@ -871,9 +877,9 @@ void PlayerCore::releasePreparedLease(bool preserveOpening, bool keepCachedOpeni
         if (keepCachedOpening) {
             m_backend->discardPreparedServiceOpening();
         } else if (m_preparedSource.lease.valid()) {
-            m_backend->purgeServiceOpenings(m_preparedSource.lease.extensionId,
-                                            m_preparedSource.lease.connectionId,
-                                            m_preparedSource.lease.leaseId);
+            m_backend->purgeServiceOpenings(toStd(m_preparedSource.lease.extensionId),
+                                            toStd(m_preparedSource.lease.connectionId),
+                                            toStd(m_preparedSource.lease.leaseId));
         } else {
             m_backend->discardPreparedServiceOpening();
         }
@@ -955,7 +961,7 @@ void PlayerCore::startDeeperPrefetch(int depth)
                     return;
                 }
                 auto info = makeServiceStreamInfo(track, guard->m_deeperSource, false);
-                guard->m_activeReadReservations.insert(*reservation, info.extensionId);
+                guard->m_activeReadReservations.insert(*reservation, toQStr(info.extensionId));
                 const PlayerCoreGuard owner = guard;
                 auto *loop = owner->m_loop;
                 info.readFinished = [owner, loop, token = *reservation] {
@@ -964,7 +970,7 @@ void PlayerCore::startDeeperPrefetch(int depth)
                         self->endReadReservation(token);
                     });
                 };
-                guard->m_backend->fetchSpeculativeOpening(guard->m_deeperSource.url, info,
+                guard->m_backend->fetchSpeculativeOpening(toStd(guard->m_deeperSource.url), info,
                     [owner, generation, depth](bool cached) {
                         if (!owner || generation != owner->m_deeperGeneration) return;
                         if (owner->m_deeperSource.lease.valid() && owner->m_mediaResolver)
@@ -984,8 +990,8 @@ void PlayerCore::releaseBootPrefetch(bool preserveOpening, bool keepCachedOpenin
     if (request && m_mediaResolver) m_mediaResolver->cancel(request);
     if (!preserveOpening && !m_bootSource.url.isEmpty()) {
         if (keepCachedOpening) m_backend->discardPreparedServiceOpening();
-        else m_backend->purgeServiceOpenings(m_bootSource.extensionId, m_bootSource.connectionId,
-                                             m_bootSource.lease.leaseId);
+        else m_backend->purgeServiceOpenings(toStd(m_bootSource.extensionId), toStd(m_bootSource.connectionId),
+                                             toStd(m_bootSource.lease.leaseId));
     }
     if (m_bootSource.lease.valid() && m_mediaResolver) m_mediaResolver->releaseLease(m_bootSource.lease);
     m_bootSource = {};
@@ -1035,7 +1041,7 @@ void PlayerCore::maybeBootPrefetch()
                 return;
             }
             auto info = makeServiceStreamInfo(track, guard->m_bootSource, false);
-            guard->m_activeReadReservations.insert(*reservation, info.extensionId);
+            guard->m_activeReadReservations.insert(*reservation, toQStr(info.extensionId));
             const PlayerCoreGuard owner = guard;
             auto *loop = owner->m_loop;
             info.readFinished = [owner, loop, token = *reservation] {
@@ -1044,7 +1050,7 @@ void PlayerCore::maybeBootPrefetch()
                     self->endReadReservation(token);
                 });
             };
-            guard->m_backend->prepareServiceOpening(guard->m_bootSource.url, info, true);
+            guard->m_backend->prepareServiceOpening(toStd(guard->m_bootSource.url), info, true);
         });
     if (!*completed) m_bootResolveRequest = request;
 }
@@ -1141,9 +1147,9 @@ void PlayerCore::refreshPreparedSource(bool keepAdmittedHandoff)
     const quint64 generation = m_prepareNextGeneration;
     if (!m_preparedOpeningKey.isEmpty()) {
         if (m_preparedSource.lease.valid()) {
-            m_backend->purgeServiceOpenings(m_preparedSource.lease.extensionId,
-                                            m_preparedSource.lease.connectionId,
-                                            m_preparedSource.lease.leaseId);
+            m_backend->purgeServiceOpenings(toStd(m_preparedSource.lease.extensionId),
+                                            toStd(m_preparedSource.lease.connectionId),
+                                            toStd(m_preparedSource.lease.leaseId));
         } else {
             m_backend->discardPreparedServiceOpening();
         }
@@ -1239,9 +1245,9 @@ void PlayerCore::refreshPreparedSource(bool keepAdmittedHandoff)
                 return;
             }
             auto info = makeServiceStreamInfo(candidate, guard->m_preparedSource, false);
-            guard->m_preparedOpeningKey = info.openingKey;
+            guard->m_preparedOpeningKey = toQStr(info.openingKey);
             guard->m_preparedReadReservation = *reservation;
-            guard->m_activeReadReservations.insert(*reservation, info.extensionId);
+            guard->m_activeReadReservations.insert(*reservation, toQStr(info.extensionId));
             const PlayerCoreGuard owner = guard;
             auto *loop = owner->m_loop;
             info.readFinished = [owner, loop, token = *reservation] {
@@ -1250,7 +1256,7 @@ void PlayerCore::refreshPreparedSource(bool keepAdmittedHandoff)
                     self->endReadReservation(token);
                 });
             };
-            guard->m_backend->prepareServiceOpening(guard->m_preparedSource.url, info, false);
+            guard->m_backend->prepareServiceOpening(toStd(guard->m_preparedSource.url), info, false);
             guard->maybeArmServiceHandoff();
         });
     if (!*completed) m_preparedRefreshRequest = request;
@@ -1277,7 +1283,7 @@ bool PlayerCore::serviceHandoffEligible() const
         && m_preparedSource.requestedRendition == m_qualityPolicy.requested
         && m_mediaResolver->sourceIsCurrent(m_preparedSource)
         && sourceMatchesOccurrence(m_preparedSource, candidate)
-        && m_backend->preparedServiceOpeningUsable(m_preparedSource.url, m_preparedOpeningKey)
+        && m_backend->preparedServiceOpeningUsable(toStd(m_preparedSource.url), toStd(m_preparedOpeningKey))
         && m_backend->canArmServiceHandoff();
 }
 
@@ -1315,7 +1321,7 @@ void PlayerCore::maybeArmServiceHandoff()
                 && m_stopAfterMode == StopAfterMode::None && m_repeatMode != RepeatMode::One
                 && !m_preparedLeaseInvalidated && m_preparedSourceGeneration == m_prepareNextGeneration
                 && m_preparedContext && *m_preparedContext == decisionContext()
-                && !m_backend->preparedServiceOpeningUsable(m_preparedSource.url, m_preparedOpeningKey)) {
+                && !m_backend->preparedServiceOpeningUsable(toStd(m_preparedSource.url), toStd(m_preparedOpeningKey))) {
                 return;
             }
             disarmServiceHandoff("unavailable");
@@ -1634,13 +1640,13 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             if (generation != guard->m_startGeneration) return;
             guard->m_firstAudioAttempt = attempt;
             guard->m_backend->setTimingAttempt(attempt);
-            guard->m_backend->setSourceIdentity(track.path, guard->m_activeSource.url);
+            guard->m_backend->setSourceIdentity(toStd(track.path), toStd(guard->m_activeSource.url));
             guard->m_backend->setServiceStreamInfo(
-                guard->m_activeSource.url,
+                toStd(guard->m_activeSource.url),
                 makeServiceStreamInfo(guard->m_currentTrack, guard->m_activeSource, position > 0));
             const bool admitResume = shouldPlay && guard->needsResumeAdmission();
-            if (shouldPlay && !admitResume) guard->m_backend->play(guard->m_activeSource.url);
-            else guard->m_backend->loadPaused(guard->m_activeSource.url);
+            if (shouldPlay && !admitResume) guard->m_backend->play(toStd(guard->m_activeSource.url));
+            else guard->m_backend->loadPaused(toStd(guard->m_activeSource.url));
             if (generation != guard->m_startGeneration) return;
             if (position > 0) guard->m_backend->seek(position);
             guard->m_sessionTracker->finishOutputSwitch(position);
@@ -1672,7 +1678,7 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &c
         && (connectionId.isEmpty() || connectionId == m_preparedSource.connectionId)
         && (leaseId.isEmpty() || leaseId == m_preparedSource.lease.leaseId))
         disarmServiceHandoff("lease");
-    m_backend->purgeServiceOpenings(extensionId, connectionId, leaseId);
+    m_backend->purgeServiceOpenings(toStd(extensionId), toStd(connectionId), toStd(leaseId));
     const auto bootRef = m_queueIndex >= 0 && m_queueIndex < m_queue.size()
         ? MediaRef::fromUri(m_queue.at(m_queueIndex).path) : std::nullopt;
     if ((!m_bootSource.extensionId.isEmpty() && m_bootSource.extensionId == extensionId
@@ -1809,12 +1815,12 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
         m_inOutputSwitch = true;
         const auto clearOutputSwitch = muzaiten::native::makeScopeGuard([this] { m_inOutputSwitch = false; });
         m_sessionTracker->beginOutputSwitch(positionMs);
-        m_backend->setSourceIdentity(track.path, m_activeSource.url);
+        m_backend->setSourceIdentity(toStd(track.path), toStd(m_activeSource.url));
         m_backend->setServiceStreamInfo(
-            m_activeSource.url,
+            toStd(m_activeSource.url),
             makeServiceStreamInfo(m_currentTrack, m_activeSource, positionMs > 0));
-        if (playing) m_backend->play(m_activeSource.url);
-        else m_backend->loadPaused(m_activeSource.url);
+        if (playing) m_backend->play(toStd(m_activeSource.url));
+        else m_backend->loadPaused(toStd(m_activeSource.url));
         if (positionMs > 0) m_backend->seek(positionMs);
         m_sessionTracker->finishOutputSwitch(positionMs);
         m_inOutputSwitch = false;
@@ -1851,12 +1857,12 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
     m_backend->setOutputMode(plan.action == PlaybackStartPlan::Action::NativeDsd
                                  ? PlaybackBackend::OutputMode::NativeDsd
                                  : PlaybackBackend::OutputMode::Normal,
-                             plan.device);
+                             toStd(plan.device));
     const QString url = localFileUrl(playbackPath);
     m_activeSource = localSource(url);
-    m_backend->setSourceIdentity(track.path, url);
-    if (playing) m_backend->play(url);
-    else m_backend->loadPaused(url);
+    m_backend->setSourceIdentity(toStd(track.path), toStd(url));
+    if (playing) m_backend->play(toStd(url));
+    else m_backend->loadPaused(toStd(url));
     if (positionMs > 0) m_backend->seek(positionMs);
     m_sessionTracker->finishOutputSwitch(positionMs);
     m_inOutputSwitch = false;
@@ -2035,7 +2041,7 @@ void PlayerCore::startAt(int index, ServiceStart start, bool explicitJump, bool 
         collapsePlayNextIfStale();
     }
     const QString targetOccurrence = m_queue.at(m_queueIndex).queueOccurrenceId;
-    if (!start.preservePlayInstance || m_playInstanceId.isEmpty()
+    if (!start.preservePlayInstance || m_playInstanceId.empty()
         || m_playInstanceOccurrenceId != targetOccurrence) {
         mintPlayInstance(targetOccurrence, muzaiten::PlayInstanceState::Pending,
                          start.restoredPositionMs > 0 ? start.restoredPositionMs : 0);
@@ -2180,7 +2186,7 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
     if (blockServiceStart(track, start, purpose,
                           false, m_startUserInitiated,
                           start.stagedStart ? RouteWait::Kind::StagedAutoNext : RouteWait::Kind::PlayCurrent)) return;
-    if (!start.preservePlayInstance || m_playInstanceId.isEmpty()
+    if (!start.preservePlayInstance || m_playInstanceId.empty()
         || m_playInstanceOccurrenceId != track.queueOccurrenceId) {
         mintPlayInstance(track.queueOccurrenceId, muzaiten::PlayInstanceState::Pending,
                          start.restoredPositionMs > 0 ? start.restoredPositionMs : 0);
@@ -2194,7 +2200,7 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
         && sourceMatchesOccurrence(m_preparedSource, track)
         && m_preparedSource.requestedRendition == m_qualityPolicy.requested
         && m_mediaResolver && m_mediaResolver->sourceIsCurrent(m_preparedSource)
-        && m_backend->preparedServiceOpeningUsable(m_preparedSource.url,
+        && m_backend->preparedServiceOpeningUsable(toStd(m_preparedSource.url),
             makeServiceStreamInfo(track, m_preparedSource, false).openingKey)
         && m_mediaResolver->promoteSource(m_preparedSource)) {
         checked = std::exchange(m_preparedSource, {});
@@ -2204,7 +2210,7 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
         && sourceMatchesOccurrence(m_bootSource, track)
         && m_bootSource.requestedRendition == m_qualityPolicy.requested
         && m_mediaResolver && m_mediaResolver->sourceIsCurrent(m_bootSource)
-        && m_backend->preparedServiceOpeningUsable(m_bootSource.url,
+        && m_backend->preparedServiceOpeningUsable(toStd(m_bootSource.url),
             makeServiceStreamInfo(track, m_bootSource, false).openingKey)
         && m_mediaResolver->promoteSource(m_bootSource)) {
         checked = std::exchange(m_bootSource, {});
@@ -2568,7 +2574,7 @@ void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, ServiceS
         }
         if (resume) {
             guard->m_sessionTracker->publishDurableStart(event);
-            if (!guard->m_playInstanceId.isEmpty()) {
+            if (!guard->m_playInstanceId.empty()) {
                 guard->playInstanceDurable(guard->m_playInstanceId, event.sessionId);
             }
             if (guard->m_startGeneration == generation && std::exchange(guard->m_resumeAfterAdmission, std::nullopt).value_or(false))
@@ -2751,7 +2757,7 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
     m_backend->setOutputMode(plan.action == PlaybackStartPlan::Action::NativeDsd
                                  ? PlaybackBackend::OutputMode::NativeDsd
                                  : PlaybackBackend::OutputMode::Normal,
-                             plan.device);
+                             toStd(plan.device));
 
     m_pendingStagedStartPath.clear();
     m_activePlaybackDetachedByReset = false;
@@ -2776,7 +2782,7 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
     const auto startGeneration = m_startGeneration;
     if (durableStart) {
         m_sessionTracker->publishDurableStart(*durableStart);
-        if (!m_playInstanceId.isEmpty()) {
+        if (!m_playInstanceId.empty()) {
             playInstanceDurable(m_playInstanceId, durableStart->sessionId);
         }
     } else {
@@ -2793,17 +2799,17 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
         PlaybackTiming::mark(m_activeSource.timingAttempt, "track-presented");
     }
     m_backend->setTimingAttempt(m_activeSource.timingAttempt);
-    m_backend->setSourceIdentity(m_currentTrack.path, m_activeSource.url);
+    m_backend->setSourceIdentity(toStd(m_currentTrack.path), toStd(m_activeSource.url));
     if (m_currentTrack.hasServiceSource()) {
         m_backend->setServiceStreamInfo(
-            m_activeSource.url,
+            toStd(m_activeSource.url),
             makeServiceStreamInfo(m_currentTrack, m_activeSource, restoredPositionMs > 0));
     }
     m_startInProgress = true;
     if (startPaused) {
-        m_backend->loadPaused(m_activeSource.url);
+        m_backend->loadPaused(toStd(m_activeSource.url));
     } else {
-        m_backend->play(m_activeSource.url);
+        m_backend->play(toStd(m_activeSource.url));
     }
     if (restoredPositionMs > 0 && startGeneration == m_startGeneration) seekTo(restoredPositionMs);
     m_startInProgress = false;
@@ -3322,8 +3328,8 @@ void PlayerCore::seekTo(qint64 positionMs)
         ? std::max(m_currentTrack.durationMs, m_activeSource.metadata.durationMs)
         : 0;
     const qint64 duration = m_currentTrack.hasServiceSource()
-        ? (serviceDuration > 0 ? std::max(m_backend->duration(), serviceDuration) : 0)
-        : std::max(m_backend->duration(), m_currentTrack.durationMs);
+        ? (serviceDuration > 0 ? std::max<qint64>(m_backend->duration(), serviceDuration) : 0)
+        : std::max<qint64>(m_backend->duration(), m_currentTrack.durationMs);
     const auto from = seekPosition();
     const bool withdrawn = !m_backend->hasSource() && m_sessionTracker->hasSession()
         && m_currentTrack.hasServiceSource() && currentOccurrenceId() == m_currentTrack.queueOccurrenceId;
@@ -3345,7 +3351,7 @@ void PlayerCore::seekTo(qint64 positionMs)
     if (m_pendingServiceResume) m_pendingServiceResume->position = positionMs;
     m_sessionTracker->seek(from, positionMs);
     if (!withdrawn) m_backend->seek(positionMs);
-    if (!m_playInstanceId.isEmpty()
+    if (!m_playInstanceId.empty()
         && (m_playInstanceState == muzaiten::PlayInstanceState::Audible
             || m_playInstanceState == muzaiten::PlayInstanceState::Paused)) {
         publishTimebaseSnapshot(positionMs, m_playInstanceRate);
@@ -5944,8 +5950,8 @@ void PlayerCore::prepareNext()
                 if (m_preparedSource.url == expectedUrl) {
                     if (m_backendGaplessCleared && !expectedUrl.isEmpty()) {
                         m_backend->setGaplessStopPending(false);
-                        m_backend->setSourceIdentity(candidate.path, m_preparedSource.url);
-                        m_backend->prepareNext(expectedUrl);
+                        m_backend->setSourceIdentity(toStd(candidate.path), toStd(m_preparedSource.url));
+                        m_backend->prepareNext(toStd(expectedUrl));
                         m_backendGaplessCleared = false;
                     }
                     return;
@@ -6054,9 +6060,9 @@ void PlayerCore::prepareNext()
                 // The prepared lease can still be checked at advance when no reader is available.
                 if (!reservation) return;
                 auto info = makeServiceStreamInfo(candidate, guard->m_preparedSource, false);
-                guard->m_preparedOpeningKey = info.openingKey;
+                guard->m_preparedOpeningKey = toQStr(info.openingKey);
                 guard->m_preparedReadReservation = *reservation;
-                guard->m_activeReadReservations.insert(*reservation, info.extensionId);
+                guard->m_activeReadReservations.insert(*reservation, toQStr(info.extensionId));
                 const PlayerCoreGuard owner = guard;
                 auto *loop = owner->m_loop;
                 info.readFinished = [owner, loop, token = *reservation] {
@@ -6065,7 +6071,7 @@ void PlayerCore::prepareNext()
                         self->endReadReservation(token);
                     });
                 };
-                guard->m_backend->prepareServiceOpening(guard->m_preparedSource.url, info, false);
+                guard->m_backend->prepareServiceOpening(toStd(guard->m_preparedSource.url), info, false);
                 guard->maybeArmServiceHandoff();
 
             });
@@ -6073,12 +6079,12 @@ void PlayerCore::prepareNext()
         return;
     }
     m_preparedSource = localSource(localFileUrl(nextPath));
-    m_backend->setSourceIdentity(candidate.path, m_preparedSource.url);
+    m_backend->setSourceIdentity(toStd(candidate.path), toStd(m_preparedSource.url));
     const QString preparedUrl = stopGapless || nextPath.isEmpty()
         ? QString()
         : localFileUrl(nextPath);
     m_backendGaplessCleared = preparedUrl.isEmpty();
-    m_backend->prepareNext(preparedUrl);
+    m_backend->prepareNext(toStd(preparedUrl));
 }
 
 void PlayerCore::collapsePlayNextIfStale()
@@ -7243,7 +7249,7 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
             m_activeSource = localSource(localFileUrl(candidatePath));
             m_activePlaybackDetachedByReset = false;
             m_sessionTracker->stage(candidate, m_activeSource, false, ++m_playbackSessionGeneration);
-            m_backend->loadPaused(m_activeSource.url);
+            m_backend->loadPaused(toStd(m_activeSource.url));
             prepareNext();
         }
         return;

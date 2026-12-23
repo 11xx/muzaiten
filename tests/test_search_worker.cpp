@@ -1,7 +1,7 @@
 #include "StoreFixtureFile.h"
 #include "app/AppPaths.h"
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "search/IndexCache.h"
 #include "native/EventLoop.h"
 #include "search/SearchWorker.h"
@@ -369,7 +369,7 @@ private slots:
         QTRY_COMPARE(finished.count(), 1);
         QVERIFY(!finished.first().first().toBool());
         QVERIFY(!IndexCache::read(cachePath()).ok);
-        QCOMPARE(QDir(AppPaths::cacheDir()).entryList(QDir::Files).size(), 0);
+        QCOMPARE(QDir(QString::fromStdString(AppPaths::cacheDir())).entryList(QDir::Files).size(), 0);
     }
 
     void canceledStreamDoesNotPersist()
@@ -490,7 +490,7 @@ private slots:
         worker.reset();
         QVERIFY(canceled.load());
         QVERIFY(!IndexCache::read(cachePath()).ok);
-        QCOMPARE(QDir(AppPaths::cacheDir()).entryList(QDir::Files).size(), 0);
+        QCOMPARE(QDir(QString::fromStdString(AppPaths::cacheDir())).entryList(QDir::Files).size(), 0);
     }
 
     void supersededBuildKeepsLiveIndexInsteadOfReloadingStaleCache()

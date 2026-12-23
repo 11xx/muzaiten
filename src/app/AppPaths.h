@@ -1,7 +1,7 @@
 #pragma once
 
-#include <QString>
-#include <QStringList>
+#include <string>
+#include <vector>
 
 // Resolves the application's on-disk locations following the XDG Base Directory
 // spec, with explicit overrides. Directory accessors create directories when
@@ -20,11 +20,11 @@
 namespace AppPaths {
 
 struct Profile {
-    QString root;
-    QString data;
-    QString state;
-    QString cache;
-    QString config;
+    std::string root;
+    std::string data;
+    std::string state;
+    std::string cache;
+    std::string config;
     bool dataUsesConfig = false;
     bool stateUsesConfig = false;
     bool cacheUsesConfig = false;
@@ -32,9 +32,9 @@ struct Profile {
     bool stateExplicit = false;
     bool cacheExplicit = false;
     bool configExplicit = false;
-    QStringList protectedExplicitPaths = {};
+    std::vector<std::string> protectedExplicitPaths = {};
 
-    QString installationPath() const { return root.isEmpty() ? data : root; }
+    std::string installationPath() const { return root.empty() ? data : root; }
 };
 
 // Resolve without creating anything. The ordinary profile ignores explicit
@@ -44,15 +44,15 @@ Profile ordinaryProfile();
 Profile xdgProfile();
 void useProcessProfile(const Profile &profile);
 // Observe pending path configuration for cancellation of stale UI requests.
-QString requestedDataDir();
-QString dataDir(const Profile &profile, bool create, QString *error = nullptr);
-QString stateDir(const Profile &profile, bool create, QString *error = nullptr);
-QString cacheDir(const Profile &profile, bool create, QString *error = nullptr);
-QString configDir(const Profile &profile, bool create, QString *error = nullptr);
+std::string requestedDataDir();
+std::string dataDir(const Profile &profile, bool create, std::string *error = nullptr);
+std::string stateDir(const Profile &profile, bool create, std::string *error = nullptr);
+std::string cacheDir(const Profile &profile, bool create, std::string *error = nullptr);
+std::string configDir(const Profile &profile, bool create, std::string *error = nullptr);
 
-QString stateDir();  // XDG_STATE_HOME - state.sqlite, pending-scrobble queues
-QString cacheDir();  // XDG_CACHE_HOME - artwork.sqlite, mpd-artwork/
-QString configDir(); // XDG_CONFIG_HOME - holds the config file
+std::string stateDir();  // XDG_STATE_HOME - state.sqlite, pending-scrobble queues
+std::string cacheDir();  // XDG_CACHE_HOME - artwork.sqlite, mpd-artwork/
+std::string configDir(); // XDG_CONFIG_HOME - holds the config file
 
 // Writes a fully-commented template config file if none exists yet (no-op
 // otherwise). Reading uses the [paths] section as a precedence layer below

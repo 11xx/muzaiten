@@ -481,8 +481,8 @@ Json AppCore::ipcRuntimeInfo() const
             }
         }
     }
-    const QString stateDir = !m_ipcStateDir.isEmpty()
-        ? m_ipcStateDir
+    const std::string stateDir = !m_ipcStateDir.isEmpty()
+        ? m_ipcStateDir.toStdString()
         : AppPaths::stateDir(m_stores.profile(), false);
     return Json{
         {"protocol_version", RuntimeIpcV2::kProtocolVersion},
@@ -491,11 +491,11 @@ Json AppCore::ipcRuntimeInfo() const
         {"pid", static_cast<int64_t>(::getpid())},
         {"headless", isHeadlessRuntime()},
         {"version", std::string(muzaiten::buildVersion)},
-        {"profile", jsonqt::jstr(IpcSocket::profileId(stateDir))},
+        {"profile", IpcSocket::profileId(stateDir)},
         {"generation", jsonqt::jstr(ipcStoreGeneration())},
         {"incarnation", static_cast<int64_t>(m_ipcIncarnation)},
         {"startup_complete", startupComplete},
-        {"runtime_socket", jsonqt::jstr(m_ipc ? m_ipc->serverPath() : QString{})},
+        {"runtime_socket", m_ipc ? m_ipc->serverPath() : std::string{}},
         {"connected_clients", m_ipc ? m_ipc->connectedClientCount() : 0},
         {"queue_total_count", m_player ? static_cast<int>(m_player->queue().size()) : 0},
     };
@@ -659,7 +659,7 @@ void AppCore::publishIpcCoveringDelta(const QString &domain, const QStringList &
     };
     if (!actorId.isEmpty()) delta["actor_id"] = jsonqt::jstr(actorId);
     if (commandId != 0) delta["command_id"] = static_cast<int64_t>(commandId);
-    m_ipc->publishEvent(domain, m_ipcEffectWatermark, delta);
+    m_ipc->publishEvent(domain.toStdString(), m_ipcEffectWatermark, delta);
 }
 
 void AppCore::publishIpcMilestone(const QString &stage, quint64 commandId, const QString &actorId,
@@ -684,7 +684,7 @@ void AppCore::publishIpcMilestone(const QString &stage, quint64 commandId, const
     if (!reportingSessionId.isEmpty()) milestone["reporting_session_id"] = jsonqt::jstr(reportingSessionId);
     if (!errorCode.isEmpty()) milestone["error_code"] = jsonqt::jstr(errorCode);
     if (!errorMessage.isEmpty()) milestone["error"] = jsonqt::jstr(errorMessage);
-    m_ipc->publishEvent(QStringLiteral("milestones"), watermark, milestone);
+    m_ipc->publishEvent("milestones", watermark, milestone);
 }
 
 Json AppCore::ipcDiagnosticStatus() const
@@ -734,8 +734,8 @@ Json AppCore::ipcDiagnosticStatus() const
 
 bool AppCore::setupIpcHandler()
 {
-    m_ipc->setHandler([this](const QString &command, const Json &args) {
-        return handleIpcCommand(command, args);
+    m_ipc->setHandler([this](const std::string &command, const Json &args) {
+        return handleIpcCommand(QString::fromStdString(command), args);
     });
     if (m_runtimeIpcV2 != nullptr) {
         m_runtimeIpcV2->wireSignals();
@@ -745,15 +745,16 @@ bool AppCore::setupIpcHandler()
         const auto alive = m_alive.token();
         m_nativeConns.push_back(m_player->playInstanceChanged.connectScoped(alive,
             [this](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const QString &) {
-                if (m_inIpcCommand && !playInstanceId.isEmpty()
+                const QString qId = QString::fromStdString(playInstanceId);
+                if (m_inIpcCommand && !qId.isEmpty()
                     && (piState == muzaiten::PlayInstanceState::Pending
                         || piState == muzaiten::PlayInstanceState::Audible)
                     && m_ipcMintedPlayInstanceId.isEmpty()) {
-                    m_ipcMintedPlayInstanceId = playInstanceId;
-                    m_ipcTrackedPlayInstances.insert(playInstanceId, IpcTrackedPlayInstance{
+                    m_ipcMintedPlayInstanceId = qId;
+                    m_ipcTrackedPlayInstances.insert(qId, IpcTrackedPlayInstance{
                         m_ipcActiveCommandId,
                         m_ipcActiveActorId,
-                        playInstanceId,
+                        qId,
                         false,
                         false,
                     });
@@ -766,23 +767,25 @@ bool AppCore::setupIpcHandler()
             }));
         m_nativeConns.push_back(m_player->playInstanceDurable.connectScoped(alive,
             [this](const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId) {
-                auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
+                const QString qId = QString::fromStdString(playInstanceId);
+                auto it = m_ipcTrackedPlayInstances.find(qId);
                 if (it == m_ipcTrackedPlayInstances.end() || it->terminalEmitted || it->durableEmitted) return;
                 it->durableEmitted = true;
                 if (m_inIpcCommand) {
                     m_ipcDeferredMilestones.push_back({QStringLiteral("durable"), it->commandId, it->actorId,
-                                                       playInstanceId, {}, 0, sessionId, {}, {}});
+                                                       qId, {}, 0, sessionId, {}, {}});
                     return;
                 }
                 ++m_ipcEffectWatermark;
                 publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("play_instance"), QStringLiteral("durable")},
                                         it->actorId, it->commandId);
                 publishIpcMilestone(QStringLiteral("durable"), it->commandId, it->actorId, m_ipcEffectWatermark,
-                                    playInstanceId, {}, 0, sessionId);
+                                    qId, {}, 0, sessionId);
             }));
         m_nativeConns.push_back(m_player->playInstanceFirstAudible.connectScoped(alive,
             [this](const muzaiten::PlayInstanceId &playInstanceId) {
-                auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
+                const QString qId = QString::fromStdString(playInstanceId);
+                auto it = m_ipcTrackedPlayInstances.find(qId);
                 if (it == m_ipcTrackedPlayInstances.end() || it->terminalEmitted) return;
                 it->terminalEmitted = true;
                 const quint64 cmdId = it->commandId;
@@ -790,18 +793,20 @@ bool AppCore::setupIpcHandler()
                 m_ipcTrackedPlayInstances.erase(it);
                 if (m_inIpcCommand) {
                     m_ipcDeferredMilestones.push_back({QStringLiteral("first-audible"), cmdId, actor,
-                                                       playInstanceId, {}, 0, {}, {}, {}});
+                                                       qId, {}, 0, {}, {}, {}});
                     return;
                 }
                 ++m_ipcEffectWatermark;
                 publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("play_instance"), QStringLiteral("first_audible")},
                                         actor, cmdId);
-                publishIpcMilestone(QStringLiteral("first-audible"), cmdId, actor, m_ipcEffectWatermark, playInstanceId);
+                publishIpcMilestone(QStringLiteral("first-audible"), cmdId, actor, m_ipcEffectWatermark, qId);
             }));
         m_nativeConns.push_back(m_player->playInstanceSuperseded.connectScoped(alive,
             [this](const muzaiten::PlayInstanceId &playInstanceId,
                    const muzaiten::PlayInstanceId &supersededByPlayInstanceId) {
-                auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
+                const QString qId = QString::fromStdString(playInstanceId);
+                const QString qBy = QString::fromStdString(supersededByPlayInstanceId);
+                auto it = m_ipcTrackedPlayInstances.find(qId);
                 if (it == m_ipcTrackedPlayInstances.end() || it->terminalEmitted) return;
                 it->terminalEmitted = true;
                 const quint64 cmdId = it->commandId;
@@ -810,19 +815,20 @@ bool AppCore::setupIpcHandler()
                 m_ipcTrackedPlayInstances.erase(it);
                 if (m_inIpcCommand) {
                     m_ipcDeferredMilestones.push_back({QStringLiteral("superseded"), cmdId, actor,
-                                                       playInstanceId, supersededByPlayInstanceId, byCmd, {}, {}, {}});
+                                                       qId, qBy, byCmd, {}, {}, {}});
                     return;
                 }
                 ++m_ipcEffectWatermark;
                 publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("play_instance"), QStringLiteral("superseded")},
                                         actor, cmdId);
                 publishIpcMilestone(QStringLiteral("superseded"), cmdId, actor, m_ipcEffectWatermark,
-                                    playInstanceId, supersededByPlayInstanceId, byCmd);
+                                    qId, qBy, byCmd);
             }));
         m_nativeConns.push_back(m_player->playInstanceFailed.connectScoped(alive,
             [this](const muzaiten::PlayInstanceId &playInstanceId,
                    const QString &errorCode, const QString &errorMessage) {
-                auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
+                const QString qId = QString::fromStdString(playInstanceId);
+                auto it = m_ipcTrackedPlayInstances.find(qId);
                 if (it == m_ipcTrackedPlayInstances.end() || it->terminalEmitted) return;
                 it->terminalEmitted = true;
                 const quint64 cmdId = it->commandId;
@@ -830,14 +836,14 @@ bool AppCore::setupIpcHandler()
                 m_ipcTrackedPlayInstances.erase(it);
                 if (m_inIpcCommand) {
                     m_ipcDeferredMilestones.push_back({QStringLiteral("failed"), cmdId, actor,
-                                                       playInstanceId, {}, 0, {}, errorCode, errorMessage});
+                                                       qId, {}, 0, {}, errorCode, errorMessage});
                     return;
                 }
                 ++m_ipcEffectWatermark;
                 publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("play_instance"), QStringLiteral("failed")},
                                         actor, cmdId);
                 publishIpcMilestone(QStringLiteral("failed"), cmdId, actor, m_ipcEffectWatermark,
-                                    playInstanceId, {}, 0, {}, errorCode, errorMessage);
+                                    qId, {}, 0, {}, errorCode, errorMessage);
             }));
         const auto notifyQueueDelta = [this](const QString &key) {
             if (m_inIpcCommand) return;
@@ -854,7 +860,7 @@ bool AppCore::setupIpcHandler()
             m_nativeConns.push_back(m_output->runtimePromptOpened.connectScoped(alive, [this](const muzaiten::RuntimePrompt &) {
                 ++m_ipcEffectWatermark;
                 if (m_ipc) {
-                    m_ipc->publishEvent(QStringLiteral("prompts"), m_ipcEffectWatermark, Json{
+                    m_ipc->publishEvent("prompts", m_ipcEffectWatermark, Json{
                         {"type", "prompt-opened"},
                         {"prompt", ipcPromptJson()},
                     });
@@ -863,7 +869,7 @@ bool AppCore::setupIpcHandler()
             m_nativeConns.push_back(m_output->takeoverPromptClosed.connectScoped(alive, [this](quint64 requestId) {
                 ++m_ipcEffectWatermark;
                 if (m_ipc) {
-                    m_ipc->publishEvent(QStringLiteral("prompts"), m_ipcEffectWatermark, Json{
+                    m_ipc->publishEvent("prompts", m_ipcEffectWatermark, Json{
                         {"type", "prompt-closed"},
                         {"request_id", static_cast<int64_t>(requestId)},
                     });
@@ -871,9 +877,10 @@ bool AppCore::setupIpcHandler()
             }));
         }
     }
-    m_ipcStateDir = AppPaths::stateDir(m_stores.profile(), true);
-    if (!m_ipc->listenForRuntime(m_ipcStateDir)) {
-        muzaiten::native::logWarnf("muzaiten: IPC socket unavailable: %s", qPrintable(m_ipc->lastError()));
+    const std::string stateDirStd = AppPaths::stateDir(m_stores.profile(), true);
+    m_ipcStateDir = QString::fromStdString(stateDirStd);
+    if (!m_ipc->listenForRuntime(stateDirStd)) {
+        muzaiten::native::logWarnf("muzaiten: IPC socket unavailable: %s", m_ipc->lastError().c_str());
         return false;
     }
     return true;
@@ -1121,8 +1128,8 @@ Json AppCore::ipcStatus() const
     status["incarnation"] = static_cast<int64_t>(m_ipcIncarnation);
     if (m_player != nullptr) {
         const auto piId = m_player->playInstanceId();
-        if (!piId.isEmpty()) {
-            status["play_instance_id"] = jsonqt::jstr(piId);
+        if (!piId.empty()) {
+            status["play_instance_id"] = piId;
         }
         const char *piStateName = "none";
         switch (m_player->playInstanceState()) {
@@ -1160,18 +1167,18 @@ Json AppCore::ipcStatus() const
         };
         Json object{
             {"route", jsonqt::jstr(routeNames.value(output.route))},
-            {"transport", jsonqt::jstr(output.transport)},
+            {"transport", output.transport},
         };
-        if (!output.transportNote.isEmpty()) {
-            object["transport_note"] = jsonqt::jstr(output.transportNote);
+        if (!output.transportNote.empty()) {
+            object["transport_note"] = output.transportNote;
         }
-        if (!output.preferredEndpoint.isEmpty()) {
-            object["preferred"] = jsonqt::jstr(output.preferredEndpoint);
-            object["preferred_label"] = jsonqt::jstr(output.preferredLabel);
+        if (!output.preferredEndpoint.empty()) {
+            object["preferred"] = output.preferredEndpoint;
+            object["preferred_label"] = output.preferredLabel;
             object["preferred_available"] = output.preferredAvailable;
         }
-        if (!output.currentEndpoint.isEmpty()) {
-            object["current"] = jsonqt::jstr(output.currentEndpoint);
+        if (!output.currentEndpoint.empty()) {
+            object["current"] = output.currentEndpoint;
         }
         status["output"] = std::move(object);
     }
@@ -1486,8 +1493,8 @@ Json AppCore::handleIpcCommand(const QString &command, const Json &args)
     const auto *req = m_ipc ? m_ipc->currentRequest() : nullptr;
     const auto caps = req ? req->capabilities : muzaiten::ipc::ClientCapabilities::legacyDefault();
     const QString argsActor = jsonqt::qstr(args, "actor_id").trimmed();
-    const QString effectiveActor = (req && !req->actorId.isEmpty())
-        ? req->actorId
+    const QString effectiveActor = (req && !req->actorId.empty())
+        ? QString::fromStdString(req->actorId)
         : (!argsActor.isEmpty() ? argsActor : PlayerCore::defaultActorId());
     const quint64 effectiveCommandId = req ? req->commandId : 0;
 
@@ -1499,7 +1506,7 @@ Json AppCore::handleIpcCommand(const QString &command, const Json &args)
             const QString tierText = jsonqt::hasField(args, "access_tier")
                 ? jsonqt::qstr(args, "access_tier")
                 : jsonqt::qstr(args, "tier");
-            const auto parsed = muzaiten::parseAccessTier(tierText);
+            const auto parsed = muzaiten::parseAccessTier(tierText.toStdString());
             if (!parsed.has_value()) {
                 return codedError(QStringLiteral("invalid-tier"), QStringLiteral("Unknown access tier"));
             }
@@ -1514,11 +1521,11 @@ Json AppCore::handleIpcCommand(const QString &command, const Json &args)
             requireGen = jsonqt::boolField(args, "require_generation");
         }
         if (m_ipc != nullptr) {
-            QString errCode, errMsg;
-            if (!m_ipc->configureCurrentClient(jsonqt::qstr(args, "client_id").trimmed(),
-                                               jsonqt::qstr(args, "actor_id").trimmed(),
+            std::string errCode, errMsg;
+            if (!m_ipc->configureCurrentClient(jsonqt::qstr(args, "client_id").trimmed().toStdString(),
+                                               jsonqt::qstr(args, "actor_id").trimmed().toStdString(),
                                                requestedCaps, requireGen, &errCode, &errMsg)) {
-                return codedError(errCode, errMsg);
+                return codedError(QString::fromStdString(errCode), QString::fromStdString(errMsg));
             }
         }
         const auto *updated = m_ipc ? m_ipc->currentRequest() : nullptr;
@@ -1527,9 +1534,9 @@ Json AppCore::handleIpcCommand(const QString &command, const Json &args)
             {"protocol_version", RuntimeIpcV2::kProtocolVersion},
             {"multiplexed_requests", true},
             {"v2_capabilities", RuntimeIpcV2::v2Capabilities()},
-            {"client_id", jsonqt::jstr(updated ? updated->clientId : QString{})},
-            {"actor_id", jsonqt::jstr(updated && !updated->actorId.isEmpty() ? updated->actorId : effectiveActor)},
-            {"tier", jsonqt::jstr(muzaiten::accessTierName(effectiveCaps.tier))},
+            {"client_id", updated ? updated->clientId : std::string{}},
+            {"actor_id", updated && !updated->actorId.empty() ? updated->actorId : effectiveActor.toStdString()},
+            {"tier", std::string(muzaiten::accessTierName(effectiveCaps.tier))},
             {"capabilities", effectiveCaps.toJson()},
             {"incarnation", static_cast<int64_t>(m_ipcIncarnation)},
             {"queue_revision", static_cast<int64_t>(m_player ? m_player->queueRevision() : 0)},
@@ -1553,15 +1560,15 @@ Json AppCore::handleIpcCommand(const QString &command, const Json &args)
     }
 
     // I14 / I13: Access-tier gate before any generation/dedup/state mutation.
-    QString denial;
-    if (!muzaiten::ipc::isRuntimeCommandAllowed(caps, command, args, &denial)) {
-        return codedError(QStringLiteral("unauthorized-tier"), denial);
+    std::string denial;
+    if (!muzaiten::ipc::isRuntimeCommandAllowed(caps, command.toStdString(), args, &denial)) {
+        return codedError(QStringLiteral("unauthorized-tier"), QString::fromStdString(denial));
     }
 
     // I1: Store generation fencing (both envelope and typed occurrence/play_instance refs).
     const QString hostGen = ipcStoreGeneration();
     const bool hasGen = req ? req->hasStoreGeneration : jsonqt::hasField(args, "store_generation");
-    const QString cmdGen = req ? req->storeGeneration : jsonqt::qstr(args, "store_generation");
+    const QString cmdGen = req ? QString::fromStdString(req->storeGeneration) : jsonqt::qstr(args, "store_generation");
     const bool requireGen = req && req->requireGeneration;
     const bool genMismatch = (hasGen || (requireGen && !hostGen.isEmpty())) && (cmdGen != hostGen);
     bool typedRefGenMismatch = false;
@@ -1602,7 +1609,7 @@ Json AppCore::handleIpcCommand(const QString &command, const Json &args)
     // Read-only, session-handshake, and sensitive extension sign-in/vault commands
     // bypass the mutating reply dedup cache so one-time launch URLs and credential
     // operations are never cached or replayed.
-    const auto category = muzaiten::ipc::classifyRuntimeCommand(command, args);
+    const auto category = muzaiten::ipc::classifyRuntimeCommand(command.toStdString(), args);
     const bool isSensitiveAuthOrVault = command.startsWith(QLatin1String("extension-signin-"))
         || command.startsWith(QLatin1String("extension-vault-"))
         || command == QLatin1String("scrobbler-add")
@@ -1629,7 +1636,10 @@ Json AppCore::handleIpcCommand(const QString &command, const Json &args)
     if (useDedup) {
         sweepExpiredIpcDedupEntries(nowMs);
         dedupKey = effectiveActor + QLatin1Char('\x1f') + hostGen;
-        payloadHash = req ? req->canonicalPayloadHash : QByteArray{};
+        payloadHash = req
+            ? QByteArray(reinterpret_cast<const char *>(req->canonicalPayloadHash.data()),
+                         static_cast<qsizetype>(req->canonicalPayloadHash.size()))
+            : QByteArray{};
         if (auto windowIt = m_ipcDedupWindows.find(dedupKey); windowIt != m_ipcDedupWindows.end()) {
             m_ipcDedupActorLru.splice(m_ipcDedupActorLru.begin(), m_ipcDedupActorLru, windowIt->lruIt);
             windowIt->lastAccessMs = nowMs;
@@ -1847,7 +1857,10 @@ Json AppCore::dispatchIpcCommand(const QString &command, const Json &args,
             ? static_cast<quint64>(std::max<qint64>(0, jsonqt::int64Field(args, "since_revision", 0)))
             : m_ipcEffectWatermark;
         if (m_ipc != nullptr) {
-            m_ipc->setCurrentClientSubscribed(true, domains, sinceRev);
+            std::vector<std::string> stdDomains;
+            stdDomains.reserve(static_cast<std::size_t>(domains.size()));
+            for (const QString &d : domains) stdDomains.push_back(d.toStdString());
+            m_ipc->setCurrentClientSubscribed(true, stdDomains, sinceRev);
         }
         Json out{
             {"subscribed", true},
@@ -1872,7 +1885,7 @@ Json AppCore::dispatchIpcCommand(const QString &command, const Json &args,
     if (command == QLatin1String("ack")) {
         const quint64 ackRev = static_cast<quint64>(std::max<qint64>(0, jsonqt::int64Field(args, "revision", 0)));
         bool rebaseRequired = false;
-        quint64 droppedDeltas = 0;
+        std::uint64_t droppedDeltas = 0;
         if (m_ipc != nullptr) {
             m_ipc->acknowledgeCurrentClientRevision(ackRev, &rebaseRequired, &droppedDeltas);
         }
@@ -1949,7 +1962,7 @@ Json AppCore::dispatchIpcCommand(const QString &command, const Json &args,
     }
     if (command == QLatin1String("playback-timing")) {
         if (jsonqt::hasField(args, "profile")
-            && jsonqt::qstr(args, "profile") != IpcSocket::profileId(m_ipcStateDir))
+            && jsonqt::qstr(args, "profile") != QString::fromStdString(IpcSocket::profileId(m_ipcStateDir.toStdString())))
             return error(QStringLiteral("The runtime owns a different profile"), QStringLiteral("wrong-profile"));
         return TimingControl::handle(*m_ipc, command, args);
     }
@@ -1974,7 +1987,7 @@ Json AppCore::dispatchIpcCommand(const QString &command, const Json &args,
         const auto caps = req ? req->capabilities : muzaiten::ipc::ClientCapabilities::legacyDefault();
         const auto reply = m_output->resolveDsdTakeover(static_cast<quint64>(reqIdRaw), accepted, caps.promptAccessTier());
         if (reply.status != muzaiten::PromptReplyStatus::Accepted) {
-            Json out = error(reply.errorMessage, reply.errorCode);
+            Json out = error(QString::fromStdString(reply.errorMessage), QString::fromStdString(reply.errorCode));
             out["request_id"] = reqIdRaw;
             return out;
         }
@@ -2468,10 +2481,10 @@ Json AppCore::dispatchIpcCommand(const QString &command, const Json &args,
         if (!jsonqt::hasField(args, "store_generation"))
             return error(QStringLiteral("Select the running Core generation"));
         GenreSettingsEdit edit;
-        const auto term = jsonqt::qstr(args, "term");
+        const auto term = jsonqt::qstr(args, "term").toStdString();
         const auto action = jsonqt::qstr(args, "action");
         if (action == QLatin1String("set")) {
-            edit = EditGenreAlias{term, jsonqt::qstr(args, "canonical")};
+            edit = EditGenreAlias{term, jsonqt::qstr(args, "canonical").toStdString()};
         } else if (action == QLatin1String("remove")) {
             edit = EditGenreAlias{term, std::nullopt};
         } else if (action == QLatin1String("ignore") || action == QLatin1String("unignore")) {

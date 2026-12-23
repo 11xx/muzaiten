@@ -1,18 +1,14 @@
 #pragma once
 
 #include "core/QueueRevision.h"
-#include "core/ScanRoot.h"
+#include "core/ScanFile.h"
 #include "domain/AuthorityTypes.h"
+#include "domain/CatalogueObservationInterface.h"
 #include "domain/HistoryStore.h"
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/PlacementWalk.h"
 
-#include <QByteArray>
-
 class ExtensionHost;
-namespace ExtensionCatalogue { class PreparedObservation; }
-
-struct Track;
 
 namespace muzaiten::domain {
 
@@ -32,14 +28,14 @@ struct AdmitCatalogue {
 
 class AdmitObservation {
 public:
-    const ExtensionCatalogue::PreparedObservation *selection() const { return checked.get(); }
+    const PreparedCatalogueObservation *selection() const { return checked.get(); }
 
 private:
     friend class ::ExtensionHost;
-    explicit AdmitObservation(std::shared_ptr<const ExtensionCatalogue::PreparedObservation> selection)
+    explicit AdmitObservation(std::shared_ptr<const PreparedCatalogueObservation> selection)
         : checked(std::move(selection)) {}
 
-    std::shared_ptr<const ExtensionCatalogue::PreparedObservation> checked;
+    std::shared_ptr<const PreparedCatalogueObservation> checked;
 };
 
 struct SetOriginTrust {
@@ -87,7 +83,7 @@ struct ChangeRatingIntent {
     std::int64_t intent;
     std::optional<std::string> previousAttempt;
     std::optional<std::int64_t> observedVersion = {};
-    QByteArray observedBasis = {};
+    std::string observedBasis = {};
 };
 
 struct ResolveRatingDifference {
@@ -100,13 +96,12 @@ struct SplitRatingBinding {
 };
 
 struct FileTagCapture {
-    explicit FileTagCapture(const Track &completed);
-
-    QString path, codec;
-    qint64 size, modified, duration;
-    int bitrate, sampleRate, channels, bitDepth;
-    QByteArray archive;
-    qint64 archiveSize;
+    std::string path, codec;
+    std::int64_t size = 0, modified = 0, duration = 0;
+    int bitrate = 0, sampleRate = 0, channels = 0, bitDepth = 0;
+    std::vector<std::uint8_t> archive;
+    std::int64_t archiveSize = 0;
+    bool hasError = false;
 };
 
 struct RatingPublicationRead {
@@ -512,7 +507,7 @@ struct ListenCommand {
     std::optional<std::uint64_t> expectedFrontier;
     musicdata::Bytes display = {};
     std::string occurrence = {};
-    QByteArray snapshot = {};
+    std::string snapshot = {};
     std::optional<NativeListenAssociation> association = {};
 };
 

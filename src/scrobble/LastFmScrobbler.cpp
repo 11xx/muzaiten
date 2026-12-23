@@ -182,7 +182,7 @@ QString LastFmScrobbler::RouteKey::digest() const
     feedQ(sharedSecret);
     feedQ(sessionKey);
     feedQ(historyPath);
-    feedQ(deliveryPath.file.path());
+    feed(deliveryPath.file.path());
     feedQ(deliveryPath.generation);
     feed(deliveryPath.legacyBridge ? "1" : "0");
     return QString::fromStdString(hash.finalizeHex());
@@ -416,7 +416,8 @@ void LastFmScrobbler::applyConfiguration(ScrobblePermit permit, bool enabled, bo
     const QString trimmedKey = apiKey.trimmed();
     const QString trimmedSecret = sharedSecret.trimmed();
     const QString trimmedSession = sessionKey.trimmed();
-    const RouteKey newRoute{m_apiEndpoint, trimmedKey, trimmedSecret, trimmedSession, history.path(), delivery};
+    const QString historyStr = QString::fromStdString(history.path());
+    const RouteKey newRoute{m_apiEndpoint, trimmedKey, trimmedSecret, trimmedSession, historyStr, delivery};
     const ScrobblePermit effectivePermit = updatePermit ? permit : m_sessionPermit;
     const bool activeConfig = enabled && uploadAllowed && !credentialPending
         && scrobbleCurrent(effectivePermit) && newRoute.isValid();
@@ -461,7 +462,7 @@ void LastFmScrobbler::applyConfiguration(ScrobblePermit permit, bool enabled, bo
     m_apiKey = trimmedKey;
     m_sharedSecret = trimmedSecret;
     m_sessionKey = trimmedSession;
-    m_historyPath = history.path();
+    m_historyPath = historyStr;
     m_deliveryPath = delivery;
     m_history.select(history, delivery, ListenHistoryStore::LastFm);
     if (retireExistingRoute) {

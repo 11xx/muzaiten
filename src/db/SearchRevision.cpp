@@ -1,5 +1,5 @@
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "core/FileIdentity.h"
 #include "core/ThreadGuard.h"
 #include "native/Crypto.h"
@@ -146,7 +146,7 @@ bool Database::ensureSearchRevision()
     }
     if (complete && haveMpdRevision) return true;
 
-    SqlUtil::Savepoint migration(m_db, &m_lastError);
+    SqlUtil::SavepointQt migration(m_db, &m_lastError);
     if (!migration.active()) return false;
     const auto exec = [&](const QString &sql) {
         return SqlUtil::exec(m_db, sql, &m_lastError);

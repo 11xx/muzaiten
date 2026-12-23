@@ -211,15 +211,6 @@ Outcome publish(std::string_view path, std::span<const std::uint8_t> bytes, bool
     return replace ? replaceAtomically(nativePath, bytes) : publishExclusively(nativePath, bytes);
 }
 
-Outcome publish(const QString &path, const QByteArray &bytes, bool replace)
-{
-    const QByteArray utf8 = path.toUtf8();
-    const auto span = std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t *>(bytes.constData()),
-        static_cast<std::size_t>(bytes.size()));
-    return publish(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), span, replace);
-}
-
 void setBeforePublishHookForTesting(std::function<void()> hook)
 {
     beforePublishHook = std::move(hook);

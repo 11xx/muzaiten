@@ -172,7 +172,7 @@ QJsonObject observeLibrary(LibraryReader::Stores &stores, const QDir &music)
     stores.library.enrichTrackForStatus(rated);
     return {{"library", lookups}, {"rating", QJsonObject{
         {"raw_tag", rawRating(music.filePath(chorus))}, {"scanned", rated.rating0To100},
-        {"effective", rated.effectiveRating0To100}, {"stars", Rating::displayText(rated.effectiveRating0To100)},
+        {"effective", rated.effectiveRating0To100}, {"stars", QString::fromStdString(Rating::displayText(rated.effectiveRating0To100))},
         {"musicbee_source", rated.ratingSource == Rating::Source::MusicBeeCompatible},
         {"has_user_rating", rated.hasUserRating}}}};
 }

@@ -88,8 +88,10 @@ void MpdImportWorker::run()
     };
     MpdClient client;
     client.setCancelFlag(m_cancel.get());
-    if (!client.connectToServer(m_host, m_port, m_timeoutMs, &error)
-        || !client.authenticate(m_password, m_timeoutMs, &error)) {
+    std::string clientError;
+    if (!client.connectToServer(m_host.toStdString(), m_port, m_timeoutMs, &clientError)
+        || !client.authenticate(m_password.toStdString(), m_timeoutMs, &clientError)) {
+        error = QString::fromStdString(clientError);
         fail();
         return;
     }
@@ -98,15 +100,13 @@ void MpdImportWorker::run()
     AdvisoryFileLock importLock;
     auto writer = m_writer;
     if (!writer) {
-        const QByteArray lockPathBytes = (m_databasePath.path() + QStringLiteral(".mpd-import.lock")).toUtf8();
-        const std::filesystem::path lockPath(
-            std::string(lockPathBytes.constData(), static_cast<std::size_t>(lockPathBytes.size())));
+        const std::filesystem::path lockPath(m_databasePath.path() + ".mpd-import.lock");
         if (!importLock.tryLock(lockPath)) {
             error = QStringLiteral("Could not reserve the MPD import for this library");
             fail();
             return;
         }
-        if (!database.open(m_databasePath.path())) {
+        if (!database.open(QString::fromStdString(m_databasePath.path()))) {
             error = database.lastError();
             fail();
             return;
@@ -126,12 +126,12 @@ void MpdImportWorker::run()
         }
     } while (more);
 
-    const QString batchId = QString::fromStdString(muzaiten::native::randomUuidV4());
-    QVector<MpdTrack> tracks;
-    qsizetype batchBytes = 0;
+    const std::string batchId = muzaiten::native::randomUuidV4();
+    std::vector<MpdTrack> tracks;
+    std::size_t batchBytes = 0;
     int imported = 0;
     const auto flush = [&] {
-        if (tracks.isEmpty()) return true;
+        if (tracks.empty()) return true;
         const auto count = tracks.size();
         if (!writer(MpdCatalogue::Stage{batchId, std::move(tracks)}, m_cancel, more, error)) return false;
         tracks.clear();
@@ -142,7 +142,8 @@ void MpdImportWorker::run()
     };
     const auto receive = [&](MpdTrack track) {
         const auto bytes = MpdCatalogue::bytes(track);
-        if (bytes > MpdCatalogue::batchBytes || imported > std::numeric_limits<int>::max() - tracks.size() - 1) {
+        if (bytes > MpdCatalogue::batchBytes
+            || static_cast<std::size_t>(imported) > static_cast<std::size_t>(std::numeric_limits<int>::max()) - tracks.size() - 1) {
             error = QStringLiteral("MPD catalogue exceeds the import size limit");
             return false;
         }
@@ -151,8 +152,13 @@ void MpdImportWorker::run()
         tracks.push_back(std::move(track));
         return tracks.size() < MpdCatalogue::batchRows || flush();
     };
-    if (!client.streamListAllInfo(receive, &error) || !flush()
-        || !writer(MpdCatalogue::Publish{batchId, QStringLiteral("local"), m_musicDirectory, m_configPath},
+    if (!client.streamListAllInfo(receive, &clientError)) {
+        if (error.isEmpty()) error = QString::fromStdString(clientError);
+        fail(imported);
+        return;
+    }
+    if (!flush()
+        || !writer(MpdCatalogue::Publish{batchId, "local", m_musicDirectory.toStdString(), m_configPath.toStdString()},
             m_cancel, more, error)) {
         fail(imported);
         return;

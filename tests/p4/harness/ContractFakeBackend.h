@@ -18,37 +18,37 @@ public:
     ContractFakeBackend();
 
     void setProfile(const PlaybackProfile &profile) override;
-    void setTimingAttempt(quint64 attempt) override;
-    void play(const QString &url) override;
-    void loadPaused(const QString &url) override;
-    void prepareNext(const QString &url) override;
-    void setSourceIdentity(const QString &stableMediaUri, const QString &resolvedUrl) override;
-    void setServiceStreamInfo(const QString &resolvedUrl, const ServiceStreamInfo &info) override;
+    void setTimingAttempt(std::uint64_t attempt) override;
+    void play(const std::string &url) override;
+    void loadPaused(const std::string &url) override;
+    void prepareNext(const std::string &url) override;
+    void setSourceIdentity(const std::string &stableMediaUri, const std::string &resolvedUrl) override;
+    void setServiceStreamInfo(const std::string &resolvedUrl, const ServiceStreamInfo &info) override;
 
     bool canArmServiceHandoff() const override;
-    bool armServiceHandoff(quint64 generation, quint64 attempt) override;
+    bool armServiceHandoff(std::uint64_t generation, std::uint64_t attempt) override;
     void withdrawServiceHandoff() override;
 
-    void prepareServiceOpening(const QString &url, const ServiceStreamInfo &info, bool preload) override;
-    bool preparedServiceOpeningUsable(const QString &url, const QString &openingKey = {}) const override;
+    void prepareServiceOpening(const std::string &url, const ServiceStreamInfo &info, bool preload) override;
+    bool preparedServiceOpeningUsable(const std::string &url, const std::string &openingKey = {}) const override;
     void discardPreparedServiceOpening() override;
-    void fetchSpeculativeOpening(const QString &url, const ServiceStreamInfo &info, SpeculativeDone done) override;
-    void purgeServiceOpenings(const QString &extensionId = {}, const QString &connectionId = {},
-                              const QString &leaseId = {}) override;
+    void fetchSpeculativeOpening(const std::string &url, const ServiceStreamInfo &info, SpeculativeDone done) override;
+    void purgeServiceOpenings(const std::string &extensionId = {}, const std::string &connectionId = {},
+                              const std::string &leaseId = {}) override;
     void setGaplessStopPending(bool pending) override;
 
     void pause() override;
     void resume() override;
     void stop() override;
-    void seek(qint64 positionMs) override;
+    void seek(std::int64_t positionMs) override;
     void setVolume(double volume0To1) override;
-    void setOutputMode(OutputMode mode, const QString &dsdDevice = {}) override;
+    void setOutputMode(OutputMode mode, const std::string &dsdDevice = {}) override;
 
     State state() const override { return m_state; }
     bool hasSource() const override { return !m_source.isEmpty(); }
     bool sourceStartPending() const override;
-    qint64 position() const override { return m_positionMs; }
-    qint64 duration() const override { return m_durationMs; }
+    std::int64_t position() const override { return m_positionMs; }
+    std::int64_t duration() const override { return m_durationMs; }
     void stabilizeGaplessHandoff() override;
     void onGaplessTrackAdvanced() override;
 

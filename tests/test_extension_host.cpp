@@ -2,7 +2,7 @@
 #include "core/MediaRef.h"
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "extensions/ExtensionArtworkWorker.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionCatalogueWire.h"
@@ -582,7 +582,7 @@ void ExtensionHostTest::restartWaitsForAccountIdentity()
     QCOMPARE(owner->account, account);
     const auto observation = fixture.host->prepareExtensionTrackObservation(track);
     QVERIFY(observation);
-    QCOMPARE(observation->selection()->subjectIdentity().account, account);
+    QCOMPARE(QString::fromStdString(observation->selection()->domainSubjectIdentity().account), account);
 }
 
 // Claim: a no-ack helper retains reports, disable demands explicit backlog

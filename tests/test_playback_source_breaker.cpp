@@ -23,27 +23,27 @@ using namespace Qt::StringLiterals;
 class BreakerFakeBackend final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
-    void play(const QString &url) override
+    void setTimingAttempt(std::uint64_t attempt) override { m_timingAttempt = attempt; }
+    void play(const std::string &url) override
     {
         noteTransportRequest();
-        m_source = url;
+        m_source = QString::fromStdString(url);
         m_state = State::Playing;
-        playedUrls.push_back(url);
+        playedUrls.push_back(m_source);
         emit firstAudioRendered(std::exchange(m_timingAttempt, 0));
     }
-    void loadPaused(const QString &url) override
+    void loadPaused(const std::string &url) override
     {
         noteTransportRequest();
-        m_source = url;
+        m_source = QString::fromStdString(url);
         m_state = State::Paused;
     }
-    void prepareNext(const QString &url) override { preparedUrls.push_back(url); }
-    void prepareServiceOpening(const QString &, const ServiceStreamInfo &info, bool) override
+    void prepareNext(const std::string &url) override { preparedUrls.push_back(QString::fromStdString(url)); }
+    void prepareServiceOpening(const std::string &, const ServiceStreamInfo &info, bool) override
     {
         if (info.readFinished) info.readFinished();
     }
-    void fetchSpeculativeOpening(const QString &, const ServiceStreamInfo &info, SpeculativeDone done) override
+    void fetchSpeculativeOpening(const std::string &, const ServiceStreamInfo &info, SpeculativeDone done) override
     {
         if (info.readFinished) info.readFinished();
         if (done) done(true);
@@ -56,12 +56,12 @@ public:
         m_source.clear();
         m_state = State::Stopped;
     }
-    void seek(qint64) override { noteTransportRequest(); }
+    void seek(std::int64_t) override { noteTransportRequest(); }
     void setVolume(double) override {}
     State state() const override { return m_state; }
     bool hasSource() const override { return !m_source.isEmpty(); }
-    qint64 position() const override { return 0; }
-    qint64 duration() const override { return 180000; }
+    std::int64_t position() const override { return 0; }
+    std::int64_t duration() const override { return 180000; }
 
     void finishCurrent() { emit finished(); }
 
@@ -196,7 +196,7 @@ private:
         src.queueOccurrenceId = track.queueOccurrenceId;
         src.representation.mode = StreamRepresentation::Mode::Ranged;
         src.representation.contentLength = 1024 * 1024;
-        src.representation.identity = u"rep-1"_s;
+        src.representation.identity = "rep-1";
         Async::Result<PlayableSource> out;
         out.status = Async::Status::Ok;
         out.value = std::move(src);
@@ -237,7 +237,7 @@ Async::Result<PlayableSource> makeOkSource(const Track &track, qint64 nowMs = 10
     src.queueOccurrenceId = track.queueOccurrenceId;
     src.representation.mode = StreamRepresentation::Mode::Ranged;
     src.representation.contentLength = 1024 * 1024;
-    src.representation.identity = u"rep-1"_s;
+    src.representation.identity = "rep-1";
     Async::Result<PlayableSource> out;
     out.status = Async::Status::Ok;
     out.value = std::move(src);

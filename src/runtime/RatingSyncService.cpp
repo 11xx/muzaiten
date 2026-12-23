@@ -215,11 +215,18 @@ void RatingSyncService::selectTrackForRating(QString path, std::function<void(Tr
             if (*capture && native && scanWitnessMatchesPersisted((*capture)->witness, native)
                 && (*capture)->version == selected.version) {
                 const auto &current = **capture;
-                const auto metadata = MetadataBlob::decodeChecked(QByteArray::fromRawData(
-                    reinterpret_cast<const char *>(current.archive.data()), current.archive.size()), current.archiveSize, 256 * 1024);
+                const auto metadata = MetadataBlob::decodeChecked(
+                    std::span<const std::uint8_t>(current.archive.data(), current.archive.size()),
+                    current.archiveSize, 256 * 1024);
                 if (metadata) {
-                    track->title = metadata->tags.value(QStringLiteral("TITLE")).value(0);
-                    track->albumTitle = metadata->tags.value(QStringLiteral("ALBUM")).value(0);
+                    const auto firstTag = [&](const char *key) -> QString {
+                        const auto it = metadata->tags.find(key);
+                        return (it != metadata->tags.end() && !it->second.empty())
+                            ? QString::fromStdString(it->second.front())
+                            : QString{};
+                    };
+                    track->title = firstTag("TITLE");
+                    track->albumTitle = firstTag("ALBUM");
                     track->localFile = LocalFileIdentity{QString::fromStdString(selected.file), selected.version, *native};
                     auto &identity = track->localCatalogue.emplace();
                     identity.recording = QString::fromStdString(selected.recording);
@@ -871,7 +878,7 @@ void RatingSyncService::resolve(const muzaiten::domain::RatingReviewRow &row, bo
     const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
     using Action = ChangeRatingIntent::Action;
     CoreCommand command{id, ChangeRatingIntent{apply ? Action::Apply : Action::Cancel,
-        row.target.id, row.attempt, apply ? row.version : std::nullopt, apply ? row.observedBasis : QByteArray{}}, {}};
+        row.target.id, row.attempt, apply ? row.version : std::nullopt, apply ? row.observedBasis : std::string{}}, {}};
     if (row.difference) command.body = ResolveRatingDifference{*row.difference, apply};
     auto sent = m_coreOwner->submit(m_alive.token(), std::move(command),
         [this, reply, apply](CoreResult<CoreCommandOutcome> result) {

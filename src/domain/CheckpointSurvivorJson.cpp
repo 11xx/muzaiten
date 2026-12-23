@@ -1,8 +1,5 @@
 #include "domain/CheckpointSurvivorJson.h"
 
-#include <QByteArray>
-#include <QString>
-
 #include <string>
 
 namespace muzaiten::domain {
@@ -95,11 +92,16 @@ const char *uncertaintyName(SurvivorUncertaintyKind kind)
 
 Json segmentJson(const musicdata::BundleRecoveryPoint &segment)
 {
-    const QByteArray digest(reinterpret_cast<const char *>(segment.digest.data()),
-        static_cast<qsizetype>(segment.digest.size()));
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(segment.digest.size() * 2);
+    for (const std::uint8_t b : segment.digest) {
+        hex.push_back(kHex[b >> 4]);
+        hex.push_back(kHex[b & 0x0Fu]);
+    }
     return {
         {"generation", segment.generation},
-        {"sha256", digest.toHex().toStdString()},
+        {"sha256", std::move(hex)},
     };
 }
 

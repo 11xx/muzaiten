@@ -30,7 +30,7 @@ void PortableReadBarrierTest::multipleLanesOnSameWorkerThreadDoNotDeadlock()
     QThread worker;
     worker.start();
 
-    const QString dbFile = QStringLiteral("/virtual/core-two-lanes.sqlite");
+    const std::string dbFile = "/virtual/core-two-lanes.sqlite";
     std::atomic_int closeCount1{0};
     std::atomic_int closeCount2{0};
     std::unique_ptr<PortableReadLane> lane1;
@@ -92,7 +92,7 @@ void PortableReadBarrierTest::multipleLanesOnSameWorkerThreadDoNotDeadlock()
 
 void PortableReadBarrierTest::barrierOnLaneOwningThreadDoesNotDeadlock()
 {
-    const QString dbFile = QStringLiteral("/virtual/core-same-thread.sqlite");
+    const std::string dbFile = "/virtual/core-same-thread.sqlite";
     int closed1 = 0;
     int closed2 = 0;
     PortableReadLane lane1(dbFile, [&] { ++closed1; });
@@ -110,7 +110,7 @@ void PortableReadBarrierTest::retiringLaneWithLiveSiblingOnSameThreadDoesNotDead
     QThread worker;
     worker.start();
 
-    const QString dbFile = QStringLiteral("/virtual/core-retiring-lane.sqlite");
+    const std::string dbFile = "/virtual/core-retiring-lane.sqlite";
     std::atomic_int closeSurvivor{0};
     std::unique_ptr<PortableReadLane> retiring;
     std::unique_ptr<PortableReadLane> survivor;
@@ -172,7 +172,7 @@ void PortableReadBarrierTest::ratingPublicationProofRestoresAbsentMtimeNanosecon
     proof.preservedHeader = QByteArray(32, 'd');
     proof.preservedTail = QByteArray(32, 'e');
 
-    const QByteArray bytes = proof.manifest();
+    const std::string bytes = proof.manifest();
     const auto restored = RatingPublicationProof::restore(bytes);
     QVERIFY(restored.has_value());
     QVERIFY(!restored->before.signature.mtimeNanoseconds.has_value());

@@ -658,7 +658,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
         const Track bridgedTrack = makeTrack(QStringLiteral("BridgedLastFm"));
         const Track nativeTrack = makeTrack(QStringLiteral("NativeLastFm"));
 
-        ListenHistoryStore writer(historyFile.path());
+        ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
         QVERIFY(writer.isOpen());
         const qint64 bridged = writer.recordListen(bridgedTrack, 1700000188, {dst});
         const qint64 native = writer.recordListen(nativeTrack, 1700000199, {dst});
@@ -668,7 +668,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
             QVERIFY(dl.isOpen());
             QVERIFY(dl.seedLegacy(bridged, 1700000188, bridgedTrack, dst, false));
         }
-        writer.setBridgedDeliveriesPath(ledgerFile.path());
+        writer.setBridgedDeliveriesPath(QString::fromStdString(ledgerFile.path()));
         QCOMPARE(writer.clearPending(dst), 2);
 
         HoldingHttpServer server;
@@ -692,9 +692,9 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
         QTest::qWait(250);
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore recovered(historyFile.path());
+        ListenHistoryStore recovered(QString::fromStdString(historyFile.path()));
         QVERIFY(recovered.isOpen());
-        QVERIFY(recovered.bindBridgedDeliveries(ledgerFile.path()));
+        QVERIFY(recovered.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
         QCOMPARE(recovered.pendingCount(dst), 0);
         QCOMPARE(recovered.sentCount(dst), 2);
     }
@@ -710,7 +710,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
         const Track bridgedTrack = makeTrack(QStringLiteral("BridgedLB"));
         const Track nativeTrack = makeTrack(QStringLiteral("NativeLB"));
 
-        ListenHistoryStore writer(historyFile.path());
+        ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
         QVERIFY(writer.isOpen());
         const qint64 bridged = writer.recordListen(bridgedTrack, 1700000288, {dst});
         const qint64 native = writer.recordListen(nativeTrack, 1700000299, {dst});
@@ -720,7 +720,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
             QVERIFY(dl.isOpen());
             QVERIFY(dl.seedLegacy(bridged, 1700000288, bridgedTrack, dst, false));
         }
-        writer.setBridgedDeliveriesPath(ledgerFile.path());
+        writer.setBridgedDeliveriesPath(QString::fromStdString(ledgerFile.path()));
         QCOMPARE(writer.clearPending(dst), 2);
 
         HoldingHttpServer server;
@@ -745,9 +745,9 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
         QTest::qWait(250);
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore recovered(historyFile.path());
+        ListenHistoryStore recovered(QString::fromStdString(historyFile.path()));
         QVERIFY(recovered.isOpen());
-        QVERIFY(recovered.bindBridgedDeliveries(ledgerFile.path()));
+        QVERIFY(recovered.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
         QCOMPARE(recovered.pendingCount(dst), 0);
         QCOMPARE(recovered.sentCount(dst), 2);
     }
@@ -774,7 +774,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         const QString dst = ListenHistoryStore::LastFm;
         const Track track = makeTrack(QStringLiteral("LastFmAckRetry"));
 
-        ListenHistoryStore writer(historyFile.path());
+        ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
         QVERIFY(writer.isOpen());
         const qint64 id = writer.recordListen(track, 1700000188, {dst});
         QVERIFY(id > 0);
@@ -800,7 +800,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         server.releaseOne(200, "application/xml", okXml);
         QTest::qWait(150);
 
-        QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
+        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
             "CREATE TRIGGER deny_lfm_ack BEFORE UPDATE OF sent ON scrobble_delivery "
             "BEGIN SELECT RAISE(ABORT, 'temporary refusal'); END")));
         configure(true);
@@ -808,14 +808,14 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         QCOMPARE(failed.first().first().toString(), QStringLiteral("Could not save scrobble delivery"));
         QCOMPARE(server.paths.size(), 1);
 
-        QVERIFY(execSql(ledgerFile.path(), QStringLiteral("DROP TRIGGER deny_lfm_ack")));
+        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral("DROP TRIGGER deny_lfm_ack")));
         worker.uploadBacklog();
         QTest::qWait(200);
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore verify(historyFile.path());
+        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 1);
     }
@@ -831,7 +831,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         const Track first = makeTrack(QStringLiteral("LBPausedAckRetry"));
         const Track second = makeTrack(QStringLiteral("LBDirectAckRetry"));
 
-        ListenHistoryStore writer(historyFile.path());
+        ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
         QVERIFY(writer.isOpen());
         const qint64 id1 = writer.recordListen(first, 1700000188, {dst});
         QVERIFY(id1 > 0);
@@ -858,7 +858,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         server.releaseOne(200, "application/json", okJson);
         QTest::qWait(150);
 
-        QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
+        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
             "CREATE TRIGGER deny_lb_ack BEFORE UPDATE OF sent ON scrobble_delivery "
             "BEGIN SELECT RAISE(ABORT, 'temporary refusal'); END")));
         configure(true);
@@ -866,7 +866,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         QCOMPARE(failed.first().at(1).toString(), QStringLiteral("Could not save scrobble delivery"));
         QCOMPARE(server.paths.size(), 1);
 
-        QVERIFY(execSql(ledgerFile.path(), QStringLiteral("DROP TRIGGER deny_lb_ack")));
+        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral("DROP TRIGGER deny_lb_ack")));
         worker.uploadBacklog();
         QTest::qWait(200);
         QCOMPARE(server.paths.size(), 1);
@@ -877,7 +877,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), 2);
 
-        QVERIFY(execSql(historyFile.path(), QStringLiteral(
+        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral(
             "CREATE TRIGGER deny_hist_ack BEFORE UPDATE OF sent ON listen_deliveries "
             "BEGIN SELECT RAISE(ABORT, 'temporary history refusal'); END")));
         failed.clear();
@@ -886,14 +886,14 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         QCOMPARE(failed.first().at(1).toString(), QStringLiteral("Could not save scrobble delivery"));
         QCOMPARE(server.paths.size(), 2);
 
-        QVERIFY(execSql(historyFile.path(), QStringLiteral("DROP TRIGGER deny_hist_ack")));
+        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral("DROP TRIGGER deny_hist_ack")));
         worker.uploadBacklog();
         QTest::qWait(200);
         QCOMPARE(server.paths.size(), 2);
 
-        ListenHistoryStore verify(historyFile.path());
+        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -912,7 +912,7 @@ void ListenBrainzMultiDestinationTest::credentialPendingAndRetryPreserveInFlight
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const QString dst = ListenHistoryStore::LastFm;
-        ListenHistoryStore store(historyFile.path());
+        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
         QVERIFY(store.isOpen());
         QVERIFY(store.recordListen(makeTrack(QStringLiteral("LfmBusy")), 1000, {dst}) > 0);
 
@@ -973,7 +973,7 @@ void ListenBrainzMultiDestinationTest::credentialPendingAndRetryPreserveInFlight
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const QString dst = ListenHistoryStore::ListenBrainz;
-        ListenHistoryStore store(historyFile.path());
+        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
         QVERIFY(store.isOpen());
         QVERIFY(store.recordListen(makeTrack(QStringLiteral("LbBusy")), 1000, {dst}) > 0);
 
@@ -1022,7 +1022,7 @@ void ListenBrainzMultiDestinationTest::clearPendingWhilePostInFlightDoesNotStall
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
-        ListenHistoryStore store(historyFile.path());
+        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
         QVERIFY(store.isOpen());
         const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
 
@@ -1076,7 +1076,7 @@ void ListenBrainzMultiDestinationTest::clearPendingWhilePostInFlightDoesNotStall
         const QString dst = ListenHistoryStore::ListenBrainz;
         const Track bridgedTrack = makeTrack(QStringLiteral("ClearedBridged"));
 
-        ListenHistoryStore store(historyFile.path());
+        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
         QVERIFY(store.isOpen());
         const qint64 bridgedId = store.recordListen(bridgedTrack, 2001, {dst});
         QVERIFY(bridgedId > 0);
@@ -1085,7 +1085,7 @@ void ListenBrainzMultiDestinationTest::clearPendingWhilePostInFlightDoesNotStall
             QVERIFY(ledger.isOpen());
             QVERIFY(ledger.seedLegacy(bridgedId, 2001, bridgedTrack, dst, false));
         }
-        QVERIFY(store.bindBridgedDeliveries(ledgerFile.path()));
+        QVERIFY(store.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
@@ -1130,7 +1130,7 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
         const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
         const Track track = makeTrack(lastfm ? QStringLiteral("BridgedIgnoreFm") : QStringLiteral("BridgedIgnoreLb"));
 
-        ListenHistoryStore store(historyFile.path());
+        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
         QVERIFY(store.isOpen());
         const qint64 id = store.recordListen(track, 1700000300, {dst});
         QVERIFY(id > 0);
@@ -1140,7 +1140,7 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
             QVERIFY(ledger.seedLegacy(id, 1700000300, track, dst, false));
         }
 
-        QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
+        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
             "CREATE TRIGGER skip_sent BEFORE UPDATE OF sent ON scrobble_delivery "
             "BEGIN SELECT RAISE(IGNORE); END")));
 
@@ -1175,7 +1175,7 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
         QCOMPARE(lastfm ? fmAck.count() : lbAck.count(), 0);
         QCOMPARE(server.paths.size(), 1);
 
-        QVERIFY(execSql(ledgerFile.path(), QStringLiteral("DROP TRIGGER skip_sent")));
+        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral("DROP TRIGGER skip_sent")));
         if (lastfm) fm.uploadBacklog();
         else lb.uploadBacklog();
 
@@ -1183,9 +1183,9 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
         QTest::qWait(150);
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore verify(historyFile.path());
+        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 1);
     }
@@ -1208,7 +1208,7 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
             QVERIFY(dir.isValid());
             const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
             const QString dst = ListenHistoryStore::ListenBrainz;
-            ListenHistoryStore store(historyFile.path());
+            ListenHistoryStore store(QString::fromStdString(historyFile.path()));
             QVERIFY(store.isOpen());
             QVERIFY(store.recordListen(makeTrack(QStringLiteral("LbOfflineDisconnect")), 1001, {dst}) > 0);
 
@@ -1272,7 +1272,7 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
             QVERIFY(dir.isValid());
             const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
             const QString dst = ListenHistoryStore::LastFm;
-            ListenHistoryStore store(historyFile.path());
+            ListenHistoryStore store(QString::fromStdString(historyFile.path()));
             QVERIFY(store.isOpen());
             QVERIFY(store.recordListen(makeTrack(QStringLiteral("FmOfflineDisconnect")), 1001, {dst}) > 0);
 
@@ -1354,7 +1354,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
         const Track bridgedTrack = makeTrack(QStringLiteral("MarkOwedBridged"));
         const Track nativeTrack = makeTrack(QStringLiteral("MarkOwedNative"));
 
-        ListenHistoryStore writer(historyFile.path());
+        ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
         QVERIFY(writer.isOpen());
         const qint64 bridged = writer.recordListen(bridgedTrack, 1700000701, {dst});
         const qint64 native = writer.recordListen(nativeTrack, 1700000702, {dst});
@@ -1364,7 +1364,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
             QVERIFY(ledger.isOpen());
             QVERIFY(ledger.seedLegacy(bridged, 1700000701, bridgedTrack, dst, false));
         }
-        writer.setBridgedDeliveriesPath(ledgerFile.path());
+        writer.setBridgedDeliveriesPath(QString::fromStdString(ledgerFile.path()));
         QCOMPARE(writer.clearPending(dst), 2);
 
         HoldingHttpServer server;
@@ -1394,7 +1394,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
         QVERIFY(writer.beginBatch());
         QCOMPARE(writer.markOwed(dst, {bridged, native}), 2);
         writer.rollbackBatch();
-        QCOMPARE(pendingOps(ledgerFile.path()), 1);
+        QCOMPARE(pendingOps(QString::fromStdString(ledgerFile.path())), 1);
 
         if (lastfm) fm.uploadBacklog();
         else lb.uploadBacklog();
@@ -1405,7 +1405,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
         QVERIFY(server.bodies.first().contains("MarkOwedNative"));
 
         // Suppress only the native INSERT during replay, then release HTTP 200.
-        QVERIFY(execSql(historyFile.path(), QStringLiteral(
+        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral(
             "CREATE TRIGGER block_native_replay BEFORE INSERT ON listen_deliveries "
             "WHEN NEW.listen_id = %1 BEGIN SELECT RAISE(IGNORE); END").arg(native)));
 
@@ -1415,24 +1415,24 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
         QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmFail.count() : lbFail.count(), 1, 10000);
         QTest::qWait(150);
         QCOMPARE(lastfm ? fmAck.count() : lbAck.count(), 0);
-        QCOMPARE(pendingOps(ledgerFile.path()), 1);
+        QCOMPARE(pendingOps(QString::fromStdString(ledgerFile.path())), 1);
         QCOMPARE(server.paths.size(), 1);
 
         // Lift the trigger and retry settlement locally without re-posting.
-        QVERIFY(execSql(historyFile.path(), QStringLiteral("DROP TRIGGER block_native_replay")));
+        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral("DROP TRIGGER block_native_replay")));
         if (lastfm) fm.uploadBacklog();
         else lb.uploadBacklog();
 
         QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmAck.count() : lbAck.count(), 1, 10000);
         QTest::qWait(150);
         QCOMPARE(server.paths.size(), 1);
-        QCOMPARE(pendingOps(ledgerFile.path()), 0);
+        QCOMPARE(pendingOps(QString::fromStdString(ledgerFile.path())), 0);
         const int reportedSent = lastfm ? fmAck.first().at(0).toInt() : lbAck.first().at(1).toInt();
         QCOMPARE(reportedSent, 2);
 
-        ListenHistoryStore verify(historyFile.path());
+        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -1458,7 +1458,7 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
         const Track bridgedTrack = makeTrack(QStringLiteral("MixedBridged"));
         const Track nativeTrack = makeTrack(QStringLiteral("MixedNative"));
 
-        ListenHistoryStore store(historyFile.path());
+        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
         QVERIFY(store.isOpen());
         const qint64 bridged = store.recordListen(bridgedTrack, 1700000801, {dst});
         const qint64 native = store.recordListen(nativeTrack, 1700000802, {dst});
@@ -1471,7 +1471,7 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
 
         // Suppress only the native sent UPDATE while letting the bridged
         // delivery acknowledgement commit cleanly.
-        QVERIFY(execSql(historyFile.path(), QStringLiteral(
+        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral(
             "CREATE TRIGGER skip_native_sent BEFORE UPDATE OF sent ON listen_deliveries "
             "BEGIN SELECT RAISE(IGNORE); END")));
 
@@ -1509,7 +1509,7 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
         QCOMPARE(server.paths.size(), 1);
 
         // Lift the native write refusal and retry local settlement.
-        QVERIFY(execSql(historyFile.path(), QStringLiteral("DROP TRIGGER skip_native_sent")));
+        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral("DROP TRIGGER skip_native_sent")));
         if (lastfm) fm.uploadBacklog();
         else lb.uploadBacklog();
 
@@ -1524,9 +1524,9 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
         QCOMPARE(reportedSkipped, 0);
         QCOMPARE(reportedRemaining, 0);
 
-        ListenHistoryStore verify(historyFile.path());
+        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -1546,7 +1546,7 @@ void ListenBrainzMultiDestinationTest::singleDestinationDisableAndReenableDoesNo
                 const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
                 const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
 
-                ListenHistoryStore store(historyFile.path());
+                ListenHistoryStore store(QString::fromStdString(historyFile.path()));
                 QVERIFY(store.isOpen());
                 QVERIFY(store.recordListen(makeTrack(QStringLiteral("ToggleSingle")), 1700000901, {dst}) > 0);
 
@@ -1657,7 +1657,7 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         const Track bridgedTrack = makeTrack(QStringLiteral("DispBridged"));
         const Track nativeTrack = makeTrack(QStringLiteral("DispNative"));
 
-        ListenHistoryStore store(historyFile.path());
+        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
         QVERIFY(store.isOpen());
         const qint64 bridged = store.recordListen(bridgedTrack, 1700001001, {dst});
         const qint64 native = store.recordListen(nativeTrack, 1700001002, {dst});
@@ -1669,7 +1669,7 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         }
 
         if (c.blockNativeFirst) {
-            QVERIFY(execSql(historyFile.path(), QStringLiteral(
+            QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral(
                 "CREATE TRIGGER skip_disp_native_sent BEFORE UPDATE OF sent ON listen_deliveries "
                 "BEGIN SELECT RAISE(IGNORE); END")));
         }
@@ -1693,7 +1693,7 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
             QCOMPARE(fmAck.count(), 0);
             QCOMPARE(server.paths.size(), 1);
 
-            QVERIFY(execSql(historyFile.path(), QStringLiteral("DROP TRIGGER skip_disp_native_sent")));
+            QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral("DROP TRIGGER skip_disp_native_sent")));
             fm.uploadBacklog();
         }
 
@@ -1705,9 +1705,9 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         QCOMPARE(fmAck.first().at(1).toInt(), c.expectSkipped);
         QCOMPARE(fmAck.first().at(2).toInt(), 0);
 
-        ListenHistoryStore verify(historyFile.path());
+        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -1735,7 +1735,7 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
         }
         const Track validTrack = makeTrack(QStringLiteral("ValidAfterSkip"));
 
-        ListenHistoryStore store(historyFile.path());
+        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
         QVERIFY(store.isOpen());
         const qint64 skipId = store.recordListen(skippedTrack, 1700001101, {dst});
         const qint64 validId = store.recordListen(validTrack, 1700001102, {dst});
@@ -1786,9 +1786,9 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
         QCOMPARE(server.paths.size(), 0);
 
         {
-            ListenHistoryStore mid(historyFile.path());
+            ListenHistoryStore mid(QString::fromStdString(historyFile.path()));
             QVERIFY(mid.isOpen());
-            QVERIFY(mid.bindBridgedDeliveries(ledgerFile.path()));
+            QVERIFY(mid.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
             QCOMPARE(mid.sentCount(dst), 1);
             QCOMPARE(mid.pendingCount(dst), 1);
         }
@@ -1814,9 +1814,9 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
         QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmAck.count() : lbAck.count(), 2, 10000);
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore verify(historyFile.path());
+        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -1856,7 +1856,7 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
             const Track nativeTrack = makeTrack(QStringLiteral("OfflineRestartNative"));
 
             {
-                ListenHistoryStore store(historyFile.path());
+                ListenHistoryStore store(QString::fromStdString(historyFile.path()));
                 QVERIFY(store.isOpen());
                 const qint64 bridgedId = store.recordListen(bridgedTrack, 1700001201, {dst});
                 const qint64 nativeId = store.recordListen(nativeTrack, 1700001202, {dst});
@@ -1911,16 +1911,16 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
 
             // Acceptance must be durably recorded without settling delivery rows while offline
             // and without storing raw credentials in SQLite.
-            const QString storedAck = metaValueSql(ledgerFile.path(), ackKey);
+            const QString storedAck = metaValueSql(QString::fromStdString(ledgerFile.path()), ackKey);
             QVERIFY(!storedAck.isEmpty());
             QVERIFY(!storedAck.contains(QStringLiteral("session-1")));
             QVERIFY(!storedAck.contains(QStringLiteral("secret-1")));
             QVERIFY(!storedAck.contains(QStringLiteral("token-1")));
             QCOMPARE(lastfm ? firstFmAck.count() : firstLbAck.count(), 0);
             {
-                ListenHistoryStore check(historyFile.path());
+                ListenHistoryStore check(QString::fromStdString(historyFile.path()));
                 QVERIFY(check.isOpen());
-                QVERIFY(check.bindBridgedDeliveries(ledgerFile.path()));
+                QVERIFY(check.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
                 QCOMPARE(check.pendingCount(dst), 2);
                 QCOMPARE(check.sentCount(dst), 0);
             }
@@ -1941,7 +1941,7 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
                 QTest::qWait(150);
                 QCOMPARE(server.paths.size(), 1);
                 QCOMPARE(lastfm ? firstFmAck.first().at(0).toInt() : firstLbAck.first().at(1).toInt(), 2);
-                QVERIFY(metaValueSql(ledgerFile.path(), ackKey).isEmpty());
+                QVERIFY(metaValueSql(QString::fromStdString(ledgerFile.path()), ackKey).isEmpty());
             } else {
                 // Tear down the worker while still offline (simulating process restart).
                 revokeScrobblePermit(pOffline);
@@ -1966,7 +1966,7 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
                 }
                 QTest::qWait(100);
                 QCOMPARE(server.paths.size(), 1);
-                QVERIFY(!metaValueSql(ledgerFile.path(), ackKey).isEmpty());
+                QVERIFY(!metaValueSql(QString::fromStdString(ledgerFile.path()), ackKey).isEmpty());
 
                 revokeScrobblePermit(pBootOffline);
                 auto pBootOnline = makeScrobblePermit();
@@ -1987,20 +1987,20 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
                     QTest::qWait(150);
                     QCOMPARE(server.paths.size(), 1);
                     QCOMPARE(lastfm ? restartedFmAck.first().at(0).toInt() : restartedLbAck.first().at(1).toInt(), 2);
-                    QVERIFY(metaValueSql(ledgerFile.path(), ackKey).isEmpty());
+                    QVERIFY(metaValueSql(QString::fromStdString(ledgerFile.path()), ackKey).isEmpty());
                 } else {
                     QTRY_COMPARE_WITH_TIMEOUT(server.paths.size(), 2, 10000);
                     QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
                     if (lastfm) server.releaseOne(200, "application/xml", okXml);
                     else server.releaseOne(200, "application/json", okJson);
                     QTRY_COMPARE_WITH_TIMEOUT(lastfm ? restartedFmAck.count() : restartedLbAck.count(), 1, 10000);
-                    QVERIFY(metaValueSql(ledgerFile.path(), ackKey).isEmpty());
+                    QVERIFY(metaValueSql(QString::fromStdString(ledgerFile.path()), ackKey).isEmpty());
                 }
             }
 
-            ListenHistoryStore verify(historyFile.path());
+            ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
             QVERIFY(verify.isOpen());
-            QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+            QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
             QCOMPARE(verify.pendingCount(dst), 0);
             QCOMPARE(verify.sentCount(dst), 2);
         }
@@ -2025,7 +2025,7 @@ void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrela
     qint64 idBridged = 0;
     qint64 idNative = 0;
     {
-        ListenHistoryStore seed(historyFile.path());
+        ListenHistoryStore seed(QString::fromStdString(historyFile.path()));
         QVERIFY(seed.isOpen());
         idOlderOther = seed.recordListen(makeTrack(QStringLiteral("OlderOtherOnly")), 1700001301, {healthyDst});
         idBridged = seed.recordListen(makeTrack(QStringLiteral("SparseBridged")), 1700001302, {blockedDst, healthyDst});
@@ -2035,26 +2035,26 @@ void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrela
         QVERIFY(ledger.isOpen());
         QVERIFY(ledger.seedLegacy(idBridged, 1700001302, makeTrack(QStringLiteral("SparseBridged")), blockedDst, false));
         QVERIFY(ledger.seedLegacy(idBridged, 1700001302, makeTrack(QStringLiteral("SparseBridged")), healthyDst, false));
-        QVERIFY(seed.bindBridgedDeliveries(ledgerFile.path()));
+        QVERIFY(seed.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
         QCOMPARE(seed.clearPending(blockedDst), 2);
     }
 
     // Seed a valid old-format 4-column sparse mark_owed selecting {idBridged, idNative}
     // for Last.fm while older unrelated idOlderOther has no obligation for Last.fm.
-    QVERIFY(execSql(ledgerFile.path(), QStringLiteral("DROP TABLE scrobble_bridge_pending_op")));
-    QVERIFY(execSql(ledgerFile.path(), QStringLiteral(R"(CREATE TABLE scrobble_bridge_pending_op(
+    QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral("DROP TABLE scrobble_bridge_pending_op")));
+    QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(R"(CREATE TABLE scrobble_bridge_pending_op(
         op_id TEXT PRIMARY KEY,
         kind TEXT NOT NULL CHECK(kind IN('clear_pending','forget_destination','mark_owed')),
         destination_id TEXT NOT NULL,
         cutoff_listen_id INTEGER NOT NULL) WITHOUT ROWID)")));
-    QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
+    QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
         "UPDATE scrobble_delivery SET ready = 1 WHERE generation_id='legacy-installation' "
         "AND listen_id='legacy:%1' AND destination_id='%2'").arg(idBridged).arg(blockedDst)));
-    QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
+    QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
         "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
         "VALUES('op-old-sparse', 'mark_owed', '%1', %2)").arg(blockedDst).arg(idNative)));
     for (qint64 memberId : {idBridged, idNative}) {
-        QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
+        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
             "INSERT INTO scrobble_bridge_pending_listen(op_id, destination_id, listen_id) "
             "VALUES('op-old-sparse', '%1', %2)").arg(blockedDst).arg(memberId)));
     }
@@ -2083,12 +2083,12 @@ void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrela
     QTest::qWait(150);
     QCOMPARE(fmServer.paths.size(), 0);
 
-    ListenHistoryStore verify(historyFile.path());
+    ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
     QVERIFY(verify.isOpen());
-    QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), healthyDst));
+    QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), healthyDst));
     QCOMPARE(verify.pendingCount(healthyDst), 0);
     QCOMPARE(verify.sentCount(healthyDst), 3);
-    QVERIFY(!verify.bindBridgedDeliveries(ledgerFile.path(), blockedDst));
+    QVERIFY(!verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), blockedDst));
 }
 
 void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAndRequeueAcrossBothScrobblers()
@@ -2124,13 +2124,13 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
             const ScrobbleDeliveryPath deliveryPath = bridged
                 ? ScrobbleDeliveryPath{ledgerFile, {}, true}
                 : ScrobbleDeliveryPath{};
-            const QString metaDbPath = bridged ? ledgerFile.path() : historyFile.path();
+            const QString metaDbPath = bridged ? QString::fromStdString(ledgerFile.path()) : QString::fromStdString(historyFile.path());
             const QString ackKey = QStringLiteral("pending-ack/") + dst;
 
             qint64 firstId = 0;
             qint64 secondId = 0;
             {
-                ListenHistoryStore seed(historyFile.path());
+                ListenHistoryStore seed(QString::fromStdString(historyFile.path()));
                 QVERIFY(seed.isOpen());
                 const Track t1 = makeTrack(QStringLiteral("FenceTrackOne"));
                 const Track t2 = makeTrack(QStringLiteral("FenceTrackTwo"));
@@ -2181,9 +2181,9 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
             // Clear Pending runs on the writer store while offline and before the
             // provider's HTTP 200 arrives.
             {
-                ListenHistoryStore writer(historyFile.path());
+                ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
                 QVERIFY(writer.isOpen());
-                if (bridged) QVERIFY(writer.bindBridgedDeliveries(ledgerFile.path(), dst));
+                if (bridged) QVERIFY(writer.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
                 QCOMPARE(writer.clearPending(dst), 2);
             }
 
@@ -2198,9 +2198,9 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
 
             // Explicitly requeue the exact same listen IDs and restart the worker.
             {
-                ListenHistoryStore writer(historyFile.path());
+                ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
                 QVERIFY(writer.isOpen());
-                if (bridged) QVERIFY(writer.bindBridgedDeliveries(ledgerFile.path(), dst));
+                if (bridged) QVERIFY(writer.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
                 QCOMPARE(writer.markOwed(dst, {firstId, secondId}), 2);
                 QCOMPARE(writer.pendingCount(dst), 2);
                 QCOMPARE(writer.sentCount(dst), 0);
@@ -2235,9 +2235,9 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
             else server.releaseOne(200, "application/json", okJson);
 
             QTRY_COMPARE_WITH_TIMEOUT(lastfm ? restartedFmAck.count() : restartedLbAck.count(), 1, 10000);
-            ListenHistoryStore verify(historyFile.path());
+            ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
             QVERIFY(verify.isOpen());
-            if (bridged) QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), dst));
+            if (bridged) QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
             QCOMPARE(verify.pendingCount(dst), 0);
             QCOMPARE(verify.sentCount(dst), 2);
         }
@@ -2265,11 +2265,11 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
             const ScrobbleDeliveryPath deliveryPath = bridged
                 ? ScrobbleDeliveryPath{ledgerFile, {}, true}
                 : ScrobbleDeliveryPath{};
-            const QString metaDbPath = bridged ? ledgerFile.path() : historyFile.path();
+            const QString metaDbPath = bridged ? QString::fromStdString(ledgerFile.path()) : QString::fromStdString(historyFile.path());
             const QString metaTable = bridged ? QStringLiteral("scrobble_meta") : QStringLiteral("meta");
 
             {
-                ListenHistoryStore seed(historyFile.path());
+                ListenHistoryStore seed(QString::fromStdString(historyFile.path()));
                 QVERIFY(seed.isOpen());
                 const Track t = makeTrack(QStringLiteral("ReceiptRetryTrack"));
                 const qint64 id = seed.recordListen(t, 1700001501, {dst});
@@ -2353,9 +2353,9 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
             QTest::qWait(150);
             QCOMPARE(server.paths.size(), 1);
 
-            ListenHistoryStore verify(historyFile.path());
+            ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
             QVERIFY(verify.isOpen());
-            if (bridged) QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), dst));
+            if (bridged) QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
             QCOMPARE(verify.pendingCount(dst), 0);
             QCOMPARE(verify.sentCount(dst), 1);
         }
@@ -2457,7 +2457,7 @@ void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNative
             const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
 
             {
-                ListenHistoryStore seed(historyFile.path());
+                ListenHistoryStore seed(QString::fromStdString(historyFile.path()));
                 QVERIFY(seed.isOpen());
                 const Track bridgedTrack = makeTrack(QStringLiteral("DriftBridgedOld"));
                 const qint64 bridgedId = seed.recordListen(bridgedTrack, 1700001601, {dst});
@@ -2472,7 +2472,7 @@ void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNative
                     // Only the bridged row is pending (cutoffListenId == 0), so
                     // clearPending commits adopted deliveryEpoch=1 without writing a
                     // pending op, while rolling back main leaves legacyEpoch=0.
-                    QVERIFY(seed.bindBridgedDeliveries(ledgerFile.path(), dst));
+                    QVERIFY(seed.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
                     QVERIFY(seed.beginBatch());
                     QCOMPARE(seed.clearPending(dst), 1);
                     seed.rollbackBatch();
@@ -2531,9 +2531,9 @@ void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNative
             // Must settle in exactly one POST with zero stale-epoch repost loop.
             QCOMPARE(server.paths.size(), 1);
 
-            ListenHistoryStore verify(historyFile.path());
+            ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
             QVERIFY(verify.isOpen());
-            QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), dst));
+            QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
             QCOMPARE(verify.pendingCount(dst), 0);
             QCOMPARE(verify.sentCount(dst), 1);
         }
@@ -2566,7 +2566,7 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
         qint64 skipId = 0;
         qint64 oldValidId = 0;
         {
-            ListenHistoryStore seed(historyFile.path());
+            ListenHistoryStore seed(QString::fromStdString(historyFile.path()));
             QVERIFY(seed.isOpen());
             skipId = seed.recordListen(skippedTrack, 1700001701, {dst});
             oldValidId = seed.recordListen(oldValidTrack, 1700001702, {dst});
@@ -2593,9 +2593,9 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
         auto runInterleave = [&] {
             if (interleaved) return;
             interleaved = true;
-            ListenHistoryStore writer(historyFile.path());
+            ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
             QVERIFY(writer.isOpen());
-            QVERIFY(writer.bindBridgedDeliveries(ledgerFile.path(), dst));
+            QVERIFY(writer.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
             QCOMPARE(writer.clearPending(dst), 1);
             QVERIFY(writer.recordListen(freshPostClearTrack, 1700001703, {dst}) > 0);
         };
@@ -2631,9 +2631,9 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
         // Settled on the first POST without stale-epoch discard or duplicate upload.
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore verify(historyFile.path());
+        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), dst));
+        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -2646,7 +2646,7 @@ void ListenBrainzMultiDestinationTest::listenBrainzSubmissionClientVersionUsesSc
     const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
     const QString dst = ListenHistoryStore::ListenBrainz;
 
-    ListenHistoryStore store(historyFile.path());
+    ListenHistoryStore store(QString::fromStdString(historyFile.path()));
     QVERIFY(store.isOpen());
     QVERIFY(store.recordListen(makeTrack(QStringLiteral("SchemaVersionCheck")), 1700001801, {dst}) > 0);
 

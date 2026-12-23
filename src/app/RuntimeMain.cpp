@@ -132,7 +132,7 @@ bool enableTrace()
 
 void startTiming(StartupTiming::Clock::time_point mainEntry)
 {
-    StartupTiming::observe = [](const char *phase, qint64 us, bool ok) {
+    StartupTiming::observe = [](const char *phase, std::int64_t us, bool ok) {
         TimingHistory::instance().startup(phase, us, ok);
     };
     PlaybackTiming::collecting = true;
@@ -219,7 +219,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
             return exitCode;
         }
 
-        const QString stateDir = AppPaths::stateDir(generation.profile(), true);
+        const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
         IpcServer::ProfileLock profileLock;
         if (!profileLock.acquire(stateDir)) {
             const QString msg = QStringLiteral(
@@ -362,7 +362,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
     } catch (const StoreGeneration::Refusal &failure) {
         StartupTiming::mark("generation_selected", false);
         const StartupStorage::Report report{
-            {{QStringLiteral("generation"), failure.path, QString::fromUtf8(failure.what()), true}},
+            {{QStringLiteral("generation"), QString::fromStdString(failure.path), QString::fromUtf8(failure.what()), true}},
             QStringLiteral("selection"),
         };
         muzaiten::core::ConsoleWriter(checkStorage ? stdout : stderr)

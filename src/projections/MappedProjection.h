@@ -1,7 +1,5 @@
 #pragma once
 
-#include <QString>
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -95,7 +93,7 @@ private:
         std::uint64_t length = 0;
     };
 
-    friend struct OpenResult openMappedProjection(const QString &path,
+    friend struct OpenResult openMappedProjection(std::string_view path,
                                                   const std::array<char, 8> &expectedMagic,
                                                   std::uint32_t expectedVersion,
                                                   const OpenOptions &options);
@@ -116,7 +114,7 @@ private:
 struct OpenResult {
     std::shared_ptr<const MappedSnapshot> snapshot;
     OpenFailure failure = OpenFailure::None;
-    QString error;
+    std::string error;
 
     explicit operator bool() const noexcept { return snapshot != nullptr; }
 };
@@ -124,9 +122,9 @@ struct OpenResult {
 // Returns false for network/FUSE filesystems (NFS, CIFS/SMB, 9p, FUSE, Ceph,
 // Lustre, AFS, etc.) where MAP_SHARED projections risk SIGBUS or stale coherence.
 bool isLocalMmapFilesystem(int fd) noexcept;
-bool isPathMmapSafe(const QString &path);
+bool isPathMmapSafe(std::string_view path);
 
-OpenResult openMappedProjection(const QString &path,
+OpenResult openMappedProjection(std::string_view path,
                                 const std::array<char, 8> &expectedMagic,
                                 std::uint32_t expectedVersion,
                                 const OpenOptions &options = {});
@@ -134,20 +132,20 @@ OpenResult openMappedProjection(const QString &path,
 // Atomically publishes a packed projection file via temp file (0600) ->
 // fdatasync -> rename -> parent directory fsync. Never mutates an existing
 // target inode in place.
-bool writeMappedProjection(const QString &path,
+bool writeMappedProjection(std::string_view path,
                            const std::array<char, 8> &magic,
                            std::uint32_t formatVersion,
                            std::string_view stamp,
                            std::span<const SectionSpec> sections,
-                           QString *errorOut = nullptr);
+                           std::string *errorOut = nullptr);
 
 // Computes a fast (<20 us) freshness stamp for a SQLite database and its
 // optional -wal sidecar without opening SQLite: combines inode, file size,
 // SQLite header change counter / page count / schema cookie, and WAL size +
 // head/tail fingerprint.
-std::string sqliteFileStamp(const QString &dbPath);
+std::string sqliteFileStamp(std::string_view dbPath);
 
 // Resolves <cacheDir>/projections/<prefix>-<16hex(canonicalSourcePath)>.idx.
-QString projectionCachePath(const QString &cacheDir, const QString &prefix, const QString &sourcePath);
+std::string projectionCachePath(std::string_view cacheDir, std::string_view prefix, std::string_view sourcePath);
 
 } // namespace muzaiten::projections

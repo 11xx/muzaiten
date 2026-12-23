@@ -372,9 +372,13 @@ CoreResult<void> appendBridgedFiles(const CoreStore &core,
             track.localCatalogue->canonicalRecording = display(it->second);
         }
         MetadataBlob::FullMetadata metadata;
-        metadata.tags.insert(QStringLiteral("GENRE"), stringList(member(columns, "genre_tags")));
-        auto genres = GenreTags::fromMetadata(metadata);
-        for (auto &genre : genres) genre = GenreTags::folded(genre);
+        std::vector<std::string> rawGenres;
+        for (const auto &g : stringList(member(columns, "genre_tags"))) rawGenres.push_back(g.toStdString());
+        metadata.tags["GENRE"] = std::move(rawGenres);
+        QStringList genres;
+        for (const auto &genre : GenreTags::fromMetadata(metadata)) {
+            genres.append(QString::fromStdString(GenreTags::folded(genre)));
+        }
         File entry{std::move(track), std::move(genres), stringList(member(columns, "media_tags"))};
         applyBulkRatingAndFlags(entry,
             preloadedRatings ? *preloadedRatings : *lazyRatings,
@@ -501,10 +505,15 @@ try {
             auto [projected, metadata] = LocalCatalogue::projectLocalFile(capture, path);
             if (!projected.scanError.isEmpty()) return;
             track = std::move(projected);
-            genres = GenreTags::fromMetadata(metadata);
-            for (auto &genre : genres) genre = GenreTags::folded(genre);
-            for (auto it = metadata.tags.cbegin(); it != metadata.tags.cend(); ++it)
-                if (it.key().compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) media.append(it.value());
+            genres.clear();
+            for (const auto &genre : GenreTags::fromMetadata(metadata)) {
+                genres.append(QString::fromStdString(GenreTags::folded(genre)));
+            }
+            for (const auto &[key, vals] : metadata.tags) {
+                if (QString::fromStdString(key).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
+                    for (const auto &v : vals) media.append(QString::fromStdString(v));
+                }
+            }
         }
         if (!track.scanError.isEmpty()) return;
         const auto bindIt = singleBindingByFile.find(row.fileId);
@@ -558,11 +567,16 @@ try {
                     track.localCatalogue->canonicalRecording = display(canonical->canonical);
                 }
             }
-            QStringList genres = GenreTags::fromMetadata(metadata);
-            for (auto &genre : genres) genre = GenreTags::folded(genre);
+            QStringList genres;
+            for (const auto &genre : GenreTags::fromMetadata(metadata)) {
+                genres.append(QString::fromStdString(GenreTags::folded(genre)));
+            }
             QStringList media;
-            for (auto it = metadata.tags.cbegin(); it != metadata.tags.cend(); ++it)
-                if (it.key().compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) media.append(it.value());
+            for (const auto &[key, vals] : metadata.tags) {
+                if (QString::fromStdString(key).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
+                    for (const auto &v : vals) media.append(QString::fromStdString(v));
+                }
+            }
             result = File{std::move(track), std::move(genres), std::move(media)};
         });
     if (!lookup) return std::unexpected(lookup.error());
@@ -576,9 +590,13 @@ try {
                 if (const auto canonical = core.canonical(AliasRelation::SameAs, recording))
                     track.localCatalogue->canonicalRecording = display(canonical->canonical);
                 MetadataBlob::FullMetadata metadata;
-                metadata.tags.insert(QStringLiteral("GENRE"), stringList(member(columns, "genre_tags")));
-                auto genres = GenreTags::fromMetadata(metadata);
-                for (auto &genre : genres) genre = GenreTags::folded(genre);
+                std::vector<std::string> rawGenres;
+                for (const auto &g : stringList(member(columns, "genre_tags"))) rawGenres.push_back(g.toStdString());
+                metadata.tags["GENRE"] = std::move(rawGenres);
+                QStringList genres;
+                for (const auto &genre : GenreTags::fromMetadata(metadata)) {
+                    genres.append(QString::fromStdString(GenreTags::folded(genre)));
+                }
                 result = File{std::move(track), std::move(genres), stringList(member(columns, "media_tags"))};
             });
         if (!bridged) return std::unexpected(bridged.error());

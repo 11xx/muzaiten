@@ -3,6 +3,7 @@
 #include "core/ScanReadWitness.h"
 #include "domain/binding/FileContentProof.h"
 #include "musicdata/TypeId.h"
+#include "scanner/FileTagCaptureQt.h"
 #include "scanner/TagReader.h"
 
 #include <cerrno>
@@ -138,7 +139,9 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
             *postConflict};
     }
     const auto encoded = MetadataBlob::encode(metadata);
-    track.fullMetadataBlob = encoded.data;
+    track.fullMetadataBlob = QByteArray(
+        reinterpret_cast<const char *>(encoded.data.data()),
+        static_cast<qsizetype>(encoded.data.size()));
     track.fullMetadataRawSize = encoded.rawSize;
     std::shared_ptr<const binding::FileContentProof> content;
     if (!placement) {
@@ -151,8 +154,10 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
         const auto &[placedRoot, relativePath] = *placement;
         const auto expectedPath = placedRoot + (placedRoot == "/" ? "" : "/") + relativePath;
         if (expectedPath == publication.path()) {
-            content = binding::FileContentProof::readVerified(placedRoot, relativePath, *actual, track,
-                publication.outputDigest().toHex().toStdString());
+            const auto &digest = publication.outputDigest();
+            const std::string digestHex = QByteArray(
+                digest.data(), static_cast<qsizetype>(digest.size())).toHex().toStdString();
+            content = binding::FileContentProof::readVerified(placedRoot, relativePath, *actual, track, digestHex);
             if (!content && scanPathWitness(publication.path()) != *actual) {
                 if (!rootReachable())
                     return {RatingFilePublication::State::Retry, false, {}, {}, true};
@@ -168,7 +173,7 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
         }
     }
     return {state, false, {}, std::make_shared<RatingPublicationRead>(
-        RatingPublicationRead{*actual, FileTagCapture(track), std::move(content)}), false};
+        RatingPublicationRead{*actual, fileTagCaptureFromTrack(track), std::move(content)}), false};
 }
 
 struct NextWork {

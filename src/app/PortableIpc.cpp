@@ -170,7 +170,7 @@ Json AppCore::handlePortableIpc(const QString &command, const Json &args)
         if (count < 0 || std::size_t(count) > muzaiten::musicdata::PortableInputLimits{}.ancestors)
             return error(CoreErrorCode::ResourceRefused, "Too many bundle ancestors");
 
-        const auto stateDir = std::filesystem::path(AppPaths::stateDir(m_stores.profile(), true).toStdString());
+        const auto stateDir = std::filesystem::path(AppPaths::stateDir(m_stores.profile(), true));
         const auto name = stateDir / "portable-transfers";
         if (::mkdir(name.c_str(), 0700) != 0 && errno != EEXIST)
             return error(CoreErrorCode::Storage, "Cannot create the portable transfer directory");
@@ -266,7 +266,7 @@ Json AppCore::handlePortableIpc(const QString &command, const Json &args)
             const auto name = m_portableTransfer->path() / std::to_string(i);
             const auto info = StorePaths::privateFile(name);
             if (!info || (info->st_mode & 0077))
-                throw StorePaths::Refusal(QString::fromStdString(name.string()), QStringLiteral("Portable transfer file is missing or unsafe"));
+                throw StorePaths::Refusal(name.string(), "Portable transfer file is missing or unsafe");
             return name;
         };
         for (int i = 0; i < m_portableAncestors; ++i) input.ancestors.push_back(file(i));

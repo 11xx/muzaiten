@@ -7,7 +7,8 @@
 #include "core/FoldKey.h"
 #include "core/GenreTags.h"
 #include "db/Schema.h"
-#include "db/SqlUtil.h"
+#include "native/Utf8.h"
+#include "db/SqlUtilQt.h"
 #include "mpd/MpdCatalogueSql.h"
 #include "scanner/DirectoryExclusion.h"
 #include "search/SearchRecord.h"
@@ -99,14 +100,24 @@ void bindArg(SqliteStmt &stmt, int index, const QString &value)
     SqlUtil::bindText(stmt, index, value);
 }
 
+void bindArg(SqliteStmt &stmt, int index, std::string_view value)
+{
+    SqlUtil::bindText(stmt, index, value);
+}
+
 void bindArg(SqliteStmt &stmt, int index, int value)
+{
+    stmt.bind(index, value);
+}
+
+void bindArg(SqliteStmt &stmt, int index, std::int64_t value)
 {
     stmt.bind(index, value);
 }
 
 void bindArg(SqliteStmt &stmt, int index, qint64 value)
 {
-    stmt.bind(index, value);
+    stmt.bind(index, static_cast<std::int64_t>(value));
 }
 
 QString trackFlagColumn(Database::TrackFlag flag)
@@ -225,10 +236,15 @@ QString visibleTrackPredicate(const QString &alias, bool showGuessed)
 QStringList radioGenreLookupTerms(const QStringList &foldedGenres, const QHash<QString, QString> &aliases,
                                   const QSet<QString> &ignored)
 {
+    std::unordered_map<std::string, std::string> nativeAliases;
+    nativeAliases.reserve(static_cast<std::size_t>(aliases.size()));
+    for (auto it = aliases.cbegin(); it != aliases.cend(); ++it) {
+        nativeAliases.emplace(it.key().toStdString(), it.value().toStdString());
+    }
     QStringList terms;
     QSet<QString> seen;
     for (const QString &genre : foldedGenres) {
-        const QString canonical = GenreTags::canonical(genre, aliases);
+        const QString canonical = QString::fromStdString(GenreTags::canonical(genre.toStdString(), nativeAliases));
         if (ignored.contains(canonical)) {
             continue;
         }
@@ -586,7 +602,7 @@ void Database::restoreCacheMemory()
 bool Database::rebuildTrackGenres(bool clearFirst, QString *error)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::rebuildTrackGenres");
-    SqlUtil::Savepoint transaction(m_db, error);
+    SqlUtil::SavepointQt transaction(m_db, error);
     if (!transaction.active()) return false;
 
     if (clearFirst && !execSql(m_db, "DELETE FROM track_genres;", error)) {
@@ -610,8 +626,8 @@ bool Database::rebuildTrackGenres(bool clearFirst, QString *error)
         const qint64 trackId = bfQuery->columnInt64(0);
         const qint64 rawSize = bfQuery->columnInt64(1);
         const QByteArray blob = SqlUtil::columnBytes(*bfQuery, 2);
-        const MetadataBlob::FullMetadata meta = MetadataBlob::decode(blob, rawSize);
-        for (const QString &genre : GenreTags::fromMetadata(meta)) {
+        const MetadataBlob::FullMetadata meta = MetadataBlob::decode(SqlUtil::blobSpan(blob), rawSize);
+        for (const std::string &genre : GenreTags::fromMetadata(meta)) {
             ins->resetAndClear();
             ins->bind(1, trackId);
             SqlUtil::bindText(*ins, 2, genre);
@@ -647,7 +663,7 @@ bool Database::migrate()
             }
         }
     }
-    SqlUtil::Savepoint migration(m_db, &m_lastError);
+    SqlUtil::SavepointQt migration(m_db, &m_lastError);
     if (!migration.active()) return false;
     const QStringList statements = {
         QStringLiteral("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"),
@@ -775,13 +791,13 @@ bool Database::migrate()
                 const qint64 trackId = bfQuery->columnInt64(1);
                 const qint64 rawSize = bfQuery->columnInt64(2);
                 const QByteArray blob = SqlUtil::columnBytes(*bfQuery, 3);
-                const MetadataBlob::FullMetadata meta = MetadataBlob::decode(blob, rawSize);
-                if (meta.sampleRateHz > 0 || meta.bitrateKbps > 0 || !meta.codec.isEmpty()) {
+                const MetadataBlob::FullMetadata meta = MetadataBlob::decode(SqlUtil::blobSpan(blob), rawSize);
+                if (meta.sampleRateHz > 0 || meta.bitrateKbps > 0 || !meta.codec.empty()) {
                     upd->resetAndClear();
                     if (meta.sampleRateHz > 0) upd->bind(1, meta.sampleRateHz); else upd->bindNull(1);
                     if (meta.bitrateKbps > 0) upd->bind(2, meta.bitrateKbps); else upd->bindNull(2);
                     if (meta.channels > 0) upd->bind(3, meta.channels); else upd->bindNull(3);
-                    if (!meta.codec.isEmpty()) SqlUtil::bindText(*upd, 4, meta.codec); else upd->bindNull(4);
+                    if (!meta.codec.empty()) SqlUtil::bindText(*upd, 4, meta.codec); else upd->bindNull(4);
                     upd->bind(5, trackId);
                     if (!SqlUtil::execStmt(*upd, &m_lastError)) {
                         return false;
@@ -1430,7 +1446,7 @@ bool Database::upsertTrack(const Track &track)
 
         // Delete-then-insert (not upsert) so genre tags removed on rescan
         // disappear from track_genres instead of lingering.
-        const MetadataBlob::FullMetadata meta = MetadataBlob::decode(track.fullMetadataBlob, track.fullMetadataRawSize);
+        const MetadataBlob::FullMetadata meta = MetadataBlob::decode(SqlUtil::blobSpan(track.fullMetadataBlob), track.fullMetadataRawSize);
         {
             auto deleteGenres = SqlUtil::prepare(m_db, "DELETE FROM track_genres WHERE track_id = ?;", &m_lastError);
             if (!deleteGenres) return false;
@@ -1444,7 +1460,7 @@ bool Database::upsertTrack(const Track &track)
             "INSERT OR IGNORE INTO track_genres(track_id, genre, genre_folded) VALUES(?, ?, ?);",
             &m_lastError);
         if (!insertGenre) return false;
-        for (const QString &genre : GenreTags::fromMetadata(meta)) {
+        for (const std::string &genre : GenreTags::fromMetadata(meta)) {
             insertGenre->resetAndClear();
             insertGenre->bind(1, trackId);
             SqlUtil::bindText(*insertGenre, 2, genre);
@@ -1620,7 +1636,7 @@ std::optional<QStringList> Database::setTracksMissing(const QStringList &paths, 
     QStringList changed;
     if (paths.isEmpty()) return changed;
 
-    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    SqlUtil::SavepointQt transaction(m_db, &m_lastError);
     if (!transaction.active()) return std::nullopt;
     constexpr qsizetype chunkSize = 500;
     const QString update = missing
@@ -1630,7 +1646,7 @@ std::optional<QStringList> Database::setTracksMissing(const QStringList &paths, 
         const auto count = std::min(chunkSize, paths.size() - start);
         auto query = SqlUtil::prepare(
             m_db,
-            update + QStringLiteral(" AND path IN (%1) RETURNING path").arg(SqlUtil::sqlPlaceholders(count)),
+            update + QStringLiteral(" AND path IN (%1) RETURNING path").arg(SqlUtil::sqlPlaceholdersQt(count)),
             &m_lastError);
         if (!query) return std::nullopt;
         for (qsizetype i = 0; i < count; ++i) {
@@ -1694,7 +1710,7 @@ QList<Database::TrackMatchRow> Database::trackMatchRowsForIdentityKeys(
             QString sql = QStringLiteral(
                 "SELECT t.path, t.artist_name, t.title, t.musicbrainz_recording_id "
                 "FROM tracks t %1 WHERE t.missing = 0 AND %2 IN (%3)")
-                              .arg(join, valueExpression, SqlUtil::sqlPlaceholders(count));
+                              .arg(join, valueExpression, SqlUtil::sqlPlaceholdersQt(count));
             if (!extraPredicate.isEmpty()) {
                 sql += QStringLiteral(" AND ") + extraPredicate;
             }
@@ -1742,7 +1758,7 @@ std::optional<QStringList> Database::removeMissingTracks(const QStringList &path
     QStringList uniquePaths = paths;
     uniquePaths.removeDuplicates();
 
-    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    SqlUtil::SavepointQt transaction(m_db, &m_lastError);
     if (!transaction.active()) return std::nullopt;
     constexpr qsizetype chunkSize = 500;
     for (qsizetype start = 0; start < uniquePaths.size(); start += chunkSize) {
@@ -1750,7 +1766,7 @@ std::optional<QStringList> Database::removeMissingTracks(const QStringList &path
         auto query = SqlUtil::prepare(
             m_db,
             QStringLiteral("DELETE FROM tracks WHERE missing = 1 AND path IN (%1) RETURNING path")
-                .arg(SqlUtil::sqlPlaceholders(count)),
+                .arg(SqlUtil::sqlPlaceholdersQt(count)),
             &m_lastError);
         if (!query) return std::nullopt;
         for (qsizetype i = 0; i < count; ++i) {
@@ -1787,7 +1803,7 @@ MetadataBlob::FullMetadata Database::fullMetadata(const QString &path) const
     if (SqlUtil::step(*query)) {
         const qint64 rawSize = query->columnInt64(0);
         const QByteArray blob = SqlUtil::columnBytes(*query, 1);
-        return MetadataBlob::decode(blob, rawSize);
+        return MetadataBlob::decode(SqlUtil::blobSpan(blob), rawSize);
     }
     return {};
 }
@@ -1895,9 +1911,9 @@ QHash<QString, QString> Database::genreAliases() const
 bool Database::setGenreAlias(const QString &alias, const QString &canonical)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::setGenreAlias");
-    const QString aliasFolded = GenreTags::folded(alias);
-    const QString canonicalFolded = GenreTags::folded(canonical);
-    if (aliasFolded.isEmpty() || canonicalFolded.isEmpty()) {
+    const std::string aliasFolded = GenreTags::folded(alias.toStdString());
+    const std::string canonicalFolded = GenreTags::folded(canonical.toStdString());
+    if (aliasFolded.empty() || canonicalFolded.empty()) {
         m_lastError = QStringLiteral("Genre alias and canonical genre are required");
         return false;
     }
@@ -1916,8 +1932,8 @@ bool Database::setGenreAlias(const QString &alias, const QString &canonical)
 bool Database::removeGenreAlias(const QString &alias)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::removeGenreAlias");
-    const QString aliasFolded = GenreTags::folded(alias);
-    if (aliasFolded.isEmpty()) {
+    const std::string aliasFolded = GenreTags::folded(alias.toStdString());
+    if (aliasFolded.empty()) {
         m_lastError = QStringLiteral("Genre alias is required");
         return false;
     }
@@ -1943,8 +1959,8 @@ QSet<QString> Database::ignoredRadioGenres() const
 bool Database::setRadioGenreIgnored(const QString &genreFolded, bool ignored)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::setRadioGenreIgnored");
-    const QString folded = GenreTags::folded(genreFolded);
-    if (folded.isEmpty()) {
+    const std::string folded = GenreTags::folded(genreFolded.toStdString());
+    if (folded.empty()) {
         m_lastError = QStringLiteral("Genre is required");
         return false;
     }
@@ -2103,7 +2119,7 @@ QVector<Track> Database::tracksForArtist(const QString &albumArtist, const QStri
         sql += QStringLiteral(" AND mzt_path_excluded(t.path) = 0");
     }
     if (!filters.isEmpty()) {
-        sql += QStringLiteral(" AND t.album_title IN (%1)").arg(SqlUtil::sqlPlaceholders(filters.size()));
+        sql += QStringLiteral(" AND t.album_title IN (%1)").arg(SqlUtil::sqlPlaceholdersQt(filters.size()));
     }
     sql += QStringLiteral(" ORDER BY lower(t.album_title), t.disc_number, t.track_number, lower(t.title)");
     auto query = SqlUtil::prepare(m_db, sql);
@@ -2136,7 +2152,7 @@ QVector<Track> Database::allTracks(const QStringList &albumTitleFilters) const
         sql += QStringLiteral(" AND mzt_path_excluded(t.path) = 0");
     }
     if (!filters.isEmpty()) {
-        sql += QStringLiteral(" AND t.album_title IN (%1)").arg(SqlUtil::sqlPlaceholders(filters.size()));
+        sql += QStringLiteral(" AND t.album_title IN (%1)").arg(SqlUtil::sqlPlaceholdersQt(filters.size()));
     }
     sql += QStringLiteral(" ORDER BY lower(t.album_artist_name), lower(t.album_title), t.disc_number, t.track_number, lower(t.title)");
     auto query = SqlUtil::prepare(m_db, sql);
@@ -2180,7 +2196,7 @@ QVector<Track> Database::tracksForPaths(const QStringList &paths) const
         const auto count = std::min(chunkSize, uniquePaths.size() - start);
         auto query = SqlUtil::prepare(
             m_db,
-            trackSelectPrefix() + QStringLiteral("WHERE t.path IN (%1)").arg(SqlUtil::sqlPlaceholders(count)),
+            trackSelectPrefix() + QStringLiteral("WHERE t.path IN (%1)").arg(SqlUtil::sqlPlaceholdersQt(count)),
             &m_lastError);
         if (!query) return {};
         for (qsizetype i = 0; i < count; ++i) {
@@ -2772,9 +2788,9 @@ QVector<LinkRoot> Database::linkRoots() const
     while (SqlUtil::step(*query)) {
         LinkRoot root;
         root.id = query->columnInt(0);
-        root.name = SqlUtil::columnString(*query, 1);
-        root.sourcePrefix = SqlUtil::columnString(*query, 2);
-        root.targetPrefix = SqlUtil::columnString(*query, 3);
+        root.name = std::string(query->columnTextView(1));
+        root.sourcePrefix = std::string(query->columnTextView(2));
+        root.targetPrefix = std::string(query->columnTextView(3));
         root.priority = query->columnInt(4);
         root.readable = query->columnInt(5) != 0;
         root.writable = query->columnInt(6) != 0;
@@ -2787,7 +2803,7 @@ QVector<LinkRoot> Database::linkRoots() const
 bool Database::saveLinkRoot(const LinkRoot &linkRoot)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::saveLinkRoot");
-    if (linkRoot.sourcePrefix.trimmed().isEmpty() || linkRoot.targetPrefix.trimmed().isEmpty()) {
+    if (muzaiten::native::trim(linkRoot.sourcePrefix).empty() || muzaiten::native::trim(linkRoot.targetPrefix).empty()) {
         m_lastError = QStringLiteral("Link root source and target prefixes are required");
         return false;
     }
@@ -2888,8 +2904,8 @@ QVector<ScanRoot> Database::enabledLibraryRoots() const
 bool Database::saveScanRoot(const ScanRoot &root)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::saveScanRoot");
-    const QString dbName = SqlUtil::fromUtf8(m_db.path().string());
-    const auto rootsLock = (!dbName.isEmpty() && dbName != QLatin1String(":memory:"))
+    const std::string dbName = m_db.path().string();
+    const auto rootsLock = (!dbName.empty() && dbName != ":memory:")
         ? StorePaths::lockLibraryRoots(StorePaths::absolute(dbName))
         : StorePaths::LibraryRootsLock{};
     const QString path = cleanRootPath(root.path);
@@ -2941,8 +2957,8 @@ bool Database::saveScanRoot(const ScanRoot &root)
 bool Database::removeScanRoot(int id)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::removeScanRoot");
-    const QString dbName = SqlUtil::fromUtf8(m_db.path().string());
-    const auto rootsLock = (!dbName.isEmpty() && dbName != QLatin1String(":memory:"))
+    const std::string dbName = m_db.path().string();
+    const auto rootsLock = (!dbName.empty() && dbName != ":memory:")
         ? StorePaths::lockLibraryRoots(StorePaths::absolute(dbName))
         : StorePaths::LibraryRootsLock{};
     auto query = SqlUtil::prepare(m_db, "DELETE FROM scan_roots WHERE id = ?;", &m_lastError);
@@ -3048,7 +3064,7 @@ QVector<RadioCandidateRow> Database::radioCandidates(const QStringList &foldedGe
         "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
         "WHERE t.missing = 0 AND t.metadata_scanned = 1 AND %2 "
         "AND t.id IN (SELECT track_id FROM track_genres WHERE genre_folded IN (%1))")
-        .arg(SqlUtil::sqlPlaceholders(lookupGenres.size()), playablePredicate(QStringLiteral("t")));
+        .arg(SqlUtil::sqlPlaceholdersQt(lookupGenres.size()), playablePredicate(QStringLiteral("t")));
     if (hasScanRoots(m_db)) {
         sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
     }
@@ -3138,7 +3154,7 @@ QVector<RadioCandidateRow> Database::radioCandidatesForPaths(const QStringList &
             "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
             "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
             "WHERE t.missing = 0 AND t.metadata_scanned = 1 AND %2 AND t.path IN (%1)")
-            .arg(SqlUtil::sqlPlaceholders(count), playablePredicate(QStringLiteral("t")));
+            .arg(SqlUtil::sqlPlaceholdersQt(count), playablePredicate(QStringLiteral("t")));
         if (hasScanRoots(m_db)) {
             sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
         }
@@ -3195,7 +3211,7 @@ std::optional<QStringList> Database::localExplorerScope(const QString &directory
     MUZAITEN_ASSERT_NOT_GUI("Database::localExplorerScope");
     const auto selected = directory.isEmpty() ? QString{} : cleanRootPath(directory);
     QString error;
-    SqlUtil::Savepoint snapshot(m_db, &error);
+    SqlUtil::SavepointQt snapshot(m_db, &error);
     if (!snapshot.active()) {
         return {};
     }
@@ -3370,7 +3386,8 @@ bool Database::applyMpdImport(const MpdCatalogue::Step &step, const std::atomic_
             if (!SqlUtil::execStmt(*stmt, &m_lastError)) return false;
         }
     } else if (const auto *publish = std::get_if<MpdCatalogue::Publish>(&step)) {
-        if (upsertMediaSource(QStringLiteral("mpd"), publish->source, publish->musicDirectory, publish->configPath) <= 0
+        if (upsertMediaSource(QStringLiteral("mpd"), QString::fromStdString(publish->source),
+                              QString::fromStdString(publish->musicDirectory), QString::fromStdString(publish->configPath)) <= 0
             || !execWith(MpdSql::beginBatch, publish->batch)
             || !execWith(MpdSql::publish, publish->batch, publish->source, publish->musicDirectory, publish->configPath)
             || !execSql(m_db, "UPDATE search_content_state SET revision=revision+1, revision_token=lower(hex(randomblob(16))) WHERE singleton=1;", &m_lastError)
@@ -3408,7 +3425,7 @@ bool Database::clearMpdTracksForSource(qint64 sourceId)
 bool Database::upsertMpdTrack(qint64 sourceId, const MpdTrack &track)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::upsertMpdTrack");
-    if (sourceId <= 0 || track.uri.isEmpty()) {
+    if (sourceId <= 0 || track.uri.empty()) {
         m_lastError = QStringLiteral("MPD source id and URI are required");
         return false;
     }
@@ -3726,7 +3743,7 @@ QVector<Track> Database::mpdTracksForArtist(const QString &albumArtist, const QS
         "FROM visible_mpd_tracks "
         "WHERE album_artist_name = ?");
     if (!filters.isEmpty()) {
-        sql += QStringLiteral(" AND album_title IN (%1)").arg(SqlUtil::sqlPlaceholders(filters.size()));
+        sql += QStringLiteral(" AND album_title IN (%1)").arg(SqlUtil::sqlPlaceholdersQt(filters.size()));
     }
     sql += QStringLiteral(" ORDER BY lower(album_title), disc_number, track_number, lower(title)");
     auto query = SqlUtil::prepare(m_db, sql);

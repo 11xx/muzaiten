@@ -25,7 +25,7 @@ bool PlaylistImportWorker::ensureIndex(quint64 generation,
         const QString connName = QStringLiteral("playlist-import-%1")
                                      .arg(QString::fromStdString(muzaiten::native::randomUuidV4()));
         m_db = new Database(connName);
-        if (!m_db->openReadOnly(m_dbPath.path())) {
+        if (!m_db->openReadOnly(QString::fromStdString(m_dbPath.path()))) {
             const QString err = m_db->lastError();
             delete m_db;
             m_db = nullptr;

@@ -135,9 +135,7 @@ struct FileContext {
     {
         const auto raw = row.bytes(8);
         budget.bytes(raw.size() + static_cast<std::size_t>(row.integer(9)));
-        const auto archive = MetadataBlob::decodeChecked(QByteArray::fromRawData(
-            reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())),
-            row.integer(9), 256 * 1024);
+        const auto archive = MetadataBlob::decodeChecked(raw, row.integer(9), 256 * 1024);
         if (!archive) fail(CoreErrorCode::Storage, "Invalid current file archive");
         return *archive;
     }
@@ -488,8 +486,8 @@ std::optional<RatingPublicationProof> attributableCorrection(const Database &db,
         if (!cited) return {};
     }
     const auto manifest = old.bytes(1);
-    auto proof = RatingPublicationProof::restore(QByteArray::fromRawData(
-        reinterpret_cast<const char *>(manifest.data()), static_cast<qsizetype>(manifest.size())));
+    auto proof = RatingPublicationProof::restore(
+        std::string_view(reinterpret_cast<const char *>(manifest.data()), manifest.size()));
     if (!proof || proof->sideName.empty() || proof->sourcePath != capture.path()
         || !muzaiten::fs_identity::devicesMatchPersisted(proof->output.device, capture.native()->device)
         || proof->output.inode != capture.native()->inode
@@ -620,7 +618,7 @@ std::optional<RatingAuthorization> currentRating(const Database &db, CoreView &v
     return RatingAuthorization{installation, recordings, personal.active.score, view.ratingFiles(recording)};
 }
 
-QByteArray differenceBasis(const RatingAuthorization &act, const AliasGroup &listeners,
+std::string differenceBasis(const RatingAuthorization &act, const AliasGroup &listeners,
     const FileContext &capture, ByteView binding, ByteView heads, ByteView links, State state,
     std::string_view recording, std::string_view file,
     std::optional<std::string_view> correction = {})
@@ -640,19 +638,27 @@ QByteArray differenceBasis(const RatingAuthorization &act, const AliasGroup &lis
     if (correction) fields.push_back(stringValue(*correction));
     const auto encoded = encodeRecord(Value{std::move(fields)});
     const auto digest = native::sha256Bytes(std::span<const std::uint8_t>(encoded.data(), encoded.size()));
-    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
+    return std::string(reinterpret_cast<const char *>(digest.data()), digest.size());
 }
 
-QString bindingLabel(const RecordingSource &source)
+std::string bindingLabel(const RecordingSource &source)
 {
-    QStringList locations;
-    for (const auto &binding : source.bindings)
-        locations.push_back(QString::fromStdString(binding.release.value_or(binding.target)));
-    locations.removeDuplicates();
-    return locations.join(QStringLiteral(", "));
+    std::vector<std::string> locations;
+    for (const auto &binding : source.bindings) {
+        const std::string &loc = binding.release ? *binding.release : binding.target;
+        if (std::ranges::find(locations, loc) == locations.end()) {
+            locations.push_back(loc);
+        }
+    }
+    std::string out;
+    for (std::size_t i = 0; i < locations.size(); ++i) {
+        if (i > 0) out.append(", ");
+        out.append(locations[i]);
+    }
+    return out;
 }
 
-QByteArray fileDecisionBasis(const FileContext &capture, ByteView binding)
+std::string fileDecisionBasis(const FileContext &capture, ByteView binding)
 {
     Value::Array basis;
     basis.push_back(stringValue(capture.evidence()));
@@ -660,35 +666,47 @@ QByteArray fileDecisionBasis(const FileContext &capture, ByteView binding)
     basis.push_back(Value{Bytes(binding.begin(), binding.end())});
     const auto encoded = encodeRecord(Value{std::move(basis)});
     const auto digest = native::sha256Bytes(std::span<const std::uint8_t>(encoded.data(), encoded.size()));
-    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
+    return std::string(reinterpret_cast<const char *>(digest.data()), digest.size());
 }
 
-QString rawRatingLabel(const FileRatingFields &fields)
+std::string joinStrings(const std::vector<std::string> &items, std::string_view sep)
 {
-    QStringList labels;
-    if (fields.rating) labels.push_back(QStringLiteral("RATING = ") + fields.rating->join(QStringLiteral(" | ")));
-    if (fields.fmps) labels.push_back(QStringLiteral("FMPS_RATING = ") + fields.fmps->join(QStringLiteral(" | ")));
-    return labels.join(QStringLiteral("\n"));
+    std::string out;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out.append(sep);
+        out.append(items[i]);
+    }
+    return out;
+}
+
+std::string rawRatingLabel(const FileRatingFields &fields)
+{
+    std::vector<std::string> labels;
+    if (fields.rating) labels.push_back("RATING = " + joinStrings(*fields.rating, " | "));
+    if (fields.fmps) labels.push_back("FMPS_RATING = " + joinStrings(*fields.fmps, " | "));
+    return joinStrings(labels, "\n");
 }
 
 void describeRatingFile(RatingReviewRow &item, const MetadataBlob::FullMetadata &metadata)
 {
-    item.title = metadata.tags.value(QStringLiteral("TITLE")).value(0);
+    if (const auto it = metadata.tags.find("TITLE"); it != metadata.tags.end() && !it->second.empty()) {
+        item.title = it->second.front();
+    }
     const auto observed = observeFileRating(metadata);
     item.observed = observed.value;
     using Observation = FileRatingObservation::State;
     item.observedMissing = observed.state == Observation::Missing;
     switch (observed.state) {
-    case Observation::Scoped: item.observation = QStringLiteral("Partial stream evidence"); break;
-    case Observation::Ambiguous: item.observation = QStringLiteral("Conflicting rating tags"); break;
-    case Observation::Invalid: item.observation = QStringLiteral("Invalid rating tag"); break;
-    case Observation::Unsupported: item.observation = QStringLiteral("Unknown rating format"); break;
+    case Observation::Scoped: item.observation = "Partial stream evidence"; break;
+    case Observation::Ambiguous: item.observation = "Conflicting rating tags"; break;
+    case Observation::Invalid: item.observation = "Invalid rating tag"; break;
+    case Observation::Unsupported: item.observation = "Unknown rating format"; break;
     case Observation::Exact:
     case Observation::Missing: break;
     }
     const auto raw = rawRatingLabel(observed.fields);
-    if (!raw.isEmpty()) {
-        if (!item.observation.isEmpty()) item.observation += QStringLiteral("\n");
+    if (!raw.empty()) {
+        if (!item.observation.empty()) item.observation += '\n';
         item.observation += raw;
     }
 }
@@ -802,7 +820,7 @@ std::optional<CorrectionRow> correctionRow(const Database &db, CoreView &view,
     RatingReviewRow row{{-file, source.id, state}, {}, capture.path(), std::string(recording), {}, original.value,
         {}, supported ? std::optional(capture.version()) : std::nullopt, false, {}, {}, bindingLabel(source)};
     describeRatingFile(row, capture.metadata(view.budget));
-    row.intendedFields = original.state == FileRatingObservation::State::Missing ? QStringLiteral("No rating tags")
+    row.intendedFields = original.state == FileRatingObservation::State::Missing ? std::string("No rating tags")
         : rawRatingLabel(original.fields);
     row.difference = RatingDifference{std::string(recording), source.id,
         differenceBasis(act, listeners, capture, binding, heads, links, state, recording, source.id, key.split + "/" + std::to_string(key.prior)),
@@ -1114,8 +1132,8 @@ std::vector<RatingReviewRow> readRatingReview(const Database &db, std::optional<
             if (item.target.state == State::Published) {
                 item.retirementPending = raw.size() < 4 || raw[0] != 0 || raw[1] != 0 || raw[2] != 0 || raw[3] != 2;
             } else if (item.target.state == State::ExternalConflict) {
-                if (const auto proof = RatingPublicationProof::restore(QByteArray::fromRawData(
-                        reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())))) {
+                if (const auto proof = RatingPublicationProof::restore(
+                        std::string_view(reinterpret_cast<const char *>(raw.data()), raw.size()))) {
                     item.preservedOriginal = proof->preservedOriginalPath();
                 }
             }
@@ -1293,7 +1311,7 @@ void changeRatingIntent(const Database &db, const ChangeRatingIntent &change, st
             staleClaim();
         const auto basis = bindingBasis(source->bindings);
         const auto witness = capture.witness();
-        const bool same = change.observedBasis.isEmpty()
+        const bool same = change.observedBasis.empty()
             ? std::ranges::equal(row.bytes(6), basis) && ratingWitnessBytesMatchPersisted(row.bytes(7), witness)
                 && row.text(8) == capture.evidence()
             : change.observedBasis == fileDecisionBasis(capture, basis);

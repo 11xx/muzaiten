@@ -7,8 +7,8 @@
 #include "domain/FilePlacementsSql.h"
 
 #include "core/AllocatorTuning.h"
-#include "core/AsyncResult.h"
 #include "native/EventLoop.h"
+#include "native/Utf8.h"
 #include "domain/CoreSql.h"
 #include "domain/GenerationLease.h"
 #include "domain/HistoryRecords.h"
@@ -46,7 +46,7 @@ int resolveHistoryIdleCloseMs()
 template<class Store>
 struct WriterLane {
     std::optional<Store> store;
-    bool open(QString &) const { return true; }
+    bool open(std::string &) const { return true; }
 };
 
 using CoreLane = WriterLane<CoreStore>;
@@ -54,7 +54,7 @@ using CoreLane = WriterLane<CoreStore>;
 struct HistoryLane {
     std::optional<HistoryStore> store;
     std::function<CoreResult<HistoryStore>()> reopen;
-    bool open(QString &) const { return true; }
+    bool open(std::string &) const { return true; }
 
     HistoryStore *ensureOpen(CoreError *error = nullptr)
     {
@@ -78,7 +78,7 @@ struct HistoryLane {
     }
 };
 
-struct ReaderLane { bool open(QString &) const { return true; } };
+struct ReaderLane { bool open(std::string &) const { return true; } };
 using detail::PairProtocol;
 
 // Reserve a FIFO slot on each writer. The Core task drives protocol order,
@@ -144,9 +144,9 @@ struct ReadFence {
     }
 };
 
-CoreError dispatcherError(const Async::Error &error)
+CoreError dispatcherError(const std::optional<CoreError> &error)
 {
-    return {CoreErrorCode::Storage, error.message.toStdString()};
+    return error.value_or(CoreError{CoreErrorCode::Storage, "Storage operation failed"});
 }
 
 CoreError admissionError(bool ready, bool full)
@@ -227,10 +227,10 @@ std::size_t boundedBytes(const CoreCommand &command)
     };
     if (const auto *capture = std::get_if<CompleteFileCapture>(&command.body)) {
         const auto &tags = capture->tags;
-        constexpr qsizetype limit = 256 * 1024;
-        if (!tags.path.isValidUtf16() || !tags.codec.isValidUtf16())
+        constexpr std::size_t limit = 256 * 1024;
+        if (!native::isValidUtf8(tags.path) || !native::isValidUtf8(tags.codec))
             detail::fail(CoreErrorCode::Rejected, "Malformed file capture text");
-        if (tags.archive.size() > limit || tags.archiveSize > limit
+        if (tags.archive.size() > limit || tags.archiveSize > static_cast<std::int64_t>(limit)
             || tags.path.size() > 4096 || tags.codec.size() > 4096)
             detail::fail(CoreErrorCode::ResourceRefused, "File capture exceeds the admission limit");
         std::size_t contentBytes = 0;
@@ -239,22 +239,22 @@ std::size_t boundedBytes(const CoreCommand &command)
             if (contentBytes > limit)
                 detail::fail(CoreErrorCode::ResourceRefused, "File proof description exceeds the admission limit");
         }
-        return contentBytes + captureBytes(capture->target) + static_cast<std::size_t>(tags.archive.size())
-            + 2 * static_cast<std::size_t>(tags.path.size() + tags.codec.size());
+        return contentBytes + captureBytes(capture->target) + tags.archive.size()
+            + 2 * (tags.path.size() + tags.codec.size());
     }
     if (const auto *adHoc = std::get_if<AdmitAdHocLocalFile>(&command.body)) {
         detail::checkScanPath(adHoc->nativePath, true);
         if (!adHoc->witness.signature.mtimeNanoseconds)
             detail::fail(CoreErrorCode::Rejected, "Ad-hoc file witness lacks nanosecond timestamp");
         const auto &tags = adHoc->tags;
-        constexpr qsizetype limit = 256 * 1024;
-        if (!tags.path.isValidUtf16() || !tags.codec.isValidUtf16())
+        constexpr std::size_t limit = 256 * 1024;
+        if (!native::isValidUtf8(tags.path) || !native::isValidUtf8(tags.codec))
             detail::fail(CoreErrorCode::Rejected, "Malformed ad-hoc file capture text");
-        if (tags.archive.size() > limit || tags.archiveSize < 0 || tags.archiveSize > limit
+        if (tags.archive.size() > limit || tags.archiveSize < 0 || tags.archiveSize > static_cast<std::int64_t>(limit)
             || tags.path.size() > 4096 || tags.codec.size() > 4096)
             detail::fail(CoreErrorCode::ResourceRefused, "Ad-hoc file capture exceeds the admission limit");
-        std::size_t bytes = 1 + adHoc->nativePath.size() + static_cast<std::size_t>(tags.archive.size())
-            + 2 * static_cast<std::size_t>(tags.path.size() + tags.codec.size());
+        std::size_t bytes = 1 + adHoc->nativePath.size() + tags.archive.size()
+            + 2 * (tags.path.size() + tags.codec.size());
         if (adHoc->enabledRoots) {
             if (adHoc->enabledRoots->size() > maxBindingRoots)
                 detail::fail(CoreErrorCode::ResourceRefused, "Ad-hoc file enabled roots exceed the limit");
@@ -537,7 +537,7 @@ std::size_t boundedBytes(const CrossStoreCommand &command)
 template<class Lane>
 class NativeStoreLane final {
 public:
-    using Completion = std::function<void(Async::Status, Async::Error)>;
+    using Completion = std::function<void(std::optional<CoreError>)>;
 
     NativeStoreLane(muzaiten::native::EventLoop &ownerLoop, const char *threadName)
         : m_ownerLoop(&ownerLoop)
@@ -583,45 +583,38 @@ public:
             isStopping = m_stopping || m_stopped;
         }
         auto *ownerLoop = m_ownerLoop;
-        auto deliver = [ownerLoop, done = std::move(done)](Async::Status status, Async::Error error) mutable {
+        auto deliver = [ownerLoop, done = std::move(done)](std::optional<CoreError> error) mutable {
             if (!done) return;
-            ownerLoop->post([done = std::move(done), status, error = std::move(error)]() mutable {
-                done(status, std::move(error));
+            ownerLoop->post([done = std::move(done), error = std::move(error)]() mutable {
+                done(std::move(error));
             });
         };
         if (isStopping) {
-            deliver(Async::Status::Failed,
-                    {QStringLiteral("store_stopped"), QStringLiteral("Storage worker is stopped"),
-                     Async::ErrorKind::Cancelled});
+            deliver(CoreError{CoreErrorCode::Cancelled, "Storage worker is stopped"});
             return;
         }
         m_workerLoop.post([this, work = std::move(work), deliver = std::move(deliver)]() mutable {
             try {
                 if (!m_lane) m_lane = std::make_unique<Lane>();
-                QString error;
+                std::string error;
                 if (!m_lane->open(error)) {
                     m_lane.reset();
                     m_failed = true;
-                    deliver(Async::Status::Failed,
-                            Async::classifyStorageMessage(
-                                error.isEmpty() ? QStringLiteral("Storage could not be opened") : error,
-                                QStringLiteral("open_store")));
+                    deliver(CoreError{CoreErrorCode::Storage,
+                                      error.empty() ? "Storage could not be opened" : std::move(error)});
                     return;
                 }
                 work(*m_lane);
                 m_failed = false;
-                deliver(Async::Status::Ok, {});
+                deliver(std::nullopt);
             } catch (const std::exception &error) {
                 m_lane.reset();
                 m_failed = true;
-                deliver(Async::Status::Failed,
-                        Async::classifyStorageMessage(QString::fromUtf8(error.what())));
+                deliver(CoreError{CoreErrorCode::Storage, error.what()});
             } catch (...) {
                 m_lane.reset();
                 m_failed = true;
-                deliver(Async::Status::Failed,
-                        {QStringLiteral("io_fault"), QStringLiteral("Storage operation failed"),
-                         Async::ErrorKind::IoFault});
+                deliver(CoreError{CoreErrorCode::Storage, "Storage operation failed"});
             }
         });
     }
@@ -789,7 +782,7 @@ DomainCoordinator::~DomainCoordinator()
 
 void DomainCoordinator::assertFrontend() const
 {
-    Q_ASSERT(std::this_thread::get_id() == m_frontendThread);
+    assert(std::this_thread::get_id() == m_frontendThread);
 }
 
 std::shared_ptr<const SourceIndex> DomainCoordinator::sourceIndex() const
@@ -891,9 +884,9 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
             lane.store.emplace(detail::checkedResult(std::move(coreStore)));
             return Startup{lease, detail::checkedResult(lane.store->installation())};
         });
-    }, [this, life, core, path = std::move(path), fresh, cancel](Async::Status status, Async::Error error) {
+    }, [this, life, core, path = std::move(path), fresh, cancel](std::optional<CoreError> error) {
         if (!life.alive() || phase != Phase::Starting) return;
-        if (status != Async::Status::Ok) return stop(dispatcherError(error));
+        if (error) return stop(dispatcherError(error));
         if (!*core) return stop(std::move(core->error()));
         auto history = std::make_shared<CoreResult<void>>();
         auto owner = core->value().lease.lock();
@@ -916,9 +909,9 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                 *history = std::unexpected(std::move(result.error()));
             }
         }, [this, life, history, core, generation = path.core.generation, fresh, cancel]
-            (Async::Status second, Async::Error reason) {
+            (std::optional<CoreError> reason) {
             if (!life.alive() || phase != Phase::Starting) return;
-            if (second != Async::Status::Ok) return stop(dispatcherError(reason));
+            if (reason) return stop(dispatcherError(reason));
             if (!*history) return stop(std::move(history->error()));
             struct InitialPair {
                 DomainIdentity identity;
@@ -947,9 +940,9 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                     return InitialPair{{coreMeta.localGeneration, coreMeta.listener,
                         coreMeta.writerOrigin, std::move(historyOrigin)}, std::move(initialCut), needsBackfill};
                 });
-            }, [this, life, recovered, core](Async::Status recoveryStatus, const Async::Error &recoveryError) {
+            }, [this, life, recovered, core](std::optional<CoreError> recoveryError) {
                 if (!life.alive() || phase != Phase::Starting) return;
-                if (recoveryStatus != Async::Status::Ok) return stop(dispatcherError(recoveryError));
+                if (recoveryError) return stop(dispatcherError(recoveryError));
                 if (!*recovered) return stop(std::move(recovered->error()));
                 fileSummaryBackfillNeeded = recovered->value().needsFileSummaryBackfill;
                 domainIdentity = recovered->value().identity;
@@ -1009,7 +1002,7 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, muzaiten::native::Aliv
         }
     }, [this, life = m_alive.token(), result, interest, reply = std::move(reply), &pending, scanBytes,
         invalidated = std::move(invalidated), coreSnap, historySnap]
-        (Async::Status status, const Async::Error &error) {
+        (std::optional<CoreError> error) {
         if (!life.alive()) return;
         --pending;
         if (scanBytes) {
@@ -1026,7 +1019,7 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, muzaiten::native::Aliv
             updateHistoryProgress(historySnap->value().historyFrontier, historySnap->value().applied);
         if (!life.alive()) return;
         if (interest.alive() && reply) {
-            if (status == Async::Status::Ok) reply(std::move(*result));
+            if (!error) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));
         }
         if (life.alive()) {
@@ -1156,14 +1149,14 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
 }
 
 CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken requester, GenreSettingsEdit edit,
-    std::function<void(CoreResult<QString>)> reply)
+    std::function<void(CoreResult<std::string>)> reply)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingCore >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
     auto bounded = detail::storeResult([&] { detail::boundGenreSettingsEdit(edit); });
     if (!bounded) return std::unexpected(std::move(bounded.error()));
-    return dispatch<QString>(lanes->core, std::move(requester),
+    return dispatch<std::string>(lanes->core, std::move(requester),
         [edit = std::move(edit)](CoreStore &store, const auto &stop) {
             return store.editGenreSettings(edit, stop);
         }, std::move(reply), pendingCore);
@@ -1175,7 +1168,7 @@ CoreResult<DomainRequest> DomainCoordinator::submitMpdImport(muzaiten::native::A
     assertFrontend();
     if (phase != Phase::Ready || pendingCore >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
-    qsizetype bytes = 0;
+    std::size_t bytes = 0;
     if (const auto *stage = std::get_if<MpdCatalogue::Stage>(&step)) {
         const auto tooLarge = CoreError{CoreErrorCode::ResourceRefused, "MPD batch exceeds the writer limit"};
         if (stage->tracks.size() > MpdCatalogue::batchRows) return std::unexpected(tooLarge);
@@ -1184,7 +1177,7 @@ CoreResult<DomainRequest> DomainCoordinator::submitMpdImport(muzaiten::native::A
             if (bytes > MpdCatalogue::batchBytes) return std::unexpected(tooLarge);
         }
     }
-    const auto stagedBytes = static_cast<std::size_t>(bytes);
+    const auto stagedBytes = bytes;
     if (stagedBytes && (pendingScans >= maxPendingScans || stagedBytes > maxPendingScanBytes - pendingScanBytes))
         return std::unexpected(admissionError(true, true));
     return dispatch<bool>(lanes->core, std::move(requester),
@@ -1218,7 +1211,7 @@ CoreResult<DomainRequest> DomainCoordinator::finishRatingCleanup(muzaiten::nativ
 }
 
 CoreResult<DomainRequest> DomainCoordinator::recordRatingJournal(muzaiten::native::AliveToken requester, RatingMirrorClaim claim,
-    QByteArray manifest, Ready reply)
+    std::string manifest, Ready reply)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingCore >= maxPending)
@@ -1292,14 +1285,14 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
     ++pendingHistory;
     markHistoryActive();
     const auto finish = [this, life = m_alive.token(), interest, attempt, reply = std::move(reply)]
-        (Async::Status status, const Async::Error &error) {
+        (std::optional<CoreError> error) {
         if (!life.alive()) return;
         --pendingHistory;
-        if (status == Async::Status::Ok && attempt->result && observedCut)
+        if (!error && attempt->result && observedCut)
             updateHistoryProgress(attempt->result->acceptedFrontier, observedCut->applied);
         if (!life.alive()) return;
         if (interest.alive() && reply) {
-            if (status == Async::Status::Ok) reply(std::move(attempt->result));
+            if (!error) reply(std::move(attempt->result));
             else reply(std::unexpected(dispatcherError(error)));
         }
         if (life.alive()) {
@@ -1312,10 +1305,10 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
         if (auto *store = lane.ensureOpen(&openError)) append(*store, true);
         else attempt->result = std::unexpected(std::move(openError));
     }, [this, life = m_alive.token(), append, attempt, finish, stop]
-        (Async::Status status, const Async::Error &error) {
+        (std::optional<CoreError> error) {
         if (!life.alive()) return;
-        if (status != Async::Status::Ok || !attempt->retryCoreWitness || phase != Phase::Ready)
-            return finish(status, error);
+        if (error || !attempt->retryCoreWitness || phase != Phase::Ready)
+            return finish(std::move(error));
         // Core may have committed or published while the peer snapshot opened.
         // Retry once with both writers fenced at the same point.
         lanes->pair([append, attempt, stop](CoreStore *core, const PairProtocol::HistoryCall &peer) {
@@ -1406,7 +1399,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
             });
         }
     }, [this, life = m_alive.token(), interest, result, pairedCut, bytes = *bytes, reply = std::move(reply)]
-        (Async::Status status, const Async::Error &error) {
+        (std::optional<CoreError> error) {
         if (!life.alive()) return;
         --pendingCore;
         --pendingHistory;
@@ -1414,13 +1407,13 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
         pendingScanBytes -= bytes;
         if (pairedCut && *pairedCut) updatePairedCut(**pairedCut);
         if (!life.alive()) return;
-        if (status == Async::Status::Ok && *result && (*result)->coreChanged && !(*result)->replayed) {
+        if (!error && *result && (*result)->coreChanged && !(*result)->replayed) {
             notifyBindingEvidence();
             if (life.alive()) notifyCatalogueChange();
             if (life.alive()) notifySavedQueueInvalidation(false);
         }
         if (interest.alive() && reply) {
-            if (status == Async::Status::Ok) reply(std::move(*result));
+            if (!error) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));
         }
         if (life.alive()) {
@@ -1474,9 +1467,9 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
     lanes->reader.submit([prepared, command = std::move(command), stop](ReaderLane &) {
         *prepared = detail::storeResult([&] { return std::make_unique<detail::PortableStage>(command, stop); });
     }, [this, life = m_alive.token(), prepared, stop, finish]
-        (Async::Status status, const Async::Error &error) {
+        (std::optional<CoreError> error) {
         if (!life.alive()) return;
-        if (status != Async::Status::Ok) return finish(std::unexpected(dispatcherError(error)));
+        if (error) return finish(std::unexpected(dispatcherError(error)));
         if (!*prepared) return finish(std::unexpected(prepared->error()));
         if (phase != Phase::Ready || stop())
             return finish(std::unexpected(CoreError{CoreErrorCode::Cancelled, "Portable import cancelled"}));
@@ -1499,13 +1492,13 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
                     });
                 });
             }
-        }, [this, life, result, pairedCut, finish](Async::Status completed, const Async::Error &failed) {
+        }, [this, life, result, pairedCut, finish](std::optional<CoreError> failed) {
             if (!life.alive()) return;
             --pendingCore;
             --pendingHistory;
             if (pairedCut && *pairedCut) updatePairedCut(**pairedCut);
             if (!life.alive()) return;
-            if (completed == Async::Status::Ok) finish(std::move(*result));
+            if (!failed) finish(std::move(*result));
             else finish(std::unexpected(dispatcherError(failed)));
             if (life.alive()) scheduleHistoryIdleClose();
         });
@@ -1533,7 +1526,7 @@ void DomainCoordinator::propagate()
                 });
             }
         });
-    }, [this, life = m_alive.token(), pairedCut](auto, auto) {
+    }, [this, life = m_alive.token(), pairedCut](const std::optional<CoreError> &) {
         if (!life.alive() || phase != Phase::Ready) return;
         propagationQueued = false;
         if (pairedCut && *pairedCut) updatePairedCut(**pairedCut);
@@ -1641,14 +1634,14 @@ void DomainCoordinator::startReadPair(PendingRead entry)
         });
     }, [this, life = m_alive.token(), interest = entry.interest, result, fence,
         reply = std::move(entry.reply)]
-        (Async::Status status, const Async::Error &error) {
+        (std::optional<CoreError> error) {
         fence->releasePin();
         if (!life.alive()) return;
         reading.reset();
-        if (status == Async::Status::Ok && *result) updatePairedCut(**result);
+        if (!error && *result) updatePairedCut(**result);
         if (!life.alive()) return;
         if (interest.alive() && reply) {
-            if (status == Async::Status::Ok) reply(std::move(*result));
+            if (!error) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));
         }
         if (life.alive()) {

@@ -1,7 +1,7 @@
 #include "scanner/LegacyScanStore.h"
 
 #include "db/Database.h"
-#include "db/SqlUtil.h"
+#include "db/SqlUtilQt.h"
 #include "native/SqliteDb.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
@@ -34,7 +34,7 @@ void LegacyScanStore::clearPendingFill(std::function<void(bool ok, QString error
         opts.foreignKeys = false;
         opts.synchronousNormal = false;
         opts.busyTimeoutMs = 5000;
-        auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts);
+        auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(path), opts);
         if (!opened) {
             error = SqlUtil::fromUtf8(opened.error());
         } else {
@@ -58,7 +58,7 @@ void LegacyScanStore::clearPendingFill(std::function<void(bool ok, QString error
 std::expected<QHash<QString, TrackFingerprint>, QString> LegacyScanStore::fingerprints(const QString &root) const
 {
     Database reader(QStringLiteral("scan-fingerprints-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!reader.openReadOnly(m_library.path())) return std::unexpected(reader.lastError());
+    if (!reader.openReadOnly(QString::fromStdString(m_library.path()))) return std::unexpected(reader.lastError());
     auto selected = reader.trackFingerprints(root);
     if (selected) selected->remove(root);
     return selected;

@@ -29,17 +29,17 @@ namespace {
 class FakePlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QString &url) override { m_source = url; m_state = State::Playing; }
-    void prepareNext(const QString &) override {}
+    void play(const std::string &url) override { m_source = QString::fromStdString(url); m_state = State::Playing; }
+    void prepareNext(const std::string &) override {}
     void pause() override { m_state = State::Paused; }
     void resume() override { m_state = State::Playing; }
     void stop() override { m_source.clear(); m_state = State::Stopped; }
-    void seek(qint64) override {}
+    void seek(std::int64_t) override {}
     void setVolume(double) override {}
     State state() const override { return m_state; }
     bool hasSource() const override { return !m_source.isEmpty(); }
-    qint64 position() const override { return 0; }
-    qint64 duration() const override { return 180000; }
+    std::int64_t position() const override { return 0; }
+    std::int64_t duration() const override { return 180000; }
 private:
     QString m_source;
     State m_state = State::Stopped;
@@ -107,9 +107,10 @@ private slots:
                 track.durationMs = 180000;
                 track.codec = QStringLiteral("flac");
                 MetadataBlob::FullMetadata metadata;
-                metadata.tags.insert(QStringLiteral("GENRE"), {QStringLiteral("Bebop")});
+                metadata.tags.emplace("GENRE", std::vector<std::string>{"Bebop"});
                 const auto encoded = MetadataBlob::encode(metadata);
-                track.fullMetadataBlob = encoded.data;
+                track.fullMetadataBlob = QByteArray(
+                    reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
                 track.fullMetadataRawSize = encoded.rawSize;
                 QVERIFY(writeBytes(track.path, "fake playback fixture\n"));
                 QVERIFY2(core.database()->upsertTrack(track), qPrintable(core.database()->lastError()));
