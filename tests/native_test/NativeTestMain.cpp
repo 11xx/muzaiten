@@ -18,6 +18,8 @@ struct ThreadContext {
     const std::any *activePayload = nullptr;
     std::string activeCaseName;
     std::string activeRowName;
+    bool inActiveScope = false;
+    std::vector<TestFailureAbort> deferredFailures;
 };
 
 ThreadContext &ctx()
@@ -129,6 +131,36 @@ void printPass(bool silent, std::string_view suiteName, std::string_view caseNam
     }
 }
 
+struct DeferredScopeGuard {
+    bool prevInScope = false;
+    DeferredScopeGuard() noexcept
+    {
+        auto &c = ctx();
+        prevInScope = c.inActiveScope;
+        c.inActiveScope = true;
+        c.deferredFailures.clear();
+    }
+    ~DeferredScopeGuard()
+    {
+        auto &c = ctx();
+        c.deferredFailures.clear();
+        c.inActiveScope = prevInScope;
+    }
+};
+
+bool flushDeferredFailures(std::string_view suiteName, std::string_view caseName, std::string_view rowName)
+{
+    auto &c = ctx();
+    if (c.deferredFailures.empty()) {
+        return false;
+    }
+    for (const auto &f : c.deferredFailures) {
+        printFail(suiteName, caseName, rowName, f.message, f.file, f.line);
+    }
+    c.deferredFailures.clear();
+    return true;
+}
+
 enum class Outcome {
     Passed,
     Failed,
@@ -173,6 +205,7 @@ Outcome runSingleInvocation(
             tcx.activePayload = nullptr;
         }
     } resetGuard;
+    DeferredScopeGuard deferredGuard;
 
     Outcome outcome = Outcome::Passed;
     bool runBody = true;
@@ -198,6 +231,10 @@ Outcome runSingleInvocation(
             outcome = Outcome::Failed;
             runBody = false;
         }
+        if (flushDeferredFailures(hooks.suiteName, tc.name, rowName)) {
+            outcome = Outcome::Failed;
+            runBody = false;
+        }
     }
 
     if (runBody) {
@@ -215,6 +252,9 @@ Outcome runSingleInvocation(
             outcome = Outcome::Failed;
         } catch (...) {
             printFail(hooks.suiteName, tc.name, rowName, "Unhandled unknown exception", "", 0);
+            outcome = Outcome::Failed;
+        }
+        if (flushDeferredFailures(hooks.suiteName, tc.name, rowName)) {
             outcome = Outcome::Failed;
         }
     }
@@ -237,6 +277,9 @@ Outcome runSingleInvocation(
             outcome = Outcome::Failed;
         } catch (...) {
             printFail(hooks.suiteName, tc.name, rowName, "Unhandled unknown exception in cleanup()", "", 0);
+            outcome = Outcome::Failed;
+        }
+        if (flushDeferredFailures(hooks.suiteName, tc.name, rowName)) {
             outcome = Outcome::Failed;
         }
     }
@@ -299,6 +342,38 @@ std::string_view currentRowName() noexcept
     throw TestSkipAbort{std::move(reason), file, line};
 }
 
+void recordFailureAt(const char *file, int line, std::string message) noexcept
+{
+    try {
+        auto &c = ctx();
+        if (c.inActiveScope) {
+            c.deferredFailures.push_back(TestFailureAbort{std::move(message), file, line});
+            return;
+        }
+        std::cerr << "FAIL!  : " << message;
+        if (file != nullptr && file[0] != '\0') {
+            std::cerr << " [" << file << "(" << line << ")]";
+        }
+        std::cerr << "\n";
+        std::cerr.flush();
+    } catch (...) {
+    }
+}
+
+std::string describeCurrentException()
+{
+    try {
+        if (const auto ep = std::current_exception()) {
+            std::rethrow_exception(ep);
+        }
+    } catch (const std::exception &e) {
+        return std::string(e.what());
+    } catch (...) {
+        return std::string("<unknown exception>");
+    }
+    return std::string("<no active exception>");
+}
+
 int executeSuite(const SuiteHooks &hooks, int argc, char **argv)
 {
     const CliOptions opts = parseCli(argc, argv);
@@ -357,28 +432,41 @@ int executeSuite(const SuiteHooks &hooks, int argc, char **argv)
     bool unmatchedRow = false;
 
     if (hooks.initTestCase) {
+        DeferredScopeGuard deferredGuard;
+        bool failed = false;
         try {
             hooks.initTestCase();
-            if (!opts.silent) {
-                printPass(opts.silent, hooks.suiteName, "initTestCase", "");
-            }
         } catch (const TestFailureAbort &f) {
             printFail(hooks.suiteName, "initTestCase", "", f.message, f.file, f.line);
             ++stats.failed;
             runCases = false;
+            failed = true;
         } catch (const TestSkipAbort &s) {
             printSkip(hooks.suiteName, "initTestCase", "", s.reason, s.file, s.line);
             ++stats.skipped;
             runCases = false;
+            failed = true;
         } catch (const std::exception &e) {
             printFail(hooks.suiteName, "initTestCase", "",
                 std::string("Unhandled std::exception: ") + e.what(), "", 0);
             ++stats.failed;
             runCases = false;
+            failed = true;
         } catch (...) {
             printFail(hooks.suiteName, "initTestCase", "", "Unhandled unknown exception", "", 0);
             ++stats.failed;
             runCases = false;
+            failed = true;
+        }
+        if (flushDeferredFailures(hooks.suiteName, "initTestCase", "")) {
+            if (!failed) {
+                ++stats.failed;
+            }
+            runCases = false;
+            failed = true;
+        }
+        if (!failed && !opts.silent) {
+            printPass(opts.silent, hooks.suiteName, "initTestCase", "");
         }
     }
 
@@ -460,23 +548,36 @@ int executeSuite(const SuiteHooks &hooks, int argc, char **argv)
     }
 
     if (hooks.cleanupTestCase) {
+        DeferredScopeGuard deferredGuard;
+        bool failed = false;
+        bool skipped = false;
         try {
             hooks.cleanupTestCase();
-            if (!opts.silent) {
-                printPass(opts.silent, hooks.suiteName, "cleanupTestCase", "");
-            }
         } catch (const TestFailureAbort &f) {
             printFail(hooks.suiteName, "cleanupTestCase", "", f.message, f.file, f.line);
             ++stats.failed;
+            failed = true;
         } catch (const TestSkipAbort &s) {
             printSkip(hooks.suiteName, "cleanupTestCase", "", s.reason, s.file, s.line);
+            skipped = true;
         } catch (const std::exception &e) {
             printFail(hooks.suiteName, "cleanupTestCase", "",
                 std::string("Unhandled std::exception: ") + e.what(), "", 0);
             ++stats.failed;
+            failed = true;
         } catch (...) {
             printFail(hooks.suiteName, "cleanupTestCase", "", "Unhandled unknown exception", "", 0);
             ++stats.failed;
+            failed = true;
+        }
+        if (flushDeferredFailures(hooks.suiteName, "cleanupTestCase", "")) {
+            if (!failed) {
+                ++stats.failed;
+            }
+            failed = true;
+        }
+        if (!failed && !skipped && !opts.silent) {
+            printPass(opts.silent, hooks.suiteName, "cleanupTestCase", "");
         }
     }
 

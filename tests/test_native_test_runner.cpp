@@ -1,15 +1,29 @@
+#include "NativeAudioDeviceFixtures.h"
+#include "NativeExportPublicationFixture.h"
+#include "NativeFingerprintCursorFixture.h"
+#include "NativeMpdLoopbackFixture.h"
+#include "NativePrivateAudioGraph.h"
+#include "NativeRuntimeFixture.h"
+#include "NativeSockets.h"
+#include "NativeSqlHelpers.h"
 #include "NativeTest.h"
 #include "NativeTestSupport.h"
 
 #include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Signal.h"
+#include "native/SqliteDb.h"
 
 #include <chrono>
+#include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -31,8 +45,35 @@ void appendProbeLog(std::string_view line)
     out << line << "\n";
 }
 
+bool isHexLower(char c) noexcept
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+bool isCanonicalUuidV4(std::string_view uuid) noexcept
+{
+    if (uuid.size() != 36) {
+        return false;
+    }
+    for (std::size_t i = 0; i < uuid.size(); ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (uuid[i] != '-') {
+                return false;
+            }
+        } else if (!isHexLower(uuid[i])) {
+            return false;
+        }
+    }
+    if (uuid[14] != '4') {
+        return false;
+    }
+    const char variant = uuid[19];
+    return variant == '8' || variant == '9' || variant == 'a' || variant == 'b';
+}
+
 // Companion suite executed when NT_PROBE_MODE=1 to exercise CLI selectors,
-// cleanup hooks on failure/skip, and exit codes in isolated child processes.
+// cleanup hooks on failure/skip, non-throwing destructor failure recording,
+// and exit codes in isolated child processes.
 class ProbeSuite final {
 public:
     struct PairRow {
@@ -79,6 +120,18 @@ public:
         appendProbeLog("unreachable:failingCase");
     }
 
+    void destructorFailureCase()
+    {
+        appendProbeLog("run:destructorFailureCase");
+        struct FailingGuard {
+            ~FailingGuard()
+            {
+                NT_RECORD_FAILURE("recorded from destructor");
+            }
+        } guard;
+        (void)guard;
+    }
+
     void skippingCase()
     {
         appendProbeLog("run:skippingCase");
@@ -92,6 +145,7 @@ public:
         suite.add("gamma", &ProbeSuite::gamma);
         suite.addData("matrix", &ProbeSuite::matrix_data, &ProbeSuite::matrix);
         suite.add("failingCase", &ProbeSuite::failingCase);
+        suite.add("destructorFailureCase", &ProbeSuite::destructorFailureCase);
         suite.add("skippingCase", &ProbeSuite::skippingCase);
         suite.addRows<PairRow>("typedRows", {
             {"first", PairRow{3, 4}},
@@ -133,8 +187,18 @@ class NativeTestRunnerSelfTest final {
 public:
     NT_SUITE(NativeTestRunnerSelfTest)
         NT_CASE(singleEvaluationAssertionsAndFormatting)
+        NT_CASE(exceptionMacrosAndRecordFailure)
+        NT_CASE(scopeGuardsTempFileAndFileHelpers)
+        NT_CASE(uuidAndHashHelpers)
         NT_CASE(tempDirAndScopedEnvLifecycle)
         NT_CASE(signalSpyAndEventLoopTryWaits)
+        NT_CASE(asyncProcessIoExitAndTermination)
+        NT_CASE(socketsTcpLocalAndCallbackReentrancy)
+        NT_CASE(audioDeviceFixtureSmoke)
+        NT_CASE(exportPublicationFixtureSmoke)
+        NT_CASE(mpdLoopbackFixtureSmoke)
+        NT_CASE(fingerprintCursorAndSqlHelpersSmoke)
+        NT_CASE(runtimeFixtureAndPrivateAudioGraphSmoke)
         NT_CASE(cliListAndVerbosityFlags)
         NT_CASE(cliSingleCaseAndDataRowSelectors)
         NT_CASE(cliMultipleSelectorsAndRowWithSpace)
@@ -156,11 +220,121 @@ public:
         NT_VERIFY2(nextVal() == 3, "must evaluate condition once");
         NT_COMPARE(evalCount, 3);
 
-        // Mixed signed/unsigned integer comparison compiles cleanly without warning.
+        // Mixed signed/unsigned integer and string/string_view/c-string comparisons.
         const std::vector<std::string> items = {"one", "two"};
         NT_COMPARE(items.size(), 2);
         NT_COMPARE(items.at(0), "one");
+        NT_COMPARE(std::string("abc"), std::string_view("abc"));
+        NT_COMPARE(std::string_view("abc"), "abc");
+        NT_COMPARE("abc", std::string("abc"));
+        NT_COMPARE(std::uint8_t{7}, 7);
+        NT_COMPARE(std::int8_t{7}, std::size_t{7});
+        const char *nullStr = nullptr;
+        NT_VERIFY(!nt::detail::compareEqual(nullStr, std::string("")));
+        NT_VERIFY(!nt::detail::compareEqual(std::string_view(""), nullStr));
+        NT_VERIFY(nt::detail::compareEqual(nullStr, static_cast<const char *>(nullptr)));
         NT_FUZZY_COMPARE(0.1 + 0.2, 0.3, 1e-9);
+    }
+
+    void exceptionMacrosAndRecordFailure()
+    {
+        NT_VERIFY_THROWS(throw std::runtime_error("boom"), std::runtime_error);
+        NT_VERIFY_THROWS(throw std::runtime_error("boom"), std::exception);
+        NT_VERIFY_THROWS_ANY(throw 42);
+        NT_VERIFY_NO_THROW(static_cast<void>(1 + 1));
+
+        nt::TempDir dir("nt-probe-dtor-");
+        NT_VERIFY(dir.isValid());
+        const auto logPath = dir.filePath("dtor.log");
+        const auto res = runProbe({"destructorFailureCase", "alpha"}, logPath);
+        NT_VERIFY(!res.ok());
+        NT_VERIFY(res.stdoutData.find("recorded from destructor") != std::string::npos);
+        NT_VERIFY(res.stdoutData.find("Totals: 1 passed, 1 failed, 0 skipped") != std::string::npos);
+    }
+
+    void scopeGuardsTempFileAndFileHelpers()
+    {
+        int guardHits = 0;
+        {
+            auto g1 = nt::makeScopeGuard([&] { ++guardHits; });
+            nt::ScopeGuard g2([&] { guardHits += 10; });
+            g2.dismiss();
+        }
+        NT_COMPARE(guardHits, 1);
+
+        int value = 5;
+        {
+            nt::ScopedValueRollback rollback(value, 12);
+            NT_COMPARE(value, 12);
+        }
+        NT_COMPARE(value, 5);
+
+        std::filesystem::path autoRemovedPath;
+        {
+            nt::TempFile tf("nt-tf-", ".txt");
+            NT_VERIFY(tf.isValid());
+            NT_VERIFY(tf.isOpen());
+            NT_VERIFY(tf.fd() >= 0);
+            autoRemovedPath = tf.path();
+            NT_VERIFY(autoRemovedPath.filename().string().ends_with(".txt"));
+            NT_VERIFY(tf.write("hello "));
+            const std::uint8_t bytes[] = {'w', 'o', 'r', 'l', 'd'};
+            NT_VERIFY(tf.write(bytes));
+            const auto content = tf.readAll();
+            NT_VERIFY(content.has_value());
+            NT_COMPARE(*content, "hello world");
+            tf.close();
+            NT_VERIFY(!tf.isOpen());
+            NT_COMPARE(*tf.readAll(), "hello world");
+        }
+        NT_VERIFY(!nt::fileExists(autoRemovedPath));
+
+        nt::TempDir dir("nt-filehelpers-");
+        NT_VERIFY(dir.isValid());
+        const auto src = dir.filePath("src.bin");
+        const auto dst = dir.filePath("dst.bin");
+        NT_VERIFY(nt::writeFile(src, "payload-123"));
+        NT_VERIFY(nt::fileExists(src));
+        NT_COMPARE(nt::fileSize(src).value_or(0), std::uint64_t{11});
+        NT_COMPARE(nt::readFile(src).value_or(""), "payload-123");
+        NT_VERIFY(nt::copyFile(src, dst));
+        NT_VERIFY(!nt::copyFile(src, dst, false));
+        NT_VERIFY(nt::writeFile(src, "updated"));
+        NT_VERIFY(nt::copyFile(src, dst, true));
+        NT_COMPARE(nt::readFile(dst).value_or(""), "updated");
+        const auto rawBytes = nt::readFileBytes(dst);
+        NT_VERIFY(rawBytes.has_value());
+        NT_COMPARE(rawBytes->size(), std::size_t{7});
+
+        // Verify TempFile::setAutoRemove(false) keeps the file around.
+        std::filesystem::path keptPath;
+        {
+            auto tf = nt::TempFile::createIn(dir.path(), "kept-", ".dat");
+            NT_VERIFY(tf.isValid());
+            tf.setAutoRemove(false);
+            NT_VERIFY(tf.write("persist"));
+            keptPath = tf.path();
+        }
+        NT_VERIFY(nt::fileExists(keptPath));
+        NT_COMPARE(nt::readFile(keptPath).value_or(""), "persist");
+    }
+
+    void uuidAndHashHelpers()
+    {
+        const std::string u1 = nt::randomUuid();
+        const std::string u2 = nt::randomUuid();
+        NT_VERIFY2(isCanonicalUuidV4(u1), u1);
+        NT_VERIFY2(isCanonicalUuidV4(u2), u2);
+        NT_VERIFY(u1 != u2);
+
+        NT_COMPARE(
+            nt::sha256Hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        NT_COMPARE(
+            nt::md5Hex("abc"),
+            "900150983cd24fb0d6963f7d28e17f72");
+        NT_VERIFY(nt::findExecutable("sh").has_value());
+        NT_VERIFY(!nt::findExecutable("definitely-not-a-real-binary-muzaiten").has_value());
     }
 
     void tempDirAndScopedEnvLifecycle()
@@ -224,6 +398,7 @@ public:
 
         const auto start = std::chrono::steady_clock::now();
         NT_TRY_VERIFY_WITH_TIMEOUT(ready, 2000);
+        NT_TRY_VERIFY2(ready, "ready flag should have flipped");
         NT_TRY_COMPARE_WITH_TIMEOUT(counter, 7, 2000);
         const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count();
@@ -243,6 +418,337 @@ public:
 
         spy.clear();
         NT_VERIFY(spy.empty());
+    }
+
+    void asyncProcessIoExitAndTermination()
+    {
+        // Interactive stdin -> stdout/stderr + exit code + callbacks.
+        nt::AsyncProcess proc;
+        int stdoutCallbacks = 0;
+        int stderrCallbacks = 0;
+        int finishedCode = -1;
+        int finishedSig = -1;
+        proc.onReadyReadStdout([&] { ++stdoutCallbacks; });
+        proc.onReadyReadStderr([&] { ++stderrCallbacks; });
+        proc.onFinished([&](int code, int sig) {
+            finishedCode = code;
+            finishedSig = sig;
+        });
+
+        NT_VERIFY(proc.start(
+            "/bin/sh",
+            {"-c", "IFS= read -r line; printf 'OUT:%s:%s\\n' \"$NT_ECHO_TAG\" \"$line\"; printf 'ERR:ok\\n' >&2; exit 7"},
+            {{"NT_ECHO_TAG", "tag42"}}));
+        NT_VERIFY(proc.waitForStarted(2000));
+        NT_VERIFY(proc.pid() > 0);
+        NT_VERIFY(proc.write("ping\n"));
+        proc.closeWriteChannel();
+
+        NT_VERIFY(proc.waitForReadyReadStdout(3000));
+        NT_VERIFY(proc.waitForFinished(3000));
+        NT_VERIFY(!proc.isRunning());
+        NT_VERIFY(proc.exitedNormally());
+        NT_VERIFY(!proc.crashed());
+        NT_COMPARE(proc.exitCode(), 7);
+        NT_COMPARE(finishedCode, 7);
+        NT_COMPARE(finishedSig, 0);
+        NT_VERIFY(stdoutCallbacks >= 1);
+        NT_VERIFY(stderrCallbacks >= 1);
+        NT_COMPARE(proc.readAllStandardOutput(), "OUT:tag42:ping\n");
+        NT_COMPARE(proc.readAllStandardError(), "ERR:ok\n");
+
+        // Kill long-running process and verify crashed() + zero-arg onFinished.
+        nt::AsyncProcess sleeper;
+        bool finishNotified = false;
+        sleeper.onFinished([&] { finishNotified = true; });
+        NT_VERIFY(sleeper.start("/bin/sh", {"-c", "exec sleep 30"}));
+        NT_VERIFY(sleeper.isRunning());
+        sleeper.kill();
+        NT_VERIFY(sleeper.waitForFinished(3000));
+        NT_VERIFY(finishNotified);
+        NT_VERIFY(sleeper.crashed());
+        NT_VERIFY(!sleeper.exitedNormally());
+        NT_COMPARE(sleeper.termSignal(), SIGKILL);
+
+        // Destructor cleanly kills and reaps a running child without hanging.
+        {
+            nt::AsyncProcess scoped;
+            NT_VERIFY(scoped.start("/bin/sh", {"-c", "exec sleep 30"}));
+            NT_VERIFY(scoped.isRunning());
+        }
+    }
+
+    void socketsTcpLocalAndCallbackReentrancy()
+    {
+        // Loopback TCP server + client echo, line reads, disconnect.
+        nt::TestTcpServer tcpServer;
+        NT_VERIFY(tcpServer.listen());
+        NT_VERIFY(tcpServer.isListening());
+        NT_VERIFY(tcpServer.serverPort() > 0);
+
+        std::unique_ptr<nt::TestSocket> serverPeer;
+        tcpServer.onNewConnection([&] {
+            serverPeer = tcpServer.nextPendingConnection();
+            if (serverPeer) {
+                serverPeer->write("HELLO\nWORLD\n");
+                serverPeer->onReadyRead([&] {
+                    if (serverPeer) {
+                        const std::string req = serverPeer->readAll();
+                        serverPeer->write("ACK:" + req);
+                    }
+                });
+            }
+        });
+
+        nt::TestSocket client;
+        NT_VERIFY(client.connectToTcp("127.0.0.1", tcpServer.serverPort()));
+        NT_VERIFY(client.waitForConnected(2000));
+        NT_VERIFY(client.isConnected());
+        NT_VERIFY(client.waitForReadyRead(2000));
+        NT_TRY_VERIFY_WITH_TIMEOUT(client.canReadLine(), 2000);
+        NT_COMPARE(client.peek(5), "HELLO");
+        NT_COMPARE(client.readLine(), "HELLO\n");
+        NT_COMPARE(client.readLine(), "WORLD\n");
+
+        NT_COMPARE(client.write("ping\n"), std::ptrdiff_t{5});
+        NT_TRY_VERIFY_WITH_TIMEOUT(client.bytesAvailable() >= 9, 2000);
+        NT_COMPARE(client.readAll(), "ACK:ping\n");
+
+        // Self-destruction inside onReadyRead must not UAF.
+        auto selfClosing = std::make_unique<nt::TestSocket>();
+        bool closedFromRead = false;
+        std::unique_ptr<nt::TestSocket> serverPeer2;
+        tcpServer.onNewConnection([&] {
+            serverPeer2 = tcpServer.nextPendingConnection();
+        });
+        NT_VERIFY(selfClosing->connectToTcp("127.0.0.1", tcpServer.serverPort()));
+        NT_VERIFY(selfClosing->waitForConnected(2000));
+        NT_TRY_VERIFY_WITH_TIMEOUT(serverPeer2 != nullptr, 2000);
+        selfClosing->onReadyRead([&] {
+            const std::string got = selfClosing->readAll();
+            NT_COMPARE(got, "bye");
+            closedFromRead = true;
+            selfClosing.reset();
+        });
+        serverPeer2->write("bye");
+        NT_TRY_VERIFY_WITH_TIMEOUT(closedFromRead, 2000);
+        NT_VERIFY(selfClosing == nullptr);
+
+        // Self-destruction inside onDisconnected must not UAF.
+        auto selfClosingOnDisc = std::make_unique<nt::TestSocket>();
+        bool closedFromDisconnect = false;
+        std::unique_ptr<nt::TestSocket> serverPeer3;
+        tcpServer.onNewConnection([&] {
+            serverPeer3 = tcpServer.nextPendingConnection();
+        });
+        NT_VERIFY(selfClosingOnDisc->connectToTcp("127.0.0.1", tcpServer.serverPort()));
+        NT_VERIFY(selfClosingOnDisc->waitForConnected(2000));
+        NT_TRY_VERIFY_WITH_TIMEOUT(serverPeer3 != nullptr, 2000);
+        selfClosingOnDisc->onDisconnected([&] {
+            closedFromDisconnect = true;
+            selfClosingOnDisc.reset();
+        });
+        serverPeer3->close();
+        NT_TRY_VERIFY_WITH_TIMEOUT(closedFromDisconnect, 2000);
+        NT_VERIFY(selfClosingOnDisc == nullptr);
+
+        // AF_UNIX local server + client.
+        nt::TempDir dir("nt-unix-sock-");
+        NT_VERIFY(dir.isValid());
+        const std::string sockPath = dir.filePathString("test.sock");
+        nt::TestLocalServer localServer;
+        NT_VERIFY(localServer.listen(sockPath));
+        NT_VERIFY(localServer.isListening());
+
+        nt::TestSocket unixClient;
+        NT_VERIFY(unixClient.connectToUnix(sockPath));
+        NT_VERIFY(unixClient.waitForConnected(2000));
+        NT_VERIFY(localServer.waitForNewConnection(2000));
+        auto unixPeer = localServer.nextPendingConnection();
+        NT_VERIFY(unixPeer != nullptr);
+        unixPeer->write("unix-ok\n");
+        NT_VERIFY(unixClient.waitForReadyRead(2000));
+        NT_COMPARE(unixClient.readLine(), "unix-ok\n");
+        unixPeer->disconnectFromHost();
+        NT_VERIFY(unixClient.waitForDisconnected(2000));
+    }
+
+    void audioDeviceFixtureSmoke()
+    {
+        nt::FakeAudioGraph graph;
+        graph.cards.push_back(nt::FakeCard{
+            .pwId = 42,
+            .cardIndex = 2,
+            .stableId = "alsa_card.usb-test-dac",
+            .description = "Test DAC",
+            .heldByPipeWire = true,
+            .hasSink = true,
+        });
+        AudioDeviceControl::invalidateSnapshot();
+
+        const auto devs = AudioDeviceControl::enumerate();
+        NT_COMPARE(devs.size(), std::size_t{1});
+        NT_COMPARE(devs[0].pwId, 42);
+        NT_COMPARE(devs[0].hwPath, "hw:2");
+        NT_COMPARE(devs[0].stableId, "alsa_card.usb-test-dac");
+        NT_VERIFY(devs[0].heldByPipeWire());
+        NT_VERIFY(AudioDeviceControl::sinkNodeReady("hw:2"));
+
+        NT_VERIFY(AudioDeviceControl::takeOver(devs[0]));
+        NT_COMPARE(graph.profileSwitches.size(), std::size_t{1});
+        NT_COMPARE(graph.profileSwitches[0].first, 42);
+        NT_COMPARE(graph.profileSwitches[0].second, 0);
+
+        // Delayed async snapshot exercises EventLoop integration.
+        graph.readDelayMs = 15;
+        AudioDeviceControl::invalidateSnapshot();
+        muzaiten::native::AliveGuard guard;
+        bool asyncDone = false;
+        std::size_t asyncCount = 0;
+        AudioDeviceControl::readSnapshot(guard.token(), [&](const AudioDeviceControl::Snapshot &snap) {
+            asyncCount = AudioDeviceControl::enumerate(snap).size();
+            asyncDone = true;
+        });
+        NT_TRY_VERIFY_WITH_TIMEOUT(asyncDone, 2000);
+        NT_COMPARE(asyncCount, std::size_t{1});
+    }
+
+    void exportPublicationFixtureSmoke()
+    {
+        using namespace nt::ExportPublicationFixture;
+        SeamReset reset;
+        nt::TempDir dir("nt-export-pub-");
+        NT_VERIFY(dir.isValid());
+        const auto pubDir = dir.filePath("out");
+        const auto refDir = dir.filePath("ref");
+        NT_VERIFY(dir.mkpath("out"));
+        NT_VERIFY(dir.mkpath("ref"));
+
+        const auto target = pubDir / "export.json";
+        NT_COMPARE(publishBytes(target, exportContent, false), FilePublish::Outcome::Published);
+        NT_COMPARE(contents(target), std::string(exportContent));
+        NT_COMPARE(permissionBits(target), referencePermissionBits(refDir));
+        NT_COMPARE(entries(pubDir), (std::vector<std::string>{"export.json"}));
+
+        NT_COMPARE(publishBytes(target, foreignContent, false), FilePublish::Outcome::Exists);
+        NT_COMPARE(contents(target), std::string(exportContent));
+
+        const auto linkTarget = dir.filePath("linked.txt");
+        NT_VERIFY(writeFile(linkTarget, foreignContent));
+        const auto symlinkPath = pubDir / "symlink.json";
+        NT_VERIFY(makeSymlink(linkTarget, symlinkPath));
+        NT_COMPARE(publishBytes(symlinkPath, exportContent, false), FilePublish::Outcome::Exists);
+    }
+
+    void mpdLoopbackFixtureSmoke()
+    {
+        nt::MpdLoopbackFixture mpd;
+        NT_VERIFY(mpd.listen());
+        NT_VERIFY(mpd.port() > 0);
+
+        nt::TestSocket client;
+        NT_VERIFY(client.connectToTcp("127.0.0.1", mpd.port()));
+        NT_VERIFY(client.waitForConnected(2000));
+        NT_VERIFY(client.waitForReadyRead(2000));
+        NT_COMPARE(client.readLine(), "OK MPD 0.23.0\n");
+
+        client.write("listallinfo\n");
+        NT_TRY_VERIFY_WITH_TIMEOUT(mpd.requested(), 2000);
+
+        const std::string payload = nt::MpdLoopbackFixture::listing("Artist A", 2, "disc1") + "OK\n";
+        mpd.send(payload);
+        NT_TRY_VERIFY_WITH_TIMEOUT(client.bytesAvailable() >= payload.size(), 2000);
+        const std::string received = client.readAll();
+        NT_VERIFY(received.find("file: disc1/1.flac\n") != std::string::npos);
+        NT_VERIFY(received.find("file: disc1/2.flac\n") != std::string::npos);
+        NT_VERIFY(received.find("AlbumArtist: Artist A\n") != std::string::npos);
+    }
+
+    void fingerprintCursorAndSqlHelpersSmoke()
+    {
+        nt::TempDir dir("nt-fp-cursor-");
+        NT_VERIFY(dir.isValid());
+        auto dbRes = muzaiten::native::SqliteDb::open(dir.filePath("lib.sqlite"));
+        NT_VERIFY(dbRes.has_value());
+        auto &db = *dbRes;
+
+        NT_VERIFY(nt::sql::exec(db, "CREATE TABLE tracks(id INTEGER PRIMARY KEY, path TEXT, file_mtime INTEGER, score REAL, raw BLOB);"));
+        NT_VERIFY(nt::sql::exec(db, "INSERT INTO tracks VALUES(1, '/a.flac', 100, 1.5, X'CAFE');"));
+        NT_VERIFY(nt::sql::exec(db, "INSERT INTO tracks VALUES(2, '/b.flac', 200, 2.5, X'BEEF');"));
+
+        NT_VERIFY(nt::sql::tableExists(db, "tracks"));
+        NT_VERIFY(!nt::sql::tableExists(db, "no_such_table"));
+        NT_COMPARE(nt::sql::rowCount(db, "tracks").value_or(-1), std::int64_t{2});
+        NT_COMPARE(nt::sql::scalarInt64(db, "SELECT MAX(id) FROM tracks").value_or(-1), std::int64_t{2});
+        NT_FUZZY_COMPARE(nt::sql::scalarDouble(db, "SELECT score FROM tracks WHERE id = 1").value_or(0.0), 1.5, 1e-9);
+        NT_COMPARE(nt::sql::scalarText(db, "SELECT path FROM tracks WHERE id = 1").value_or(""), "/a.flac");
+        const auto blob = nt::sql::scalarBlob(db, "SELECT raw FROM tracks WHERE id = 1");
+        NT_VERIFY(blob.has_value());
+        NT_COMPARE(blob->size(), std::size_t{2});
+        NT_COMPARE(nt::sql::columnTextList(db, "SELECT path FROM tracks ORDER BY id"),
+            (std::vector<std::string>{"/a.flac", "/b.flac"}));
+        NT_COMPARE(nt::sql::columnInt64List(db, "SELECT id FROM tracks ORDER BY id"),
+            (std::vector<std::int64_t>{1, 2}));
+
+        // Temp view fault triggers SQLite integer overflow on the last row.
+        NT_COMPARE(nt::FingerprintCursorFixture::install(db), "");
+        {
+            auto stmt = db.prepare("SELECT id, file_mtime FROM tracks ORDER BY id;");
+            NT_VERIFY(stmt.has_value());
+            auto r1 = stmt->step();
+            NT_VERIFY(r1.has_value() && *r1);
+            NT_COMPARE(stmt->columnInt64(1), std::int64_t{100});
+            auto r2 = stmt->step();
+            NT_VERIFY(!r2.has_value());
+        }
+        NT_VERIFY(nt::sql::exec(db, "DROP VIEW temp.tracks;"));
+
+        // Persistent view fault and removal.
+        NT_COMPARE(nt::FingerprintCursorFixture::installPersistent(db), "");
+        {
+            auto pStmt = db.prepare("SELECT file_mtime FROM tracks WHERE id = 2;");
+            NT_VERIFY(pStmt.has_value());
+            NT_VERIFY(!pStmt->step().has_value());
+        }
+        NT_COMPARE(nt::FingerprintCursorFixture::removePersistent(db), "");
+        NT_COMPARE(nt::sql::scalarInt64(db, "SELECT file_mtime FROM tracks WHERE id = 2").value_or(-1), std::int64_t{200});
+    }
+
+    void runtimeFixtureAndPrivateAudioGraphSmoke()
+    {
+        // Exercise InertPlayback directly.
+        nt::InertPlayback playback;
+        nt::SignalSpy stateSpy(playback.stateChanged);
+        nt::SignalSpy posSpy(playback.positionChanged);
+        NT_COMPARE(playback.state(), PlaybackBackend::State::Stopped);
+        NT_VERIFY(!playback.hasSource());
+        playback.play("file:///tmp/demo.flac");
+        NT_COMPARE(playback.state(), PlaybackBackend::State::Playing);
+        NT_VERIFY(playback.hasSource());
+        playback.seek(12345);
+        NT_COMPARE(playback.position(), std::int64_t{12345});
+        playback.pause();
+        NT_COMPARE(playback.state(), PlaybackBackend::State::Paused);
+        playback.stop();
+        NT_COMPARE(playback.state(), PlaybackBackend::State::Stopped);
+        NT_COMPARE(stateSpy.count(), std::size_t{3});
+        NT_COMPARE(posSpy.count(), std::size_t{1});
+
+        // Exercise isolated RuntimeFixture lifecycle in a private TempDir.
+        nt::TempDir stateRoot("nt-runtime-smoke-");
+        NT_VERIFY(stateRoot.isValid());
+        nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", stateRoot.pathString());
+        nt::RuntimeFixture runtime;
+        NT_VERIFY2(runtime.start(10'000), runtime.startupError());
+        NT_VERIFY(runtime.client().isReady());
+        NT_VERIFY(runtime.drain(5000));
+        NT_VERIFY(runtime.shutdown(10'000));
+
+        // Compile and lifecycle check for PrivateAudioGraph (no PipeWire daemons started).
+        nt::PrivateAudioGraph audioGraph;
+        int ticks = 0;
+        NT_VERIFY(nt::PrivateAudioGraph::waitFor([&] { return ++ticks >= 2; }, 1000));
+        NT_COMPARE(audioGraph.streamIndex(), -1);
     }
 
     void cliListAndVerbosityFlags()

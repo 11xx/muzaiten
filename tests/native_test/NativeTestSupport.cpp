@@ -1,13 +1,19 @@
 #include "NativeTestSupport.h"
 
+#include "native/Crypto.h"
 #include "native/Fs.h"
 
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <fstream>
 #include <system_error>
-#include <unistd.h>
 #include <utility>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace nt {
 
@@ -21,7 +27,28 @@ std::filesystem::path defaultTempRoot()
     return std::filesystem::path("/tmp");
 }
 
+bool writeAllFd(int fd, std::span<const std::uint8_t> bytes) noexcept
+{
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        const ssize_t n = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+        if (n > 0) {
+            offset += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 } // namespace
+
+// ---------------------------------------------------------------------------
+// TempDir
+// ---------------------------------------------------------------------------
 
 TempDir::TempDir(std::filesystem::path path, bool valid) noexcept
     : path_(std::move(path))
@@ -124,7 +151,160 @@ bool TempDir::writeFile(std::string_view rel, std::span<const std::uint8_t> byte
             return false;
         }
     }
-    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    return ::nt::writeFile(target, bytes);
+}
+
+std::optional<std::string> TempDir::readFile(std::string_view rel) const
+{
+    if (!valid_) {
+        return std::nullopt;
+    }
+    return ::nt::readFile(filePath(rel));
+}
+
+// ---------------------------------------------------------------------------
+// TempFile
+// ---------------------------------------------------------------------------
+
+TempFile::TempFile(std::filesystem::path path, int fd, bool valid) noexcept
+    : path_(std::move(path))
+    , fd_(fd)
+    , valid_(valid)
+{
+}
+
+TempFile::TempFile(std::string_view prefix, std::string_view suffix)
+    : TempFile(createIn(defaultTempRoot(), prefix, suffix))
+{
+}
+
+TempFile TempFile::createIn(
+    const std::filesystem::path &parent,
+    std::string_view prefix,
+    std::string_view suffix)
+{
+    if (parent.empty()) {
+        return TempFile(std::filesystem::path{}, -1, false);
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(parent, ec);
+    if (ec) {
+        return TempFile(std::filesystem::path{}, -1, false);
+    }
+
+    std::string filename;
+    filename.reserve(prefix.size() + 6 + suffix.size());
+    filename.append(prefix);
+    filename.append("XXXXXX");
+    filename.append(suffix);
+
+    const std::string tmpl = (parent / filename).string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+
+    const int fd = ::mkostemps(buf.data(), static_cast<int>(suffix.size()), O_CLOEXEC);
+    if (fd < 0) {
+        return TempFile(std::filesystem::path{}, -1, false);
+    }
+    return TempFile(std::filesystem::path(buf.data()), fd, true);
+}
+
+TempFile::~TempFile()
+{
+    cleanup();
+}
+
+TempFile::TempFile(TempFile &&other) noexcept
+    : path_(std::move(other.path_))
+    , fd_(std::exchange(other.fd_, -1))
+    , valid_(std::exchange(other.valid_, false))
+    , autoRemove_(other.autoRemove_)
+{
+}
+
+TempFile &TempFile::operator=(TempFile &&other) noexcept
+{
+    if (this != &other) {
+        cleanup();
+        path_ = std::move(other.path_);
+        fd_ = std::exchange(other.fd_, -1);
+        valid_ = std::exchange(other.valid_, false);
+        autoRemove_ = other.autoRemove_;
+    }
+    return *this;
+}
+
+void TempFile::close() noexcept
+{
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
+void TempFile::cleanup() noexcept
+{
+    close();
+    if (valid_ && autoRemove_ && !path_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
+    }
+    valid_ = false;
+}
+
+bool TempFile::write(std::string_view bytes)
+{
+    return write(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()));
+}
+
+bool TempFile::write(std::span<const std::uint8_t> bytes)
+{
+    if (!valid_ || fd_ < 0) {
+        return false;
+    }
+    return writeAllFd(fd_, bytes);
+}
+
+std::optional<std::string> TempFile::readAll() const
+{
+    if (!valid_ || path_.empty()) {
+        return std::nullopt;
+    }
+    return ::nt::readFile(path_);
+}
+
+// ---------------------------------------------------------------------------
+// Standalone file helpers
+// ---------------------------------------------------------------------------
+
+std::optional<std::string> readFile(const std::filesystem::path &path)
+{
+    auto res = muzaiten::native::readFileText(path);
+    if (!res.has_value()) {
+        return std::nullopt;
+    }
+    return std::move(*res);
+}
+
+std::optional<std::vector<std::uint8_t>> readFileBytes(const std::filesystem::path &path)
+{
+    auto res = muzaiten::native::readFile(path);
+    if (!res.has_value()) {
+        return std::nullopt;
+    }
+    return std::move(*res);
+}
+
+bool writeFile(const std::filesystem::path &path, std::string_view bytes)
+{
+    return writeFile(path, std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()));
+}
+
+bool writeFile(const std::filesystem::path &path, std::span<const std::uint8_t> bytes)
+{
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
         return false;
     }
@@ -135,17 +315,114 @@ bool TempDir::writeFile(std::string_view rel, std::span<const std::uint8_t> byte
     return out.good();
 }
 
-std::optional<std::string> TempDir::readFile(std::string_view rel) const
+bool copyFile(const std::filesystem::path &from, const std::filesystem::path &to, bool overwrite)
 {
-    if (!valid_) {
-        return std::nullopt;
-    }
-    auto res = muzaiten::native::readFileText(filePath(rel));
-    if (!res.has_value()) {
-        return std::nullopt;
-    }
-    return std::move(*res);
+    std::error_code ec;
+    const auto opts = overwrite
+        ? std::filesystem::copy_options::overwrite_existing
+        : std::filesystem::copy_options::none;
+    return std::filesystem::copy_file(from, to, opts, ec) && !ec;
 }
+
+bool fileExists(const std::filesystem::path &path) noexcept
+{
+    std::error_code ec;
+    return std::filesystem::exists(path, ec) && !ec;
+}
+
+std::optional<std::uint64_t> fileSize(const std::filesystem::path &path) noexcept
+{
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint64_t>(sz);
+}
+
+// ---------------------------------------------------------------------------
+// Crypto & UUID helpers
+// ---------------------------------------------------------------------------
+
+std::string randomUuid()
+{
+    return muzaiten::native::randomUuidV4();
+}
+
+std::string sha256Hex(std::string_view data)
+{
+    return muzaiten::native::sha256Hex(data);
+}
+
+std::string sha256Hex(std::span<const std::uint8_t> data)
+{
+    return muzaiten::native::sha256Hex(data);
+}
+
+std::string md5Hex(std::string_view data)
+{
+    return muzaiten::native::md5Hex(data);
+}
+
+std::string md5Hex(std::span<const std::uint8_t> data)
+{
+    return muzaiten::native::md5Hex(data);
+}
+
+// ---------------------------------------------------------------------------
+// Executable discovery
+// ---------------------------------------------------------------------------
+
+std::optional<std::filesystem::path> findExecutable(std::string_view name)
+{
+    if (name.empty()) {
+        return std::nullopt;
+    }
+    auto isExecutableFile = [](const std::filesystem::path &p) -> bool {
+        struct stat st{};
+        if (::stat(p.c_str(), &st) != 0) {
+            return false;
+        }
+        return !S_ISDIR(st.st_mode) && ::access(p.c_str(), X_OK) == 0;
+    };
+
+    if (name.find('/') != std::string_view::npos) {
+        std::filesystem::path p(name);
+        if (isExecutableFile(p)) {
+            return p;
+        }
+        return std::nullopt;
+    }
+
+    const char *pathEnv = std::getenv("PATH");
+    const std::string_view searchPath = (pathEnv != nullptr && pathEnv[0] != '\0')
+        ? std::string_view(pathEnv)
+        : std::string_view("/usr/bin:/bin");
+
+    std::size_t start = 0;
+    while (start <= searchPath.size()) {
+        const std::size_t colon = searchPath.find(':', start);
+        const std::string_view dir = (colon == std::string_view::npos)
+            ? searchPath.substr(start)
+            : searchPath.substr(start, colon - start);
+
+        const std::filesystem::path candidate = dir.empty()
+            ? (std::filesystem::path(".") / std::filesystem::path(name))
+            : (std::filesystem::path(dir) / std::filesystem::path(name));
+        if (isExecutableFile(candidate)) {
+            return candidate;
+        }
+        if (colon == std::string_view::npos) {
+            break;
+        }
+        start = colon + 1;
+    }
+    return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// ScopedEnv
+// ---------------------------------------------------------------------------
 
 ScopedEnv::ScopedEnv(std::string name, std::string_view value)
     : ScopedEnv(std::move(name), Mode::Set, value)
@@ -213,6 +490,10 @@ void ScopedEnv::restore() noexcept
     }
 }
 
+// ---------------------------------------------------------------------------
+// Synchronous & asynchronous subprocess helpers
+// ---------------------------------------------------------------------------
+
 ProcessResult runProcess(
     const ProcessSpec &spec,
     int timeoutMs,
@@ -231,6 +512,194 @@ ProcessResult runProcess(
     spec.executable = std::move(executable);
     spec.args = std::move(args);
     return muzaiten::native::runSync(spec, std::chrono::milliseconds(timeoutMs), stdinData);
+}
+
+AsyncProcess::~AsyncProcess()
+{
+    alive_.invalidate();
+    resetProcess();
+}
+
+void AsyncProcess::resetProcess() noexcept
+{
+    proc_.reset();
+    pid_ = -1;
+    started_ = false;
+    finished_ = false;
+    exitCode_ = -1;
+    termSignal_ = 0;
+    startError_.clear();
+    stdoutBuf_.clear();
+    stderrBuf_.clear();
+}
+
+bool AsyncProcess::start(const ProcessSpec &spec)
+{
+    resetProcess();
+    alive_.reset();
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
+
+    muzaiten::native::AsyncProcess::Callbacks cbs;
+    cbs.onStdout = [this, tok = alive_.token()](std::span<const std::uint8_t> chunk) {
+        if (!tok.alive()) {
+            return;
+        }
+        stdoutBuf_.append(reinterpret_cast<const char *>(chunk.data()), chunk.size());
+        if (onReadyReadStdout_) {
+            auto cb = onReadyReadStdout_;
+            cb();
+        }
+    };
+    cbs.onStderr = [this, tok = alive_.token()](std::span<const std::uint8_t> chunk) {
+        if (!tok.alive()) {
+            return;
+        }
+        stderrBuf_.append(reinterpret_cast<const char *>(chunk.data()), chunk.size());
+        if (onReadyReadStderr_) {
+            auto cb = onReadyReadStderr_;
+            cb();
+        }
+    };
+    cbs.onExit = [this, tok = alive_.token()](int code, int sig) {
+        if (!tok.alive()) {
+            return;
+        }
+        exitCode_ = code;
+        termSignal_ = sig;
+        finished_ = true;
+        if (onFinished_) {
+            auto cb = onFinished_;
+            cb(code, sig);
+        }
+    };
+
+    auto started = muzaiten::native::AsyncProcess::start(loop, spec, std::move(cbs));
+    if (!started) {
+        startError_ = std::move(started.error());
+        return false;
+    }
+    proc_ = std::move(*started);
+    pid_ = proc_->pid();
+    started_ = true;
+    return true;
+}
+
+bool AsyncProcess::start(
+    std::string executable,
+    std::vector<std::string> args,
+    std::vector<std::pair<std::string, std::string>> envOverrides,
+    std::filesystem::path workingDir)
+{
+    ProcessSpec spec;
+    spec.executable = std::move(executable);
+    spec.args = std::move(args);
+    spec.env = std::move(envOverrides);
+    spec.workingDirectory = std::move(workingDir);
+    return start(spec);
+}
+
+bool AsyncProcess::write(std::string_view data)
+{
+    if (!proc_) {
+        return false;
+    }
+    return proc_->writeStdin(data);
+}
+
+bool AsyncProcess::write(std::span<const std::uint8_t> data)
+{
+    if (!proc_) {
+        return false;
+    }
+    return proc_->writeStdin(data);
+}
+
+void AsyncProcess::closeWriteChannel()
+{
+    if (proc_) {
+        proc_->closeStdin();
+    }
+}
+
+std::string AsyncProcess::readAllStandardOutput()
+{
+    return std::exchange(stdoutBuf_, {});
+}
+
+std::string AsyncProcess::readAllStandardError()
+{
+    return std::exchange(stderrBuf_, {});
+}
+
+bool AsyncProcess::waitForStarted(int timeoutMs)
+{
+    if (started_) {
+        return true;
+    }
+    return nt::waitFor([this] { return started_; }, timeoutMs);
+}
+
+bool AsyncProcess::waitForReadyReadStdout(int timeoutMs)
+{
+    if (!stdoutBuf_.empty()) {
+        return true;
+    }
+    if (!started_ || finished_) {
+        return false;
+    }
+    (void)nt::waitFor([this] { return !stdoutBuf_.empty() || finished_; }, timeoutMs);
+    return !stdoutBuf_.empty();
+}
+
+bool AsyncProcess::waitForReadyReadStderr(int timeoutMs)
+{
+    if (!stderrBuf_.empty()) {
+        return true;
+    }
+    if (!started_ || finished_) {
+        return false;
+    }
+    (void)nt::waitFor([this] { return !stderrBuf_.empty() || finished_; }, timeoutMs);
+    return !stderrBuf_.empty();
+}
+
+bool AsyncProcess::waitForFinished(int timeoutMs)
+{
+    if (!started_) {
+        return false;
+    }
+    if (finished_) {
+        return true;
+    }
+    return nt::waitFor([this] { return finished_; }, timeoutMs);
+}
+
+bool AsyncProcess::sendSignal(int sig)
+{
+    if (!proc_) {
+        return false;
+    }
+    return proc_->sendSignal(sig);
+}
+
+void AsyncProcess::terminate(int gracePeriodMs)
+{
+    if (!proc_ || !proc_->isRunning()) {
+        return;
+    }
+    if (gracePeriodMs > 0) {
+        proc_->terminate(std::chrono::milliseconds(gracePeriodMs));
+    } else {
+        (void)proc_->killGroup(SIGTERM);
+    }
+}
+
+void AsyncProcess::kill()
+{
+    if (!proc_ || !proc_->isRunning()) {
+        return;
+    }
+    (void)proc_->killGroup(SIGKILL);
 }
 
 std::filesystem::path executableDir()

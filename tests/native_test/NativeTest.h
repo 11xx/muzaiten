@@ -67,13 +67,13 @@ std::string_view currentRowName() noexcept;
 int executeSuite(const SuiteHooks &hooks, int argc, char **argv);
 [[noreturn]] void failAt(const char *file, int line, std::string message);
 [[noreturn]] void skipAt(const char *file, int line, std::string reason);
+void recordFailureAt(const char *file, int line, std::string message) noexcept;
+std::string describeCurrentException();
 
 template <typename T>
 concept StandardInt = std::integral<T>
     && !std::same_as<T, bool>
     && !std::same_as<T, char>
-    && !std::same_as<T, signed char>
-    && !std::same_as<T, unsigned char>
     && !std::same_as<T, char8_t>
     && !std::same_as<T, char16_t>
     && !std::same_as<T, char32_t>
@@ -116,12 +116,21 @@ template <typename T>
 concept CStringLike = std::same_as<std::decay_t<T>, const char *>
     || std::same_as<std::decay_t<T>, char *>;
 
+template <typename T>
+concept StringLike = std::same_as<std::decay_t<T>, std::string>
+    || std::same_as<std::decay_t<T>, std::string_view>;
+
 inline bool compareCString(const char *a, const char *b) noexcept
 {
     if (a == nullptr || b == nullptr) {
         return a == b;
     }
     return std::string_view(a) == std::string_view(b);
+}
+
+inline bool compareCStringToView(const char *cstr, std::string_view sv) noexcept
+{
+    return cstr != nullptr && std::string_view(cstr) == sv;
 }
 
 template <typename A, typename B>
@@ -133,6 +142,12 @@ bool compareEqual(const A &a, const B &b)
         return std::cmp_equal(a, b);
     } else if constexpr (CStringLike<A> && CStringLike<B>) {
         return compareCString(a, b);
+    } else if constexpr (CStringLike<A> && StringLike<B>) {
+        return compareCStringToView(a, b);
+    } else if constexpr (StringLike<A> && CStringLike<B>) {
+        return compareCStringToView(b, a);
+    } else if constexpr (StringLike<A> && StringLike<B>) {
+        return std::string_view(a) == std::string_view(b);
     } else {
         return a == b;
     }
@@ -318,6 +333,13 @@ inline std::string_view currentCaseName() noexcept
 inline std::string_view currentRowName() noexcept
 {
     return detail::currentRowName();
+}
+
+// Records a test failure without throwing. Safe to invoke from destructors
+// (such as fixture teardown checks) without risking std::terminate().
+inline void recordFailure(const char *file, int line, std::string message) noexcept
+{
+    detail::recordFailureAt(file, line, std::move(message));
 }
 
 // Pumps the current thread's native EventLoop for `ms` milliseconds using a
@@ -544,6 +566,55 @@ int runSuite(std::string suiteName, int argc, char **argv)
 #define NT_SKIP(msg)                                                           \
     ::nt::detail::skipAt(__FILE__, __LINE__, std::string(msg))
 
+#define NT_RECORD_FAILURE(msg)                                                 \
+    ::nt::recordFailure(__FILE__, __LINE__, std::string(msg))
+
+#define NT_VERIFY_THROWS(expr, ExceptionType)                                  \
+    do {                                                                       \
+        bool nt_internal_caught = false;                                       \
+        try {                                                                  \
+            (void)(expr);                                                      \
+        } catch (const ExceptionType &) {                                      \
+            nt_internal_caught = true;                                         \
+        } catch (...) {                                                        \
+            ::nt::detail::failAt(__FILE__, __LINE__,                           \
+                "Expected '" #expr "' to throw " #ExceptionType                \
+                ", but caught a different exception: "                         \
+                + ::nt::detail::describeCurrentException());                   \
+        }                                                                      \
+        if (!nt_internal_caught) {                                             \
+            ::nt::detail::failAt(__FILE__, __LINE__,                           \
+                "Expected '" #expr "' to throw " #ExceptionType                \
+                ", but no exception was thrown.");                             \
+        }                                                                      \
+    } while (false)
+
+#define NT_VERIFY_THROWS_ANY(expr)                                             \
+    do {                                                                       \
+        bool nt_internal_caught = false;                                       \
+        try {                                                                  \
+            (void)(expr);                                                      \
+        } catch (...) {                                                        \
+            nt_internal_caught = true;                                         \
+        }                                                                      \
+        if (!nt_internal_caught) {                                             \
+            ::nt::detail::failAt(__FILE__, __LINE__,                           \
+                "Expected '" #expr "' to throw an exception, "                 \
+                "but no exception was thrown.");                               \
+        }                                                                      \
+    } while (false)
+
+#define NT_VERIFY_NO_THROW(expr)                                               \
+    do {                                                                       \
+        try {                                                                  \
+            (void)(expr);                                                      \
+        } catch (...) {                                                        \
+            ::nt::detail::failAt(__FILE__, __LINE__,                           \
+                "Expected '" #expr "' not to throw, but caught: "              \
+                + ::nt::detail::describeCurrentException());                   \
+        }                                                                      \
+    } while (false)
+
 // EventLoop-backed waits and polling assertions.
 #define NT_WAIT(ms) ::nt::wait(ms)
 
@@ -559,6 +630,20 @@ int runSuite(std::string suiteName, int argc, char **argv)
     } while (false)
 
 #define NT_TRY_VERIFY(expr) NT_TRY_VERIFY_WITH_TIMEOUT(expr, 5000)
+
+#define NT_TRY_VERIFY2_WITH_TIMEOUT(expr, msg, timeoutMs)                      \
+    do {                                                                       \
+        const int nt_internal_timeout = (timeoutMs);                           \
+        if (!::nt::waitFor([&]() -> bool { return static_cast<bool>(expr); },  \
+                nt_internal_timeout)) {                                        \
+            ::nt::detail::failAt(__FILE__, __LINE__,                           \
+                "'" #expr "' returned FALSE after "                            \
+                    + std::to_string(nt_internal_timeout) + " ms. ("           \
+                    + std::string(msg) + ")");                                 \
+        }                                                                      \
+    } while (false)
+
+#define NT_TRY_VERIFY2(expr, msg) NT_TRY_VERIFY2_WITH_TIMEOUT(expr, msg, 5000)
 
 #define NT_TRY_COMPARE_WITH_TIMEOUT(actual, expected, timeoutMs)               \
     do {                                                                       \

@@ -202,8 +202,8 @@ target_compile_options(muzaiten_native_test PRIVATE
 muzaiten_require_qt_free(muzaiten_native_test "")
 
 function(muzaiten_add_native_test)
-    cmake_parse_arguments(NT "" "TARGET;TIMEOUT"
-        "SOURCES;LIBS;INCLUDES;COMPILE_DEFINITIONS;DEPENDS;ENVIRONMENT;LABELS" ${ARGN})
+    cmake_parse_arguments(NT "NO_CTEST" "TARGET;TIMEOUT"
+        "SOURCES;LIBS;INCLUDES;COMPILE_DEFINITIONS;COMPILE_OPTIONS;DEPENDS;ENVIRONMENT;LABELS" ${ARGN})
     if(NOT NT_TARGET)
         message(FATAL_ERROR "muzaiten_add_native_test requires TARGET")
     endif()
@@ -226,6 +226,7 @@ function(muzaiten_add_native_test)
     target_compile_features(${NT_TARGET} PRIVATE cxx_std_26)
     target_compile_options(${NT_TARGET} PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+        ${NT_COMPILE_OPTIONS}
     )
     if(NT_COMPILE_DEFINITIONS)
         target_compile_definitions(${NT_TARGET} PRIVATE ${NT_COMPILE_DEFINITIONS})
@@ -234,21 +235,65 @@ function(muzaiten_add_native_test)
         add_dependencies(${NT_TARGET} ${NT_DEPENDS})
     endif()
     muzaiten_require_qt_free(${NT_TARGET} "")
-    add_test(NAME ${NT_TARGET} COMMAND ${NT_TARGET})
-    if(NT_TIMEOUT)
-        set_tests_properties(${NT_TARGET} PROPERTIES TIMEOUT ${NT_TIMEOUT})
+    if(NOT NT_NO_CTEST)
+        add_test(NAME ${NT_TARGET} COMMAND ${NT_TARGET})
+        if(NT_TIMEOUT)
+            set_tests_properties(${NT_TARGET} PROPERTIES TIMEOUT ${NT_TIMEOUT})
+        endif()
+        if(NT_ENVIRONMENT)
+            set_tests_properties(${NT_TARGET} PROPERTIES ENVIRONMENT "${NT_ENVIRONMENT}")
+        endif()
+        if(NT_LABELS)
+            set_tests_properties(${NT_TARGET} PROPERTIES LABELS "${NT_LABELS}")
+        endif()
     endif()
-    if(NT_ENVIRONMENT)
-        set_tests_properties(${NT_TARGET} PROPERTIES ENVIRONMENT "${NT_ENVIRONMENT}")
+endfunction()
+
+# Non-CTest Qt-free helper, caller, fixture, and benchmark executables.
+function(muzaiten_add_native_helper)
+    cmake_parse_arguments(NH "LINK_TEST_RUNNER" "TARGET"
+        "SOURCES;LIBS;INCLUDES;COMPILE_DEFINITIONS;COMPILE_OPTIONS;DEPENDS" ${ARGN})
+    if(NOT NH_TARGET)
+        message(FATAL_ERROR "muzaiten_add_native_helper requires TARGET")
     endif()
-    if(NT_LABELS)
-        set_tests_properties(${NT_TARGET} PROPERTIES LABELS "${NT_LABELS}")
+    if(NOT NH_SOURCES)
+        message(FATAL_ERROR "muzaiten_add_native_helper(${NH_TARGET}) requires SOURCES")
     endif()
+
+    add_executable(${NH_TARGET} ${NH_SOURCES})
+    set_target_properties(${NH_TARGET} PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF
+        MUZAITEN_QT_FREE TRUE
+    )
+    target_include_directories(${NH_TARGET} PRIVATE
+        "${PROJECT_SOURCE_DIR}/src"
+        ${NH_INCLUDES}
+    )
+    if(NH_LINK_TEST_RUNNER)
+        target_link_libraries(${NH_TARGET} PRIVATE muzaiten_native_test ${NH_LIBS})
+    elseif(NH_LIBS)
+        target_link_libraries(${NH_TARGET} PRIVATE ${NH_LIBS})
+    endif()
+    target_compile_features(${NH_TARGET} PRIVATE cxx_std_26)
+    target_compile_options(${NH_TARGET} PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+        ${NH_COMPILE_OPTIONS}
+    )
+    if(NH_COMPILE_DEFINITIONS)
+        target_compile_definitions(${NH_TARGET} PRIVATE ${NH_COMPILE_DEFINITIONS})
+    endif()
+    if(NH_DEPENDS)
+        add_dependencies(${NH_TARGET} ${NH_DEPENDS})
+    endif()
+    muzaiten_require_qt_free(${NH_TARGET} "")
 endfunction()
 
 muzaiten_add_native_test(
     TARGET test_native_test_runner
     SOURCES test_native_test_runner.cpp
+    LIBS testlib::fs testlib::playback testlib::runtime
     TIMEOUT 30
 )
 
