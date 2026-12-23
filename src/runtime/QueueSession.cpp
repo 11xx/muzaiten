@@ -3090,11 +3090,14 @@ QueuePlaylistDiffResult QueueSession::currentPlaylistDiff(bool includeEphemeral)
                                     includeEphemeral);
 }
 
-bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &targetTracks, const std::string &revisionLabel)
+bool QueueSession::applyTracksToBackingPlaylist(const std::vector<Track> &targetTracksRef, const std::string &revisionLabel)
 {
     if (m_queueSourceKind != "playlist") {
         return false;
     }
+    // Snapshot before pushRevision() can reallocate m_playlistRevisions when
+    // callers restore an entry from playlistRevisions().
+    const std::vector<Track> targetTracks = targetTracksRef;
     const std::string label = revisionLabel.empty()
         ? formatLocalHms()
         : revisionLabel;
