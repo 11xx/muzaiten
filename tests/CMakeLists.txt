@@ -178,22 +178,104 @@ function(add_muzaiten_test name source)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
-# Every test executable in this directory draws offscreen, however it is
-# declared: the deferred hook runs once all of the directory's targets exist,
-# and also opts QTest executables into AUTOMOC and .qrc targets into AUTORCC.
-add_library(muzaiten_test_offscreen OBJECT TestOffscreenPlatform.cpp)
-target_link_libraries(muzaiten_test_offscreen PUBLIC Qt6::Core)
-target_compile_features(muzaiten_test_offscreen PRIVATE cxx_std_26)
+# Qt-free native C++26 test runner library and target helper.
+add_library(muzaiten_native_test STATIC
+    native_test/NativeTestMain.cpp
+    native_test/NativeTestSupport.cpp
+)
+set_target_properties(muzaiten_native_test PROPERTIES
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+    MUZAITEN_QT_FREE TRUE
+)
+target_include_directories(muzaiten_native_test PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/native_test"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/src"
+)
+target_link_libraries(muzaiten_native_test PUBLIC testlib::native)
+target_compile_features(muzaiten_native_test PUBLIC cxx_std_26)
+target_compile_options(muzaiten_native_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+muzaiten_require_qt_free(muzaiten_native_test "")
+
+function(muzaiten_add_native_test)
+    cmake_parse_arguments(NT "" "TARGET;TIMEOUT"
+        "SOURCES;LIBS;INCLUDES;COMPILE_DEFINITIONS;DEPENDS;ENVIRONMENT;LABELS" ${ARGN})
+    if(NOT NT_TARGET)
+        message(FATAL_ERROR "muzaiten_add_native_test requires TARGET")
+    endif()
+    if(NOT NT_SOURCES)
+        message(FATAL_ERROR "muzaiten_add_native_test(${NT_TARGET}) requires SOURCES")
+    endif()
+
+    add_executable(${NT_TARGET} ${NT_SOURCES})
+    set_target_properties(${NT_TARGET} PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF
+        MUZAITEN_QT_FREE TRUE
+    )
+    target_include_directories(${NT_TARGET} PRIVATE
+        "${PROJECT_SOURCE_DIR}/src"
+        ${NT_INCLUDES}
+    )
+    target_link_libraries(${NT_TARGET} PRIVATE muzaiten_native_test ${NT_LIBS})
+    target_compile_features(${NT_TARGET} PRIVATE cxx_std_26)
+    target_compile_options(${NT_TARGET} PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    )
+    if(NT_COMPILE_DEFINITIONS)
+        target_compile_definitions(${NT_TARGET} PRIVATE ${NT_COMPILE_DEFINITIONS})
+    endif()
+    if(NT_DEPENDS)
+        add_dependencies(${NT_TARGET} ${NT_DEPENDS})
+    endif()
+    muzaiten_require_qt_free(${NT_TARGET} "")
+    add_test(NAME ${NT_TARGET} COMMAND ${NT_TARGET})
+    if(NT_TIMEOUT)
+        set_tests_properties(${NT_TARGET} PROPERTIES TIMEOUT ${NT_TIMEOUT})
+    endif()
+    if(NT_ENVIRONMENT)
+        set_tests_properties(${NT_TARGET} PROPERTIES ENVIRONMENT "${NT_ENVIRONMENT}")
+    endif()
+    if(NT_LABELS)
+        set_tests_properties(${NT_TARGET} PROPERTIES LABELS "${NT_LABELS}")
+    endif()
+endfunction()
+
+muzaiten_add_native_test(
+    TARGET test_native_test_runner
+    SOURCES test_native_test_runner.cpp
+    TIMEOUT 30
+)
+
+# Legacy Qt test executables in this directory draw offscreen and opt into
+# AUTOMOC when linking Qt6::Test. Qt-free native tests (MUZAITEN_QT_FREE TRUE)
+# and pure-C/Qt-free helpers are untouched.
 function(configure_muzaiten_test_targets)
     get_property(test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
     foreach(test_target IN LISTS test_targets)
         get_target_property(test_target_type ${test_target} TYPE)
         get_target_property(test_qt_free ${test_target} MUZAITEN_QT_FREE)
         if(test_target_type STREQUAL "EXECUTABLE" AND NOT test_qt_free)
-            target_link_libraries(${test_target} PRIVATE muzaiten_test_offscreen)
             get_target_property(test_links ${test_target} LINK_LIBRARIES)
-            if(test_target MATCHES "^test_" AND "Qt6::Test" IN_LIST test_links)
-                set_target_properties(${test_target} PROPERTIES AUTOMOC ON)
+            set(test_uses_qt FALSE)
+            if(test_links)
+                foreach(dep IN LISTS test_links)
+                    if(dep MATCHES "^Qt6::" OR dep STREQUAL "muzaiten_test_qt_support")
+                        set(test_uses_qt TRUE)
+                        break()
+                    endif()
+                endforeach()
+            endif()
+            if(test_uses_qt)
+                target_link_libraries(${test_target} PRIVATE muzaiten_test_offscreen)
+                if(test_target MATCHES "^test_" AND "Qt6::Test" IN_LIST test_links)
+                    set_target_properties(${test_target} PROPERTIES AUTOMOC ON)
+                endif()
             endif()
         endif()
         get_target_property(test_sources ${test_target} SOURCES)
@@ -576,11 +658,11 @@ target_link_libraries(test_radio_profile PRIVATE testlib::reco Qt6::Core Qt6::Te
 target_compile_features(test_radio_profile PRIVATE cxx_std_26)
 add_test(NAME test_radio_profile COMMAND test_radio_profile)
 
-add_executable(test_file_publish test_file_publish.cpp)
-target_include_directories(test_file_publish PRIVATE ../src)
-target_link_libraries(test_file_publish PRIVATE testlib::core Qt6::Core Qt6::Test)
-target_compile_features(test_file_publish PRIVATE cxx_std_26)
-add_test(NAME test_file_publish COMMAND test_file_publish)
+muzaiten_add_native_test(
+    TARGET test_file_publish
+    SOURCES test_file_publish.cpp
+    LIBS testlib::core
+)
 
 add_executable(test_features_pack_publish
     test_features_pack_publish.cpp
@@ -623,7 +705,7 @@ set_target_properties(file_observation_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF
 muzaiten_configure_executable(file_observation_caller)
 target_include_directories(file_observation_caller PRIVATE .)
 target_link_libraries(file_observation_caller PRIVATE
-    testlib::scanner testlib::domain PkgConfig::GLIB PkgConfig::TAGLIB)
+    testlib::scanner testlib::domain Qt6::Core PkgConfig::GLIB PkgConfig::TAGLIB)
 add_test(NAME test_file_observations
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/scanner/check_file_observations.py"
         "$<TARGET_FILE:file_observation_caller>")
@@ -632,7 +714,7 @@ set_tests_properties(test_file_observations PROPERTIES TIMEOUT 90)
 add_executable(file_rating_mirror_caller scanner/file_rating_mirror_caller.cpp)
 set_target_properties(file_rating_mirror_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(file_rating_mirror_caller)
-target_link_libraries(file_rating_mirror_caller PRIVATE testlib::scanner)
+target_link_libraries(file_rating_mirror_caller PRIVATE testlib::scanner Qt6::Core)
 add_test(NAME test_file_rating_mirrors
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/scanner/check_file_rating_mirrors.py"
         "$<TARGET_FILE:file_rating_mirror_caller>" "$<TARGET_FILE:test_domain_source_index>")
@@ -737,13 +819,11 @@ target_link_libraries(test_listenbrainz_multi_destination PRIVATE testlib::scrob
 target_compile_features(test_listenbrainz_multi_destination PRIVATE cxx_std_26)
 add_test(NAME test_listenbrainz_multi_destination COMMAND test_listenbrainz_multi_destination)
 
-add_executable(test_scrobble_destinations
-    test_scrobble_destinations.cpp
+muzaiten_add_native_test(
+    TARGET test_scrobble_destinations
+    SOURCES test_scrobble_destinations.cpp
+    LIBS testlib::scrobble
 )
-target_include_directories(test_scrobble_destinations PRIVATE ../src)
-target_link_libraries(test_scrobble_destinations PRIVATE testlib::scrobble Qt6::Core Qt6::Test)
-target_compile_features(test_scrobble_destinations PRIVATE cxx_std_26)
-add_test(NAME test_scrobble_destinations COMMAND test_scrobble_destinations)
 
 add_executable(test_scrobble_sessions
     test_scrobble_sessions.cpp
@@ -1007,15 +1087,13 @@ target_compile_features(semantic_status_fixture PRIVATE cxx_std_26)
 target_compile_options(semantic_status_fixture PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
 )
-add_executable(test_semantic_status_process test_semantic_status_process.cpp)
-target_include_directories(test_semantic_status_process PRIVATE ../src)
-target_link_libraries(test_semantic_status_process PRIVATE testlib::native Qt6::Core Qt6::Test)
-target_compile_features(test_semantic_status_process PRIVATE cxx_std_26)
-target_compile_options(test_semantic_status_process PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+muzaiten_add_native_test(
+    TARGET test_semantic_status_process
+    SOURCES test_semantic_status_process.cpp
+    LIBS testlib::native
+    DEPENDS semantic_status_fixture
+    TIMEOUT 30
 )
-add_dependencies(test_semantic_status_process semantic_status_fixture)
-add_test(NAME test_semantic_status_process COMMAND test_semantic_status_process)
 
 add_executable(test_recovery_directory test_recovery_directory.cpp)
 target_link_libraries(test_recovery_directory PRIVATE testlib::runtime testlib::domain Qt6::Test)
@@ -1251,7 +1329,7 @@ add_executable(test_artwork_signer
     ../src/features/ArtworkSignatures.cpp
 )
 add_dependencies(test_artwork_signer muzaiten-artwork-signer)
-set_target_properties(test_artwork_signer PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+set_target_properties(test_artwork_signer PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
 target_include_directories(test_artwork_signer PRIVATE ../src)
 target_link_libraries(test_artwork_signer PRIVATE muzaiten_artwork_engine PkgConfig::SODIUM pthread)
 target_compile_features(test_artwork_signer PRIVATE cxx_std_26)
@@ -1266,7 +1344,7 @@ set_tests_properties(test_artwork_signer PROPERTIES
 )
 
 add_executable(test_helper_paths test_helper_paths.cpp)
-set_target_properties(test_helper_paths PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+set_target_properties(test_helper_paths PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
 target_include_directories(test_helper_paths PRIVATE ../src)
 target_link_libraries(test_helper_paths PRIVATE muzaiten_helper_paths muzaiten_artwork_engine pthread)
 target_compile_features(test_helper_paths PRIVATE cxx_std_26)
@@ -1277,11 +1355,12 @@ muzaiten_require_qt_free(test_helper_paths "")
 add_test(NAME test_helper_paths COMMAND test_helper_paths)
 set_tests_properties(test_helper_paths PROPERTIES TIMEOUT 30)
 
-add_executable(test_mpris_service test_mpris_service.cpp)
-target_link_libraries(test_mpris_service PRIVATE testlib::mpris Qt6::Core Qt6::Test PkgConfig::SYSTEMD)
-target_compile_features(test_mpris_service PRIVATE cxx_std_26)
-add_test(NAME test_mpris_service COMMAND test_mpris_service)
-set_tests_properties(test_mpris_service PROPERTIES TIMEOUT 30)
+muzaiten_add_native_test(
+    TARGET test_mpris_service
+    SOURCES test_mpris_service.cpp
+    LIBS testlib::mpris PkgConfig::SYSTEMD
+    TIMEOUT 30
+)
 
 add_executable(test_native_foundation test_native_foundation.cpp)
 set_target_properties(test_native_foundation PROPERTIES
