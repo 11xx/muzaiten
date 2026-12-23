@@ -392,6 +392,7 @@ private slots:
     void insertTracksAtPreservesPlayNextAboveCurrentAndAfterBoundary();
     void undoAndRedoStabilizeGaplessHandoffBeforeMutatingQueue();
     void seekPastEndDoesNotConsumeStopAfterCompletions();
+    void transientExtensionBusyRetriesOnceBeforeSkipping();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -5585,6 +5586,83 @@ void PlayerCoreTest::seekPastEndDoesNotConsumeStopAfterCompletions()
     emit m_backend->finished();
     QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+}
+
+void PlayerCoreTest::transientExtensionBusyRetriesOnceBeforeSkipping()
+{
+    struct BusyResolver final : MediaResolver {
+        int calls = 0;
+        int failCount = 1;
+        std::string failCode = "extension_busy";
+        std::optional<std::int64_t> retryAfterMs;
+
+        Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+        {
+            const int attempt = ++calls;
+            if (attempt <= failCount) {
+                Async::Error err{failCode, "Extension request limit reached"};
+                err.retryAfterMs = retryAfterMs;
+                done({static_cast<Async::RequestId>(attempt), 0, Async::Status::Failed, {}, std::move(err)});
+                return static_cast<Async::RequestId>(attempt);
+            }
+            PlayableSource source;
+            source.url = "http://127.0.0.1:9/recovered-" + std::to_string(attempt);
+            source.local = false;
+            source.extensionId = "ext.busy";
+            source.mediaPath = track.path;
+            source.queueOccurrenceId = track.queueOccurrenceId;
+            source.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
+            done({static_cast<Async::RequestId>(attempt), 0, Async::Status::Ok, std::move(source), {}});
+            return static_cast<Async::RequestId>(attempt);
+        }
+        void cancel(Async::RequestId) override {}
+    };
+
+    BusyResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+    const std::string ext1 = MediaRef{"ext.busy", "track-1"}.toUri();
+    const std::string ext2 = MediaRef{"ext.busy", "track-2"}.toUri();
+    m_core->resetQueue({makeTrack(ext1), makeTrack(QStringLiteral("/local-fallback"))});
+
+    // 1. Single transient extension_busy retries once (~200ms) and plays track-1 without skipping.
+    resolver.calls = 0;
+    resolver.failCount = 1;
+    resolver.failCode = "extension_busy";
+    m_core->playAt(0);
+    QCOMPARE(resolver.calls, 1);
+    QCOMPARE(m_core->queueIndex(), 0);
+    QTRY_COMPARE_WITH_TIMEOUT(resolver.calls, 2, 1500);
+    QCOMPARE(m_core->queueIndex(), 0);
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+    QVERIFY(m_backend->playedUrls.last().contains(QStringLiteral("recovered-2")));
+
+    // 2. Persistent capacity_exhausted exhausts the single retry and skips forward (no infinite loop).
+    m_core->resetQueue({makeTrack(ext2), makeTrack(QStringLiteral("/local-fallback"))});
+    resolver.calls = 0;
+    resolver.failCount = 10;
+    resolver.failCode = "capacity_exhausted";
+    resolver.retryAfterMs = 150;
+    m_core->playAt(0);
+    QCOMPARE(resolver.calls, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(m_core->queueIndex(), 1, 1500);
+    QCOMPARE(resolver.calls, 2);
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(m_backend->playedUrls.last(), fileUrl(QStringLiteral("/local-fallback")));
+
+    // 3. Explicit stop() during the retry backoff cancels the pending retry cleanly.
+    m_core->resetQueue({makeTrack(ext1), makeTrack(QStringLiteral("/local-fallback"))});
+    resolver.calls = 0;
+    resolver.failCount = 1;
+    resolver.failCode = "extension_busy";
+    resolver.retryAfterMs = 200;
+    m_core->playAt(0);
+    QCOMPARE(resolver.calls, 1);
+    m_core->stop();
+    QTest::qWait(350);
+    QCOMPARE(resolver.calls, 1);
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

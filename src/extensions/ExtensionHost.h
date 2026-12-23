@@ -259,6 +259,9 @@ public:
                                                             int limit, const std::string &wireCursor,
                                                             const muzaiten::native::Json &outcome = muzaiten::native::Json::object());
     void cancel(Async::RequestId request);
+    bool hasForegroundMediaResolve(const std::string &extensionId) const;
+    void registerForegroundResolveIdleWake(const std::string &extensionId, const void *tag,
+                                           muzaiten::native::AliveToken alive, std::function<void()> callback);
     MediaResolver &resolver();
     bool isStorageHealthy() const;
     bool canAdmitReportablePlayback(const std::string &extensionId, std::string *errorOut = nullptr) const;
@@ -285,6 +288,7 @@ public:
     muzaiten::native::Signal<> playbackArtworkChanged;
     muzaiten::native::Signal<ExtensionArtwork::PlaybackImage> playbackArtworkReady;
     muzaiten::native::Signal<std::string, std::string, std::string> trackThumbnailVerified;
+    muzaiten::native::Signal<std::string, bool> foregroundMediaResolveChanged;
     muzaiten::native::Signal<> secretVaultChanged;
     muzaiten::native::Signal<std::string> signInChanged;
     muzaiten::native::Signal<std::string, int> notice;

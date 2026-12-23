@@ -970,6 +970,7 @@ private slots:
     void accountAvatarProtocolCachingAndRetirement();
     void adminReadOnlyCommandsEmitNoDeltaOrWatermark();
     void auditHardeningPolicyTierRoutesArtworkBackpressureAndDeferredRadio();
+    void playbackPriorityPausesBackgroundArtworkAndBackfillAndReservesCriticalArtSlots();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -16796,6 +16797,380 @@ void RuntimeIpcV2Test::auditHardeningPolicyTierRoutesArtworkBackpressureAndDefer
     admin.close();
     diag.close();
     semantic.close();
+    bool stopped = false;
+    auto stopConn = runtime.stopped.connectScoped([&stopped](bool) { stopped = true; });
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(stopped, 10000);
+}
+
+
+void RuntimeIpcV2Test::playbackPriorityPausesBackgroundArtworkAndBackfillAndReservesCriticalArtSlots()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY2(fx.seedCore(/*publishSelection=*/true), "Failed to seed Core profile");
+    QVERIFY(fx.corePath.has_value());
+    fx.selectEndpoint();
+
+    const QString extId = u"org.example.playprio"_s;
+    const QString manifestDir = QDir(fx.stateRoot).filePath(u"data/extensions"_s);
+    const QString helperPath = QDir(fx.tempDir.path()).filePath(u"playprio_helper.py"_s);
+    const QString logPath = QDir(fx.tempDir.path()).filePath(u"playprio.log"_s);
+    const QString holdArtFlag = QDir(fx.tempDir.path()).filePath(u"hold-art"_s);
+    const QString holdResolveFlag = QDir(fx.tempDir.path()).filePath(u"hold-resolve"_s);
+    const QString jpgPath = QDir(fx.tempDir.path()).filePath(u"cover.png"_s);
+    QVERIFY(QDir().mkpath(manifestDir));
+
+    QVERIFY(writeSolidPng(jpgPath, 256, 256, 80, 140, 210));
+
+    const auto pyLit = [](const QString &s) {
+        return QString::fromUtf8(QJsonDocument(QJsonArray{s}).toJson(QJsonDocument::Compact)).mid(1).chopped(1);
+    };
+    const auto touch = [](const QString &path) {
+        QFile f(path);
+        return f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    };
+
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QString script = QStringLiteral(R"PY(#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys, threading, time
+
+LOG = pathlib.Path(%1)
+JPG = pathlib.Path(%2)
+HOLD_ART = pathlib.Path(%3)
+HOLD_RESOLVE = pathlib.Path(%4)
+LOCK = threading.Lock()
+context = {}
+pending = {}
+next_id = 0
+held_art = []
+held_resolves = []
+staged = {}
+
+def send(kind, **fields):
+    with LOCK:
+        sys.stdout.write(json.dumps({"v": 1, "type": kind, **fields}) + "\n")
+        sys.stdout.flush()
+
+def reply(req_id, **result):
+    send("reply", id=req_id, result=result)
+
+def log_line(line):
+    with LOCK:
+        with LOG.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+def req(tag, method, params):
+    global next_id
+    next_id += 1
+    pending[next_id] = tag
+    send("request", id=next_id, method=method, params=params, deadline_ms=4000)
+
+def watcher():
+    while True:
+        time.sleep(0.01)
+        if not HOLD_ART.exists():
+            with LOCK:
+                batch = list(held_art)
+                held_art.clear()
+            for req_id, res in batch:
+                reply(req_id, **res)
+        if not HOLD_RESOLVE.exists():
+            with LOCK:
+                batch = list(held_resolves)
+                held_resolves.clear()
+            for req_id, res in batch:
+                reply(req_id, **res)
+
+threading.Thread(target=watcher, daemon=True).start()
+
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "org.example.playprio", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-pp", "name": "PlayPrio Fixture"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "resource.fetch", "media.resolve"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        params = msg.get("params") or {}
+        if method == "catalogue.page":
+            rows = []
+            for i in range(12):
+                rows.append({
+                    "ref": {"service": "ppsvc", "item": "recording", "key": f"trk-{i}"},
+                    "subject_kind": "recording",
+                    "scope": "public",
+                    "artwork": {"ref": f"art-{i}"},
+                    "fields": {"title": f"Track {i}", "duration_ms": 180000},
+                    "listing": {"service": "ppsvc", "item": "recording", "key": f"trk-{i}",
+                                "scope": "public", "playable": True},
+                })
+            reply(msg["id"], **context, items=rows, next=None, total_count=len(rows))
+        elif method == "catalogue.detail":
+            ref = (params.get("ref") or {}).get("key", "")
+            log_line(f"detail:{ref}")
+            item = {
+                "ref": {"service": "ppsvc", "item": "recording", "key": ref},
+                "subject_kind": "recording",
+                "scope": "public",
+                "artwork": {"ref": f"art-detail-{ref}"},
+                "fields": {"title": f"Detail {ref}", "released": "2025-01-01", "duration_ms": 180000,
+                           "credits": [{"role": "performer", "artist": {"name": "Backfill Artist"}}]},
+                "listing": {"service": "ppsvc", "item": "recording", "key": ref,
+                            "scope": "public", "playable": True},
+            }
+            reply(msg["id"], **context, item=item, items=[], next=None)
+        elif method == "resource.fetch":
+            ticket = params.get("ticket", "")
+            ref = params.get("ref", "")
+            log_line(f"fetch:{ref}")
+            cache_dir = pathlib.Path(os.environ["MUZAITEN_EXTENSION_CACHE_DIR"])
+            rel = f"staged/{ticket}.png"
+            full = cache_dir / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            data = JPG.read_bytes()
+            full.write_bytes(data)
+            staged[ticket] = full
+            actual_sha = hashlib.sha256(data).hexdigest()
+            res = dict(context, ticket=ticket, path=rel, mime="image/png",
+                       size=len(data), sha256=actual_sha)
+            if HOLD_ART.exists():
+                with LOCK:
+                    held_art.append((msg["id"], res))
+            else:
+                reply(msg["id"], **res)
+        elif method == "resource.consumed":
+            ticket = params.get("ticket", "")
+            p = staged.pop(ticket, None)
+            if p is not None:
+                p.unlink(missing_ok=True)
+            reply(msg["id"], **context, ticket=ticket, released=True)
+        elif method == "media.resolve":
+            item = params.get("item", "")
+            purpose = params.get("purpose", "")
+            log_line(f"resolve:{purpose}:{item}")
+            res = dict(context, handle={"url": "https://example.invalid/stream/" + item,
+                                        "expires_at_ms": 4102444800000,
+                                        "report_context": {"id": item}})
+            if HOLD_RESOLVE.exists():
+                with LOCK:
+                    held_resolves.append((msg["id"], res))
+            else:
+                reply(msg["id"], **res)
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unknown_method"))
+)PY").arg(pyLit(logPath), pyLit(jpgPath), pyLit(holdArtFlag), pyLit(holdResolveFlag));
+        const QByteArray bytes = script.toUtf8();
+        QCOMPARE(py.write(bytes), bytes.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+
+    {
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1},
+            {u"id"_s, extId},
+            {u"name"_s, u"Fixture Playback Priority"_s},
+            {u"version"_s, u"1.0.0"_s},
+            {u"executable"_s, helperPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"resource.fetch"_s, u"media.resolve"_s}},
+            {u"services"_s, QJsonArray{u"ppsvc"_s}},
+            {u"service_items"_s, QJsonObject{
+                {u"recording"_s, QJsonObject{
+                    {u"service"_s, u"ppsvc"_s},
+                    {u"item"_s, u"recording"_s},
+                    {u"playable"_s, true},
+                }},
+            }},
+            {u"destinations"_s, QJsonArray{QJsonObject{
+                {u"id"_s, u"home"_s},
+                {u"label"_s, u"Home"_s},
+            }}},
+        };
+        QFile mf(QDir(manifestDir).filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto restoreEnv = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("MUZAITEN_STORE_GENERATION", "selected");
+
+    const auto parsedGen = muzaiten::domain::GenerationId::parse(fx.coreGeneration.toStdString());
+    QVERIFY(parsedGen.has_value());
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select(), *parsedGen);
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+    auto *app = runtime.inlineRuntime();
+    QVERIFY(app != nullptr && app->extensionHost() != nullptr && app->m_runtimeIpcV2 != nullptr);
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(u"hello"_s, {
+        {u"client_id"_s, u"playprio-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+    QVERIFY(admin.request(u"subscribe"_s, {
+        {u"domains"_s, QJsonArray{u"artwork"_s}},
+    }).value(u"ok"_s).toBool());
+
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+    }, 10000));
+    QVERIFY(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    QVERIFY(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    QVERIFY(waitForExtensionCatalogueReady(admin, extId));
+
+    const QJsonObject openRep = admin.request(u"extension-catalogue-open"_s, {
+        {u"extension_id"_s, extId},
+        {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(openRep.value(u"ok"_s).toBool());
+    const QString routeId = openRep.value(u"route_id"_s).toString();
+    const QJsonObject browseRep = admin.request(u"extension-catalogue-browse"_s, {
+        {u"route_id"_s, routeId},
+        {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(browseRep.value(u"ok"_s).toBool());
+    const QString connId = browseRep.value(u"session"_s).toObject().value(u"connection_id"_s).toString();
+    const QJsonArray items = browseRep.value(u"items"_s).toArray();
+    QCOMPARE(items.size(), 12);
+
+    const auto readLog = [&logPath]() {
+        QFile f(logPath);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
+    };
+    const auto makeSyncItem = [&](int i, const QString &key, const QString &prio) {
+        return QJsonObject{
+            {u"key"_s, key}, {u"source"_s, u"extension"_s}, {u"route_id"_s, routeId},
+            {u"artwork_handle"_s, items.at(i).toObject()[u"artwork"_s].toObject()[u"handle"_s]},
+            {u"tier"_s, 256}, {u"generation"_s, 1}, {u"priority"_s, prio},
+        };
+    };
+
+    // Part 1: Viewport catalogue rows leave reservedPrioritySlots (2) open for Critical artwork.
+    QVERIFY(touch(holdArtFlag));
+    QJsonArray viewportBatch;
+    for (int i = 0; i < 6; ++i) viewportBatch.append(makeSyncItem(i, u"vp-%1"_s.arg(i), u"viewport"_s));
+    const QJsonObject vpRep = admin.request(u"artwork-sync"_s, {{u"items"_s, viewportBatch}, {u"idle_ms"_s, 100}});
+    QCOMPARE(vpRep.value(u"pending"_s).toInt(), 6);
+    QTRY_COMPARE_WITH_TIMEOUT(readLog().count("fetch:"), 4, 5000);
+    QTest::qWait(80);
+    QCOMPARE(readLog().count("fetch:"), 4);
+    QCOMPARE(app->m_runtimeIpcV2->m_activeCatalogueArtwork.size(), std::size_t{4});
+
+    // Adding 2 Critical items immediately uses the 2 reserved slots even while 4 Viewport items are held.
+    viewportBatch.append(makeSyncItem(6, u"crit-6"_s, u"critical"_s));
+    viewportBatch.append(makeSyncItem(7, u"crit-7"_s, u"critical"_s));
+    const QJsonObject critRep = admin.request(u"artwork-sync"_s, {{u"items"_s, viewportBatch}, {u"idle_ms"_s, 100}});
+    QVERIFY(critRep.value(u"ok"_s).toBool());
+    QTRY_COMPARE_WITH_TIMEOUT(readLog().count("fetch:"), 6, 5000);
+    QVERIFY(readLog().contains("fetch:art-6\n"));
+    QVERIFY(readLog().contains("fetch:art-7\n"));
+    QCOMPARE(app->m_runtimeIpcV2->m_activeCatalogueArtwork.size(), std::size_t{6});
+
+    // Release Part 1 artwork and clear sync demand.
+    QVERIFY(QFile::remove(holdArtFlag));
+    QTRY_VERIFY_WITH_TIMEOUT(app->m_runtimeIpcV2->m_activeCatalogueArtwork.empty()
+                             && app->m_runtimeIpcV2->m_queuedCatalogueArtwork.empty(), 5000);
+    QVERIFY(admin.request(u"artwork-sync"_s, {{u"items"_s, QJsonArray{}}}).value(u"ok"_s).toBool());
+
+    // Part 2: Active foreground media.resolve pauses background viewport artwork, raw track
+    // artwork bytes, and queue metadata backfill, then resumes them immediately on completion.
+    std::vector<std::pair<std::string, bool>> signalEvents;
+    auto fgConn = app->extensionHost()->foregroundMediaResolveChanged.connectScoped(
+        [&](const std::string &id, bool active) { signalEvents.emplace_back(id, active); });
+
+    QVERIFY(touch(holdResolveFlag));
+    Track playTrack;
+    playTrack.path = MediaRef{extId.toStdString(), "trk-0"}.toUri();
+    playTrack.queueOccurrenceId = "occ-play-0";
+    playTrack.extensionConnectionId = connId.toStdString();
+    playTrack.title = "Play Track";
+
+    bool resolveCompleted = false;
+    bool resolveOk = false;
+    app->extensionHost()->resolver().resolve(
+        playTrack, ResolvePurpose::Play, QualityPolicy{},
+        [&](Async::Result<PlayableSource> res) {
+            resolveCompleted = true;
+            resolveOk = res.ok();
+        });
+    QVERIFY(app->extensionHost()->hasForegroundMediaResolve(extId.toStdString()));
+    QTRY_VERIFY_WITH_TIMEOUT(readLog().contains("resolve:play:trk-0\n"), 5000);
+
+    // Queue a backfill-needing track (missing date/artist/art), a viewport artwork-sync item,
+    // and a background ExtensionHost::requestTrackArtworkBytes item while media.resolve is held.
+    Track backfillTrack;
+    backfillTrack.path = MediaRef{extId.toStdString(), "trk-backfill"}.toUri();
+    backfillTrack.queueOccurrenceId = "occ-bf-1";
+    backfillTrack.extensionConnectionId = connId.toStdString();
+    backfillTrack.title = "Needs Backfill";
+    app->m_player->resetQueue({backfillTrack});
+    app->pumpExtensionQueueBackfill();
+
+    QJsonArray pausedViewport;
+    pausedViewport.append(makeSyncItem(8, u"paused-vp-8"_s, u"viewport"_s));
+    QVERIFY(admin.request(u"artwork-sync"_s, {{u"items"_s, pausedViewport}, {u"idle_ms"_s, 100}}).value(u"ok"_s).toBool());
+
+    bool rawArtDone = false;
+    bool rawArtOk = false;
+    app->extensionHost()->requestTrackArtworkBytes(
+        extId.toStdString(), connId.toStdString(), "art-bg-raw",
+        [&](ExtensionArtwork::VerifiedBytes bytes, std::string err) {
+            rawArtDone = true;
+            rawArtOk = err.empty() && !bytes.encoded.empty();
+        }, {}, 256, /*highPriority=*/false);
+
+    QTest::qWait(120);
+    QCOMPARE(resolveCompleted, false);
+    QCOMPARE(rawArtDone, false);
+    const QByteArray logWhileHeld = readLog();
+    QVERIFY(!logWhileHeld.contains("fetch:art-8\n"));
+    QVERIFY(!logWhileHeld.contains("fetch:art-bg-raw\n"));
+    QVERIFY(!logWhileHeld.contains("detail:trk-backfill\n"));
+
+    // Release foreground media.resolve -> all paused work resumes immediately and completes.
+    QVERIFY(QFile::remove(holdResolveFlag));
+    QTRY_VERIFY_WITH_TIMEOUT(resolveCompleted, 5000);
+    QVERIFY(resolveOk);
+    QVERIFY(!app->extensionHost()->hasForegroundMediaResolve(extId.toStdString()));
+    QTRY_VERIFY_WITH_TIMEOUT(readLog().contains("fetch:art-8\n"), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(readLog().contains("fetch:art-bg-raw\n"), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(readLog().contains("detail:trk-backfill\n"), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(rawArtDone && rawArtOk, 5000);
+    QVERIFY(signalEvents.size() >= 2);
+    QCOMPARE(signalEvents.front().first, extId.toStdString());
+    QCOMPARE(signalEvents.front().second, true);
+    QCOMPARE(signalEvents.back().first, extId.toStdString());
+    QCOMPARE(signalEvents.back().second, false);
+
+    admin.close();
     bool stopped = false;
     auto stopConn = runtime.stopped.connectScoped([&stopped](bool) { stopped = true; });
     runtime.shutdown();

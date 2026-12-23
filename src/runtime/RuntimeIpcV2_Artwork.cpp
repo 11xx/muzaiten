@@ -1066,11 +1066,23 @@ void RuntimeIpcV2::pumpQueuedCatalogueArtwork()
     constexpr int bulkLimit = std::max(1, ExtensionArtwork::maxPending - ExtensionArtwork::reservedPrioritySlots);
     std::stable_sort(m_queuedCatalogueArtwork.begin(), m_queuedCatalogueArtwork.end(),
                      [](const auto &a, const auto &b) { return a.priority < b.priority; });
+    int nonCriticalActive = static_cast<int>(std::ranges::count_if(
+        m_activeCatalogueArtwork, [](const auto &kv) {
+            return kv.second.priority != muzaiten::artwork::Priority::Critical;
+        }));
     std::ptrdiff_t idx = 0;
     while (idx < static_cast<std::ptrdiff_t>(m_queuedCatalogueArtwork.size())
            && m_activeCatalogueArtwork.size() < ExtensionArtwork::maxPending) {
-        const bool isPrefetch = (m_queuedCatalogueArtwork.at(idx).priority == muzaiten::artwork::Priority::Prefetch);
-        if (isPrefetch && m_activeCatalogueArtwork.size() >= bulkLimit) {
+        const auto &queued = m_queuedCatalogueArtwork.at(idx);
+        const bool isCritical = (queued.priority == muzaiten::artwork::Priority::Critical);
+        if (!isCritical && m_core.m_extensions->hasForegroundMediaResolve(queued.extensionId)) {
+            m_core.m_extensions->registerForegroundResolveIdleWake(
+                queued.extensionId, static_cast<const void *>(&m_queuedCatalogueArtwork), m_alive.token(),
+                [this]() { pumpQueuedCatalogueArtwork(); });
+            ++idx;
+            continue;
+        }
+        if (!isCritical && nonCriticalActive >= bulkLimit) {
             ++idx;
             continue;
         }
@@ -1089,7 +1101,9 @@ void RuntimeIpcV2::pumpQueuedCatalogueArtwork()
             std::nullopt,
             req.tier,
         };
+        const bool reqCritical = (req.priority == muzaiten::artwork::Priority::Critical);
         m_activeCatalogueArtwork.insert_or_assign(token, std::move(req));
+        if (!reqCritical) ++nonCriticalActive;
         m_core.m_extensions->requestCatalogueArtwork(std::move(routeReq));
     }
 }
@@ -1993,6 +2007,7 @@ void RuntimeIpcV2::pumpArtworkSyncAdmissions()
     std::vector<Candidate> candidates;
     std::vector<DesiredArtworkEntry *> active;
     std::unordered_set<ArtworkFlight *> seen;
+    std::unordered_set<ArtworkFlight *> criticalExtFlights;
     int local = 0;
     int extension = 0;
     for (auto client = m_artworkSyncClients.begin(); client != m_artworkSyncClients.end(); ++client) {
@@ -2005,6 +2020,9 @@ void RuntimeIpcV2::pumpArtworkSyncAdmissions()
             const auto &item = d.item;
             const bool ext = item.source == "extension";
             if (d.flight) {
+                if (ext && item.priority == Priority::Critical) {
+                    criticalExtFlights.insert(d.flight.get());
+                }
                 if (!seen.contains(d.flight.get())) {
                     seen.insert(d.flight.get());
                     active.push_back(&d);
@@ -2026,6 +2044,7 @@ void RuntimeIpcV2::pumpArtworkSyncAdmissions()
             candidates.push_back({client->first, &d, rounds[static_cast<int>(item.priority)]++, clientState.lastTurn});
         }
     }
+    int extNonCritical = extension - static_cast<int>(criticalExtFlights.size());
     // Serve one row per client per round. Rotate ties toward the least recently served client.
     std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
         return std::tie(a.entry->item.priority, a.round, a.lastTurn, a.client)
@@ -2040,29 +2059,53 @@ void RuntimeIpcV2::pumpArtworkSyncAdmissions()
                 item.key, "superseded", {}, {}, 0, true, std::nullopt));
             continue;
         }
+        const bool ext = item.source == "extension";
         const auto duplicate = std::ranges::find_if(active, [&](const auto *other) {
             return other->flight && other->sameDemand(item);
         });
         if (duplicate != active.end()) {
             entry.admitted = true;
             entry.flight = (*duplicate)->flight;
+            if (ext && item.priority == Priority::Critical
+                && criticalExtFlights.insert(entry.flight.get()).second) {
+                --extNonCritical;
+            }
             if (m_telemetry.enabled()) {
                 entry.admissionUs = m_telemetry.monotonicUs();
                 if ((*duplicate)->dispatchUs) entry.dispatchUs = entry.admissionUs;
             }
             continue;
         }
-        const bool ext = item.source == "extension";
-        const bool bulk = item.priority == Priority::Prefetch
-            || (item.routeId.empty() && item.priority != Priority::Critical);
-        const int limit = ext ? ExtensionArtwork::maxPending - (bulk ? ExtensionArtwork::reservedPrioritySlots : 0)
-                              : kLocalArtworkLimit;
-        auto &count = ext ? extension : local;
-        if (count >= limit) continue;
+        if (ext && item.priority != Priority::Critical && m_core.m_extensions
+            && m_core.m_extensions->hasForegroundMediaResolve(item.extensionId)) {
+            m_core.m_extensions->registerForegroundResolveIdleWake(
+                item.extensionId, static_cast<const void *>(this), m_alive.token(),
+                [this]() {
+                    pumpArtworkSyncAdmissions();
+                    pumpQueuedCatalogueArtwork();
+                });
+            continue;
+        }
+        constexpr int extBulkLimit = std::max(1, ExtensionArtwork::maxPending - ExtensionArtwork::reservedPrioritySlots);
+        if (ext) {
+            if (extension >= ExtensionArtwork::maxPending) continue;
+            if (item.priority != Priority::Critical && extNonCritical >= extBulkLimit) continue;
+        } else {
+            if (local >= kLocalArtworkLimit) continue;
+        }
         m_artworkSyncClients[candidate.client].lastTurn = ++m_artworkTurn;
         admitArtworkSyncEntry(candidate.client, entry);
         if (entry.flight) {
-            ++count;
+            if (ext) {
+                ++extension;
+                if (item.priority == Priority::Critical) {
+                    criticalExtFlights.insert(entry.flight.get());
+                } else {
+                    ++extNonCritical;
+                }
+            } else {
+                ++local;
+            }
             active.push_back(&entry);
         }
     }

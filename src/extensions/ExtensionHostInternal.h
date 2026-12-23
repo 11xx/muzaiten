@@ -249,6 +249,13 @@ public:
         std::unordered_map<std::string, MediaLease> leases;
         std::unordered_set<Async::RequestId> speculativeResolves;
         std::unordered_set<Async::RequestId> mediaResolves;
+        std::unordered_set<Async::RequestId> foregroundMediaResolves;
+        struct ForegroundResolveIdleWake {
+            const void *tag = nullptr;
+            muzaiten::native::AliveToken alive;
+            std::function<void()> callback;
+        };
+        std::vector<ForegroundResolveIdleWake> foregroundResolveIdleWakes;
         bool checkingLaunch = false;
         std::unordered_map<Async::RequestId, std::string> pendingLeaseResolves;
         struct ReadReservation {
@@ -402,6 +409,7 @@ public:
         std::string replyResolvedRef;
         bool replyProvisional = false;
         bool awaitingFetch = true;
+        bool highPriority = false;
     };
     ExtensionHost *q;
     muzaiten::native::EventLoop *loop = nullptr;
@@ -502,6 +510,13 @@ public:
 
     bool autoEnabled(const std::string &id) const;
     bool mediaBusy(const Entry &entry) const;
+    bool hasForegroundMediaResolve(const std::string &extensionId) const;
+    void beginForegroundMediaResolve(Entry &entry, Async::RequestId requestId);
+    void endForegroundMediaResolve(Entry &entry, Async::RequestId requestId);
+    void clearForegroundMediaResolves(Entry &entry);
+    void registerForegroundResolveIdleWake(const std::string &extensionId, const void *tag,
+                                           muzaiten::native::AliveToken alive, std::function<void()> callback);
+    void resumePausedArtworkForExtension(const std::string &extensionId);
     void scheduleAutoUpdate();
     void dispatchAutoUpdate();
     bool hasLocalManifestOnDisk(const std::string &id) const;
@@ -683,7 +698,7 @@ public:
                       ArtworkKind kind, std::optional<std::uint64_t> navigation,
                       const ExtensionCatalogue::Session &session, const ExtensionCatalogue::Artwork &descriptor,
                       ExtensionArtwork::Reply done, std::optional<ExtensionArtwork::Size> rendition,
-                      int targetSide = 0, std::string mediaItem = {});
+                      int targetSide = 0, std::string mediaItem = {}, bool highPriority = false);
     static std::string reportReason(const Entry &entry, const ExtensionReportGroup &group);
     static bool reportWork(const Entry &entry);
     static bool canRetryReport(const Entry &entry, const ExtensionReportGroup &group);

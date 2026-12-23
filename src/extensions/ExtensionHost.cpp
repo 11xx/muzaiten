@@ -1299,6 +1299,7 @@ void ExtensionHost::Impl::failIdleMediaRequests(Entry &entry, const std::string 
     auto waiting = std::exchange(entry.idleMediaRequests, {});
     for (auto &req : waiting) {
         if (!requests.erase(req.id)) continue;
+        endForegroundMediaResolve(entry, req.id);
         post([id = req.id, code = code, message = message, done = std::move(req.done)]() mutable {
             if (done) done({id, 0, Async::Status::Failed, {}, {std::move(code), std::move(message)}});
         });
@@ -1319,6 +1320,7 @@ void ExtensionHost::Impl::replaceProcess(Entry &entry, const std::string &failMe
         auto dead = std::move(entry.process);
         loop->post([dead = std::move(dead)]() mutable { dead.reset(); });
     }
+    clearForegroundMediaResolves(entry);
 }
 
 Json ExtensionHost::Impl::effectiveSettingsFor(const Entry &entry) const
@@ -2361,9 +2363,14 @@ Async::RequestId ExtensionHost::Impl::request(const std::string &id, const std::
     const auto requestId = deferredId ? deferredId : ++nextRequest;
     auto *entry = find(id);
     const bool media = method == std::string("media.resolve");
+    const std::string purpose = muzaiten::native::getString(params, "purpose");
+    const bool speculative = media && (purpose == std::string("prefetch")
+        || purpose == std::string("prepare-next"));
+    const bool foregroundMedia = media && !speculative;
     if (media && entry && entry->idleStopping && eligible(*entry)) {
         // The next resolve belongs to the replacement process generation.
         requests.insert_or_assign(requestId, id);
+        if (foregroundMedia) beginForegroundMediaResolve(*entry, requestId);
         entry->idleMediaRequests.push_back({requestId, params, std::move(done), timingAttempt});
         return requestId;
     }
@@ -2396,12 +2403,10 @@ Async::RequestId ExtensionHost::Impl::request(const std::string &id, const std::
     const bool wrongAccount = !expectedId.empty() && (!usesConnections || !expectedBinding
         || expectedBinding->id != expectedId);
     const std::string account = expectedBinding ? expectedBinding->id : std::string{};
-    const std::string purpose = muzaiten::native::getString(params, "purpose");
-    const bool speculative = media && (purpose == std::string("prefetch")
-        || purpose == std::string("prepare-next"));
     if (entry && media && !wrongAccount) {
         if (const auto readiness = explicitCapabilityReadiness(*entry, std::string("media.resolve"));
             readiness && readiness->state != ExtensionReadiness::State::Ready) {
+            if (deferredId && foregroundMedia) endForegroundMediaResolve(*entry, requestId);
             std::string code;
             std::string message;
             switch (readiness->state) {
@@ -2485,6 +2490,7 @@ Async::RequestId ExtensionHost::Impl::request(const std::string &id, const std::
             ? "stale_connection"
             : (connectionRequiredFeature && usesConnections && entry && !entry->binding && !hasStoredConn)
             ? "needs_sign_in" : "extension_unavailable";
+        if (deferredId && entry && foregroundMedia) endForegroundMediaResolve(*entry, requestId);
         post([requestId, code, done = std::move(done)]() mutable {
             done({requestId, 0, Async::Status::Failed, {}, {code, "Extension is unavailable or needs approval"}});
         });
@@ -2499,6 +2505,7 @@ Async::RequestId ExtensionHost::Impl::request(const std::string &id, const std::
         if (containsStr(entry->manifest.status.granted, "lease"))
             entry->pendingLeaseResolves.insert_or_assign(requestId, account);
         entry->mediaResolves.insert(requestId);
+        if (foregroundMedia) beginForegroundMediaResolve(*entry, requestId);
         auto original = std::move(done);
         done = [this, id, requestId, speculative, account = entry->speculativeAccount,
                 callback = std::move(original)](Async::Result<Json> result) mutable {
@@ -2507,6 +2514,7 @@ Async::RequestId ExtensionHost::Impl::request(const std::string &id, const std::
                 scheduleAutoUpdate();
                 current->pendingLeaseResolves.erase(requestId);
                 current->speculativeResolves.erase(requestId);
+                if (!speculative) endForegroundMediaResolve(*current, requestId);
                 if (speculative && current->speculativeAccount == account
                     && (result.error.code == "capacity_exhausted"
                         || result.error.code == "prefetch_declined")) {
@@ -2562,6 +2570,7 @@ void ExtensionHost::Impl::cancel(Async::RequestId requestId)
             auto done = std::move(it->done);
             entry->idleMediaRequests.erase(it);
             requests.erase(requestId);
+            endForegroundMediaResolve(*entry, requestId);
             post([requestId, done = std::move(done)]() mutable {
                 done({requestId, 0, Async::Status::Canceled, {},
                       {"canceled", "Extension request canceled"}});
@@ -2573,6 +2582,7 @@ void ExtensionHost::Impl::cancel(Async::RequestId requestId)
             auto canceled = std::move(entry->pendingScoped[i]);
             entry->pendingScoped.erase(entry->pendingScoped.begin() + static_cast<std::ptrdiff_t>(i));
             requests.erase(requestId);
+            endForegroundMediaResolve(*entry, requestId);
             post([requestId, done = std::move(canceled.done)]() mutable {
                 if (done) done({requestId, 0, Async::Status::Canceled, {},
                                 {"canceled", "Extension request canceled"}});
@@ -4463,6 +4473,99 @@ void ExtensionHost::manageReports(const Json &args, std::function<void(Json)> do
             done(Json{{"ok", true}, {"accepted", true},
                       {"count", action == ExtensionReportAction::Hide ? group.visible : group.count}});
         });
+}
+
+bool ExtensionHost::Impl::hasForegroundMediaResolve(const std::string &extensionId) const
+{
+    const auto it = entries.find(extensionId);
+    return it != entries.end() && !it->second.foregroundMediaResolves.empty();
+}
+
+void ExtensionHost::Impl::beginForegroundMediaResolve(Entry &entry, Async::RequestId requestId)
+{
+    const bool wasActive = !entry.foregroundMediaResolves.empty();
+    entry.foregroundMediaResolves.insert(requestId);
+    if (!wasActive && !entry.foregroundMediaResolves.empty()) {
+        q->foregroundMediaResolveChanged(entry.manifest.status.id, true);
+    }
+}
+
+void ExtensionHost::Impl::endForegroundMediaResolve(Entry &entry, Async::RequestId requestId)
+{
+    if (!entry.foregroundMediaResolves.erase(requestId)) return;
+    if (!entry.foregroundMediaResolves.empty()) return;
+    const std::string extId = entry.manifest.status.id;
+    q->foregroundMediaResolveChanged(extId, false);
+    if (shuttingDown) {
+        entry.foregroundResolveIdleWakes.clear();
+        return;
+    }
+    post([this, extId] { resumePausedArtworkForExtension(extId); });
+    auto wakes = std::exchange(entry.foregroundResolveIdleWakes, {});
+    for (auto &wake : wakes) {
+        if (wake.alive.alive() && wake.callback) {
+            post([alive = std::move(wake.alive), cb = std::move(wake.callback)]() mutable {
+                if (alive.alive() && cb) cb();
+            });
+        }
+    }
+}
+
+void ExtensionHost::Impl::clearForegroundMediaResolves(Entry &entry)
+{
+    if (entry.foregroundMediaResolves.empty()) return;
+    entry.foregroundMediaResolves.clear();
+    const std::string extId = entry.manifest.status.id;
+    q->foregroundMediaResolveChanged(extId, false);
+    if (shuttingDown) {
+        entry.foregroundResolveIdleWakes.clear();
+        return;
+    }
+    post([this, extId] { resumePausedArtworkForExtension(extId); });
+    auto wakes = std::exchange(entry.foregroundResolveIdleWakes, {});
+    for (auto &wake : wakes) {
+        if (wake.alive.alive() && wake.callback) {
+            post([alive = std::move(wake.alive), cb = std::move(wake.callback)]() mutable {
+                if (alive.alive() && cb) cb();
+            });
+        }
+    }
+}
+
+void ExtensionHost::Impl::registerForegroundResolveIdleWake(const std::string &extensionId, const void *tag,
+                                                          muzaiten::native::AliveToken wakeAlive,
+                                                          std::function<void()> callback)
+{
+    if (!wakeAlive.alive() || !callback || shuttingDown) return;
+    auto *entry = find(extensionId);
+    if (!entry || entry->foregroundMediaResolves.empty()) {
+        post([wakeAlive = std::move(wakeAlive), cb = std::move(callback)]() mutable {
+            if (wakeAlive.alive() && cb) cb();
+        });
+        return;
+    }
+    auto &wakes = entry->foregroundResolveIdleWakes;
+    std::erase_if(wakes, [](const Entry::ForegroundResolveIdleWake &w) { return !w.alive.alive(); });
+    for (auto &existing : wakes) {
+        if (existing.tag == tag) {
+            existing.alive = std::move(wakeAlive);
+            existing.callback = std::move(callback);
+            return;
+        }
+    }
+    wakes.push_back(Entry::ForegroundResolveIdleWake{tag, std::move(wakeAlive), std::move(callback)});
+}
+
+bool ExtensionHost::hasForegroundMediaResolve(const std::string &extensionId) const
+{
+    return d->hasForegroundMediaResolve(extensionId);
+}
+
+void ExtensionHost::registerForegroundResolveIdleWake(const std::string &extensionId, const void *tag,
+                                                      muzaiten::native::AliveToken alive,
+                                                      std::function<void()> callback)
+{
+    d->registerForegroundResolveIdleWake(extensionId, tag, std::move(alive), std::move(callback));
 }
 
 Json ExtensionHost::handleIpc(const std::string &command, const Json &args)

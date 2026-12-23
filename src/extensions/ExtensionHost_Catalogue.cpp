@@ -1257,12 +1257,16 @@ void ExtensionHost::Impl::pumpPendingTrackThumbnails()
     };
     std::size_t idx = 0;
     while (idx < pendingTrackThumbs.size() && artwork.size() < ExtensionArtwork::maxPending) {
-        // Reserve 2 slots for P0/P1 (Playback / Catalogue / highPriority track art).
+        // Reserve 2 slots for P0 (Playback / highPriority track art).
         if (!pendingTrackThumbs.at(idx).highPriority && artwork.size() >= bulkLimit) {
             ++idx;
             continue;
         }
         const std::string extId = pendingTrackThumbs.at(idx).extensionId;
+        if (!pendingTrackThumbs.at(idx).highPriority && hasForegroundMediaResolve(extId)) {
+            ++idx;
+            continue;
+        }
         auto *entry = find(extId);
         const bool startingOrRunning = entry && entry->enabled && !entry->blocked && !entry->removing
             && containsStr(entry->manifest.status.granted, ExtensionArtwork::capability)
@@ -1363,7 +1367,7 @@ void ExtensionHost::Impl::pumpPendingTrackThumbnails()
                         if (w.callback) w.callback(out, errCode);
                     }
                 },
-                std::nullopt, targetSide, job.mediaItem);
+                std::nullopt, targetSide, job.mediaItem, job.highPriority);
             continue;
         }
         if (static_cast<int>(job.size) <= static_cast<int>(ExtensionArtwork::playbackSize)
@@ -1520,16 +1524,37 @@ void ExtensionHost::Impl::artworkWireRequest(Async::RequestId request, const Art
 void ExtensionHost::Impl::dispatchPinnedArtwork(ExtensionCatalogue::Session session)
 {
     if (shuttingDown) return;
+    const bool pauseBackground = hasForegroundMediaResolve(session.extension);
     auto ids = mapKeys(artwork);
     std::sort(ids.begin(), ids.end());
     for (const auto id : ids) {
         auto it = artwork.find(id);
         if (it == artwork.end() || !it->second.awaitingFetch || !it->second.done || it->second.permit->canceled
             || it->second.kind == ArtworkKind::Playback || it->second.session != session) continue;
+        if (pauseBackground && !it->second.highPriority) continue;
         if (!it->second.root) break;
         const auto reason = artworkAdmission(it->second);
         if (!reason.empty()) abandonArtwork(id, reason, false);
         else sendArtworkFetch(id, it->second);
+    }
+}
+
+void ExtensionHost::Impl::resumePausedArtworkForExtension(const std::string &extensionId)
+{
+    if (shuttingDown || hasForegroundMediaResolve(extensionId)) return;
+    std::vector<ExtensionCatalogue::Session> sessions;
+    for (const auto &[_, pending] : artwork) {
+        if (pending.awaitingFetch && pending.done && !pending.permit->canceled
+            && pending.session.extension == extensionId
+            && std::ranges::find(sessions, pending.session) == sessions.end()) {
+            sessions.push_back(pending.session);
+        }
+    }
+    for (const auto &session : sessions) {
+        dispatchPinnedArtwork(session);
+    }
+    if (!pendingTrackThumbs.empty()) {
+        pumpPendingTrackThumbnails();
     }
 }
 
@@ -1671,7 +1696,7 @@ void ExtensionHost::Impl::fetchArtwork(Async::RequestId request, const void *key
                   ArtworkKind kind, std::optional<std::uint64_t> navigation,
                   const ExtensionCatalogue::Session &session, const ExtensionCatalogue::Artwork &descriptor,
                   ExtensionArtwork::Reply done, std::optional<ExtensionArtwork::Size> rendition,
-                  int targetSide, std::string mediaItem)
+                  int targetSide, std::string mediaItem, bool highPriority)
 {
     if (artwork.size() >= ExtensionArtwork::maxPending) {
         postArtworkFailure((rendition || targetSide > 0) ? alive.token() : owner, request, std::string("resource_busy"), std::move(done));
@@ -1680,10 +1705,11 @@ void ExtensionHost::Impl::fetchArtwork(Async::RequestId request, const void *key
     auto timer = std::make_shared<muzaiten::native::NativeTimer>(*loop);
     timer->setSingleShot(true);
     timer->onTimeout([this, request] { abandonArtwork(request, std::string("timeout")); });
+    const bool effectiveHighPriority = highPriority || kind == ArtworkKind::Playback;
     auto pending = artwork.insert_or_assign(request, ArtworkPending{key, std::move(owner), kind, navigation, session, descriptor,
         muzaiten::native::randomUuidV4(), std::move(done),
         std::make_shared<ExtensionArtwork::Permit>(), {}, timer, false, rendition, {}, targetSide, 0,
-        std::move(mediaItem), {}, false}).first;
+        std::move(mediaItem), {}, false, true, effectiveHighPriority}).first;
     timer->start(ExtensionArtwork::deadlineMs);
     auto *entry = find(session.extension);
     entry->idleSince = now();

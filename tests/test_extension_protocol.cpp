@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QScopeGuard>
@@ -91,6 +92,7 @@ private slots:
     void settingsStartupDeliveryOptIn();
     void processGroupTeardownAndEnvHygiene();
     void logFrameFloodTriggersProtocolError();
+    void foregroundPlaybackSlotReservationAndPriorityDispatch();
 };
 
 void ExtensionProtocolTest::initTestCase()
@@ -536,6 +538,220 @@ for raw in sys.stdin:
     QVERIFY(QTest::qWaitFor([&] { return observed->stops == 1; }, 5000));
     QCOMPARE(observed->stopReason, QStringLiteral("extension_protocol_error"));
     QVERIFY(observed->crashed);
+}
+
+void ExtensionProtocolTest::foregroundPlaybackSlotReservationAndPriorityDispatch()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString logPath = dir.filePath(QStringLiteral("wire.jsonl"));
+    const QString helloGate = dir.filePath(QStringLiteral("allow-hello"));
+    const QString releaseResolve = dir.filePath(QStringLiteral("release-resolve"));
+    const QString releaseFetches = dir.filePath(QStringLiteral("release-fetches"));
+    const QString scriptPath = dir.filePath(QStringLiteral("priority_helper.py"));
+
+    const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
+import json, pathlib, sys, threading, time
+
+LOG = pathlib.Path(%1)
+HELLO_GATE = pathlib.Path(%2)
+RELEASE_RESOLVE = pathlib.Path(%3)
+RELEASE_FETCHES = pathlib.Path(%4)
+LOCK = threading.Lock()
+
+def write_msg(obj):
+    with LOCK:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def log_event(obj):
+    with LOCK:
+        with LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj) + "\n")
+
+held_fetches = []
+held_resolves = []
+
+def release_watcher():
+    while True:
+        time.sleep(0.01)
+        if RELEASE_RESOLVE.exists():
+            with LOCK:
+                items = list(held_resolves)
+                held_resolves.clear()
+            for req_id in items:
+                write_msg({"v": 1, "type": "reply", "id": req_id, "result": {"ok": True}})
+        if RELEASE_FETCHES.exists():
+            with LOCK:
+                items = list(held_fetches)
+                held_fetches.clear()
+            for req_id in items:
+                write_msg({"v": 1, "type": "reply", "id": req_id, "result": {"ok": True}})
+
+threading.Thread(target=release_watcher, daemon=True).start()
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("type") == "hello":
+        while not HELLO_GATE.exists():
+            time.sleep(0.01)
+        write_msg({
+            "v": 1, "type": "hello", "protocol_version": 1,
+            "extension": {"id": "example.priority", "version": "1.0"},
+            "capabilities": msg["granted"],
+        })
+    elif msg.get("type") == "request":
+        method = msg["method"]
+        params = msg.get("params") or {}
+        log_event({"id": msg["id"], "method": method, "purpose": params.get("purpose", ""),
+                   "tag": params.get("tag", "")})
+        if method == "resource.fetch" and params.get("hold"):
+            with LOCK:
+                held_fetches.append(msg["id"])
+        elif method == "media.resolve" and params.get("hold"):
+            with LOCK:
+                held_resolves.append(msg["id"])
+        else:
+            write_msg({"v": 1, "type": "reply", "id": msg["id"], "result": {"ok": True}})
+)PY")
+                                  .arg(QString::fromUtf8(QJsonDocument(QJsonArray{logPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
+                                       QString::fromUtf8(QJsonDocument(QJsonArray{helloGate}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
+                                       QString::fromUtf8(QJsonDocument(QJsonArray{releaseResolve}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
+                                       QString::fromUtf8(QJsonDocument(QJsonArray{releaseFetches}).toJson(QJsonDocument::Compact)).mid(1).chopped(1))
+                                  .toUtf8();
+    {
+        QFile f(scriptPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(f.write(script), script.size());
+    }
+    QVERIFY(QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+    const auto touch = [](const QString &p) {
+        QFile f(p);
+        return f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    };
+    const auto readLog = [&logPath]() {
+        QVector<QJsonObject> rows;
+        QFile f(logPath);
+        if (!f.open(QIODevice::ReadOnly)) return rows;
+        for (const QByteArray &line : f.readAll().split('\n')) {
+            if (line.trimmed().isEmpty()) continue;
+            rows.append(QJsonDocument::fromJson(line).object());
+        }
+        return rows;
+    };
+
+    ExtensionManifest manifest;
+    manifest.valid = true;
+    manifest.protocolVersions = {1};
+    manifest.status.id = "example.priority";
+    manifest.status.version = "1.0";
+    manifest.status.executable = scriptPath.toStdString();
+    manifest.status.capabilities = {"actions", "catalogue", "lease", "media.resolve", "resource.fetch"};
+    manifest.status.granted = manifest.status.capabilities;
+
+    ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")).toStdString(),
+                             dir.filePath(QStringLiteral("state")).toStdString(),
+                             dir.filePath(QStringLiteral("cache")).toStdString());
+    auto observed = std::make_shared<Observations>();
+    process.becameReady = [observed] { ++observed->ready; };
+    process.stopped = [observed](std::string reason, bool crashed) {
+        ++observed->stops;
+        observed->stopReason = QString::fromStdString(reason);
+        observed->crashed = crashed;
+    };
+    const auto stopOnExit = qScopeGuard([&] {
+        process.stop();
+        [[maybe_unused]] const bool done = QTest::qWaitFor([&] { return !process.running(); }, 5000);
+    });
+
+    // 1. Queue mixed-tier requests BEFORE hello completes and verify dispatch order:
+    //    Tier 0 (foreground media.resolve, lease.release) -> Tier 1 (actions.invoke)
+    //    -> Tier 2 (catalogue.detail, speculative media.resolve) -> Tier 3 (resource.fetch).
+    QVERIFY(process.start());
+    process.request(1, "resource.fetch", muzaiten::native::Json{{"tag", "t3-fetch"}}, 4000,
+                    [observed](auto r) { observed->replies.append(std::move(r)); });
+    process.request(2, "catalogue.detail", muzaiten::native::Json{{"tag", "t2-cat"}}, 4000,
+                    [observed](auto r) { observed->replies.append(std::move(r)); });
+    process.request(3, "media.resolve", muzaiten::native::Json{{"purpose", "prefetch"}, {"tag", "t2-prefetch"}}, 4000,
+                    [observed](auto r) { observed->replies.append(std::move(r)); });
+    process.request(4, "actions.invoke", muzaiten::native::Json{{"tag", "t1-action"}}, 4000,
+                    [observed](auto r) { observed->replies.append(std::move(r)); });
+    process.request(5, "media.resolve", muzaiten::native::Json{{"purpose", "play"}, {"tag", "t0-play"}}, 4000,
+                    [observed](auto r) { observed->replies.append(std::move(r)); });
+    process.request(6, "lease.release", muzaiten::native::Json{{"tag", "t0-lease"}}, 4000,
+                    [observed](auto r) { observed->replies.append(std::move(r)); });
+
+    QVERIFY(touch(helloGate));
+    QVERIFY(QTest::qWaitFor([&] { return observed->ready == 1 && observed->replies.size() == 6; }, 5000));
+    const auto phase1 = readLog();
+    QCOMPARE(phase1.size(), 6);
+    QCOMPARE(phase1.at(0).value(QStringLiteral("tag")).toString(), QStringLiteral("t0-play"));
+    QCOMPARE(phase1.at(1).value(QStringLiteral("tag")).toString(), QStringLiteral("t0-lease"));
+    QCOMPARE(phase1.at(2).value(QStringLiteral("tag")).toString(), QStringLiteral("t1-action"));
+    QCOMPARE(phase1.at(3).value(QStringLiteral("tag")).toString(), QStringLiteral("t2-cat"));
+    QCOMPARE(phase1.at(4).value(QStringLiteral("tag")).toString(), QStringLiteral("t2-prefetch"));
+    QCOMPARE(phase1.at(5).value(QStringLiteral("tag")).toString(), QStringLiteral("t3-fetch"));
+
+    // 2. Unconditional 2-slot reservation with leaseSlots == 0 under a 16-item resource.fetch flood:
+    //    only 14 resource.fetch are admitted; 15th and 16th fail with extension_busy;
+    //    foreground media.resolve (play) and lease.release both succeed using the 2 reserved slots.
+    int busyCount = 0;
+    int fetchOkCount = 0;
+    for (int i = 0; i < 16; ++i) {
+        process.request(100 + i, "resource.fetch",
+                        muzaiten::native::Json{{"hold", true}, {"tag", "flood-" + std::to_string(i)}}, 4000,
+                        [&](Async::Result<muzaiten::native::Json> r) {
+                            if (r.ok()) ++fetchOkCount;
+                            else if (r.error.code == "extension_busy") ++busyCount;
+                        });
+    }
+    QCOMPARE(busyCount, 2);
+    QVERIFY(QTest::qWaitFor([&] { return readLog().size() == 6 + 14; }, 5000));
+
+    // Also verify resource.consumed is deferred while foreground media.resolve is in flight,
+    // and flushes cleanly once media.resolve completes.
+    bool playDone = false;
+    bool playOk = false;
+    process.request(200, "media.resolve",
+                    muzaiten::native::Json{{"purpose", "play"}, {"hold", true}, {"tag", "fg-under-flood"}}, 4000,
+                    [&](Async::Result<muzaiten::native::Json> r) {
+                        playDone = true;
+                        playOk = r.ok();
+                    });
+    bool leaseDone = false;
+    bool leaseOk = false;
+    process.request(201, "lease.release",
+                    muzaiten::native::Json{{"tag", "lease-under-flood"}}, 4000,
+                    [&](Async::Result<muzaiten::native::Json> r) {
+                        leaseDone = true;
+                        leaseOk = r.ok();
+                    });
+    QVERIFY(QTest::qWaitFor([&] { return leaseDone; }, 5000));
+    QVERIFY(leaseOk);
+
+    int consumedOk = 0;
+    for (int i = 0; i < 3; ++i) {
+        process.request(300 + i, "resource.consumed",
+                        muzaiten::native::Json{{"tag", "deferred-consumed-" + std::to_string(i)}}, 4000,
+                        [&](Async::Result<muzaiten::native::Json> r) {
+                            if (r.ok()) ++consumedOk;
+                        });
+    }
+    QTest::qWait(80);
+    QCOMPARE(playDone, false);
+    QCOMPARE(consumedOk, 0);
+    for (const auto &row : readLog()) {
+        QVERIFY(row.value(QStringLiteral("method")).toString() != QStringLiteral("resource.consumed"));
+    }
+
+    QVERIFY(touch(releaseResolve));
+    QVERIFY(QTest::qWaitFor([&] { return playDone; }, 5000));
+    QVERIFY(playOk);
+
+    QVERIFY(touch(releaseFetches));
+    QVERIFY(QTest::qWaitFor([&] { return fetchOkCount == 14 && consumedOk == 3 && process.idle(); }, 5000));
+    QCOMPARE(observed->stops, 0);
 }
 
 QTEST_GUILESS_MAIN(ExtensionProtocolTest)

@@ -37,8 +37,46 @@ namespace {
 constexpr std::size_t defaultLineLimit = 1024 * 1024;
 constexpr std::size_t bulkLineLimit = 16 * 1024 * 1024;
 constexpr std::size_t pendingLimit = 16;
+constexpr std::size_t playbackReservedSlots = 2;
+constexpr std::size_t interactiveReservedSlots = 1;
+constexpr std::size_t maxInFlightResourceConsumed = 2;
+constexpr std::size_t maxDeferredResourceConsumed = 64;
 constexpr std::int64_t lateReplyMs = 120000;
 constexpr int maxLogFramesPerSecond = 256;
+
+enum class RequestPriorityTier : int {
+    Playback = 0,
+    Interactive = 1,
+    Catalogue = 2,
+    Resource = 3,
+};
+
+struct RequestClassification {
+    RequestPriorityTier tier = RequestPriorityTier::Interactive;
+    std::size_t reservedSlots = 0;
+};
+
+RequestClassification classifyRequest(std::string_view method, bool speculative, bool protectPlay)
+{
+    if ((method == "media.resolve" && !speculative) || method.starts_with("lease.")) {
+        return {RequestPriorityTier::Playback, 0};
+    }
+    if (method == "actions.invoke"
+        || method.starts_with("playlists.")
+        || method.starts_with("accounts.")
+        || method.starts_with("auth.")
+        || method.starts_with("radio.")
+        || method == "track.feedback") {
+        return {RequestPriorityTier::Interactive, interactiveReservedSlots};
+    }
+    if (method.starts_with("catalogue.") || (method == "media.resolve" && speculative)) {
+        return {RequestPriorityTier::Catalogue, playbackReservedSlots};
+    }
+    if (method == "resource.fetch" || method == "resource.consumed" || method == "resource.clear_cache") {
+        return {RequestPriorityTier::Resource, playbackReservedSlots};
+    }
+    return {RequestPriorityTier::Interactive, protectPlay ? interactiveReservedSlots : std::size_t{0}};
+}
 
 void wipeString(std::string &bytes) noexcept
 {
@@ -396,7 +434,10 @@ void ExtensionProcess::killProcessGroup()
 }
 
 bool ExtensionProcess::running() const { return m_running; }
-bool ExtensionProcess::idle() const { return m_pending.empty() && m_cancelOutstanding.empty() && m_incoming.empty(); }
+bool ExtensionProcess::idle() const
+{
+    return m_pending.empty() && m_cancelOutstanding.empty() && m_incoming.empty() && m_deferredResourceConsumed.empty();
+}
 
 bool ExtensionProcess::start()
 {
@@ -427,6 +468,7 @@ bool ExtensionProcess::start()
     m_cancelOutstanding.clear();
     m_speculativeWire.clear();
     m_abandonedMedia.clear();
+    m_deferredResourceConsumed.clear();
     clearIncoming();
     m_incomingRetired.clear();
     m_lastIncoming = m_nextId = 0;
@@ -613,6 +655,7 @@ void ExtensionProcess::handleProcessExited()
     clearIncoming();
     const auto ids = mapKeys(m_pending);
     for (const auto id : ids) finish(id, Async::Status::Failed, muzaiten::native::Json::object(), "extension_exited");
+    failDeferredResourceConsumed(Async::Status::Failed, "extension_exited");
     if (!m_failureReported) {
         m_failureReported = true;
         if (stopped) stopped(m_stopping ? std::string() : std::string("extension_exited"), !m_stopping);
@@ -719,13 +762,32 @@ void ExtensionProcess::request(Async::RequestId id, std::string method, muzaiten
     const auto purpose = muzaiten::native::getString(params, "purpose");
     const bool media = method == "media.resolve";
     const bool speculative = speculativeCleanup || (media && (purpose == "prefetch" || purpose == "prepare-next"));
-    const bool foreground = media && !speculative;
     const auto leaseSlots = speculativeLeaseCount ? speculativeLeaseCount() : std::size_t{0};
-    // Each speculative lease can exchange its credit for a release. One further
-    // wire ID is available for playback while those releases or cancels settle.
     const bool protectPlay = speculative || !m_speculativeWire.empty() || leaseSlots > 0;
     const auto occupied = m_pending.size() + m_cancelOutstanding.size();
-    if (occupied + leaseSlots + (protectPlay && !foreground && !speculativeCleanup ? 1 : 0) >= pendingLimit
+    const auto classification = classifyRequest(method, speculative, protectPlay);
+
+    // Keep fire-and-forget staged-file cleanup bounded and deferred behind
+    // foreground playback so it never crowds out media.resolve.
+    if (method == "resource.consumed") {
+        const bool defer = !m_ready
+            || hasActiveForegroundPlayback()
+            || !m_deferredResourceConsumed.empty()
+            || inFlightResourceConsumedCount() >= maxInFlightResourceConsumed
+            || occupied + leaseSlots + classification.reservedSlots >= pendingLimit;
+        if (defer) {
+            if (m_deferredResourceConsumed.size() >= maxDeferredResourceConsumed
+                || m_nextId == extensionSafeInteger) {
+                done({id, 0, Async::Status::Failed, {}, {"extension_busy", "Extension request limit reached"}});
+                return;
+            }
+            m_deferredResourceConsumed.push_back(
+                DeferredRequest{id, std::move(method), std::move(params), now() + timeoutMs, std::move(done)});
+            return;
+        }
+    }
+
+    if (occupied + leaseSlots + classification.reservedSlots >= pendingLimit
         || m_nextId == extensionSafeInteger) {
         const std::string code = speculative && !speculativeCleanup
             ? "capacity_exhausted" : "extension_busy";
@@ -740,15 +802,88 @@ void ExtensionProcess::request(Async::RequestId id, std::string method, muzaiten
         PlaybackTiming::record(timingAttempt, PlaybackTiming::attemptToken(timingAttempt) + "/ext:" + m_manifest.status.id
                                + "/" + std::to_string(wireId), "resolve-link", true);
     }
-    m_pending[wireId] = Pending{id, std::move(method), std::move(params), now() + timeoutMs, false, std::move(done), timingAttempt};
+    m_pending[wireId] = Pending{
+        id, std::move(method), std::move(params), now() + timeoutMs, false, std::move(done),
+        timingAttempt, static_cast<int>(classification.tier),
+    };
     dispatch();
+}
+
+bool ExtensionProcess::hasActiveForegroundPlayback() const
+{
+    return std::ranges::any_of(m_pending, [](const auto &kv) {
+        return kv.second.priorityTier == static_cast<int>(RequestPriorityTier::Playback)
+            && kv.second.method == "media.resolve";
+    });
+}
+
+std::size_t ExtensionProcess::inFlightResourceConsumedCount() const
+{
+    return static_cast<std::size_t>(std::ranges::count_if(m_pending, [](const auto &kv) {
+        return kv.second.method == "resource.consumed";
+    }));
+}
+
+void ExtensionProcess::flushDeferredResourceConsumed()
+{
+    if (!m_ready || m_stopping || m_failureReported || m_deferredResourceConsumed.empty()) return;
+    if (hasActiveForegroundPlayback()) return;
+    const auto alive = m_alive.token();
+    const auto leaseSlots = speculativeLeaseCount ? speculativeLeaseCount() : std::size_t{0};
+    bool promoted = false;
+    while (!m_deferredResourceConsumed.empty()) {
+        auto &front = m_deferredResourceConsumed.front();
+        if (now() >= front.deadline) {
+            auto expired = std::move(front);
+            m_deferredResourceConsumed.pop_front();
+            if (expired.done) {
+                expired.done({expired.caller, 0, Async::Status::Failed, {},
+                              {"timeout", "Extension request did not complete"}});
+            }
+            if (!alive.alive() || m_stopping || m_failureReported) return;
+            continue;
+        }
+        const auto occupied = m_pending.size() + m_cancelOutstanding.size();
+        if (inFlightResourceConsumedCount() >= maxInFlightResourceConsumed
+            || occupied + leaseSlots + playbackReservedSlots >= pendingLimit
+            || m_nextId == extensionSafeInteger) {
+            break;
+        }
+        auto next = std::move(front);
+        m_deferredResourceConsumed.pop_front();
+        const std::int64_t wireId = ++m_nextId;
+        m_pending[wireId] = Pending{
+            next.caller, std::move(next.method), std::move(next.params), next.deadline, false,
+            std::move(next.done), 0, static_cast<int>(RequestPriorityTier::Resource),
+        };
+        promoted = true;
+    }
+    if (promoted) dispatch();
+}
+
+void ExtensionProcess::failDeferredResourceConsumed(Async::Status status, const std::string &code)
+{
+    if (m_deferredResourceConsumed.empty()) return;
+    auto queued = std::exchange(m_deferredResourceConsumed, {});
+    const auto alive = m_alive.token();
+    for (auto &item : queued) {
+        if (item.done) {
+            item.done({item.caller, 0, status, {}, {code, "Extension request did not complete"}});
+        }
+        if (!alive.alive()) return;
+    }
 }
 
 void ExtensionProcess::dispatch()
 {
     if (!m_ready) return;
     auto ids = mapKeys(m_pending);
-    std::sort(ids.begin(), ids.end());
+    std::sort(ids.begin(), ids.end(), [this](std::int64_t a, std::int64_t b) {
+        const auto &pa = m_pending.at(a);
+        const auto &pb = m_pending.at(b);
+        if (pa.priorityTier != pb.priorityTier) return pa.priorityTier < pb.priorityTier;
+        return a < b;
+    });
     for (const auto id : ids) {
         auto it = m_pending.find(id);
         if (it == m_pending.end() || it->second.sent) continue;
@@ -829,7 +964,9 @@ void ExtensionProcess::finish(std::int64_t id, Async::Status status, muzaiten::n
         result.error.reason = std::move(reason);
         result.error.retryAfterMs = retryAfterMs;
     }
+    const auto alive = m_alive.token();
     if (pending.done) pending.done(std::move(result));
+    if (alive.alive()) flushDeferredResourceConsumed();
 }
 
 void ExtensionProcess::terminate(std::int64_t id, Async::Status status, const std::string &code)
@@ -878,6 +1015,17 @@ void ExtensionProcess::cancel(Async::RequestId request)
         terminate(id, Async::Status::Canceled, "canceled");
         return;
     }
+    if (request == 0) return;
+    for (auto it = m_deferredResourceConsumed.begin(); it != m_deferredResourceConsumed.end(); ++it) {
+        if (it->caller != request) continue;
+        auto canceled = std::move(*it);
+        m_deferredResourceConsumed.erase(it);
+        if (canceled.done) {
+            canceled.done({canceled.caller, 0, Async::Status::Canceled, {},
+                           {"canceled", "Extension request did not complete"}});
+        }
+        return;
+    }
 }
 
 void ExtensionProcess::retireConnection(const ExtensionConnectionRef &connection)
@@ -889,6 +1037,21 @@ void ExtensionProcess::retireConnection(const ExtensionConnectionRef &connection
         if (it != m_pending.end() && ExtensionConnectionRef::read(it->second.params) == connection)
             terminate(id, Async::Status::Failed, "stale_connection");
     }
+    std::vector<DeferredRequest> retired;
+    std::deque<DeferredRequest> remaining;
+    for (auto &item : m_deferredResourceConsumed) {
+        if (ExtensionConnectionRef::read(item.params) == connection) retired.push_back(std::move(item));
+        else remaining.push_back(std::move(item));
+    }
+    m_deferredResourceConsumed = std::move(remaining);
+    const auto alive = m_alive.token();
+    for (auto &item : retired) {
+        if (item.done) {
+            item.done({item.caller, 0, Async::Status::Failed, {},
+                       {"stale_connection", "Extension request did not complete"}});
+        }
+        if (!alive.alive()) return;
+    }
 }
 
 void ExtensionProcess::tick()
@@ -898,6 +1061,25 @@ void ExtensionProcess::tick()
         const auto it = m_pending.find(id);
         if (it != m_pending.end() && now() >= it->second.deadline)
             terminate(id, Async::Status::Failed, "timeout");
+    }
+    if (!m_deferredResourceConsumed.empty()) {
+        const std::int64_t t = now();
+        std::vector<DeferredRequest> expired;
+        std::deque<DeferredRequest> remaining;
+        for (auto &item : m_deferredResourceConsumed) {
+            if (t >= item.deadline) expired.push_back(std::move(item));
+            else remaining.push_back(std::move(item));
+        }
+        m_deferredResourceConsumed = std::move(remaining);
+        const auto alive = m_alive.token();
+        for (auto &item : expired) {
+            if (item.done) {
+                item.done({item.caller, 0, Async::Status::Failed, {},
+                           {"timeout", "Extension request did not complete"}});
+            }
+            if (!alive.alive()) return;
+        }
+        flushDeferredResourceConsumed();
     }
     for (const auto id : mapKeys(m_incoming)) {
         const auto it = m_incoming.find(id);
@@ -1112,6 +1294,7 @@ void ExtensionProcess::receive(const muzaiten::native::Json &message, std::size_
         if (capabilities != expected) { fail("protocol_mismatch"); return; }
         m_ready = true;
         dispatch();
+        flushDeferredResourceConsumed();
         if (m_ready && becameReady) becameReady();
         return;
     }
@@ -1136,6 +1319,7 @@ void ExtensionProcess::receive(const muzaiten::native::Json &message, std::size_
                 m_abandonedMedia.erase(abIt);
             }
             releaseAbandonedMedia(abandonedParams, value);
+            flushDeferredResourceConsumed();
             return;
         }
         const auto pendingIt = m_pending.find(id);
@@ -1245,6 +1429,7 @@ void ExtensionProcess::fail(const std::string &code)
     if (running()) killProcessGroup();
     const auto ids = mapKeys(m_pending);
     for (const auto id : ids) finish(id, Async::Status::Failed, muzaiten::native::Json::object(), code);
+    failDeferredResourceConsumed(Async::Status::Failed, code);
     if (stopped) stopped(code, true);
 }
 
@@ -1294,5 +1479,6 @@ void ExtensionProcess::stop()
     clearIncoming();
     const auto ids = mapKeys(m_pending);
     for (const auto id : ids) finish(id, Async::Status::Canceled, muzaiten::native::Json::object(), "canceled");
+    failDeferredResourceConsumed(Async::Status::Canceled, "canceled");
     if (running()) killProcessGroup();
 }

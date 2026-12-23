@@ -2113,8 +2113,13 @@ void AppCore::pumpExtensionQueueBackfill()
 
     const auto statuses = m_extensions->extensions();
     std::unordered_map<std::string, ExtensionConnectionRef> readyConnections;
+    std::unordered_set<std::string> pausedForPlayback;
     for (const auto &ext : statuses) {
         if (ext.state != ExtensionStatus::State::Ready || !(std::ranges::find(ext.granted, ExtensionCatalogue::capability) != ext.granted.end())) {
+            continue;
+        }
+        if (m_extensions->hasForegroundMediaResolve(ext.id)) {
+            pausedForPlayback.insert(ext.id);
             continue;
         }
         for (const auto &conn : ext.connections) {
@@ -2123,6 +2128,13 @@ void AppCore::pumpExtensionQueueBackfill()
                 break;
             }
         }
+    }
+    for (const std::string &pausedExtId : pausedForPlayback) {
+        m_extensions->registerForegroundResolveIdleWake(
+            pausedExtId, static_cast<const void *>(&m_extensionBackfillOwner), m_alive.token(),
+            [this]() {
+                if (!m_shutdownStarted) pumpExtensionQueueBackfill();
+            });
     }
     if (readyConnections.empty()) return;
 

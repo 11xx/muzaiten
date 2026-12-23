@@ -2303,166 +2303,232 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
         m_activeResolveExtensionId = routedExtensionId;
         m_activeResolveConnectionId = routedConnectionId;
         const PlayerCoreGuard guard{this, m_alive.token()};
-        // Dispatch the new resolve before entering synchronous GStreamer teardown.
-        // A resolver may reply inline, in which case it owns that teardown.
-        const auto dispatching = std::make_shared<bool>(true);
-        const auto request = m_mediaResolver->resolve(track, purpose, m_qualityPolicy,
-            [guard, resolver, dispatching, stopPrevious, generation, timingAttempt, occurrenceId = track.queueOccurrenceId, track,
-             routedConnectionId, routedMediaPath, resolvedSourceKey, halfOpenProbe, start, purpose]
-            (Async::Result<PlayableSource> result) {
-                const bool inlineReply = std::exchange(*dispatching, false);
-                if (!guard || generation != guard->m_startGeneration
-                    || guard->currentOccurrenceId() != occurrenceId) {
-                    if (result.ok() && result.value->lease.valid() && resolver)
-                        resolver->releaseLease(result.value->lease);
-                    return;
+        struct ResolveAttempt final : std::enable_shared_from_this<ResolveAttempt> {
+            PlayerCoreGuard guard;
+            MediaResolver *resolver = nullptr;
+            std::function<void()> stopPrevious;
+            std::uint64_t generation = 0;
+            std::uint64_t timingAttempt = 0;
+            std::string occurrenceId;
+            Track track;
+            std::string routedConnectionId;
+            std::string routedMediaPath;
+            PlaybackSourceKey resolvedSourceKey;
+            bool halfOpenProbe = false;
+            ServiceStart start;
+            ResolvePurpose purpose = ResolvePurpose::Play;
+            bool previousStopped = false;
+
+            void stopPreviousOnce()
+            {
+                if (!previousStopped) {
+                    previousStopped = true;
+                    if (stopPrevious) stopPrevious();
                 }
-                if (inlineReply) {
-                    stopPrevious();
-                    if (generation != guard->m_startGeneration) {
-                        if (result.ok() && result.value->lease.valid()) resolver->releaseLease(result.value->lease);
-                        return;
-                    }
-                }
-                guard->m_resolveRequest = 0;
-                guard->m_activeResolveExtensionId.clear();
-                guard->m_activeResolveConnectionId.clear();
-                if (!result.ok() || !guard->sourceUsable(*result.value) || !resolver->sourceIsCurrent(*result.value)
-                    || !guard->sourceMatchesOccurrence(*result.value, guard->m_queue.at(guard->m_queueIndex))) {
-                    PlaybackTiming::mark(timingAttempt, "handle-accepted", false);
-                    if (result.ok() && result.value->lease.valid() && resolver)
-                        resolver->releaseLease(result.value->lease);
-                    const bool effectiveStartPaused = guard->m_pendingServiceStart
-                        ? guard->m_pendingServiceStart->startPaused
-                        : start.startPaused;
-                    const auto presentFailedIfNeeded = [&] {
-                        if (guard->currentOccurrenceId() == occurrenceId
-                            && guard->m_currentTrack.queueOccurrenceId != occurrenceId) {
-                            guard->presentTrack(guard->m_queue.at(guard->m_queueIndex));
+            }
+
+            bool stillCurrent() const
+            {
+                return guard && guard->m_mediaResolver == resolver
+                    && generation == guard->m_startGeneration
+                    && guard->currentOccurrenceId() == occurrenceId;
+            }
+
+            void run(bool isRetry)
+            {
+                // Dispatch the new resolve before entering synchronous GStreamer teardown.
+                // A resolver may reply inline, in which case it owns that teardown.
+                const auto dispatching = std::make_shared<bool>(true);
+                const auto request = resolver->resolve(track, purpose, guard->m_qualityPolicy,
+                    [self = shared_from_this(), dispatching, isRetry](Async::Result<PlayableSource> result) {
+                        const bool inlineReply = std::exchange(*dispatching, false);
+                        auto &playerGuard = self->guard;
+                        auto *mediaResolver = self->resolver;
+                        if (!playerGuard || self->generation != playerGuard->m_startGeneration
+                            || playerGuard->currentOccurrenceId() != self->occurrenceId) {
+                            if (result.ok() && result.value->lease.valid() && mediaResolver)
+                                mediaResolver->releaseLease(result.value->lease);
+                            return;
                         }
-                    };
-                    guard->m_pendingServiceStart.reset();
-                    const auto &selected = guard->m_queue.at(guard->m_queueIndex);
-                    ServiceStart retryStart = start;
-                    retryStart.startPaused = effectiveStartPaused;
-                    if (guard->blockServiceStart(selected, retryStart, purpose,
-                                                 false, guard->m_startUserInitiated,
-                                                 start.stagedStart ? RouteWait::Kind::StagedAutoNext
-                                                             : RouteWait::Kind::PlayCurrent))
-                        return;
-                    const std::string code = !result.ok() && !result.error.code.empty()
-                        ? result.error.code : std::string("resolve_failed");
-                    const std::string reason = !result.ok() ? result.error.reason : std::string{};
-                    const std::string message = !result.ok() && !result.error.message.empty()
-                        ? result.error.message
-                        : std::string("Extension media is unavailable or its stream handle has expired");
-                    if (!result.ok() && result.error.code == std::string("storage_unavailable")) {
-                        if (resolvedSourceKey.valid()) {
-                            guard->m_sourceBreaker.recordFailure(
-                                resolvedSourceKey, code, reason, message, result.error.retryAfterMs,
-                                guard->monotonicNowMs(), halfOpenProbe);
-                        }
-                        guard->m_failureStreakAnchorOccurrenceId.clear();
-                        guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
-                        guard->stop();
-                        if (effectiveStartPaused) presentFailedIfNeeded();
-                        guard->trackStartSkipped(track, result.error.message.empty()
-                            ? std::string("Extension report storage is unavailable") : result.error.message, {});
-                        return;
-                    }
-                    if (!result.ok() && (result.error.code == std::string("needs_sign_in")
-                                         || result.error.code == std::string("auth_expired")
-                                         || result.error.code == std::string("choose_account")
-                                         || result.error.code == std::string("extension_disabled"))) {
-                        if (resolvedSourceKey.valid()) {
-                            guard->m_sourceBreaker.recordFailure(
-                                resolvedSourceKey, code, reason, message, result.error.retryAfterMs,
-                                guard->monotonicNowMs(), halfOpenProbe);
-                        }
-                        guard->m_failureStreakAnchorOccurrenceId.clear();
-                        guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
-                        guard->stop();
-                        if (effectiveStartPaused) presentFailedIfNeeded();
-                        guard->m_playbackError = {track.queueOccurrenceId, code, message};
-                        guard->playbackStallChanged();
-                        guard->trackStartBlocked(message);
-                        return;
-                    }
-                    if (start.restoredPositionMs >= 0) {
-                        guard->m_failureStreakAnchorOccurrenceId.clear();
-                        guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
-                        guard->stop();
-                        presentFailedIfNeeded();
-                        guard->trackStartSkipped(track, result.error.message.empty()
-                            ? std::string("Could not restore the service track") : result.error.message, {});
-                        return;
-                    }
-                    if (result.status != Async::Status::Canceled && result.status != Async::Status::Superseded) {
-                        guard->m_sessionTracker->recordResolveFailed(track, code, guard->m_qualityPolicy.requested,
-                            routedConnectionId, 0, guard->m_startUserInitiated, ++guard->m_playbackSessionGeneration,
-                            routedMediaPath);
-                        if (resolvedSourceKey.valid()) {
-                            if (!halfOpenProbe && guard->m_failureStreakAnchorOccurrenceId.empty()) {
-                                guard->m_failureStreakAnchorOccurrenceId = track.queueOccurrenceId;
-                            }
-                            const auto outcome = guard->m_sourceBreaker.recordFailure(
-                                resolvedSourceKey, code, reason, message, result.error.retryAfterMs,
-                                guard->monotonicNowMs(), halfOpenProbe);
-                            if (halfOpenProbe) {
-                                guard->stopForTrippedSource(
-                                    resolvedSourceKey, track, code, reason, message, /*preserveExactTrack=*/true);
-                                if (effectiveStartPaused) presentFailedIfNeeded();
+                        if (inlineReply) {
+                            self->stopPreviousOnce();
+                            if (self->generation != playerGuard->m_startGeneration) {
+                                if (result.ok() && result.value->lease.valid()) mediaResolver->releaseLease(result.value->lease);
                                 return;
                             }
-                            if (outcome.trippedNow || outcome.open) {
-                                if (!effectiveStartPaused && guard->hasReachableHealthyTrackFrom(guard->m_queueIndex)) {
-                                    guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
-                                    guard->trackStartSkipped(track, message, code);
-                                    guard->m_pendingTrippedSourceKey = resolvedSourceKey;
-                                    guard->m_pendingTrippedTrack = track;
-                                    guard->skipCurrentTrack();
-                                    return;
+                        }
+                        playerGuard->m_resolveRequest = 0;
+                        const bool retryableBusy = !isRetry
+                            && !result.ok()
+                            && result.status != Async::Status::Canceled
+                            && result.status != Async::Status::Superseded
+                            && (result.error.code == std::string("extension_busy")
+                                || result.error.code == std::string("capacity_exhausted"))
+                            && (!result.error.retryAfterMs || *result.error.retryAfterMs <= 2000);
+                        if (retryableBusy && playerGuard->m_loop != nullptr) {
+                            const std::int64_t retryDelayMs = std::clamp<std::int64_t>(
+                                result.error.retryAfterMs.value_or(200), 150, 2000);
+                            playerGuard->m_loop->scheduleAfter(std::chrono::milliseconds(retryDelayMs), [self]() {
+                                if (!self->stillCurrent()) return;
+                                self->run(true);
+                            });
+                            return;
+                        }
+                        playerGuard->m_activeResolveExtensionId.clear();
+                        playerGuard->m_activeResolveConnectionId.clear();
+                        if (!result.ok() || !playerGuard->sourceUsable(*result.value) || !mediaResolver->sourceIsCurrent(*result.value)
+                            || !playerGuard->sourceMatchesOccurrence(*result.value, playerGuard->m_queue.at(playerGuard->m_queueIndex))) {
+                            PlaybackTiming::mark(self->timingAttempt, "handle-accepted", false);
+                            if (result.ok() && result.value->lease.valid() && mediaResolver)
+                                mediaResolver->releaseLease(result.value->lease);
+                            const bool effectiveStartPaused = playerGuard->m_pendingServiceStart
+                                ? playerGuard->m_pendingServiceStart->startPaused
+                                : self->start.startPaused;
+                            const auto presentFailedIfNeeded = [&] {
+                                if (playerGuard->currentOccurrenceId() == self->occurrenceId
+                                    && playerGuard->m_currentTrack.queueOccurrenceId != self->occurrenceId) {
+                                    playerGuard->presentTrack(playerGuard->m_queue.at(playerGuard->m_queueIndex));
                                 }
-                                guard->stopForTrippedSource(
-                                    resolvedSourceKey, track, code, reason, message,
-                                    /*preserveExactTrack=*/effectiveStartPaused);
+                            };
+                            playerGuard->m_pendingServiceStart.reset();
+                            const auto &selected = playerGuard->m_queue.at(playerGuard->m_queueIndex);
+                            ServiceStart retryStart = self->start;
+                            retryStart.startPaused = effectiveStartPaused;
+                            if (playerGuard->blockServiceStart(selected, retryStart, self->purpose,
+                                                               false, playerGuard->m_startUserInitiated,
+                                                               self->start.stagedStart ? RouteWait::Kind::StagedAutoNext
+                                                                           : RouteWait::Kind::PlayCurrent))
+                                return;
+                            const std::string code = !result.ok() && !result.error.code.empty()
+                                ? result.error.code : std::string("resolve_failed");
+                            const std::string reason = !result.ok() ? result.error.reason : std::string{};
+                            const std::string message = !result.ok() && !result.error.message.empty()
+                                ? result.error.message
+                                : std::string("Extension media is unavailable or its stream handle has expired");
+                            if (!result.ok() && result.error.code == std::string("storage_unavailable")) {
+                                if (self->resolvedSourceKey.valid()) {
+                                    playerGuard->m_sourceBreaker.recordFailure(
+                                        self->resolvedSourceKey, code, reason, message, result.error.retryAfterMs,
+                                        playerGuard->monotonicNowMs(), self->halfOpenProbe);
+                                }
+                                playerGuard->m_failureStreakAnchorOccurrenceId.clear();
+                                playerGuard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
+                                playerGuard->stop();
                                 if (effectiveStartPaused) presentFailedIfNeeded();
+                                playerGuard->trackStartSkipped(self->track, result.error.message.empty()
+                                    ? std::string("Extension report storage is unavailable") : result.error.message, {});
                                 return;
                             }
+                            if (!result.ok() && (result.error.code == std::string("needs_sign_in")
+                                                 || result.error.code == std::string("auth_expired")
+                                                 || result.error.code == std::string("choose_account")
+                                                 || result.error.code == std::string("extension_disabled"))) {
+                                if (self->resolvedSourceKey.valid()) {
+                                    playerGuard->m_sourceBreaker.recordFailure(
+                                        self->resolvedSourceKey, code, reason, message, result.error.retryAfterMs,
+                                        playerGuard->monotonicNowMs(), self->halfOpenProbe);
+                                }
+                                playerGuard->m_failureStreakAnchorOccurrenceId.clear();
+                                playerGuard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
+                                playerGuard->stop();
+                                if (effectiveStartPaused) presentFailedIfNeeded();
+                                playerGuard->m_playbackError = {self->track.queueOccurrenceId, code, message};
+                                playerGuard->playbackStallChanged();
+                                playerGuard->trackStartBlocked(message);
+                                return;
+                            }
+                            if (self->start.restoredPositionMs >= 0) {
+                                playerGuard->m_failureStreakAnchorOccurrenceId.clear();
+                                playerGuard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
+                                playerGuard->stop();
+                                presentFailedIfNeeded();
+                                playerGuard->trackStartSkipped(self->track, result.error.message.empty()
+                                    ? std::string("Could not restore the service track") : result.error.message, {});
+                                return;
+                            }
+                            if (result.status != Async::Status::Canceled && result.status != Async::Status::Superseded) {
+                                playerGuard->m_sessionTracker->recordResolveFailed(self->track, code, playerGuard->m_qualityPolicy.requested,
+                                    self->routedConnectionId, 0, playerGuard->m_startUserInitiated, ++playerGuard->m_playbackSessionGeneration,
+                                    self->routedMediaPath);
+                                if (self->resolvedSourceKey.valid()) {
+                                    if (!self->halfOpenProbe && playerGuard->m_failureStreakAnchorOccurrenceId.empty()) {
+                                        playerGuard->m_failureStreakAnchorOccurrenceId = self->track.queueOccurrenceId;
+                                    }
+                                    const auto outcome = playerGuard->m_sourceBreaker.recordFailure(
+                                        self->resolvedSourceKey, code, reason, message, result.error.retryAfterMs,
+                                        playerGuard->monotonicNowMs(), self->halfOpenProbe);
+                                    if (self->halfOpenProbe) {
+                                        playerGuard->stopForTrippedSource(
+                                            self->resolvedSourceKey, self->track, code, reason, message, /*preserveExactTrack=*/true);
+                                        if (effectiveStartPaused) presentFailedIfNeeded();
+                                        return;
+                                    }
+                                    if (outcome.trippedNow || outcome.open) {
+                                        if (!effectiveStartPaused && playerGuard->hasReachableHealthyTrackFrom(playerGuard->m_queueIndex)) {
+                                            playerGuard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
+                                            playerGuard->trackStartSkipped(self->track, message, code);
+                                            playerGuard->m_pendingTrippedSourceKey = self->resolvedSourceKey;
+                                            playerGuard->m_pendingTrippedTrack = self->track;
+                                            playerGuard->skipCurrentTrack();
+                                            return;
+                                        }
+                                        playerGuard->stopForTrippedSource(
+                                            self->resolvedSourceKey, self->track, code, reason, message,
+                                            /*preserveExactTrack=*/effectiveStartPaused);
+                                        if (effectiveStartPaused) presentFailedIfNeeded();
+                                        return;
+                                    }
+                                }
+                            }
+                            playerGuard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
+                            playerGuard->trackStartSkipped(self->track, message, result.error.code);
+                            if (effectiveStartPaused) {
+                                playerGuard->m_failureStreakAnchorOccurrenceId.clear();
+                                playerGuard->stop();
+                                presentFailedIfNeeded();
+                                return;
+                            }
+                            if (++playerGuard->m_resolutionFailures >= std::ssize(playerGuard->m_queue)) {
+                                playerGuard->m_failureStreakAnchorOccurrenceId.clear();
+                                playerGuard->stop();
+                                return;
+                            }
+                            playerGuard->skipCurrentTrack();
+                            return;
                         }
-                    }
-                    guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
-                    guard->trackStartSkipped(track, message, result.error.code);
-                    if (effectiveStartPaused) {
-                        guard->m_failureStreakAnchorOccurrenceId.clear();
-                        guard->stop();
-                        presentFailedIfNeeded();
-                        return;
-                    }
-                    if (++guard->m_resolutionFailures >= std::ssize(guard->m_queue)) {
-                        guard->m_failureStreakAnchorOccurrenceId.clear();
-                        guard->stop();
-                        return;
-                    }
-                    guard->skipCurrentTrack();
-                    return;
+                        result.value->timingAttempt = self->timingAttempt;
+                        ServiceStart effectiveStart = self->start;
+                        if (playerGuard->m_pendingServiceStart) {
+                            effectiveStart.startPaused = playerGuard->m_pendingServiceStart->startPaused;
+                            if (!effectiveStart.startPaused && effectiveStart.stagedStart) {
+                                effectiveStart.stagedStart = false;
+                                effectiveStart.notifyScrobbler = true;
+                            }
+                        }
+                        playerGuard->admitResolvedTrack(playerGuard->m_queue.at(playerGuard->m_queueIndex), std::move(*result.value),
+                                                        effectiveStart, self->generation);
+                    }, timingAttempt);
+                if (std::exchange(*dispatching, false) && generation == guard->m_startGeneration) {
+                    guard->m_resolveRequest = request;
+                    stopPreviousOnce();
                 }
-                result.value->timingAttempt = timingAttempt;
-                ServiceStart effectiveStart = start;
-                if (guard->m_pendingServiceStart) {
-                    effectiveStart.startPaused = guard->m_pendingServiceStart->startPaused;
-                    if (!effectiveStart.startPaused && effectiveStart.stagedStart) {
-                        effectiveStart.stagedStart = false;
-                        effectiveStart.notifyScrobbler = true;
-                    }
-                }
-                guard->admitResolvedTrack(guard->m_queue.at(guard->m_queueIndex), std::move(*result.value),
-                                          effectiveStart, generation);
-            }, timingAttempt);
-        if (std::exchange(*dispatching, false) && generation == m_startGeneration) {
-            m_resolveRequest = request;
-            stopPrevious();
-        }
+            }
+        };
+        auto attempt = std::make_shared<ResolveAttempt>();
+        attempt->guard = guard;
+        attempt->resolver = resolver;
+        attempt->stopPrevious = stopPrevious;
+        attempt->generation = generation;
+        attempt->timingAttempt = timingAttempt;
+        attempt->occurrenceId = track.queueOccurrenceId;
+        attempt->track = track;
+        attempt->routedConnectionId = routedConnectionId;
+        attempt->routedMediaPath = routedMediaPath;
+        attempt->resolvedSourceKey = resolvedSourceKey;
+        attempt->halfOpenProbe = halfOpenProbe;
+        attempt->start = start;
+        attempt->purpose = purpose;
+        attempt->run(false);
         return;
     }
     const std::string playbackPath = resolvePath(track);

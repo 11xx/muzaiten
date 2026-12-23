@@ -91,6 +91,14 @@ private:
         bool sent = false;
         Reply done;
         std::uint64_t timingAttempt = 0;
+        int priorityTier = 1;
+    };
+    struct DeferredRequest {
+        Async::RequestId caller = 0;
+        std::string method;
+        muzaiten::native::Json params = muzaiten::native::Json::object();
+        std::int64_t deadline = 0;
+        Reply done;
     };
     struct RunState;
     muzaiten::native::EventLoop *m_loop = nullptr;
@@ -113,6 +121,7 @@ private:
     void handleStdoutChunk(std::string chunk);
     void handleProcessExited();
     std::unordered_map<std::int64_t, Pending> m_pending;
+    std::deque<DeferredRequest> m_deferredResourceConsumed;
     std::unordered_set<std::int64_t> m_speculativeWire;
     std::unordered_map<std::int64_t, std::shared_ptr<Incoming>> m_incoming;
     std::unordered_set<std::int64_t> m_sensitiveIncoming;
@@ -141,5 +150,9 @@ private:
     void clearIncoming();
     void receiveRequest(const muzaiten::native::Json &message);
     void dispatch();
+    bool hasActiveForegroundPlayback() const;
+    std::size_t inFlightResourceConsumedCount() const;
+    void flushDeferredResourceConsumed();
+    void failDeferredResourceConsumed(Async::Status status, const std::string &code);
     void diagnostic(const std::string &code);
 };
