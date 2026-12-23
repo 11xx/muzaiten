@@ -385,6 +385,26 @@ std::vector<std::string> nonEmptyFilters(const std::vector<std::string> &filters
     return out;
 }
 
+bool parseStrictNonNegativeInt64(std::string_view text, std::int64_t &out) noexcept
+{
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    if (text.empty()) {
+        return false;
+    }
+    std::int64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size() || value < 0) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
 } // namespace
 
 struct Database::ExclusionFilterState {
@@ -439,7 +459,7 @@ Database::~Database()
     m_db.close();
 }
 
-bool Database::open(const std::string &path)
+bool Database::open(const std::string &path, bool ensureWalFrame)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::open");
     const std::filesystem::path dbFsPath(path);
@@ -450,12 +470,14 @@ bool Database::open(const std::string &path)
     }
 
     m_db.close();
+    m_walFrameWrittenOnOpen = false;
+    m_hasMissingPathIndexOnOpen = false;
     SqliteOpenOptions opts;
     opts.readOnly = false;
     opts.createIfMissing = true;
-    opts.walMode = true;
-    opts.foreignKeys = true;
-    opts.synchronousNormal = true;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
     auto opened = SqliteDb::open(dbFsPath, opts);
     if (!opened) {
@@ -465,18 +487,25 @@ bool Database::open(const std::string &path)
     m_db = std::move(*opened);
     registerExclusionSqlFunction();
 
-    // Keep temp B-trees/sorts in RAM, cap mmap and page cache to bounded
-    // interactive budgets per connection. All settings are per-connection and
-    // safe with WAL.
-    (void)m_db.exec("PRAGMA temp_store=MEMORY;");
-    (void)m_db.exec("PRAGMA mmap_size=67108864;");
-    (void)m_db.exec("PRAGMA cache_size=-" + std::to_string(kInteractiveCacheKiB) + ";");
+    // Configure connection pragmas in one round-trip, setting synchronous=NORMAL
+    // before switching a new database into WAL mode. Keep temp B-trees/sorts in
+    // RAM and cap mmap and page cache to bounded interactive budgets.
+    const std::string initPragmas =
+        "PRAGMA foreign_keys = ON;"
+        "PRAGMA synchronous = NORMAL;"
+        "PRAGMA journal_mode = WAL;"
+        "PRAGMA temp_store = MEMORY;"
+        "PRAGMA mmap_size = 67108864;"
+        "PRAGMA cache_size = -" + std::to_string(kInteractiveCacheKiB) + ";";
+    if (!execSql(m_db, initPragmas, &m_lastError)) {
+        return false;
+    }
 
     if (!migrate()) {
         return false;
     }
-    bool hasMissingPathIndex = false;
-    {
+    bool hasMissingPathIndex = m_hasMissingPathIndexOnOpen;
+    if (!hasMissingPathIndex) {
         auto idxStmt = SqlUtil::prepare(
             m_db,
             "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_tracks_missing_path';",
@@ -486,10 +515,21 @@ bool Database::open(const std::string &path)
         hasMissingPathIndex = SqlUtil::stepChecked(*idxStmt, &hadError, &m_lastError);
         if (hadError) return false;
     }
-    return (hasMissingPathIndex
-            || execSql(m_db, "CREATE INDEX IF NOT EXISTS idx_tracks_missing_path "
-                             "ON tracks(path) WHERE missing = 1;", &m_lastError))
-        && loadSettingsMirror(path);
+    if (!hasMissingPathIndex) {
+        if (!execSql(m_db, "CREATE INDEX IF NOT EXISTS idx_tracks_missing_path "
+                           "ON tracks(path) WHERE missing = 1;", &m_lastError)) {
+            return false;
+        }
+        m_walFrameWrittenOnOpen = true;
+    }
+    if (ensureWalFrame) {
+        // Opening a current library writes nothing, and the WAL is removed when
+        // the last connection closes: without a frame here, the session's first
+        // rating would pay the fresh WAL's syncs. Failing it only leaves them to
+        // that write.
+        (void)this->ensureWalFrame();
+    }
+    return loadSettingsMirror(path);
 }
 
 bool Database::openReadOnly(const std::string &path)
@@ -534,9 +574,11 @@ bool Database::openReadOnly(const std::string &path)
         m_lastError = "Library schema is not current; start muzaiten once to update it";
         return false;
     }
-    if (!execSql(m_db, "PRAGMA query_only=ON;", &m_lastError)) return false;
-    (void)m_db.exec("PRAGMA cache_size=-" + std::to_string(kReadOnlyCacheKiB) + ";");
-    (void)m_db.exec("PRAGMA mmap_size=0;");
+    const std::string roPragmas =
+        "PRAGMA query_only=ON;"
+        "PRAGMA cache_size=-" + std::to_string(kReadOnlyCacheKiB) + ";"
+        "PRAGMA mmap_size=0;";
+    if (!execSql(m_db, roPragmas, &m_lastError)) return false;
     return loadSettingsMirror(path);
 }
 
@@ -635,12 +677,66 @@ bool Database::rebuildTrackGenres(bool clearFirst, std::string *error)
 bool Database::migrate()
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::migrate");
-    if (!SqlUtil::validateSchemaVersion(m_db, "schema_migrations", {}, Schema::currentVersion, &m_lastError)) return false;
+    // Fast single-query check for already-current databases (schema v20 with
+    // song-identity metadata and missing-path index).
+    if (auto probe = m_db.prepare(
+            "SELECT (SELECT MAX(version) FROM schema_migrations WHERE version > 0),"
+            "       (SELECT COUNT(*) FROM schema_migrations WHERE version > 0),"
+            "       (SELECT key_version FROM track_song_identity_meta WHERE slot = 1),"
+            "       EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_tracks_missing_path');")) {
+        auto row = probe->step();
+        if (!row) {
+            m_lastError = row.error();
+            return false;
+        }
+        if (*row && !probe->columnIsNull(0)) {
+            std::int64_t version = 0;
+            if (!parseStrictNonNegativeInt64(probe->columnTextView(0), version)) {
+                m_lastError = "Invalid schema version metadata";
+                return false;
+            }
+            if (version > Schema::currentVersion) {
+                m_lastError = "Unsupported schema version " + std::to_string(version)
+                    + " (maximum supported: " + std::to_string(Schema::currentVersion) + ")";
+                return false;
+            }
+            if (version == Schema::currentVersion
+                && probe->columnInt(1) == Schema::currentVersion
+                && !probe->columnIsNull(2)
+                && probe->columnInt(2) == kTrackSongIdentityKeyVersion) {
+                m_hasMissingPathIndexOnOpen = probe->columnInt(3) != 0;
+                probe->reset();
+                return ensureSearchRevision();
+            }
+        }
+    }
+
+    bool hasMigrationsTable = false;
     bool latest = false;
     if (auto current = m_db.prepare("SELECT MAX(version), COUNT(*) FROM schema_migrations WHERE version > 0;")) {
-        if (auto row = current->step(); row && *row) {
-            latest = current->columnInt(0) == Schema::currentVersion
+        hasMigrationsTable = true;
+        auto row = current->step();
+        if (!row) {
+            m_lastError = row.error();
+            return false;
+        }
+        if (*row && !current->columnIsNull(0)) {
+            std::int64_t version = 0;
+            if (!parseStrictNonNegativeInt64(current->columnTextView(0), version)) {
+                m_lastError = "Invalid schema version metadata";
+                return false;
+            }
+            if (version > Schema::currentVersion) {
+                m_lastError = "Unsupported schema version " + std::to_string(version)
+                    + " (maximum supported: " + std::to_string(Schema::currentVersion) + ")";
+                return false;
+            }
+            latest = version == Schema::currentVersion
                 && current->columnInt(1) == Schema::currentVersion;
+        }
+    } else {
+        if (!SqlUtil::validateSchemaVersion(m_db, "schema_migrations", {}, Schema::currentVersion, &m_lastError)) {
+            return false;
         }
     }
     if (latest) {
@@ -649,6 +745,114 @@ bool Database::migrate()
                 kv->reset();
                 return ensureSearchRevision();
             }
+        }
+    }
+
+    // Fresh database fast path: when no user tables exist yet, create the
+    // final v20 schema in one batched DDL statement without walking incremental
+    // ALTER TABLE migrations or empty-table backfills.
+    if (!hasMigrationsTable) {
+        int existingTables = -1;
+        if (auto cnt = SqlUtil::prepare(
+                m_db,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';",
+                &m_lastError)) {
+            bool hadError = false;
+            if (SqlUtil::stepChecked(*cnt, &hadError, &m_lastError)) {
+                existingTables = cnt->columnInt(0);
+            }
+            if (hadError) return false;
+        } else {
+            return false;
+        }
+        if (existingTables == 0) {
+            SqlUtil::Savepoint migration(m_db, &m_lastError);
+            if (!migration.active()) return false;
+            static constexpr const char kFreshSchemaSql[] =
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);"
+                "CREATE TABLE scan_roots (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT, scan_enabled INTEGER NOT NULL DEFAULT 1, library_enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT, last_scanned_at TEXT, last_error TEXT);"
+                "CREATE TABLE artists (id INTEGER PRIMARY KEY, name TEXT NOT NULL, sort_name TEXT, musicbrainz_artist_id TEXT, UNIQUE(name, musicbrainz_artist_id));"
+                "CREATE TABLE albums (id INTEGER PRIMARY KEY, title TEXT NOT NULL, album_artist_id INTEGER, sort_title TEXT, date TEXT, original_date TEXT, musicbrainz_release_id TEXT, musicbrainz_release_group_id TEXT, artwork_cache_key TEXT, FOREIGN KEY(album_artist_id) REFERENCES artists(id));"
+                "CREATE TABLE tracks ("
+                "id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, parent_dir TEXT NOT NULL, filename TEXT NOT NULL, "
+                "title TEXT, artist_name TEXT, album_artist_name TEXT, album_title TEXT, album_id INTEGER, "
+                "track_number INTEGER, track_total INTEGER, disc_number INTEGER, disc_total INTEGER, duration_ms INTEGER, "
+                "rating_0_100 INTEGER, rating_source TEXT NOT NULL DEFAULT 'none', play_count INTEGER, date TEXT, original_date TEXT, "
+                "musicbrainz_recording_id TEXT, musicbrainz_track_id TEXT, musicbrainz_release_id TEXT, "
+                "file_size INTEGER NOT NULL, file_mtime INTEGER NOT NULL, scanned_at TEXT NOT NULL, scan_error TEXT, "
+                "missing INTEGER NOT NULL DEFAULT 0, missing_since TEXT, "
+                "sample_rate_hz INTEGER, bitrate_kbps INTEGER, channels INTEGER, codec TEXT, "
+                "metadata_scanned INTEGER NOT NULL DEFAULT 1, bit_depth INTEGER, "
+                "title_sort TEXT, artist_sort TEXT, album_artist_sort TEXT, album_sort TEXT, "
+                "FOREIGN KEY(album_id) REFERENCES albums(id));"
+                "CREATE TABLE artwork (id INTEGER PRIMARY KEY, album_id INTEGER, source_type TEXT NOT NULL, source_path TEXT, cache_path TEXT, width INTEGER, height INTEGER, content_hash TEXT, updated_at TEXT NOT NULL, FOREIGN KEY(album_id) REFERENCES albums(id));"
+                "CREATE TABLE user_track_ratings (track_path TEXT PRIMARY KEY, rating_0_100 INTEGER, updated_at TEXT NOT NULL);"
+                "CREATE TABLE user_album_ratings (album_artist_name TEXT NOT NULL, album_title TEXT NOT NULL, rating_0_100 INTEGER, updated_at TEXT NOT NULL, PRIMARY KEY(album_artist_name, album_title));"
+                "CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);"
+                "CREATE TABLE media_sources (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT NOT NULL, root_hint TEXT, config_path TEXT, enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+                "CREATE TABLE link_roots (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, source_prefix TEXT NOT NULL, target_prefix TEXT NOT NULL, priority INTEGER NOT NULL, readable INTEGER NOT NULL DEFAULT 1, writable INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+                "CREATE TABLE mpd_tracks (id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL, uri TEXT NOT NULL, title TEXT, artist_name TEXT, album_artist_name TEXT, album_title TEXT, track_number INTEGER, disc_number INTEGER, duration_ms INTEGER, date TEXT, musicbrainz_artist_id TEXT, musicbrainz_album_artist_id TEXT, musicbrainz_album_id TEXT, musicbrainz_recording_id TEXT, musicbrainz_release_track_id TEXT, last_seen_at TEXT NOT NULL, UNIQUE(source_id, uri));"
+                "CREATE TABLE playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, source_kind TEXT NOT NULL, source_id INTEGER, name TEXT NOT NULL, external_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+                "CREATE TABLE playlist_tracks (playlist_id INTEGER NOT NULL, position INTEGER NOT NULL, source_kind TEXT NOT NULL, source_uri TEXT NOT NULL, track_path TEXT, title_snapshot TEXT, artist_snapshot TEXT, album_snapshot TEXT, duration_ms INTEGER, PRIMARY KEY(playlist_id, position));"
+                "CREATE TABLE pending_track_rating_writes (track_path TEXT PRIMARY KEY, rating_0_100 INTEGER NOT NULL, status TEXT NOT NULL, last_error TEXT, updated_at TEXT NOT NULL);"
+                "CREATE TABLE track_metadata (track_id INTEGER PRIMARY KEY, format INTEGER NOT NULL DEFAULT 1, raw_size INTEGER NOT NULL, data BLOB NOT NULL, FOREIGN KEY(track_id) REFERENCES tracks(id) ON DELETE CASCADE);"
+                "CREATE TABLE track_genres (track_id INTEGER NOT NULL, genre TEXT NOT NULL, genre_folded TEXT NOT NULL, PRIMARY KEY(track_id, genre_folded), FOREIGN KEY(track_id) REFERENCES tracks(id) ON DELETE CASCADE);"
+                "CREATE TABLE user_track_flags (track_path TEXT PRIMARY KEY, never_radio INTEGER NOT NULL DEFAULT 0, no_learn INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);"
+                "CREATE TABLE genre_aliases (alias_folded TEXT PRIMARY KEY, canonical_folded TEXT NOT NULL, updated_at TEXT NOT NULL);"
+                "CREATE TABLE radio_ignored_genres (genre_folded TEXT PRIMARY KEY, updated_at TEXT NOT NULL);"
+                "CREATE TABLE radio_weight_profiles (name TEXT PRIMARY KEY, weights_json TEXT NOT NULL, updated_at TEXT NOT NULL);"
+                "CREATE TABLE content_group_pins (content_group_id INTEGER PRIMARY KEY, pinned_path TEXT NOT NULL, updated_at TEXT NOT NULL);"
+                "CREATE TABLE track_song_identity_keys (track_id INTEGER PRIMARY KEY, fallback_key TEXT NOT NULL, FOREIGN KEY(track_id) REFERENCES tracks(id) ON DELETE CASCADE);"
+                "CREATE TABLE track_song_identity_meta (slot INTEGER PRIMARY KEY CHECK(slot = 1), key_version INTEGER NOT NULL);"
+                "CREATE INDEX idx_artists_name ON artists(name);"
+                "CREATE INDEX idx_albums_album_artist ON albums(album_artist_id);"
+                "CREATE INDEX idx_tracks_album ON tracks(album_id);"
+                "CREATE INDEX idx_tracks_album_artist ON tracks(album_artist_name);"
+                "CREATE INDEX idx_tracks_rating ON tracks(rating_0_100);"
+                "CREATE INDEX idx_scan_roots_scan_enabled ON scan_roots(scan_enabled);"
+                "CREATE INDEX idx_scan_roots_library_enabled ON scan_roots(library_enabled);"
+                "CREATE INDEX idx_tracks_path ON tracks(path);"
+                "CREATE INDEX idx_tracks_parent_dir ON tracks(parent_dir);"
+                "CREATE INDEX idx_tracks_missing ON tracks(missing);"
+                "CREATE INDEX idx_tracks_missing_path ON tracks(path) WHERE missing = 1;"
+                "CREATE INDEX idx_tracks_metadata_scanned ON tracks(metadata_scanned);"
+                "CREATE INDEX idx_track_genres_folded ON track_genres(genre_folded);"
+                "CREATE INDEX idx_tracks_recording_mbid ON tracks(musicbrainz_recording_id);"
+                "CREATE INDEX idx_track_song_identity_fallback ON track_song_identity_keys(fallback_key);"
+                "INSERT INTO genre_aliases(alias_folded, canonical_folded, updated_at) VALUES"
+                "('clássica', 'classical', datetime('now')),"
+                "('classique', 'classical', datetime('now'));"
+                "INSERT INTO track_song_identity_meta(slot, key_version) VALUES(1, 1);"
+                "INSERT INTO schema_migrations(version, applied_at) VALUES"
+                "(1,datetime('now')),(2,datetime('now')),(3,datetime('now')),(4,datetime('now')),(5,datetime('now')),"
+                "(6,datetime('now')),(7,datetime('now')),(8,datetime('now')),(9,datetime('now')),(10,datetime('now')),"
+                "(11,datetime('now')),(12,datetime('now')),(13,datetime('now')),(14,datetime('now')),(15,datetime('now')),"
+                "(16,datetime('now')),(17,datetime('now')),(18,datetime('now')),(19,datetime('now')),(20,datetime('now'));";
+            if (!execSql(m_db, kFreshSchemaSql, &m_lastError)) {
+                return false;
+            }
+            for (const char *definition : MpdCatalogue::Sql::schema) {
+                if (!execSql(m_db, std::string_view(definition), &m_lastError)) return false;
+            }
+            if (!execSql(m_db, R"(
+                CREATE VIEW visible_mpd_tracks AS
+                SELECT s.id AS source_id, t.uri, t.title, t.artist_name, t.album_artist_name,
+                    t.album_title, t.track_number, t.disc_number, t.duration_ms, t.date
+                FROM published_mpd_catalogue t JOIN media_sources s ON s.kind='mpd' AND s.name=t.source
+                UNION ALL
+                SELECT t.source_id, t.uri, t.title, t.artist_name, t.album_artist_name,
+                    t.album_title, t.track_number, t.disc_number, t.duration_ms, t.date
+                FROM mpd_tracks t
+                WHERE t.source_id NOT IN (
+                    SELECT s.id FROM media_sources s JOIN mpd_catalogues c ON s.name=c.source WHERE s.kind='mpd')
+            )", &m_lastError)) {
+                return false;
+            }
+            if (!ensureSearchRevision()) return false;
+            if (!migration.commit()) return false;
+            m_walFrameWrittenOnOpen = true;
+            m_hasMissingPathIndexOnOpen = true;
+            return true;
         }
     }
     SqlUtil::Savepoint migration(m_db, &m_lastError);
@@ -1091,7 +1295,9 @@ bool Database::migrate()
             return false;
     }
 
-    return migration.commit();
+    if (!migration.commit()) return false;
+    m_walFrameWrittenOnOpen = true;
+    return true;
 }
 
 std::string Database::lastError() const
@@ -1150,6 +1356,19 @@ bool Database::writeWalFrame()
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::writeWalFrame");
     return SqlUtil::writeWalFrame(m_db, &m_lastError);
+}
+
+bool Database::ensureWalFrame()
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::ensureWalFrame");
+    if (m_walFrameWrittenOnOpen) {
+        return true;
+    }
+    if (!SqlUtil::writeWalFrame(m_db, &m_lastError)) {
+        return false;
+    }
+    m_walFrameWrittenOnOpen = true;
+    return true;
 }
 
 bool Database::disableAutoCheckpoint()

@@ -191,18 +191,52 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     for (const auto &issue : health.issues) {
         m_storageWarnings.push_back(std::format("{}: {} ({})", issue.store, issue.error, issue.path));
     }
+    // Open independent SQLite stores concurrently so WAL frame syncs coalesce
+    // into a shared filesystem barrier instead of serializing across stores.
+    const std::string statePathStd = m_stores.settings(false).path();
+    const std::string playlistPathStd = playlistDatabasePath();
+    const std::string historyPathStd = listenHistoryPath();
+
+    std::unique_ptr<PlaylistDatabase> openedPlaylistDb;
+    bool playlistOpenOk = true;
+    SettingsStore::PreparedOpen preparedState;
+    std::unique_ptr<ListenHistoryStore> openedHistory;
+
+    std::jthread playlistWorker;
+    std::jthread stateWorker;
+    std::jthread historyWorker;
+    if (!scanner) {
+        openedPlaylistDb = std::make_unique<PlaylistDatabase>("playlists-" + muzaiten::native::randomUuidV4());
+        playlistWorker = std::jthread([db = openedPlaylistDb.get(), &playlistPathStd, &playlistOpenOk]() {
+            playlistOpenOk = db->open(playlistPathStd);
+        });
+    } else {
+        openedPlaylistDb = std::make_unique<PlaylistDatabase>("playlists-" + muzaiten::native::randomUuidV4());
+    }
+    stateWorker = std::jthread([&statePathStd, &preparedState]() {
+        preparedState = SettingsStore::openStorage(statePathStd);
+    });
+    if (!selected) {
+        historyWorker = std::jthread([&historyPathStd, &openedHistory]() {
+            openedHistory = std::make_unique<ListenHistoryStore>(historyPathStd);
+        });
+    }
+    const auto joinStoreWorkers = [&]() {
+        if (playlistWorker.joinable()) playlistWorker.join();
+        if (stateWorker.joinable()) stateWorker.join();
+        if (historyWorker.joinable()) historyWorker.join();
+    };
+
     m_database = std::make_unique<Database>("main-" + muzaiten::native::randomUuidV4());
-    if (!m_database->open(databasePath())) {
+    if (!m_database->open(databasePath(), /*ensureWalFrame=*/true)) {
+        joinStoreWorkers();
         StartupStorage::fail("library", databasePath(), m_database->lastError());
     }
     StartupTiming::mark("library_open");
     if (m_selectedHistory) {
         m_database->setRejectContentGroupPinWrites(true);
     }
-    // Opening a current library writes nothing, and the WAL is removed when the
-    // last connection closes: without a frame here, the session's first rating
-    // would pay the fresh WAL's syncs. Failing it only leaves them to that write.
-    m_database->writeWalFrame();
+    m_walCheckpointer = std::make_unique<WalCheckpointer>();
     m_radioBatchSize = std::clamp(
         parseIntOr(m_database->setting("radio.batchSize", std::to_string(kDefaultRadioBatchSize)), kDefaultRadioBatchSize),
         1, 100);
@@ -211,22 +245,30 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
                                        std::to_string(kDefaultRadioRefillThreshold)), kDefaultRadioRefillThreshold),
         0, 100);
 
-    m_playlistDb = std::make_unique<PlaylistDatabase>("playlists-" + muzaiten::native::randomUuidV4());
-    if (!scanner && !m_playlistDb->open(playlistDatabasePath())) {
-        StartupStorage::fail("playlists", playlistDatabasePath(), m_playlistDb->lastError());
+    if (playlistWorker.joinable()) playlistWorker.join();
+    m_playlistDb = std::move(openedPlaylistDb);
+    if (!scanner && !playlistOpenOk) {
+        joinStoreWorkers();
+        StartupStorage::fail("playlists", playlistPathStd, m_playlistDb->lastError());
     }
 
-    const std::string statePathStd = m_stores.settings(false).path();
-    const std::string statePath = statePathStd;
-    m_state = std::make_unique<SettingsStore>(statePathStd);
-    if (!m_state->isOpen()) StartupStorage::fail("state", statePath, m_state->lastError());
+    if (stateWorker.joinable()) stateWorker.join();
+    m_state = std::make_unique<SettingsStore>(std::move(preparedState));
+    if (!m_state->isOpen()) {
+        joinStoreWorkers();
+        StartupStorage::fail("state", statePathStd, m_state->lastError());
+    }
     StartupTiming::mark("settings_open");
     {
         const std::string excludedKey = "scan.excludedDirectories";
         const std::string persistedExcluded = m_state->setting(excludedKey);
+        static const std::string kMissingSentinel(1, '\0');
+        const std::string currentExcluded = m_database->setting(excludedKey, kMissingSentinel);
         if (persistedExcluded.empty()) {
-            m_database->removeSetting(excludedKey);
-        } else {
+            if (currentExcluded != kMissingSentinel) {
+                m_database->removeSetting(excludedKey);
+            }
+        } else if (currentExcluded != persistedExcluded) {
             m_database->setSetting(excludedKey, persistedExcluded);
         }
     }
@@ -239,9 +281,11 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
                 notice(std::format("Library settings write failed: {}", error), 15000);
             });
     if (!selected) {
-        m_listenHistory = std::make_unique<ListenHistoryStore>(listenHistoryPath());
-        if (!m_listenHistory->isOpen())
-            StartupStorage::fail("history", listenHistoryPath(), m_listenHistory->lastError());
+        if (historyWorker.joinable()) historyWorker.join();
+        m_listenHistory = std::move(openedHistory);
+        if (!m_listenHistory || !m_listenHistory->isOpen())
+            StartupStorage::fail("history", historyPathStd,
+                                 m_listenHistory ? m_listenHistory->lastError() : std::string("History store unavailable"));
         m_historyWriter = new HistoryWriter(legacyHistoryFile(),
             m_deliveryPath.legacyBridge ? m_deliveryPath.file : StoreFile{});
         m_nativeConns.push_back(m_historyWriter->writeFailed.connectScoped(m_alive.token(),
@@ -253,7 +297,6 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     // thread; checkpointing their WALs here would stall the interactive write
     // that happens to cross the threshold. The scan writer's own library
     // connection keeps its automatic checkpoints.
-    m_walCheckpointer = std::make_unique<WalCheckpointer>();
     if (m_walCheckpointer->watch(m_stores.library(false))) m_database->disableAutoCheckpoint();
     if (m_walCheckpointer->watch(m_stores.settings(false))) m_state->disableAutoCheckpoint();
     if (m_listenHistory && m_walCheckpointer->watch(legacyHistoryFile())) m_listenHistory->disableAutoCheckpoint();

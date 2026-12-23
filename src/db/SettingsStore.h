@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 class SettingsMirror;
 
@@ -14,8 +15,19 @@ class SettingsMirror;
 // and commits schema changes atomically.
 class SettingsStore final {
 public:
+    struct PreparedOpen {
+        std::string path;
+        bool ready = false;
+        std::string lastError;
+        muzaiten::native::SqliteDb db;
+        std::unordered_map<std::string, std::string> values;
+    };
+
+    static PreparedOpen openStorage(const std::string &path);
+
     static constexpr int currentSchemaVersion = 1;
     explicit SettingsStore(const std::string &path);
+    explicit SettingsStore(PreparedOpen prepared);
     explicit SettingsStore(std::shared_ptr<SettingsMirror> mirror);
     std::shared_ptr<SettingsMirror> mirror() const { return m_mirror; }
     ~SettingsStore();

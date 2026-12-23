@@ -201,9 +201,10 @@ FeatureStore::FeatureStore(const std::string &path)
     }
     m_db = std::move(*opened);
 
-    (void)SqlUtil::exec(m_db, "PRAGMA query_only=ON;");
-    (void)SqlUtil::exec(m_db, "PRAGMA cache_size=-4096;");
-    (void)SqlUtil::exec(m_db, "PRAGMA mmap_size=0;");
+    (void)SqlUtil::exec(m_db,
+        "PRAGMA query_only=ON;"
+        "PRAGMA cache_size=-4096;"
+        "PRAGMA mmap_size=0;");
 
     auto versionQuery = SqlUtil::prepare(m_db, "SELECT value FROM meta WHERE key = 'schema_version';");
     if (!versionQuery || !SqlUtil::step(*versionQuery)) {
@@ -286,24 +287,35 @@ std::unique_ptr<FeatureStore> FeatureStore::openInspected(const std::string &pat
                 tables.insert(SqlUtil::columnString(*stmt, 0));
             }
         }
-        if (inspectError.empty()) {
-            (void)SqlUtil::validateSchemaVersion(store->m_db, "meta",
-                "schema_version", maximumSchemaVersion, &inspectError);
-            if (inspectError.empty() && !tables.empty()) {
+        if (inspectError.empty() && !tables.empty()) {
+            if (tables.contains("meta")) {
+                if (auto versionQuery = SqlUtil::prepare(store->m_db, "SELECT value FROM meta WHERE key = 'schema_version';", &inspectError)) {
+                    bool hadError = false;
+                    if (SqlUtil::stepChecked(*versionQuery, &hadError, &inspectError) && !versionQuery->columnIsNull(0)) {
+                        std::string_view sv = versionQuery->columnTextView(0);
+                        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+                            sv.remove_prefix(1);
+                        }
+                        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+                            sv.remove_suffix(1);
+                        }
+                        int version = -1;
+                        if (!parseIntStrict(sv, version) || version < 0) {
+                            inspectError = "Invalid schema version metadata";
+                        } else if (version > maximumSchemaVersion) {
+                            inspectError = "Unsupported schema version " + std::to_string(version)
+                                + " (maximum supported: " + std::to_string(maximumSchemaVersion) + ")";
+                        } else if (isSupportedSchemaVersion(version)) {
+                            store->m_schemaVersion = version;
+                        }
+                    }
+                }
+            }
+            if (inspectError.empty()) {
                 if (!tables.contains("files")) {
                     inspectError = "Unrecognized database schema";
                 } else {
                     (void)SqlUtil::exec(store->m_db, "SELECT path, status FROM files LIMIT 0;", &inspectError);
-                }
-            }
-            if (inspectError.empty() && !tables.empty()) {
-                if (auto versionQuery = SqlUtil::prepare(store->m_db, "SELECT value FROM meta WHERE key = 'schema_version';");
-                    versionQuery && SqlUtil::step(*versionQuery)) {
-                    int version = -1;
-                    if (parseIntStrict(SqlUtil::columnString(*versionQuery, 0), version)
-                        && isSupportedSchemaVersion(version)) {
-                        store->m_schemaVersion = version;
-                    }
                 }
             }
         }

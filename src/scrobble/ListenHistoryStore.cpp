@@ -706,9 +706,9 @@ ListenHistoryStore::ListenHistoryStore(const std::string &path, Access access)
     SqliteOpenOptions opts;
     opts.readOnly = false;
     opts.createIfMissing = true;
-    opts.walMode = true;
+    opts.walMode = false;
     opts.foreignKeys = false;
-    opts.synchronousNormal = true;
+    opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
     auto opened = SqliteDb::open(fsPath, opts);
     if (!opened) {
@@ -716,6 +716,11 @@ ListenHistoryStore::ListenHistoryStore(const std::string &path, Access access)
         return;
     }
     m_db = std::move(*opened);
+    if (!execChecked(m_db,
+            "PRAGMA synchronous = NORMAL;"
+            "PRAGMA journal_mode = WAL;", &m_lastError)) {
+        return;
+    }
 
     // Reserve the writer before inspecting schema: concurrent opens must wait,
     // not attempt to upgrade an obsolete WAL read snapshot.
@@ -724,9 +729,192 @@ ListenHistoryStore::ListenHistoryStore(const std::string &path, Access access)
         m_lastError = tx.error();
         return;
     }
-    if (auto valid = m_db.validateSchemaVersion("meta", "schemaVersion", currentSchemaVersion); !valid) {
-        m_lastError = valid.error();
-        return;
+
+    bool hasMetaTable = false;
+    if (auto metaStmt = m_db.prepare(
+            "SELECT key, value FROM meta WHERE key IN ('schemaVersion', 'deliveriesMigratedFromLegacyFlags');")) {
+        hasMetaTable = true;
+        bool hasVersion = false;
+        std::int64_t version = 0;
+        bool deliveriesMigrated = false;
+        for (;;) {
+            auto row = stepChecked(*metaStmt, &m_lastError);
+            if (!row) return;
+            if (!*row) break;
+            const std::string_view key = metaStmt->columnTextView(0);
+            if (key == "schemaVersion" && !metaStmt->columnIsNull(1)) {
+                std::string_view val = metaStmt->columnTextView(1);
+                while (!val.empty() && (val.front() == ' ' || val.front() == '\t' || val.front() == '\r' || val.front() == '\n')) {
+                    val.remove_prefix(1);
+                }
+                while (!val.empty() && (val.back() == ' ' || val.back() == '\t' || val.back() == '\r' || val.back() == '\n')) {
+                    val.remove_suffix(1);
+                }
+                if (!parseNonNegativeInt64(val, version)) {
+                    m_lastError = "Invalid schema version metadata";
+                    return;
+                }
+                if (version > currentSchemaVersion) {
+                    m_lastError = "Unsupported schema version " + std::to_string(version)
+                        + " (maximum supported: " + std::to_string(currentSchemaVersion) + ")";
+                    return;
+                }
+                hasVersion = true;
+            } else if (key == kDeliveryMigrationKey && !metaStmt->columnIsNull(1)) {
+                deliveriesMigrated = (metaStmt->columnTextView(1) == "1");
+            }
+        }
+        metaStmt->reset();
+        if (hasVersion && version == currentSchemaVersion && deliveriesMigrated
+            && m_db.exec("SELECT id FROM listens LIMIT 0;")) {
+            // Opening a current store writes nothing, and the WAL is removed
+            // when the last connection closes: without a frame here, the
+            // session's first write would pay the fresh WAL's syncs.
+            if (auto frame = m_db.writeWalFrame(); !frame) {
+                m_lastError = frame.error();
+                return;
+            }
+            if (auto committed = tx->commit(); committed) {
+                m_ready = true;
+            } else {
+                m_lastError = committed.error();
+            }
+            return;
+        }
+    } else {
+        if (auto valid = m_db.validateSchemaVersion("meta", "schemaVersion", currentSchemaVersion); !valid) {
+            m_lastError = valid.error();
+            return;
+        }
+    }
+
+    if (!hasMetaTable) {
+        int existingTables = -1;
+        if (auto cnt = prepareChecked(
+                m_db,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';",
+                &m_lastError)) {
+            auto row = stepChecked(*cnt, &m_lastError);
+            if (!row) return;
+            if (*row) existingTables = cnt->columnInt(0);
+        } else {
+            return;
+        }
+        if (existingTables == 0) {
+            static_assert(currentSchemaVersion == 9);
+            static constexpr const char kFreshHistorySql[] =
+                "CREATE TABLE listens ("
+                " id INTEGER PRIMARY KEY,"
+                " listened_at INTEGER NOT NULL,"
+                " title TEXT NOT NULL,"
+                " artist TEXT NOT NULL,"
+                " album TEXT,"
+                " path TEXT,"
+                " duration_ms INTEGER,"
+                " track_json TEXT NOT NULL,"
+                " owed_lastfm INTEGER NOT NULL DEFAULT 0,"
+                " sent_lastfm INTEGER NOT NULL DEFAULT 0,"
+                " owed_listenbrainz INTEGER NOT NULL DEFAULT 0,"
+                " sent_listenbrainz INTEGER NOT NULL DEFAULT 0,"
+                " UNIQUE(listened_at, artist, title));"
+                "CREATE TABLE listen_deliveries ("
+                " listen_id INTEGER NOT NULL,"
+                " destination_id TEXT NOT NULL,"
+                " sent INTEGER NOT NULL DEFAULT 0,"
+                " PRIMARY KEY(listen_id, destination_id)) WITHOUT ROWID;"
+                "CREATE INDEX idx_listen_deliveries_pending"
+                " ON listen_deliveries(destination_id, listen_id) WHERE sent = 0;"
+                "CREATE INDEX idx_listen_deliveries_listen ON listen_deliveries(listen_id);"
+                "CREATE TABLE play_events ("
+                " id INTEGER PRIMARY KEY,"
+                " started_at INTEGER NOT NULL,"
+                " ended_at INTEGER,"
+                " played_ms INTEGER NOT NULL,"
+                " duration_ms INTEGER,"
+                " completion REAL,"
+                " outcome TEXT NOT NULL,"
+                " user_initiated INTEGER NOT NULL DEFAULT 0,"
+                " source TEXT NOT NULL,"
+                " shuffle_mode TEXT,"
+                " track_path TEXT NOT NULL,"
+                " mb_recording_id TEXT,"
+                " previous_track_path TEXT,"
+                " session_id TEXT NOT NULL,"
+                " track_json TEXT NOT NULL);"
+                "CREATE INDEX idx_play_events_track ON play_events(track_path, started_at);"
+                "CREATE INDEX idx_play_events_session ON play_events(session_id);"
+                "CREATE TABLE rating_events ("
+                " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " occurred_at INTEGER NOT NULL,"
+                " track_path TEXT NOT NULL,"
+                " mb_recording_id TEXT,"
+                " old_user_rating INTEGER,"
+                " old_effective_rating INTEGER,"
+                " new_rating INTEGER,"
+                " source_surface TEXT NOT NULL,"
+                " playing_track_path TEXT,"
+                " playing_source TEXT,"
+                " radio_active INTEGER NOT NULL DEFAULT 0,"
+                " track_json TEXT);"
+                "CREATE TABLE queue_removals ("
+                " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " occurred_at INTEGER NOT NULL,"
+                " track_path TEXT NOT NULL,"
+                " mb_recording_id TEXT,"
+                " was_radio_pick INTEGER NOT NULL,"
+                " was_unheard INTEGER NOT NULL,"
+                " radio_active INTEGER NOT NULL);"
+                "CREATE TABLE radio_picks ("
+                " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " occurred_at INTEGER NOT NULL,"
+                " track_path TEXT NOT NULL,"
+                " mb_recording_id TEXT,"
+                " session_kind TEXT NOT NULL,"
+                " exploration INTEGER NOT NULL,"
+                " weights_json TEXT NOT NULL,"
+                " components_json TEXT NOT NULL,"
+                " score REAL NOT NULL);"
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                "CREATE TABLE imported_listens ("
+                " id INTEGER PRIMARY KEY,"
+                " source TEXT NOT NULL,"
+                " listened_at INTEGER NOT NULL,"
+                " title TEXT NOT NULL,"
+                " artist TEXT NOT NULL,"
+                " album TEXT,"
+                " mb_recording_id TEXT,"
+                " matched_track_path TEXT,"
+                " provider_account TEXT,"
+                " provider_row TEXT,"
+                " provider_evidence BLOB,"
+                " CHECK((provider_account IS NULL) = (provider_row IS NULL)),"
+                " UNIQUE(source, provider_account, provider_row));"
+                "CREATE INDEX idx_imported_listens_track ON imported_listens(matched_track_path, listened_at);"
+                "CREATE UNIQUE INDEX idx_imported_listens_unkeyed"
+                " ON imported_listens(source, listened_at, artist, title) WHERE provider_row IS NULL;"
+                "CREATE TABLE playcount_baselines ("
+                " source TEXT NOT NULL,"
+                " artist TEXT NOT NULL,"
+                " title TEXT NOT NULL,"
+                " mb_recording_id TEXT,"
+                " matched_track_path TEXT,"
+                " count INTEGER NOT NULL,"
+                " synced_at INTEGER NOT NULL,"
+                " PRIMARY KEY(source, artist, title));"
+                "INSERT INTO meta(key, value) VALUES"
+                "('schemaVersion', '9'),"
+                "('deliveriesMigratedFromLegacyFlags', '1');";
+            if (!execChecked(m_db, kFreshHistorySql, &m_lastError)) {
+                return;
+            }
+            // Committing the fresh schema writes WAL frames directly.
+            if (auto committed = tx->commit(); committed) {
+                m_ready = true;
+            } else {
+                m_lastError = committed.error();
+            }
+            return;
+        }
     }
     if (!execChecked(m_db,
         "CREATE TABLE IF NOT EXISTS listens ("

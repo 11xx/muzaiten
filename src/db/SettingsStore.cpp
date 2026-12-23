@@ -4,12 +4,39 @@
 #include "db/SqlUtil.h"
 #include "native/Fs.h"
 
+#include <charconv>
+#include <cstdint>
 #include <filesystem>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 
-SettingsStore::SettingsStore(const std::string &path)
+namespace {
+
+bool parseStrictNonNegativeInt64(std::string_view text, std::int64_t &out) noexcept
+{
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    if (text.empty()) return false;
+    std::int64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size() || value < 0) return false;
+    out = value;
+    return true;
+}
+
+} // namespace
+
+SettingsStore::PreparedOpen SettingsStore::openStorage(const std::string &path)
 {
     MUZAITEN_ASSERT_NOT_GUI("SettingsStore::open");
+    PreparedOpen result;
+    result.path = path;
+
     std::error_code ec;
     const std::filesystem::path parent = std::filesystem::absolute(std::filesystem::path(path), ec).parent_path();
     if (!parent.empty()) {
@@ -19,64 +46,102 @@ SettingsStore::SettingsStore(const std::string &path)
     muzaiten::native::SqliteOpenOptions opts;
     opts.readOnly = false;
     opts.createIfMissing = true;
-    opts.walMode = true;
+    opts.walMode = false;
     opts.foreignKeys = false;
-    opts.synchronousNormal = true;
+    opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
     auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(path), opts);
     if (!opened) {
-        m_lastError = opened.error();
-        return;
+        result.lastError = opened.error();
+        return result;
     }
-    m_db = std::move(*opened);
+    result.db = std::move(*opened);
 
-    if (!SqlUtil::validateSchemaVersion(m_db, "meta", "schemaVersion",
-                                        currentSchemaVersion, &m_lastError)) {
-        return;
-    }
-    SqlUtil::Savepoint migration(m_db, &m_lastError);
-    if (!migration.active()) return;
-
-    if (!SqlUtil::exec(m_db,
-            "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);",
-            &m_lastError)
-        || !SqlUtil::exec(m_db,
-            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-            &m_lastError)) {
-        return;
+    if (!SqlUtil::exec(result.db,
+            "PRAGMA synchronous = NORMAL;"
+            "PRAGMA journal_mode = WAL;",
+            &result.lastError)) {
+        return result;
     }
 
-    auto version = SqlUtil::prepare(
-        m_db,
-        "INSERT INTO meta(key, value) VALUES('schemaVersion', ?) ON CONFLICT(key) DO NOTHING;",
-        &m_lastError);
-    if (!version) return;
-    version->bind(1, std::to_string(currentSchemaVersion));
-    if (!SqlUtil::execStmt(*version, &m_lastError)) return;
-
-    if (!SqlUtil::exec(m_db, "SELECT key, value, updated_at FROM settings LIMIT 0;", &m_lastError)) {
-        return;
+    bool schemaCurrent = false;
+    if (auto verStmt = result.db.prepare("SELECT value FROM meta WHERE key = 'schemaVersion';")) {
+        auto row = verStmt->step();
+        if (!row) {
+            result.lastError = row.error();
+            return result;
+        }
+        if (*row && !verStmt->columnIsNull(0)) {
+            std::int64_t version = 0;
+            if (!parseStrictNonNegativeInt64(verStmt->columnTextView(0), version)) {
+                result.lastError = "Invalid schema version metadata";
+                return result;
+            }
+            if (version > currentSchemaVersion) {
+                result.lastError = "Unsupported schema version " + std::to_string(version)
+                    + " (maximum supported: " + std::to_string(currentSchemaVersion) + ")";
+                return result;
+            }
+            schemaCurrent = (version == currentSchemaVersion);
+        }
+    } else {
+        if (!SqlUtil::validateSchemaVersion(result.db, "meta", "schemaVersion",
+                                            currentSchemaVersion, &result.lastError)) {
+            return result;
+        }
     }
-    version.reset();
-    m_ready = migration.commit();
-    if (!m_ready) return;
 
-    std::unordered_map<std::string, std::string> values;
-    auto snapshot = SqlUtil::prepare(m_db, "SELECT key, value FROM settings;", &m_lastError);
-    if (!snapshot) {
-        m_ready = false;
-        return;
+    if (schemaCurrent) {
+        if (auto snapshot = result.db.prepare("SELECT key, value FROM settings;")) {
+            bool hadError = false;
+            while (SqlUtil::stepChecked(*snapshot, &hadError, &result.lastError)) {
+                result.values[SqlUtil::columnString(*snapshot, 0)] = SqlUtil::columnString(*snapshot, 1);
+            }
+            if (hadError) {
+                return result;
+            }
+            result.ready = true;
+            return result;
+        }
     }
+
+    SqlUtil::Savepoint migration(result.db, &result.lastError);
+    if (!migration.active()) return result;
+
+    static constexpr const char kCreateSql[] =
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO meta(key, value) VALUES('schemaVersion', '1') ON CONFLICT(key) DO NOTHING;";
+    static_assert(currentSchemaVersion == 1);
+    if (!SqlUtil::exec(result.db, kCreateSql, &result.lastError)
+        || !SqlUtil::exec(result.db, "SELECT key, value, updated_at FROM settings LIMIT 0;", &result.lastError)) {
+        return result;
+    }
+    if (!migration.commit()) return result;
+
+    auto snapshot = SqlUtil::prepare(result.db, "SELECT key, value FROM settings;", &result.lastError);
+    if (!snapshot) return result;
     bool hadError = false;
-    while (SqlUtil::stepChecked(*snapshot, &hadError, &m_lastError)) {
-        values[SqlUtil::columnString(*snapshot, 0)] = SqlUtil::columnString(*snapshot, 1);
+    while (SqlUtil::stepChecked(*snapshot, &hadError, &result.lastError)) {
+        result.values[SqlUtil::columnString(*snapshot, 0)] = SqlUtil::columnString(*snapshot, 1);
     }
-    if (hadError) {
-        m_ready = false;
-        return;
-    }
-    snapshot.reset();
-    m_mirror = SettingsMirror::acquire(path, SettingsMirror::Table::State, std::move(values));
+    if (hadError) return result;
+    result.ready = true;
+    return result;
+}
+
+SettingsStore::SettingsStore(PreparedOpen prepared)
+    : m_ready(prepared.ready)
+    , m_lastError(std::move(prepared.lastError))
+    , m_db(std::move(prepared.db))
+{
+    if (!m_ready) return;
+    m_mirror = SettingsMirror::acquire(prepared.path, SettingsMirror::Table::State, std::move(prepared.values));
+}
+
+SettingsStore::SettingsStore(const std::string &path)
+    : SettingsStore(openStorage(path))
+{
 }
 
 SettingsStore::~SettingsStore()

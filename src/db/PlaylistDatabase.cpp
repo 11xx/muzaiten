@@ -5,6 +5,7 @@
 #include "native/Json.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <string>
@@ -41,6 +42,22 @@ std::int64_t nowSecs()
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+bool parseStrictNonNegativeInt64(std::string_view text, std::int64_t &out) noexcept
+{
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    if (text.empty()) return false;
+    std::int64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size() || value < 0) return false;
+    out = value;
+    return true;
 }
 
 std::string sqliteFileUri(const std::string &path, std::string_view query)
@@ -129,9 +146,9 @@ bool PlaylistDatabase::open(const std::string &path)
     muzaiten::native::SqliteOpenOptions opts;
     opts.readOnly = false;
     opts.createIfMissing = true;
-    opts.walMode = true;
-    opts.foreignKeys = true;
-    opts.synchronousNormal = true;
+    opts.walMode = false;
+    opts.foreignKeys = false;
+    opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
     auto opened = muzaiten::native::SqliteDb::open(fsPath, opts);
     if (!opened) {
@@ -139,6 +156,13 @@ bool PlaylistDatabase::open(const std::string &path)
         return false;
     }
     m_db = std::move(*opened);
+    if (!SqlUtil::exec(m_db,
+            "PRAGMA foreign_keys = ON;"
+            "PRAGMA synchronous = NORMAL;"
+            "PRAGMA journal_mode = WAL;",
+            &m_lastError)) {
+        return false;
+    }
 
     return migrate();
 }
@@ -257,7 +281,99 @@ void PlaylistDatabase::releaseCacheMemory()
 bool PlaylistDatabase::migrate()
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::migrate");
-    if (!SqlUtil::validateSchemaVersion(m_db, "schema_migrations", {}, currentSchemaVersion, &m_lastError)) return false;
+    bool hasMigrationsTable = false;
+    if (auto current = m_db.prepare("SELECT MAX(version), COUNT(*) FROM schema_migrations WHERE version > 0;")) {
+        hasMigrationsTable = true;
+        auto row = current->step();
+        if (!row) {
+            m_lastError = row.error();
+            return false;
+        }
+        if (*row && !current->columnIsNull(0)) {
+            std::int64_t version = 0;
+            if (!parseStrictNonNegativeInt64(current->columnTextView(0), version)) {
+                m_lastError = "Invalid schema version metadata";
+                return false;
+            }
+            if (version > currentSchemaVersion) {
+                m_lastError = "Unsupported schema version " + std::to_string(version)
+                    + " (maximum supported: " + std::to_string(currentSchemaVersion) + ")";
+                return false;
+            }
+            if (version == currentSchemaVersion && current->columnInt(1) == currentSchemaVersion) {
+                current->reset();
+                if (m_db.exec("SELECT id, name, comment, created_at, updated_at FROM playlists LIMIT 0;")
+                    && m_db.exec("SELECT scan_missing FROM playlist_items LIMIT 0;")) {
+                    // Opening a current store writes nothing, and the WAL is removed
+                    // when the last connection closes: without a frame here, the
+                    // session's first playlist edit would pay the fresh WAL's syncs.
+                    return SqlUtil::writeWalFrame(m_db, &m_lastError);
+                }
+            }
+        }
+    } else {
+        if (!SqlUtil::validateSchemaVersion(m_db, "schema_migrations", {}, currentSchemaVersion, &m_lastError)) {
+            return false;
+        }
+    }
+
+    if (!hasMigrationsTable) {
+        int existingTables = -1;
+        if (auto cnt = SqlUtil::prepare(
+                m_db,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';",
+                &m_lastError)) {
+            bool hadError = false;
+            if (SqlUtil::stepChecked(*cnt, &hadError, &m_lastError)) {
+                existingTables = cnt->columnInt(0);
+            }
+            if (hadError) return false;
+        } else {
+            return false;
+        }
+        if (existingTables == 0) {
+            SqlUtil::Savepoint migration(m_db, &m_lastError);
+            if (!migration.active()) return false;
+            static constexpr const char kFreshPlaylistSql[] =
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);"
+                "CREATE TABLE playlists ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "name TEXT NOT NULL, "
+                "comment TEXT, "
+                "created_at INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL);"
+                "CREATE TABLE playlist_items ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "playlist_id INTEGER NOT NULL, "
+                "ordinal INTEGER NOT NULL, "
+                "track_path TEXT, "
+                "title_snapshot TEXT, "
+                "artist_snapshot TEXT, "
+                "album_snapshot TEXT, "
+                "duration_ms INTEGER NOT NULL DEFAULT 0, "
+                "added_at INTEGER NOT NULL, "
+                "modified_at INTEGER NOT NULL, "
+                "comment TEXT, "
+                "query TEXT, "
+                "status TEXT NOT NULL DEFAULT 'matched', "
+                "candidates TEXT, "
+                "external_id TEXT, "
+                "source_text TEXT, "
+                "scan_missing INTEGER NOT NULL DEFAULT 0, "
+                "FOREIGN KEY(playlist_id) REFERENCES playlists(id) ON DELETE CASCADE);"
+                "CREATE INDEX idx_playlist_items_playlist ON playlist_items(playlist_id, ordinal);"
+                "CREATE INDEX idx_playlist_items_path ON playlist_items(track_path);"
+                "CREATE INDEX idx_playlist_items_scan_missing ON playlist_items(track_path) WHERE status = 'missing' AND scan_missing = 1;"
+                "INSERT INTO schema_migrations(version, applied_at) VALUES"
+                "(1,datetime('now')),(2,datetime('now')),(3,datetime('now')),(4,datetime('now')),(5,datetime('now'));";
+            if (!SqlUtil::exec(m_db, kFreshPlaylistSql, &m_lastError)) {
+                return false;
+            }
+            // Committing the fresh schema writes WAL frames directly.
+            return migration.commit();
+        }
+    }
+
     SqlUtil::Savepoint migration(m_db, &m_lastError);
     if (!migration.active()) return false;
 

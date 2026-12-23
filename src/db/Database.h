@@ -111,7 +111,7 @@ public:
     Database(const Database &) = delete;
     Database &operator=(const Database &) = delete;
 
-    bool open(const std::string &path);
+    bool open(const std::string &path, bool ensureWalFrame = false);
     // Read-only connections use the current schema or a compatible projection
     // of the existing library. Only the writer migrates the on-disk schema.
     bool openReadOnly(const std::string &path);
@@ -145,6 +145,9 @@ public:
     // Appends one WAL frame (SqlUtil::writeWalFrame), so a fresh or restarted
     // WAL has its header synced here instead of in the next write.
     bool writeWalFrame();
+    // Ensures at least one WAL frame has been written on this open connection,
+    // skipping a redundant frame when open() already committed schema writes.
+    bool ensureWalFrame();
     // Turns off this connection's automatic checkpoints, for a connection whose
     // WAL a WalCheckpointer checkpoints from its own thread.
     bool disableAutoCheckpoint();
@@ -361,5 +364,7 @@ private:
     bool m_showGuessedPlaceholders = false;
     bool m_rejectContentGroupPinWrites = false;
     bool m_exclusionFuncRegistered = false;
+    bool m_walFrameWrittenOnOpen = false;
+    bool m_hasMissingPathIndexOnOpen = false;
     mutable std::unique_ptr<ExclusionFilterState> m_exclusionState;
 };
