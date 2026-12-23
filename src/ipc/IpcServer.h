@@ -36,7 +36,7 @@
 class IpcServer final {
 public:
     using Handler = std::function<muzaiten::native::Json(const std::string &command, const muzaiten::native::Json &args)>;
-    using Reply = std::function<void(const muzaiten::native::Json &payload)>;
+    using Reply = std::function<void(muzaiten::native::Json payload)>;
     using DisconnectHandler = std::function<void()>;
 
     struct ClientLimits {
@@ -161,14 +161,14 @@ public:
     // Non-blocking bounded event push to subscribed clients (or one target
     // client when `onlyClientId` is non-zero). Transitions stalled or backlogged
     // clients to rebase-required without blocking playback or healthy clients.
-    void publishEvent(std::string_view domain, std::uint64_t revision, const muzaiten::native::Json &eventPayload,
+    void publishEvent(std::string_view domain, std::uint64_t revision, muzaiten::native::Json eventPayload,
                       std::uint64_t onlyClientId = 0);
 
     // Non-blocking targeted single-client event push by connectionId
     // (`currentIpcClientId()`). Never broadcasts globally, does not require
     // `subscribe`, and does not perturb delta-revision ack/rebase tracking.
     // Returns false if the client is gone or would exceed `maxOutboundBytes`.
-    bool sendEventToClient(std::uint64_t clientId, const muzaiten::native::Json &eventPayload);
+    bool sendEventToClient(std::uint64_t clientId, muzaiten::native::Json eventPayload);
 
     // Un-reclaimable external pin accounting reported in diagnosticsJson().
     void registerExternalPin(ExternalPin pin);
@@ -193,6 +193,7 @@ public:
     muzaiten::native::Signal<std::uint64_t> clientOutboundDrained;
 
 private:
+    friend class IpcServerTest;
     class ClientConnection;
 
     struct ReplyOrder {
@@ -255,6 +256,8 @@ private:
     void evictSlowClient(ClientConnection *socket, std::string_view reason);
     void tryFlushRebaseNotice(ClientConnection *socket);
     int effectiveArtworkDeferredLimit() const;
+    bool testSetClientWatchFlags(std::uint64_t connId, bool readEnabled, bool writeEnabled);
+    bool testIsClientWatched(std::uint64_t connId) const;
 
     muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::native::AliveGuard m_alive;

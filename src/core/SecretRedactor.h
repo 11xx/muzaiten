@@ -2,11 +2,14 @@
 
 #include "native/Json.h"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace muzaiten {
 
@@ -55,9 +58,13 @@ public:
     int registeredCount() const;
 
     std::string redactString(std::string text) const;
+    bool redactStringInPlace(std::string &text) const;
     native::Json redactValue(const native::Json &value, int depth = 0) const;
     native::Json redactJson(const native::Json &object, int depth = 0) const;
     native::Json redactArray(const native::Json &array, int depth = 0) const;
+    void redactValueInPlace(native::Json &value, int depth = 0) const;
+    void redactJsonInPlace(native::Json &object, int depth = 0) const;
+    void redactArrayInPlace(native::Json &array, int depth = 0) const;
 
     static bool isSensitiveKey(std::string_view key);
 
@@ -70,14 +77,23 @@ private:
         int refCount = 1;
     };
 
+    struct TokenSnapshot {
+        std::vector<std::string> tokens;
+        ~TokenSnapshot();
+    };
+
     static void wipeString(std::string &text);
     static void wipeEntry(RegisteredSecret &entry);
+    void rebuildTokenSnapshotLocked();
+    bool mightRedactString(std::string_view text) const noexcept;
 
     mutable std::mutex m_mutex;
     std::uint64_t m_nextHandle = 0;
     std::uint64_t m_nextEntryId = 0;
     std::unordered_map<std::uint64_t, std::uint64_t> m_handleToEntry;
     std::unordered_map<std::uint64_t, RegisteredSecret> m_secrets;
+    std::atomic<bool> m_hasSecrets{false};
+    std::shared_ptr<const TokenSnapshot> m_sortedTokens;
 };
 
 } // namespace muzaiten

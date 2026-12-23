@@ -1113,7 +1113,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
     const auto postHost = [hostLoop, hostAlive](muzaiten::native::EventLoop::Task fn) {
         muzaiten::native::postGuarded(*hostLoop, hostAlive, std::move(fn));
     };
-    const auto construct = [receiver, hostLoop, hostAlive, runtimeLoop, runtimeAlive, state, factory, generation, pair = std::move(pair), postHost] {
+    const auto snapshotSubscriberCount = snapshotChanged.slotCountToken();
+    const auto construct = [receiver, hostLoop, hostAlive, runtimeLoop, runtimeAlive, state, factory, generation, pair = std::move(pair), postHost, snapshotSubscriberCount] {
         if (state->stopping || !runtimeAlive.alive()) return;
         try {
             state->waitingForCatalogue = bool(pair);
@@ -1143,13 +1144,18 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             state->publisher = std::make_unique<SnapshotPublisher>(core);
             auto *publisher = state->publisher.get();
             if (!hostAlive.alive()) return;
-            state->nativeConns.push_back(publisher->snapshotChanged.connectScoped(
-                runtimeAlive, [receiver, state, postHost](PlayerSnapshot snapshot) {
-                    state->latestSnapshotRevision.store(snapshot.revision, std::memory_order_release);
+            publisher->setHostSink(
+                [snapshotSubscriberCount] {
+                    return snapshotSubscriberCount->load(std::memory_order_acquire) > 0;
+                },
+                [state](Async::Revision rev) {
+                    state->latestSnapshotRevision.store(rev, std::memory_order_release);
+                },
+                [receiver, postHost](PlayerSnapshot snapshot) {
                     postHost([receiver, snapshot = std::move(snapshot)]() mutable {
-                        receiver->snapshotChanged(std::move(snapshot));
+                        receiver->snapshotChanged(snapshot);
                     });
-                }));
+                });
             state->nativeConns.push_back(core.player()->playInstanceChanged.connectScoped(
                 runtimeAlive,
                 [runtimeLoop, runtimeAlive, state](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const std::string &) {

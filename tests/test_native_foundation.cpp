@@ -1722,6 +1722,64 @@ void testSignal()
     }
     CHECK(!dangling.connected());
     dangling.disconnect();
+
+    // Zero extra copies on emit (unconnected and const-ref subscribers),
+    // inline-to-heap spill (>4 slots), and cross-lifetime slotCountToken.
+    struct CopyTracked {
+        int value = 0;
+        int *copies = nullptr;
+        CopyTracked(int v, int *c) : value(v), copies(c) {}
+        CopyTracked(const CopyTracked &other) : value(other.value), copies(other.copies)
+        {
+            if (copies != nullptr) ++(*copies);
+        }
+        CopyTracked(CopyTracked &&) noexcept = default;
+    };
+
+    int copyCount = 0;
+    CopyTracked payload{123, &copyCount};
+    Signal<CopyTracked> trackedSig;
+    CHECK(trackedSig.empty());
+    trackedSig(payload);
+    CHECK(copyCount == 0);
+
+    int observedSum = 0;
+    std::vector<ScopedConnection> conns;
+    for (int i = 0; i < 6; ++i) {
+        conns.push_back(trackedSig.connectScoped([&observedSum](const CopyTracked &item) {
+            observedSum += item.value;
+        }));
+    }
+    CHECK(!trackedSig.empty());
+    CHECK(trackedSig.slotCount() == 6);
+    trackedSig(payload);
+    CHECK(observedSum == 6 * 123);
+    CHECK(copyCount == 0);
+
+    // Dead guarded slots past inline capacity (>4) prune cleanly and keep count accurate.
+    {
+        AliveGuard deadGuard;
+        for (int i = 0; i < 5; ++i) {
+            trackedSig.connect(deadGuard.token(), [](const CopyTracked &) {});
+        }
+        CHECK(trackedSig.slotCount() == 11);
+    }
+    trackedSig(payload);
+    CHECK(trackedSig.slotCount() == 6);
+    CHECK(copyCount == 0);
+
+    std::shared_ptr<const std::atomic<size_t>> countToken;
+    {
+        Signal<int> observed;
+        countToken = observed.slotCountToken();
+        CHECK(countToken != nullptr);
+        CHECK(countToken->load() == 0);
+        auto c1 = observed.connectScoped([](int) {});
+        CHECK(countToken->load() == 1);
+        c1.disconnect();
+        CHECK(countToken->load() == 0);
+    }
+    CHECK(countToken->load() == 0);
 }
 
 void testEventLoopAdditionsAndNativeTimer()

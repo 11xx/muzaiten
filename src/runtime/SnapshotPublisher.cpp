@@ -15,7 +15,12 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core)
     auto *player = core.player();
     auto *backend = core.backend();
     const auto alive = m_alive.token();
-    const auto structureChanged = [this] { ++m_contentRevision; invalidatePlaylistDiff(); publish(); };
+    const auto structureChanged = [this] {
+        ++m_contentRevision;
+        invalidateQueueCache();
+        invalidatePlaylistDiff();
+        publish();
+    };
     const auto pub = [this] { publish(); };
     m_nativeConns.push_back(player->queueChanged.connectScoped(alive, structureChanged));
     m_nativeConns.push_back(player->playbackStallChanged.connectScoped(alive, pub));
@@ -25,7 +30,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core)
     m_nativeConns.push_back(player->queueReset.connectScoped(
         alive, [this, structureChanged] { ++m_queueResetSerial; structureChanged(); }));
     m_nativeConns.push_back(player->queueTracksChanged.connectScoped(
-        alive, [this](const std::vector<int> &) { ++m_contentRevision; publish(); }));
+        alive, [this](const std::vector<int> &) { ++m_contentRevision; invalidateQueueCache(); publish(); }));
     m_nativeConns.push_back(player->currentIndexChanged.connectScoped(alive, [this](int, bool userInitiated) {
         ++m_currentIndexSerial; m_userInitiated = userInitiated; invalidatePlaylistDiff(); publish();
     }));
@@ -33,7 +38,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core)
         ++m_currentTrackSerial; m_notifyScrobbler = notify; publish();
     }));
     m_nativeConns.push_back(player->currentTrackUpdated.connectScoped(alive, [this](const Track &) {
-        ++m_contentRevision; ++m_currentTrackUpdateSerial; publish();
+        ++m_contentRevision; invalidateQueueCache(); ++m_currentTrackUpdateSerial; publish();
     }));
     m_nativeConns.push_back(player->playbackCleared.connectScoped(
         alive, [this] { ++m_currentTrackSerial; invalidatePlaylistDiff(); publish(); }));
@@ -78,6 +83,15 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core)
     }
 }
 
+void SnapshotPublisher::setHostSink(std::function<bool()> hostHasListeners,
+                                    std::function<void(Async::Revision)> onRevisionPublished,
+                                    std::function<void(PlayerSnapshot)> onSnapshot)
+{
+    m_hostHasListeners = std::move(hostHasListeners);
+    m_onRevisionPublished = std::move(onRevisionPublished);
+    m_onHostSnapshot = std::move(onSnapshot);
+}
+
 Async::Revision SnapshotPublisher::queueRevision() const
 {
     return m_core.player()->queueRevision();
@@ -86,6 +100,26 @@ Async::Revision SnapshotPublisher::queueRevision() const
 void SnapshotPublisher::invalidatePlaylistDiff()
 {
     m_playlistDiffDirty = true;
+}
+
+void SnapshotPublisher::invalidateQueueCache()
+{
+    m_cachedQueueTracks.reset();
+}
+
+std::shared_ptr<const std::vector<Track>> SnapshotPublisher::cachedQueueTracks(
+    Async::Revision currentQueueRevision) const
+{
+    if (m_cachedQueueTracks
+        && m_cachedQueueRevision == currentQueueRevision
+        && m_cachedContentRevision == m_contentRevision) {
+        return m_cachedQueueTracks;
+    }
+    ++m_queueCopyCount;
+    m_cachedQueueTracks = std::make_shared<const std::vector<Track>>(m_core.player()->queue());
+    m_cachedQueueRevision = currentQueueRevision;
+    m_cachedContentRevision = m_contentRevision;
+    return m_cachedQueueTracks;
 }
 
 void SnapshotPublisher::refreshPlaylistDiffIfNeeded() const
@@ -127,14 +161,16 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     const auto *backend = m_core.backend();
     const auto *session = m_core.queueSession();
     refreshPlaylistDiffIfNeeded();
+    ++m_snapshotBuildCount;
+    const Async::Revision currentQueueRev = queueRevision();
     PlayerSnapshot result;
     result.revision = m_revision;
-    result.queue.revision = queueRevision();
+    result.queue.revision = currentQueueRev;
     result.queue.contentRevision = m_contentRevision;
     result.queue.playlistRevision = session->playlistRevision();
     result.queue.playlistDiffRevision = m_playlistDiff.revision;
     result.queue.resetSerial = m_queueResetSerial;
-    result.queue.tracks = player->queue();
+    result.queue.tracks = cachedQueueTracks(currentQueueRev);
     result.queue.currentIndex = player->queueIndex();
     result.queue.playNextInsertIndex = player->playNextInsertIndex();
     result.queue.currentOccurrenceId = player->currentOccurrenceId();
@@ -249,5 +285,19 @@ bool SnapshotPublisher::accepts(const std::vector<RowRef> &rows, Async::Revision
 void SnapshotPublisher::publish()
 {
     ++m_revision;
-    snapshotChanged(snapshot());
+    if (m_onRevisionPublished) {
+        m_onRevisionPublished(m_revision);
+    }
+    const bool needSignal = !snapshotChanged.empty();
+    const bool needHost = m_onHostSnapshot && (!m_hostHasListeners || m_hostHasListeners());
+    if (!needSignal && !needHost) {
+        return;
+    }
+    PlayerSnapshot snap = snapshot();
+    if (needSignal) {
+        snapshotChanged(snap);
+    }
+    if (needHost) {
+        m_onHostSnapshot(std::move(snap));
+    }
 }

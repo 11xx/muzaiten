@@ -58,7 +58,7 @@ Async::RequestId BackendClient::sharedEndpoints(const std::string &sink, muzaite
 }
 
 BackendClient *PlayerClient::backend() const { return m_client.backend(); }
-const std::vector<Track> &PlayerClient::queue() const { return m_client.snapshot().queue.tracks; }
+const std::vector<Track> &PlayerClient::queue() const { return m_client.snapshot().queue.trackList(); }
 int PlayerClient::queueIndex() const { return m_client.snapshot().queue.currentIndex; }
 int PlayerClient::playNextInsertIndex() const { return m_client.snapshot().queue.playNextInsertIndex; }
 std::string PlayerClient::currentOccurrenceId() const { return m_client.snapshot().queue.currentOccurrenceId; }
@@ -82,9 +82,10 @@ std::optional<PlayerCore::DsdTakeoverRequest> PlayerClient::pendingDsdTakeoverRe
 RowRef PlayerClient::rowRef(int row) const
 {
     const auto &queue = m_client.snapshot().queue;
-    if (row < 0 || static_cast<std::size_t>(row) >= queue.tracks.size())
+    const auto &tracks = queue.trackList();
+    if (row < 0 || static_cast<std::size_t>(row) >= tracks.size())
         return {queue.revision, row, {}, {}, m_client.environment().storeGeneration};
-    const auto &track = queue.tracks.at(static_cast<std::size_t>(row));
+    const auto &track = tracks.at(static_cast<std::size_t>(row));
     return {queue.revision, row, track.path, track.queueOccurrenceId, m_client.environment().storeGeneration};
 }
 void PlayerClient::playAt(int row, bool notify, bool paused, bool jump, bool user)
@@ -165,16 +166,17 @@ void PlayerClient::moveRows(const std::vector<int> &rows, int destination)
         movedSet.insert(row);
     }
     command.destination = destination;
+    const auto &tracks = queue.trackList();
     if (destination == 0) {
         command.moveTargetKind = CoreCommand::MoveTargetKind::BeforeStart;
-    } else if (destination > 0 && static_cast<std::size_t>(destination) <= queue.tracks.size()) {
+    } else if (destination > 0 && static_cast<std::size_t>(destination) <= tracks.size()) {
         int anchorIdx = destination - 1;
         while (anchorIdx >= 0 && movedSet.contains(anchorIdx)) {
             --anchorIdx;
         }
-        if (anchorIdx >= 0 && !queue.tracks.at(static_cast<std::size_t>(anchorIdx)).queueOccurrenceId.empty()) {
+        if (anchorIdx >= 0 && !tracks.at(static_cast<std::size_t>(anchorIdx)).queueOccurrenceId.empty()) {
             command.moveTargetKind = CoreCommand::MoveTargetKind::AfterOccurrence;
-            command.afterOccurrenceId = queue.tracks.at(static_cast<std::size_t>(anchorIdx)).queueOccurrenceId;
+            command.afterOccurrenceId = tracks.at(static_cast<std::size_t>(anchorIdx)).queueOccurrenceId;
         } else if (anchorIdx < 0) {
             command.moveTargetKind = CoreCommand::MoveTargetKind::BeforeStart;
         }
@@ -342,8 +344,8 @@ CoreClient::CoreClient(RuntimeHost &host, std::string actorId)
         m_ready = false;
         m_queueSnapshotsRequestPending = false;
     }));
-    m_hostConns.push_back(host.snapshotChanged.connectScoped(alive, [this](PlayerSnapshot snapshot) {
-        acceptSnapshot(std::move(snapshot));
+    m_hostConns.push_back(host.snapshotChanged.connectScoped(alive, [this](const PlayerSnapshot &snapshot) {
+        acceptSnapshot(snapshot);
     }));
     forward(host.commandFinished, &CoreClient::commandFinished);
     forward(host.commandMilestone, &CoreClient::commandMilestone);
@@ -1067,8 +1069,9 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
     if (old.queue.resetSerial != current.queue.resetSerial) m_player->queueReset();
     else if (old.queue.revision != current.queue.revision) m_player->queueChanged();
     else if (old.queue.contentRevision != current.queue.contentRevision) {
-        std::vector<int> rows; rows.reserve(current.queue.tracks.size());
-        for (std::size_t i = 0; i < current.queue.tracks.size(); ++i) rows.push_back(static_cast<int>(i));
+        const auto &tracks = current.queue.trackList();
+        std::vector<int> rows; rows.reserve(tracks.size());
+        for (std::size_t i = 0; i < tracks.size(); ++i) rows.push_back(static_cast<int>(i));
         m_player->queueTracksChanged(rows);
     }
     if (old.currentIndexSerial != current.currentIndexSerial)

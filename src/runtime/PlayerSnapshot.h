@@ -8,6 +8,7 @@
 #include "player/PlayerCore.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -34,7 +35,12 @@ struct QueueSnapshot {
     Async::Revision playlistRevision = 0;
     Async::Revision playlistDiffRevision = 0;
     std::uint64_t resetSerial = 0;
-    std::vector<Track> tracks;
+    std::shared_ptr<const std::vector<Track>> tracks;
+    const std::vector<Track> &trackList() const noexcept
+    {
+        static const std::vector<Track> kEmpty;
+        return tracks ? *tracks : kEmpty;
+    }
     int currentIndex = -1;
     int playNextInsertIndex = -1;
     std::string currentOccurrenceId;

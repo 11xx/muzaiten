@@ -49,16 +49,20 @@ public:
 
     void updateWatch() noexcept
     {
-        if (!fdWatched || fd < 0 || loop == nullptr) {
+        if (fd < 0 || loop == nullptr) {
             return;
         }
-        const std::uint32_t events = (readEnabled ? static_cast<std::uint32_t>(EPOLLIN) : 0u)
-            | (writeEnabled ? static_cast<std::uint32_t>(EPOLLOUT) : 0u);
+        const std::uint32_t events = (connected && readEnabled ? static_cast<std::uint32_t>(EPOLLIN) : 0u)
+            | (connected && writeEnabled ? static_cast<std::uint32_t>(EPOLLOUT) : 0u);
         if (events == 0u) {
-            loop->removeFd(fd);
-            fdWatched = false;
-        } else {
+            if (fdWatched) {
+                loop->removeFd(fd);
+                fdWatched = false;
+            }
+        } else if (fdWatched) {
             loop->updateFd(fd, events);
+        } else if (onEvents) {
+            fdWatched = loop->addFd(fd, events, onEvents);
         }
     }
 
@@ -176,6 +180,7 @@ public:
         alive.invalidate();
         connected = false;
         disableNotifiers();
+        onEvents = {};
         if (fd >= 0) {
             ::close(fd);
             fd = -1;
@@ -186,6 +191,7 @@ public:
 
     int fd = -1;
     muzaiten::native::EventLoop *loop = nullptr;
+    std::function<void(std::uint32_t)> onEvents;
     muzaiten::native::AliveGuard alive;
     bool fdWatched = false;
     bool readEnabled = true;
@@ -523,7 +529,7 @@ std::string IpcServer::encodeReply(Json payload, bool hasRequestId, const Json &
         }
     }
     if (m_redactor != nullptr) {
-        payload = m_redactor->redactJson(payload);
+        m_redactor->redactJsonInPlace(payload);
     }
     if (!verifiedLastFmAuthUrl.empty()) {
         payload["url"] = verifiedLastFmAuthUrl;
@@ -551,7 +557,7 @@ std::string IpcServer::encodeEvent(Json payload) const
         payload = Json::object();
     }
     if (m_redactor != nullptr) {
-        payload = m_redactor->redactJson(payload);
+        m_redactor->redactJsonInPlace(payload);
     }
     std::string out = muzaiten::native::dumpJson(payload);
     out.push_back('\n');
@@ -564,6 +570,23 @@ int IpcServer::effectiveArtworkDeferredLimit() const
         return std::min(m_limits.maxPendingArtworkDeferredReplies, m_limits.maxPendingDeferredReplies);
     }
     return std::min(48, std::max(1, (m_limits.maxPendingDeferredReplies * 3) / 8));
+}
+
+bool IpcServer::testSetClientWatchFlags(std::uint64_t connId, bool readEnabled, bool writeEnabled)
+{
+    const auto it = m_byConnId.find(connId);
+    if (it == m_byConnId.end() || it->second == nullptr) {
+        return false;
+    }
+    it->second->setReadEnabled(readEnabled);
+    it->second->setWriteEnabled(writeEnabled);
+    return true;
+}
+
+bool IpcServer::testIsClientWatched(std::uint64_t connId) const
+{
+    const auto it = m_byConnId.find(connId);
+    return it != m_byConnId.end() && it->second != nullptr && it->second->fdWatched;
 }
 
 IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
@@ -602,11 +625,11 @@ IpcServer::Reply IpcServer::deferReply(DeferCategory category, DisconnectHandler
     const std::uint64_t fifoSeq = m_handlerCall->fifoSeq;
     return [server = this, serverAlive = m_alive.token(),
             socket = m_handlerCall->socket, socketAlive = m_handlerCall->socket->alive.token(),
-            request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](const Json &payload) {
+            request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](Json payload) {
         if (!serverAlive || !socketAlive) {
             return;
         }
-        const std::string encoded = server->encodeReply(payload, isMultiplexed, requestId);
+        const std::string encoded = server->encodeReply(std::move(payload), isMultiplexed, requestId);
         if (isMultiplexed) {
             server->answerMultiplexed(socket, request, encoded);
         } else {
@@ -640,11 +663,11 @@ IpcServer::Reply IpcServer::deferAuthUrlReply(DisconnectHandler onDisconnect)
     const std::uint64_t fifoSeq = m_handlerCall->fifoSeq;
     return [server = this, serverAlive = m_alive.token(),
             socket = m_handlerCall->socket, socketAlive = m_handlerCall->socket->alive.token(),
-            request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](const Json &payload) {
+            request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](Json payload) {
         if (!serverAlive || !socketAlive) {
             return;
         }
-        const std::string encoded = server->encodeReply(payload, isMultiplexed, requestId, /*preserveLastFmAuthUrl=*/true);
+        const std::string encoded = server->encodeReply(std::move(payload), isMultiplexed, requestId, /*preserveLastFmAuthUrl=*/true);
         if (isMultiplexed) {
             server->answerMultiplexed(socket, request, encoded);
         } else {
@@ -824,22 +847,12 @@ bool IpcServer::isCurrentClientSubscribed(std::string_view domain) const
     return it->second.subscribedDomains.contains(muzaiten::native::toLowerAscii(domain));
 }
 
-void IpcServer::publishEvent(std::string_view domain, std::uint64_t revision, const Json &eventPayload,
+void IpcServer::publishEvent(std::string_view domain, std::uint64_t revision, Json eventPayload,
                              std::uint64_t onlyClientId)
 {
     if (m_clients.empty()) {
         return;
     }
-    const std::string normalizedDomain = muzaiten::native::toLowerAscii(muzaiten::native::trim(domain));
-    Json envelope = eventPayload.is_object() ? eventPayload : Json::object();
-    if (!envelope.contains("domain")) {
-        envelope["domain"] = normalizedDomain;
-    }
-    if (revision != 0 && !envelope.contains("revision")) {
-        envelope["revision"] = static_cast<std::int64_t>(revision);
-    }
-    const std::string frame = encodeEvent(std::move(envelope));
-
     ClientConnection *targetSocket = nullptr;
     if (onlyClientId != 0) {
         const auto byIt = m_byConnId.find(onlyClientId);
@@ -849,28 +862,66 @@ void IpcServer::publishEvent(std::string_view domain, std::uint64_t revision, co
         targetSocket = byIt->second;
     }
 
+    const std::string normalizedDomain = muzaiten::native::toLowerAscii(muzaiten::native::trim(domain));
+
     std::vector<ClientConnection *> sockets;
-    sockets.reserve(m_clients.size());
-    for (const auto &[sock, _] : m_clients) {
-        sockets.push_back(sock);
-    }
-    for (ClientConnection *socket : sockets) {
-        if (targetSocket != nullptr && socket != targetSocket) {
-            continue;
+    sockets.reserve(targetSocket != nullptr ? 1 : m_clients.size());
+    bool anyNeedsFrame = false;
+    if (targetSocket != nullptr) {
+        if (const auto clientIt = m_clients.find(targetSocket); clientIt != m_clients.end()) {
+            const ClientSession &client = clientIt->second;
+            if (client.subscribed
+                && (client.subscribedDomains.empty() || client.subscribedDomains.contains(normalizedDomain))
+                && targetSocket->isConnected()) {
+                sockets.push_back(targetSocket);
+                if (!client.rebaseRequired) {
+                    anyNeedsFrame = true;
+                }
+            }
         }
+    } else {
+        for (const auto &[sock, client] : m_clients) {
+            if (!client.subscribed) {
+                continue;
+            }
+            if (!client.subscribedDomains.empty() && !client.subscribedDomains.contains(normalizedDomain)) {
+                continue;
+            }
+            if (!sock->isConnected()) {
+                continue;
+            }
+            sockets.push_back(sock);
+            if (!client.rebaseRequired) {
+                anyNeedsFrame = true;
+            }
+        }
+    }
+    if (sockets.empty()) {
+        return;
+    }
+
+    std::string frame;
+    if (anyNeedsFrame) {
+        if (!eventPayload.is_object()) {
+            eventPayload = Json::object();
+        }
+        if (!eventPayload.contains("domain")) {
+            eventPayload["domain"] = normalizedDomain;
+        }
+        if (revision != 0 && !eventPayload.contains("revision")) {
+            eventPayload["revision"] = static_cast<std::int64_t>(revision);
+        }
+        frame = encodeEvent(std::move(eventPayload));
+    }
+
+    for (ClientConnection *socket : sockets) {
         auto clientIt = m_clients.find(socket);
         auto orderIt = m_replyOrder.find(socket);
         if (clientIt == m_clients.end() || orderIt == m_replyOrder.end()) {
             continue;
         }
         ClientSession &client = clientIt->second;
-        if (!client.subscribed) {
-            continue;
-        }
-        if (!client.subscribedDomains.empty() && !client.subscribedDomains.contains(normalizedDomain)) {
-            continue;
-        }
-        if (!socket->isConnected()) {
+        if (!client.subscribed || !socket->isConnected()) {
             continue;
         }
         if (client.rebaseRequired) {
@@ -904,7 +955,7 @@ void IpcServer::publishEvent(std::string_view domain, std::uint64_t revision, co
     }
 }
 
-bool IpcServer::sendEventToClient(std::uint64_t clientId, const Json &eventPayload)
+bool IpcServer::sendEventToClient(std::uint64_t clientId, Json eventPayload)
 {
     if (clientId == 0 || m_clients.empty()) {
         return false;
@@ -919,7 +970,7 @@ bool IpcServer::sendEventToClient(std::uint64_t clientId, const Json &eventPaylo
     if (clientIt == m_clients.end() || orderIt == m_replyOrder.end()) {
         return false;
     }
-    const std::string frame = encodeEvent(eventPayload);
+    const std::string frame = encodeEvent(std::move(eventPayload));
     const std::size_t currentQueued = targetSocket->bytesToWrite() + orderIt->second.readyBytes;
     if (currentQueued + frame.size() > m_limits.maxOutboundBytes) {
         return false;
@@ -1060,7 +1111,10 @@ Json IpcServer::diagnosticsJson(std::uint64_t currentRuntimeRevision) const
         out["last_evicted_client_id"] = m_stats.lastEvictedClientId;
         out["last_eviction_reason"] = m_stats.lastEvictionReason;
     }
-    return m_redactor != nullptr ? m_redactor->redactJson(out) : out;
+    if (m_redactor != nullptr) {
+        m_redactor->redactJsonInPlace(out);
+    }
+    return out;
 }
 
 void IpcServer::evictSlowClient(ClientConnection *socket, std::string_view reason)
@@ -1306,8 +1360,7 @@ void IpcServer::onNewConnection()
         m_byConnId.emplace(session.connectionId, socket);
         m_clients.emplace(socket, std::move(session));
 
-        socket->fdWatched = m_loop->addFd(
-            clientFd, EPOLLIN,
+        socket->onEvents =
             [this, serverAlive = m_alive.token(), socket, socketAlive = socket->alive.token()](std::uint32_t events) {
                 if (!serverAlive || !socketAlive) {
                     return;
@@ -1318,7 +1371,8 @@ void IpcServer::onNewConnection()
                 if (serverAlive && socketAlive && (events & EPOLLOUT) != 0 && socket->writeEnabled) {
                     onWriteReady(socket);
                 }
-            });
+            };
+        socket->fdWatched = m_loop->addFd(clientFd, EPOLLIN, socket->onEvents);
     }
 }
 
@@ -1559,8 +1613,9 @@ std::string IpcServer::replyFor(ClientConnection *socket, std::string_view line)
         return encodeCurrent(errorPayload("server not ready"));
     }
 
+    static const Json kEmptyObject = Json::object();
     const Json *argsPtr = muzaiten::native::getObject(request, "args");
-    const Json args = argsPtr != nullptr ? *argsPtr : Json::object();
+    const Json &args = argsPtr != nullptr ? *argsPtr : kEmptyObject;
     if (m_handlerCall != nullptr && m_handlerCall->socket == socket) {
         auto &ctx = m_handlerCall->context;
         const std::string rawClientId = stringValue(envelopeValue(request, args, "client_id"));

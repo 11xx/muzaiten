@@ -82,6 +82,7 @@ private slots:
     void socketPathsHandleShortLongAndOverlongCleanly();
     void argsTierDoesNotCollideWithEnvelopeTierAndHashesDistinctly();
     void unsetXdgRuntimeDirUsesPrivateFallbackDirectory();
+    void updateWatchRearmsAfterDisableBoth();
 
 private:
     QJsonObject roundTrip(const QByteArray &line);
@@ -942,6 +943,74 @@ void IpcServerTest::unsetXdgRuntimeDirUsesPrivateFallbackDirectory()
              QString::fromStdString(IpcSocket::profileId(stateDir).substr(0, 16)));
     QCOMPARE(QString::fromStdString(IpcSocket::serverPath(stateDir)), expectedPrefix + QStringLiteral("/r.sock"));
     QCOMPARE(QString::fromStdString(IpcSocket::controlPath(stateDir)), expectedPrefix + QStringLiteral("/c.sock"));
+}
+
+void IpcServerTest::updateWatchRearmsAfterDisableBoth()
+{
+    std::uint64_t seenConnId = 0;
+    m_server->setHandler([this, &seenConnId](const std::string &command, const muzaiten::native::Json &args) -> muzaiten::native::Json {
+        seenConnId = m_server->currentIpcClientId();
+        if (command == "echo") {
+            return muzaiten::native::Json{{"echoed", args}};
+        }
+        return muzaiten::native::Json{{"cmd", command}};
+    });
+
+    muzaiten::test::NativeTestSocket socket;
+    socket.connectToServer(m_path);
+    QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
+
+    // 1. Initial request establishes connection and confirms fd is watched.
+    socket.write(R"({"command":"echo","args":{"step":1}})" "\n");
+    QByteArray firstReply;
+    QVERIFY(QTest::qWaitFor([&] {
+        firstReply += socket.readAll();
+        return firstReply.contains('\n');
+    }, 2000));
+    QVERIFY(seenConnId != 0);
+    QVERIFY(m_server->testIsClientWatched(seenConnId));
+
+    // 2. Disable both read and write -> updateWatch removes fd from epoll.
+    QVERIFY(m_server->testSetClientWatchFlags(seenConnId, false, false));
+    QVERIFY(!m_server->testIsClientWatched(seenConnId));
+
+    // Send a request while unwatched; server must not read it yet.
+    socket.write(R"({"command":"echo","args":{"step":2}})" "\n");
+    QTest::qWait(50);
+    QVERIFY(socket.readAll().isEmpty());
+
+    // 3. Re-enable read -> updateWatch must re-add fd to epoll and resume traffic.
+    QVERIFY(m_server->testSetClientWatchFlags(seenConnId, true, false));
+    QVERIFY(m_server->testIsClientWatched(seenConnId));
+
+    QByteArray secondReply;
+    QVERIFY(QTest::qWaitFor([&] {
+        secondReply += socket.readAll();
+        return secondReply.contains('\n');
+    }, 2000));
+    const QJsonObject secondObj = QJsonDocument::fromJson(secondReply.left(secondReply.indexOf('\n'))).object();
+    QVERIFY(secondObj.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(secondObj.value(QStringLiteral("echoed")).toObject().value(QStringLiteral("step")).toInt(), 2);
+
+    // 4. Disable both again, then push a large event that fills kernel send buffer
+    //    so writeAndFlush triggers setWriteEnabled(true) from unwatched state.
+    QVERIFY(m_server->testSetClientWatchFlags(seenConnId, false, false));
+    QVERIFY(!m_server->testIsClientWatched(seenConnId));
+
+    const std::string bigBlob(512 * 1024, 'z');
+    QVERIFY(m_server->sendEventToClient(seenConnId, muzaiten::native::Json{
+        {"type", "rearm-write-test"},
+        {"blob", bigBlob},
+    }));
+    // Either all bytes fit in the socket buffer immediately or write watch re-armed.
+    QByteArray pushed;
+    QVERIFY(QTest::qWaitFor([&] {
+        pushed += socket.readAll();
+        return pushed.contains('\n');
+    }, 3000));
+    const QJsonObject pushedObj = QJsonDocument::fromJson(pushed.left(pushed.indexOf('\n'))).object();
+    QCOMPARE(pushedObj.value(QStringLiteral("type")).toString(), QStringLiteral("rearm-write-test"));
+    QCOMPARE(pushedObj.value(QStringLiteral("blob")).toString().size(), static_cast<qsizetype>(bigBlob.size()));
 }
 
 QTEST_GUILESS_MAIN(IpcServerTest)

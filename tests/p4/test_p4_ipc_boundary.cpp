@@ -1842,6 +1842,167 @@ private slots:
         QCOMPARE(manyRedactor.registeredCount(), 0);
         QCOMPARE(QString::fromStdString(manyRedactor.redactString(firstSecret.toStdString())), firstSecret);
     }
+
+    void secretRedactorComprehensivePatternsAndThroughput()
+    {
+        SecretRedactor redactor;
+
+        // 1. PEM private keys (RSA, EC, generic, multi-block, malformed begin).
+        const std::string pemInput =
+            "before -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY----- "
+            "mid -----BEGIN PRIVATE KEY-----\nABCD\n-----END PRIVATE KEY----- after";
+        QCOMPARE(redactor.redactString(pemInput),
+                 std::string("before [redacted private key] mid [redacted private key] after"));
+        const std::string badPem = "-----BEGIN bad_label PRIVATE KEY-----body-----END PRIVATE KEY-----";
+        QCOMPARE(redactor.redactString(badPem), badPem);
+
+        // 2. Authorization / Proxy-Authorization headers (all schemes, raw, icase, hyphen prefix).
+        QCOMPARE(redactor.redactString("Authorization: Bearer abc123456789 extra"),
+                 std::string("Authorization: [redacted] extra"));
+        QCOMPARE(redactor.redactString("proxy-authorization: Basic dXNlcjpwYXNz, next=1"),
+                 std::string("proxy-authorization: [redacted], next=1"));
+        QCOMPARE(redactor.redactString("Authorization: Digest resp123; realm=x"),
+                 std::string("Authorization: [redacted]; realm=x"));
+        QCOMPARE(redactor.redactString("Authorization: OAuth tok999"),
+                 std::string("Authorization: [redacted]"));
+        QCOMPARE(redactor.redactString("Authorization: Token mytok"),
+                 std::string("Authorization: [redacted]"));
+        QCOMPARE(redactor.redactString("Authorization: custom raw value, tail"),
+                 std::string("Authorization: [redacted], tail"));
+        QCOMPARE(redactor.redactString("foo-Authorization: secretVal"),
+                 std::string("foo-Authorization: [redacted]"));
+
+        // 3. Standalone Bearer / Basic credentials (>=8 chars redacted, <8 preserved).
+        QCOMPARE(redactor.redactString("header bearer AbCdEf1234567890 done"),
+                 std::string("header bearer [redacted] done"));
+        QCOMPARE(redactor.redactString("header Basic 12345678 done"),
+                 std::string("header Basic [redacted] done"));
+        QCOMPARE(redactor.redactString("header Bearer short7 done"),
+                 std::string("header Bearer short7 done"));
+        QCOMPARE(redactor.redactString("myBearer 1234567890"),
+                 std::string("myBearer 1234567890"));
+
+        // 4. Cookie / Set-Cookie headers.
+        const std::string cookieRes = redactor.redactString("Set-Cookie: sid=topsecret123; HttpOnly\nnext");
+        QVERIFY(cookieRes.find("topsecret123") == std::string::npos);
+        QVERIFY(cookieRes.find("HttpOnly") == std::string::npos);
+        QVERIFY(cookieRes.find("[redacted]") != std::string::npos);
+        QVERIFY(cookieRes.ends_with("\nnext"));
+        const std::string plainCookieHeader = redactor.redactString("Cookie: a=secret_cookie_val\nline2");
+        QVERIFY(plainCookieHeader.find("secret_cookie_val") == std::string::npos);
+        QVERIFY(plainCookieHeader.find("[redacted]") != std::string::npos);
+        QVERIFY(plainCookieHeader.ends_with("\nline2"));
+
+        // 5. Auth cookie assignments in free text.
+        const std::string authCookies =
+            "__Secure-3PAPISID=val1; __Secure-3PSID=val2; __Secure-1PSID=val3; "
+            "SAPISID=val4; APISID=val5; HSID=val6; SSID=val7; SID=val8; "
+            "sessionid=val9; auth_cookie=val10; csrftoken=val11";
+        const std::string redactedCookies = redactor.redactString(authCookies);
+        QCOMPARE(redactedCookies,
+                 std::string("__Secure-3PAPISID=[redacted]; __Secure-3PSID=[redacted]; __Secure-1PSID=[redacted]; "
+                             "SAPISID=[redacted]; APISID=[redacted]; HSID=[redacted]; SSID=[redacted]; SID=[redacted]; "
+                             "sessionid=[redacted]; auth_cookie=[redacted]; csrftoken=[redacted]"));
+
+        // 6. Well-known tokens and JWTs (case-sensitive, no word boundary required).
+        QCOMPARE(redactor.redactString("x_ya29.AbCdEf12345_y"), std::string("x_[redacted]"));
+        QCOMPARE(redactor.redactString("key=AIzaSyAbCdEfGhIjKlMnOpQrStUv"), std::string("key=[redacted]"));
+        QCOMPARE(redactor.redactString("ghp_1234567890abcdef12"), std::string("[redacted]"));
+        QCOMPARE(redactor.redactString("gho_1234567890abcdef12"), std::string("[redacted]"));
+        QCOMPARE(redactor.redactString("ghu_1234567890abcdef12"), std::string("[redacted]"));
+        QCOMPARE(redactor.redactString("ghs_1234567890abcdef12"), std::string("[redacted]"));
+        QCOMPARE(redactor.redactString("ghr_1234567890abcdef12"), std::string("[redacted]"));
+        QCOMPARE(redactor.redactString("sk-live_1234567890abcdef12"), std::string("[redacted]"));
+        QCOMPARE(redactor.redactString("sk-test_1234567890abcdef12"), std::string("[redacted]"));
+        QCOMPARE(redactor.redactString("sk-proj-1234567890abcdef12"), std::string("[redacted]"));
+        QCOMPARE(redactor.redactString("sk-1234567890abcdef"), std::string("[redacted]"));
+        QCOMPARE(redactor.redactString("eyJ0123456789A.eyJ0123456789B.sig0123456789C"),
+                 std::string("[redacted]"));
+        // Short / non-matching tokens preserved verbatim.
+        QCOMPARE(redactor.redactString("ya29.short"), std::string("ya29.short"));
+        QCOMPARE(redactor.redactString("sk-short123"), std::string("sk-short123"));
+        QCOMPARE(redactor.redactString("eyJshort.eyJshort.sig"), std::string("eyJshort.eyJshort.sig"));
+
+        // 7. URL userinfo credentials.
+        QCOMPARE(redactor.redactString("https://alice:s3cr3t@music.example.com/stream"),
+                 std::string("https://[redacted]@music.example.com/stream"));
+        QCOMPARE(redactor.redactString("wss://u:p@host:8443/ws ftp://a:b@files/x"),
+                 std::string("wss://[redacted]@host:8443/ws ftp://[redacted]@files/x"));
+        QCOMPARE(redactor.redactString("https://music.example.com/track/1?a=b"),
+                 std::string("https://music.example.com/track/1?a=b"));
+
+        // 8. Secret key/value assignments (quoted, unquoted, query params, word boundaries).
+        QCOMPARE(redactor.redactString("https://api.example/v1?access_token=tok123&page=2"),
+                 std::string("https://api.example/v1?access_token=[redacted]&page=2"));
+        QCOMPARE(redactor.redactString(R"(password="my secret pass" passphrase='single secret' x-api-key: rawval)"),
+                 std::string("password=[redacted] passphrase=[redacted] x-api-key:[redacted]"));
+        QCOMPARE(redactor.redactString("my_token=keep_safe my-token=hide_me"),
+                 std::string("my_token=keep_safe my-token=[redacted]"));
+
+        // 9. Registered live secret in raw, percent-encoded, base64, and base64url forms.
+        {
+            const std::string live = "p@ss/w+rd?live=99";
+            SecretRedactor::ScopedSecret guard(redactor, live);
+            QCOMPARE(redactor.redactString("raw=" + live), std::string("raw=[redacted]"));
+            const std::string pct = muzaiten::native::urlEncodeComponent(live);
+            QCOMPARE(redactor.redactString("pct=" + pct), std::string("pct=[redacted]"));
+            const std::string b64 = QByteArray::fromStdString(live).toBase64(QByteArray::OmitTrailingEquals).toStdString();
+            QCOMPARE(redactor.redactString("b64=" + b64), std::string("b64=[redacted]"));
+            const std::string b64u = QByteArray::fromStdString(live)
+                .toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals).toStdString();
+            QCOMPARE(redactor.redactString("b64u=" + b64u), std::string("b64u=[redacted]"));
+        }
+
+        // 10. redactJsonInPlace preserves allowlisted metadata and clean strings, redacts sensitive/protected fields.
+        using muzaiten::native::Json;
+        Json doc{
+            {"title", "Normal Track Title"},
+            {"has_token", true},
+            {"secret_storage", "keyring"},
+            {"token_count", 3},
+            {"prompt_secret", true},
+            {"access_token", "must-hide"},
+            {"my_custom_secret", "must-hide-2"},
+            {"box", Json{{"protected", true}, {"value", "hidden-box"}, {"label", "visible"}}},
+        };
+        redactor.redactJsonInPlace(doc);
+        QCOMPARE(doc.at("title").get<std::string>(), std::string("Normal Track Title"));
+        QCOMPARE(doc.at("has_token").get<bool>(), true);
+        QCOMPARE(doc.at("secret_storage").get<std::string>(), std::string("keyring"));
+        QCOMPARE(doc.at("token_count").get<int>(), 3);
+        QCOMPARE(doc.at("prompt_secret").get<bool>(), true);
+        QCOMPARE(doc.at("access_token").get<std::string>(), std::string("[redacted]"));
+        QCOMPARE(doc.at("my_custom_secret").get<std::string>(), std::string("[redacted]"));
+        QCOMPARE(doc.at("box").at("value").get<std::string>(), std::string("[redacted]"));
+        QCOMPARE(doc.at("box").at("label").get<std::string>(), std::string("visible"));
+
+        // 11. Throughput benchmark on a 500-track IPC JSON payload.
+        Json payload{{"ok", true}, {"revision", 42}, {"tracks", Json::array()}};
+        for (int i = 0; i < 500; ++i) {
+            payload["tracks"].push_back(Json{
+                {"occurrence_id", "occ-" + std::to_string(i)},
+                {"path", "/music/Artist Name/Album Title/01 Track Number " + std::to_string(i) + ".flac"},
+                {"title", "Track Title " + std::to_string(i)},
+                {"artist", "Artist Name"},
+                {"album", "Album Title"},
+                {"duration_ms", 215000 + i},
+                {"rating", 4},
+            });
+        }
+        QElapsedTimer timer;
+        timer.start();
+        constexpr int kIterations = 200;
+        for (int i = 0; i < kIterations; ++i) {
+            redactor.redactJsonInPlace(payload);
+        }
+        const qint64 elapsedUs = timer.nsecsElapsed() / 1000;
+        const double usPerPayload = static_cast<double>(elapsedUs) / static_cast<double>(kIterations);
+        qInfo().nospace() << "SecretRedactor::redactJsonInPlace 500-track payload: "
+                          << usPerPayload << " us/call (" << elapsedUs << " us for " << kIterations << " calls)";
+        // Sanity ceiling: should be sub-millisecond per 500-track payload (was ~10-50ms with std::regex).
+        QVERIFY2(usPerPayload < 5000.0,
+                 qPrintable(QStringLiteral("redactJsonInPlace too slow: %1 us/call").arg(usPerPayload)));
+    }
 };
 
 QTEST_GUILESS_MAIN(P4IpcBoundaryTest)

@@ -3,6 +3,7 @@
 #include "native/EventLoop.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -98,167 +99,183 @@ template <typename... Args>
 class Signal {
 public:
     using ConnectionId = uint64_t;
-    using Slot = std::function<void(Args...)>;
+    using Slot = std::function<void(const Args &...)>;
 
-    Signal()
-        : state_(std::make_shared<State>())
-    {
-    }
-
+    Signal() noexcept = default;
     ~Signal() = default;
 
     Signal(const Signal &) = delete;
     Signal &operator=(const Signal &) = delete;
 
     Signal(Signal &&other) noexcept
-        : state_(std::move(other.state_))
+        : state_(other.state_.exchange(nullptr, std::memory_order_acq_rel))
     {
-        other.state_ = std::make_shared<State>();
     }
 
     Signal &operator=(Signal &&other) noexcept
     {
         if (this != &other) {
-            state_ = std::move(other.state_);
-            other.state_ = std::make_shared<State>();
+            state_.store(other.state_.exchange(nullptr, std::memory_order_acq_rel),
+                         std::memory_order_release);
         }
         return *this;
     }
 
     ConnectionId connect(Slot slot)
     {
-        if (!slot) {
-            return 0;
-        }
-        auto state = state_;
-        std::scoped_lock lock(state->mutex);
-        const ConnectionId id = state->nextId++;
-        auto entry = std::make_shared<SlotEntry>();
-        entry->id = id;
-        entry->fn = std::move(slot);
-        state->entries.push_back(std::move(entry));
-        return id;
+        return connectWithState(std::move(slot)).second;
     }
 
     ConnectionId connect(AliveToken guard, Slot slot)
     {
-        if (!slot || !guard.alive()) {
-            return 0;
-        }
-        auto state = state_;
-        std::scoped_lock lock(state->mutex);
-        const ConnectionId id = state->nextId++;
-        auto entry = std::make_shared<SlotEntry>();
-        entry->id = id;
-        entry->hasGuard = true;
-        entry->guard = std::move(guard);
-        entry->fn = std::move(slot);
-        state->entries.push_back(std::move(entry));
-        return id;
+        return connectWithState(std::move(guard), std::move(slot)).second;
     }
 
     [[nodiscard]] ScopedConnection connectScoped(Slot slot)
     {
-        const ConnectionId id = connect(std::move(slot));
+        auto [state, id] = connectWithState(std::move(slot));
         if (id == 0) {
             return {};
         }
-        return ScopedConnection(state_, id);
+        return ScopedConnection(std::move(state), id);
     }
 
     [[nodiscard]] ScopedConnection connectScoped(AliveToken guard, Slot slot)
     {
-        const ConnectionId id = connect(std::move(guard), std::move(slot));
+        auto [state, id] = connectWithState(std::move(guard), std::move(slot));
         if (id == 0) {
             return {};
         }
-        return ScopedConnection(state_, id);
+        return ScopedConnection(std::move(state), id);
     }
 
     bool disconnect(ConnectionId id)
     {
-        if (id == 0 || state_ == nullptr) {
+        if (id == 0) {
             return false;
         }
-        return state_->disconnectById(id);
+        auto state = state_.load(std::memory_order_acquire);
+        if (state == nullptr) {
+            return false;
+        }
+        return state->disconnectById(id);
     }
 
     void clear()
     {
-        if (state_ == nullptr) {
+        auto state = state_.load(std::memory_order_acquire);
+        if (state == nullptr) {
             return;
         }
-        std::scoped_lock lock(state_->mutex);
-        for (auto &entry : state_->entries) {
+        std::scoped_lock lock(state->mutex);
+        for (auto &entry : state->entries) {
             entry->active.store(false, std::memory_order_release);
         }
-        state_->entries.clear();
+        state->entries.clear();
+        state->count.store(0, std::memory_order_release);
     }
 
-    [[nodiscard]] bool empty() const
+    [[nodiscard]] bool empty() const noexcept
     {
-        if (state_ == nullptr) {
-            return true;
-        }
-        std::scoped_lock lock(state_->mutex);
-        return state_->entries.empty();
+        auto state = state_.load(std::memory_order_acquire);
+        return state == nullptr || state->count.load(std::memory_order_acquire) == 0;
     }
 
-    [[nodiscard]] size_t slotCount() const
+    [[nodiscard]] size_t slotCount() const noexcept
     {
-        if (state_ == nullptr) {
-            return 0;
-        }
-        std::scoped_lock lock(state_->mutex);
-        return state_->entries.size();
+        auto state = state_.load(std::memory_order_acquire);
+        return state == nullptr ? 0 : state->count.load(std::memory_order_acquire);
     }
 
-    void operator()(Args... args) const
+    // Returns a thread-safe handle to the live subscriber count, keeping the
+    // backing count alive even if this Signal is later destroyed.
+    [[nodiscard]] std::shared_ptr<const std::atomic<size_t>> slotCountToken() const
+    {
+        auto state = ensureState();
+        return std::shared_ptr<const std::atomic<size_t>>(state, &state->count);
+    }
+
+    void operator()(const Args &...args) const
     {
         fire(args...);
     }
 
-    void fire(Args... args) const
+    void fire(const Args &...args) const
     {
-        auto state = state_;
-        if (state == nullptr) {
+        auto state = state_.load(std::memory_order_acquire);
+        if (state == nullptr || state->count.load(std::memory_order_acquire) == 0) {
             return;
         }
 
-        std::vector<std::shared_ptr<SlotEntry>> snapshot;
+        constexpr size_t kInlineCap = 4;
+        std::array<std::shared_ptr<SlotEntry>, kInlineCap> inlineSnapshot;
+        size_t inlineCount = 0;
+        std::vector<std::shared_ptr<SlotEntry>> heapSnapshot;
         {
             std::scoped_lock lock(state->mutex);
-            if (state->entries.empty()) {
+            const size_t n = state->entries.size();
+            if (n == 0) {
                 return;
             }
-            snapshot = state->entries;
+            if (n <= kInlineCap) {
+                for (size_t i = 0; i < n; ++i) {
+                    inlineSnapshot[i] = state->entries[i];
+                }
+                inlineCount = n;
+            } else {
+                heapSnapshot = state->entries;
+            }
         }
 
-        std::vector<ConnectionId> deadIds;
-        for (const auto &entry : snapshot) {
-            if (!entry->active.load(std::memory_order_acquire)) {
-                continue;
+        const auto dispatch = [&](const std::shared_ptr<SlotEntry> *entries, size_t count) {
+            std::array<ConnectionId, kInlineCap> inlineDead{};
+            size_t inlineDeadCount = 0;
+            std::vector<ConnectionId> heapDead;
+            for (size_t i = 0; i < count; ++i) {
+                const auto &entry = entries[i];
+                if (!entry->active.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                if (entry->hasGuard && !entry->guard.alive()) {
+                    entry->active.store(false, std::memory_order_release);
+                    if (inlineDeadCount < kInlineCap) {
+                        inlineDead[inlineDeadCount++] = entry->id;
+                    } else {
+                        heapDead.push_back(entry->id);
+                    }
+                    continue;
+                }
+                entry->fn(args...);
             }
-            if (entry->hasGuard && !entry->guard.alive()) {
-                entry->active.store(false, std::memory_order_release);
-                deadIds.push_back(entry->id);
-                continue;
-            }
-            entry->fn(args...);
-        }
 
-        if (!deadIds.empty()) {
-            std::scoped_lock lock(state->mutex);
-            std::erase_if(state->entries, [&](const std::shared_ptr<SlotEntry> &entry) {
-                return !entry->active.load(std::memory_order_acquire)
-                    || std::find(deadIds.begin(), deadIds.end(), entry->id) != deadIds.end();
-            });
+            if (inlineDeadCount > 0 || !heapDead.empty()) {
+                std::scoped_lock lock(state->mutex);
+                std::erase_if(state->entries, [&](const std::shared_ptr<SlotEntry> &entry) {
+                    if (!entry->active.load(std::memory_order_acquire)) {
+                        return true;
+                    }
+                    for (size_t i = 0; i < inlineDeadCount; ++i) {
+                        if (inlineDead[i] == entry->id) {
+                            return true;
+                        }
+                    }
+                    return !heapDead.empty()
+                        && std::find(heapDead.begin(), heapDead.end(), entry->id) != heapDead.end();
+                });
+                state->count.store(state->entries.size(), std::memory_order_release);
+            }
+        };
+
+        if (heapSnapshot.empty()) {
+            dispatch(inlineSnapshot.data(), inlineCount);
+        } else {
+            dispatch(heapSnapshot.data(), heapSnapshot.size());
         }
     }
 
 #pragma push_macro("emit")
 #undef emit
-    void emit(Args... args) const
+    void emit(const Args &...args) const
     {
         fire(args...);
     }
@@ -277,6 +294,7 @@ private:
         mutable std::mutex mutex;
         ConnectionId nextId = 1;
         std::vector<std::shared_ptr<SlotEntry>> entries;
+        std::atomic<size_t> count{0};
 
         bool disconnectById(uint64_t id) override
         {
@@ -285,6 +303,7 @@ private:
                 if ((*it)->id == id) {
                     (*it)->active.store(false, std::memory_order_release);
                     entries.erase(it);
+                    count.store(entries.size(), std::memory_order_release);
                     return true;
                 }
             }
@@ -292,7 +311,55 @@ private:
         }
     };
 
-    std::shared_ptr<State> state_;
+    std::shared_ptr<State> ensureState() const
+    {
+        auto state = state_.load(std::memory_order_acquire);
+        if (state != nullptr) {
+            return state;
+        }
+        auto created = std::make_shared<State>();
+        std::shared_ptr<State> expected;
+        if (state_.compare_exchange_strong(expected, created, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return created;
+        }
+        return expected;
+    }
+
+    std::pair<std::shared_ptr<State>, ConnectionId> connectWithState(Slot slot)
+    {
+        if (!slot) {
+            return {nullptr, 0};
+        }
+        auto state = ensureState();
+        std::scoped_lock lock(state->mutex);
+        const ConnectionId id = state->nextId++;
+        auto entry = std::make_shared<SlotEntry>();
+        entry->id = id;
+        entry->fn = std::move(slot);
+        state->entries.push_back(std::move(entry));
+        state->count.store(state->entries.size(), std::memory_order_release);
+        return {std::move(state), id};
+    }
+
+    std::pair<std::shared_ptr<State>, ConnectionId> connectWithState(AliveToken guard, Slot slot)
+    {
+        if (!slot || !guard.alive()) {
+            return {nullptr, 0};
+        }
+        auto state = ensureState();
+        std::scoped_lock lock(state->mutex);
+        const ConnectionId id = state->nextId++;
+        auto entry = std::make_shared<SlotEntry>();
+        entry->id = id;
+        entry->hasGuard = true;
+        entry->guard = std::move(guard);
+        entry->fn = std::move(slot);
+        state->entries.push_back(std::move(entry));
+        state->count.store(state->entries.size(), std::memory_order_release);
+        return {std::move(state), id};
+    }
+
+    mutable std::atomic<std::shared_ptr<State>> state_{};
 };
 
 } // namespace muzaiten::native

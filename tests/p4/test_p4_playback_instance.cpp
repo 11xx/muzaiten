@@ -1231,6 +1231,78 @@ private slots:
         QCOMPARE(headlessOutput.takeoverRequestId(), quint64{0});
         QCOMPARE(headlessPlayer.currentOccurrenceId(), std::string("occ-h-pcm"));
     }
+
+    // SnapshotPublisher caches immutable queue tracks across position ticks and skips
+    // snapshot construction completely when no host or direct subscribers are connected.
+    void snapshotPublisherCachesQueueAndSkipsWhenUnsubscribed()
+    {
+        // 1. Subscribed CoreClient with 200 tracks: 100 position ticks copy queue 0 extra times.
+        std::vector<Track> bigQueue;
+        bigQueue.reserve(200);
+        for (int i = 0; i < 200; ++i) {
+            bigQueue.push_back(makeLocalTrack(
+                QStringLiteral("track-%1").arg(i),
+                QStringLiteral("occ-cache-%1").arg(i)));
+        }
+        player().resetQueue(bigQueue, 0, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
+        QVERIFY(drain(*m_client));
+        QCOMPARE(m_client->player()->queue().size(), std::size_t{200});
+
+        const auto copiesAfterLoad = publisher().queueCopyCount();
+        const auto buildsAfterLoad = publisher().snapshotBuildCount();
+        const auto sharedPtrBefore = m_client->snapshot().queue.tracks;
+        QVERIFY(sharedPtrBefore != nullptr);
+
+        for (int tick = 1; tick <= 100; ++tick) {
+            m_backend->seek(tick * 100);
+        }
+        flushEvents();
+        QCOMPARE(m_client->snapshot().positionMs, std::int64_t{10000});
+        QCOMPARE(publisher().queueCopyCount(), copiesAfterLoad);
+        QVERIFY(publisher().snapshotBuildCount() >= buildsAfterLoad + 100);
+        QCOMPARE(m_client->snapshot().queue.tracks.get(), sharedPtrBefore.get());
+
+        // Mutating a track's metadata invalidates the cache and refreshes exactly once.
+        player().updateTrackRating(bigQueue[0].path, 80, true, false);
+        QVERIFY(drain(*m_client));
+        QCOMPARE(publisher().queueCopyCount(), copiesAfterLoad + 1);
+        QVERIFY(m_client->snapshot().queue.tracks.get() != sharedPtrBefore.get());
+        QCOMPARE(m_client->player()->queue().at(0).effectiveRating0To100, 80);
+        QVERIFY(m_client->player()->queue().at(0).hasUserRating);
+
+        // 2. Unsubscribed standalone RuntimeHost (no CoreClient): position ticks skip snapshot().
+        ContractFakeBackend *headlessBackend = nullptr;
+        RuntimeHost headlessHost(RuntimeHost::Mode::Inline, [&headlessBackend]() -> PlaybackBackend * {
+            headlessBackend = new ContractFakeBackend();
+            return headlessBackend;
+        });
+        QTemporaryDir headlessDir;
+        QVERIFY(headlessDir.isValid());
+        const QString prevState = qEnvironmentVariable("MUZAITEN_STATE_ROOT");
+        qputenv("MUZAITEN_STATE_ROOT", headlessDir.path().toUtf8());
+        const auto restoreState = qScopeGuard([&] {
+            if (prevState.isEmpty()) qunsetenv("MUZAITEN_STATE_ROOT");
+            else qputenv("MUZAITEN_STATE_ROOT", prevState.toUtf8());
+        });
+        headlessHost.start(StoreGeneration::select());
+        QVERIFY(QTest::qWaitFor([&] { return headlessHost.isReady(); }, 5000));
+        QVERIFY(headlessHost.inlinePublisher() != nullptr);
+        QVERIFY(headlessBackend != nullptr);
+
+        const auto headlessBuildsBefore = headlessHost.inlinePublisher()->snapshotBuildCount();
+        const auto headlessCopiesBefore = headlessHost.inlinePublisher()->queueCopyCount();
+        const auto headlessRevBefore = headlessHost.inlinePublisher()->revision();
+        for (int tick = 1; tick <= 50; ++tick) {
+            headlessBackend->seek(tick * 100);
+        }
+        flushEvents();
+        QVERIFY(headlessHost.inlinePublisher()->revision() >= headlessRevBefore + 50);
+        QCOMPARE(headlessHost.inlinePublisher()->snapshotBuildCount(), headlessBuildsBefore);
+        QCOMPARE(headlessHost.inlinePublisher()->queueCopyCount(), headlessCopiesBefore);
+
+        headlessHost.shutdown();
+        QVERIFY(QTest::qWaitFor([&] { return headlessHost.isDrained(); }, 5000));
+    }
 };
 
 QTEST_GUILESS_MAIN(P4PlaybackInstanceTest)
