@@ -1238,14 +1238,232 @@ void testJson()
     // Invalid JSON returns unexpected without throwing.
     auto bad = parseJson("{not valid json");
     CHECK(!bad.has_value());
+    CHECK(!parseJson("").has_value());
 
-    // Size cap enforced.
+    // Size cap enforced (custom and default 32 MiB constant check).
     auto tooBig = parseJson(R"({"a":"1234567890"})", 8);
     CHECK(!tooBig.has_value());
+    CHECK(kDefaultMaxJsonBytes == 32u * 1024u * 1024u);
+    CHECK(kDefaultMaxJsonDepth == 1024u);
 
     // Compact dump round-trip.
     const std::string dumped = dumpJson(*parsed);
     CHECK(parseJson(dumped).has_value());
+
+    // Golden canonical byte parity: primitives, integers, doubles, non-finite floats.
+    CHECK(dumpJson(Json::object()) == "{}");
+    CHECK(dumpJson(Json::array()) == "[]");
+    CHECK(dumpJson(Json(nullptr)) == "null");
+    CHECK(dumpJson(Json(true)) == "true");
+    CHECK(dumpJson(Json(false)) == "false");
+    CHECK(dumpJson(Json(0)) == "0");
+    CHECK(dumpJson(Json(-1)) == "-1");
+    CHECK(dumpJson(Json(std::numeric_limits<std::int64_t>::min())) == "-9223372036854775808");
+    CHECK(dumpJson(Json(std::numeric_limits<std::int64_t>::max())) == "9223372036854775807");
+    CHECK(dumpJson(Json(std::numeric_limits<std::uint64_t>::max())) == "18446744073709551615");
+    CHECK(dumpJson(Json(0.0)) == "0.0");
+    CHECK(dumpJson(Json(-0.0)) == "-0.0");
+    CHECK(dumpJson(Json(1.0)) == "1.0");
+    CHECK(dumpJson(Json(-1.0)) == "-1.0");
+    CHECK(dumpJson(Json(1.5)) == "1.5");
+    CHECK(dumpJson(Json(100000.0)) == "100000.0");
+    CHECK(dumpJson(Json(1e14)) == "100000000000000.0");
+    CHECK(dumpJson(Json(1e15)) == "1e+15");
+    CHECK(dumpJson(Json(1e16)) == "1e+16");
+    CHECK(dumpJson(Json(0.0001)) == "0.0001");
+    CHECK(dumpJson(Json(1e-5)) == "1e-05");
+    CHECK(dumpJson(Json(1e-10)) == "1e-10");
+    CHECK(dumpJson(Json(1e20)) == "1e+20");
+    CHECK(dumpJson(Json(std::numeric_limits<double>::quiet_NaN())) == "null");
+    CHECK(dumpJson(Json(std::numeric_limits<double>::infinity())) == "null");
+    CHECK(dumpJson(Json(-std::numeric_limits<double>::infinity())) == "null");
+
+    // Signed/unsigned integer boundary & cross-type equality (no wraparound).
+    {
+        const Json maxSigned(std::numeric_limits<std::int64_t>::max());
+        const Json overSigned(static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1u);
+        const Json maxUnsigned(std::numeric_limits<std::uint64_t>::max());
+        const Json negOne(std::int64_t{-1});
+
+        CHECK(getInt64(maxSigned) == std::numeric_limits<std::int64_t>::max());
+        CHECK(!getInt64(overSigned).has_value());
+        CHECK(!getInt64(maxUnsigned).has_value());
+        CHECK(maxUnsigned.is_number_unsigned());
+        CHECK(maxUnsigned.is_number_integer());
+        CHECK(maxUnsigned.get<std::uint64_t>() == std::numeric_limits<std::uint64_t>::max());
+        CHECK(Json(std::int64_t{42}) == Json(std::uint64_t{42}));
+        CHECK(Json(std::int64_t{42}) == Json(42.0));
+        CHECK(Json(std::uint64_t{42}) == Json(42.0));
+        CHECK(negOne != maxUnsigned);
+
+        auto parsedNums = parseJson("[0,-1,1,9223372036854775807,-9223372036854775808,18446744073709551615,0.0,1.0]");
+        CHECK(parsedNums.has_value());
+        CHECK((*parsedNums)[0].is_number_integer() && (*parsedNums)[0].is_number_unsigned());
+        CHECK((*parsedNums)[1].is_number_integer() && !(*parsedNums)[1].is_number_unsigned());
+        CHECK((*parsedNums)[3].is_number_integer() && getInt64((*parsedNums)[3]) == std::numeric_limits<std::int64_t>::max());
+        CHECK((*parsedNums)[4].is_number_integer() && getInt64((*parsedNums)[4]) == std::numeric_limits<std::int64_t>::min());
+        CHECK((*parsedNums)[5].is_number_unsigned() && !getInt64((*parsedNums)[5]).has_value());
+        CHECK((*parsedNums)[5].get<std::uint64_t>() == std::numeric_limits<std::uint64_t>::max());
+        CHECK((*parsedNums)[6].is_number_float() && dumpJson((*parsedNums)[6]) == "0.0");
+        CHECK((*parsedNums)[7].is_number_float() && dumpJson((*parsedNums)[7]) == "1.0");
+    }
+
+    // Golden canonical escaping (forward slash NOT escaped; controls use lowercase \u00xx).
+    {
+        std::string esc = std::string("\"\\/\b\f\n\r\t") + std::string("\x00\x01\x1f", 3);
+        CHECK(dumpJson(Json(esc)) == R"("\"\\/\b\f\n\r\t\u0000\u0001\u001f")");
+    }
+
+    // Golden canonical UTF-8 replacement (maximal subpart U+FFFD parity).
+    {
+        const std::string rep = "\xEF\xBF\xBD";
+        CHECK(dumpJson(Json(std::string("\x80", 1))) == "\"" + rep + "\"");
+        CHECK(dumpJson(Json(std::string("a\xFF" "b", 3))) == "\"a" + rep + "b\"");
+        CHECK(dumpJson(Json(std::string("\xC0\xAF", 2))) == "\"" + rep + rep + "\"");
+        CHECK(dumpJson(Json(std::string("\xED\xA0\x80", 3))) == "\"" + rep + rep + rep + "\"");
+        CHECK(dumpJson(Json(std::string("\xE2\x82", 2))) == "\"" + rep + "\"");
+        CHECK(dumpJson(Json(std::string("\xE2\x82" "x", 3))) == "\"" + rep + "x\"");
+        CHECK(dumpJson(Json(std::string("\xF0\x9F\x8E", 3))) == "\"" + rep + "\"");
+        CHECK(dumpJson(Json(std::string("\xF0\x9F\x8E" "a", 4))) == "\"" + rep + "a\"");
+        CHECK(dumpJson(Json(std::string("\xF4\x90\x80\x80", 4))) == "\"" + rep + rep + rep + rep + "\"");
+        CHECK(dumpJson(Json(std::string("\xF0\x80\x80\x80", 4))) == "\"" + rep + rep + rep + rep + "\"");
+        CHECK(dumpJson(Json(std::string("\xED\x9F\xBF", 3))) == "\"\xED\x9F\xBF\"");
+        CHECK(dumpJson(Json(std::string("\xEE\x80\x80", 3))) == "\"\xEE\x80\x80\"");
+        const std::string goodUtf8("caf\xC3\xA9 \xE9\x9F\xB3 \xF0\x9F\x8E\xB5");
+        CHECK(dumpJson(Json(goodUtf8)) == "\"" + goodUtf8 + "\"");
+    }
+
+    // Golden canonical key ordering (UTF-8 byte order) & indented formatting.
+    {
+        Json sorted{{"b", 1}, {"a", 2}, {"\xC3\xA9", 3}, {"Z", 4}, {"", 5}};
+        CHECK(dumpJson(sorted) == "{\"\":5,\"Z\":4,\"a\":2,\"b\":1,\"\xC3\xA9\":3}");
+
+        Json nested{{"z", Json::array({1, 2, Json::object(), Json::array()})}, {"a", Json{{"k", "v"}}}};
+        const std::string expectedIndent2 =
+            "{\n"
+            "  \"a\": {\n"
+            "    \"k\": \"v\"\n"
+            "  },\n"
+            "  \"z\": [\n"
+            "    1,\n"
+            "    2,\n"
+            "    {},\n"
+            "    []\n"
+            "  ]\n"
+            "}";
+        const std::string expectedIndent0 =
+            "{\n"
+            "\"a\": {\n"
+            "\"k\": \"v\"\n"
+            "},\n"
+            "\"z\": [\n"
+            "1,\n"
+            "2,\n"
+            "{},\n"
+            "[]\n"
+            "]\n"
+            "}";
+        CHECK(dumpJson(nested, 2) == expectedIndent2);
+        CHECK(dumpJson(nested, 0) == expectedIndent0);
+    }
+
+    // Duplicate keys on parse: last key wins.
+    {
+        auto dup = parseJson(R"({"a":1,"b":2,"a":3,"b":4,"a":5})");
+        CHECK(dup.has_value());
+        CHECK(dumpJson(*dup) == R"({"a":5,"b":4})");
+
+        // Strict parser rejects invalid UTF-8 bytes in input.
+        CHECK(!parseJson(std::string("{\"k\":\"\xFF\"}")).has_value());
+    }
+
+    // Flat-vector extract() and key rename (before/after source key, with and without reallocation).
+    {
+        Json obj = Json::object();
+        obj.reserve(16);
+        obj["m_key"] = Json{{"payload", std::string(64, 'M')}, {"id", 1}};
+        obj["p_key"] = Json{{"payload", std::string(64, 'P')}, {"id", 2}};
+
+        // Rename to lexicographically smaller key without reallocation.
+        auto movedBefore = obj.extract("m_key");
+        CHECK(movedBefore.has_value());
+        CHECK(!obj.contains("m_key"));
+        obj["a_key"] = std::move(*movedBefore);
+        CHECK(getString(obj["a_key"], "payload") == std::string(64, 'M'));
+
+        // Rename to lexicographically larger key without reallocation.
+        auto movedAfter = obj.extract("p_key");
+        CHECK(movedAfter.has_value());
+        CHECK(!obj.contains("p_key"));
+        obj["z_key"] = std::move(*movedAfter);
+        CHECK(getString(obj["z_key"], "payload") == std::string(64, 'P'));
+
+        // Missing key and non-object extract return std::nullopt.
+        CHECK(!obj.extract("missing").has_value());
+        Json arr = Json::array({1, 2});
+        CHECK(!arr.extract("0").has_value());
+
+        // Stress key renames across repeated reallocations.
+        Json growing = Json::object();
+        for (int i = 0; i < 64; ++i) {
+            const std::string oldKey = "k_" + std::to_string(100 + i);
+            growing[oldKey] = Json{{"idx", i}, {"text", std::string(40, static_cast<char>('a' + (i % 26)))}};
+        }
+        for (int i = 0; i < 64; ++i) {
+            const std::string oldKey = "k_" + std::to_string(100 + i);
+            const std::string newKey = (i % 2 == 0)
+                ? ("a_" + std::to_string(100 + i))
+                : ("z_" + std::to_string(100 + i));
+            auto extracted = growing.extract(oldKey);
+            CHECK(extracted.has_value());
+            growing[newKey] = std::move(*extracted);
+            CHECK(!growing.contains(oldKey));
+            CHECK(getInt(growing[newKey], "idx") == i);
+            CHECK(getString(growing[newKey], "text") == std::string(40, static_cast<char>('a' + (i % 26))));
+        }
+        CHECK(growing.size() == 64);
+    }
+
+    // JsonWriter direct serialization and round-trip parity.
+    {
+        JsonWriter w;
+        w.beginObject();
+        w.field("arr", Json::array({1, "two", false, nullptr}));
+        w.writeKey("empty_arr");
+        w.beginArray();
+        w.endArray();
+        w.writeKey("empty_obj");
+        w.beginObject();
+        w.endObject();
+        w.field("flt", 1.5);
+        w.field("inf", std::numeric_limits<double>::infinity());
+        w.field("neg", std::int64_t{-42});
+        w.field("ok", true);
+        w.field("u64", std::numeric_limits<std::uint64_t>::max());
+        w.field("utf8_bad", std::string_view("x\xFFy", 3));
+        w.endObject();
+
+        const std::string streamed = std::move(w).take();
+        auto reparsed = parseJson(streamed);
+        CHECK_MSG(reparsed.has_value(), reparsed.has_value() ? "" : reparsed.error());
+        CHECK(dumpJson(*reparsed) == streamed);
+        CHECK(getInt64(*reparsed, "neg") == -42);
+        CHECK((*reparsed)["u64"].get<std::uint64_t>() == std::numeric_limits<std::uint64_t>::max());
+        CHECK((*reparsed)["inf"].is_null());
+        CHECK(getString(*reparsed, "utf8_bad") == std::string("x\xEF\xBF\xBDy"));
+
+        // Pretty JsonWriter matches Json::dump(2).
+        JsonWriter pretty(2);
+        pretty.beginObject();
+        pretty.writeKey("a");
+        pretty.beginArray();
+        pretty.writeInt(1);
+        pretty.writeDouble(0.0);
+        pretty.endArray();
+        pretty.endObject();
+        const std::string prettyOut = std::move(pretty).take();
+        CHECK(prettyOut == dumpJson(Json{{"a", Json::array({1, 0.0})}}, 2));
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -151,22 +151,31 @@ Array idsOf(std::span<const Track> tracks)
     return out;
 }
 
-Object indexed(const Array &items)
+std::unordered_map<std::string, Object> indexed(const Array &items)
 {
-    Object out = Object::object();
+    std::unordered_map<std::string, Object> out;
     if (!items.is_array()) return out;
-    for (const auto &v : items) out[oid(v)] = v;
+    out.reserve(items.size());
+    for (const auto &v : items) out.insert_or_assign(oid(v), v);
     return out;
+}
+
+const Object &lookupIndexed(const std::unordered_map<std::string, Object> &rows, const std::string &key)
+{
+    static const Object kNull = nullptr;
+    const auto it = rows.find(key);
+    return it != rows.end() ? it->second : kNull;
 }
 
 Array materialize(const std::vector<Track> &order, const Array &base, const Array &live)
 {
     auto rows = indexed(base);
     if (live.is_array()) {
-        for (const auto &row : live) rows[oid(row)] = row;
+        for (const auto &row : live) rows.insert_or_assign(oid(row), row);
     }
     Array result = Array::array();
-    for (const auto &track : order) result.push_back(muzaiten::native::getValue(rows, track.queueOccurrenceId));
+    result.reserve(order.size());
+    for (const auto &track : order) result.push_back(lookupIndexed(rows, track.queueOccurrenceId));
     return result;
 }
 
@@ -183,13 +192,11 @@ void rebind(Object &draft, const Array &submitted, const Array &saved)
         const auto before = oid(submitted[i]), after = oid(saved[i]);
         changed.insert_or_assign(before, saved[i]);
         if (before == after) continue;
-        if (tracks.contains(before)) {
-            tracks[after] = std::move(tracks[before]);
-            tracks.erase(before);
+        if (auto movedTrack = tracks.extract(before)) {
+            tracks[after] = std::move(*movedTrack);
         }
-        if (picks.contains(before)) {
-            picks[after] = std::move(picks[before]);
-            picks.erase(before);
+        if (auto movedPick = picks.extract(before)) {
+            picks[after] = std::move(*movedPick);
         }
     }
     for (auto it = links.begin(); it != links.end(); ++it) {
@@ -525,7 +532,8 @@ std::string QueueSession::appendObservedPage(const ObservedPlaylists &store, con
                 const auto row = sourceRows.at(i);
                 const auto key = row >= 0 && row < static_cast<std::ptrdiff_t>(items.size()) - offset
                     ? oid(items[static_cast<std::size_t>(offset + row)]) : std::string{};
-                if (!known.contains(key) || tracks.contains(key) || itemKey(known[key]) != trackKey(track)) {
+                const auto knownIt = known.find(key);
+                if (knownIt == known.end() || tracks.contains(key) || itemKey(knownIt->second) != trackKey(track)) {
                     markDetours({addedIds.at(i)});
                     continue;
                 }
@@ -586,8 +594,9 @@ void QueueSession::syncObservedQueue(std::ptrdiff_t skipStart, std::ptrdiff_t sk
             if (m_generatedIds.contains(qid)) picks[id] = true;
         }
         if (!byId.contains(id)) {
-            byId[id] = original.contains(id) ? original[id]
-                : fromTrack(track, id, m_serviceRouting ? m_serviceRouting().get() : nullptr);
+            const auto origIt = original.find(id);
+            byId.insert_or_assign(id, origIt != original.end() ? origIt->second
+                : fromTrack(track, id, m_serviceRouting ? m_serviceRouting().get() : nullptr));
         }
         ordered.push_back(id);
         present.insert(id);
@@ -603,11 +612,11 @@ void QueueSession::syncObservedQueue(std::ptrdiff_t skipStart, std::ptrdiff_t sk
         if (!present.contains(id)) continue;
         while (cursor < ordered.size()) {
             const auto &next = ordered[cursor++];
-            updated.push_back(muzaiten::native::getValue(byId, next));
+            updated.push_back(lookupIndexed(byId, next));
             if (projected.contains(next)) break;
         }
     }
-    while (cursor < ordered.size()) updated.push_back(muzaiten::native::getValue(byId, ordered[cursor++]));
+    while (cursor < ordered.size()) updated.push_back(lookupIndexed(byId, ordered[cursor++]));
     if (updated != rows) m_observed["undo"] = version(m_observed);
     m_observed["items"] = std::move(updated);
     m_observed["links"] = std::move(links);

@@ -147,7 +147,6 @@ pkg_check_modules(SECRET REQUIRED IMPORTED_TARGET libsecret-1)
 pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium>=1.0.13)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 pkg_check_modules(UTF8PROC REQUIRED IMPORTED_TARGET libutf8proc)
-find_package(nlohmann_json REQUIRED)
 pkg_check_modules(Chromaprint REQUIRED IMPORTED_TARGET libchromaprint)
 muzaiten_detect_soname(MUZAITEN_CHROMAPRINT_SONAME "${Chromaprint_LIBDIR}" "libchromaprint" "${Chromaprint_VERSION}")
 # Optional: lets the native PipeWire transport follow its stream's links, so
@@ -285,7 +284,6 @@ string(CONCAT MUZAITEN_TOOLCHAIN_ID
     "-libsodium${SODIUM_VERSION}"
     "-Curl${CURL_VERSION}"
     "-Utf8proc${UTF8PROC_VERSION}"
-    "-NlohmannJson${nlohmann_json_VERSION}"
     "-zstd${ZSTD_VERSION}"
     "-Chromaprint${Chromaprint_VERSION}"
     "-GStreamer${GSTREAMER_gstreamer-1.0_VERSION}"
@@ -870,6 +868,35 @@ target_compile_definitions(muzaiten_helper_paths PRIVATE
 )
 muzaiten_require_qt_free(muzaiten_helper_paths "")
 
+# Vendored MIT yyjson parser (reader-only) kept strictly private to muzaiten_native.
+add_library(muzaiten_vendored_yyjson STATIC
+    third_party/yyjson/yyjson.c
+)
+set_target_properties(muzaiten_vendored_yyjson PROPERTIES
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+set_source_files_properties(third_party/yyjson/yyjson.c PROPERTIES
+    SKIP_PRECOMPILE_HEADERS ON
+    SKIP_UNITY_BUILD_INCLUSION ON
+)
+target_include_directories(muzaiten_vendored_yyjson PUBLIC third_party/yyjson)
+target_compile_definitions(muzaiten_vendored_yyjson PUBLIC
+    YYJSON_DISABLE_WRITER=1
+    YYJSON_DISABLE_INCR_READER=1
+    YYJSON_DISABLE_FILE=1
+    YYJSON_DISABLE_UTILS=1
+    YYJSON_DISABLE_NON_STANDARD=1
+)
+target_compile_options(muzaiten_vendored_yyjson PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-w>
+)
+muzaiten_require_qt_free(muzaiten_vendored_yyjson "")
+
 add_library(muzaiten_native STATIC
     src/native/BackgroundHttpClient.cpp
     src/native/Crypto.cpp
@@ -888,9 +915,8 @@ add_library(muzaiten_native STATIC
 set_target_properties(muzaiten_native PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_native)
 target_link_libraries(muzaiten_native
-    PUBLIC
-        nlohmann_json::nlohmann_json
     PRIVATE
+        muzaiten_vendored_yyjson
         ${MUZAITEN_SQLITE_TARGET}
         PkgConfig::CURL
         PkgConfig::SODIUM
@@ -1549,7 +1575,7 @@ if(MUZAITEN_UNITY_BUILD)
 
     muzaiten_enable_unity_target(muzaiten_db)
     muzaiten_unity_group(muzaiten_db_g1
-        src/db/PlaylistDatabase.cpp src/db/SearchRevision.cpp src/db/SettingsMirror.cpp src/db/SettingsStore.cpp)
+        src/db/PlaylistDatabase.cpp src/db/SearchRevision.cpp src/db/SettingsMirror.cpp)
 
     muzaiten_enable_unity_target(muzaiten_domain)
     muzaiten_unity_group(muzaiten_domain_g1

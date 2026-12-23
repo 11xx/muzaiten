@@ -3734,7 +3734,7 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         const QString traceFile = QDir(statePath).filePath(u"trace.jsonl"_s);
         ExtensionManifest manifest;
         manifest.valid = true;
-        manifest.protocolVersions = {1};
+        manifest.protocolVersions = muzaiten::native::Json::array({1});
         manifest.status.id = "example.secretsdirect";
         manifest.status.version = "1.0";
         manifest.status.executable = secretsExe.toStdString();

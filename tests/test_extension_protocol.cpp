@@ -30,7 +30,7 @@ ExtensionManifest fixtureManifest(const QString &fault, bool bidirectional)
 {
     ExtensionManifest manifest;
     manifest.valid = true;
-    manifest.protocolVersions = {1};
+    manifest.protocolVersions = muzaiten::native::Json::array({1});
     manifest.status.id = "example.fixture";
     manifest.status.version = "1.0";
     manifest.status.executable = (bidirectional ? QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_session_fixture.py"))
@@ -328,7 +328,7 @@ void ExtensionProtocolTest::settingsStartupDeliveryOptIn()
         QVERIFY(dir.isValid());
         ExtensionManifest manifest;
         manifest.valid = true;
-        manifest.protocolVersions = {1};
+        manifest.protocolVersions = muzaiten::native::Json::array({1});
         manifest.status.id = "example.undeclared";
         manifest.status.version = "1.0";
         manifest.status.executable = prefsFixture.toStdString();
@@ -452,7 +452,7 @@ for raw in sys.stdin:
 
     ExtensionManifest manifest;
     manifest.valid = true;
-    manifest.protocolVersions = {1};
+    manifest.protocolVersions = muzaiten::native::Json::array({1});
     manifest.status.id = "example.pg";
     manifest.status.version = "1.0";
     manifest.status.executable = scriptPath.toStdString();
@@ -518,7 +518,7 @@ for raw in sys.stdin:
 
     ExtensionManifest manifest;
     manifest.valid = true;
-    manifest.protocolVersions = {1};
+    manifest.protocolVersions = muzaiten::native::Json::array({1});
     manifest.status.id = "example.flood";
     manifest.status.version = "1.0";
     manifest.status.executable = scriptPath.toStdString();
@@ -643,7 +643,7 @@ for raw in sys.stdin:
 
     ExtensionManifest manifest;
     manifest.valid = true;
-    manifest.protocolVersions = {1};
+    manifest.protocolVersions = muzaiten::native::Json::array({1});
     manifest.status.id = "example.priority";
     manifest.status.version = "1.0";
     manifest.status.executable = scriptPath.toStdString();
