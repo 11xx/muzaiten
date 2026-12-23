@@ -1,10 +1,11 @@
 #pragma once
 
 #include "native/EventLoop.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -65,7 +66,10 @@ bool toolingAvailable();
 // One reading of PipeWire's graph, so several questions share one query.
 // Empty when the graph could not be read.
 struct Snapshot {
-    muzaiten::native::Json objects = muzaiten::native::Json::array();
+    Snapshot() = default;
+    explicit Snapshot(muzaiten::native::Json objects);
+    bool empty() const noexcept;
+    std::shared_ptr<const muzaiten::native::Json> objects;
 };
 
 // Reuses a short-lived graph snapshot, including empty answers. A cache miss

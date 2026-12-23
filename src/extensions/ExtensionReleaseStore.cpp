@@ -305,7 +305,8 @@ ExtensionReleaseStore::~ExtensionReleaseStore()
     cancelDownload();
 }
 
-ExtensionReleaseStore::ExtensionReleaseStore(std::string root) : m_root(std::move(root))
+ExtensionReleaseStore::ExtensionReleaseStore(std::string root)
+    : m_root(std::move(root)), m_records(std::make_unique<muzaiten::native::Json>(muzaiten::native::Json::object()))
 {
     if (m_root.empty()) return;
     std::error_code ec;
@@ -323,7 +324,7 @@ ExtensionReleaseStore::ExtensionReleaseStore(std::string root) : m_root(std::mov
         if (content) {
             const auto parsed = muzaiten::native::parseJson(*content);
             if (parsed && parsed->is_object() && !manifest(id, *parsed).empty()) {
-                m_records[id] = *parsed;
+                (*m_records)[id] = *parsed;
                 continue;
             }
         }
@@ -439,8 +440,8 @@ bool ExtensionReleaseStore::verifyManagedFilesInRoot(const std::string &root, co
 std::vector<std::string> ExtensionReleaseStore::directories() const
 {
     std::vector<std::string> result;
-    if (!m_records.is_object()) return result;
-    for (auto it = m_records.begin(); it != m_records.end(); ++it) {
+    if (!m_records->is_object()) return result;
+    for (auto it = m_records->begin(); it != m_records->end(); ++it) {
         const auto path = manifest(it.key(), it.value());
         if (!path.empty()) {
             result.push_back(std::filesystem::path(path).parent_path().string());
@@ -449,11 +450,16 @@ std::vector<std::string> ExtensionReleaseStore::directories() const
     return result;
 }
 
+const muzaiten::native::Json &ExtensionReleaseStore::records() const
+{
+    return *m_records;
+}
+
 bool ExtensionReleaseStore::save(const std::string &id, const muzaiten::native::Json &record)
 {
     using muzaiten::native::Json;
     if (manifest(id, record).empty()) return false;
-    const Json prior = muzaiten::native::getObjectOrEmpty(m_records, id);
+    const Json prior = muzaiten::native::getObjectOrEmpty(*m_records, id);
     const auto extDir = std::filesystem::path(m_root) / id;
     const auto activeFs = extDir / "active.json";
     muzaiten::native::LockFile writer(extDir / "release.lock");
@@ -461,18 +467,18 @@ bool ExtensionReleaseStore::save(const std::string &id, const muzaiten::native::
     if (!writer.tryLock()) return false;
     std::error_code existsEc;
     if (std::filesystem::exists(activeFs, existsEc) && !existsEc) {
-        if (!m_records.contains(id)) return false;
+        if (!m_records->contains(id)) return false;
         const auto existing = muzaiten::native::readFileText(activeFs, 256 * 1024);
         if (!existing) return false;
         const auto parsed = muzaiten::native::parseJson(*existing);
         const Json parsedObj = (parsed && parsed->is_object()) ? *parsed : Json::object();
         if (parsedObj != prior) return false;
-    } else if (m_records.contains(id)) return false;
+    } else if (m_records->contains(id)) return false;
     if (prior == record) return true;
     const std::string data = muzaiten::native::dumpJson(record);
     const bool durable = muzaiten::native::atomicWriteFile(activeFs, std::string_view(data), 0644).has_value();
     if (!durable) return false;
-    m_records[id] = record;
+    (*m_records)[id] = record;
     const auto previous = muzaiten::native::getString(prior, "previous");
     if (!previous.empty() && previous != muzaiten::native::getString(record, "previous")
         && previous != muzaiten::native::getString(record, "directory")) {
@@ -507,7 +513,7 @@ void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, std::str
     Json req{
         {"operation", operation},
         {"root", m_root},
-        {"records", m_records},
+        {"records", *m_records},
         {"host_version", std::string(muzaiten::buildVersion)},
         {"local", muzaiten::native::toJsonStringArray(allLocal)},
     };

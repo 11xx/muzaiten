@@ -1,6 +1,7 @@
 #include "core/SecretRedactor.h"
 
 #include "native/Fs.h"
+#include "native/Json.h"
 #include "native/Utf8.h"
 
 #include <algorithm>

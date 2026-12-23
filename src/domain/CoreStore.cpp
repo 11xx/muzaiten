@@ -1,7 +1,7 @@
 #include "domain/CoreStore.h"
 #include "domain/HistoryStore.h"
 #include "domain/CorePlaylists.h"
-#include "domain/LegacyPreparation.h"
+#include "domain/LegacyConstants.h"
 
 #include "app/StoreGeneration.h"
 #include "app/StorePathChecks.h"

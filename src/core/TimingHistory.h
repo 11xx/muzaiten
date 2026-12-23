@@ -1,20 +1,22 @@
 #pragma once
 
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 #include "native/Signal.h"
 
 #include <cstdint>
-#include <deque>
-#include <mutex>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
-#include <vector>
 
 // The process-local history contains only timing protocol fields.
 class TimingHistory final {
 public:
+    TimingHistory();
+    ~TimingHistory();
+    TimingHistory(const TimingHistory &) = delete;
+    TimingHistory &operator=(const TimingHistory &) = delete;
+
     static TimingHistory &instance();
     void startup(const char *phase, std::int64_t us, bool ok);
     muzaiten::native::Json timeline() const;
@@ -29,15 +31,7 @@ public:
     muzaiten::native::Signal<> changed;
 
 private:
-    struct Binding { std::uint64_t run; std::string token; };
-    struct Play {
-        std::uint64_t id;
-        muzaiten::native::Json rows = muzaiten::native::Json::array();
-        std::vector<Binding> bindings;
-    };
-    mutable std::mutex m_mutex;
-    muzaiten::native::Json m_startup = muzaiten::native::Json::array();
-    std::deque<Play> m_plays;
-    std::deque<std::pair<std::uint64_t, muzaiten::native::Json>> m_earlyGateway;
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
     muzaiten::native::AliveGuard m_alive;
 };

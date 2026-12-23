@@ -1,7 +1,7 @@
 #pragma once
 
 #include "app/AppPaths.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 
 #include <cstdint>
 #include <string>

@@ -16,6 +16,7 @@
 #include "domain/PortableExport.h"
 #include "domain/SourceIndexWriter.h"
 
+#include <cassert>
 #include <condition_variable>
 #include <cstdlib>
 #include <exception>

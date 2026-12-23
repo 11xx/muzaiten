@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/Track.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 #include "native/SqliteDb.h"
 
 #include <cstdint>

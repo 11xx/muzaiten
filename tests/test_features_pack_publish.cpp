@@ -3,6 +3,7 @@
 #include "fs/FilePublish.h"
 #include "indexer/DspVersion.h"
 #include "indexer/FeaturesPack.h"
+#include "native/Json.h"
 
 #include <QDir>
 #include <QFileInfo>

@@ -1,6 +1,7 @@
 #include "reco/RadioHistory.h"
 
 #include "musicdata/ReaderRules.h"
+#include "native/Json.h"
 
 #include <optional>
 #include <utility>

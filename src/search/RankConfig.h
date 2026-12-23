@@ -4,7 +4,7 @@
 // search results (front-end), plus a list of exclusion rules (engine filter).
 
 #include "core/MusicSort.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 #include "search/Exclusion.h"
 
 #include <string>

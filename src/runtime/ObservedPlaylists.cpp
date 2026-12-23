@@ -6,6 +6,7 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "native/Crypto.h"
+#include "native/Json.h"
 #include "native/Utf8.h"
 #include "runtime/ObservedArtwork.h"
 #include "runtime/ObservedExport.h"

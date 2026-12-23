@@ -1,5 +1,6 @@
 #include "AudioDeviceFixtures.h"
 #include "NativeSignalSpy.h"
+#include "native/Json.h"
 
 #include <QElapsedTimer>
 #include <QFile>
@@ -135,7 +136,7 @@ private slots:
         });
         QVERIFY(clock.elapsed() < 200);
         QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 6000);
-        QVERIFY(answer->objects.empty());
+        QVERIFY(answer->empty());
 
         // A caller that goes away mid-read is not held up by the process and
         // gets no answer; the process is killed and released after it exits.

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 
 #include <cstdint>
 #include <optional>

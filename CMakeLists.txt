@@ -362,6 +362,7 @@ set(MUZAITEN_CORE_SOURCES
     src/core/MusicSort.cpp
     src/core/QueuePlaylistDiff.cpp
     src/core/TrackDisplay.cpp
+    src/core/TrackJson.cpp
 )
 
 set(MUZAITEN_SEARCH_SOURCES
@@ -784,6 +785,7 @@ add_library(muzaiten_native STATIC
     src/native/EventLoop.cpp
     src/native/Fs.cpp
     src/native/HttpClient.cpp
+    src/native/Json.cpp
     src/native/Log.cpp
     src/native/NetAddr.cpp
     src/native/Process.cpp

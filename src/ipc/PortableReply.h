@@ -1,6 +1,6 @@
 #pragma once
 
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 
 namespace muzaiten::domain {
 struct CoreError;

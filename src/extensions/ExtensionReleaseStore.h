@@ -1,7 +1,7 @@
 #pragma once
 
 #include "native/EventLoop.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 
 #include <atomic>
 #include <functional>
@@ -13,7 +13,7 @@ class ExtensionReleaseStore {
 public:
     explicit ExtensionReleaseStore(std::string root);
     ~ExtensionReleaseStore();
-    const muzaiten::native::Json &records() const { return m_records; }
+    const muzaiten::native::Json &records() const;
     std::vector<std::string> directories() const;
     std::string manifest(const std::string &id, const muzaiten::native::Json &record) const;
     static std::string manifestInRoot(const std::string &root, const std::string &id, const muzaiten::native::Json &record);
@@ -25,7 +25,7 @@ public:
                  const std::vector<std::string> &local, std::function<void(muzaiten::native::Json)> done);
 private:
     std::string m_root;
-    muzaiten::native::Json m_records = muzaiten::native::Json::object();
+    std::unique_ptr<muzaiten::native::Json> m_records;
     std::vector<std::string> m_unreadable;
     std::vector<std::shared_ptr<std::atomic<bool>>> m_workerCancels;
 };

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 
 #include <string>
 
@@ -25,23 +25,5 @@ struct ExtensionSecretStatus {
     ExtensionSecretBackend backend = ExtensionSecretBackend::Keyring;
     ExtensionSecretHealth health = ExtensionSecretHealth::Unchecked;
 
-    muzaiten::native::Json toJson() const
-    {
-        const char *state = "unchecked";
-        switch (health) {
-        case ExtensionSecretHealth::Unchecked: state = "unchecked"; break;
-        case ExtensionSecretHealth::Ready: state = "ready"; break;
-        case ExtensionSecretHealth::Locked: state = "locked"; break;
-        case ExtensionSecretHealth::Denied: state = "denied"; break;
-        case ExtensionSecretHealth::Unavailable: state = "unavailable"; break;
-        case ExtensionSecretHealth::ReadOnly: state = "read-only"; break;
-        case ExtensionSecretHealth::Damaged: state = "damaged"; break;
-        case ExtensionSecretHealth::Unsupported: state = "unsupported"; break;
-        case ExtensionSecretHealth::AuthenticationFailed: state = "authentication-failed"; break;
-        case ExtensionSecretHealth::WrongProfile: state = "wrong-profile"; break;
-        }
-        const bool session = backend == ExtensionSecretBackend::SessionMemory;
-        return {{"backend", extensionSecretBackendName(backend)},
-                {"state", state}, {"persistent", !session}};
-    }
+    muzaiten::native::Json toJson() const;
 };

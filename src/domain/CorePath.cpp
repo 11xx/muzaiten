@@ -2,7 +2,7 @@
 
 #include "app/StorePathChecks.h"
 #include "core/FileIdentity.h"
-#include "domain/LegacyPreparation.h"
+#include "domain/LegacyConstants.h"
 #include "musicdata/Cbor.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/TypeId.h"

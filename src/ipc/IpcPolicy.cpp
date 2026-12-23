@@ -1,5 +1,6 @@
 #include "ipc/IpcPolicy.h"
 
+#include "native/Json.h"
 #include "native/Utf8.h"
 
 #include <string>

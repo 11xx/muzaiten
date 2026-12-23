@@ -1,6 +1,7 @@
 #include "playback/AudioDeviceControl.h"
 
 #include "core/ThreadGuard.h"
+#include "native/Json.h"
 #include "native/Process.h"
 #include "native/ThreadPool.h"
 #include "native/Utf8.h"
@@ -333,7 +334,7 @@ Snapshot parseSnapshot(const std::optional<std::string> &out)
     if (!out)
         return {};
     auto parsed = muzaiten::native::parseJson(*out);
-    return {(parsed && parsed->is_array()) ? std::move(*parsed) : muzaiten::native::Json::array()};
+    return Snapshot((parsed && parsed->is_array()) ? std::move(*parsed) : muzaiten::native::Json::array());
 }
 
 bool setProfile(const DeviceState &dev, const std::function<int(const DeviceState &)> &selectProfile,
@@ -372,9 +373,9 @@ struct SinkNode {
 std::optional<SinkNode> findSinkNode(const Snapshot &graph, std::string_view hwPath)
 {
     using muzaiten::native::Json;
-    if (hwPath.empty() || !graph.objects.is_array())
+    if (hwPath.empty() || !graph.objects || !graph.objects->is_array())
         return std::nullopt;
-    const Json &arr = graph.objects;
+    const Json &arr = *graph.objects;
 
     int deviceId = -1;
     for (const Json &value : arr) {
@@ -402,6 +403,16 @@ std::optional<SinkNode> findSinkNode(const Snapshot &graph, std::string_view hwP
 }
 
 } // namespace
+
+Snapshot::Snapshot(muzaiten::native::Json parsedObjects)
+    : objects(std::make_shared<const muzaiten::native::Json>(std::move(parsedObjects)))
+{
+}
+
+bool Snapshot::empty() const noexcept
+{
+    return !objects || objects->empty();
+}
 
 Tooling setTooling(Tooling replacement)
 {
@@ -470,9 +481,9 @@ void readSnapshot(muzaiten::native::AliveToken guard, std::function<void(const S
 std::vector<DeviceState> enumerate(const Snapshot &graph)
 {
     std::vector<DeviceState> devices;
-    if (!graph.objects.is_array())
+    if (!graph.objects || !graph.objects->is_array())
         return devices;
-    for (const muzaiten::native::Json &value : graph.objects) {
+    for (const muzaiten::native::Json &value : *graph.objects) {
         if (auto dev = parseDevice(value))
             devices.push_back(std::move(*dev));
     }

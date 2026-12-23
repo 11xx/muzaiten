@@ -2,6 +2,7 @@
 
 #include "native/Crypto.h"
 #include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Log.h"
 #include "native/Utf8.h"
 #include "scrobble/ListenBrainzUrl.h"

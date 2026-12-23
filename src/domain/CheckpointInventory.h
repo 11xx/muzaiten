@@ -4,7 +4,7 @@
 #include "domain/CorePlaylists.h"
 #include "domain/CoreSql.h"
 #include "musicdata/TransformRecords.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 
 #include <map>
 #include <memory>

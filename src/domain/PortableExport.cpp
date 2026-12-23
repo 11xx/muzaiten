@@ -6,7 +6,7 @@
 #include "domain/CoreGraph.h"
 #include "domain/CoreStore.h"
 #include "domain/CoreViewsInternal.h"
-#include "domain/LegacyPreparation.h"
+#include "domain/LegacyConstants.h"
 #include "domain/PairProtocol.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/RecordReferences.h"

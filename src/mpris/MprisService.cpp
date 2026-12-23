@@ -6,6 +6,7 @@
 #include "db/Database.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
+#include "native/Json.h"
 #include "native/Utf8.h"
 
 #include <systemd/sd-bus.h>

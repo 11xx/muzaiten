@@ -1,5 +1,6 @@
 #include "extensions/ExtensionTypes.h"
 #include "native/Crypto.h"
+#include "native/Json.h"
 #include "native/Utf8.h"
 
 #include <algorithm>
@@ -338,4 +339,55 @@ std::string extensionLeaseToken(const Json &reply)
         if (muzaiten::native::isUnicodeSpace(cp) || cp <= 0x1Fu || (cp >= 0x7Fu && cp <= 0x9Fu)) return {};
     }
     return token;
+}
+
+Json ExtensionSecretStatus::toJson() const
+{
+    const char *state = "unchecked";
+    switch (health) {
+    case ExtensionSecretHealth::Unchecked: state = "unchecked"; break;
+    case ExtensionSecretHealth::Ready: state = "ready"; break;
+    case ExtensionSecretHealth::Locked: state = "locked"; break;
+    case ExtensionSecretHealth::Denied: state = "denied"; break;
+    case ExtensionSecretHealth::Unavailable: state = "unavailable"; break;
+    case ExtensionSecretHealth::ReadOnly: state = "read-only"; break;
+    case ExtensionSecretHealth::Damaged: state = "damaged"; break;
+    case ExtensionSecretHealth::Unsupported: state = "unsupported"; break;
+    case ExtensionSecretHealth::AuthenticationFailed: state = "authentication-failed"; break;
+    case ExtensionSecretHealth::WrongProfile: state = "wrong-profile"; break;
+    }
+    const bool session = backend == ExtensionSecretBackend::SessionMemory;
+    return {{"backend", extensionSecretBackendName(backend)},
+            {"state", state}, {"persistent", !session}};
+}
+
+Json ExtensionPlaylistDiffOp::toJson() const
+{
+    Json obj{{"op", op}};
+    if (!ordering.empty()) obj["ordering"] = ordering;
+    if (!item.empty()) obj["item"] = item;
+    if (!occurrenceKey.empty()) obj["occurrence_key"] = occurrenceKey;
+    if (!beforeOccurrenceKey.empty()) obj["before_occurrence_key"] = beforeOccurrenceKey;
+    if (!afterOccurrenceKey.empty()) obj["after_occurrence_key"] = afterOccurrenceKey;
+    if (!title.empty()) obj["title"] = title;
+    if (!description.empty()) obj["description"] = description;
+    if (!items.empty()) {
+        obj["items"] = muzaiten::native::toJsonStringArray(items);
+    }
+    return obj;
+}
+
+Json ExtensionRadioSeed::toJson() const
+{
+    Json obj{{"kind", kind}};
+    if (!id.empty()) obj["id"] = id;
+    if (kind == "track") {
+        Json trackObj{{"title", title}};
+        if (!artist.empty()) trackObj["artist"] = artist;
+        if (!album.empty()) trackObj["album"] = album;
+        if (!isrc.empty()) trackObj["isrc"] = isrc;
+        if (durationMs > 0) trackObj["duration_ms"] = durationMs;
+        obj["track"] = std::move(trackObj);
+    }
+    return obj;
 }

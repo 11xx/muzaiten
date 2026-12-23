@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/RuntimeIdentity.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 
 #include <optional>
 #include <string>

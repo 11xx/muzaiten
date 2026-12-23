@@ -5,7 +5,7 @@
 #include "extensions/ExtensionSettings.h"
 #include "extensions/SecretTypes.h"
 #include "extensions/ServiceTypes.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -182,21 +182,7 @@ struct ExtensionPlaylistDiffOp {
     std::vector<std::string> items;
     std::string ordering;
 
-    muzaiten::native::Json toJson() const
-    {
-        muzaiten::native::Json obj{{"op", op}};
-        if (!ordering.empty()) obj["ordering"] = ordering;
-        if (!item.empty()) obj["item"] = item;
-        if (!occurrenceKey.empty()) obj["occurrence_key"] = occurrenceKey;
-        if (!beforeOccurrenceKey.empty()) obj["before_occurrence_key"] = beforeOccurrenceKey;
-        if (!afterOccurrenceKey.empty()) obj["after_occurrence_key"] = afterOccurrenceKey;
-        if (!title.empty()) obj["title"] = title;
-        if (!description.empty()) obj["description"] = description;
-        if (!items.empty()) {
-            obj["items"] = muzaiten::native::toJsonStringArray(items);
-        }
-        return obj;
-    }
+    muzaiten::native::Json toJson() const;
 };
 struct ExtensionPlaylistApplyResult {
     std::string playlistId;
@@ -222,20 +208,7 @@ struct ExtensionRadioSeed {
     std::string isrc;
     std::int64_t durationMs = 0;
 
-    muzaiten::native::Json toJson() const
-    {
-        muzaiten::native::Json obj{{"kind", kind}};
-        if (!id.empty()) obj["id"] = id;
-        if (kind == "track") {
-            muzaiten::native::Json trackObj{{"title", title}};
-            if (!artist.empty()) trackObj["artist"] = artist;
-            if (!album.empty()) trackObj["album"] = album;
-            if (!isrc.empty()) trackObj["isrc"] = isrc;
-            if (durationMs > 0) trackObj["duration_ms"] = durationMs;
-            obj["track"] = std::move(trackObj);
-        }
-        return obj;
-    }
+    muzaiten::native::Json toJson() const;
 };
 struct ExtensionRadioPage {
     std::string sessionId;

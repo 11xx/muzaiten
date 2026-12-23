@@ -1,7 +1,7 @@
 #pragma once
 
 #include "domain/HistoryStore.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 
 #include <cstdint>
 #include <functional>

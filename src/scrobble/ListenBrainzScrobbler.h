@@ -5,7 +5,7 @@
 #include "core/Track.h"
 #include "native/BackgroundHttpClient.h"
 #include "native/EventLoop.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 #include "native/Signal.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"

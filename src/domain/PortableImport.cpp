@@ -5,7 +5,7 @@
 #include "domain/CoreGraph.h"
 #include "domain/CorePlaylists.h"
 #include "domain/HistoryRecords.h"
-#include "domain/LegacyPreparation.h"
+#include "domain/LegacyConstants.h"
 #include "domain/PairProtocol.h"
 #include "domain/PublicListingIdentity.h"
 #include "domain/binding/BindingWriter.h"

@@ -1,6 +1,7 @@
 #include "ipc/PortableReply.h"
 
 #include "domain/PortableCommands.h"
+#include "native/Json.h"
 
 namespace IpcSocket {
 using namespace muzaiten::domain;

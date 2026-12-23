@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ipc/IpcServer.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 #include "native/Signal.h"
 
 #include <functional>

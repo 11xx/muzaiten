@@ -5,7 +5,7 @@
 #include "core/ScanRoot.h"
 #include "core/Track.h"
 #include "native/EventLoop.h"
-#include "native/Json.h"
+#include "native/JsonFwd.h"
 #include "native/Signal.h"
 
 #include <cstdint>
